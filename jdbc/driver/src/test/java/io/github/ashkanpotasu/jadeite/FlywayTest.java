@@ -218,6 +218,8 @@ class FlywayTest {
                 CREATE DOMAIN pos_count AS INT DEFAULT 1 CHECK (VALUE > 0);
                 CREATE TABLE job (id INT PRIMARY KEY, st active_state NOT NULL, n pos_count);
                 INSERT INTO job (id, st) VALUES (1, 'running');
+                COMMENT ON TABLE job IS 'work; to do';
+                COMMENT ON DOMAIN pos_count IS 'more than 0';
                 """);
         String url = "jdbc:jadeite:" + dir.resolve("flyway-domains.jdt");
         Flyway fw = flyway(url, migrations);

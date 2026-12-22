@@ -425,6 +425,7 @@ pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<
         function: f.name().to_string(),
         args: c.args.clone(),
         disabled: false,
+        comment: existing.and_then(|i| owner.triggers()[i].comment.clone()),
     };
     match existing {
         Some(i) => owner.triggers()[i] = tr,

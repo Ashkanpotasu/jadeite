@@ -81,6 +81,20 @@ abstract class LibraryScenarios {
         assertEquals("JadeiteDialect", dialect);
     }
 
+    /** {@code @Comment} w encji, {@code COMMENT ON} w migracji Flyway i {@code remarks} w Liquibase dają to samo. */
+    @Test
+    void commentsAreInTheMetadata() {
+        List<String> remarks = jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<List<String>>) c -> {
+            try (var table = c.getMetaData().getTables(null, null, "event", null);
+                    var column = c.getMetaData().getColumns(null, null, "event", "rating")) {
+                table.next();
+                column.next();
+                return List.of(table.getString("REMARKS"), column.getString("REMARKS"));
+            }
+        });
+        assertEquals(List.of("Wydarzenia", "Ocena; od 0 do 10"), remarks);
+    }
+
     @Test
     void entitiesRelationsAndQueries() {
         Long bookId = tx.execute(s -> {

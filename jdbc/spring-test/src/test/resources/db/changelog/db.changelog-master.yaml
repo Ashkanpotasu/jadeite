@@ -83,6 +83,7 @@ databaseChangeLog:
             sql: CREATE TYPE status AS ENUM ('DRAFT', 'PUBLISHED', 'CANCELLED')
         - createTable:
             tableName: event
+            remarks: Wydarzenia
             columns:
               - column: { name: id, type: BIGINT, constraints: { primaryKey: true } }
               - column: { name: kind, type: SMALLINT }
@@ -92,7 +93,7 @@ databaseChangeLog:
               - column: { name: announced, type: TIMESTAMP(6) WITH TIME ZONE }
               - column: { name: length, type: 'DECIMAL(21, 0)' }
               - column: { name: intermission, type: 'INTERVAL SECOND(6)' }
-              - column: { name: rating, type: DOUBLE, constraints: { nullable: false } }
+              - column: { name: rating, type: DOUBLE, remarks: 'Ocena; od 0 do 10', constraints: { nullable: false } }
               - column: { name: weight, type: REAL }
               - column: { name: seats, type: SMALLINT }
               - column: { name: code, type: CHAR(1), constraints: { nullable: false } }

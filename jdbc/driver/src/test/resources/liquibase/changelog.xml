@@ -5,7 +5,7 @@
                    xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.9.xsd">
 
     <changeSet id="1-tables" author="test">
-        <createTable tableName="person">
+        <createTable tableName="person" remarks="Osoby">
             <column name="id" type="BIGINT" autoIncrement="true"><constraints primaryKey="true"/></column>
             <column name="name" type="VARCHAR(100)"><constraints nullable="false"/></column>
             <column name="email" type="VARCHAR(200)"><constraints unique="true" uniqueConstraintName="person_email_uk"/></column>
@@ -13,7 +13,7 @@
             <column name="active" type="BOOLEAN" defaultValueBoolean="true"/>
             <column name="score" type="DECIMAL(5,2)"/>
             <column name="photo" type="BLOB"/>
-            <column name="bio" type="CLOB"/>
+            <column name="bio" type="CLOB" remarks="Życiorys"/>
             <column name="uid" type="UUID"/>
             <column name="born" type="DATE"/>
             <column name="wake" type="TIME"/>

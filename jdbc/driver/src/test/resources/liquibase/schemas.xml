@@ -22,7 +22,9 @@
             <columnExists tableName="widget" columnName="label"/>
         </preConditions>
         <addColumn tableName="widget">
-            <column name="extra" type="INT"/>
+            <column name="extra" type="INT" remarks="dodana 'później'"/>
         </addColumn>
+        <setTableRemarks tableName="widget" remarks="Widżety"/>
+        <setColumnRemarks tableName="widget" columnName="label" remarks="Etykieta"/>
     </changeSet>
 </databaseChangeLog>

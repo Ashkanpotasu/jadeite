@@ -37,6 +37,10 @@
 //!   Tekst ma rozwinięte `*` i kolumny z nazwą tabeli (`t.a`); kolumny widoku mają nazwy i typy z chwili utworzenia.
 //! klucz [7] "public" 00 nazwa      → opis sortowania (format pliku 23):
 //!   [wersja u8 = 1][dostawca u8: 1 builtin, 2 icu][flagi u8: 1 deterministyczne][locale][reguły]
+//! Komentarze (`COMMENT ON`, format pliku 26) leżą na końcu opisu obiektu, do którego należą, więc zmiana nazwy, przeniesienie i usunięcie
+//! nie wymagają osobnej obsługi:
+//!   tabela (wersja 10), widok (4), domena (2): [liczba varint] i na komentarz [rodzaj u8 (`ON_*`)][numer varint][tekst];
+//!   sekwencja, enum i sortowanie (2), funkcja (3): [tekst, pusty = brak]; schemat: klucz [9] nazwa → [1][tekst, może być pusty]
 //! (nazwy i teksty: [długość varint][bajty UTF-8])
 //! ```
 //! Parametr typu: długość VARCHAR; NUMERIC: precyzja * 65536 + skala (0 = brak); czas: cyfry ułamka sekundy.
@@ -67,6 +71,21 @@ use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::page::PageId;
 use crate::pager::{PageRead, PageWrite};
 
+/// Komentarz z `COMMENT ON`; nigdy nie jest pusty.
+pub type Comment = Option<Arc<str>>;
+
+/// Czego dotyczy komentarz w opisie tabeli, widoku albo domeny (za nim numer: kolumny, indeksu...; 0, gdy jest tylko jeden).
+const ON_SELF: u8 = 0;
+const ON_COLUMN: u8 = 1;
+const ON_INDEX: u8 = 2;
+/// Ograniczenie UNIQUE; jego indeks ma osobny komentarz, jak w PostgreSQL.
+const ON_UNIQUE: u8 = 3;
+const ON_CHECK: u8 = 4;
+const ON_FOREIGN: u8 = 5;
+const ON_TRIGGER: u8 = 6;
+const ON_PK_INDEX: u8 = 7;
+const ON_PK: u8 = 8;
+
 const NEXT_ID: &[u8] = &[1];
 const TABLE_TAG: u8 = 2;
 const SEQUENCE_TAG: u8 = 3;
@@ -80,8 +99,10 @@ const SCHEMA_MARKER: &[u8] = &[9];
 /// Typy użytkownika (format 26): `[10]<schemat>\0<nazwa>` → definicja; `[11][id u32 BE]` → `<schemat>\0<nazwa>`.
 const TYPE_TAG: u8 = 10;
 const TYPE_ID_TAG: u8 = 11;
-const ENUM_VERSION: u8 = 1;
-const DOMAIN_VERSION: u8 = 1;
+/// Wersja 2 (22e) ma na końcu komentarz.
+const ENUM_VERSION: u8 = 2;
+/// Wersja 2 (22e) ma na końcu komentarze domeny i jej warunków.
+const DOMAIN_VERSION: u8 = 2;
 const TYPE_KIND_ENUM: u8 = 1;
 const TYPE_KIND_DOMAIN: u8 = 2;
 /// Flagi domeny w katalogu (`TYPE_TAG`).
@@ -132,7 +153,8 @@ impl UserType {
     }
 }
 pub const DEFAULT_SCHEMA: &str = "public";
-const FUNCTION_VERSION: u8 = 2;
+/// Wersja 3 (22e) ma na końcu komentarz.
+const FUNCTION_VERSION: u8 = 3;
 /// Język treści funkcji.
 const LANGUAGE_SQL: u8 = 1;
 const LANGUAGE_PLPGSQL: u8 = 2;
@@ -150,7 +172,8 @@ const ARG_MODES: [ArgMode; 5] = [ArgMode::In, ArgMode::Out, ArgMode::InOut, ArgM
 const ARG_DEFAULT: u8 = 0x80;
 /// Wersja 2 (format 24) ma na końcu wyzwalacze.
 /// Wersja 3 (format 25) ma na końcu schematy zależności i funkcji wyzwalaczy.
-const VIEW_VERSION: u8 = 3;
+/// Wersja 4 (22e) ma na końcu komentarze.
+const VIEW_VERSION: u8 = 4;
 /// Flagi widoku: `WITH LOCAL CHECK OPTION` albo `WITH CASCADED CHECK OPTION`.
 const CHECK_LOCAL: u8 = 1;
 const CHECK_CASCADED: u8 = 2;
@@ -160,7 +183,8 @@ const MATERIALIZED: u8 = 4;
 /// Wersja 7 (też format 23): za nimi ograniczenia DEFERRABLE.
 /// Wersja 8 (format 24): za nimi wyzwalacze tabeli.
 /// Wersja 9 (format 25): za nimi schematy sortowań, kluczy obcych i funkcji wyzwalaczy.
-const TABLE_VERSION: u8 = 9;
+/// Wersja 10 (22e) ma na końcu komentarze.
+const TABLE_VERSION: u8 = 10;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
 const PARTIAL: u8 = 4;
 /// Indeks GIN (format 14): za częściami bajt klasy operatorów ([`Ops::code`]).
@@ -174,7 +198,8 @@ const INCLUDE: u8 = 64;
 /// Format 22: krótki zapis klucza B+drzewa ([`super::codec`]); bez tej flagi indeks ma zapis sprzed formatu 22.
 const COMPACT: u8 = 128;
 const ACTIONS: [Action; 5] = [Action::Nothing, Action::Restrict, Action::Cascade, Action::SetNull, Action::SetDefault];
-const SEQUENCE_VERSION: u8 = 1;
+/// Wersja 2 (22e) ma na końcu komentarz.
+const SEQUENCE_VERSION: u8 = 2;
 const NOT_NULL: u8 = 1;
 const HAS_DEFAULT: u8 = 2;
 const ALWAYS: u8 = 4;
@@ -203,6 +228,7 @@ pub struct Column {
     pub collation: Collation,
     /// Definicja typu `ENUM` dla kolumny `enum` albo `enum[]` (wypełniana przy wczytywaniu tabeli).
     pub enum_def: Option<Arc<EnumDef>>,
+    pub comment: Comment,
 }
 
 impl Column {
@@ -219,6 +245,7 @@ impl Column {
             collation_name: None,
             collation: Collation::default(),
             enum_def: None,
+            comment: None,
         }
     }
 }
@@ -280,6 +307,9 @@ pub struct Index {
     pub part_collations: Vec<Collation>,
     /// Wyrażenie albo warunek woła funkcję użytkownika, więc policzenie wpisu wymaga dostępu do bazy.
     pub calls: bool,
+    pub comment: Comment,
+    /// Komentarz ograniczenia UNIQUE, które ma ten indeks.
+    pub constraint_comment: Comment,
 }
 
 impl Index {
@@ -356,6 +386,8 @@ impl Index {
             collations: vec![None; n],
             part_collations: vec![Collation::default(); n],
             calls: false,
+            comment: None,
+            constraint_comment: None,
         };
         ix.refresh();
         ix
@@ -650,6 +682,7 @@ pub struct Check {
     pub name: String,
     pub expr: Expr,
     pub text: String,
+    pub comment: Comment,
 }
 
 #[derive(Debug, Clone)]
@@ -663,6 +696,7 @@ pub struct ForeignKey {
     pub on_delete: Action,
     pub on_update: Action,
     pub defer: Deferral,
+    pub comment: Comment,
 }
 
 #[derive(Debug, Clone)]
@@ -686,6 +720,7 @@ pub struct Trigger {
     pub args: Vec<String>,
     /// Wyłączony przez `ALTER TABLE ... DISABLE TRIGGER`.
     pub disabled: bool,
+    pub comment: Comment,
 }
 
 #[derive(Debug, Clone)]
@@ -711,6 +746,10 @@ pub struct Table {
     pub materialized: Option<bool>,
     /// Tabela tymczasowa: co z nią zrobić przy zatwierdzeniu transakcji (zwykła ma zawsze `PreserveRows`).
     pub on_commit: OnCommit,
+    /// Komentarz tabeli albo widoku zmaterializowanego (jego wpis widoku komentarzy nie ma).
+    pub comment: Comment,
+    /// Komentarze klucza głównego: jego indeksu i samego ograniczenia.
+    pub pk_comments: [Comment; 2],
 }
 
 impl Table {
@@ -821,9 +860,16 @@ impl Table {
     ) -> Table {
         checks.sort_by(|a, b| a.name.cmp(&b.name));
         let (stored, foreign, triggers) = (vec![], vec![], vec![]);
-        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows };
+        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows, comment: None, pk_comments: [None, None] };
         t.layout();
         t
+    }
+
+    /// Usuwa klucz główny z opisu (razem z jego komentarzami).
+    pub fn clear_primary_key(&mut self) {
+        self.primary_key.clear();
+        self.pk_name.clear();
+        self.pk_comments = [None, None];
     }
 
     /// Czy to ta sama tabela (`(schemat, nazwa)`).
@@ -988,6 +1034,23 @@ pub fn create_schema<P: PageWrite>(pager: &mut P, name: &str) -> Result<()> {
     k.push(SCHEMA_MARKER[0]);
     k.extend_from_slice(name.as_bytes());
     BTree::new(&mut *pager, Root::Catalog).insert(&k, &[1])?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+/// Komentarz schematu stoi w wartości jego wpisu, za bajtem `1`.
+pub fn schema_comment<P: PageRead>(pager: P, name: &str) -> Result<Comment> {
+    let data = BTree::new(pager, Root::Catalog).get(&[SCHEMA_MARKER, name.as_bytes()].concat())?;
+    let Some(text) = data.as_deref().and_then(|d| d.get(1..)).filter(|t| !t.is_empty()) else { return Ok(None) };
+    let text = std::str::from_utf8(text).map_err(|_| Error::Corruption(format!("malformed catalog entry of schema \"{name}\"")))?;
+    Ok(Some(text.into()))
+}
+
+/// Ustawia komentarz istniejącego schematu.
+pub fn comment_schema<P: PageWrite>(pager: &mut P, name: &str, comment: &Comment) -> Result<()> {
+    ensure_schema_list(pager)?;
+    let value = [&[1], comment.as_deref().unwrap_or_default().as_bytes()].concat();
+    BTree::new(&mut *pager, Root::Catalog).insert(&[SCHEMA_MARKER, name.as_bytes()].concat(), &value)?;
     pager.header_mut().schema_version += 1;
     Ok(())
 }
@@ -1227,7 +1290,46 @@ fn encode_table(t: &Table) -> Vec<u8> {
         put_str(&mut out, &f.schema);
     }
     put_trigger_schemas(&mut out, &t.triggers);
+    let own = [(ON_SELF, 0, &t.comment), (ON_PK_INDEX, 0, &t.pk_comments[0]), (ON_PK, 0, &t.pk_comments[1])];
+    let columns = t.columns.iter().enumerate().map(|(i, c)| (ON_COLUMN, i, &c.comment));
+    let indexes = t.indexes.iter().enumerate().flat_map(|(i, ix)| [(ON_INDEX, i, &ix.comment), (ON_UNIQUE, i, &ix.constraint_comment)]);
+    let checks = t.checks.iter().enumerate().map(|(i, c)| (ON_CHECK, i, &c.comment));
+    let foreign = t.foreign.iter().enumerate().map(|(i, f)| (ON_FOREIGN, i, &f.comment));
+    let triggers = t.triggers.iter().enumerate().map(|(i, tr)| (ON_TRIGGER, i, &tr.comment));
+    put_comments(&mut out, own.into_iter().chain(columns).chain(indexes).chain(checks).chain(foreign).chain(triggers));
     out
+}
+
+/// Lista komentarzy na końcu opisu: `(rodzaj, numer, komentarz)`, bez pustych.
+fn put_comments<'a>(out: &mut Vec<u8>, list: impl Iterator<Item = (u8, usize, &'a Comment)>) {
+    let list: Vec<_> = list.filter_map(|(kind, i, c)| Some((kind, i, c.as_deref()?))).collect();
+    put_varint(out, list.len() as u64);
+    for (kind, i, text) in list {
+        out.push(kind);
+        put_varint(out, i as u64);
+        put_str(out, text);
+    }
+}
+
+/// Odwrotność [`put_comments`]. `put` wstawia komentarz na miejsce i zwraca poprzedni; `None` = nie ma takiego miejsca.
+fn read_comments(r: &mut Reader, corrupt: &dyn Fn() -> Error, mut put: impl FnMut(u8, usize, Comment) -> Option<Comment>) -> Result<()> {
+    for _ in 0..r.len()? {
+        let (kind, i, text) = (r.u8()?, r.len()?, r.string()?);
+        if text.is_empty() || put(kind, i, Some(text.into())) != Some(None) {
+            return Err(corrupt());
+        }
+    }
+    Ok(())
+}
+
+/// Komentarz obiektu, który ma tylko jeden; pusty tekst = brak.
+fn put_comment(out: &mut Vec<u8>, c: &Comment) {
+    put_str(out, c.as_deref().unwrap_or_default());
+}
+
+fn read_comment(r: &mut Reader) -> Result<Comment> {
+    let text = r.string()?;
+    Ok((!text.is_empty()).then(|| text.into()))
 }
 
 fn put_trigger_schemas(out: &mut Vec<u8>, triggers: &[Trigger]) {
@@ -1379,6 +1481,7 @@ fn read_triggers(r: &mut Reader, width: usize, view: bool, corrupt: &dyn Fn() ->
             function,
             args,
             disabled: has(64),
+            comment: None,
         });
     }
     triggers.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1507,6 +1610,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             collation_name,
             collation: Collation::default(),
             enum_def: None,
+            comment: None,
         });
     }
     let pk_name = r.string()?;
@@ -1596,7 +1700,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
         }
         for _ in 0..r.len()? {
             let (name, text) = (r.string()?, r.string()?);
-            checks.push(Check { name, expr: parse_expr(&text).map_err(|_| corrupt())?, text });
+            checks.push(Check { name, expr: parse_expr(&text).map_err(|_| corrupt())?, text, comment: None });
         }
     }
     if version >= 3 {
@@ -1605,7 +1709,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             let target = columns.iter().map(|_| r.string()).collect::<Result<_>>()?;
             let mut action = || ACTIONS.get(usize::from(r.u8()?)).copied().ok_or_else(corrupt);
             let (on_delete, on_update) = (action()?, action()?);
-            foreign.push(ForeignKey { name, columns, schema: DEFAULT_SCHEMA.to_string(), table, target, on_delete, on_update, defer: Deferral::Never });
+            foreign.push(ForeignKey { name, columns, schema: DEFAULT_SCHEMA.to_string(), table, target, on_delete, on_update, defer: Deferral::Never, comment: None });
         }
     }
     let kind = if version < 5 { 0 } else { r.u8()? };
@@ -1675,6 +1779,24 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
         }
         read_trigger_schemas(&mut r, &mut triggers, &corrupt)?;
     }
+    let (mut comment, mut pk_comments) = (None, [None, None]);
+    if version >= 10 {
+        read_comments(&mut r, &corrupt, |kind, i, text| {
+            let slot = match kind {
+                ON_SELF if i == 0 => &mut comment,
+                ON_PK_INDEX if i == 0 && !primary_key.is_empty() => &mut pk_comments[0],
+                ON_PK if i == 0 && !primary_key.is_empty() => &mut pk_comments[1],
+                ON_COLUMN => &mut columns.get_mut(i)?.comment,
+                ON_INDEX => &mut indexes.get_mut(i)?.comment,
+                ON_UNIQUE => &mut indexes.get_mut(i).filter(|ix| ix.constraint)?.constraint_comment,
+                ON_CHECK => &mut checks.get_mut(i)?.comment,
+                ON_FOREIGN => &mut foreign.get_mut(i)?.comment,
+                ON_TRIGGER => &mut triggers.get_mut(i)?.comment,
+                _ => return None,
+            };
+            Some(std::mem::replace(slot, text))
+        })?;
+    }
     if materialized.is_some() && !triggers.is_empty() {
         return Err(corrupt());
     }
@@ -1712,6 +1834,8 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
     t.triggers = triggers;
     t.materialized = materialized;
     t.on_commit = on_commit;
+    t.comment = comment;
+    t.pk_comments = pk_comments;
     Ok(t)
 }
 
@@ -1962,7 +2086,7 @@ pub fn check_indexes(pager: &mut dyn PageRead, t: &Table, entries: Vec<Vec<(Vec<
 /// Sekwencja. Jej stan żyje w pamięci i **nie cofa się przy rollbacku** (jak w PostgreSQL):
 /// Hibernate pobiera numery paczkami i używa ich dalej także po wycofanej transakcji, więc
 /// ponowne wydanie tej samej paczki dałoby duplikaty. Na dysk stan trafia razem z transakcją.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Sequence {
     pub id: u32,
     pub schema: String,
@@ -1970,7 +2094,9 @@ pub struct Sequence {
     pub options: SequenceOptions,
     /// Należy do kolumny (IDENTITY, SERIAL).
     pub owned: bool,
-    state: Mutex<SequenceState>,
+    pub comment: Comment,
+    /// Wspólny dla wszystkich, którzy używają sekwencji o tym numerze.
+    state: Arc<Mutex<SequenceState>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2025,13 +2151,20 @@ pub fn create_sequence<P: PageWrite>(
     owned: bool,
 ) -> Result<()> {
     let id = new_id(pager, objects)?;
+    let state = Arc::new(Mutex::new(SequenceState { last: options.start, called: false }));
+    save_sequence_entry(pager, &Sequence { id, schema: schema.into(), name: name.into(), options, owned, comment: None, state })
+}
+
+/// Zapisuje opis sekwencji (bez jej stanu).
+pub fn save_sequence_entry<P: PageWrite>(pager: &mut P, s: &Sequence) -> Result<()> {
     let mut out = vec![SEQUENCE_VERSION];
-    out.extend(id.to_le_bytes());
-    for n in [options.increment, options.min, options.max, options.start] {
+    out.extend(s.id.to_le_bytes());
+    for n in [s.options.increment, s.options.min, s.options.max, s.options.start] {
         out.extend(n.to_le_bytes());
     }
-    out.push(u8::from(options.cycle) | u8::from(owned) << 1);
-    BTree::new(&mut *pager, Root::Catalog).insert(&obj_key(SEQUENCE_TAG, schema, name), &out)?;
+    out.push(u8::from(s.options.cycle) | u8::from(s.owned) << 1);
+    put_comment(&mut out, &s.comment);
+    BTree::new(&mut *pager, Root::Catalog).insert(&obj_key(SEQUENCE_TAG, &s.schema, &s.name), &out)?;
     pager.header_mut().schema_version += 1;
     Ok(())
 }
@@ -2053,7 +2186,11 @@ pub fn alter_sequence<P: PageWrite>(
     }
     drop_sequence(pager, s)?;
     create_sequence(pager, objects, &s.schema, &s.name, options, s.owned)?;
-    if let Some(new) = load_sequence(&mut *pager, &s.schema, &s.name)? {
+    if let Some(mut new) = load_sequence(&mut *pager, &s.schema, &s.name)? {
+        if s.comment.is_some() {
+            new.comment = s.comment.clone();
+            save_sequence_entry(pager, &new)?;
+        }
         *lock(&new.state) = state;
         save_sequence(pager, &new)?;
     }
@@ -2103,13 +2240,15 @@ pub fn load_sequence<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<
     let Some(data) = cat.get(&obj_key(SEQUENCE_TAG, schema, name))? else { return Ok(None) };
     let corrupt = || Error::Corruption(format!("malformed catalog entry of sequence \"{name}\""));
     let mut r = Reader(&data);
-    if r.u8()? != SEQUENCE_VERSION {
+    let version = r.u8()?;
+    if !(1..=SEQUENCE_VERSION).contains(&version) {
         return Err(corrupt());
     }
     let id = u32::from_le_bytes(r.array()?);
     let mut n = || Ok::<_, Error>(i64::from_le_bytes(r.array()?));
     let (increment, min, max, start) = (n()?, n()?, n()?, n()?);
     let flags = r.u8()?;
+    let comment = if version >= 2 { read_comment(&mut r)? } else { None };
     r.finish()?;
     let mut state = SequenceState { last: start, called: false };
     if let Some(saved) = cat.get(&state_key(id))? {
@@ -2121,7 +2260,7 @@ pub fn load_sequence<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<
     if increment == 0 || !(min..=max).contains(&state.last) {
         return Err(corrupt());
     }
-    Ok(Some(Sequence { id, schema: schema.into(), name: name.into(), options, owned: flags & 2 != 0, state: Mutex::new(state) }))
+    Ok(Some(Sequence { id, schema: schema.into(), name: name.into(), options, owned: flags & 2 != 0, comment, state: Arc::new(Mutex::new(state)) }))
 }
 
 pub fn drop_sequence<P: PageWrite>(pager: &mut P, s: &Sequence) -> Result<()> {
@@ -2185,6 +2324,10 @@ pub struct View {
     pub materialized: bool,
     /// `INSTEAD OF` oraz `BEFORE`/`AFTER ... FOR EACH STATEMENT`, w kolejności nazw.
     pub triggers: Vec<Trigger>,
+    /// Komentarz widoku (zmaterializowany trzyma swój i swoich kolumn w opisie tabeli).
+    pub comment: Comment,
+    /// Tyle, co kolumn.
+    pub column_comments: Vec<Comment>,
 }
 
 impl View {
@@ -2201,11 +2344,17 @@ impl View {
         let parsed = super::parser::parse(&text).ok()?;
         let reusable = parsed.reusable;
         let super::ast::Statement::Select(query) = parsed.stmt else { return None };
-        Some(View { schema, name, text, query: *query, columns, deps, reusable, check, materialized, triggers: Vec::new() })
+        let column_comments = vec![None; columns.len()];
+        Some(View { schema, name, text, query: *query, columns, deps, reusable, check, materialized, triggers: Vec::new(), comment: None, column_comments })
     }
 
-    pub fn with_triggers(self, triggers: Vec<Trigger>) -> View {
-        View { triggers, ..self }
+    /// Przejmuje z poprzedniej postaci tego widoku to, czego nie ma w jego zapytaniu: wyzwalacze i komentarze.
+    pub fn replacing(mut self, old: &View) -> View {
+        self.triggers = old.triggers.clone();
+        self.comment = old.comment.clone();
+        // `CREATE OR REPLACE VIEW` może tylko dopisać kolumny na końcu, a zmiana nazwy zostawia ich kolejność
+        self.column_comments.iter_mut().zip(&old.column_comments).for_each(|(new, old)| new.clone_from(old));
+        self
     }
 
     /// Czy widok używa kolumny `column` (`None` = czegokolwiek) z relacji `(schema, relation)`?
@@ -2244,6 +2393,9 @@ fn encode_view(v: &View) -> Vec<u8> {
         put_str(&mut out, &d.schema);
     }
     put_trigger_schemas(&mut out, &v.triggers);
+    let columns = v.column_comments.iter().enumerate().map(|(i, c)| (ON_COLUMN, i, c));
+    let triggers = v.triggers.iter().enumerate().map(|(i, tr)| (ON_TRIGGER, i, &tr.comment));
+    put_comments(&mut out, std::iter::once((ON_SELF, 0, &v.comment)).chain(columns).chain(triggers));
     out
 }
 
@@ -2290,10 +2442,23 @@ pub fn decode_view(schema: &str, name: &str, data: &[u8]) -> Result<View> {
         }
         read_trigger_schemas(&mut r, &mut triggers, &corrupt)?;
     }
+    let (mut comment, mut column_comments) = (None, vec![None; columns.len()]);
+    if version >= 4 {
+        read_comments(&mut r, &corrupt, |kind, i, text| {
+            let slot = match kind {
+                ON_SELF if i == 0 && !materialized => &mut comment,
+                ON_COLUMN if !materialized => column_comments.get_mut(i)?,
+                ON_TRIGGER => &mut triggers.get_mut(i)?.comment,
+                _ => return None,
+            };
+            Some(std::mem::replace(slot, text))
+        })?;
+    }
     if !r.0.is_empty() || columns.is_empty() || materialized && !triggers.is_empty() {
         return Err(corrupt());
     }
-    View::new(schema.to_string(), name.to_string(), text, columns, deps, check, materialized).map(|v| v.with_triggers(triggers)).ok_or_else(corrupt)
+    let v = View::new(schema.to_string(), name.to_string(), text, columns, deps, check, materialized).ok_or_else(corrupt)?;
+    Ok(View { triggers, comment, column_comments, ..v })
 }
 
 pub fn load_view<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<Option<View>> {
@@ -2455,6 +2620,7 @@ fn encode_function(f: &Function) -> Vec<u8> {
         }
     }
     put_str(&mut out, &f.body);
+    put_comment(&mut out, &f.comment);
     out
 }
 
@@ -2512,6 +2678,7 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
         params.push(Param::new(name, ty, mode, default).map_err(malformed)?);
     }
     let body = r.string()?;
+    let comment = if version >= 3 { read_comment(&mut r)? } else { None };
     let outputs: Vec<&Param> = params.iter().filter(|p| p.mode.is_output()).collect();
     let fits = match returns {
         ReturnType::Record => (outputs.len() > 1) != row_of.is_some(),
@@ -2523,7 +2690,8 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
         return Err(corrupt());
     }
     let head = Header { schema: schema.to_string(), name: owner, params, returns, set: flags & RETURNS_SET != 0, row_of };
-    let f = Function::new(head, volatility, flags & 1 != 0, language, body).map_err(malformed)?;
+    let mut f = Function::new(head, volatility, flags & 1 != 0, language, body).map_err(malformed)?;
+    f.comment = comment;
     if function_key(&f) != key {
         return Err(corrupt());
     }
@@ -2604,6 +2772,7 @@ fn encode_enum(def: &EnumDef) -> Vec<u8> {
         out.extend_from_slice(&l.sort_order.to_le_bytes());
         put_str(&mut out, &l.label);
     }
+    put_comment(&mut out, &def.comment);
     out
 }
 
@@ -2612,7 +2781,7 @@ fn decode_enum(schema: &str, name: &str, data: &[u8]) -> Result<EnumDef> {
     let mut r = Reader(data);
     let version = r.u8()?;
     let kind = r.u8()?;
-    if version != ENUM_VERSION || kind != TYPE_KIND_ENUM {
+    if !(1..=ENUM_VERSION).contains(&version) || kind != TYPE_KIND_ENUM {
         return Err(corrupt());
     }
     let id = u32::from_le_bytes(r.array()?);
@@ -2631,9 +2800,10 @@ fn decode_enum(schema: &str, name: &str, data: &[u8]) -> Result<EnumDef> {
         let label = r.string()?;
         labels.push(Arc::new(EnumLabel { type_id: id, label_id, sort_order, label }));
     }
+    let comment = if version >= 2 { read_comment(&mut r)? } else { None };
     r.finish()?;
     labels.sort_by(|a, b| a.sort_order.total_cmp(&b.sort_order));
-    Ok(EnumDef { id, schema: schema.to_string(), name: name.to_string(), next_label_id, labels })
+    Ok(EnumDef { id, schema: schema.to_string(), name: name.to_string(), next_label_id, labels, comment })
 }
 
 pub fn alloc_type_id<P: PageWrite>(pager: &mut P, objects: &Objects) -> Result<u32> {
@@ -2704,6 +2874,8 @@ fn encode_domain(def: &DomainDef) -> Vec<u8> {
         put_str(&mut out, &chk.name);
         put_str(&mut out, &chk.expr);
     }
+    let checks = def.checks.iter().enumerate().map(|(i, c)| (ON_CHECK, i, &c.comment));
+    put_comments(&mut out, std::iter::once((ON_SELF, 0, &def.comment)).chain(checks));
     out
 }
 
@@ -2712,7 +2884,7 @@ fn decode_domain_raw(schema: &str, name: &str, data: &[u8]) -> Result<DomainDef>
     let mut r = Reader(data);
     let version = r.u8()?;
     let kind = r.u8()?;
-    if version != DOMAIN_VERSION || kind != TYPE_KIND_DOMAIN {
+    if !(1..=DOMAIN_VERSION).contains(&version) || kind != TYPE_KIND_DOMAIN {
         return Err(corrupt());
     }
     let id = u32::from_le_bytes(r.array()?);
@@ -2740,7 +2912,18 @@ fn decode_domain_raw(schema: &str, name: &str, data: &[u8]) -> Result<DomainDef>
         }
         let cname = r.string()?;
         let expr = r.string()?;
-        checks.push(DomainCheck { name: cname, expr, validated: cf & DOMAIN_CHECK_NOT_VALID == 0 });
+        checks.push(DomainCheck { name: cname, expr, validated: cf & DOMAIN_CHECK_NOT_VALID == 0, comment: None });
+    }
+    let mut comment = None;
+    if version >= 2 {
+        read_comments(&mut r, &corrupt, |kind, i, text| {
+            let slot = match kind {
+                ON_SELF if i == 0 => &mut comment,
+                ON_CHECK => &mut checks.get_mut(i)?.comment,
+                _ => return None,
+            };
+            Some(std::mem::replace(slot, text))
+        })?;
     }
     r.finish()?;
     Ok(DomainDef {
@@ -2755,6 +2938,7 @@ fn decode_domain_raw(schema: &str, name: &str, data: &[u8]) -> Result<DomainDef>
         not_null,
         default,
         checks,
+        comment,
     })
 }
 
@@ -2966,7 +3150,7 @@ pub fn load_all_types(pager: &mut dyn PageRead) -> Result<(Vec<EnumDef>, Vec<Dom
 pub struct Objects {
     known: RwLock<Known>,
     /// Stan sekwencji wg numeru – niezależny od wersji schematu i rollbacków.
-    sequences: Mutex<HashMap<u32, Arc<Sequence>>>,
+    sequences: Mutex<HashMap<u32, Arc<Mutex<SequenceState>>>>,
     next_id: AtomicU32,
     /// Wersja schematu, dla której na pewno nie ma funkcji ani widoków zapisujących (`u64::MAX` = nieznane albo są).
     no_writing_version: AtomicU64,
@@ -3368,8 +3552,10 @@ impl Objects {
         if !private && let Some(s) = self.known(version, |k| k.sequences.get(&key).cloned()) {
             return Ok(Some(s));
         }
-        let Some(loaded) = load_sequence(p, schema, name)? else { return Ok(None) };
-        let s = lock(&self.sequences).entry(loaded.id).or_insert_with(|| Arc::new(loaded)).clone();
+        let Some(mut s) = load_sequence(p, schema, name)? else { return Ok(None) };
+        // wspólny jest tylko stan: schemat i komentarz mogły się zmienić, a numer został
+        s.state = lock(&self.sequences).entry(s.id).or_insert(s.state).clone();
+        let s = Arc::new(s);
         if !private {
             self.remember(version, |k| drop(k.sequences.insert(key, s.clone())));
         }

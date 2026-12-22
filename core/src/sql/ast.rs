@@ -128,6 +128,25 @@ pub enum SchemaObjKind {
     Domain,
 }
 
+/// Obiekt w `COMMENT ON`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommentOn {
+    Table(ObjectName),
+    View(ObjectName),
+    MatView(ObjectName),
+    Index(ObjectName),
+    Sequence(ObjectName),
+    Column(ObjectName, Name),
+    Constraint(Name, ObjectName),
+    DomainConstraint(Name, ObjectName),
+    Trigger(Name, ObjectName),
+    Schema(Name),
+    Type(ObjectName),
+    Domain(ObjectName),
+    Collation(ObjectName),
+    Routine(FunctionRef, RoutineKind),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     /// `nazwa => wartość` w wywołaniu funkcji użytkownika (wbudowanym układa argumenty od razu parser, `named.rs`).
@@ -317,6 +336,8 @@ pub enum Statement {
     DropSchema { names: Vec<Name>, if_exists: bool, cascade: bool },
     AlterSchemaRename { name: Name, new_name: Name },
     SetSchema { kind: SchemaObjKind, name: ObjectName, args: Option<Vec<TypeName>>, if_exists: bool, schema: Name },
+    /// `COMMENT ON ... IS`: `None` (także pusty tekst) usuwa komentarz.
+    Comment { on: CommentOn, text: Option<String> },
     CreateType { name: ObjectName, labels: Vec<String> },
     AlterType { name: ObjectName, action: AlterTypeAction },
     DropType { names: Vec<ObjectName>, if_exists: bool, cascade: bool },

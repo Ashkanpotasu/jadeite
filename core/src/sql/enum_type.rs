@@ -41,6 +41,7 @@ pub struct EnumDef {
     pub name: String,
     pub next_label_id: u32,
     pub labels: Vec<Arc<EnumLabel>>,
+    pub comment: catalog::Comment,
 }
 
 impl EnumDef {

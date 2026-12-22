@@ -383,7 +383,10 @@ pub fn create_view(
         }
     }
     let view = View::new(schema, rel.clone(), text, columns, deps, check, false).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
-    let view = view.with_triggers(old.map_or_else(Vec::new, |o| o.triggers));
+    let view = match &old {
+        Some(old) => view.replacing(old),
+        None => view,
+    };
     if check.is_some() {
         // jak w PostgreSQL sprawdzany jest tylko ten poziom (widok pod spodem – dopiero przy zapisie)
         let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path());
@@ -576,7 +579,7 @@ pub fn before_rename(w: &mut WriteView, env: Env, schema: &str, relation: &str, 
         }
         let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), deps, v.check, v.materialized)
             .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
-        catalog::save_view(w, &view.with_triggers(v.triggers.clone()))?;
+        catalog::save_view(w, &view.replacing(v))?;
     }
     if column.is_none() {
         routine::before_relation_rename(w, schema, relation, new)?;
@@ -607,7 +610,7 @@ pub fn before_set_schema(w: &mut WriteView, env: Env, old_schema: &str, relation
         }
         let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), deps, v.check, v.materialized)
             .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
-        catalog::save_view(w, &view.with_triggers(v.triggers.clone()))?;
+        catalog::save_view(w, &view.replacing(v))?;
     }
     routine::before_relation_set_schema(w, old_schema, relation, new_schema)?;
     Ok(())
@@ -661,7 +664,7 @@ pub fn before_schema_rename(w: &mut WriteView, env: Env, old_schema: &str, new_s
         }
         let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), deps, v.check, v.materialized)
             .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
-        catalog::save_view(w, &view.with_triggers(v.triggers.clone()))?;
+        catalog::save_view(w, &view.replacing(v))?;
     }
     Ok(())
 }
@@ -689,7 +692,7 @@ pub fn before_function_set_schema(w: &mut WriteView, env: Env, old_schema: &str,
         let text = apply(&v.text, edits)?;
         let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), v.deps.clone(), v.check, v.materialized)
             .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
-        catalog::save_view(w, &view.with_triggers(v.triggers.clone()))?;
+        catalog::save_view(w, &view.replacing(v))?;
     }
     Ok(())
 }
@@ -726,7 +729,7 @@ fn rewrite_type_refs(w: &mut WriteView, env: Env, old_schema: &str, old_name: &s
         let text = apply(&v.text, edits)?;
         let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), v.deps.clone(), v.check, v.materialized)
             .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
-        catalog::save_view(w, &view.with_triggers(v.triggers.clone()))?;
+        catalog::save_view(w, &view.replacing(v))?;
     }
     Ok(())
 }
@@ -754,7 +757,7 @@ pub fn before_collation_set_schema(w: &mut WriteView, env: Env, old_schema: &str
         let text = apply(&v.text, edits)?;
         let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), v.deps.clone(), v.check, v.materialized)
             .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
-        catalog::save_view(w, &view.with_triggers(v.triggers.clone()))?;
+        catalog::save_view(w, &view.replacing(v))?;
     }
     Ok(())
 }
@@ -848,9 +851,9 @@ pub fn alter_view(
             before_rename(w, env, &v.schema, &v.name, None, &new.text)?;
             let v = catalog::load_view(&mut *w, &v.schema, &v.name)?.ok_or_else(|| sql_err("XX000", "view disappeared"))?;
             catalog::drop_view(w, &v.schema, &v.name)?;
-            let renamed = View::new(v.schema, new.text.clone(), v.text, v.columns, v.deps, v.check, v.materialized)
+            let renamed = View::new(v.schema.clone(), new.text.clone(), v.text.clone(), v.columns.clone(), v.deps.clone(), v.check, v.materialized)
                 .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
-            catalog::save_view(w, &renamed.with_triggers(v.triggers))
+            catalog::save_view(w, &renamed.replacing(&v))
         }
         Some(old) => {
             let Some(i) = v.columns.iter().position(|c| c.name == old.text) else {
@@ -863,18 +866,18 @@ pub fn alter_view(
             }
             before_rename(w, env, &v.schema, &v.name, Some(&old.text), &new.text)?;
             let v = catalog::load_view(&mut *w, &v.schema, &v.name)?.ok_or_else(|| sql_err("XX000", "view disappeared"))?;
-            let mut columns = v.columns;
+            let mut columns = v.columns.clone();
             columns[i].name = new.text.clone();
-            let renamed = View::new(v.schema, v.name, v.text, columns, v.deps, v.check, v.materialized)
+            let renamed = View::new(v.schema.clone(), v.name.clone(), v.text.clone(), columns, v.deps.clone(), v.check, v.materialized)
                 .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
-            catalog::save_view(w, &renamed.with_triggers(v.triggers))
+            catalog::save_view(w, &renamed.replacing(&v))
         }
     }
 }
 
 /// `"v" is not a table` (przy DROP z podpowiedzią, np. `Use DROP VIEW to remove a view.`).
 pub fn not_a(n: &Name, what: &str) -> Error {
-    sql_err_at("42809", format!("\"{}\" is not a {what}", n.text), n.pos)
+    sql_err_at("42809", format!("\"{}\" is not {} {what}", n.text, if what == "index" { "an" } else { "a" }), n.pos)
 }
 
 /// Sprawdza zapisane widoki (dla `check_database`): tekst, zależności od istniejących relacji i kolumn.

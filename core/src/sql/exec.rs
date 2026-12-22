@@ -884,6 +884,7 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::DropSchema { names, if_exists, cascade } => ddl::drop_schema(w, env, names, *if_exists, *cascade)?,
         Statement::AlterSchemaRename { name, new_name } => ddl::alter_schema_rename(w, env, name, new_name)?,
         Statement::SetSchema { kind, name, args, if_exists, schema } => ddl::set_schema(w, env, *kind, name, args.as_deref(), *if_exists, schema)?,
+        Statement::Comment { on, text } => super::comment::set(w, env, on, text.as_deref())?,
         Statement::CreateType { name, labels } => ddl::create_type(w, env, name, labels)?,
         Statement::AlterType { name, action } => ddl::alter_type(w, env, name, action)?,
         Statement::DropType { names, if_exists, cascade } => ddl::drop_type(w, env, names, *if_exists, *cascade)?,

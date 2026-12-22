@@ -179,7 +179,8 @@ class LiquibaseTest {
         run(url, "generateChangelog", Map.of("changelogFile", described.toString()));
         String xml = Files.readString(described);
         for (String part : List.of("autoIncrement=\"true\"", "sequenceName=\"ticket_seq\"", "indexName=\"address_city_idx\"",
-                "constraintName=\"address_person_fk\"", "name=\"money\" type=\"numeric\"", "type=\"numeric(5, 2)\"", "viewName=\"city_list\"", "constraintName=\"address_person_city_uk\"")) {
+                "constraintName=\"address_person_fk\"", "name=\"money\" type=\"numeric\"", "type=\"numeric(5, 2)\"", "viewName=\"city_list\"", "constraintName=\"address_person_city_uk\"",
+                "remarks=\"Osoby\"", "remarks=\"Życiorys\"")) {
             assertTrue(xml.contains(part), part + " w " + xml);
         }
         // i znowu do przodu
@@ -200,6 +201,19 @@ class LiquibaseTest {
         assertEquals(List.of("Ala"), column(url, "SELECT full_name FROM person"));
     }
 
+    /** Niepuste komentarze z wyniku {@code DatabaseMetaData}: nazwa → {@code REMARKS}. */
+    private static Map<String, String> remarks(ResultSet result, String name) throws SQLException {
+        Map<String, String> out = new java.util.HashMap<>();
+        try (ResultSet rs = result) {
+            while (rs.next()) {
+                if (rs.getString("REMARKS") != null) {
+                    out.put(rs.getString(name), rs.getString("REMARKS"));
+                }
+            }
+        }
+        return out;
+    }
+
     @Test
     void customSchemaUpdateAndDropAll() throws Exception {
         String url = "jdbc:jadeite:" + dir.resolve("lb-schema.jdt");
@@ -212,6 +226,11 @@ class LiquibaseTest {
         assertEquals(List.of("alpha"), column(url, "SELECT label FROM custom_app.widget_v"));
         assertEquals(List.of("extra", "id", "label"),
                 column(url, "SELECT column_name FROM information_schema.columns WHERE table_schema = 'custom_app' AND table_name = 'widget' ORDER BY 1"));
+        try (Connection c = DriverManager.getConnection(url)) {
+            assertEquals(Map.of("widget", "Widżety"), remarks(c.getMetaData().getTables(null, "custom_app", "widget", null), "TABLE_NAME"));
+            assertEquals(Map.of("label", "Etykieta", "extra", "dodana 'później'"),
+                    remarks(c.getMetaData().getColumns(null, "custom_app", "widget", null), "COLUMN_NAME"));
+        }
         assertEquals(List.of("7"), column(url, "SELECT id FROM public.untouched"));
         assertEquals(List.of(), column(url, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'widget'"));
 

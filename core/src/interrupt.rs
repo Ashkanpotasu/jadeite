@@ -160,7 +160,7 @@ mod tests {
 
     const TABLES: [&str; 9] = ["t", "c", "v", "m", "q", "inv", "numbers", "tr", "gen"];
 
-    /// Cała treść bazy: wiersze tabel i lista indeksów.
+    /// Cała treść bazy: wiersze tabel, komentarze i lista indeksów.
     fn content(db: &Db) -> String {
         let mut out = String::new();
         for table in TABLES {
@@ -168,6 +168,8 @@ mod tests {
             let rows = db.query(&format!("SELECT * FROM {table} ORDER BY id"), &[]).unwrap();
             out += &rows.map(|r| format!("{:?}\n", r.unwrap().values())).collect::<String>();
         }
+        let comments = crate::catalog_scope(|| db.query("SELECT * FROM information_schema.comments ORDER BY 1, 2, 3, 4", &[])).unwrap();
+        out += &comments.map(|r| format!("{:?}\n", r.unwrap().values())).collect::<String>();
         out + &format!("{:?}", db.indexes().unwrap())
     }
 
@@ -240,6 +242,7 @@ mod tests {
             "UPDATE gen SET a = a * 2 WHERE id % 3 = 0",
             "ALTER TABLE gen ADD COLUMN c TEXT GENERATED ALWAYS AS ('v' || a) STORED",
             "ALTER TABLE gen ALTER COLUMN c SET EXPRESSION AS ('w' || a)",
+            "DO 'BEGIN FOR i IN 1..3 LOOP COMMENT ON TABLE gen IS ''rows''; COMMENT ON COLUMN gen.a IS ''source''; COMMENT ON INDEX gen_b IS ''lookup''; END LOOP; END'",
             "DROP FUNCTION tens CASCADE",
             "CALL churn(30000)",
             "DO 'BEGIN CALL churn(40000); EXECUTE ''CREATE TABLE made (id INT PRIMARY KEY)''; INSERT INTO made SELECT id FROM c; DROP TABLE made; UPDATE t SET s = ''do'' WHERE id > 40000; END'",

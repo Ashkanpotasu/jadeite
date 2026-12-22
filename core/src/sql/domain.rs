@@ -30,6 +30,7 @@ pub struct DomainCheck {
     /// `false` dla ograniczeń dodanych z `NOT VALID` (sprawdzane przy nowych zapisach i rzutowaniach,
     /// dopóki `VALIDATE CONSTRAINT` ich nie zatwierdzi).
     pub validated: bool,
+    pub comment: catalog::Comment,
 }
 
 /// Definicja domeny w katalogu.
@@ -48,6 +49,7 @@ pub struct DomainDef {
     pub not_null: bool,
     pub default: Option<String>,
     pub checks: Vec<DomainCheck>,
+    pub comment: catalog::Comment,
 }
 
 impl DomainDef {

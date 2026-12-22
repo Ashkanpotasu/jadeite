@@ -12,6 +12,7 @@ import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.Id;
 import jakarta.persistence.JoinColumn;
 import jakarta.persistence.Lob;
+import org.hibernate.annotations.Comment;
 import org.hibernate.annotations.GeneratedColumn;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
@@ -27,6 +28,8 @@ import java.util.Set;
 
 /** Encja z typami i konstrukcjami, których nie ma w {@link Book}. */
 @Entity
+@Comment("Wydarzenia")
+@SuppressWarnings("deprecation") // następcy (comment w JPA 3.2) nie ma w Spring Boot 3
 public class Event {
     public enum Kind { MEETING, CONCERT, LECTURE }
     public enum Status { DRAFT, PUBLISHED, CANCELLED }
@@ -52,6 +55,7 @@ public class Event {
 
     @JdbcTypeCode(SqlTypes.INTERVAL_SECOND) // kolumna interval second(6), jak w PostgreSQLDialect
     public Duration intermission;
+    @Comment("Ocena; od 0 do 10")
     public double rating;
     public Float weight;
     public Short seats;

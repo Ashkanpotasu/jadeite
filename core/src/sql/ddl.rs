@@ -235,7 +235,11 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
     let new_s = &new.text;
     // Najpierw przepisz teksty i zależności widoków (gdy obiekty wciąż leżą pod starą nazwą schematu)
     view::before_schema_rename(w, env, old_s, new_s)?;
+    let comment = catalog::schema_comment(&mut *w, old_s)?;
     catalog::create_schema(w, new_s)?;
+    if comment.is_some() {
+        catalog::comment_schema(w, new_s, &comment)?;
+    }
     // Przenieś sekwencje
     for seq in catalog::load_sequences_in(&mut *w, old_s)? {
         catalog::move_sequence(w, &seq, new_s)?;
@@ -819,6 +823,7 @@ fn new_column(w: &mut WriteView, env: Env, schema: &str, table: &str, col: &Colu
         collation_name,
         collation,
         enum_def,
+        comment: None,
     })
 }
 
@@ -948,7 +953,7 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
             _ => t.name.clone(),
         };
         let name = constraint_name(t, name.as_ref(), &reserved, &base, "check")?;
-        let check = Check { name, expr: expr.clone(), text: text.clone() };
+        let check = Check { name, expr: expr.clone(), text: text.clone(), comment: None };
         let one = Checks::new(vec![bound]);
         scan_rows(w, t, |w, _, row| match one.violated(w, env, &row)? {
             Some(_) => Err(check_violated(t, &check)),
@@ -1054,6 +1059,7 @@ fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Nam
         on_delete: r.on_delete,
         on_update: r.on_update,
         defer: r.defer,
+        comment: None,
     };
     scan_rows(w, t, |w, _, row| match key_of(&row, &f.columns) {
         Some(key) if !parent_exists(w, &parent, &f, &key)? => Err(missing_parent(t, &f, &key)),
@@ -1239,7 +1245,7 @@ pub(super) fn alter_matview(w: &mut WriteView, env: Env, t: &mut Table, action: 
     catalog::save_view(w, &renamed)
 }
 
-fn column(t: &Table, n: &Name) -> Result<usize> {
+pub(super) fn column(t: &Table, n: &Name) -> Result<usize> {
     t.column(&n.text).ok_or_else(|| {
         sql_err_at("42703", format!("column \"{}\" of relation \"{}\" does not exist", n.text, t.name), n.pos)
     })
@@ -1291,8 +1297,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             new.foreign.retain(|f| f.name != name.text);
             new.indexes.retain(|ix| ix.name != name.text);
             if t.pk_name == name.text {
-                new.primary_key.clear();
-                new.pk_name.clear();
+                new.clear_primary_key();
             }
             release_referrers(w, env, &mut new, *cascade, &format!("constraint {}", name.text))?;
             if new.primary_key != t.primary_key {
@@ -1614,8 +1619,7 @@ pub(super) fn drop_column(w: &mut WriteView, env: Env, t: &mut Table, mut c: usi
     new.indexes.iter_mut().for_each(|ix| ix.renumber(|x| if x > c { x - 1 } else { x }));
     if new.primary_key.contains(&c) {
         catalog::unregister_index(w, &t.schema, &new.pk_name)?;
-        new.primary_key.clear();
-        new.pk_name.clear();
+        new.clear_primary_key();
     }
     let dep_triggers: Vec<String> = new
         .triggers
@@ -1854,7 +1858,7 @@ fn build_index(w: &mut WriteView, env: Env, t: &mut Table, mut ix: Index) -> Res
 }
 
 /// Znajduje właściciela indeksu `(schema, table)` według `ObjectName` i `search_path`.
-fn resolve_index_owner(w: &mut WriteView, env: Env, name: &ObjectName) -> Result<Option<(String, String)>> {
+pub(super) fn resolve_index_owner(w: &mut WriteView, env: Env, name: &ObjectName) -> Result<Option<(String, String)>> {
     match temp::real(name.schema_str(), env.search_path()) {
         Some("pg_catalog") | Some("information_schema") => Ok(None),
         Some(s) => {
@@ -2532,14 +2536,14 @@ pub fn create_collation(w: &mut WriteView, env: Env, name: &ObjectName, if_not_e
         if resolved.schema != "pg_catalog"
             && let Some(existing) = catalog::load_collation(&mut *w, &resolved.schema, &resolved.name)?
         {
-            CollationDef { schema: schema.clone(), name: coll_name.clone(), ..existing }
+            CollationDef { schema: schema.clone(), name: coll_name.clone(), comment: None, ..existing }
         } else if resolved.name == "unicode" {
-            CollationDef { schema: schema.clone(), name: coll_name.clone(), provider: Provider::Icu, locale: "und".into(), deterministic: true }
+            CollationDef { schema: schema.clone(), name: coll_name.clone(), provider: Provider::Icu, locale: "und".into(), deterministic: true, comment: None }
         } else if collation::is_builtin_bytewise(&resolved.name) {
             let locale = if resolved.name == "default" { "C.UTF-8".into() } else { resolved.name.clone() };
-            CollationDef { schema: schema.clone(), name: coll_name.clone(), provider: Provider::Builtin, locale, deterministic: true }
+            CollationDef { schema: schema.clone(), name: coll_name.clone(), provider: Provider::Builtin, locale, deterministic: true, comment: None }
         } else if let Some(tag) = resolved.name.strip_suffix("-x-icu") {
-            CollationDef { schema: schema.clone(), name: coll_name.clone(), provider: Provider::Icu, locale: tag.into(), deterministic: true }
+            CollationDef { schema: schema.clone(), name: coll_name.clone(), provider: Provider::Icu, locale: tag.into(), deterministic: true, comment: None }
         } else {
             return Err(collation::unknown(&src.name));
         }
@@ -2633,7 +2637,7 @@ pub fn create_collation(w: &mut WriteView, env: Env, name: &ObjectName, if_not_e
                 return Err(sql_err_at("22023", format!("invalid locale name \"{loc}\" for builtin collation"), name.pos()));
             }
         }
-        CollationDef { schema, name: coll_name.clone(), provider, locale: loc, deterministic }
+        CollationDef { schema, name: coll_name.clone(), provider, locale: loc, deterministic, comment: None }
     };
     def.compile()?;
     catalog::save_collation(w, &def)
@@ -2848,7 +2852,7 @@ fn select_uses_collation(s: &Select, schema: &str, name: &str) -> bool {
 
 const MAX_ENUM_LABEL_BYTES: usize = 63;
 
-fn refresh_types(w: &mut WriteView, env: Env) -> Result<()> {
+pub(super) fn refresh_types(w: &mut WriteView, env: Env) -> Result<()> {
     let emap = env.shared.objects.enum_map(&mut *w, true)?;
     let dmap = env.shared.objects.domain_map(&mut *w, true)?;
     enum_type::replace(emap);
@@ -2912,7 +2916,7 @@ pub fn create_type(w: &mut WriteView, env: Env, name: &ObjectName, labels: &[Str
             Arc::new(EnumLabel { type_id: id, label_id, sort_order: (i + 1) as f32, label: l.clone() })
         })
         .collect();
-    let def = EnumDef { id, schema, name: name.name.text.clone(), next_label_id, labels: built };
+    let def = EnumDef { id, schema, name: name.name.text.clone(), next_label_id, labels: built, comment: None };
     catalog::save_enum(w, &def)?;
     refresh_enums(w, env)
 }
@@ -3085,6 +3089,7 @@ pub fn create_domain(
         not_null,
         default: default.map(|(_, s)| s.clone()),
         checks: Vec::new(),
+        comment: None,
     };
     let eff_coll = if def.collation_name.is_some() {
         def.collation.clone()
@@ -3117,7 +3122,7 @@ pub fn create_domain(
             }
         };
         domain::bind_check_expr(Some(&lookup), &def, eff_coll.clone(), expr_sql, zone::Literals::Stored)?;
-        def.checks.push(DomainCheck { name: cname, expr: expr_sql.clone(), validated: true });
+        def.checks.push(DomainCheck { name: cname, expr: expr_sql.clone(), validated: true, comment: None });
     }
     catalog::save_domain(w, &def)?;
     refresh_types(w, env)
@@ -3313,7 +3318,7 @@ pub fn alter_domain(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alt
                     .map_or(Collation::default(), |dm| domain::effective_collation(dm, def.id).2);
                 let lookup = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path());
                 domain::bind_check_expr(Some(&lookup), &def, eff_coll, expr_sql, zone::Literals::Stored)?;
-                let chk = DomainCheck { name: cname, expr: expr_sql.clone(), validated: !not_valid };
+                let chk = DomainCheck { name: cname, expr: expr_sql.clone(), validated: !not_valid, comment: None };
                 if !not_valid {
                     validate_domain_in_tables(w, env, &def, false, Some(&chk))?;
                 }

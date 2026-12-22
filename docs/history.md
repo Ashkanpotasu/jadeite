@@ -1295,3 +1295,13 @@ Współdzielony format pliku **26** (`core/tests/data/format25.jdt` i `format26.
 - **Błąd z 22a znaleziony przy okazji:** CHECK, DEFAULT, WHEN i domeny szukały funkcji i typów według `search_path` sesji, więc zapis do `app.t` z sesji z domyślną ścieżką dawał 42883. Teraz najpierw schemat obiektu i `public` (`expr::stored_path`).
 - **Testy:** `core/tests/generated_columns.rs` (w tym 1200 losowych zmian wszystkimi drogami), `corruption.rs`, `statements_are_atomic_at_every_check`, `DriverTest.generatedColumns`, `@GeneratedColumn` w `spring-test` (Hibernate 7 i 6.6, Flyway, Liquibase), sonda `generated.sql` (PG 19: 3 902/3 902, bez różnic za pierwszym razem).
 - **Pomiar (5 naprzemiennych przebiegów, baza w pamięci, tabela bez kolumn generowanych, mediany stara → nowa, tys./s):** INSERT 4529 → 4524, INSERT z DEFAULT 1082 → 1069, UPDATE po kluczu 1151 → 1137, INSERT ... SELECT 2980 → 3116 (szum).
+
+## 22e: komentarze (22 grudnia 2026)
+
+`COMMENT ON` dla tabel, kolumn, widoków, indeksów, sekwencji, ograniczeń (także domen), wyzwalaczy, funkcji, procedur, schematów, typów, domen i sortowań. Format 26 (jeszcze niewydany) i protokół 24 bez nowego numeru.
+
+- **Pomysł (inny niż `pg_description` w PostgreSQL):** komentarz leży w opisie swojego obiektu, a nie w osobnej tabeli. Zmiana nazwy, schematu i usunięcie obiektu działają wtedy bez dodatkowego kodu, a osieroconych komentarzy być nie może.
+- **Odczyt:** ukryta tabela `information_schema.comments` widoczna tylko dla zapytań sterownika; `DatabaseMetaData` dołącza ją jako `REMARKS` (tabele, kolumny, funkcje, procedury, typy). `obj_description` nie ma, bo wymaga `pg_catalog` i typu `regclass`.
+- **Liquibase 5:** `setTableRemarks` działa tam tylko dla klasy `PostgresDatabase` (kolumny i widoki dla całej rodziny), a `createTable` pomijał `remarks` tabeli bez ostrzeżenia. Dodany `JadeiteTableRemarksGenerator`.
+- **Błąd z 22a znaleziony przy okazji:** pamięć schematu trzymała cały opis sekwencji pod jej numerem, więc po `SET SCHEMA` albo zmianie nazwy schematu `DROP SEQUENCE` i `DROP SCHEMA CASCADE` zostawiały sekwencję w pliku. Teraz wspólny jest tylko licznik (`moved_sequence_is_dropped_and_altered_where_it_is`).
+- **Testy:** `core/tests/comments.rs`, `corruption.rs`, `statements_are_atomic_at_every_check`, `DriverTest.comments`, `LiquibaseTest`, `FlywayTest`, `@Comment` w `spring-test` (Hibernate, Flyway i Liquibase dają to samo), sonda `comments.sql` (wynik PostgreSQL 19 policzy CI).

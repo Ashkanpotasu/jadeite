@@ -33,3 +33,6 @@ CREATE TABLE event_label (
     label    VARCHAR(255),
     UNIQUE (event_id, label)
 );
+
+COMMENT ON TABLE event IS 'Wydarzenia';
+COMMENT ON COLUMN event.rating IS 'Ocena; od 0 do 10';

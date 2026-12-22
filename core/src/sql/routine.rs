@@ -175,6 +175,7 @@ pub struct Function {
     pub strict: bool,
     pub language: Language,
     pub body: String,
+    pub comment: catalog::Comment,
     /// Czy treść funkcji zawiera bezpośrednie zmiany danych albo operacje na sekwencjach.
     pub direct_writes: bool,
     /// Nazwy innych funkcji wołanych w treści (wykrywanie pośrednich zapisów).
@@ -318,7 +319,7 @@ impl Function {
         let inputs = params.iter().filter(|p| p.mode.is_input()).map(|p| (p.name.clone(), p.ty)).collect();
         let vars = Vars { owner: name, list: inputs };
         let outs = Arc::new(outs);
-        Ok(Function { schema, vars, params, return_type, returns, set, row_of, outs, volatility, strict, language, body, direct_writes, calls, tables, code })
+        Ok(Function { schema, vars, params, return_type, returns, set, row_of, outs, volatility, strict, language, body, comment: None, direct_writes, calls, tables, code })
     }
 
     /// Czy wynik to wiersze (kilka kolumn albo wiele wierszy), a nie jedna wartość?
@@ -1565,6 +1566,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         Some(old) if captures => dependents(w, env, old)?,
         _ => Vec::new(),
     };
+    new.comment = old.as_ref().and_then(|o| o.comment.clone());
     // treść może wołać tę samą funkcję, więc najpierw zapis, potem sprawdzenie; błąd i tak cofa całą instrukcję
     catalog::save_function(w, &new)?;
     let _guard = Guard::new();
@@ -1760,37 +1762,40 @@ pub fn resolve_target(w: &mut WriteView, env: Env, target: &FunctionRef, kind: R
     Ok(f)
 }
 
-pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exists: bool, cascade: bool, kind: RoutineKind) -> Result<()> {
+/// Nie ma takiej funkcji albo procedury.
+pub fn missing(target: &FunctionRef, kind: RoutineKind) -> Error {
     let kind_name = match kind {
         RoutineKind::Function => "function",
         RoutineKind::Procedure => "procedure",
         RoutineKind::Any => "routine",
     };
+    let name = &target.name;
+    let msg = match &target.args {
+        Some(args) => {
+            let shown: Vec<String> = args
+                .iter()
+                .map(|t| match t {
+                    TypeName::Builtin(d) => enum_type::display_type_name(d.general()),
+                    TypeName::Custom { name, array } => {
+                        let base = catalog::display_object(name.schema_str().unwrap_or(catalog::DEFAULT_SCHEMA), &name.name.text);
+                        if *array { format!("{base}[]") } else { base }
+                    }
+                })
+                .collect();
+            format!("{kind_name} {}({}) does not exist", name.name.text, shown.join(", "))
+        }
+        None => format!("could not find a {kind_name} named \"{}\"", name.name.text),
+    };
+    sql_err_at("42883", msg, name.pos())
+}
+
+pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exists: bool, cascade: bool, kind: RoutineKind) -> Result<()> {
     for target in list {
-        let name = &target.name;
         let f = match resolve_target(w, env, target, kind) {
             Ok(Some(f)) => f,
             Ok(None) if if_exists => continue,
             Err(Error::Sql(e)) if e.code == "3F000" && if_exists => continue,
-            Ok(None) => {
-                let msg = match &target.args {
-                    Some(args) => {
-                        let shown: Vec<String> = args
-                            .iter()
-                            .map(|t| match t {
-                                TypeName::Builtin(d) => enum_type::display_type_name(d.general()),
-                                TypeName::Custom { name, array } => {
-                                    let base = catalog::display_object(name.schema_str().unwrap_or(catalog::DEFAULT_SCHEMA), &name.name.text);
-                                    if *array { format!("{base}[]") } else { base }
-                                }
-                            })
-                            .collect();
-                        format!("{kind_name} {}({}) does not exist", name.name.text, shown.join(", "))
-                    }
-                    None => format!("could not find a {kind_name} named \"{}\"", name.name.text),
-                };
-                return Err(sql_err_at("42883", msg, name.pos()));
-            }
+            Ok(None) => return Err(missing(target, kind)),
             Err(e) => return Err(e),
         };
         drop_dependents(w, env, &f, cascade)?;

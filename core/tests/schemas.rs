@@ -472,3 +472,29 @@ fn format25_file_opens() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
 }
+
+/// Sekwencja używana przed przeniesieniem: jej numer zostaje, a schemat się zmienia, także po rollbacku.
+#[test]
+fn moved_sequence_is_dropped_and_altered_where_it_is() {
+    let db = Db::memory().unwrap();
+    let run = |sql: &str| db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let one = |sql: &str| db.query(sql, &[]).unwrap().next().unwrap().unwrap()[0].to_string();
+    let left = "SELECT count(*) || COALESCE(min(sequence_schema), '') FROM information_schema.sequences";
+    run("CREATE SCHEMA s");
+    run("CREATE SEQUENCE seq");
+    assert_eq!(one("SELECT nextval('seq')"), "1");
+    let mut tx = db.begin().unwrap();
+    tx.execute("ALTER SEQUENCE seq SET SCHEMA s", &[]).unwrap();
+    assert_eq!(tx.query("SELECT nextval('s.seq')", &[]).unwrap().next().unwrap().unwrap()[0].to_string(), "2");
+    tx.rollback();
+    assert_eq!(one("SELECT nextval('seq')"), "3");
+    run("ALTER SEQUENCE seq SET SCHEMA s");
+    run("ALTER SEQUENCE s.seq INCREMENT 10");
+    assert_eq!((one(left), one("SELECT nextval('s.seq')")), ("1s".into(), "13".into()));
+    run("ALTER SCHEMA s RENAME TO z");
+    assert_eq!(one("SELECT nextval('z.seq')"), "23");
+    run("DROP SEQUENCE z.seq");
+    assert_eq!(one(left), "0");
+    run("DROP SCHEMA z");
+    db.check_integrity().unwrap();
+}

@@ -20,7 +20,8 @@ use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::interrupt;
 
 /// Wersja zapisu definicji w katalogu (klucz `[7] "public" 00 nazwa`).
-const COLLATION_VERSION: u8 = 1;
+/// Wersja 2 (22e) ma na końcu komentarz.
+const COLLATION_VERSION: u8 = 2;
 const MAX_CACHE: usize = 256;
 
 /// Dostawca reguł sortowania (jak `collprovider` w PostgreSQL).
@@ -52,6 +53,7 @@ pub struct CollationDef {
     pub provider: Provider,
     pub locale: String,
     pub deterministic: bool,
+    pub comment: super::catalog::Comment,
 }
 
 impl CollationDef {
@@ -61,13 +63,17 @@ impl CollationDef {
         out.extend(self.locale.as_bytes());
         // miejsce na przyszłe reguły własne (ICU tailoring)
         out.push(0);
+        let comment = self.comment.as_deref().unwrap_or_default();
+        super::codec::put_varint(&mut out, comment.len() as u64);
+        out.extend(comment.as_bytes());
         out
     }
 
     pub fn decode(schema: &str, name: &str, data: &[u8]) -> Result<Self> {
         let corrupt = || Error::Corruption(format!("malformed catalog entry of collation \"{name}\""));
         let mut r = Reader(data);
-        if r.u8().map_err(|_| corrupt())? != COLLATION_VERSION {
+        let version = r.u8().map_err(|_| corrupt())?;
+        if !(1..=COLLATION_VERSION).contains(&version) {
             return Err(corrupt());
         }
         let provider = Provider::from_code(r.u8().map_err(|_| corrupt())?).ok_or_else(corrupt)?;
@@ -77,8 +83,10 @@ impl CollationDef {
         }
         let locale = r.string().map_err(|_| corrupt())?;
         let _rules = r.string().map_err(|_| corrupt())?;
+        let comment = if version >= 2 { r.string().map_err(|_| corrupt())? } else { String::new() };
+        let comment = (!comment.is_empty()).then(|| comment.into());
         r.finish().map_err(|_| corrupt())?;
-        Ok(CollationDef { schema: schema.to_string(), name: name.to_string(), provider, locale, deterministic: flags & 1 != 0 })
+        Ok(CollationDef { schema: schema.to_string(), name: name.to_string(), provider, locale, deterministic: flags & 1 != 0, comment })
     }
 
     /// Zwraca skompilowane `NamedCollation` dla tej definicji.

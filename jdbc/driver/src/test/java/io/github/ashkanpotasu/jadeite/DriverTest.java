@@ -486,6 +486,35 @@ class DriverTest {
     }
 
     @Test
+    void comments() throws SQLException {
+        try (Connection c = open()) {
+            for (String sql : List.of(
+                    "CREATE SCHEMA other", "CREATE TABLE other.noted (id INT)", "COMMENT ON TABLE other.noted IS 'inny schemat'",
+                    "CREATE TABLE noted (id INT PRIMARY KEY, a TEXT)", "COMMENT ON TABLE noted IS 'tabela'", "COMMENT ON COLUMN noted.a IS 'kolumna'",
+                    "COMMENT ON INDEX noted_pkey IS 'indeks'", "CREATE VIEW noted_v AS SELECT a FROM noted", "COMMENT ON VIEW noted_v IS 'widok'",
+                    "COMMENT ON COLUMN noted_v.a IS 'kolumna widoku'", "CREATE MATERIALIZED VIEW noted_m AS SELECT a FROM noted",
+                    "COMMENT ON MATERIALIZED VIEW noted_m IS 'zmaterializowany'", "CREATE TYPE noted_e AS ENUM ('x')", "COMMENT ON TYPE noted_e IS 'enum'",
+                    "CREATE DOMAIN noted_d AS INT", "COMMENT ON DOMAIN noted_d IS 'domena'",
+                    "CREATE FUNCTION noted_f(INT) RETURNS INT LANGUAGE sql AS 'SELECT $1'", "CREATE FUNCTION noted_f(TEXT) RETURNS TEXT LANGUAGE sql AS 'SELECT $1'",
+                    "COMMENT ON FUNCTION noted_f(TEXT) IS 'funkcja'", "CREATE PROCEDURE noted_p() LANGUAGE sql AS 'DELETE FROM noted'",
+                    "COMMENT ON PROCEDURE noted_p IS 'procedura'", "CREATE TEMP TABLE noted_t (id INT)", "COMMENT ON TABLE noted_t IS 'tymczasowa'")) {
+                exec(c, sql);
+            }
+            DatabaseMetaData m = c.getMetaData();
+            assertEquals(List.of("noted_m|zmaterializowany", "noted|inny schemat", "noted|tabela", "noted_t|tymczasowa", "noted_v|widok"),
+                    rows(m.getTables(null, null, "noted%", null), "TABLE_NAME", "REMARKS"));
+            assertEquals(List.of("id|null", "a|kolumna"), rows(m.getColumns(null, "public", "noted", null), "COLUMN_NAME", "REMARKS"));
+            assertEquals(List.of("a|kolumna widoku"), rows(m.getColumns(null, null, "noted_v", null), "COLUMN_NAME", "REMARKS"));
+            assertEquals(List.of("noted_f(integer)|null", "noted_f(text)|funkcja"),
+                    rows(m.getFunctions(null, null, "noted%"), "SPECIFIC_NAME", "REMARKS"));
+            assertEquals(List.of("noted_p|procedura"), rows(m.getProcedures(null, null, "noted%"), "PROCEDURE_NAME", "REMARKS"));
+            assertEquals(List.of("noted_e|enum", "noted_d|domena"), rows(m.getUDTs(null, null, "noted%", null), "TYPE_NAME", "REMARKS").stream().sorted((x, y) -> y.compareTo(x)).toList());
+            exec(c, "DROP TABLE noted CASCADE");
+            exec(c, "DROP SCHEMA other CASCADE");
+        }
+    }
+
+    @Test
     void generatedColumns() throws SQLException {
         try (Connection c = open()) {
             exec(c, "CREATE TABLE gen (id INT PRIMARY KEY, a INT, b INT GENERATED ALWAYS AS (a * 2) STORED)");

@@ -61,6 +61,16 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
         return "CASE WHEN " + udt + " IN ('int2', 'int4', 'int8', 'float4', 'float8', 'numeric') THEN 10 END";
     }
 
+    /**
+     * Komentarze ({@code COMMENT ON}) jako tabela {@code k}. {@code information_schema.comments} widzą tylko zapytania sterownika.
+     *
+     * @param part nazwa kolumny albo {@code null}, gdy chodzi o cały obiekt
+     */
+    private static String comments(String kind, String schema, String object, String part) {
+        return " LEFT JOIN information_schema.comments k ON k.object_kind = '" + kind + "' AND k.object_schema = " + schema
+                + " AND k.object_name = " + object + (part == null ? "" : " AND k.part_name = " + part);
+    }
+
     /** Część wspólna wyniku: od {@code FROM} kolumny {@code c} z {@code information_schema.columns}. */
     private static final String COLUMNS = "SELECT NULL::text AS \"TABLE_CAT\", c.table_schema AS \"TABLE_SCHEM\","
             + " c.table_name AS \"TABLE_NAME\", c.column_name AS \"COLUMN_NAME\","
@@ -69,14 +79,14 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             + " NULL::integer AS \"BUFFER_LENGTH\","
             + " " + decimalDigits("c.udt_name", "c.numeric_scale", "c.datetime_precision") + " AS \"DECIMAL_DIGITS\","
             + " " + radix("c.udt_name") + " AS \"NUM_PREC_RADIX\","
-            + " CASE c.is_nullable WHEN 'YES' THEN 1 ELSE 0 END AS \"NULLABLE\", NULL::text AS \"REMARKS\","
+            + " CASE c.is_nullable WHEN 'YES' THEN 1 ELSE 0 END AS \"NULLABLE\", k.comment AS \"REMARKS\","
             + " c.column_default AS \"COLUMN_DEF\", NULL::integer AS \"SQL_DATA_TYPE\", NULL::integer AS \"SQL_DATETIME_SUB\","
             + " c.character_octet_length AS \"CHAR_OCTET_LENGTH\", c.ordinal_position AS \"ORDINAL_POSITION\","
             + " c.is_nullable AS \"IS_NULLABLE\", NULL::text AS \"SCOPE_CATALOG\", NULL::text AS \"SCOPE_SCHEMA\","
             + " NULL::text AS \"SCOPE_TABLE\", CASE WHEN c.domain_name IS NOT NULL THEN (" + jdbcType("c.udt_name", "c.data_type") + ")::smallint END AS \"SOURCE_DATA_TYPE\","
             + " CASE WHEN c.is_identity = 'YES' OR c.column_default LIKE 'nextval(%' THEN 'YES' ELSE 'NO' END AS \"IS_AUTOINCREMENT\","
             + " CASE c.is_generated WHEN 'ALWAYS' THEN 'YES' ELSE 'NO' END AS \"IS_GENERATEDCOLUMN\""
-            + " FROM information_schema.columns c WHERE true";
+            + " FROM information_schema.columns c" + comments("COLUMN", "c.table_schema", "c.table_name", "c.column_name") + " WHERE true";
 
     /** Klucze obce: {@code rc} = ograniczenie, {@code fk} = kolumny wskazujące, {@code pk} = wskazywane. */
     private static final String KEYS = "SELECT NULL::text AS \"PKTABLE_CAT\", pk.table_schema AS \"PKTABLE_SCHEM\","
@@ -194,10 +204,11 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             }
         }
         Query q = new Query("SELECT NULL::text AS \"TABLE_CAT\", table_schema AS \"TABLE_SCHEM\", table_name AS \"TABLE_NAME\","
-                + " CASE table_type WHEN 'BASE TABLE' THEN 'TABLE' ELSE table_type END AS \"TABLE_TYPE\", NULL::text AS \"REMARKS\","
+                + " CASE table_type WHEN 'BASE TABLE' THEN 'TABLE' ELSE table_type END AS \"TABLE_TYPE\", k.comment AS \"REMARKS\","
                 + " NULL::text AS \"TYPE_CAT\", NULL::text AS \"TYPE_SCHEM\", NULL::text AS \"TYPE_NAME\","
                 + " NULL::text AS \"SELF_REFERENCING_COL_NAME\", NULL::text AS \"REF_GENERATION\""
-                + " FROM information_schema.tables WHERE table_type IN " + kinds);
+                + " FROM information_schema.tables" + comments("RELATION", "table_schema", "table_name", null)
+                + " WHERE table_type IN " + kinds);
         if (!catalogMatches(catalog)) {
             q.and("false");
         }
@@ -407,12 +418,13 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
     public ResultSet getProcedures(String catalog, String schemaPattern, String procedureNamePattern) throws SQLException {
         Query q = new Query("SELECT NULL::text AS \"PROCEDURE_CAT\", r.routine_schema AS \"PROCEDURE_SCHEM\","
                 + " r.routine_name AS \"PROCEDURE_NAME\", NULL::text AS \"R1\", NULL::text AS \"R2\", NULL::text AS \"R3\","
-                + " NULL::text AS \"REMARKS\","
+                + " k.comment AS \"REMARKS\","
                 + " CASE WHEN EXISTS (SELECT 1 FROM information_schema.parameters p WHERE p.specific_name = r.specific_name"
                 + "   AND p.specific_schema = r.specific_schema"
                 + "   AND p.parameter_mode IN ('OUT', 'INOUT')) THEN " + procedureReturnsResult + " ELSE " + procedureNoResult
                 + " END::smallint AS \"PROCEDURE_TYPE\", r.specific_name AS \"SPECIFIC_NAME\""
-                + " FROM information_schema.routines r WHERE r.routine_type = 'PROCEDURE'");
+                + " FROM information_schema.routines r" + comments("ROUTINE", "r.routine_schema", "r.specific_name", null)
+                + " WHERE r.routine_type = 'PROCEDURE'");
         if (!catalogMatches(catalog)) {
             q.and("false");
         }
@@ -449,13 +461,14 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
     @Override
     public ResultSet getFunctions(String catalog, String schemaPattern, String functionNamePattern) throws SQLException {
         Query q = new Query("SELECT NULL::text AS \"FUNCTION_CAT\", r.routine_schema AS \"FUNCTION_SCHEM\","
-                + " r.routine_name AS \"FUNCTION_NAME\", NULL::text AS \"REMARKS\","
+                + " r.routine_name AS \"FUNCTION_NAME\", k.comment AS \"REMARKS\","
                 + " CASE WHEN r.data_type = 'record' OR (r.data_type = 'USER-DEFINED' AND EXISTS ("
                 + "   SELECT 1 FROM information_schema.tables t"
                 + "   WHERE t.table_schema = r.type_udt_schema AND t.table_name = r.type_udt_name"
                 + " )) THEN " + functionReturnsTable + " ELSE " + functionNoTable
                 + " END::smallint AS \"FUNCTION_TYPE\", r.specific_name AS \"SPECIFIC_NAME\""
-                + " FROM information_schema.routines r WHERE r.routine_type = 'FUNCTION'");
+                + " FROM information_schema.routines r" + comments("ROUTINE", "r.routine_schema", "r.specific_name", null)
+                + " WHERE r.routine_type = 'FUNCTION'");
         if (!catalogMatches(catalog)) {
             q.and("false");
         }
@@ -557,14 +570,15 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
         }
         String enumSql = "SELECT NULL::text AS \"TYPE_CAT\", user_defined_type_schema AS \"TYPE_SCHEM\","
                 + " user_defined_type_name AS \"TYPE_NAME\", ''::text AS \"CLASS_NAME\","
-                + " " + java.sql.Types.OTHER + "::integer AS \"DATA_TYPE\", NULL::text AS \"REMARKS\","
+                + " " + java.sql.Types.OTHER + "::integer AS \"DATA_TYPE\", k.comment AS \"REMARKS\","
                 + " NULL::smallint AS \"BASE_TYPE\""
-                + " FROM information_schema.user_defined_types WHERE user_defined_type_category = 'ENUM'";
+                + " FROM information_schema.user_defined_types"
+                + comments("TYPE", "user_defined_type_schema", "user_defined_type_name", null) + " WHERE user_defined_type_category = 'ENUM'";
         String domainSql = "SELECT NULL::text AS \"TYPE_CAT\", domain_schema AS \"TYPE_SCHEM\","
                 + " domain_name AS \"TYPE_NAME\", ''::text AS \"CLASS_NAME\","
-                + " " + java.sql.Types.DISTINCT + "::integer AS \"DATA_TYPE\", NULL::text AS \"REMARKS\","
+                + " " + java.sql.Types.DISTINCT + "::integer AS \"DATA_TYPE\", k.comment AS \"REMARKS\","
                 + " (" + jdbcType("udt_name", "data_type") + ")::smallint AS \"BASE_TYPE\""
-                + " FROM information_schema.domains WHERE true";
+                + " FROM information_schema.domains" + comments("TYPE", "domain_schema", "domain_name", null) + " WHERE true";
         String base;
         if (wantOther && wantDistinct) {
             base = "SELECT * FROM (" + enumSql + " UNION ALL " + domainSql + ") u WHERE true";

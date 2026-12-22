@@ -57,7 +57,7 @@ const FUTURE_TYPES: &[&str] = &[
 
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
 const FUTURE_STATEMENTS: &[&str] = &[
-    "analyze", "begin", "comment", "commit", "copy", "end", "grant", "lock",
+    "analyze", "begin", "commit", "copy", "end", "grant", "lock",
     "release", "revoke", "rollback", "savepoint", "start", "table",
     "vacuum",
 ];
@@ -1237,6 +1237,7 @@ impl<'a> Parser<'a> {
                 self.alter_view(true)
             }
             "refresh" => self.refresh_matview(),
+            "comment" => self.comment_on(),
             "reindex" => self.reindex(),
             "vacuum" => self.vacuum(),
             "backup" => self.backup(),
@@ -1608,6 +1609,82 @@ impl<'a> Parser<'a> {
             return Ok(Statement::AlterSchemaRename { name, new_name });
         }
         Err(self.unsupported("this form of ALTER SCHEMA"))
+    }
+
+    /// `COMMENT ON obiekt IS 'tekst' | NULL`.
+    fn comment_on(&mut self) -> Result<Statement> {
+        self.advance();
+        self.expect_kw("on")?;
+        let (pos, Tok::Word(kind)) = (self.pos(), self.peek().clone()) else { return Err(self.unexpected()) };
+        self.advance();
+        let on = match kind.as_str() {
+            "table" => CommentOn::Table(self.object_name()?),
+            "view" => CommentOn::View(self.object_name()?),
+            "materialized" if self.eat_kw("view") => CommentOn::MatView(self.object_name()?),
+            "index" => CommentOn::Index(self.object_name()?),
+            "sequence" => CommentOn::Sequence(self.object_name()?),
+            "schema" => CommentOn::Schema(self.name()?),
+            "type" => CommentOn::Type(self.object_name()?),
+            "domain" => CommentOn::Domain(self.object_name()?),
+            "collation" => CommentOn::Collation(self.collation_name(false)?),
+            "column" => {
+                let mut path = vec![self.name()?];
+                while self.eat_op(".") {
+                    path.push(self.name()?);
+                }
+                let column = path.pop().expect("at least one name");
+                match (path.pop(), path.pop()) {
+                    (None, _) => return Err(sql_err_at("42601", "column name must be qualified", column.pos)),
+                    (Some(table), None) => CommentOn::Column(ObjectName::unqualified(table), column),
+                    (Some(table), Some(schema)) if path.is_empty() => CommentOn::Column(ObjectName::qualified(schema, table), column),
+                    _ => return Err(self.unsupported("a column name with a database name")),
+                }
+            }
+            "constraint" => {
+                let name = self.name()?;
+                self.expect_kw("on")?;
+                // tabela może się nazywać `domain`
+                match self.is_kw("domain") && !self.is_kw_at(1, "is") {
+                    true => {
+                        self.advance();
+                        CommentOn::DomainConstraint(name, self.object_name()?)
+                    }
+                    false => CommentOn::Constraint(name, self.object_name()?),
+                }
+            }
+            "trigger" => {
+                let name = self.name()?;
+                self.expect_kw("on")?;
+                CommentOn::Trigger(name, self.object_name()?)
+            }
+            "function" | "procedure" | "routine" => {
+                let kind = match kind.as_str() {
+                    "function" => RoutineKind::Function,
+                    "procedure" => RoutineKind::Procedure,
+                    _ => RoutineKind::Any,
+                };
+                let name = self.object_name()?;
+                let args = match self.is_op("(") {
+                    true => Some(self.drop_args()?.into_iter().filter(|a| a.mode.is_input()).map(|a| a.ty).collect()),
+                    false => None,
+                };
+                CommentOn::Routine(FunctionRef { name, args }, kind)
+            }
+            "access" | "aggregate" | "cast" | "conversion" | "database" | "event" | "extension" | "foreign" | "language" | "large" | "operator" | "policy"
+            | "procedural" | "property" | "publication" | "role" | "rule" | "server" | "statistics" | "subscription" | "tablespace" | "text" | "transform" => {
+                return Err(sql_err_at("0A000", format!("COMMENT ON {} is not supported", kind.to_uppercase()), pos));
+            }
+            _ => {
+                self.i -= 1;
+                return Err(self.unexpected());
+            }
+        };
+        self.expect_kw("is")?;
+        let text = match self.eat_kw("null") {
+            true => None,
+            false => Some(self.string_lit()?).filter(|t| !t.is_empty()),
+        };
+        Ok(Statement::Comment { on, text })
     }
 
     fn string_lit(&mut self) -> Result<String> {

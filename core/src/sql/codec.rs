@@ -1140,6 +1140,7 @@ mod tests {
                 collation_name: None,
                 collation: Collation::default(),
                 enum_def: None,
+                comment: None,
             })
             .collect();
         Table::new(1, 1, "t".into(), columns, primary_key, "t_pkey".into(), vec![], vec![])

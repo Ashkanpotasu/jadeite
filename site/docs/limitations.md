@@ -12,7 +12,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
     - Types: `money`, `xml`, `inet`, ranges.
     - Queries: `DISTINCT ON`, `ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP` (such as `percentile_cont`), `FETCH ... WITH TIES`, `TABLESAMPLE`, `ROWS FROM (...)`,
       `EXCLUDE` in window frames, a window based on another window, and subqueries in `RETURNING`.
-    - Statements: `COMMENT ON`, `COPY`, `LOCK TABLE`, `PREPARE`, `DECLARE CURSOR`, `LISTEN` / `NOTIFY`, `ANALYZE` (the planner does not need it).
+    - Statements: `COPY`, `LOCK TABLE`, `PREPARE`, `DECLARE CURSOR`, `LISTEN` / `NOTIFY`, `ANALYZE` (the planner does not need it).
     - `EXPLAIN` for data-modifying statements, and `EXPLAIN ANALYZE`.
     - Functions: `currval`, `version`, `md5`, `sha256`, `stddev`, `variance`, `bit_and`, advisory locks, `json_value` and `json_table`, and `date + time`.
 - **No roles or privileges:** no `CREATE ROLE`, `GRANT` or row-level security. Access is controlled by the file, its password and the server password.
@@ -43,6 +43,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   drop the functions that read it. A new variant that would change which function an existing view, default, constraint, index or trigger calls is rejected (`0A000`).
 - **Generated columns** (0.10.0): replacing a function with `CREATE OR REPLACE FUNCTION` does not recompute stored values (as in PostgreSQL); use `ALTER COLUMN ... SET EXPRESSION` to recompute them. Changing the type of a generated column
   computes its values again from the expression, while PostgreSQL casts the stored ones.
+- **Comments** (0.10.0): there is no `obj_description` or `col_description`, so read comments through JDBC `DatabaseMetaData` (`REMARKS`). It covers tables, views, columns, functions, procedures and types; comments on indexes, constraints,
+  sequences, triggers, collations and schemas are stored but cannot be read back yet. `COMMENT ON` for a `NOT NULL` constraint gives `42704`, because these constraints have no names here.
 - **Temporary tables** (0.10.0): their rows are stored in the database file and its log until the session ends, so they are not faster than permanent tables. Creating or dropping one makes all sessions plan their
   cached queries again, so prefer `ON COMMIT DELETE ROWS` over creating a table for every request. With a connection pool, a temporary table lives as long as the physical connection, not until `close()`.
   They need a session: in Rust use `Db::session()`, because `Db::execute` gives `0A000`. A read-only transaction cannot write to them. Functions, types and collations cannot be temporary, and there is no `DISCARD`.

@@ -124,6 +124,8 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
         "column_domain_usage" => {
             "domain_catalog domain_schema domain_name table_catalog table_schema table_name column_name"
         }
+        // nasza, tylko dla sterownika JDBC (`REMARKS`)
+        "comments" if CATALOG_SCOPE.get() => "object_kind object_schema object_name part_name comment",
         "collations" => "collation_catalog collation_schema collation_name pad_attribute",
         "user_defined_types" => {
             "user_defined_type_catalog user_defined_type_schema user_defined_type_name user_defined_type_category \
@@ -182,6 +184,9 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
     let columns = columns.split_whitespace().map(column).collect();
     let view = Table::in_schema(0, 0, "information_schema".into(), name.into(), columns, vec![], String::new(), vec![], vec![]);
 
+    if name == "comments" {
+        return Ok(Some((view, super::comment::rows(p, search_path)?)));
+    }
     let catalog_scope = CATALOG_SCOPE.get();
     let (enums, domains) = catalog::load_all_types(p)?;
     let mut tables = catalog::load_all(p)?;

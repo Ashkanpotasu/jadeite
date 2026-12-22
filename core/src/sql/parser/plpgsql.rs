@@ -646,14 +646,14 @@ impl Pl<'_> {
                 Ok(if is_commit { Stmt::Commit } else { Stmt::Rollback })
             }
             w if QUERY_START.contains(&w) => self.select(),
-            "create" | "alter" | "drop" | "truncate" | "refresh" | "reindex" => {
+            "create" | "alter" | "drop" | "truncate" | "refresh" | "reindex" | "comment" => {
                 // zmiana schematu: zmiennych nie widzi (jak w PostgreSQL), składnię sprawdzamy od razu
                 let text = self.text_until(&[";"])?.to_string();
                 super::parse(&text)?;
                 self.has_writes = true;
                 Ok(Stmt::Command(text))
             }
-            "set" | "reset" | "lock" | "copy" | "analyze" | "comment" | "grant" | "revoke" => {
+            "set" | "reset" | "lock" | "copy" | "analyze" | "grant" | "revoke" => {
                 Err(self.p.unsupported(&format!("{} in a function", word.to_uppercase())))
             }
             _ => Err(self.p.unexpected()),

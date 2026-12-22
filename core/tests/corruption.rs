@@ -78,6 +78,16 @@ const SETUP: &[&str] = &[
     "CREATE SEQUENCE aux.seq START 5",
     "CREATE VIEW aux.note_v AS SELECT id, body FROM aux.note",
     "CREATE FUNCTION aux.double_id(x INT) RETURNS INT IMMUTABLE LANGUAGE sql AS 'SELECT x * 2'",
+    "COMMENT ON SCHEMA aux IS 'notes'",
+    "COMMENT ON TABLE aux.note IS 'a note'",
+    "COMMENT ON COLUMN aux.note.id IS 'number'",
+    "COMMENT ON COLUMN person.email IS 'unique address'",
+    "COMMENT ON SEQUENCE aux.seq IS 'numbers'",
+    "COMMENT ON DOMAIN posint IS 'positive'",
+    "COMMENT ON TYPE mood IS 'how'",
+    "COMMENT ON FUNCTION score_of(text) IS 'by name'",
+    "COMMENT ON VIEW aux.note_v IS 'notes view'",
+    "COMMENT ON TRIGGER person_cap_score ON person IS 'cap'",
 ];
 
 const QUERIES: &[&str] = &[
@@ -158,6 +168,8 @@ const WRITES: &[&str] = &[
     "ALTER DOMAIN posint SET DEFAULT 5",
     "ALTER DOMAIN posint ADD CONSTRAINT posint_hi CHECK (VALUE < 1000)",
     "ALTER DOMAIN posint DROP CONSTRAINT posint_hi",
+    "COMMENT ON TABLE aux.note IS 'changed'",
+    "COMMENT ON COLUMN aux.note.id IS NULL",
 ];
 
 /// Baza ze wszystkimi rodzajami stron: drzewa tabel i indeksów (też z dużymi kluczami), przepełnienia,

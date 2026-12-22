@@ -10,6 +10,7 @@ pub(crate) mod ast;
 mod catalog;
 mod codec;
 mod collation;
+mod comment;
 mod datetime;
 pub(crate) use datetime::timestamp_text;
 mod ddl;

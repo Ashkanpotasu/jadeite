@@ -12,6 +12,11 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Added
 
+- **Comments (`COMMENT ON`, format 26 and protocol 24 unchanged):**
+  - `COMMENT ON { TABLE | COLUMN | VIEW | MATERIALIZED VIEW | INDEX | SEQUENCE | CONSTRAINT ... ON [DOMAIN] | TRIGGER ... ON | FUNCTION | PROCEDURE | ROUTINE | SCHEMA | TYPE | DOMAIN | COLLATION } ... IS 'text'`, with the rules and error codes of
+    PostgreSQL; `NULL` or an empty text removes the comment. It is transactional, works in PL/pgSQL, and the comment stays with its object after `RENAME`, `SET SCHEMA`, `CREATE OR REPLACE` and `REFRESH`.
+  - `DatabaseMetaData` returns comments in `REMARKS`: `getTables`, `getColumns`, `getFunctions`, `getProcedures` and `getUDTs`. Tools such as DBeaver read them from there.
+  - Hibernate's `@Comment` and Liquibase `remarks`, `setTableRemarks` and `setColumnRemarks` work, and `generateChangelog` writes table and column comments.
 - **Generated columns (format 26 and protocol 24 unchanged):**
   - `column type GENERATED ALWAYS AS (expression) STORED` in `CREATE TABLE` and `ALTER TABLE ... ADD COLUMN`. The database computes the value on every write, and it can be used in `PRIMARY KEY`, `UNIQUE`, `CHECK`,
     foreign keys, all index types and `information_schema`. Your own `IMMUTABLE` functions are allowed in the expression.
