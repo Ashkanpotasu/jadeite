@@ -12,7 +12,8 @@ use super::catalog::{Column, Table};
 use super::collation::{Collation, Derivation};
 use super::exec::ColumnInfo;
 use super::expr::{Bound, ScopeTable, Ty, coerce, common_type, typed};
-use super::plan::{Context, Node, NodeKind, SelectPlan, select};
+use super::explain;
+use super::plan::{self, Context, Node, NodeKind, SelectPlan, select};
 use super::run::CteRows;
 use super::types::{DataType, Value};
 use crate::error::{Result, sql_err, sql_err_at};
@@ -272,7 +273,7 @@ fn read_all(cx: Context, s: &Select, what: &str, t: &Table, kind: NodeKind, unty
         offset: s.offset.clone(),
         ..Select::default()
     };
-    let node = Node { width: t.columns.len(), filter: None, kind };
+    let node = Node { id: plan::new_ids(1), width: t.columns.len(), filter: None, kind };
     let (mut plan, columns) = cx.select(&outer, &[], &[ScopeTable { schema: None, visible: "", table: t, offset: 0 }], &[], Some(node))?;
     plan.untyped = untyped;
     Ok((plan, columns))
@@ -348,7 +349,9 @@ impl<'a> Ctes<'a> {
         let def = match returned {
             Some((columns, derivs, rows)) => {
                 let table = derived_with(&c.name.text, &c.columns, columns, &derivs, c.name.pos)?;
-                Def::Ready { table, kind: NodeKind::Rows(Arc::new(rows)), height: c.height }
+                let rows = Arc::new(rows);
+                explain::name_rows(&rows, &c.name.text);
+                Def::Ready { table, kind: NodeKind::Rows(rows), height: c.height }
             }
             None => Def::Forbidden("0A000", "does not have a RETURNING clause"),
         };

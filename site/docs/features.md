@@ -7,7 +7,7 @@ does not support gives an error, usually `0A000` (feature not supported). See th
 
 | Area | What works |
 |---|---|
-| Statements | `CREATE` / `ALTER` / `DROP SCHEMA` (0.10.0), `CREATE` / `DROP TABLE`, `INSERT` (also `ON CONFLICT DO NOTHING / DO UPDATE`, 0.6.0), `SELECT`, `UPDATE` (also `UPDATE ... FROM`, 0.5.0), `DELETE` (also `DELETE ... USING`, 0.5.0), `MERGE` (`WHEN [NOT] MATCHED [BY TARGET/SOURCE]`, `RETURNING` + `merge_action()`, 0.6.0), `RETURNING`, `TRUNCATE` (0.2.0), `CREATE` / `DROP` / `ALTER VIEW` with writing through simple views and `CHECK OPTION` (0.2.0), materialized views with `REFRESH [CONCURRENTLY]` and indexes (0.2.0), `INSERT ... SELECT`, `ALTER TABLE`, `ALTER SEQUENCE`, `ALTER ... SET SCHEMA` (0.10.0), `ALTER INDEX ... RENAME TO` (0.8.0), `REINDEX` (also `REINDEX SCHEMA`, 0.10.0), `VACUUM` (0.8.0), `EXPLAIN SELECT` |
+| Statements | `CREATE` / `ALTER` / `DROP SCHEMA` (0.10.0), `CREATE` / `DROP TABLE`, `INSERT` (also `ON CONFLICT DO NOTHING / DO UPDATE`, 0.6.0), `SELECT`, `UPDATE` (also `UPDATE ... FROM`, 0.5.0), `DELETE` (also `DELETE ... USING`, 0.5.0), `MERGE` (`WHEN [NOT] MATCHED [BY TARGET/SOURCE]`, `RETURNING` + `merge_action()`, 0.6.0), `RETURNING`, `TRUNCATE` (0.2.0), `CREATE` / `DROP` / `ALTER VIEW` with writing through simple views and `CHECK OPTION` (0.2.0), materialized views with `REFRESH [CONCURRENTLY]` and indexes (0.2.0), `INSERT ... SELECT`, `ALTER TABLE`, `ALTER SEQUENCE`, `ALTER ... SET SCHEMA` (0.10.0), `ALTER INDEX ... RENAME TO` (0.8.0), `REINDEX` (also `REINDEX SCHEMA`, 0.10.0), `VACUUM` (0.8.0), `EXPLAIN [ANALYZE]` for queries and data changes (0.10.0; earlier only `EXPLAIN SELECT`) |
 | Queries | `WHERE`, `ORDER BY`, `LIMIT` / `OFFSET` / `FETCH`, `GROUP BY`, `HAVING`, `DISTINCT`, aggregates (`string_agg`, `json_agg`, `json_object_agg`, `FILTER (WHERE ...)`, `ORDER BY` inside aggregates — 0.8.0), `CASE` |
 | Joins | `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `NATURAL` (0.6.0), `USING` |
 | Subqueries | `IN`, `EXISTS`, `ANY` / `ALL`, in `FROM`, correlated, `LATERAL` before a subquery (0.5.0) |
@@ -36,6 +36,23 @@ does not support gives an error, usually `0A000` (feature not supported). See th
 The **planner** estimates costs from the live B+trees (no `ANALYZE` needed). It chooses between the primary key,
 ranges and indexes, orders joins, and reads `ORDER BY ... LIMIT` directly from an index without sorting. Plans are
 cached per SQL text.
+
+### EXPLAIN
+
+`EXPLAIN` shows how a statement will run, without running it. `EXPLAIN ANALYZE` (0.10.0) runs it and adds the measured time, rows and loops of each step:
+
+```sql
+EXPLAIN ANALYZE SELECT * FROM cat c JOIN item i ON i.cat_id = c.id WHERE c.id < 4 AND i.price < 10;
+
+Nested Loop (actual time=0.784..2.349 rows=150.00 loops=1)
+  ->  Index Scan using cat_pkey on cat  (rows=3) (actual time=0.004..0.008 rows=3.00 loops=1)
+  ->  Index Scan using item_cat on item (actual time=0.759..0.759 rows=50.00 loops=3)
+        Rows Removed by Filter: 150
+Planning Time: 0.040 ms
+Execution Time: 2.492 ms
+```
+
+Time and rows are averages per loop, as in PostgreSQL; `(rows=3)` is the planner's estimate. Both forms also accept `INSERT`, `UPDATE`, `DELETE` and `MERGE`. `EXPLAIN ANALYZE` really changes the data, so run it in a transaction and roll back if you only want to measure.
 
 ### Temporary tables
 

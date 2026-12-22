@@ -185,6 +185,17 @@ const INDEXES: &[&str] = &[
     "CREATE INDEX ON {T} (sp COLLATE ai DESC)",
     "CREATE INDEX ON {T} (lower(sp))",
     "CREATE INDEX ON {T} (a) WHERE sc = 'A'",
+    "CREATE INDEX ON {T} (a) WHERE a > 1",
+    "CREATE INDEX ON {T} (b) WHERE b <= 5 AND b <> 1",
+    "CREATE INDEX ON {T} (d) WHERE d < 1.5 OR d > 1e100",
+    "CREATE INDEX ON {T} (r) WHERE r >= 0.1",
+    "CREATE INDEX ON {T} (n) WHERE n BETWEEN 0 AND 2",
+    "CREATE INDEX ON {T} (s) WHERE s IN ('a', 'ab', 'b')",
+    "CREATE INDEX ON {T} (c) WHERE c <> 'ab'",
+    "CREATE INDEX ON {T} (sc) WHERE sc >= 'a'",
+    "CREATE INDEX ON {T} (sp) WHERE sp < 'b'",
+    "CREATE INDEX ON {T} (ts) WHERE ts > '2000-01-01'",
+    "CREATE INDEX ON {T} (iv) WHERE iv >= '30 days'",
     "CREATE INDEX ON {T} USING gin (j)",
     "CREATE INDEX ON {T} USING gin (ar)",
 ];
@@ -291,6 +302,19 @@ fn pk_pred(rng: &mut Rng) -> String {
 fn run(db: &Db, sql: &str) -> Result<Vec<String>, String> {
     let rows = db.query(sql, &[]).map_err(code)?;
     rows.map(|r| r.map(|r| r.values().iter().map(|v| v.to_string()).collect::<Vec<_>>().join("|")).map_err(code)).collect()
+}
+
+/// `EXPLAIN ANALYZE` musi wykonać to samo co zapytanie (tyle samo wierszy albo ten sam błąd), a sam `EXPLAIN` pokazać to samo drzewo.
+fn explained(db: &Db, sql: &str, want: &Result<Vec<String>, String>) -> Result<(), String> {
+    let real = run(db, &format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {sql}"));
+    match (&real, want) {
+        (Err(a), Err(b)) if a == b => return Ok(()),
+        (Ok(plan), Ok(rows)) if plan[0].ends_with(&format!(" (actual rows={}.00 loops=1)", rows.len())) => {}
+        _ => return Err(format!("EXPLAIN ANALYZE: {real:?}\n  result: {want:?}")),
+    }
+    let tree: Vec<String> = real.iter().flatten().filter(|l| !l.trim_start().starts_with("Rows Removed")).map(|l| l.split(" (actual").next().unwrap().replace(" (never executed)", "")).collect();
+    let plain = run(db, &format!("EXPLAIN (COSTS OFF) {sql}"));
+    if plain.as_ref() == Ok(&tree) { Ok(()) } else { Err(format!("EXPLAIN: {plain:?}\n  ANALYZE: {tree:?}")) }
 }
 
 fn code(e: Error) -> String {
@@ -468,6 +492,9 @@ fn random_queries_match_tables_without_indexes() {
             let indexed = run(&db, &on("ti"));
             let again = run(&db, &on("ti")); // drugi raz z pamięci planów
             let plain = run(&db, &on("tn"));
+            if let Err(e) = explained(&db, &on("ti"), &indexed) {
+                failures.push(format!("round {round} step {step}: {sql}\n  {e}"));
+            }
             if indexed != plain || indexed != again {
                 let plan = run(&db, &format!("EXPLAIN {}", on("ti"))).map(|p| p.join(" / ")).unwrap_or_default();
                 failures.push(format!(
@@ -720,7 +747,21 @@ fn random_changes_match_between_configurations() {
                 if cased && rng.below(3) == 0 {
                     sql = sql.replace("'k", "'K");
                 }
-                let (got, want) = (changed(&mut x, &sql, &params), changed(&mut y, &sql, &params));
+                let (got, want) = if rng.below(4) == 0 {
+                    // EXPLAIN ANALYZE zmienia dane tak samo jak instrukcja; wyniki porówna zawartość tabel
+                    let plain = x.query(&format!("EXPLAIN {sql}"), &params).map(drop).map_err(code);
+                    let done = x.query(&format!("EXPLAIN ANALYZE {sql}"), &params).map(|r| r.map(|r| r.unwrap()[0].to_string()).collect::<Vec<_>>()).map_err(code);
+                    let want = changed(&mut y, &sql, &params);
+                    if want.is_ok() {
+                        plain.unwrap_or_else(|e| panic!("round {round} (seed {seed}): EXPLAIN {sql}: {e}"));
+                    }
+                    if let (Ok(plan), Ok(rows), true) = (&done, &want, sql.contains("RETURNING") || sql.starts_with("WITH")) {
+                        assert!(plan[0].contains(&format!(" rows={}.00 loops=1)", rows.len())), "round {round} (seed {seed}): {sql}: {plan:?}, {} rows", rows.len());
+                    }
+                    (done.map(|_| Vec::new()), want.map(|_| Vec::new()))
+                } else {
+                    (changed(&mut x, &sql, &params), changed(&mut y, &sql, &params))
+                };
                 assert_eq!(got, want, "round {round} (seed {seed}): {sql} {params:?}");
                 *spread.entry(got.as_ref().err().cloned().unwrap_or_else(|| "ok".into())).or_default() += 1;
                 if got.is_err() || rng.below(6) == 0 {
@@ -999,4 +1040,68 @@ fn triggers_match_across_all_write_paths() {
             check_eq(&a, &b, true, &ctx);
         }
     }
+}
+
+/// `MERGE` czytający z celu tylko wiersze o kluczach ze źródła wobec tego samego `MERGE`, który musi przeczytać całą tabelę
+/// (dodatkowe `WHEN NOT MATCHED BY SOURCE`, które nic nie robi): te same wiersze, kolejność `RETURNING`, liczby i błędy.
+#[test]
+fn merge_by_key_matches_merge_by_scan() {
+    let (rounds, seed) = rounds(3, 20);
+    let mut by_key = 0;
+    for round in 0..rounds {
+        let mut rng = round_rng(seed, round);
+        let dbs = [Db::memory().unwrap(), Db::memory().unwrap()];
+        let both = |sql: &str| for db in &dbs {
+            db.execute(sql, &[]).unwrap();
+        };
+        both("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
+        both("CREATE TABLE t (id INT PRIMARY KEY, a INT, b BIGINT, s TEXT, sc TEXT COLLATE ci, n NUMERIC, h INT NOT NULL DEFAULT 0, UNIQUE (a, b))");
+        for ix in ["t (a, s)", "t (b DESC) INCLUDE (n)", "t (lower(s))", "t (sc)", "t (n) WHERE a > 5", "t (n, id)"] {
+            if rng.below(3) > 0 {
+                both(&format!("CREATE INDEX ON {ix}"));
+            }
+        }
+        both("CREATE VIEW v AS SELECT id, a, b, s, sc, n, h, a + 1 AS more FROM t WHERE id % 7 <> 0 WITH CHECK OPTION");
+        both(
+            "INSERT INTO t SELECT g, nullif(g % 40, 3), g, chr(65 + g % 30) || (g % 9), CASE g % 3 WHEN 0 THEN 'A' ELSE 'a' END || (g % 90), nullif(g % 80, 7) / 2.0 \
+             FROM generate_series(1, 900) g",
+        );
+        for step in 0..60 {
+            let on = rng.pick(&[
+                "t.id = s.k", "t.id = s.k AND t.a > 5", "s.k = t.id AND t.a = s.a", "t.a = s.a AND t.b = s.k", "t.b = s.k", "t.a = 4 AND t.s = s.x", "t.id = s.k + 0.0",
+                "lower(t.s) = lower(s.x)", "t.sc = s.x", "t.sc = s.x COLLATE \"C\"", "t.n = s.d", "t.n = s.d AND t.a > 6", "t.n = s.d AND t.a > 5 AND t.id < 700", "t.id = s.k AND s.a > 10",
+                "t.id > s.k AND t.b = s.k + 1", "t.id = s.k OR t.b = s.a", "t.id = (SELECT max(k) FROM (VALUES (s.k)) q(k))", "t.id::text = s.k::text", "t.id = s.d", "t.a = s.a",
+            ]);
+            let row = |rng: &mut Rng| {
+                let k = if rng.below(8) == 0 { "NULL".into() } else { rng.below(1000).to_string() };
+                let a = rng.pick(&["NULL", "4", "6", "39", "12"]);
+                let x = format!("'{}{}'", rng.pick(&["A", "a", "b", "Z"]), rng.below(9));
+                format!("({k}, {a}, {x}, {})", rng.pick(&["0.5", "3.0", "20", "NULL", "39.50"]))
+            };
+            let most = if rng.below(5) == 0 { 200 } else { 6 };
+            let n = 1 + rng.below(most);
+            let source = (0..n).map(|_| row(&mut rng)).collect::<Vec<_>>().join(", ");
+            let matched = rng.pick(&[
+                "WHEN MATCHED THEN UPDATE SET h = t.h + 1", "WHEN MATCHED AND s.k % 2 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET n = s.d, s = s.x", "WHEN MATCHED THEN DO NOTHING",
+                "WHEN MATCHED THEN DELETE", "WHEN MATCHED THEN UPDATE SET id = t.id + 1000, a = NULL", "WHEN MATCHED THEN UPDATE SET b = t.b + 1",
+            ]);
+            let missing = rng.pick(&[
+                "", "WHEN NOT MATCHED THEN DO NOTHING", "WHEN NOT MATCHED AND s.k IS NOT NULL THEN INSERT (id, a, b, s, sc, n) VALUES (s.k + 5000, NULL, s.k, s.x, s.x, s.d)",
+                "WHEN NOT MATCHED THEN INSERT (id, b) VALUES (s.k, s.k)",
+            ]);
+            let target = if rng.below(5) == 0 { "v" } else { "t" };
+            let sql = format!("MERGE INTO {target} t USING (VALUES (0, 0, '', 0.0), {source}) AS s(k, a, x, d) ON {on} {matched} {missing}");
+            let end = " RETURNING merge_action(), t.*, s.*";
+            let short = run(&dbs[0], &format!("{sql}{end}"));
+            let full = run(&dbs[1], &format!("{sql} WHEN NOT MATCHED BY SOURCE AND false THEN DO NOTHING{end}"));
+            assert_eq!(short, full, "round {round} step {step}: {sql}");
+            by_key += usize::from(short.is_ok_and(|r| !r.is_empty()));
+            if step % 20 == 19 {
+                let all = |db: &Db| run(db, "SELECT * FROM t ORDER BY id").unwrap();
+                assert_eq!(all(&dbs[0]), all(&dbs[1]), "round {round} step {step}");
+                dbs[0].check_integrity().unwrap();
+            }
+        }
+    }
+    assert!(by_key as u64 > rounds * 15, "{by_key}");
 }

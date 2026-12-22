@@ -3,7 +3,7 @@
 mod describe;
 
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Index;
 use std::sync::{Arc, Mutex};
@@ -19,6 +19,7 @@ use super::ddl::{self, join_names};
 use super::domain::{self, BoundDomainLevel, DomainMap};
 use super::enum_type::{self, EnumMap};
 use super::matview;
+use super::explain;
 use super::expr::{Binder, Bound, Lookup, Merged, RunSubquery, ScopeTable, Session, Subqueries, Subquery, Ty, assign, eval, eval_bool, in_schema, typed};
 use super::foreign::{self, Deferred, Effects};
 use super::parser::{ChangeKind, Parsed, PlanKey, SharedChange, SharedPlan};
@@ -104,6 +105,11 @@ impl<'a> Rows<'a> {
     pub(crate) fn ready(columns: Arc<[ColumnInfo]>, rows: Vec<Vec<Value>>) -> Rows<'a> {
         let rows: Vec<Row> = rows.into_iter().map(|values| Row { columns: columns.clone(), values }).collect();
         Rows { columns, state: State::Ready(rows.into_iter()), zone: None, enums: enum_type::current(), domains: domain::current() }
+    }
+
+    /// Liczba wierszy gotowego wyniku.
+    fn ready_len(&self) -> usize {
+        if let State::Ready(rows) = &self.state { rows.len() } else { 0 }
     }
 
     /// Ten sam wynik ze strefą sesji.
@@ -378,9 +384,51 @@ enum Relation {
 struct Target {
     table: Arc<Table>,
     view: Option<Box<view::Writable>>,
+    /// Numer odczytu wierszy w opisie `EXPLAIN` (0 = bez opisu).
+    scan: Cell<u32>,
+    /// Opisane w nim zapytanie widoku z `INSTEAD OF`, żeby wykonało się to samo.
+    query: OnceCell<Arc<plan::SelectPlan>>,
+}
+
+/// Skąd zmiana danych bierze swoje wiersze (dla `EXPLAIN`).
+#[derive(Default)]
+struct Noted<'a> {
+    verb: &'static str,
+    /// Czy czyta wiersze celu, i jaki warunek je wybiera.
+    reads: bool,
+    filter: Option<&'a Bound>,
+    /// Wiersze celu szukane po kluczach ze źródła: nazwa klucza albo indeksu.
+    key: Option<String>,
+    source: Option<&'a plan::SelectPlan>,
+    values: Option<usize>,
+    exprs: Vec<&'a Bound>,
+}
+
+/// Czy opisać tę zmianę danych? Instrukcje z wnętrza funkcji i wyzwalaczy nie należą do opisu.
+fn noting(env: Env) -> bool {
+    explain::active() && env.vars.is_none()
 }
 
 impl Target {
+    /// Dopisuje zmianę danych do opisu `EXPLAIN`.
+    #[cold]
+    fn note(&self, cx: &Cx, n: Noted) -> Result<()> {
+        let target = match (n.reads, self.scan_plan(n.filter), n.key) {
+            (false, ..) => explain::Target::Nothing,
+            (_, Some(p), _) => explain::Target::View(self.query.get_or_init(|| Arc::new(p))),
+            (_, None, Some(name)) => explain::Target::Keys(&self.table, name),
+            (_, None, None) => explain::Target::Table(&self.table, n.filter),
+        };
+        let c = explain::Change { verb: n.verb, table: &self.table.name, target, source: n.source, values: n.values, exprs: n.exprs };
+        self.scan.set(explain::change(c, cx)?);
+        Ok(())
+    }
+
+    /// Zapytanie widoku z wyzwalaczami `INSTEAD OF`, które daje wiersze celu.
+    fn scan_plan(&self, filter: Option<&Bound>) -> Option<plan::SelectPlan> {
+        self.instead().map(|kind| plan::SelectPlan::scan(kind.clone(), self.table.columns.len(), filter.cloned()))
+    }
+
     /// Czy widok, przez który idzie zapis, ma podzapytania.
     fn has_subquery(&self) -> bool {
         self.view.as_ref().is_some_and(|v| v.has_subquery())
@@ -404,10 +452,10 @@ impl Target {
 
     fn resolve(r: Relation, b: &Binder, op: view::Op, merge: Option<u8>) -> Result<Target> {
         Ok(match r {
-            Relation::Table(table) => Target { table, view: None },
+            Relation::Table(table) => Target { table, view: None, scan: Cell::new(0), query: OnceCell::new() },
             Relation::View(v) => {
                 let w = view::writable(b, &v, op, merge)?;
-                Target { table: w.table.clone(), view: Some(Box::new(w)) }
+                Target { table: w.table.clone(), view: Some(Box::new(w)), scan: Cell::new(0), query: OnceCell::new() }
             }
         })
     }
@@ -426,13 +474,16 @@ impl Target {
 
     /// Wiersze celu z kluczami, spełniające warunek.
     fn matching(&self, cx: &Cx, filter: Option<&Bound>) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
-        let Some(kind) = self.instead() else { return cx.matching(&self.table, filter, &|_| true, usize::MAX) };
-        let mut q = Query::new(Arc::new(plan::SelectPlan::scan(kind.clone(), self.table.columns.len(), filter.cloned())));
-        let mut out = Vec::new();
-        while let Some(row) = q.next(cx)? {
-            out.push((Vec::new(), row));
-        }
-        Ok(out)
+        cx.all(self.scan.get(), || {
+            let plan = self.query.get().cloned().or_else(|| self.scan_plan(filter).map(Arc::new));
+            let Some(plan) = plan else { return cx.matching(&self.table, filter, &|_| true, usize::MAX) };
+            let mut q = Query::new(plan);
+            let mut out = Vec::new();
+            while let Some(row) = q.next(cx)? {
+                out.push((Vec::new(), row));
+            }
+            Ok(out)
+        })
     }
 
     /// Kolumny widoczne dla instrukcji (z nimi wiąże się wyrażenia).
@@ -687,6 +738,7 @@ pub(crate) fn select<'a>(mut source: Source<'a>, shared: &'a Shared, env: Env, p
     let (plan, columns) = plan::select(env.context(&session), s, &[])?;
     let sequences = session.into_used();
     let running = (cx(source, Cow::Borrowed(&[])), Query::new(Arc::new(plan)));
+    note_query(env, &running)?;
     Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current() }, Used { sequences, points }))
 }
 
@@ -720,9 +772,10 @@ fn with_changes(w: &mut WriteView, env: Env, s: &Select, body: Option<&Statement
                 (plan, columns, local_pts)
             };
             let running = (env.cx_rw(&mut read, w), Query::new(Arc::new(plan)));
+            note_query(env, &running)?;
             let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current() }.into_ready()?;
             points = local_pts;
-            Outcome { count: 0, rows: Some(rows), derivs: Vec::new() }
+            Outcome { rows: Some(rows), ..Outcome::default() }
         }
     };
     for c in s.with.iter().filter(|c| c.after) {
@@ -753,7 +806,10 @@ fn with_item(
         sequences.extend(session.into_used());
         return Ok(());
     };
-    let out = data_change(w, env, dml, read)?;
+    let out = match explain::active() {
+        true => explain::section(&c.name.text, || data_change(w, env, dml, read))?,
+        false => data_change(w, env, dml, read)?,
+    };
     let returned = match out.rows {
         Some(rows) => {
             let columns = rows.columns().to_vec();
@@ -791,28 +847,65 @@ fn explain_column() -> ColumnInfo {
     ColumnInfo { name: "QUERY PLAN".into(), data_type: DataType::Text }
 }
 
-/// `EXPLAIN SELECT ...`: opis planu zamiast wierszy. Podzapytania, które pomagają wybrać
-/// klucz, są przy tym wykonywane.
-pub(crate) fn explain<'a>(mut source: Source<'_>, env: Env, s: &Select) -> Result<Rows<'a>> {
-    let session = Session::new(&mut source, &env.shared.objects, env.private, false).with_search_path(env.search_path());
-    let (plan, _) = plan::select(env.context(&session), s, &[])?;
-    drop(session);
-    let lines = super::order::explain(&plan, &env.cx(Source::Borrowed(&mut source)))?;
-    Ok(Rows::ready([explain_column()].into(), lines.into_iter().map(|l| vec![Value::Text(l)]).collect()))
+/// `EXPLAIN` bez `ANALYZE`: opis planu zamiast wierszy. Podzapytania, które pomagają wybrać klucz, są przy tym wykonywane, ale
+/// instrukcja nie: zmianę danych wystarczy związać na widoku do odczytu, więc opis nie czeka na pisarza.
+pub(crate) fn explain<'a>(mut source: Source<'_>, env: Env, stmt: &Statement, options: ExplainOptions) -> Result<Rows<'a>> {
+    let recording = explain::start(options);
+    describe::statement(&mut source, env, stmt)?;
+    Ok(explained(recording))
+}
+
+/// `EXPLAIN ANALYZE` zapytania, które niczego nie zapisuje.
+pub(crate) fn explain_select<'a>(source: Source<'a>, shared: &'a Shared, env: Env, p: &Parsed, s: &Select, options: ExplainOptions) -> Result<Rows<'a>> {
+    let recording = explain::start(options);
+    let (rows, _) = select(source, shared, env, p, s, false)?;
+    for row in rows {
+        row?;
+    }
+    Ok(explained(recording))
+}
+
+fn explained<'a>(recording: explain::Recording) -> Rows<'a> {
+    Rows::ready([explain_column()].into(), recording.finish().into_iter().map(|l| vec![Value::Text(l)]).collect())
+}
+
+/// Dopisuje zapytanie do opisu, jeśli trwa `EXPLAIN` i to ono jest jego treścią (a nie zapytanie z wnętrza funkcji).
+fn note_query(env: Env, (cx, q): &(Cx, Query)) -> Result<()> {
+    if explain::active() && env.vars.is_none() { explain::query(q.plan(), cx) } else { Ok(()) }
 }
 
 // ---------------------------------------------------------------- instrukcje zmieniające
 
 /// Wynik instrukcji: liczba zmienionych wierszy i wiersze z RETURNING (lub SELECT).
+#[derive(Default)]
 pub(crate) struct Outcome {
     pub count: u64,
     pub rows: Option<Rows<'static>>,
     /// Sortowania kolumn z RETURNING (puste = domyślne).
     derivs: Vec<Derivation>,
+    /// `MERGE`: ile wierszy wstawił, zmienił i usunął.
+    merged: [u64; 3],
 }
 
 /// INSERT, UPDATE, DELETE albo MERGE, samo lub jako część WITH; `read` = stan sprzed instrukcji ([`read_src`]).
 fn data_change(w: &mut WriteView, env: Env, stmt: &Statement, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
+    if !explain::active() || env.vars.is_some() {
+        return change_rows(w, env, stmt, read);
+    }
+    let before = explain::changes();
+    let out = change_rows(w, env, stmt, read)?;
+    let tuples = match stmt {
+        Statement::Insert(i) if i.on_conflict.is_some() => vec![("inserted or updated", out.count)],
+        Statement::Insert(_) => vec![("inserted", out.count)],
+        Statement::Update(_) => vec![("updated", out.count)],
+        Statement::Delete { .. } => vec![("deleted", out.count)],
+        _ => vec![("inserted", out.merged[0]), ("updated", out.merged[1]), ("deleted", out.merged[2])],
+    };
+    explain::changed(before, out.rows.as_ref().map_or(0, Rows::ready_len), &tuples);
+    Ok(out)
+}
+
+fn change_rows(w: &mut WriteView, env: Env, stmt: &Statement, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
     match stmt {
         Statement::Insert(i) => insert(w, env, i, read),
         Statement::Update(u) => update(w, env, u, read),
@@ -865,12 +958,12 @@ pub(super) fn execute_in_fn(w: &mut WriteView, env: Env, p: &Parsed) -> Result<O
                 drop(cx);
                 sequences.iter().try_for_each(|sq| catalog::save_sequence(w, sq))?;
                 let rows = Rows::ready(columns.into(), collected).in_zone(&env.settings.zone);
-                return Ok(Outcome { count: 0, rows: Some(rows), derivs: Vec::new() });
+                return Ok(Outcome { count: 0, rows: Some(rows), ..Outcome::default() });
             }
             let (rows, used) = select(Source::Borrowed(w), env.shared, env, p, s, true)?;
             let rows = rows.into_ready()?;
             used.sequences.iter().try_for_each(|s| catalog::save_sequence(w, s))?;
-            Ok(Outcome { count: 0, rows: Some(rows), derivs: Vec::new() })
+            Ok(Outcome { count: 0, rows: Some(rows), ..Outcome::default() })
         }
         _ => Err(sql_err("0A000", "this statement is not supported in a function")),
     }
@@ -878,7 +971,20 @@ pub(super) fn execute_in_fn(w: &mut WriteView, env: Env, p: &Parsed) -> Result<O
 
 /// Wykonuje dowolną instrukcję w transakcji piszącej.
 pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome> {
-    match &p.stmt {
+    let Statement::Explain(options, stmt) = &p.stmt else { return execute_stmt(w, env, p, &p.stmt) };
+    let rows = if options.analyze {
+        let recording = explain::start(*options);
+        execute_stmt(w, env, p, stmt)?;
+        explained(recording)
+    } else {
+        explain(Source::Borrowed(w), env, stmt, *options)?
+    };
+    Ok(Outcome { rows: Some(rows), ..Outcome::default() })
+}
+
+/// `stmt` = instrukcja z `p`: cała albo ta spod `EXPLAIN ANALYZE`.
+fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<Outcome> {
+    match stmt {
         Statement::Empty => {}
         Statement::CreateSchema { name, if_not_exists } => ddl::create_schema(w, env, name, *if_not_exists)?,
         Statement::DropSchema { names, if_exists, cascade } => ddl::drop_schema(w, env, names, *if_exists, *cascade)?,
@@ -949,18 +1055,18 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
         Statement::AlterTriggerRename { name, table, new_name } => trigger::alter_trigger_rename(w, env, name, table, new_name)?,
         Statement::Backup(_) => return Err(super::backup_in_transaction()), // wykonuje je `Db`, bez pisarza
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete { .. }
-            if env.vars.is_none() && env.changes.is_none() && let Some(c) = shared_change(w, env, p)? =>
+            if env.vars.is_none() && env.changes.is_none() && !explain::active() && let Some(c) = shared_change(w, env, p)? =>
         {
             return change(w, env, &c);
         }
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete { .. } | Statement::Merge(_) => {
-            return data_change(w, env, &p.stmt, &mut None);
+            return data_change(w, env, stmt, &mut None);
         }
         Statement::With { list, body } => return with_changes(w, env, list, Some(body)),
         Statement::Truncate { names, restart, cascade } => {
             ddl::truncate(w, env, names, *restart, *cascade)?;
         }
-        Statement::Explain(s) => return Ok(Outcome { count: 0, rows: Some(explain(Source::Borrowed(w), env, s)?), derivs: Vec::new() }),
+        Statement::Explain(..) => return Err(sql_err("XX000", "nested EXPLAIN")), // parser na to nie pozwala
         Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } => return Err(super::settings::no_session()),
         Statement::SetConstraints { names, deferred } => foreign::set_constraints(w, env, names.as_deref(), *deferred)?,
         Statement::Savepoint(c) => return Err(super::outside_transaction(c)),
@@ -968,8 +1074,8 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
             if s.with.iter().any(|c| c.dml.is_some()) {
                 return with_changes(w, env, s, None);
             }
-            let (rows, used) = if env.shared.stmt_calls_writer(w, env.private, &p.stmt)? {
-                let mut snap = if reads_tables(&p.stmt) { Some(w.read_snapshot()?) } else { None };
+            let (rows, used) = if env.shared.stmt_calls_writer(w, env.private, stmt)? {
+                let mut snap = if reads_tables(stmt) { Some(w.read_snapshot()?) } else { None };
                 let (plan, columns, sequences, points) = {
                     let src: &mut dyn PageRead = match &mut snap {
                         Some(sn) => sn,
@@ -984,9 +1090,10 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
                     Some(sn) => env.cx(Source::Borrowed(sn)).with_writer(w),
                     None => env.cx(Source::Borrowed(w)),
                 };
-                let mut q = Query::new(Arc::new(plan));
+                let mut running = (cx, Query::new(Arc::new(plan)));
+                note_query(env, &running)?;
                 let mut collected = Vec::new();
-                while let Some(row) = q.next(&cx)? {
+                while let Some(row) = running.1.next(&running.0)? {
                     collected.push(row);
                 }
                 let rows = Rows::ready(columns.into(), collected).in_zone(&env.settings.zone);
@@ -1002,10 +1109,10 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
                     w.restore_point(name);
                 }
             }
-            return Ok(Outcome { count: 0, rows: Some(rows), derivs: Vec::new() });
+            return Ok(Outcome { count: 0, rows: Some(rows), ..Outcome::default() });
         }
     }
-    Ok(Outcome { count: 0, rows: None, derivs: Vec::new() })
+    Ok(Outcome { count: 0, rows: None, ..Outcome::default() })
 }
 
 fn exec_call(w: &mut WriteView, env: Env, name: &ObjectName, args: &[Expr], variadic: bool) -> Result<Outcome> {
@@ -1025,7 +1132,7 @@ fn exec_call(w: &mut WriteView, env: Env, name: &ObjectName, args: &[Expr], vari
     let out = host.call_procedure(w, env.settings, &proc_fn, values)?;
     let columns: Arc<[ColumnInfo]> = proc_fn.outs.iter().map(|o| ColumnInfo { name: o.0.clone(), data_type: o.1 }).collect();
     let rows = (!columns.is_empty()).then(|| Rows::ready(columns, vec![out]));
-    Ok(Outcome { count: 0, rows, derivs: Vec::new() })
+    Ok(Outcome { count: 0, rows, ..Outcome::default() })
 }
 
 fn exec_do(w: &mut WriteView, env: Env, language: Language, body: &str) -> Result<Outcome> {
@@ -1035,7 +1142,7 @@ fn exec_do(w: &mut WriteView, env: Env, language: Language, body: &str) -> Resul
     let code = super::parser::plpgsql::parse(body, &routine::inline_block())?;
     let host = Host { tx_control: env.tx_control, ..env.host(env.now.get().copied()) };
     host.call_do(w, env.settings, &code)?;
-    Ok(Outcome { count: 0, rows: None, derivs: Vec::new() })
+    Ok(Outcome { count: 0, rows: None, ..Outcome::default() })
 }
 
 // ---------------------------------------------------------------- zmiany danych
@@ -1413,7 +1520,7 @@ impl Returning {
             self.rows.iter_mut().try_for_each(|row| project(&self.items, row, Some(&cx)).map(|new| *row = new))?;
         }
         let rows = (!self.items.is_empty()).then(|| Rows::ready(self.columns.into(), self.rows));
-        Ok(Outcome { count, rows, derivs: self.derivs })
+        Ok(Outcome { count, rows, derivs: self.derivs, ..Outcome::default() })
     }
 }
 
@@ -1803,6 +1910,11 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         .transpose()?;
     let mut returning = Returning::new(&b, &target, visible(&ins.table), &ins.returning)?;
     let used = session.into_used();
+    if noting(env) {
+        let exprs = rows.iter().flatten().collect();
+        let values = query.is_none().then_some(rows.len());
+        target.note(&env.cx_rw(read, w), Noted { verb: "Insert", source: query.as_ref().map(|q| &q.0), values, exprs, ..Noted::default() })?;
+    }
     let checks = bind_checks(w, &t, env)?;
     let generated = bind_generated(w, &t, env)?;
     let instead = target.instead().is_some();
@@ -2466,7 +2578,7 @@ fn shared_modify(w: &mut WriteView, env: Env, table: &TableRef, update: Option<&
     if t.triggers.iter().any(|tr| !tr.disabled) {
         return Ok(None);
     }
-    let target = Target { table: t.clone(), view: None };
+    let target = Target { table: t.clone(), view: None, scan: Cell::new(0), query: OnceCell::new() };
     let session = Session::new(w, &env.shared.objects, false, true).with_search_path(env.search_path());
     let tables = scope(visible(table), &t);
     let b = Binder { tables: &tables, reusable: true, ..Binder::plain(env.params, env.now, Some(&session)) };
@@ -2730,7 +2842,7 @@ fn insert_cached(
                     env.settle(w, effects)?;
                 }
             }
-            return Ok(Outcome { count: 1, rows: None, derivs: Vec::new() });
+            return Ok(Outcome { count: 1, rows: None, ..Outcome::default() });
         }
         sc.row.clear();
         sc.row.resize(t.columns.len(), Value::Null);
@@ -2762,7 +2874,7 @@ fn insert_cached(
                 env.settle(w, effects)?;
             }
         }
-        Ok(Outcome { count, rows: None, derivs: Vec::new() })
+        Ok(Outcome { count, rows: None, ..Outcome::default() })
     })
 }
 
@@ -2778,7 +2890,7 @@ fn change(w: &mut WriteView, env: Env, c: &SharedChange) -> Result<Outcome> {
     };
     if let (Some(columns), Some((set, exprs))) = (patch, set) {
         let count = patch_rows(w, env, table, filter.as_ref(), pk_eq, columns, set, exprs, pure)?;
-        return Ok(Outcome { count, rows: None, derivs: Vec::new() });
+        return Ok(Outcome { count, rows: None, ..Outcome::default() });
     }
     let cx = env.cx_with(Source::Borrowed(w), Cow::Borrowed(env.params));
     let found = cx.matching(table, filter.as_ref(), &|_| true, usize::MAX)?;
@@ -2810,7 +2922,7 @@ fn change(w: &mut WriteView, env: Env, c: &SharedChange) -> Result<Outcome> {
         }
     }
     env.settle(w, effects)?;
-    Ok(Outcome { count, rows: None, derivs: Vec::new() })
+    Ok(Outcome { count, rows: None, ..Outcome::default() })
 }
 
 fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
@@ -2845,6 +2957,11 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
         None => Returning::new(&b, &target, visible(&u.table), &u.returning)?,
     };
     let used = session.into_used();
+    if noting(env) {
+        let exprs = rest.iter().chain(&values).collect();
+        let source = from.as_ref().map(|f| &*f.plan);
+        target.note(&env.cx_rw(read, w), Noted { verb: "Update", reads: true, filter: filter.as_ref(), source, exprs, ..Noted::default() })?;
+    }
     let generated = bind_generated(w, &t, env)?;
     trigger::fire_before_statement(w, env, &t, Event::Update, &columns)?;
     let after_row = trigger::has_after_row(&t, Event::Update, &columns);
@@ -3066,21 +3183,38 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
     returning.finish(w, env, &used, count)
 }
 
+/// Tabela, z której `DELETE` bez warunku, USING i RETURNING usuwa wszystko naraz, bez czytania wierszy.
+fn clears<'r, P: PageRead>(p: &mut P, env: Env, relation: &'r Relation) -> Result<Option<&'r Arc<Table>>> {
+    if let Relation::Table(t) = relation
+        && env.changes.is_none()
+        && !t.triggers.iter().any(|tr| !tr.disabled)
+        && env.shared.objects.referrers(p, env.private, &t.schema, &t.name)?.is_empty()
+    {
+        return Ok(Some(t));
+    }
+    Ok(None)
+}
+
+fn note_clear(cx: &Cx, t: &Table) -> Result<()> {
+    let c = explain::Change { verb: "Delete", table: &t.name, target: explain::Target::Whole, source: None, values: None, exprs: Vec::new() };
+    explain::change(c, cx).map(|_| ())
+}
+
 fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, filter: Option<&Expr>, returning: &[SelectItem], read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
     let relation = env.relation(w, &table.name)?;
     if using.is_none()
-        && let Relation::Table(t) = &relation
         && filter.is_none()
         && returning.is_empty()
-        && env.changes.is_none()
-        && !t.triggers.iter().any(|tr| !tr.disabled)
-        && env.shared.objects.referrers(w, env.private, &t.schema, &t.name)?.is_empty()
+        && let Some(t) = clears(w, env, &relation)?
     {
         rowlock::table(t.id, &t.name)?;
+        if noting(env) {
+            note_clear(&env.cx_rw(read, w), t)?;
+        }
         for ix in &t.indexes {
             catalog::clear_index_storage(&mut *w, ix)?;
         }
-        return Ok(Outcome { count: BTree::new(w, t.tree()).clear()?, rows: None, derivs: Vec::new() });
+        return Ok(Outcome { count: BTree::new(w, t.tree()).clear()?, rows: None, ..Outcome::default() });
     }
     let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let plain = env.binder(&session);
@@ -3110,6 +3244,10 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
         None => Returning::new(&b, &target, visible(table), returning)?,
     };
     let used = session.into_used();
+    if noting(env) {
+        let source = from.as_ref().map(|f| &*f.plan);
+        target.note(&env.cx_rw(read, w), Noted { verb: "Delete", reads: true, filter: filter.as_ref(), source, exprs: rest.iter().collect(), ..Noted::default() })?;
+    }
     trigger::fire_before_statement(w, env, &t, Event::Delete, &[])?;
     let after_row = trigger::has_after_row(&t, Event::Delete, &[]);
     let no_columns = Arc::default();
@@ -3302,13 +3440,16 @@ struct BoundMergeClause {
 }
 
 impl BoundMergeClause {
+    fn exprs(&self) -> Box<dyn Iterator<Item = &Bound> + '_> {
+        match &self.action {
+            BoundMergeAction::DoNothing | BoundMergeAction::Delete => Box::new(self.condition.iter()),
+            BoundMergeAction::Update(set) => Box::new(self.condition.iter().chain(set.iter().map(|s| &s.1))),
+            BoundMergeAction::Insert { values, omitted, .. } => Box::new(self.condition.iter().chain(values).chain(omitted.iter().map(|o| &o.1))),
+        }
+    }
+
     fn has_subquery(&self) -> bool {
-        let mut action: Box<dyn Iterator<Item = &Bound>> = match &self.action {
-            BoundMergeAction::DoNothing | BoundMergeAction::Delete => Box::new(std::iter::empty()),
-            BoundMergeAction::Update(set) => Box::new(set.iter().map(|s| &s.1)),
-            BoundMergeAction::Insert { values, omitted, .. } => Box::new(values.iter().chain(omitted.iter().map(|o| &o.1))),
-        };
-        action.any(Bound::has_subquery) || self.condition.as_ref().is_some_and(Bound::has_subquery)
+        self.exprs().any(Bound::has_subquery)
     }
 }
 
@@ -3366,8 +3507,9 @@ fn bind_merge_set(
     Ok(set.into_iter().map(|(c, e, _)| (c, e)).collect())
 }
 
-/// Szuka prostej równości `wyrażenie(cel) = wyrażenie(źródło)` w warunku `ON`, żeby złączenie MERGE było O(N).
-fn merge_hash_keys(on: &Bound, ext: usize) -> Option<(Bound, Bound, Collation)> {
+/// Równości `wyrażenie(cel) = wyrażenie(źródło)` z warunku `ON`, żeby złączenie MERGE było O(N).
+fn merge_equalities(on: &Bound, ext: usize) -> Vec<(Bound, Bound, Collation)> {
+    let mut out = Vec::new();
     for part in plan::split(on.clone()) {
         let Bound::Compare(BinOp::Eq, coll, l, r) = part else { continue };
         if l.is_volatile() || r.is_volatile() || l.has_subquery() || r.has_subquery() {
@@ -3388,9 +3530,50 @@ fn merge_hash_keys(on: &Bound, ext: usize) -> Option<(Bound, Bound, Collation)> 
             continue;
         };
         src.map_columns(0, &mut |c| Bound::Column(c - ext));
-        return Some((tgt, src, coll));
+        out.push((tgt, src, coll));
     }
-    None
+    out
+}
+
+/// Warunki, po których można znaleźć wiersze celu bez czytania całej tabeli: na każdy inny klucz ze źródła równości z `ON`
+/// i te człony `ON`, które mówią tylko o celu. `None`, gdy `ON` nie ma równości na kolumnach tabeli o `width` kolumnach.
+fn merge_lookups(cx: &Cx, on: &Bound, equalities: &[(Bound, Bound, Collation)], width: usize, source: &[Vec<Value>]) -> Result<Option<Vec<Vec<Bound>>>> {
+    let in_table = |e: &Bound| {
+        let mut columns = Vec::new();
+        e.columns(&mut columns);
+        !columns.is_empty() && columns.iter().all(|&c| c < width)
+    };
+    let equalities: Vec<_> = equalities.iter().filter(|(target, ..)| in_table(target)).collect();
+    if equalities.is_empty() {
+        return Ok(None);
+    }
+    let own: Vec<Bound> = plan::split(on.clone()).into_iter().filter(|p| in_table(p) && !p.is_volatile() && !p.has_subquery()).collect();
+    let (mut seen, mut out) = (HashSet::new(), Vec::new());
+    'rows: for row in source {
+        let (mut key, mut parts) = (Vec::new(), Vec::with_capacity(equalities.len() + own.len()));
+        for (target, from, coll) in &equalities {
+            let v = eval(from, row, Some(cx))?.into_owned();
+            if v.is_null() {
+                continue 'rows; // NULL nie jest równy niczemu
+            }
+            push_key_collated(&mut key, &v, coll);
+            parts.push(Bound::Compare(BinOp::Eq, coll.clone(), Box::new(target.clone()), Box::new(Bound::Const(v))));
+        }
+        if seen.insert(key) {
+            parts.extend(own.iter().cloned());
+            out.push(parts);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Klucz albo indeks, po którym `MERGE` znajdzie wiersze celu – z szacunku, bo klucze ze źródła poznamy dopiero przy wykonaniu.
+fn merge_key(cx: &Cx, t: &Table, equalities: &[(Bound, Bound, Collation)], source: &plan::SelectPlan) -> Result<Option<String>> {
+    let columns: Vec<usize> = equalities.iter().filter_map(|(e, ..)| if let Bound::Column(c) = e { Some(*c).filter(|&c| c < t.columns.len()) } else { None }).collect();
+    let Some((name, _)) = access::lookup_path(t, &columns) else { return Ok(None) };
+    let rows = source.from.as_ref().map_or(Ok(1.0), |n| Ok::<_, Error>(super::order::size(n, cx)?.1))?;
+    let all = cx.rows_in(t)?;
+    Ok((rows * access::LOOKUP_COST < all).then(|| name.to_string()))
 }
 
 /// Wiersz zmieniony już przez to MERGE albo inną zmianę danych w tej samej instrukcji.
@@ -3545,6 +3728,15 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
     let mut returning = Returning::of(ret_items, ret_cols, derivs)?;
     let (view_base, view_rest) = target.filters(None);
     let used = session.into_used();
+    let equalities = merge_equalities(&on, ext);
+    let has_not_matched_by_source = clauses.iter().any(|c| c.kind == MergeWhen::NotMatchedBySource);
+    let reads_keys = !instead && !has_not_matched_by_source;
+    if noting(env) {
+        let cx = env.cx_rw(read, w);
+        let key = if reads_keys { merge_key(&cx, &t, &equalities, &from.plan)? } else { None };
+        let exprs = view_rest.iter().chain([&on]).chain(clauses.iter().flat_map(BoundMergeClause::exprs)).collect();
+        target.note(&cx, Noted { verb: "Merge", reads: true, filter: view_base.as_ref(), key, source: Some(&from.plan), exprs, ..Noted::default() })?;
+    }
     let checks = bind_checks(w, &t, env)?;
     let generated = bind_generated(w, &t, env)?;
     let has_ins = clauses.iter().any(|cl| matches!(cl.action, BoundMergeAction::Insert { .. }));
@@ -3580,7 +3772,24 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
         let cx = env.cx_rw(read, w);
         let mut rows = Vec::new();
         let mut exts = Vec::new();
-        for (key, row) in target.matching(&cx, view_base.as_ref())? {
+        // bez WHEN NOT MATCHED BY SOURCE potrzebne są tylko wiersze, które mogą pasować do źródła
+        let keys = if reads_keys { merge_lookups(&cx, &on, &equalities, t.columns.len(), &source_rows)? } else { None };
+        let mut via = None;
+        let found = cx.all_or(target.scan.get(), || {
+            let Some(keys) = &keys else { return Ok(None) };
+            let Some((index, found)) = cx.matching_keys(&t, keys, view_base.as_ref())? else { return Ok(None) };
+            via = Some(index.map_or(&*t.pk_name, |i| &t.indexes[i].name));
+            Ok(Some(found))
+        })?;
+        // bez kluczy (puste źródło) nic nie przeczytaliśmy, więc opis zostaje
+        if cx.traced && reads_keys && keys.as_ref().is_none_or(|k| !k.is_empty()) && target.scan.get() != 0 {
+            explain::found_by(target.scan.get(), &t, via, view_base.as_ref(), &cx)?;
+        }
+        let found = match found {
+            Some(found) => found,
+            None => target.matching(&cx, view_base.as_ref())?,
+        };
+        for (key, row) in found {
             let extended = target.extend(&row, Some(&cx))?.into_owned();
             if let Some(r) = &view_rest
                 && eval_bool(r, &extended, Some(&cx))? != Some(true)
@@ -3594,7 +3803,9 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
     };
 
     // opcjonalny indeks haszowy w pamięci dla prostego `ON t.k = s.k`
-    let hash_join = merge_hash_keys(&on, ext)
+    let hash_join = equalities
+        .into_iter()
+        .next()
         .map(|(tgt_e, src_e, coll)| -> Result<_> {
             let mut map: HashMap<Vec<u8>, Vec<usize>> = HashMap::with_capacity(target_exts.len());
             let mut buf = Vec::new();
@@ -3616,6 +3827,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
     let mut next_id = if t.primary_key.is_empty() && !instead { next_row_id(&mut BTree::new(&mut *w, t.tree()))? } else { 0 };
     let mut written: Vec<(_, _)> = Vec::new();
     let mut count = 0u64;
+    let mut merged = [0u64; 3]; // wstawione, zmienione, usunięte
     let after_ins = has_ins && trigger::has_after_row(&t, Event::Insert, &[]);
     let after_del = has_del && trigger::has_after_row(&t, Event::Delete, &[]);
     let after_any_upd = has_upd && trigger::has_after_row(&t, Event::Update, &upd_cols);
@@ -3630,7 +3842,6 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
         .collect::<Result<_>>()?;
     let calls_default = clauses.iter().any(|c| matches!(&c.action, BoundMergeAction::Insert { values, omitted, .. } if values.iter().chain(omitted.iter().map(|o| &o.1)).any(routine::is_used)));
     let renumber = before_ins.is_some() || calls_default;
-    let has_not_matched_by_source = clauses.iter().any(|c| c.kind == MergeWhen::NotMatchedBySource);
 
     // 2. Złączenie: dla każdego wiersza źródła dopasowujemy wiersze celu
     let mut key_buf = Vec::new();
@@ -3710,6 +3921,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         written.push((Some(old.clone()), None));
                     }
                     count += 1;
+                    merged[2] += 1;
                 }
                 BoundMergeAction::Update(set) => {
                     if affected[ti] || env.is_touched(&t, &target_rows[ti].0) {
@@ -3758,6 +3970,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         written.push((Some(old.clone()), Some(new)));
                     }
                     count += 1;
+                    merged[1] += 1;
                 }
                 BoundMergeAction::Insert { .. } => unreachable!(),
             }
@@ -3836,6 +4049,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     written.push((None, Some(new)));
                 }
                 count += 1;
+                merged[0] += 1;
             }
         }
     }
@@ -3889,6 +4103,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         written.push((Some(old.clone()), None));
                     }
                     count += 1;
+                    merged[2] += 1;
                 }
                 BoundMergeAction::Update(set) => {
                     let new = {
@@ -3932,6 +4147,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         written.push((Some(old.clone()), Some(new)));
                     }
                     count += 1;
+                    merged[1] += 1;
                 }
                 BoundMergeAction::Insert { .. } => unreachable!(),
             }
@@ -4000,5 +4216,5 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
         env.settle(w, effects)?;
     }
 
-    returning.finish(w, env, &used, count)
+    Ok(Outcome { merged, ..returning.finish(w, env, &used, count)? })
 }

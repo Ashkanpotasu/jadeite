@@ -4,10 +4,11 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound::Unbounded;
 use std::sync::Arc;
 
-use super::access::{Choice, Cursor, Estimates, Wanted, choose_access, conjuncts, equality_access};
+use super::access::{self, Access, Choice, Cursor, Estimates, Wanted, choose_access, conjuncts, equality_access};
 use super::order;
 use super::ast::{BinOp, JoinKind, SetKind};
 use super::catalog::Table;
@@ -21,6 +22,7 @@ use super::json::{self, Tree};
 use super::jsonfn;
 use super::vecfn;
 use super::expand::{self, Expanding};
+use super::explain;
 use super::expr::{AggKind, Aggregate, Bound, RunSubquery, Subqueries, Subquery, SubqueryKind, InExpr, eval, eval_bool, quantified_with};
 use super::numeric::Numeric;
 use super::plan::{GroupPlan, Join, Node, NodeKind, SelectPlan, SortKey};
@@ -49,6 +51,8 @@ pub struct Cx<'a> {
     host: Option<Host<'a>>,
     /// Osobny widok zapisu, gdy `source` jest snapshotem (`SELECT fn() FROM t`, w którym `fn` zmienia `t`).
     writer: Option<RefCell<&'a mut (dyn crate::pager::PageRead + 'a)>>,
+    /// `EXPLAIN ANALYZE`: mierz każdy krok.
+    pub traced: bool,
 }
 
 /// Część [`Cx`] należąca do jednego zapytania. Pętla w PL/pgSQL odkłada ją na czas swojej treści, która liczy inne zapytania.
@@ -89,6 +93,7 @@ impl<'a> Cx<'a> {
             estimates: Estimates::default(),
             host: None,
             writer: None,
+            traced: explain::tracing(),
         }
     }
 
@@ -258,6 +263,50 @@ impl<'a> Cx<'a> {
         Ok(out)
     }
 
+    /// Wiersze tabeli dla kilku kluczy naraz (`parts` = warunki równości dla jednego klucza), rosnąco po kluczu wiersza i bez powtórzeń.
+    /// `None`, gdy nie ma czym szukać albo gdy taniej wychodzi przeczytać całą tabelę. Numer = użyty indeks, bez numeru – klucz główny.
+    pub fn matching_keys(&self, t: &Table, keys: &[Vec<Bound>], filter: Option<&Bound>) -> Result<Option<(Option<usize>, Vec<KeyedRow>)>> {
+        let refs = |k: usize| keys[k].iter().collect::<Vec<_>>();
+        if keys.is_empty() {
+            return Ok(Some((None, Vec::new())));
+        }
+        let (via, budget) = {
+            let mut source = self.source.borrow_mut();
+            let all = access::estimate(t, &Access::Range(Unbounded, Unbounded), &self.estimates, &mut *source)?;
+            let budget = all / access::LOOKUP_COST;
+            if keys.len() as f64 >= budget {
+                return Ok(None);
+            }
+            let Some(via) = access::best_lookup(t, &refs(0), Some(self), &self.estimates, &mut *source)? else { return Ok(None) };
+            // kilka kluczy na próbę, zanim zaczniemy czytać
+            let step = keys.len().div_ceil(8);
+            let mut rows = 0.0;
+            for k in (0..keys.len()).step_by(step) {
+                let Some(a) = access::lookup(t, &refs(k), via, Some(self))? else { return Ok(None) };
+                rows += access::estimate(t, &a, &self.estimates, &mut *source)?;
+            }
+            if rows * step as f64 >= budget {
+                return Ok(None);
+            }
+            (via, budget)
+        };
+        let mut out = BTreeMap::new();
+        let mut read = 0.0;
+        for k in 0..keys.len() {
+            let Some(access) = access::lookup(t, &refs(k), via, Some(self))? else { return Ok(None) };
+            let mut cursor = Cursor::new(t, access, false);
+            while let Some((key, row)) = self.next_keyed_row(&mut cursor, t, filter)? {
+                out.insert(key, row);
+                read += 1.0;
+                // próba trafiła w rzadkie klucze, a reszta jest częsta
+                if read > budget {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some((via, out.into_iter().collect())))
+    }
+
     /// Jak [`Cx::matching`], ale z zapisaną postacią wiersza, a z wartości tylko `columns` (muszą obejmować kolumny warunku).
     pub fn matching_raw(&self, t: &Table, filter: Option<&Bound>, columns: Columns) -> Result<Vec<RawRow>> {
         let mut cursor = Cursor::new(t, self.choose(t, filter, Wanted::default())?.access, false);
@@ -301,12 +350,61 @@ impl<'a> Cx<'a> {
         }
     }
 
+    #[inline]
     fn accepts(&self, filter: Option<&Bound>, row: &[Value]) -> Result<bool> {
+        let ok = self.holds(filter, row)?;
+        if !ok && self.traced {
+            explain::reject(false);
+        }
+        Ok(ok)
+    }
+
+    /// Jak [`Cx::accepts`] dla warunku ON.
+    #[inline]
+    fn joins(&self, on: Option<&Bound>, row: &[Value]) -> Result<bool> {
+        let ok = self.holds(on, row)?;
+        if !ok && self.traced {
+            explain::reject(true);
+        }
+        Ok(ok)
+    }
+
+    fn holds(&self, filter: Option<&Bound>, row: &[Value]) -> Result<bool> {
         interrupt::check()?;
         Ok(match filter {
             Some(f) => eval_bool(f, row, Some(self))? == Some(true),
             None => true,
         })
+    }
+
+    /// Pobranie jednego wiersza z węzła `id`, mierzone przy `EXPLAIN ANALYZE`.
+    #[inline]
+    fn one<T>(&self, id: u32, f: impl FnOnce() -> Result<Option<T>>) -> Result<Option<T>> {
+        if self.traced { explain::one(id, f) } else { f() }
+    }
+
+    /// To samo dla kroku, który daje wszystkie wiersze naraz.
+    #[inline]
+    pub fn all<T>(&self, id: u32, f: impl FnOnce() -> Result<Vec<T>>) -> Result<Vec<T>> {
+        if self.traced { explain::all(id, f, |rows| Some(rows.len())) } else { f() }
+    }
+
+    /// Jak [`Cx::all`]; `None` = krok się nie odbył.
+    pub fn all_or<T>(&self, id: u32, f: impl FnOnce() -> Result<Option<Vec<T>>>) -> Result<Option<Vec<T>>> {
+        if self.traced { explain::all(id, f, |rows| rows.as_ref().map(Vec::len)) } else { f() }
+    }
+
+    /// Szacowana liczba wierszy tabeli.
+    pub fn rows_in(&self, t: &Table) -> Result<f64> {
+        access::estimate(t, &Access::Range(Unbounded, Unbounded), &self.estimates, &mut *self.source.borrow_mut())
+    }
+
+    /// Węzeł `n` będzie czytany od początku.
+    #[inline]
+    fn begin(&self, n: &Node) {
+        if self.traced {
+            explain::begin(n);
+        }
     }
 }
 
@@ -660,6 +758,8 @@ impl Memo {
     }
 }
 
+/// Klucz wiersza i jego wartości.
+pub type KeyedRow = (Vec<u8>, Vec<Value>);
 /// Klucz wiersza, jego zapisana postać i wartości potrzebnych kolumn (pozostałe to NULL).
 pub type RawRow = (Vec<u8>, Vec<u8>, Vec<Value>);
 
@@ -741,6 +841,18 @@ impl State {
     }
 
     fn next(&mut self, n: &Node, cx: &Cx) -> Result<Option<Vec<Value>>> {
+        if cx.traced { self.measured(n, cx) } else { self.advance(n, cx) }
+    }
+
+    /// Osobno, żeby zwykła droga (każdy wiersz każdego zapytania) została jedną małą funkcją.
+    #[cold]
+    #[inline(never)]
+    fn measured(&mut self, n: &Node, cx: &Cx) -> Result<Option<Vec<Value>>> {
+        explain::one(n.id, || self.advance(n, cx))
+    }
+
+    #[inline(always)]
+    fn advance(&mut self, n: &Node, cx: &Cx) -> Result<Option<Vec<Value>>> {
         let filter = n.filter.as_ref();
         if let (State::Table(cursor, columns), NodeKind::Table(t)) = (&mut *self, &n.kind) {
             let cursor = match cursor {
@@ -834,21 +946,19 @@ impl JoinState {
                         },
                         (Candidates::Function(scan), _) => {
                             let NodeKind::Function(f) = &j.right.kind else { break };
-                            match scan.next(f)? {
-                                Some(r) if cx.accepts(j.right.filter.as_ref(), &r)? => {
+                            match cx.one(j.right.id, || accepted(cx, &j.right, || scan.next(f)))? {
+                                Some(r) => {
                                     owned = r;
                                     (None, &owned)
                                 }
-                                Some(_) => continue,
                                 None => break,
                             }
                         }
-                        (Candidates::Lateral(q), _) => match q.next(cx)? {
-                            Some(r) if cx.accepts(j.right.filter.as_ref(), &r)? => {
+                        (Candidates::Lateral(q), _) => match cx.one(j.right.id, || accepted(cx, &j.right, || q.next(cx)))? {
+                            Some(r) => {
                                 owned = r;
                                 (None, &owned)
                             }
-                            Some(_) => continue,
                             None => break,
                         },
                         (c, Right::Loaded { rows, .. }) => {
@@ -873,7 +983,7 @@ impl JoinState {
                         row
                     };
                     row.extend_from_slice(right);
-                    if cx.accepts(j.on.as_ref(), &row)? {
+                    if cx.joins(j.on.as_ref(), &row)? {
                         cur.matched = true;
                         if let (true, Some(i)) = (keeps_right, number) {
                             self.matched[i] = true;
@@ -909,12 +1019,14 @@ impl JoinState {
         if let NodeKind::Function(f) = &j.right.kind
             && f.lateral
         {
+            cx.begin(&j.right);
             return Ok(Candidates::Function(Box::new(Scan::start(f, row, Some(cx))?)));
         }
         if let NodeKind::LateralSelect(p) = &j.right.kind {
             // kolumny lewego wiersza stają się stałymi (jak plan_for podzapytań skorelowanych)
             let mut plan = (**p).clone();
             plan.each_expr(&mut |e| e.map_columns(1, &mut |c| Bound::Const(row[c].clone())));
+            cx.begin(&j.right);
             return Ok(Candidates::Lateral(Box::new(Query::new(Arc::new(plan)))));
         }
         if matches!(self.right, Right::Undecided) {
@@ -931,7 +1043,13 @@ impl JoinState {
                 {
                     return Ok(Candidates::Known(rows, 0));
                 }
-                if let Some((rows, size)) = lookup(j, t, project(key(), row, Some(cx))?, self.right_columns, cx)? {
+                let values = project(key(), row, Some(cx))?;
+                let columns = self.right_columns;
+                let found = match cx.traced {
+                    false => lookup(j, t, values, columns, cx)?,
+                    true => explain::all(j.right.id, || lookup(j, t, values, columns, cx), |f| f.as_ref().map(|f| f.0.len()))?,
+                };
+                if let Some((rows, size)) = found {
                     return Ok(match memo {
                         Some(m) => m.put(rows, size),
                         None => Candidates::Rows(rows.into_iter()),
@@ -954,6 +1072,7 @@ impl JoinState {
             return Ok(());
         }
         let mut state = State::new(&j.right);
+        cx.begin(&j.right);
         if let Some(needed) = &self.right_needed {
             state.prune(&j.right, needed.clone());
         }
@@ -973,6 +1092,16 @@ impl JoinState {
         let hash = (!j.keys.is_empty()).then(|| index.into_iter().map(|(k, v)| (k, v.into())).collect());
         self.right = Right::Loaded { rows, hash };
         Ok(())
+    }
+}
+
+/// Następny wiersz prawej strony LATERAL, który spełnia jej warunek.
+fn accepted(cx: &Cx, right: &Node, mut next: impl FnMut() -> Result<Option<Vec<Value>>>) -> Result<Option<Vec<Value>>> {
+    loop {
+        match next()? {
+            Some(row) if !cx.accepts(right.filter.as_ref(), &row)? => {}
+            row => return Ok(row),
+        }
     }
 }
 
@@ -1034,6 +1163,10 @@ pub struct Query {
 }
 
 impl Query {
+    pub fn plan(&self) -> &SelectPlan {
+        &self.plan
+    }
+
     pub fn new(plan: Arc<SelectPlan>) -> Query {
         let seen = plan.distinct.then(HashSet::new);
         let takes = plan.items.is_sorted_by(|a, b| matches!((a, b), (Bound::Column(a), Bound::Column(b)) if a < b))
@@ -1053,6 +1186,9 @@ impl Query {
         }
         // bez FROM: jeden pusty wiersz
         self.collected = Some(Vec::new().into_iter());
+        if cx.traced {
+            return explain::all(self.plan.ids + explain::RESULT, || Ok(cx.accepts(self.plan.filter.as_ref(), &[])?.then(Vec::new)), |r| Some(r.iter().len()));
+        }
         Ok(cx.accepts(self.plan.filter.as_ref(), &[])?.then(Vec::new))
     }
 
@@ -1060,8 +1196,9 @@ impl Query {
     fn expanded(&mut self, stage: usize, cx: &Cx) -> Result<Option<Vec<Value>>> {
         let Some(mut state) = self.expanding.take() else { return self.input(cx) };
         let plan = self.plan.clone();
+        let step = if stage == expand::GROUP { explain::EXPAND_GROUP } else { explain::EXPAND_LAST };
         let row = match &plan.expand {
-            Some(e) => state.next(e, stage, cx, &mut || self.input(cx)),
+            Some(e) => cx.one(plan.ids + step, || state.next(e, stage, cx, &mut || self.input(cx))),
             None => self.input(cx),
         };
         self.expanding = Some(state);
@@ -1082,6 +1219,9 @@ impl Query {
             self.plan = Arc::new(SelectPlan { from: Some(better), ..(*self.plan).clone() });
         }
         let plan = self.plan.clone();
+        if let Some(from) = &plan.from {
+            cx.begin(from);
+        }
         let goal = wanted(&plan, self.limit, self.offset);
         let mut in_order = false;
         if let Some(Node { kind: NodeKind::Table(t), filter, .. }) = &plan.from {
@@ -1102,21 +1242,24 @@ impl Query {
             return Ok(());
         }
         if let Some(g) = &plan.group {
-            self.collected = Some(self.group(g, cx)?.into_iter());
+            self.collected = Some(cx.all(plan.ids + explain::GROUP, || self.group(g, cx))?.into_iter());
         }
         if !plan.windows.is_empty() {
-            let mut rows = Vec::new();
-            while let Some(row) = self.input(cx)? {
-                rows.push(row);
-            }
             let width = match (&plan.group, &plan.from) {
                 (Some(g), _) => g.keys.len() + g.aggregates.len(),
                 (None, from) => from.as_ref().map_or(0, |n| n.width),
             };
-            self.collected = Some(window::run(&plan.windows, width, rows, cx)?.into_iter());
+            let rows = cx.all(plan.ids + explain::WINDOW, || {
+                let mut rows = Vec::new();
+                while let Some(row) = self.input(cx)? {
+                    rows.push(row);
+                }
+                window::run(&plan.windows, width, rows, cx)
+            })?;
+            self.collected = Some(rows.into_iter());
         }
         if !plan.order.is_empty() {
-            self.collected = Some(self.sort(cx)?.into_iter());
+            self.collected = Some(cx.all(plan.ids + explain::SORT, || self.sort(cx))?.into_iter());
         }
         Ok(())
     }
@@ -1147,6 +1290,18 @@ impl Query {
     }
 
     pub fn next(&mut self, cx: &Cx) -> Result<Option<Vec<Value>>> {
+        if cx.traced { self.measured(cx) } else { self.advance(cx) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn measured(&mut self, cx: &Cx) -> Result<Option<Vec<Value>>> {
+        let (plan, first) = (self.plan.clone(), !self.started);
+        explain::output(&plan, first, || self.advance(cx))
+    }
+
+    #[inline(always)]
+    fn advance(&mut self, cx: &Cx) -> Result<Option<Vec<Value>>> {
         if !self.started {
             // „cała baza” zapada od razu, także gdy zapytanie nie znajdzie żadnego wiersza
             if self.plan.locking.as_ref().is_some_and(|l| l.whole) && rowlock::active() {
@@ -1176,6 +1331,9 @@ impl Query {
                 && !seen.insert(group_key_with(&out, &self.plan.distinct_collations))
             {
                 continue;
+            }
+            if cx.traced && self.plan.distinct {
+                explain::unique(&self.plan);
             }
             if self.offset > 0 {
                 self.offset -= 1;

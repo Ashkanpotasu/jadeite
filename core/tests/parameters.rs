@@ -56,6 +56,8 @@ fn types_come_from_the_context() {
         ("SELECT * FROM t WHERE id = $1 OR a = $1", "bigint"),
         ("SELECT * FROM w WHERE num = $1", "integer"),
         ("EXPLAIN SELECT * FROM t WHERE id = $1", "bigint"),
+        ("EXPLAIN ANALYZE UPDATE t SET a = $1 WHERE id = $2", "integer, bigint"),
+        ("EXPLAIN (COSTS off) INSERT INTO t (id, a) VALUES ($1, $2)", "bigint, integer"),
         // zmiany danych
         ("INSERT INTO t VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
             "bigint, integer, character varying(20), numeric(10,2), date, timestamp with time zone, jsonb, integer[], vector(3)"),

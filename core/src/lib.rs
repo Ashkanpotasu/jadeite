@@ -397,7 +397,7 @@ impl Db {
     }
 
     fn execute_prepared(&self, p: &sql::Prepared, sql: &str, params: &[Value], settings: &Settings, owner: u64) -> Result<u64> {
-        if p.is_select() {
+        if p.is_select() || p.is_explain() {
             return Err(sql::unexpected_rows());
         }
         let n = self.run_prepared(p, sql, params, settings, owner)?.0;
@@ -835,7 +835,7 @@ impl<'db> Transaction<'db> {
             return self.savepoint_command(c).map(|()| 0);
         }
         self.sql(|view, scope, deferred| {
-            if p.is_select() {
+            if p.is_select() || p.is_explain() {
                 return Err(sql::unexpected_rows());
             }
             if p.is_vacuum() {

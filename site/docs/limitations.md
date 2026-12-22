@@ -13,7 +13,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
     - Queries: `DISTINCT ON`, `ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP` (such as `percentile_cont`), `FETCH ... WITH TIES`, `TABLESAMPLE`, `ROWS FROM (...)`,
       `EXCLUDE` in window frames, a window based on another window, and subqueries in `RETURNING`.
     - Statements: `COPY`, `LOCK TABLE`, `PREPARE`, `DECLARE CURSOR`, `LISTEN` / `NOTIFY`, `ANALYZE` (the planner does not need it).
-    - `EXPLAIN` for data-modifying statements, and `EXPLAIN ANALYZE`.
+    - `EXPLAIN` options other than `ANALYZE`, `COSTS`, `TIMING`, `SUMMARY` and `FORMAT TEXT` (no `BUFFERS`, `VERBOSE` or JSON output). `EXPLAIN ANALYZE` counts the time of triggers and foreign keys in the data-changing node, and does not
+      show the join between the target and the `FROM` / `USING` source as a separate node.
     - Functions: `currval`, `version`, `md5`, `sha256`, `stddev`, `variance`, `bit_and`, advisory locks, `json_value` and `json_table`, and `date + time`.
 - **No roles or privileges:** no `CREATE ROLE`, `GRANT` or row-level security. Access is controlled by the file, its password and the server password.
 - **No `pg_catalog`:** `pg_class` and similar tables do not exist; use `information_schema` or JDBC metadata.
@@ -78,8 +79,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 
 - **Not supported:** `CONCURRENTLY`. `ASC`/`DESC`, `NULLS FIRST/LAST` and `INCLUDE` work per key column
   (0.5.0); GIN and HNSW do not take these options.
-- **Partial indexes** are used when the query's `WHERE` clearly contains the index condition. PostgreSQL also
-  proves implications such as `x > 10` ⇒ `x > 5`.
+- **Partial indexes** are used when the query's `WHERE` contains the index condition or, since 0.10.0, a stronger comparison
+  of the same expression with a constant (`x > 10`, `x = 7` or `x IN (6, 7)` for an index `WHERE x > 5`). Implications that need several columns are not proven.
 - **Foreign keys** can refer only to a unique index on plain columns without `WHERE`.
 - **GIN:**
     - Indexes one column or expression only.

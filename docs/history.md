@@ -1305,3 +1305,18 @@ Współdzielony format pliku **26** (`core/tests/data/format25.jdt` i `format26.
 - **Liquibase 5:** `setTableRemarks` działa tam tylko dla klasy `PostgresDatabase` (kolumny i widoki dla całej rodziny), a `createTable` pomijał `remarks` tabeli bez ostrzeżenia. Dodany `JadeiteTableRemarksGenerator`.
 - **Błąd z 22a znaleziony przy okazji:** pamięć schematu trzymała cały opis sekwencji pod jej numerem, więc po `SET SCHEMA` albo zmianie nazwy schematu `DROP SEQUENCE` i `DROP SCHEMA CASCADE` zostawiały sekwencję w pliku. Teraz wspólny jest tylko licznik (`moved_sequence_is_dropped_and_altered_where_it_is`).
 - **Testy:** `core/tests/comments.rs`, `corruption.rs`, `statements_are_atomic_at_every_check`, `DriverTest.comments`, `LiquibaseTest`, `FlywayTest`, `@Comment` w `spring-test` (Hibernate, Flyway i Liquibase dają to samo), sonda `comments.sql` (PG 19: 4 010/4 010, bez różnic za pierwszym razem).
+
+## 22f: `EXPLAIN ANALYZE`, `MERGE` po kluczu, indeksy częściowe (22 grudnia 2026)
+
+Format 26 i protokół 24 bez zmian.
+
+- **`EXPLAIN` dla zmian danych:** opis powstaje w `exec/describe.rs`, tą samą drogą co opis parametrów dla JDBC, więc nie potrzebuje pisarza i niczego nie wykonuje.
+- **`EXPLAIN ANALYZE`:** instrukcja idzie zwykłą drogą, a `Recorder` w zmiennej wątku zbiera linie i pomiary według numeru węzła (`plan::new_ids`). Numer jest potrzebny, bo JOIN-y są układane od nowa przy każdym wykonaniu. Bez `EXPLAIN` zostaje jedno sprawdzenie flagi w `Cx`.
+- **Wygląd jak w PostgreSQL 18:** średnie na jedno powtórzenie, `never executed`, `Rows Removed by Filter`. Dodatkowo `Tuples: inserted=.. updated=.. deleted=..` przy każdej zmianie danych i `Whole Table: cleared at once` dla `DELETE` bez `WHERE`.
+- **`MERGE` po kluczu:** równości `cel = źródło` z `ON` dają po jednym wyszukaniu na każdy inny klucz ze źródła. Wybór: szacunek z kilku kluczy, a w trakcie licznik przeczytanych wierszy – gdy przekroczy koszt pełnego odczytu, `MERGE` wraca do niego.
+- **Indeksy częściowe (`access::follows`):** `x > 10`, `x = 7`, `x IN (...)` i `BETWEEN` dowodzą `x > 5`. Dwie stałe są porównywane tylko, gdy wynik jest pewny także po zamianie na `double` (2^53 i 2^53 + 1 to dla `double` ta sama liczba).
+- **Testy:** `core/tests/explain.rs`; w `differential.rs` każde losowe zapytanie idzie też przez `EXPLAIN` i `EXPLAIN ANALYZE` (to samo drzewo i liczba wierszy), co czwarta losowa zmiana jest wykonywana przez `EXPLAIN ANALYZE`, a `MERGE` po kluczu jest porównywany z pełnym odczytem;
+  `statements_are_atomic_at_every_check`, `deepest_inputs_fit_on_a_small_stack`, `DriverTest.explainAnalyze`.
+- **Pomiar `MERGE` (tabela 200 tys. wierszy w pamięci, najlepszy z 5):** źródło 1 wiersz 41,5 → 0,02 ms, 100 wierszy 40,7 → 0,12 ms, 10 tys. wierszy 49,2 → 10,8 ms.
+- **Pomiar zwykłych zapytań (6 naprzemiennych przebiegów, mediany, czas stara → nowa):** `EXISTS` −0,2%, JOIN po kluczu −0,1%, `row_number()` +0,6%, odczyt przez indeks +1,6%, odczyt po kluczu +3,4%, `UNION` +4,0%, `ORDER BY ... DESC LIMIT` +5,2%.
+  Pierwsza wersja spowalniała `generate_series` o 27%, bo kod pomiaru rozbił pętlę po wierszach na dwie funkcje. Dlatego pomiar jest w osobnych funkcjach `measured` (`#[cold]`), a `advance` ma `#[inline(always)]` – nie zmieniać bez pomiaru.

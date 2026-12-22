@@ -319,6 +319,19 @@ impl BinOp {
     }
 }
 
+/// Opcje `EXPLAIN (...)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExplainOptions {
+    /// Wykonaj instrukcję i pokaż pomiary.
+    pub analyze: bool,
+    /// Pokaż szacowane liczby wierszy.
+    pub costs: bool,
+    /// Pokaż czas każdego kroku.
+    pub timing: bool,
+    /// Pokaż na końcu czas planowania i wykonania.
+    pub summary: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     /// Pusty tekst albo sam komentarz.
@@ -367,7 +380,8 @@ pub enum Statement {
     AlterSequence { name: ObjectName, if_exists: bool, increment: Option<i64>, restart: Option<Option<i64>> },
     Insert(Insert),
     Select(Box<Select>),
-    Explain(Box<Select>),
+    /// `EXPLAIN [ANALYZE] instrukcja`: opis wykonania; z `ANALYZE` instrukcja naprawdę się wykonuje.
+    Explain(ExplainOptions, Box<Statement>),
     Update(Update),
     Delete { table: TableRef, using: Option<From>, filter: Option<Expr>, returning: Vec<SelectItem> },
     Merge(Box<Merge>),

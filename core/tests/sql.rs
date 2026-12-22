@@ -2576,7 +2576,7 @@ fn explain_and_plan_choice() {
     let sql = "SELECT * FROM line l JOIN customer c ON true JOIN orders o ON o.customer_id = c.id AND l.order_id = o.id WHERE o.total = 307 ORDER BY no";
     assert_eq!(show(&db, sql), "307|1|x|7|c|307|7|done|307; 307|2|y|7|c|307|7|done|307");
     assert_eq!(show(&db, &sql.replace("307", "307 AND gen_random_uuid() IS NULL")), "");
-    for (sql, want) in [("EXPLAIN ANALYZE SELECT 1", "0A000"), ("EXPLAIN DELETE FROM line", "0A000"), ("EXPLAIN SELECT nope", "42703"), ("EXPLAIN", "42601")] {
+    for (sql, want) in [("EXPLAIN SELECT nope", "42703"), ("EXPLAIN", "42601")] {
         assert_eq!(db.query(sql, &[]).err().unwrap().sqlstate(), want, "{sql}");
     }
     assert_eq!(db.execute("EXPLAIN SELECT 1", &[]).unwrap_err().sqlstate(), "0100E");
@@ -3372,6 +3372,54 @@ fn partial_index_predicates_follow_three_valued_logic() {
     assert!(!uses(&db, "SELECT id FROM t WHERE y = 1 AND flag IS NOT TRUE", "t_known"));
     assert!(uses(&db, "SELECT id FROM t WHERE y = 1 AND flag IS FALSE", "t_known"));
     db.check_integrity().unwrap();
+}
+
+/// Indeks częściowy przydaje się też wtedy, gdy warunek zapytania jest ostrzejszy niż warunek indeksu.
+#[test]
+fn partial_index_follows_from_a_stronger_condition() {
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            "x > 5",
+            &["x > 10", "x > 5", "x >= 6", "x = 7", "10 < x", "x IN (6, 7)", "x BETWEEN 6 AND 9", "x > 5.5", "x = 6 OR x > 100", "(x > 7 AND y > 0)", "x = 2 + 5"],
+            &["x > 4", "x >= 5", "x < 10", "x <> 7", "x IN (5, 6)", "x BETWEEN 5 AND 9", "y > 10", "x = 6 OR y = 1", "x > NULL", "NOT (x > 10)", "x IS NOT NULL"],
+        ),
+        ("x <= 5", &["x < 5", "x <= 5", "x < 3", "x = 5", "x BETWEEN 1 AND 5"], &["x < 6", "x <= 6", "x = 6", "x > 1"]),
+        ("x <> 5", &["x > 5", "x < 5", "x = 4", "5 <> x", "x IN (4, 6)", "x >= 6"], &["x >= 5", "x <= 5", "x > 4", "x <> 4", "x IN (4, 5)"]),
+        ("x IN (1, 2, 3)", &["x = 2", "x IN (1, 3)", "x = 1 OR x = 3"], &["x = 4", "x IN (1, 4)", "x < 3", "x >= 1 AND x <= 3"]),
+        ("x NOT IN (1, 2)", &["x = 3", "x > 2", "x < 1", "x IN (3, 4)"], &["x > 1", "x = 2", "x <> 1"]),
+        ("x BETWEEN 1 AND 10", &["x BETWEEN 2 AND 9", "x > 1 AND x < 5", "x = 10"], &["x > 1", "x BETWEEN 0 AND 9"]),
+        ("x > 5 AND y > 0", &["x > 6 AND y > 1", "x = 6 AND y = 1"], &["x > 6", "y > 1"]),
+        ("x < 0 OR x > 5", &["x < -1", "x > 6", "x = 6 OR x = -3"], &["x > 4", "x = 0 OR x = 6"]),
+        ("s > 'b'", &["s > 'c'", "s = 'bb'", "s >= 'c'"], &["s > 'a'", "s COLLATE \"pl-x-icu\" > 'c'"]),
+        ("lower(s) = 'a'", &["lower(s) = 'a'"], &["s = 'a'", "lower(s) = 'b'"]),
+        ("big > 9007199254740992", &["big > 9007199254740995"], &["big > 9007199254740993::float8"]),
+    ];
+    for (condition, yes, no) in cases {
+        let db = TempDb::with(&[
+            "CREATE TABLE t (id INT PRIMARY KEY, x INT, y INT, s TEXT, big BIGINT, k INT)",
+            &format!("CREATE INDEX part ON t (k) WHERE {condition}"),
+            "INSERT INTO t SELECT g, g % 20 - 5, g % 7, chr(97 + g % 5) || CASE g % 3 WHEN 0 THEN '' ELSE 'b' END, 9007199254740990 + g % 10, g FROM generate_series(1, 2000) g",
+        ]);
+        for (list, want) in [(yes, true), (no, false)] {
+            for q in *list {
+                let sql = format!("SELECT id FROM t WHERE k = 40 AND ({q})");
+                assert_eq!(show(&db, &format!("EXPLAIN {sql}")).contains("using part"), want, "WHERE {condition} <- {q}");
+                assert_eq!(show(&db, &sql), show(&db, &sql.replace("k = 40", "k + 0 = 40")), "{sql}");
+            }
+        }
+    }
+    // wartość parametru jest znana dopiero przy wykonaniu, a plan z pamięci nie może zapamiętać wyboru
+    let db = TempDb::with(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, x INT, k INT)",
+        "CREATE INDEX part ON t (k) WHERE x > 5",
+        "INSERT INTO t SELECT g, g % 10, g % 100 FROM generate_series(1, 3000) g",
+    ]);
+    for (limit, want) in [(7, 30), (3, 30), (8, 30), (9, 0)] {
+        for _ in 0..3 {
+            let n = db.query("SELECT id FROM t WHERE k = 19 AND x > $1", &[Value::Integer(limit)]).unwrap().count();
+            assert_eq!(n, if want == 30 { 30 } else { 0 }, "{limit}");
+        }
+    }
 }
 
 /// Losowe zmiany i zapytania na dwóch takich samych tabelach: z indeksami na wyrażeniach
@@ -6026,6 +6074,9 @@ fn deepest_inputs_fit_on_a_small_stack() {
                     let rows = rows.unwrap_or_else(|e| panic!("{}…: {e}", &sql[..sql.len().min(60)]));
                     // tekst wyniku też (sterownik JDBC wysyła jsonb jako tekst)
                     rows.iter().for_each(|r| r.values().iter().for_each(|v| drop(v.to_string())));
+                    for explain in ["EXPLAIN", "EXPLAIN ANALYZE"] {
+                        db.query(&format!("{explain} {sql}"), &[]).unwrap_or_else(|e| panic!("{explain} {}…: {e}", &sql[..sql.len().min(60)]));
+                    }
                 }
                 for (n, f) in (1..60).flat_map(|n| [(n, "late"), (n, "later")]) {
                     let fresh = Db::memory().unwrap(); // bez zapamiętanych planów
@@ -7766,7 +7817,6 @@ fn merge_like_postgres() {
         ("MERGE INTO inv t USING feed s ON t.id = s.id WHEN NOT MATCHED BY TARGET AND t.qty > 0 THEN DO NOTHING", "42P01"),
         ("MERGE INTO inv t USING feed s ON t.id = s.id WHEN NOT MATCHED BY SOURCE AND s.delta > 0 THEN DO NOTHING", "42P01"),
         ("MERGE INTO inv USING inv ON inv.id = inv.id WHEN MATCHED THEN DO NOTHING", "42712"),
-        ("EXPLAIN MERGE INTO inv t USING feed s ON t.id = s.id WHEN MATCHED THEN DO NOTHING", "0A000"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");
     }
@@ -8160,12 +8210,8 @@ fn data_modifying_ctes_read_earlier_ctes() {
         // zapytanie widoku czyta swoją tabelę `arch`, a nie WITH o tej samej nazwie
         ("WITH arch AS (SELECT 1000 id), d AS (UPDATE v SET a = 7 RETURNING id, a) SELECT * FROM d", "3|7; 5|7"),
     ]);
-    for (sql, want) in [
-        ("WITH a AS (INSERT INTO arch SELECT * FROM b RETURNING *), b AS (SELECT 1, 2) SELECT * FROM a", "42P01"),
-        ("EXPLAIN WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", "0A000"),
-    ] {
-        assert_eq!(db.query(sql, &[]).err().map(|e| e.sqlstate()), Some(want), "{sql}");
-    }
+    let sql = "WITH a AS (INSERT INTO arch SELECT * FROM b RETURNING *), b AS (SELECT 1, 2) SELECT * FROM a";
+    assert_eq!(db.query(sql, &[]).err().map(|e| e.sqlstate()), Some("42P01"));
 }
 
 /// Kilka zmian danych w jednym WITH: wiersz zmienia tylko pierwsza (jak w PostgreSQL), a klucze obce są sprawdzane na końcu.
@@ -8268,7 +8314,6 @@ fn with_before_a_data_change() {
         ("WITH x AS (DELETE FROM t) INSERT INTO arch SELECT * FROM x", "0A000"),
         ("WITH x AS (SELECT 1), x AS (SELECT 2) DELETE FROM t", "42712"),
         ("WITH x AS (SELECT nope FROM t) DELETE FROM t", "42703"),
-        ("EXPLAIN WITH x AS (SELECT 1) DELETE FROM t", "0A000"),
         ("CREATE VIEW w AS WITH x AS (SELECT 1) DELETE FROM t", "0A000"),
         ("WITH x AS (SELECT 1) TRUNCATE t", "42601"),
         ("WITH x AS (SELECT 1) INSERT INTO nowhere SELECT * FROM x", "42P01"),

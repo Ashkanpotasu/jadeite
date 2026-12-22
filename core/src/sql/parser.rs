@@ -1203,14 +1203,11 @@ impl<'a> Parser<'a> {
             "with" => self.with_statement(),
             "explain" => {
                 self.advance();
-                self.reject(&["analyze", "analyse", "verbose", "insert", "update", "delete", "merge"])?;
-                if self.is_op("(") && !self.parenthesized_query() {
-                    return Err(self.unsupported("EXPLAIN with options"));
-                }
-                if !self.starts_query() {
+                let options = self.explain_options()?;
+                if !self.starts_query() && !self.starts_data_change() {
                     return Err(self.unexpected());
                 }
-                Ok(Statement::Explain(Box::new(self.select()?)))
+                Ok(Statement::Explain(options, Box::new(self.statement()?)))
             }
             "insert" | "update" | "delete" | "merge" => self.data_change(),
             "truncate" => self.truncate(),
@@ -1370,6 +1367,78 @@ impl<'a> Parser<'a> {
             Tok::Word(w) if w == "delete" => self.delete(),
             Tok::Word(w) if w == "merge" => self.merge().map(|m| Statement::Merge(Box::new(m))),
             _ => Err(self.unexpected()),
+        }
+    }
+
+    /// `EXPLAIN [ANALYZE]` albo `EXPLAIN (opcja [wartość], ...)`.
+    fn explain_options(&mut self) -> Result<ExplainOptions> {
+        let mut out = ExplainOptions { analyze: false, costs: true, timing: false, summary: false };
+        let (mut timing, mut summary) = (None, None);
+        if self.is_op("(") && !self.parenthesized_query() {
+            self.advance();
+            loop {
+                let (name, pos) = (self.peek().clone(), self.pos());
+                let (Tok::Word(name) | Tok::Quoted(name)) = name else { return Err(self.unexpected()) };
+                match name.as_str() {
+                    "verbose" | "settings" | "generic_plan" | "buffers" | "serialize" | "wal" | "memory" | "io" => {
+                        return Err(self.unsupported(&format!("EXPLAIN option {}", name.to_uppercase())));
+                    }
+                    "format" => {
+                        self.advance();
+                        let value = self.peek().clone();
+                        self.advance();
+                        match value {
+                            Tok::Word(f) | Tok::Quoted(f) | Tok::String(f) if f.eq_ignore_ascii_case("text") => {}
+                            Tok::Word(f) | Tok::Quoted(f) | Tok::String(f) if ["xml", "json", "yaml"].contains(&&*f.to_lowercase()) => {
+                                return Err(sql_err_at("0A000", format!("EXPLAIN format {} is not supported yet", f.to_uppercase()), pos));
+                            }
+                            Tok::Word(f) | Tok::Quoted(f) | Tok::String(f) => {
+                                return Err(sql_err_at("22023", format!("unrecognized value for EXPLAIN option \"format\": \"{f}\""), pos));
+                            }
+                            _ => return Err(self.unexpected()),
+                        }
+                    }
+                    "analyze" | "analyse" | "costs" | "timing" | "summary" => {
+                        self.advance();
+                        let on = self.explain_flag(&name)?;
+                        match name.as_str() {
+                            "costs" => out.costs = on,
+                            "timing" => timing = Some(on),
+                            "summary" => summary = Some(on),
+                            _ => out.analyze = on,
+                        }
+                    }
+                    _ => return Err(sql_err_at("42601", format!("unrecognized EXPLAIN option \"{name}\""), pos)),
+                }
+                if !self.eat_op(",") {
+                    break;
+                }
+            }
+            self.expect_op(")")?;
+        } else {
+            out.analyze = self.eat_kw("analyze") || self.eat_kw("analyse");
+            self.reject(&["verbose"])?;
+        }
+        if timing == Some(true) && !out.analyze {
+            return Err(sql_err("22023", "EXPLAIN option TIMING requires ANALYZE"));
+        }
+        out.timing = timing.unwrap_or(out.analyze);
+        out.summary = summary.unwrap_or(out.analyze);
+        Ok(out)
+    }
+
+    /// Wartość opcji włącz/wyłącz; bez wartości znaczy „włącz”.
+    fn explain_flag(&mut self, option: &str) -> Result<bool> {
+        let (value, pos) = match self.peek() {
+            Tok::Op("," | ")") => return Ok(true),
+            Tok::Word(v) | Tok::Quoted(v) | Tok::String(v) | Tok::Number(v) => (v.to_lowercase(), self.pos()),
+            _ => return Err(self.unexpected()),
+        };
+        self.advance();
+        match value.as_str() {
+            "true" | "on" | "1" => Ok(true),
+            "false" | "off" | "0" => Ok(false),
+            _ => Err(sql_err_at("42601", format!("{option} requires a Boolean value"), pos)),
         }
     }
 

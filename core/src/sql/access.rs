@@ -1,7 +1,9 @@
 //! Dostęp do wierszy tabeli: wybór klucza, zakresu lub indeksu na podstawie warunku
 //! i [`Cursor`], który czyta wybrane wiersze.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::ops::Bound as Range;
 
 use super::arrayfn::ArrayFn;
@@ -9,7 +11,7 @@ use super::ast::BinOp;
 use super::catalog::{Index, KeyOpt, Part, Table};
 use super::codec::{VALUES, index_target, push_key_collated, push_part};
 use super::collation::Collation;
-use super::expr::{Bound, Subqueries, eval};
+use super::expr::{Bound, Subqueries, cmp_with, eval};
 use super::gin::{self, Ops, Plan};
 use super::hnsw;
 use super::settings;
@@ -97,14 +99,7 @@ impl Limits {
             let bounds = match p {
                 Bound::Compare(op, c, l, r) if is_col(l) && fits(*op, c, coll) => [Some((*op, &**r)), None],
                 Bound::Compare(op, c, l, r) if is_col(r) && fits(*op, c, coll) => {
-                    let flipped = match op {
-                        BinOp::Lt => BinOp::Gt,
-                        BinOp::Le => BinOp::Ge,
-                        BinOp::Gt => BinOp::Lt,
-                        BinOp::Ge => BinOp::Le,
-                        op => *op,
-                    };
-                    [Some((flipped, &**l)), None]
+                    [Some((flip(*op), &**l)), None]
                 }
                 Bound::Between(b) if !b.not && is_col(&b.expr) && b.collation == *coll => {
                     [Some((BinOp::Ge, &b.low)), Some((BinOp::Le, &b.high))]
@@ -169,9 +164,14 @@ impl Candidate {
 /// Indeksy, których pierwsze kolumny są ustalone przez `=` (pierwsza także przez IN), a następna
 /// może mieć zakres. `ranges: false` pomija indeksy z samym zakresem.
 fn candidates(table: &Table, parts: &[&Bound], ranges: bool, cx: Subqueries) -> Result<Vec<Candidate>> {
+    candidates_of(table, &table.indexes, 0, parts, ranges, cx)
+}
+
+/// Jak [`candidates`], ale tylko dla `indexes`, czyli wycinka indeksów tabeli od numeru `first`.
+fn candidates_of(table: &Table, indexes: &[Index], first: usize, parts: &[&Bound], ranges: bool, cx: Subqueries) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
-    for (i, ix) in table.indexes.iter().enumerate() {
-        if !ix.is_btree() || !usable(ix, parts) {
+    for (i, ix) in (first..).zip(indexes) {
+        if !ix.is_btree() || !usable(ix, parts, cx) {
             continue;
         }
         let mut prefixes = vec![Vec::new()];
@@ -266,7 +266,7 @@ fn gin_candidates(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Vec
     let mut out = Vec::new();
     for (index, ix) in table.indexes.iter().enumerate() {
         let Some(ops) = ix.gin else { continue };
-        if !usable(ix, parts) {
+        if !usable(ix, parts, cx) {
             continue;
         }
         let mut plans = Vec::new();
@@ -404,29 +404,48 @@ pub(super) fn predicate_matches(ix: &Index, filter: Option<&Bound>) -> bool {
     let Some(f) = filter else { return false };
     let mut parts = Vec::new();
     conjuncts(f, &mut parts);
-    usable(ix, &parts)
+    usable(ix, &parts, None)
 }
 
 /// Czy indeksu można użyć przy tym warunku: zwykły zawsze, częściowy – gdy warunek zapytania
 /// gwarantuje warunek indeksu (wiersze spoza niego nie mają wpisów).
-fn usable(ix: &Index, parts: &[&Bound]) -> bool {
+fn usable(ix: &Index, parts: &[&Bound], cx: Subqueries) -> bool {
     let Some(p) = &ix.predicate else { return true };
-    if !p.valid_here() {
-        return false;
-    }
-    let mut need = Vec::new();
-    conjuncts(&p.bound, &mut need);
-    need.iter().all(|n| parts.iter().any(|q| implies(q, n)))
+    p.valid_here() && implied(parts, &p.bound, cx)
 }
 
-/// Czy z prawdziwości `q` wynika prawdziwość `n` (proste przypadki, jak w PostgreSQL)?
-fn implies(q: &Bound, n: &Bound) -> bool {
+/// Czy z członów `parts`, połączonych przez AND, wynika prawdziwość `n`? `false` znaczy też „nie wiadomo”.
+fn implied(parts: &[&Bound], n: &Bound, cx: Subqueries) -> bool {
+    if parts.iter().any(|q| implies(q, n, cx)) {
+        return true;
+    }
+    match n {
+        Bound::And(list) => list.iter().all(|n| implied(parts, n, cx)),
+        Bound::Or(list) => list.iter().any(|n| implied(parts, n, cx)),
+        // każda granica może wynikać z innego członu
+        Bound::Between(b) if !b.not => {
+            let bound = |op, v: &Bound| Bound::Compare(op, b.collation.clone(), Box::new(b.expr.clone()), Box::new(v.clone()));
+            implied(parts, &bound(BinOp::Ge, &b.low), cx) && implied(parts, &bound(BinOp::Le, &b.high), cx)
+        }
+        _ => false,
+    }
+}
+
+/// Czy z prawdziwości samego `q` wynika prawdziwość `n` (przypadki, które zna też PostgreSQL)?
+fn implies(q: &Bound, n: &Bound, cx: Subqueries) -> bool {
     if q == n {
         return true;
     }
+    if let Bound::Or(list) = q {
+        return list.iter().all(|q| {
+            let mut parts = Vec::new();
+            conjuncts(q, &mut parts);
+            implied(&parts, n, cx)
+        });
+    }
     match (q, n) {
         // równość i różność w odwrotnej kolejności
-        (Bound::Compare(a @ (BinOp::Eq | BinOp::Ne), c, l, r), Bound::Compare(b, nc, nl, nr)) => a == b && c == nc && l == nr && r == nl,
+        (Bound::Compare(a @ (BinOp::Eq | BinOp::Ne), c, l, r), Bound::Compare(b, nc, nl, nr)) if a == b && c == nc && l == nr && r == nl => true,
         // `x IS NOT NULL` wynika z każdego porównania x (porównanie z NULL nigdy nie jest prawdą)
         (_, Bound::IsNull { expr, not: true }) => match q {
             Bound::Compare(_, _, l, r) => l == expr || r == expr,
@@ -436,7 +455,82 @@ fn implies(q: &Bound, n: &Bound) -> bool {
             Bound::IsBool { expr: e, not: false, .. } => e == expr,
             _ => false,
         },
+        (_, Bound::Compare(op, coll, l, r)) => {
+            let (expr, op, limit) = match (constant(r, cx), constant(l, cx)) {
+                (Some(v), _) => (l, *op, v),
+                (None, Some(v)) => (r, flip(*op), v),
+                _ => return false,
+            };
+            forces(q, expr, coll, cx, &|known, v| follows(known, v, op, &limit, coll))
+        }
+        (_, Bound::In(i)) => {
+            let Some(list) = i.list.iter().map(|e| constant(e, cx)).collect::<Option<Vec<_>>>() else { return false };
+            forces(q, &i.expr, &i.collation, cx, &|known, v| match i.not {
+                false => known == BinOp::Eq && list.iter().any(|x| follows(known, v, BinOp::Eq, x, &i.collation)),
+                true => list.iter().all(|x| follows(known, v, BinOp::Ne, x, &i.collation)),
+            })
+        }
         _ => false,
+    }
+}
+
+/// Czy `q` ogranicza wyrażenie `expr` tak, że każde z jego ograniczeń „`expr` op wartość” wystarcza (`enough`)?
+fn forces(q: &Bound, expr: &Bound, coll: &Collation, cx: Subqueries, enough: &dyn Fn(BinOp, &Value) -> bool) -> bool {
+    let holds = |op, e: &Bound| constant(e, cx).is_some_and(|v| enough(op, &v));
+    match q {
+        Bound::Compare(op, c, l, r) if c == coll => (**l == *expr && holds(*op, r)) || (**r == *expr && holds(flip(*op), l)),
+        Bound::Between(b) if !b.not && b.collation == *coll && b.expr == *expr => holds(BinOp::Ge, &b.low) || holds(BinOp::Le, &b.high),
+        Bound::In(i) if !i.not && i.collation == *coll && i.expr == *expr => i.list.iter().all(|e| holds(BinOp::Eq, e)),
+        _ => false,
+    }
+}
+
+/// Czy z „x `known` v” wynika „x `op` limit”?
+fn follows(known: BinOp, v: &Value, op: BinOp, limit: &Value, coll: &Collation) -> bool {
+    let Some(order) = certain_order(v, limit, coll) else { return false };
+    match (known, op) {
+        (BinOp::Eq, BinOp::Eq) | (BinOp::Ne, BinOp::Ne) => order.is_eq(),
+        (BinOp::Eq, BinOp::Ne) => order.is_ne(),
+        (BinOp::Eq | BinOp::Ge, BinOp::Gt) | (BinOp::Ge, BinOp::Ne) => order.is_gt(),
+        (BinOp::Eq | BinOp::Ge | BinOp::Gt, BinOp::Ge) | (BinOp::Gt, BinOp::Gt | BinOp::Ne) => order.is_ge(),
+        (BinOp::Eq | BinOp::Le, BinOp::Lt) | (BinOp::Le, BinOp::Ne) => order.is_lt(),
+        (BinOp::Eq | BinOp::Le | BinOp::Lt, BinOp::Le) | (BinOp::Lt, BinOp::Lt | BinOp::Ne) => order.is_le(),
+        _ => false,
+    }
+}
+
+/// Kolejność dwóch stałych, z którymi porównywane jest to samo wyrażenie. `None`, gdy wyrażenie mogłoby je widzieć inaczej: każde
+/// porównanie sprowadza obie strony do wspólnego typu, więc `double` nie odróżnia np. 2^53 od 2^53 + 1.
+fn certain_order(a: &Value, b: &Value, coll: &Collation) -> Option<Ordering> {
+    let order = cmp_with(coll, a, b)?;
+    let exact = |v: &Value| matches!(v, Value::Numeric(_)) || v.as_i64().is_some();
+    if exact(a) && exact(b) {
+        let double = |v: &Value| match cast(v.clone(), DataType::Double, false) {
+            Ok(Value::Double(d)) => Some(d),
+            _ => None,
+        };
+        return (double(a)?.partial_cmp(&double(b)?) == Some(order)).then_some(order);
+    }
+    (a.data_type()?.general() == b.data_type()?.general()).then_some(order)
+}
+
+/// Wartość stałej; `None` dla NULL-a, wyrażenia z kolumną i parametru, którego wartości jeszcze nie ma.
+fn constant(e: &Bound, cx: Subqueries) -> Option<Value> {
+    if !e.is_const() || cx.is_none() && e.any(&|e| matches!(e, Bound::Param(_))) {
+        return None;
+    }
+    // błąd (np. dzielenie przez zero) zgłosi samo zapytanie
+    eval(e, &[], cx).ok().map(Cow::into_owned).filter(|v| !v.is_null())
+}
+
+/// Operator po zamianie stron.
+fn flip(op: BinOp) -> BinOp {
+    match op {
+        BinOp::Lt => BinOp::Gt,
+        BinOp::Le => BinOp::Ge,
+        BinOp::Gt => BinOp::Lt,
+        BinOp::Ge => BinOp::Le,
+        op => op,
     }
 }
 
@@ -478,6 +572,28 @@ pub fn equality_access(table: &Table, filter: &Bound, cx: Subqueries) -> Result<
     }
     let best = candidates(table, &parts, false, cx)?.into_iter().rev().max_by_key(|c| c.fixed * 2 + usize::from(c.exact()));
     Ok(best.map(|c| c.access))
+}
+
+/// Którędy szukać wierszy po równości: klucz główny (`Some(None)`) albo indeks o podanym numerze. `parts` to warunki
+/// dla jednej, przykładowej wartości; wygrywa droga z najmniejszą liczbą wierszy. `None` = zostaje cała tabela.
+pub fn best_lookup(table: &Table, parts: &[&Bound], cx: Subqueries, memo: &Estimates, source: &mut impl PageRead) -> Result<Option<Option<usize>>> {
+    let mut best = None;
+    for via in std::iter::once(None).chain((0..table.indexes.len()).map(Some)) {
+        let Some(access) = lookup(table, parts, via, cx)? else { continue };
+        let rows = estimate(table, &access, memo, source)?;
+        if best.is_none_or(|(least, _)| rows < least) {
+            best = Some((rows, via));
+        }
+    }
+    Ok(best.map(|(_, via)| via))
+}
+
+/// Dostęp przez równość wskazaną drogą (patrz [`best_lookup`]).
+pub fn lookup(table: &Table, parts: &[&Bound], via: Option<usize>, cx: Subqueries) -> Result<Option<Access>> {
+    Ok(match via {
+        None => Some(choose_primary(table, parts, cx)?).filter(|c| !c.is_scan()).map(|c| c.access),
+        Some(i) => candidates_of(table, &table.indexes[i..=i], i, parts, false, cx)?.pop().map(|c| c.access),
+    })
 }
 
 /// Ile razy drożej kosztuje wiersz przez indeks (wpis + osobne szukanie wiersza) niż kolejny
@@ -532,7 +648,7 @@ pub fn choose_access(table: &Table, filter: Option<&Bound>, wanted: Wanted, cx: 
     options.push((all, 1.0, primary));
     if !wanted.order.is_empty() {
         // indeks bez warunku, za to w dobrej kolejności
-        let ordered = |i: &usize| table.indexes[*i].is_btree() && !used.contains(i) && usable(&table.indexes[*i], &parts);
+        let ordered = |i: &usize| table.indexes[*i].is_btree() && !used.contains(i) && usable(&table.indexes[*i], &parts, cx);
         for index in (0..table.indexes.len()).filter(ordered) {
             let access = Access::Index { index, ranges: vec![(Vec::new(), Range::Unbounded)], exact: false };
             let c = by_index(table, Candidate { fixed: 0, access }, wanted.order);
@@ -566,7 +682,7 @@ fn hnsw_choice(table: &Table, parts: &[&Bound], wanted: Wanted, cx: Subqueries) 
     }
     for (index, ix) in table.indexes.iter().enumerate() {
         let Some(spec) = ix.hnsw else { continue };
-        if spec.ops.distance() != call.f || !is_part(&ix.parts[0], &call.args[0]) || !usable(ix, parts) {
+        if spec.ops.distance() != call.f || !is_part(&ix.parts[0], &call.args[0]) || !usable(ix, parts, cx) {
             continue;
         }
         let query = eval(&call.args[1], &[], cx)?.into_owned();

@@ -261,12 +261,15 @@ mod tests {
             "REINDEX DATABASE",
             "ALTER INDEX t_s RENAME TO t_renamed",
             "DROP INDEX t_j",
+            "EXPLAIN ANALYZE MERGE INTO t USING (SELECT id FROM c WHERE id % 40 = 1) x ON t.id = x.id WHEN MATCHED THEN UPDATE SET s = 'explained'",
+            "EXPLAIN ANALYZE WITH d AS (DELETE FROM c WHERE id % 40 = 2 RETURNING t) UPDATE t SET s = 'gone' FROM d WHERE d.t = t.id",
             "DELETE FROM c",
         ] {
+            let explain = sql.starts_with("EXPLAIN");
             let before = content(&db);
             let mut n = 1;
             loop {
-                let r = stopped(n, || db.execute(sql, &[]));
+                let r = stopped(n, || if explain { db.query(sql, &[]).map(|_| 0) } else { db.execute(sql, &[]) });
                 if !is_cancel(&r) {
                     r.unwrap_or_else(|e| panic!("{sql}: {e}"));
                     break;
@@ -278,7 +281,7 @@ mod tests {
                 let mut tx = db.begin().unwrap();
                 tx.execute("INSERT INTO c (id) VALUES (-1)", &[]).unwrap();
                 tx.savepoint("s").unwrap();
-                let in_tx = stopped(n, || tx.execute(sql, &[]));
+                let in_tx = stopped(n, || if explain { tx.query(sql, &[]).map(|_| 0) } else { tx.execute(sql, &[]) });
                 if is_cancel(&in_tx) {
                     assert!(matches!(tx.execute("DELETE FROM c", &[]), Err(Error::TransactionAborted)));
                     tx.rollback_to("s").unwrap();

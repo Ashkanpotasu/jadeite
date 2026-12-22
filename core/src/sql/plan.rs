@@ -12,6 +12,7 @@ use super::catalog::{Table, View};
 use super::collation::{Collation, Derivation};
 use super::exec::ColumnInfo;
 use super::expand::{self, Expansion};
+use super::explain;
 use super::expr::{self, Aggregate, Binder, Bound, Lookup, Merged, ScopeTable, Typed, coerce, common_type, comparable};
 use super::sets::{Cte, Ctes, Recursive, SetPlan, derived_with, set_query, with_query};
 use super::srf::{self, FuncScan};
@@ -42,6 +43,8 @@ pub struct GroupPlan {
 
 #[derive(Debug, Clone)]
 pub struct SelectPlan {
+    /// Numer pierwszego z kroków planu (sortowanie, grupowanie...) dla `EXPLAIN ANALYZE`; ile ich jest, mówi [`explain::STEPS`].
+    pub ids: u32,
     /// `None` = SELECT bez FROM: jeden pusty wiersz.
     pub from: Option<Node>,
     /// Warunek bez FROM (z FROM warunki są w węzłach).
@@ -119,9 +122,19 @@ fn lock_plan(locks: &[Lock], leaves: &[(&str, &NodeKind, usize)]) -> Option<Box<
     Some(Box::new(plan))
 }
 
+/// Rezerwuje `n` kolejnych numerów dla węzłów albo kroków planu. Liczy się tylko to, żeby nie powtarzały się w jednej instrukcji.
+pub fn new_ids(n: u32) -> u32 {
+    thread_local!(static NEXT: Cell<u32> = const { Cell::new(1) });
+    let id = NEXT.get();
+    NEXT.set(id.checked_add(n).unwrap_or(1));
+    id
+}
+
 /// Źródło wierszy. Wyrażenia numerują kolumny od początku wiersza swojego węzła.
 #[derive(Debug, Clone)]
 pub struct Node {
+    /// Numer węzła dla `EXPLAIN ANALYZE`: ten sam w każdej kopii planu.
+    pub id: u32,
     /// Liczba kolumn.
     pub width: usize,
     /// Warunek sprawdzany na gotowym wierszu węzła.
@@ -217,12 +230,13 @@ fn side(e: &Bound, left: usize) -> Side {
 impl SelectPlan {
     /// Wszystkie kolumny jednego źródła, wiersze spełniające `filter` (cel zmiany danych przez widok z `INSTEAD OF`).
     pub fn scan(kind: NodeKind, width: usize, filter: Option<Bound>) -> SelectPlan {
-        let mut node = Node { width, filter: None, kind };
+        let mut node = Node { id: new_ids(1), width, filter: None, kind };
         for part in filter.into_iter().flat_map(split) {
             node.add_filter(part);
         }
         node.find_keys();
         SelectPlan {
+            ids: new_ids(explain::STEPS),
             from: Some(node),
             filter: None,
             group: None,
@@ -614,7 +628,7 @@ impl<'a> Context<'a> {
         let From::Join { left, right, kind, on } = from else {
             let width = tables[*next].table.columns.len();
             *next += 1;
-            return Ok((Node { width, filter: None, kind: kinds.remove(0) }, Vec::new()));
+            return Ok((Node { id: new_ids(1), width, filter: None, kind: kinds.remove(0) }, Vec::new()));
         };
         let first = *next;
         let (left, left_merged) = self.node(left, tables, kinds, next)?;
@@ -680,7 +694,7 @@ impl<'a> Context<'a> {
                 _ => add(&mut j.on, e),
             }
         }
-        Ok((Node { width: j.left.width + j.right.width, filter: None, kind: NodeKind::Join(Box::new(j)) }, merged))
+        Ok((Node { id: new_ids(1), width: j.left.width + j.right.width, filter: None, kind: NodeKind::Join(Box::new(j)) }, merged))
     }
 }
 
@@ -936,7 +950,7 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
                 check_locks(&s.locks, &[(leaf.visible, &leaf.kind, false)])?;
             }
             let locking = lock_plan(&s.locks, &[(leaf.visible, &leaf.kind, 0)]);
-            let node = Node { width: leaf.table.columns.len(), filter: None, kind: leaf.kind };
+            let node = Node { id: new_ids(1), width: leaf.table.columns.len(), filter: None, kind: leaf.kind };
             let (mut plan, columns) = cx.select(
                 s,
                 targets,
@@ -1169,6 +1183,7 @@ impl Context<'_> {
         }
         Ok((
             SelectPlan {
+                ids: new_ids(explain::STEPS),
                 from,
                 filter,
                 group,

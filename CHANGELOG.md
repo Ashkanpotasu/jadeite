@@ -12,6 +12,10 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Added
 
+- **`EXPLAIN` for every query and data change, and `EXPLAIN ANALYZE`:**
+  - `EXPLAIN` now also describes `INSERT`, `UPDATE`, `DELETE` and `MERGE`, including `WITH` lists. It only plans the statement: it changes nothing, does not wait for the writer and works in read-only transactions.
+  - `EXPLAIN ANALYZE` runs the statement and shows, for each plan node, the time, the rows and the number of loops, the rows removed by filters, and the number of inserted, updated and deleted rows. Data changes really happen, as in PostgreSQL; use `ROLLBACK` to undo them.
+  - Options in parentheses: `ANALYZE`, `COSTS`, `TIMING`, `SUMMARY` and `FORMAT TEXT`. Other PostgreSQL options and formats give `0A000`.
 - **Comments (`COMMENT ON`, format 26 and protocol 24 unchanged):**
   - `COMMENT ON { TABLE | COLUMN | VIEW | MATERIALIZED VIEW | INDEX | SEQUENCE | CONSTRAINT ... ON [DOMAIN] | TRIGGER ... ON | FUNCTION | PROCEDURE | ROUTINE | SCHEMA | TYPE | DOMAIN | COLLATION } ... IS 'text'`, with the rules and error codes of
     PostgreSQL; `NULL` or an empty text removes the comment. It is transactional, works in PL/pgSQL, and the comment stays with its object after `RENAME`, `SET SCHEMA`, `CREATE OR REPLACE` and `REFRESH`.
@@ -52,6 +56,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Changed
 
+- **Faster `MERGE`:** when the source is small, `MERGE` finds the target rows through the primary key or an index instead of reading the whole table. Merging one row into a table of 200,000 rows went from 41 ms to 0.02 ms. A `MERGE` with `WHEN NOT MATCHED BY SOURCE` still reads the whole target.
+- **Partial indexes** are also used when the query has a stronger condition than the index: `WHERE x > 10`, `x = 7` or `x IN (6, 7)` can use an index `WHERE x > 5`.
 - **Missing WAL archive directory:** opening a database file with `walArchive` (Rust: `Options::wal_archive`) set to a path that does not exist or is not a
   directory now fails at once (`58030`) and creates no database file. Before, the database opened, commits succeeded, and nothing was archived; only an
   explicit `checkpoint()` reported it. Create the directory before connecting. In server mode the server still creates it.

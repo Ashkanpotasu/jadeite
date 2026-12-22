@@ -19,7 +19,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (22 grudnia 2026): `v0.9.0` (`34046f6`) zatwierdzone i otagowane. Wersje w repozytorium podbite na `0.10.0-SNAPSHOT` (Java) i `0.10.0` (crate-y), otwarta sekcja `## [0.10.0] – unreleased` w `CHANGELOG.md`. Kroki `22a` (wiele schematów, format 25, protokół 23), `22b1` (typy `ENUM`, format 26, protokół 24; `enums.expected` zweryfikowane na PG 19: 3 663/3 663) i `22b2` (`CREATE DOMAIN`, ten sam format 26 i protokół 24; `domains.expected` zweryfikowane na PG 19: 3 755/3 755) i `22c` (tabele tymczasowe, bez zmiany formatu i protokołu; `temp_tables.expected` zweryfikowane na PG 19: 3 807/3 807) i `22d` (kolumny generowane, bez nowego numeru formatu i protokołu; `generated.expected` zweryfikowane na PG 19: 3 902/3 902) i `22e` (`COMMENT ON`, bez nowego numeru formatu i protokołu; `comments.expected` zweryfikowane na PG 19: 4 010/4 010) zrobione. Następny: `22f` (`EXPLAIN ANALYZE`, `MERGE` po kluczu, indeksy częściowe).
+Stan (22 grudnia 2026): `v0.9.0` (`34046f6`) zatwierdzone i otagowane. Wersje w repozytorium podbite na `0.10.0-SNAPSHOT` (Java) i `0.10.0` (crate-y), otwarta sekcja `## [0.10.0] – unreleased` w `CHANGELOG.md`. Kroki `22a` (wiele schematów, format 25, protokół 23), `22b1` (typy `ENUM`, format 26, protokół 24; `enums.expected` zweryfikowane na PG 19: 3 663/3 663) i `22b2` (`CREATE DOMAIN`, ten sam format 26 i protokół 24; `domains.expected` zweryfikowane na PG 19: 3 755/3 755) i `22c` (tabele tymczasowe, bez zmiany formatu i protokołu; `temp_tables.expected` zweryfikowane na PG 19: 3 807/3 807) i `22d` (kolumny generowane, bez nowego numeru formatu i protokołu; `generated.expected` zweryfikowane na PG 19: 3 902/3 902) i `22e` (`COMMENT ON`, bez nowego numeru formatu i protokołu; `comments.expected` zweryfikowane na PG 19: 4 010/4 010) i `22f` (`EXPLAIN ANALYZE`, `EXPLAIN` dla zmian danych, `MERGE` po kluczu, implikacje indeksów częściowych; bez zmiany formatu i protokołu) zrobione. Następny: `22g` (drobne braki SQL i JDBC).
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -154,7 +154,7 @@ Pierwszy krok podbija wersje w repozytorium na `0.10.0-SNAPSHOT` (pom-y) i `0.10
 3. ✅ **22c** Tabele, widoki i sekwencje tymczasowe: `CREATE TEMP TABLE` (`ON COMMIT PRESERVE ROWS | DELETE ROWS | DROP`), widoczne tylko w sesji, zasłaniające `public`, czyszczone przy zamknięciu sesji lub commicie (22 grudnia 2026).
 4. ✅ **22d** Kolumny generowane: `GENERATED ALWAYS AS (expr) STORED` (też `ALTER TABLE` i indeksy / `CHECK` / klucze obce na kolumnach generowanych; 22 grudnia 2026).
 5. ✅ **22e** `COMMENT ON` dla wszystkich naszych rodzajów obiektów, `REMARKS` w metadanych JDBC, Hibernate `@Comment` i Liquibase `remarks` (22 grudnia 2026).
-6. **22f** Diagnostyka i planer: `EXPLAIN ANALYZE` oraz `EXPLAIN` dla `INSERT`/`UPDATE`/`DELETE`/`MERGE`; optymalizacja `MERGE` po kluczu głównym / indeksie (zamiast pełnego skanu tabeli celu przy małym źródle); proste implikacje dla indeksów częściowych (`x > 10` ⇒ `x > 5`).
+6. ✅ **22f** Diagnostyka i planer: `EXPLAIN ANALYZE`, `EXPLAIN` dla `INSERT`/`UPDATE`/`DELETE`/`MERGE`, `MERGE` po kluczu głównym albo indeksie, implikacje dla indeksów częściowych (`x > 10` ⇒ `x > 5`; 22 grudnia 2026).
 7. **22g** Drobne braki SQL i JDBC z `limitations.md`: `PRIMARY KEY DEFERRABLE`, `ALTER TABLE ... ADD GENERATED`, `date + time`, `jsonb_set_lax`; JDBC `CallableStatement` z nazwanymi parametrami wejściowymi i `registerOutParameter(String, ...)`, przewijalny `ResultSet` (`TYPE_SCROLL_INSENSITIVE`), Liquibase `createProcedure`/`createTrigger`.
    Dopisane 22 grudnia 2026 (decyzja właściciela, z przeglądu dokumentów): `CREATE TABLE ... AS`, `DISTINCT ON`, `md5`, `version()`, `currval`, `stddev`/`variance` (z odmianami `_pop`/`_samp`), `CREATE EXTENSION [IF NOT EXISTS] vector`
    (wektory są wbudowane, więc instrukcja nic nie robi; inne rozszerzenia nadal dają błąd) oraz `0A000` zamiast 42601 dla `PREPARE`, `DECLARE`, `LISTEN`/`NOTIFY` i `ROWS FROM`. Do ustalenia przy kroku: co zwraca `version()` (wersji PostgreSQL nie udajemy).
@@ -251,7 +251,8 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/plan.rs` | SELECT → `SelectPlan`: drzewo `Node` z FROM, spychanie warunków w dół, klucze złączeń, USING |
 | `src/sql/sets.rs` | UNION/INTERSECT/EXCEPT, VALUES, WITH: zasięg nazw (`Ctes`), wspólne typy kolumn, reguły rekurencji |
 | `src/sql/window.rs` | Funkcje okna: analiza OVER i liczenie po partycjach |
-| `src/sql/order.rs` | Kolejność INNER JOIN-ów (`reorder`, przy każdym wykonaniu) i opis planu dla `EXPLAIN` |
+| `src/sql/order.rs` | Kolejność INNER JOIN-ów (`reorder`, przy każdym wykonaniu) |
+| `src/sql/explain.rs` | `EXPLAIN [ANALYZE]` (0.10.0, 22f): `Recorder` w zmiennej wątku (linie opisu i pomiary według numeru węzła); testy `tests/explain.rs`, a na losowych instrukcjach `differential.rs` |
 | `src/sql/routine.rs` | Funkcje użytkownika (0.9.0, 21c): `Function`, `Vars` (argumenty widoczne w treści), parametry (`Param`, `Header`), wybór wariantu (`choose`), `CREATE`/`DROP`, wykonanie (`Host::call`: plan treści z pamięci, osobny `Cx`, limit stosu z `stack.rs`), komunikaty `Notice`/`collect_notices` (szybka ścieżka bez `RefCell` przy braku komunikatów); testy `tests/{functions,function_rows}.rs` |
 | `src/sql/plpgsql.rs` | PL/pgSQL (0.9.0, 21d–21g): drzewo instrukcji (`Code`, `Stmt`, `Snippet` = kawałek SQL) i wykonanie (`Run`, w tym DML, `RETURNING INTO`, `FOR ... IN DML`, sekwencje, `EXCEPTION`, `EXECUTE`, kursory, `COMMIT`); testy `tests/{plpgsql,procedures}.rs` |
 | `src/sql/parser/plpgsql.rs`, `plpgsql/conditions.rs` | Treść PL/pgSQL → `Code` (wyrażenia czyta zwykły parser); nazwy błędów PostgreSQL ↔ SQLState |
@@ -706,7 +707,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   sekwencje i `gen_random_uuid()` → 42P17; podzapytanie → `0A000`; wynik `json` → 42704). Planer dopasowuje warunki
   zapytania do części strukturalnie (`Bound ==`, `access::is_part`), więc `lower(email) = $1` trafia w indeks. Indeks częściowy
   wchodzi w grę tylko, gdy każdy człon jego WHERE wynika z członu WHERE zapytania (`usable`/`implies`: ten sam człon, `=`/`<>`
-  z zamienionymi stronami, `x IS NOT NULL` z porównania, IN, BETWEEN, LIKE, `IS TRUE`). `Index::columns` jest niepuste tylko dla
+  z zamienionymi stronami, `x IS NOT NULL` z porównania, IN, BETWEEN, LIKE, `IS TRUE`; od 22f także mocniejsze porównanie z inną stałą, `follows`). `Index::columns` jest niepuste tylko dla
   indeksu „zwykłego” (same kolumny, bez WHERE) – tylko taki może być ograniczeniem UNIQUE i celem klucza obcego. Błąd wyrażenia
   przy zapisie wiersza (np. dzielenie przez 0) przerywa instrukcję, jak w PostgreSQL. `DROP COLUMN` usuwa indeksy używające
   kolumny także w wyrażeniu lub warunku; `RENAME COLUMN` poprawia ich teksty.
@@ -1029,6 +1030,10 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Komentarze (0.10.0, 22e)**: są polem `comment` w opisie obiektu, więc `RENAME`, `SET SCHEMA`, przepisanie tabeli i `DROP` nie mają osobnego kodu. **Kod, który buduje opis obiektu od nowa (`CREATE OR REPLACE`, podmiana widoku), musi przenieść komentarz** (widok: `View::replacing`).
   Komentarz widoku zmaterializowanego leży w opisie tabeli, nie widoku. `Objects` dzieli po numerze sekwencji tylko jej stan (licznik); opis (nazwa, schemat, komentarz) zawsze czytaj z katalogu.
   Liquibase 5 zna `setTableRemarks` tylko dla klasy `PostgresDatabase`, stąd `JadeiteTableRemarksGenerator`.
+- **`EXPLAIN` (0.10.0, 22f, `explain.rs`)**: zwykły opis powstaje w `exec/describe.rs` (bez pisarza), a `ANALYZE` wykonuje instrukcję zwykłą drogą z włączonym `Recorder`em. **Nowy węzeł planu musi dostać `id` z `plan::new_ids` i pomiar w `run.rs`,
+  a nowa droga zmiany danych – wpis w opisie w obu miejscach (`exec.rs` i `describe.rs`)**; że drzewa są takie same, pilnuje `explained` w `differential.rs`. Bez `EXPLAIN` koszt to jedno sprawdzenie `Cx::traced`. Instrukcji z funkcji i wyzwalaczy nie opisujemy.
+- **`MERGE` po kluczu (0.10.0, 22f, `merge_lookups`, `Cx::matching_keys`)**: wiersze celu są szukane po kluczach ze źródła, gdy to tańsze niż pełny odczyt; w trakcie liczy przeczytane wiersze i w razie pomyłki wraca do pełnego odczytu. Nigdy przy `WHEN NOT MATCHED BY SOURCE`,
+  bo tam potrzebne są też wiersze bez pary.
 - **Nazwy w zapisanych wyrażeniach (0.10.0, 22d, `expr::stored_path`)**: funkcje, typy i sekwencje z CHECK, DEFAULT, WHEN, domen i kolumn generowanych są szukane najpierw w schemacie obiektu, potem w `public`, na końcu w `search_path` sesji. **Nowe miejsce wiążące wyrażenie
   z katalogu musi użyć `Session::with_stored_path` albo `in_schema`.** Zwykły przypadek (`public` i domyślna ścieżka) nic nie kopiuje; bez tego skrótu zapis zwalniał o 10%.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
@@ -1150,8 +1155,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `LIKE`, `position` i `replace` przy sortowaniu niedeterministycznym są wolne (porównują wycinki) i nie używają indeksu.
 - JSON: `json_agg` i `json_object_agg` działają (20a); brak `jsonb_set_lax`; `id` z `.keyvalue()` to kolejny numer obiektu (PostgreSQL bierze go z układu swojego `jsonb`).
 - Agregaty: `ORDER BY` wewnątrz agregatu w funkcji okna (`OVER`) daje `0A000`.
-- Indeksy: bez `CONCURRENTLY`; `DESC`/`NULLS`/`INCLUDE` tylko w B+drzewie (nie GIN/HNSW); implikacja dla indeksów częściowych tylko prosta
-  (PostgreSQL dowodzi też `x > 10` ⇒ `x > 5`).
+- Indeksy: bez `CONCURRENTLY`; `DESC`/`NULLS`/`INCLUDE` tylko w B+drzewie (nie GIN/HNSW); implikacja dla indeksów częściowych tylko z porównań
+  tego samego wyrażenia ze stałą.
 - Widoki zmaterializowane: brak `WITH (...)`, `USING`, `TABLESPACE`, `ALTER MATERIALIZED VIEW` poza `RENAME` i `SET SCHEMA`; `REFRESH` trzyma nowe wiersze
   w pamięci; `CONCURRENTLY` podmienia wszystkie wiersze (bez różnicowego scalania jak w PostgreSQL). `ALTER TABLE m ADD ...` daje `"m" is not
   a table` zamiast komunikatu PostgreSQL 15+ `ALTER action ... cannot be performed on relation` (tak samo dla widoków).
@@ -1167,7 +1172,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - SQL, w planie 0.10.0: `CREATE TABLE AS`, `DISTINCT ON`, `CREATE EXTENSION vector`, `currval`, `version()`, `md5`, `stddev`. Poza planem (sprawdzone 22 grudnia 2026): `CREATE TABLE (LIKE ...)`, partycje, `ROLLUP`/`CUBE`/`GROUPING SETS`,
   `WITHIN GROUP`, `WITH TIES`, `NULLS NOT DISTINCT`, `TABLESAMPLE`, `COPY`, role i `GRANT`, inne rozszerzenia, `pg_catalog`. Pełna lista dla użytkownika: `site/docs/limitations.md`. `PREPARE`, `DECLARE`, `LISTEN` i
   `ROWS FROM` dają dziś 42601 zamiast 0A000.
-- SQL: brak `PRIMARY KEY DEFERRABLE`, `ALTER INDEX` poza `RENAME TO`, `ADD GENERATED` w ALTER; brak `EXCLUDE` w oknach, dziedziczenia okien, podzapytań w `RETURNING`, `EXPLAIN` dla zmian danych;
+- `EXPLAIN`: tylko opcje `ANALYZE`, `COSTS`, `TIMING`, `SUMMARY` i `FORMAT TEXT`; czas wyzwalaczy i kluczy obcych jest w węźle zmiany danych; złączenie celu ze źródłem (`UPDATE FROM`, `DELETE USING`, `MERGE`) nie ma własnej linii; sam `EXPLAIN MERGE` zgaduje klucz z szacunku (`ANALYZE` pokazuje prawdziwy).
+- `UPDATE ... FROM` i `DELETE ... USING` porównują każdy wiersz celu z każdym wierszem źródła, więc przy dwóch dużych tabelach są wolne (`MERGE` nie).
+- SQL: brak `PRIMARY KEY DEFERRABLE`, `ALTER INDEX` poza `RENAME TO`, `ADD GENERATED` w ALTER; brak `EXCLUDE` w oknach, dziedziczenia okien, podzapytań w `RETURNING`;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
   klucz główny i indeksu

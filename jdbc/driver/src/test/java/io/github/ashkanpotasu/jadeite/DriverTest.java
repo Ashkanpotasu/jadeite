@@ -486,6 +486,26 @@ class DriverTest {
     }
 
     @Test
+    void explainAnalyze() throws SQLException {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE plan (id INT PRIMARY KEY, a INT)");
+            exec(c, "INSERT INTO plan SELECT g, g FROM generate_series(1, 100) g");
+            c.setAutoCommit(false);
+            try (PreparedStatement p = c.prepareStatement("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) DELETE FROM plan WHERE id <= ?")) {
+                p.setInt(1, 3);
+                assertEquals(List.of("Delete on plan (actual rows=0.00 loops=1)", "  Tuples: deleted=3", "  ->  Index Scan using plan_pkey on plan (actual rows=3.00 loops=1)"),
+                        rows(p.executeQuery(), "QUERY PLAN"));
+            }
+            assertEquals(List.of("97"), rows(c.createStatement().executeQuery("SELECT count(*) AS n FROM plan"), "n"));
+            c.rollback();
+            assertEquals(List.of("100"), rows(c.createStatement().executeQuery("SELECT count(*) AS n FROM plan"), "n"));
+            c.rollback();
+            c.setAutoCommit(true);
+            exec(c, "DROP TABLE plan");
+        }
+    }
+
+    @Test
     void comments() throws SQLException {
         try (Connection c = open()) {
             for (String sql : List.of(

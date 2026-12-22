@@ -3,15 +3,12 @@
 //! Kolejność jest wybierana przy każdym wykonaniu, z bieżących szacunków. Przestawiać wolno tylko
 //! tabele połączone przez INNER JOIN; LEFT/RIGHT/FULL zostają na swoim miejscu.
 
-use std::sync::Arc;
-
-use super::access::{Access, Choice, LOOKUP_COST, SORT_COST, Wanted, conjuncts, estimate, lookup_path, selectivity};
+use super::access::{Access, LOOKUP_COST, SORT_COST, Wanted, conjuncts, estimate, lookup_path, selectivity};
 use super::ast::{BinOp, JoinKind, SetKind};
 use super::catalog::Table;
-use super::expand;
-use super::expr::{Bound, Subquery, SubqueryKind};
-use super::plan::{Join, Node, NodeKind, SelectPlan, SortKey, add};
-use super::run::{Cx, MEMO_ROWS, row_count, wanted};
+use super::expr::Bound;
+use super::plan::{self, Join, Node, NodeKind, SortKey, add};
+use super::run::{Cx, MEMO_ROWS};
 use crate::error::Result;
 
 /// Zgadywana wielkość wyniku WITH, nieznana przed policzeniem.
@@ -139,7 +136,7 @@ fn flatten<'n>(node: &'n Node, base: usize, top: bool, leaves: &mut Vec<(&'n Nod
 }
 
 /// (przeczytane, po filtrze, wszystkie) wiersze węzła.
-fn size(node: &Node, cx: &Cx) -> Result<(f64, f64, f64)> {
+pub fn size(node: &Node, cx: &Cx) -> Result<(f64, f64, f64)> {
     let part = selectivity(node.filter.as_ref());
     Ok(match &node.kind {
         NodeKind::Table(t) => {
@@ -357,6 +354,21 @@ fn cost(leaves: &[Leaf], conditions: &[Condition], order: &[usize]) -> f64 {
     total
 }
 
+/// Numery JOIN-ów rozłożonych przez [`flatten`], od korzenia. Złożone na nowo dostają te same, żeby pomiar z `EXPLAIN ANALYZE` trafił
+/// do swojej linii opisu.
+fn join_ids(node: &Node, top: bool, out: &mut Vec<u32>) {
+    if let NodeKind::Join(j) = &node.kind
+        && j.kind == JoinKind::Inner
+        && !j.lateral()
+        && j.output.is_none()
+        && (top || node.filter.is_none())
+    {
+        out.push(node.id);
+        join_ids(&j.left, false, out);
+        join_ids(&j.right, false, out);
+    }
+}
+
 /// Składa grupę w podanej kolejności. Każdy warunek trafia do pierwszego JOIN-a, który ma już
 /// wszystkie jego kolumny.
 fn rebuild(old: &Node, leaves: &[Leaf], mut inner: Vec<Option<Node>>, conditions: Vec<Bound>, order: &[usize]) -> Node {
@@ -364,6 +376,8 @@ fn rebuild(old: &Node, leaves: &[Leaf], mut inner: Vec<Option<Node>>, conditions
     let mut waiting = conditions;
     let mut tree: Option<Node> = None;
     let mut width = 0;
+    let mut ids = Vec::new();
+    join_ids(old, true, &mut ids);
     for &i in order {
         let leaf = &leaves[i];
         (0..leaf.node.width).for_each(|c| output[leaf.base + c] = width + c);
@@ -388,7 +402,7 @@ fn rebuild(old: &Node, leaves: &[Leaf], mut inner: Vec<Option<Node>>, conditions
             }
         }
         let join = Join { kind: JoinKind::Inner, left, right, on, output: None, keys: Vec::new() };
-        tree = Some(Node { width, filter: None, kind: NodeKind::Join(Box::new(join)) });
+        tree = Some(Node { id: ids.pop().unwrap_or_else(|| plan::new_ids(1)), width, filter: None, kind: NodeKind::Join(Box::new(join)) });
     }
     let mut tree = tree.unwrap_or_else(|| old.clone());
     tree.find_keys();
@@ -399,187 +413,4 @@ fn rebuild(old: &Node, leaves: &[Leaf], mut inner: Vec<Option<Node>>, conditions
         j.output = Some(output);
     }
     tree
-}
-
-// ---------------------------------------------------------------- EXPLAIN
-
-/// Opis wykonania zapytania, w układzie podobnym do PostgreSQL.
-pub fn explain(plan: &SelectPlan, cx: &Cx) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    describe(plan, 0, cx, &mut out)?;
-    Ok(out)
-}
-
-fn line(out: &mut Vec<String>, depth: usize, text: String) {
-    out.push(match depth {
-        0 => text,
-        d => format!("{}->  {text}", " ".repeat(6 * d - 4)),
-    });
-}
-
-fn describe(plan: &SelectPlan, mut depth: usize, cx: &Cx, out: &mut Vec<String>) -> Result<()> {
-    let limit = row_count(plan.limit.as_ref(), cx, "LIMIT", "2201W")?;
-    let offset = row_count(plan.offset.as_ref(), cx, "OFFSET", "2201X")?.unwrap_or(0);
-    let goal = wanted(plan, limit, offset);
-    let from = match &plan.from {
-        Some(f) => Some(reorder(f, goal, cx)?.unwrap_or_else(|| f.clone())),
-        None => None,
-    };
-    let first = from.as_ref().and_then(|f| driver(f, goal.order));
-    let mut hint = Wanted::default();
-    let sorted = match (&from, &first) {
-        (Some(Node { kind: NodeKind::Table(t), filter, .. }), _) if !goal.order.is_empty() => {
-            hint = goal;
-            cx.choose(t, filter.as_ref(), hint)?.sorted
-        }
-        (_, Some(d)) => {
-            hint = d.wanted(goal.rows);
-            cx.choose(d.table, d.filter, hint)?.sorted
-        }
-        _ => false,
-    };
-    let expands = |stage: usize| plan.expand.as_ref().is_some_and(|e| !e.stages[stage].is_empty());
-    let before_sort = plan.expand.as_ref().is_some_and(|e| e.before_sort);
-    let steps = [
-        (plan.limit.is_some() || plan.offset.is_some(), "Limit"),
-        (plan.distinct, "Unique"),
-        (expands(expand::LAST) && !before_sort, "ProjectSet"),
-        (!plan.order.is_empty() && !sorted, "Sort"),
-        (expands(expand::LAST) && before_sort, "ProjectSet"),
-        (!plan.windows.is_empty(), "WindowAgg"),
-        (plan.group.as_ref().is_some_and(|g| !g.keys.is_empty()), "HashAggregate"),
-        (plan.group.as_ref().is_some_and(|g| g.keys.is_empty()), "Aggregate"),
-        (expands(expand::GROUP), "ProjectSet"),
-    ];
-    for (_, name) in steps.iter().filter(|s| s.0) {
-        line(out, depth, name.to_string());
-        depth += 1;
-    }
-    match &from {
-        Some(n) => describe_node(n, depth, None, hint, cx, out)?,
-        None => line(out, depth, "Result".into()),
-    }
-    let mut own = SelectPlan { from: None, ..plan.clone() };
-    let mut nested = Vec::new();
-    own.each_expr(&mut |e| subqueries(e, &mut nested));
-    describe_subqueries(nested, depth, cx, out)
-}
-
-fn subqueries(e: &Bound, out: &mut Vec<Subquery>) {
-    let found = std::cell::RefCell::new(Vec::new());
-    e.any(&|e| {
-        if let Bound::Subquery(q) = e {
-            found.borrow_mut().push((**q).clone());
-        }
-        false
-    });
-    out.append(&mut found.into_inner());
-}
-
-fn describe_subqueries(list: Vec<Subquery>, depth: usize, cx: &Cx, out: &mut Vec<String>) -> Result<()> {
-    for q in list {
-        let kind = match q.kind {
-            SubqueryKind::Exists => "EXISTS",
-            SubqueryKind::Scalar | SubqueryKind::CompareRow { single: true, .. } => "scalar",
-            SubqueryKind::Compare { .. } | SubqueryKind::CompareRow { .. } => "IN/ANY/ALL",
-            SubqueryKind::Array(_) => "ARRAY",
-        };
-        let when = if q.outer.is_empty() { "once" } else { "for each row" };
-        line(out, depth + 1, format!("SubPlan ({kind}, {when})"));
-        describe(&q.plan, depth + 2, cx, out)?;
-    }
-    Ok(())
-}
-
-/// `joined` = kolumny, po których JOIN szuka wierszy tej tabeli; `hint` dotyczy pierwszej tabeli z lewej.
-fn describe_node(n: &Node, depth: usize, joined: Option<&[usize]>, hint: Wanted, cx: &Cx, out: &mut Vec<String>) -> Result<()> {
-    match &n.kind {
-        NodeKind::Table(t) => line(out, depth, describe_table(t, n.filter.as_ref(), joined, hint, cx)?),
-        NodeKind::Rows(rows) => line(out, depth, format!("Values Scan  (rows={})", rows.len())),
-        NodeKind::Select(p) => {
-            line(out, depth, "Subquery Scan".into());
-            describe(p, depth + 1, cx, out)?;
-        }
-        NodeKind::LateralSelect(p) => {
-            line(out, depth, "Subquery Scan (lateral)".into());
-            describe(p, depth + 1, cx, out)?;
-        }
-        NodeKind::Set(s) => {
-            let name = match s.kind {
-                SetKind::Union => "Append",
-                SetKind::Intersect => "SetOp Intersect",
-                SetKind::Except => "SetOp Except",
-            };
-            line(out, depth, format!("{name}{}", if s.all { "" } else { " (distinct)" }));
-            s.inputs.iter().try_for_each(|i| describe(&i.0, depth + 1, cx, out))?;
-        }
-        NodeKind::Recursive(r) => {
-            line(out, depth, "Recursive Union".into());
-            r.base.iter().chain([&r.step]).try_for_each(|i| describe(&i.0, depth + 1, cx, out))?;
-        }
-        NodeKind::Working(_) => line(out, depth, "WorkTable Scan".into()),
-        NodeKind::Function(f) => line(out, depth, format!("Function Scan on {}", f.name)),
-        NodeKind::Cte(c) => {
-            let name = format!("CTE Scan on {}", c.name);
-            // liczone raz, więc i opisane raz
-            let known = out.iter().any(|l| l.trim_start_matches([' ', '-', '>']) == name);
-            line(out, depth, name);
-            if !known {
-                describe(&c.plan, depth + 1, cx, out)?;
-            }
-        }
-        NodeKind::Join(j) => {
-            let columns: Vec<usize> = j.keys.iter().filter_map(|k| if let Bound::Column(c) = k.1 { Some(c) } else { None }).collect();
-            let lookup = match (&j.right.kind, j.kind) {
-                (NodeKind::Table(t), JoinKind::Inner | JoinKind::Left) => lookup_path(t, &columns).is_some(),
-                _ => false,
-            };
-            let name = if lookup || j.keys.is_empty() || j.lateral() { "Nested Loop" } else { "Hash Join" };
-            let kind = match j.kind {
-                JoinKind::Inner => "",
-                JoinKind::Left => " (left)",
-                JoinKind::Right => " (right)",
-                JoinKind::Full => " (full)",
-            };
-            line(out, depth, format!("{name}{kind}"));
-            describe_node(&j.left, depth + 1, None, hint, cx, out)?;
-            describe_node(&j.right, depth + 1, lookup.then_some(&columns[..]), Wanted::default(), cx, out)?;
-            let mut nested = Vec::new();
-            j.on.iter().for_each(|e| subqueries(e, &mut nested));
-            describe_subqueries(nested, depth, cx, out)?;
-        }
-    }
-    let mut nested = Vec::new();
-    n.filter.iter().for_each(|e| subqueries(e, &mut nested));
-    describe_subqueries(nested, depth, cx, out)
-}
-
-fn describe_table(t: &Arc<Table>, filter: Option<&Bound>, joined: Option<&[usize]>, hint: Wanted, cx: &Cx) -> Result<String> {
-    // wartości z lewej strony JOIN-a lub z zapytania zewnętrznego poznamy dopiero w trakcie
-    let mut later = joined.map(<[usize]>::to_vec).unwrap_or_default();
-    let mut parts = Vec::new();
-    filter.iter().for_each(|f| conjuncts(f, &mut parts));
-    for p in parts {
-        let Bound::Compare(BinOp::Eq, _, a, b) = p else { continue };
-        for (own, far) in [(a, b), (b, a)] {
-            let outer = far.any(&|e| matches!(e, Bound::Outer(..))) && !far.any(&|e| matches!(e, Bound::Column(_)));
-            if let (Bound::Column(c), true) = (&**own, outer) {
-                later.push(*c);
-            }
-        }
-    }
-    if let Some((name, unique)) = lookup_path(t, &later) {
-        return Ok(format!("Index Scan using {name} on {}{}", t.name, if unique { "  (rows=1)" } else { "" }));
-    }
-    let Choice { access, reverse, .. } = cx.choose(t, filter, hint)?;
-    let back = if reverse { " Backward" } else { "" };
-    let rows = estimate(t, &access, &cx.estimates, &mut *cx.source.borrow_mut())?.round();
-    let whole = || Ok::<_, crate::error::Error>(estimate(t, &Access::Range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded), &cx.estimates, &mut *cx.source.borrow_mut())?.round());
-    Ok(match &access {
-        Access::Index { index, .. } => format!("Index Scan{back} using {} on {}  (rows={rows})", t.indexes[*index].name, t.name),
-        Access::Gin { index, .. } => format!("Bitmap Index Scan using {} on {}  (rows={rows})", t.indexes[*index].name, t.name),
-        Access::Hnsw { index, .. } => format!("Index Scan using {} on {}  (rows={rows})", t.indexes[*index].name, t.name),
-        Access::Range(..) if !reverse && rows >= whole()? => format!("Seq Scan on {}  (rows={rows})", t.name),
-        _ => format!("Index Scan{back} using {} on {}  (rows={rows})", t.pk_name, t.name),
-    })
 }

@@ -216,10 +216,10 @@ pub(in crate::sql) fn describe<P: PageRead>(p: &mut P, env: Env, stmt: &Statemen
 }
 
 /// Wiąże instrukcję; zwraca kolumny wyniku (RETURNING czyta też dalsza część `WITH`).
-fn statement<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> Result<Vec<ColumnInfo>> {
+pub(super) fn statement<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> Result<Vec<ColumnInfo>> {
     match stmt {
         Statement::Select(s) => select(p, env, s),
-        Statement::Explain(s) => select(p, env, s).map(|_| vec![explain_column()]),
+        Statement::Explain(_, inner) => statement(p, env, inner).map(|_| vec![explain_column()]),
         Statement::Show { .. } => {
             let rows = crate::sql::settings::command(stmt, Some(&mut env.settings.clone()), None, crate::SyncMode::Full)?;
             Ok(rows.map_or_else(Vec::new, |r| r.columns().to_vec()))
@@ -247,14 +247,25 @@ fn statement<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> Result<Vec<C
 
 fn select<P: PageRead>(p: &mut P, env: Env, s: &Select) -> Result<Vec<ColumnInfo>> {
     if !s.with.iter().any(|c| c.dml.is_some()) {
-        let (session, _points) = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path()).with_points();
-        return Ok(plan::select(env.context(&session), s, &[])?.1);
+        let (session, points) = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path()).with_points();
+        let (plan, columns) = plan::select(env.context(&session), s, &[])?;
+        drop((session, points));
+        note_plan(p, env, &plan)?;
+        return Ok(columns);
     }
     let scope = Ctes::new(env.ctes, s)?;
     let env = Env { ctes: Some(&scope), ..env };
     with_list(p, env, &scope, s)?;
-    let (session, _points) = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path()).with_points();
-    Ok(plan::body(Context { level: 1, ..env.context(&session) }, s, &[])?.1)
+    let (session, points) = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path()).with_points();
+    let (plan, columns) = plan::body(Context { level: 1, ..env.context(&session) }, s, &[])?;
+    drop((session, points));
+    note_plan(p, env, &plan)?;
+    Ok(columns)
+}
+
+/// Przy `EXPLAIN` dopisuje plan do opisu.
+fn note_plan<P: PageRead>(p: &mut P, env: Env, plan: &plan::SelectPlan) -> Result<()> {
+    if noting(env) { explain::query(plan, &env.cx(Source::Borrowed(p))) } else { Ok(()) }
 }
 
 /// Lista WITH, jak w `with_changes`: każde zapytanie widzi poprzednie.
@@ -262,7 +273,10 @@ fn with_list<P: PageRead>(p: &mut P, env: Env, scope: &Ctes, s: &Select) -> Resu
     for c in &s.with {
         match &c.dml {
             Some(dml) => {
-                let columns = statement(p, env, dml)?;
+                let columns = match noting(env) {
+                    true => explain::section(&c.name.text, || statement(p, env, dml))?,
+                    false => statement(p, env, dml)?,
+                };
                 scope.rows(c, (!columns.is_empty()).then(|| (columns, Vec::new(), Vec::new())))?;
             }
             None => {
@@ -275,16 +289,12 @@ fn with_list<P: PageRead>(p: &mut P, env: Env, scope: &Ctes, s: &Select) -> Resu
 }
 
 /// Wiersz wartości INSERT: każda przyjmuje typ swojej kolumny.
-fn values(b: &Binder, shape: &Table, targets: &[usize], row: &[Option<Expr>]) -> Result<()> {
+fn values(b: &Binder, shape: &Table, targets: &[usize], row: &[Option<Expr>]) -> Result<Vec<Bound>> {
     if row.len() > targets.len() {
         return Err(sql_err("42601", "INSERT has more expressions than target columns"));
     }
-    for (e, &c) in row.iter().zip(targets) {
-        if let Some(e) = e {
-            b.assign(e, &shape.columns[c].name, shape.columns[c].ty)?;
-        }
-    }
-    Ok(())
+    let given = row.iter().zip(targets).filter_map(|(e, &c)| e.as_ref().map(|e| (e, &shape.columns[c])));
+    given.map(|(e, c)| b.assign(e, &c.name, c.ty)).collect()
 }
 
 fn insert<P: PageRead>(p: &mut P, env: Env, ins: &Insert) -> Result<Vec<ColumnInfo>> {
@@ -294,15 +304,24 @@ fn insert<P: PageRead>(p: &mut P, env: Env, ins: &Insert) -> Result<Vec<ColumnIn
     let target = Target::new(relation, &b, view::Op::Insert)?;
     let shape = target.shape();
     let targets = insert_targets(shape, ins.columns.as_deref())?;
-    if let Some(s) = &ins.select {
-        let types: Vec<DataType> = targets.iter().map(|&c| shape.columns[c].ty).collect();
-        plan::select(env.context(&session), s, &types)?;
-    }
-    ins.rows.iter().try_for_each(|row| values(&b, shape, &targets, row))?;
+    let query = match &ins.select {
+        Some(s) => {
+            let types: Vec<DataType> = targets.iter().map(|&c| shape.columns[c].ty).collect();
+            Some(plan::select(env.context(&session), s, &types)?.0)
+        }
+        None => None,
+    };
+    let rows = ins.rows.iter().map(|row| values(&b, shape, &targets, row)).collect::<Result<Vec<_>>>()?;
     if let Some(oc) = &ins.on_conflict {
         bind_conflict(&b, &target, visible(&ins.table), oc)?;
     }
-    Ok(Returning::new(&b, &target, visible(&ins.table), &ins.returning)?.columns)
+    let columns = Returning::new(&b, &target, visible(&ins.table), &ins.returning)?.columns;
+    if noting(env) {
+        drop(session);
+        let given = query.is_none().then_some(rows.len());
+        target.note(&env.cx(Source::Borrowed(p)), Noted { verb: "Insert", source: query.as_ref(), values: given, exprs: rows.iter().flatten().collect(), ..Noted::default() })?;
+    }
+    Ok(columns)
 }
 
 /// UPDATE i DELETE.
@@ -318,6 +337,15 @@ fn change<P: PageRead>(
     returning: &[SelectItem],
 ) -> Result<Vec<ColumnInfo>> {
     let relation = env.relation(p, &table.name)?;
+    if noting(env)
+        && op == view::Op::Delete
+        && from.is_none()
+        && filter.is_none()
+        && returning.is_empty()
+        && let Some(t) = clears(p, env, &relation)?
+    {
+        return note_clear(&env.cx(Source::Borrowed(p)), t).map(|()| Vec::new());
+    }
     let session = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let plain = env.binder(&session);
     let target = Target::new(relation, &plain, op)?;
@@ -327,9 +355,19 @@ fn change<P: PageRead>(
         None => (scope(visible(table), target.shape()).to_vec(), Vec::new()),
     };
     let b = Binder { tables: &tables, merged: &merged, ..plain };
-    bind_merge_set(&b, &plain, &target, set, &|_| {})?;
-    filter.map(|f| b.boolean(f, "WHERE")).transpose()?;
-    Ok(bind_items(&b, returning, &[])?.1)
+    let width = target.shape().columns.len();
+    let set = bind_merge_set(&b, &plain, &target, set, &|e| remap_target(&target, e, width))?;
+    let user = filter.map(|f| b.boolean(f, "WHERE")).transpose()?;
+    let columns = bind_items(&b, returning, &[])?.1;
+    if noting(env) {
+        let (filter, rest) = if from.is_some() { split_where(&target, user, width) } else { target.filters(user) };
+        drop(session);
+        let verb = if op == view::Op::Delete { "Delete" } else { "Update" };
+        let source = from.as_ref().map(|f| &*f.plan);
+        let exprs = rest.iter().chain(set.iter().map(|s| &s.1)).collect();
+        target.note(&env.cx(Source::Borrowed(p)), Noted { verb, reads: true, filter: filter.as_ref(), source, exprs, ..Noted::default() })?;
+    }
+    Ok(columns)
 }
 
 fn merge<P: PageRead>(p: &mut P, env: Env, m: &Merge) -> Result<Vec<ColumnInfo>> {
@@ -347,26 +385,39 @@ fn merge<P: PageRead>(p: &mut P, env: Env, m: &Merge) -> Result<Vec<ColumnInfo>>
     let source_tables: Vec<ScopeTable> = tables[1..].iter().map(|t| ScopeTable { offset: t.offset - width, ..*t }).collect();
     let source = Binder { tables: &source_tables, merged: &from.merged, ..plain };
     let target_only = Binder { tables: &tables[..1], ..plain };
-    both.boolean(&m.on, "ON")?;
+    let mut on = both.boolean(&m.on, "ON")?;
+    remap_target(&target, &mut on, width);
+    let mut exprs = Vec::new();
     for c in &m.clauses {
         let b = match c.kind {
             MergeWhen::Matched => &both,
             MergeWhen::NotMatchedBySource => &target_only,
             MergeWhen::NotMatchedByTarget => &source,
         };
-        c.condition.as_ref().map(|e| b.boolean(e, "WHEN")).transpose()?;
+        exprs.extend(c.condition.as_ref().map(|e| b.boolean(e, "WHEN")).transpose()?);
         match &c.action {
             MergeAction::DoNothing | MergeAction::Delete => {}
             MergeAction::Update(set) => {
-                bind_merge_set(b, &plain, &target, set, &|_| {})?;
+                exprs.extend(bind_merge_set(b, &plain, &target, set, &|_| {})?.into_iter().map(|s| s.1));
             }
             MergeAction::Insert { columns, values: row, .. } => {
-                values(b, shape, &insert_targets(shape, columns.as_deref())?, row.as_deref().unwrap_or(&[]))?;
+                exprs.extend(values(b, shape, &insert_targets(shape, columns.as_deref())?, row.as_deref().unwrap_or(&[]))?);
             }
         }
     }
     let source_width: usize = from.leaves.iter().map(|l| l.table.columns.len()).sum();
     let mut shown = tables.clone();
     shown.rotate_left(1);
-    Ok(bind_items(&Binder { tables: &shown, merge_action: Some(width + source_width), ..both }, &m.returning, &[])?.1)
+    let columns = bind_items(&Binder { tables: &shown, merge_action: Some(width + source_width), ..both }, &m.returning, &[])?.1;
+    if noting(env) {
+        let (filter, rest) = target.filters(None);
+        drop(session);
+        let cx = env.cx(Source::Borrowed(p));
+        let by_source = m.clauses.iter().any(|c| c.kind == MergeWhen::NotMatchedBySource);
+        let equalities = if by_source || target.instead().is_some() { Vec::new() } else { merge_equalities(&on, target.extended_width()) };
+        let key = merge_key(&cx, &target.table, &equalities, &from.plan)?;
+        let exprs = rest.iter().chain([&on]).chain(&exprs).collect();
+        target.note(&cx, Noted { verb: "Merge", reads: true, filter: filter.as_ref(), key, source: Some(&from.plan), exprs, ..Noted::default() })?;
+    }
+    Ok(columns)
 }

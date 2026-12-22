@@ -19,6 +19,7 @@ mod encode;
 pub(crate) mod enum_type;
 mod exec;
 mod expand;
+mod explain;
 mod expr;
 mod foreign;
 mod func;
@@ -269,9 +270,19 @@ impl Prepared {
         params.iter().try_for_each(Value::validate)
     }
 
+    /// Instrukcja, która naprawdę się wykona: sama albo ta spod `EXPLAIN ANALYZE`.
+    fn executed(&self) -> &ast::Statement {
+        executed(&self.0.stmt)
+    }
+
     /// Czy instrukcja tylko czyta i zwraca wiersze (SELECT, EXPLAIN, SHOW).
     pub fn is_select(&self) -> bool {
-        matches!(self.0.stmt, ast::Statement::Select(_) | ast::Statement::Explain(_) | ast::Statement::Show { .. })
+        matches!(self.executed(), ast::Statement::Select(_) | ast::Statement::Explain(..) | ast::Statement::Show { .. })
+    }
+
+    /// `EXPLAIN`, także `ANALYZE` ze zmianą danych.
+    pub fn is_explain(&self) -> bool {
+        matches!(self.0.stmt, ast::Statement::Explain(..))
     }
 
     /// `SET`, `RESET` albo `SHOW`: zmienia lub czyta ustawienia sesji, bez dotykania bazy.
@@ -301,7 +312,7 @@ impl Prepared {
             s => s,
         };
         match stmt {
-            ast::Statement::Select(_) | ast::Statement::Explain(_) | ast::Statement::Show { .. } => true,
+            ast::Statement::Select(_) | ast::Statement::Explain(..) | ast::Statement::Show { .. } => true,
             ast::Statement::Insert(i) => !i.returning.is_empty(),
             ast::Statement::Update(u) => !u.returning.is_empty(),
             ast::Statement::Delete { returning, .. } => !returning.is_empty(),
@@ -312,7 +323,10 @@ impl Prepared {
 
     /// Czy instrukcja wymaga transakcji piszącej (także SELECT z `nextval` albo `FOR UPDATE`).
     pub fn writes(&self) -> bool {
-        !self.is_select() && !self.is_session_command() && self.savepoint().is_none() && !self.is_backup() || self.0.sequences || self.lock().is_some() || self.has_modifying_cte()
+        if matches!(self.executed(), ast::Statement::Explain(..)) {
+            return false; // sam opis niczego nie wykonuje
+        }
+        !self.is_select() && !self.is_session_command() && self.savepoint().is_none() && !self.is_backup() || self.0.sequences || self.0.lock.is_some() || self.has_modifying_cte()
     }
 
     /// Czy instrukcja zmienia coś poza wierszami tabel (sekwencje, punkty przywracania)?
@@ -322,7 +336,7 @@ impl Prepared {
 
     /// SELECT z CTE modyfikującym (`WITH d AS (INSERT/UPDATE/DELETE ...)`) – zapisuje dane (18c).
     pub fn has_modifying_cte(&self) -> bool {
-        match &self.0.stmt {
+        match self.executed() {
             ast::Statement::Select(s) => s.with.iter().any(|c| c.dml.is_some()),
             _ => false,
         }
@@ -381,6 +395,14 @@ impl Prepared {
     }
 }
 
+/// Patrz [`Prepared::executed`].
+fn executed(stmt: &ast::Statement) -> &ast::Statement {
+    match stmt {
+        ast::Statement::Explain(o, inner) if o.analyze => inner,
+        s => s,
+    }
+}
+
 impl Shared {
     /// Czy `SELECT` (także przez widoki lub inne funkcje) może wywołać funkcję, która zmienia dane lub sekwencje?
     pub fn calls_writer(&self, p: &mut dyn PageRead, private: bool, prepared: &Prepared) -> Result<bool> {
@@ -388,6 +410,7 @@ impl Shared {
     }
 
     pub(crate) fn stmt_calls_writer(&self, p: &mut dyn PageRead, private: bool, stmt: &ast::Statement) -> Result<bool> {
+        let stmt = executed(stmt);
         if !matches!(stmt, ast::Statement::Select(_)) || !self.objects.has_writing_objects(p, private)? {
             return Ok(false);
         }
@@ -458,17 +481,20 @@ impl Shared {
         let _enums = enum_type::enter(self.objects.enum_map(&mut source, false)?);
         let _domains = domain::enter(self.objects.domain_map(&mut source, false)?);
         let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
-        if let Some(l) = p.lock() {
-            let msg = format!("cannot execute SELECT {} in a read-only transaction", l.clause);
+        if let (ast::Statement::Select(_), Some((strength, _))) = (p.executed(), &p.0.lock) {
+            let msg = format!("cannot execute SELECT {} in a read-only transaction", strength.clause());
             return Err(sql_err("25006", msg));
         }
         temp::check_foreign(&mut source, &p.0, settings).map_err(|e| e.with_char_position(sql))?;
-        let rows = match &p.0.stmt {
+        let rows = match p.executed() {
             ast::Statement::Select(s) if s.with.iter().any(|c| c.dml.is_some()) => {
                 Err(sql_err("25006", "cannot change data in a read-only transaction"))
             }
-            ast::Statement::Select(s) => exec::select(source, self, env, &p.0, s, false).map(|r| r.0),
-            ast::Statement::Explain(s) => exec::explain(source, env, s),
+            ast::Statement::Select(s) => match &p.0.stmt {
+                ast::Statement::Explain(options, _) => exec::explain_select(source, self, env, &p.0, s, *options),
+                _ => exec::select(source, self, env, &p.0, s, false).map(|r| r.0),
+            },
+            ast::Statement::Explain(options, stmt) => exec::explain(source, env, stmt, *options),
             _ => Err(sql_err("25006", "cannot change data in a read-only transaction")),
         };
         rows.map_err(|e| e.with_char_position(sql))
@@ -530,7 +556,7 @@ impl Shared {
         let changed = w.schema_changed();
         let _enums = enum_type::enter(self.objects.enum_map(&mut *w, changed)?);
         let _domains = domain::enter(self.objects.domain_map(&mut *w, changed)?);
-        let in_use = InUse::statement(&p.0.stmt, None);
+        let in_use = InUse::statement(p.executed(), None);
         // autocommit: instrukcja jest całą transakcją, więc odłożone sprawdzenia i wyzwalacze wykonują się po niej
         let own = Mutex::default();
         let cell = deferred.unwrap_or(&own);
