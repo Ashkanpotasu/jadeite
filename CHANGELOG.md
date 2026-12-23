@@ -6,6 +6,8 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
+## [0.11.0] – unreleased
+
 ## [0.10.0] – 2026-12-23
 
 **Upgrading from 0.9.0:** open the database with 0.10.0; no conversion is needed. Format 25 and older files remain readable, and creating or altering schema objects upgrades the file to format 26 (0.9.0 cannot open format 26, so make a backup first). In server mode, upgrade the server and the clients together (wire protocol is now 24).

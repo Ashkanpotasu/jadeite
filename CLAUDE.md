@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (23 grudnia 2026): wszystkie kroki 0.10.0 (`22a`–`22j`) zrobione, format 26, protokół 24; wersje w repozytorium `0.10.0-SNAPSHOT` (Java) i `0.10.0` (crate-y). Audyt całego programu też zrobiony (opis na końcu `docs/history.md`), dokumenty gotowe do wydania z datą 23 grudnia 2026 (gdy tag powstanie innego dnia, popraw ją w `CHANGELOG.md`,
-`RELEASING.md` i w tabeli wersji niżej). Następne: tag `v0.10.0` (właściciel), potem podbicie wersji do `0.11.0`.
+Stan (23 grudnia 2026): 0.10.0 gotowe (kroki `22a`–`22j` i audyt), tag `v0.10.0` wypchnięty, właściciel klika „Publish” po zielonym zadaniu `release`. Wersje w repozytorium podbite do `0.11.0-SNAPSHOT` (Java) i `0.11.0` (crate-y),
+format 26, protokół 24. Następne: uzgodnić z właścicielem plan 0.11.0 i wpisać go niżej.
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
