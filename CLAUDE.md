@@ -19,7 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (23 grudnia 2026): `v0.9.0` (`34046f6`) zatwierdzone i otagowane. Wersje w repozytorium podbite na `0.10.0-SNAPSHOT` (Java) i `0.10.0` (crate-y), otwarta sekcja `## [0.10.0] – unreleased` w `CHANGELOG.md`. Kroki `22a` (wiele schematów, format 25, protokół 23), `22b1` (typy `ENUM`, format 26, protokół 24; `enums.expected` zweryfikowane na PG 19: 3 663/3 663) i `22b2` (`CREATE DOMAIN`, ten sam format 26 i protokół 24; `domains.expected` zweryfikowane na PG 19: 3 755/3 755) i `22c` (tabele tymczasowe, bez zmiany formatu i protokołu; `temp_tables.expected` zweryfikowane na PG 19: 3 807/3 807) i `22d` (kolumny generowane, bez nowego numeru formatu i protokołu; `generated.expected` zweryfikowane na PG 19: 3 902/3 902) i `22e` (`COMMENT ON`, bez nowego numeru formatu i protokołu; `comments.expected` zweryfikowane na PG 19: 4 010/4 010) i `22f` (`EXPLAIN ANALYZE`, `EXPLAIN` dla zmian danych, `MERGE` po kluczu, implikacje indeksów częściowych; bez zmiany formatu i protokołu) i `22g` (drobne braki SQL i JDBC, bez nowego numeru formatu i protokołu; `misc.expected` i `tables.expected` zweryfikowane na PG 19: 4 165/4 165) i `22h` (próby z kolejnymi stosami Java, bez zmiany formatu i protokołu) i `22i` (fuzzing i testy deterministyczne, bez zmiany formatu i protokołu) zrobione. Następny: `22j` (audyt i przygotowanie wydania).
+Stan (23 grudnia 2026): wszystkie kroki 0.10.0 (`22a`–`22j`) zrobione, format 26, protokół 24; wersje w repozytorium `0.10.0-SNAPSHOT` (Java) i `0.10.0` (crate-y), dokumenty gotowe do wydania z datą 23 grudnia 2026 (gdy tag powstanie innego dnia, popraw ją w `CHANGELOG.md`,
+`RELEASING.md` i w tabeli wersji niżej). Następne: tag `v0.10.0` (właściciel), potem podbicie wersji do `0.11.0`.
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -108,6 +109,7 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 | 0.7.0 (18 grudnia 2026) | Java 17 i 21, Spring Boot 2.7 i 3, Liquibase 4, blokady wierszy, `WITH` przed zmianą danych, pełny `jsonpath`, krotki, `REINDEX`, krótkie klucze indeksów (format 22), wydajność |
 | 0.8.0 (19 grudnia 2026) | `COLLATE`, `VACUUM`, `DEFERRABLE`, agregaty (`string_agg`, `json_agg`, `FILTER`), funkcje zwracające wiersze w liście SELECT, argumenty z nazwą, Flyway 8.0, poprawiony HNSW, wydajność (format 23) |
 | 0.9.0 (21 grudnia 2026) | `BACKUP TO`, Spring Boot bez `driver-class-name`, funkcje SQL i PL/pgSQL, procedury i `DO`, JDBC `CallableStatement`, wyzwalacze (`BEFORE`/`AFTER`/`INSTEAD OF`/`CONSTRAINT`/`TRUNCATE`/`ENABLE`/`DISABLE`), `SIMILAR TO ... ESCAPE`, pełne `regexp_instr`, szybszy zapis masowy i UPDATE po kluczu (format 24, protokół 22) |
+| 0.10.0 (23 grudnia 2026) | wiele schematów, `ENUM` i domeny, tabele tymczasowe, kolumny generowane, `COMMENT ON`, `EXPLAIN ANALYZE`, `CREATE TABLE AS`, `DISTINCT ON`, `PRIMARY KEY DEFERRABLE`, kilka instrukcji w wywołaniu JDBC, przewijany wynik, Spring Data JDBC, Quarkus, Micronaut, jOOQ z generatorem, fuzzing i testy deterministyczne (format 26, protokół 24) |
 
 ### Kroki wersji 0.6.0 i 0.7.0
 
@@ -117,7 +119,7 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 
 Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`), ✅ 19g `SET synchronous_commit`, krotka równa podzapytaniu, `prepareCall` dla zwykłego SQL, ✅ 19h Java 17 i 21 (JNI), ✅ 19i Spring Boot 2.7 (Hibernate 5.6, Flyway 8.5 i 9, Liquibase 4.9), ✅ 19j szybsze commity, wyszukiwanie klucza i planowanie JOIN-ów, ✅ 19k krótkie klucze w nowych indeksach (format 22), ✅ 19l `REINDEX` i `ALTER COLUMN ... RESTART` (z próby aplikacji właściciela), ✅ 19m próba przejścia z 0.6.0 i dokumenty do wydania.
 
-Przed każdym wydaniem: próba przejścia z poprzedniej wersji (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w nowej; przebieg w `docs/history.md`, 19m, 20l i 21k), `cargo update`,
+Przed każdym wydaniem: próba przejścia z poprzedniej wersji (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w nowej; przebieg w `docs/history.md`, 19m, 20l, 21k i 22j), `cargo update`,
 nowe dane stref (`jiff-tzdb`), `cargo audit`.
 
 ### Plan 0.8.0 (decyzja właściciela, 18 grudnia 2026): codzienny SQL i porządek w pliku
@@ -159,7 +161,7 @@ Pierwszy krok podbija wersje w repozytorium na `0.10.0-SNAPSHOT` (pom-y) i `0.10
    `0A000` zamiast 42601 dla `PREPARE`/`DECLARE`/`LISTEN`/`ROWS FROM`; JDBC: nazwy parametrów w `CallableStatement` i przewijany `ResultSet`; Liquibase `createProcedure` (23 grudnia 2026).
 8. ✅ **22h** Próby z kolejnymi stosami Java: jOOQ, Spring Data JDBC, Quarkus 3 i 4, Micronaut, Jdbi i schemat Pagila; poprawione wyłapane luki (23 grudnia 2026).
 9. ✅ **22i** Fuzzing tekstu SQL i PL/pgSQL, plików (WAL, nagłówek, archiwum) oraz deterministyczne testy współbieżności i awarii; poprawione znalezione błędy (23 grudnia 2026).
-10. **22j** Audyt zmian 0.10.0, próba przejścia z 0.9.0, `cargo update`/`jiff-tzdb`/`cargo audit`, benchmarki i dokumenty do wydania.
+10. ✅ **22j** Audyt zmian 0.10.0, próba przejścia z 0.9.0, aktualizacja zależności, odzyskana szybkość prostych instrukcji i dokumenty do wydania (23 grudnia 2026).
 
 Poza planem: dialekt MariaDB, Java 8/11, kilku piszących naraz.
 
@@ -185,7 +187,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 - **Testy zgodności:** wyniki `*.expected` liczy zadanie CI `postgres` na PostgreSQL 19 z pgvector; lokalnie nie ma PostgreSQL ani Dockera.
   Nowy plik `.sql` bez `.expected` powoduje czerwone CI: właściciel pobiera wtedy artefakt `postgres-expected` i zatwierdza wynik.
 
-## Stan obecny (fazy 1–9; wydania 0.1.0–0.9.0)
+## Stan obecny (fazy 1–9; wydania 0.1.0–0.10.0)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 
@@ -266,6 +268,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/ddl.rs` | CREATE/ALTER/DROP; `rebuild` przepisuje tabelę do nowych drzew |
 | `src/sql/domain.rs` | Domeny użytkownika (0.10.0, 22b2): `DomainDef`, `DomainMap` w TLS, łańcuch dziedziczenia (`DEFAULT`/`COLLATE`/`NOT NULL`/`CHECK`), `BoundDomainLevel`, `DomainCheckExpr` (`VALUE` jako syntetyczna kolumna `0`), `bind_target`, `check_value` |
 | `src/sql/names.rs` | Nazwy w zapisanych wyrażeniach (0.10.0, 22i): `anchored` dopisuje schemat przy tworzeniu obiektu, `moved` poprawia wszystkie zapisane teksty przed zmianą nazwy albo schematu; testy w `tests/schemas.rs` |
+| `src/sql/labels.rs` | Etykiety `ENUM` w zapisanych wyrażeniach (0.10.0, 22j): `renamed` poprawia teksty przy `RENAME VALUE`; test `renamed_label_in_stored_expressions` |
 | `src/sql/comment.rs` | `COMMENT ON` (0.10.0, 22e): zapis (`set`) i ukryta tabela `information_schema.comments` (`rows`), widoczna tylko dla zapytań `DatabaseMetaData` (`catalog_scope`); testy `tests/comments.rs`, zgodność CI w `data/postgres/comments.sql` |
 | `src/sql/temp.rs` | Tabele, widoki i sekwencje tymczasowe (0.10.0, 22c): schemat `pg_temp_N` sesji, ścieżka (`TempPath`), `ON COMMIT` (`finish`), sprzątanie (`Graves`, `bury`, `orphans`), zakaz sięgania do cudzych (`check_foreign`); testy `tests/temp_tables.rs`, zgodność CI w `data/postgres/temp_tables.sql` |
 | `src/sql/stats.rs`, `md5.rs`, `seqmem.rs` | Drobne funkcje (0.10.0, 22g): wariancja i odchylenie standardowe (liczby całkowite i `numeric` dokładnie, zmiennoprzecinkowe metodą Youngsa–Cramera), własne MD5, pamięć `currval`/`lastval` sesji; testy `tests/small_features.rs`, zgodność CI w `data/postgres/{misc,tables}.sql` |
@@ -645,6 +648,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Bez wspólnych liczników na drodze zapytania (18v)**: blokada albo `Arc` zmieniane przy każdym zapytaniu przez wszystkie wątki dławią odczyty. Dlatego
   uchwyty w `ffi` są w 64 częściach, wynik klonuje `Arc<Link>` połączenia (nie `Arc<Db>`), a częste instrukcje mają kopię z planem w każdej z 16 części wątków
   (`Shared::hot`, po 100 użyciach wspólnej, najwyżej 64 na część). Sąsiednie blokady rozdziela `cache::Padded`. Nowy wspólny stan na tej drodze: dziel na części.
+- **Szukanie nazw bez alokacji (0.10.0, 22j)**: mapy w `catalog::Known` pytaj przez `&(schema, name) as &dyn NamePair`, nie przez nowy klucz `(String, String)`, bo robi to każda instrukcja. Zmienne wątku `enum_type`, `domain` i `seqmem` mają znacznik `USED`:
+  dopóki wątek nie widział typu użytkownika ani sesji, nie są ruszane. Baza bez typów użytkownika nie bierze też blokady `known` (`Objects::no_types_version`). Nową zmienną wątku ustawianą co instrukcję zrób tak samo i zmierz.
 - **Przenoszenie kolumn (18v, `run::take`)**: gdy lista SELECT to same kolumny w rosnącej kolejności, wartości są przenoszone z wiersza, nie kopiowane.
 - **Bufor odpowiedzi `ffi` (18v)** ma zawsze co najmniej `REPLY` (512) bajtów; `jd_free` liczy na to przy krótszych odpowiedziach. Od 20h bufory do 64 KiB
   wracają do puli wątku (`REPLIES`) i kolejne `reply` bierze je z powrotem – `jd_free` musi więc odtworzyć `Vec` o pojemności równej `len.max(REPLY)`.
@@ -1051,7 +1056,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **`CREATE TABLE AS` (22g, `exec::create_table_as`)**: wiersze są liczone w całości, zanim tabela powstanie; po zapytaniu nazwa jest sprawdzana drugi raz, bo funkcja mogła utworzyć taką tabelę.
 - **`currval` (22g, `seqmem.rs`)**: pamięć należy do sesji i nie cofa się po rollbacku; wątek widzi ją przez `seqmem::enter`, tak jak strefę. Wynik czytany po porcjach przełącza ją w `Rows::next`.
 - **Nazwy w zapisanych wyrażeniach (0.10.0, 22d i 22i, `expr::stored_path`, `names.rs`)**: funkcje, typy, sortowania i sekwencje z CHECK, DEFAULT, WHEN, indeksów, domen i kolumn generowanych są szukane tylko w schemacie obiektu i w `public`, nigdy w `search_path` sesji. Nazwa z innego
-  schematu dostaje go w tekście przy tworzeniu (`names::anchored`). **Nowe miejsce zapisujące wyrażenie w katalogu musi iść przez `anchored`, być wiązane przez `Session::with_stored_path` albo `in_schema` i trafić do `names::moved`** (inaczej `RENAME` albo `SET SCHEMA` je zepsuje).
+  schematu dostaje go w tekście przy tworzeniu (`names::anchored`). **Nowe miejsce zapisujące wyrażenie w katalogu musi iść przez `anchored`, być wiązane przez `Session::with_stored_path` albo `in_schema` i trafić do `names::moved` oraz `labels::renamed`** (inaczej `RENAME`, `SET SCHEMA` albo `RENAME VALUE` je zepsuje, a tabeli nie da się otworzyć).
   Zwykły przypadek (`public` i domyślna ścieżka) nic nie kopiuje; bez tego skrótu zapis zwalniał o 10%.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
   idzie jako `double precision`, `numeric` zostaje `numeric`; `extract` zwraca `numeric` (sekundy ze skalą 6), `date_part` – `double`;

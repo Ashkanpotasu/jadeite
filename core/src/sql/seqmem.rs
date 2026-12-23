@@ -2,7 +2,7 @@
 //! go rollback. Pamięć należy do sesji ([`Temp`]), a na czas instrukcji trafia do zmiennej wątku, bo `nextval` może wykonać się
 //! głęboko w środku (wartość domyślna kolumny, funkcja, wyzwalacz).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use crate::sync::{Arc, Mutex, Weak};
 
@@ -23,6 +23,8 @@ pub(crate) struct Seen {
 
 thread_local! {
     static CURRENT: RefCell<Option<Arc<Temp>>> = const { RefCell::new(None) };
+    /// Czy ten wątek wykonywał już instrukcję sesji? Bez niej `CURRENT` jest puste i nie trzeba go ruszać.
+    static USED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Przywraca poprzednią pamięć po zakończeniu instrukcji.
@@ -30,19 +32,27 @@ pub(crate) struct Entered(Option<Arc<Temp>>);
 
 impl Drop for Entered {
     fn drop(&mut self) {
-        CURRENT.set(self.0.take());
+        if USED.get() {
+            CURRENT.set(self.0.take());
+        }
     }
 }
 
 /// Instrukcja wykonywana do końca wyniku używa pamięci tej sesji.
 #[must_use]
 pub(crate) fn enter(settings: &Settings) -> Entered {
-    Entered(CURRENT.replace(settings.temp_handle()))
+    let session = settings.temp_handle();
+    if session.is_some() {
+        USED.set(true);
+    } else if !USED.get() {
+        return Entered(None);
+    }
+    Entered(CURRENT.replace(session))
 }
 
 /// Pamięć bieżącej instrukcji dla wyniku czytanego później ([`Rows`](super::Rows)).
 pub(crate) fn current_session() -> Option<Arc<Temp>> {
-    CURRENT.with_borrow(Clone::clone)
+    if USED.get() { CURRENT.with_borrow(Clone::clone) } else { None }
 }
 
 /// Zamienia pamięć wątku z `slot`; bez liczników `Arc`, bo dzieje się to przy każdym wierszu wyniku.
@@ -50,14 +60,21 @@ pub(crate) struct Swapped<'a>(&'a mut Option<Arc<Temp>>);
 
 impl<'a> Swapped<'a> {
     pub(crate) fn new(slot: &'a mut Option<Arc<Temp>>) -> Swapped<'a> {
-        CURRENT.with_borrow_mut(|c| std::mem::swap(c, slot));
+        if slot.is_some() {
+            USED.set(true);
+        }
+        if USED.get() {
+            CURRENT.with_borrow_mut(|c| std::mem::swap(c, slot));
+        }
         Swapped(slot)
     }
 }
 
 impl Drop for Swapped<'_> {
     fn drop(&mut self) {
-        CURRENT.with_borrow_mut(|c| std::mem::swap(c, self.0));
+        if USED.get() {
+            CURRENT.with_borrow_mut(|c| std::mem::swap(c, self.0));
+        }
     }
 }
 

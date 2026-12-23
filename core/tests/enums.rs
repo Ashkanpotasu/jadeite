@@ -262,3 +262,47 @@ fn format26_file_opens() {
     drop(db);
     remove(&path);
 }
+
+/// Zmiana etykiety poprawia zapisane wyrażenia: inaczej tabeli z `CHECK (a <> 'g')` nie dałoby się już otworzyć (0.10.0, 22j).
+#[test]
+fn renamed_label_in_stored_expressions() {
+    let (db, path) = open("rename-stored");
+    for sql in [
+        "CREATE TYPE c AS ENUM ('r', 'g', 'b')",
+        "CREATE DOMAIN dc AS c DEFAULT 'g' CHECK (VALUE <> 'b')",
+        "CREATE TABLE t (id int PRIMARY KEY, a c DEFAULT 'g', d dc, arr c[] DEFAULT '{g,NULL,r}', \
+         is_g boolean GENERATED ALWAYS AS (a = 'g') STORED, n text DEFAULT 'g', \
+         CONSTRAINT ch CHECK (a <> 'g' OR id < 100), CONSTRAINT txt CHECK (a::text <> 'g' OR n = 'g'))",
+        "CREATE INDEX t_part ON t (id) WHERE a = 'g'",
+        "CREATE INDEX t_expr ON t ((a = 'g'))",
+        "CREATE VIEW v AS SELECT id, CASE a WHEN 'g' THEN 'g' ELSE 'other' END AS name FROM t WHERE a >= 'g'",
+        "CREATE MATERIALIZED VIEW m AS SELECT id FROM t WHERE a = ANY ('{g}')",
+        "CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.n := NEW.n || '!'; RETURN NEW; END $$",
+        "CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW WHEN (NEW.a = 'g') EXECUTE FUNCTION keep()",
+        "CREATE FUNCTION def(x c DEFAULT 'g') RETURNS text LANGUAGE sql AS 'SELECT x::text'",
+        "INSERT INTO t (id) VALUES (1)",
+        "ALTER TYPE c RENAME VALUE 'g' TO 'it''s'",
+        "INSERT INTO t (id, a) VALUES (2, 'b')",
+        "INSERT INTO t (id) VALUES (3)",
+        "UPDATE t SET d = d",
+        "REFRESH MATERIALIZED VIEW m",
+    ] {
+        db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(err_code(&db, "INSERT INTO t (id) VALUES (100)"), "23514");
+    assert_eq!(err_code(&db, "INSERT INTO t (id, d) VALUES (9, 'b')"), "23514");
+    db.check_integrity().unwrap();
+    db.close().unwrap();
+    let db = Db::open(&path).unwrap();
+    db.check_integrity().unwrap();
+    let all = "SELECT id, a, d, arr, is_g, n FROM t ORDER BY id";
+    assert_eq!(rows(&db, all), ["1|it's|it's|{it's,NULL,r}|true|g!", "2|b|it's|{it's,NULL,r}|false|g", "3|it's|it's|{it's,NULL,r}|true|g!"]);
+    assert_eq!(rows(&db, "SELECT * FROM v ORDER BY id"), ["1|g", "2|other", "3|g"]);
+    assert_eq!(rows(&db, "SELECT * FROM m ORDER BY id"), ["1", "3"]);
+    assert_eq!(rows(&db, "SELECT def()"), ["it's"]);
+    assert_eq!(rows(&db, "SELECT id FROM t WHERE a = 'it''s' AND id < 9 ORDER BY id"), ["1", "3"]);
+    let checks = "SELECT check_clause FROM information_schema.check_constraints WHERE constraint_name IN ('ch', 'txt') ORDER BY constraint_name";
+    assert_eq!(rows(&db, checks), ["(a <> 'it''s' OR id < 100)", "(a::text <> 'g' OR n = 'g')"]);
+    drop(db);
+    remove(&path);
+}

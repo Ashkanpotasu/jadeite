@@ -628,3 +628,27 @@ fn stored_names_are_not_taken_over() {
     db.check_integrity().unwrap();
     assert_eq!(one("SELECT count(*) FROM t"), "2");
 }
+
+/// `pg_dump` zawsze pisze w indeksach nazwy ze schematem (0.10.0, 22j).
+#[test]
+fn qualified_functions_and_operator_classes_in_indexes() {
+    let db = Db::memory().unwrap();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE FUNCTION s.up(x text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT upper(x)'",
+        "CREATE TABLE s.t (id int PRIMARY KEY, a text, v vector(2), arr int[])",
+        "CREATE UNIQUE INDEX i1 ON s.t (s.up(a))",
+        "CREATE INDEX i2 ON s.t (pg_catalog.lower(a) DESC, id)",
+        "CREATE INDEX i3 ON s.t USING hnsw (v public.vector_l2_ops)",
+        "CREATE INDEX i4 ON s.t USING gin (arr pg_catalog.array_ops)",
+        "INSERT INTO s.t (id, a) VALUES (1, 'q')",
+        "INSERT INTO s.t (id, a) VALUES (2, 'Q') ON CONFLICT (s.up(a)) DO UPDATE SET a = 'z'",
+    ] {
+        db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let found = db.query("SELECT id FROM s.t WHERE s.up(a) = 'Z'", &[]).unwrap().map(|r| r.unwrap()[0].clone()).collect::<Vec<_>>();
+    assert_eq!(found, [jadeite::Value::Integer(1)]);
+    for (sql, code) in [("CREATE INDEX x ON s.t (a.b)", "42601"), ("CREATE INDEX x ON s.t USING hnsw (v s.vector_l2_ops)", "42704")] {
+        assert_eq!(db.execute(sql, &[]).unwrap_err().sqlstate(), code, "{sql}");
+    }
+}

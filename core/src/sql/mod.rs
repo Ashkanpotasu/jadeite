@@ -35,6 +35,7 @@ mod interval;
 mod json;
 mod jsonfn;
 mod srf;
+mod labels;
 mod lexer;
 mod matview;
 mod md5;
@@ -483,8 +484,8 @@ impl Shared {
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
         let _seen = seqmem::enter(settings);
-        let _enums = enum_type::enter(self.objects.enum_map(&mut source, false)?);
-        let _domains = domain::enter(self.objects.domain_map(&mut source, false)?);
+        let (enums, domains) = self.objects.type_maps(&mut source, false)?;
+        let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
         let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
         if let (ast::Statement::Select(_), Some((strength, _))) = (p.executed(), &p.0.lock) {
             let msg = format!("cannot execute SELECT {} in a read-only transaction", strength.clause());
@@ -511,8 +512,8 @@ impl Shared {
         let clock = OnceCell::new();
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
-        let _enums = enum_type::enter(self.objects.enum_map(p, private)?);
-        let _domains = domain::enter(self.objects.domain_map(p, private)?);
+        let (enums, domains) = self.objects.type_maps(p, private)?;
+        let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
         let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
         exec::describe(p, env, &prepared.0.stmt, prepared.returns_rows()).map_err(|e| e.with_char_position(sql))
     }
@@ -532,8 +533,8 @@ impl Shared {
         let schema = (!private).then(|| p.header().schema_version);
         let types = settled.types(sql, params, schema, settings.search_path(), || self.describe_in(p, private, sql, params, settings));
         let _zone = zone::enter(&settings.zone);
-        let _enums = enum_type::enter(self.objects.enum_map(p, private)?);
-        let _domains = domain::enter(self.objects.domain_map(p, private)?);
+        let (enums, domains) = self.objects.type_maps(p, private)?;
+        let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
         for (i, value) in open {
             params[i] = value.settle(types.get(i).copied().unwrap_or(DataType::Text), settings.search_path())?;
         }
@@ -560,8 +561,8 @@ impl Shared {
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
         let _seen = seqmem::enter(settings);
         let changed = w.schema_changed();
-        let _enums = enum_type::enter(self.objects.enum_map(&mut *w, changed)?);
-        let _domains = domain::enter(self.objects.domain_map(&mut *w, changed)?);
+        let (enums, domains) = self.objects.type_maps(&mut *w, changed)?;
+        let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
         let in_use = InUse::statement(p.executed(), None);
         // autocommit: instrukcja jest całą transakcją, więc odłożone sprawdzenia i wyzwalacze wykonują się po niej
         let own = Mutex::default();
@@ -613,8 +614,8 @@ impl Shared {
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
         let _seen = seqmem::enter(settings);
         let changed = w.schema_changed();
-        let _enums = enum_type::enter(self.objects.enum_map(&mut *w, changed)?);
-        let _domains = domain::enter(self.objects.domain_map(&mut *w, changed)?);
+        let (enums, domains) = self.objects.type_maps(&mut *w, changed)?;
+        let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
         op(w, exec::Env { shared: self, params: &[], now: &clock, private: changed, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None })
     }
 }
@@ -862,7 +863,7 @@ mod tests {
     /// Częsta instrukcja dostaje kopię w części wątku, a żadna z pamięci nie rośnie ponad swój rozmiar.
     #[test]
     fn hot_statements_get_their_own_copy() {
-        let shared = Shared::default();
+        let shared = &Shared::default();
         let hot = || shared.hot[reader_shard()].read().unwrap().len();
         let first = shared.parse("SELECT 1").unwrap();
         for _ in 1..HOT_AFTER {

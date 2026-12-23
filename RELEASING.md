@@ -66,6 +66,7 @@ Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https
 
 | Wersja | Data | Uwagi |
 |---|---|---|
+| 0.10.0 | 23 grudnia 2026 | wiele schematów, typy `ENUM` i domeny, tabele tymczasowe, kolumny generowane, `COMMENT ON`, `EXPLAIN ANALYZE`, `CREATE TABLE AS`, `DISTINCT ON`, `PRIMARY KEY DEFERRABLE`, kilka instrukcji w jednym wywołaniu JDBC, przewijany wynik, Spring Data JDBC, Quarkus, Micronaut i jOOQ (z generatorem klas) (format 26, protokół 24) |
 | 0.9.0 | 21 grudnia 2026 | funkcje SQL i PL/pgSQL (też `SETOF`/`TABLE`, DML, `EXCEPTION`, `EXECUTE`, kursory, `SQLWarning`, `Where:`), procedury i `DO`, JDBC `CallableStatement`, wyzwalacze (`BEFORE`/`AFTER`, `ROW`/`STATEMENT`, `INSTEAD OF`, `CONSTRAINT TRIGGER`, `TRUNCATE`, `REFERENCING`, `ENABLE`/`DISABLE`), `BACKUP TO`, Spring Boot bez `driver-class-name`, `SIMILAR TO ... ESCAPE` i pełne `regexp_instr`, szybszy zapis masowy i UPDATE po kluczu (format 24, protokół 22) |
 | 0.8.0 | 19 grudnia 2026 | `COLLATE` (sortowania ICU, bez wielkości liter), `VACUUM`, `DEFERRABLE`, `string_agg`/`json_agg`/`FILTER`, funkcje zwracające wiersze w liście SELECT, argumenty z nazwą, `encode`/`decode`, Flyway 8.0 (format 23), poprawiony HNSW, szybszy zapis masowy, UPDATE i krótki zakres z JOIN-em |
 | 0.7.0 | 18 grudnia 2026 | Java 17 i 21 (JNI), Spring Boot 2.7 i 3, Liquibase 4, blokady wierszy, `WITH` przed zmianą danych, pełny `jsonpath`, krotki, `REINDEX`, krótkie klucze indeksów (format 22), szybsze commity |

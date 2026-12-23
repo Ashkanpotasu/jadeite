@@ -308,7 +308,15 @@ impl DataType {
     }
 
     /// Typ zapisu w wierszu, indeksie i protokole (rozpakowuje zarówno domenę, jak i element tablicy domen).
+    #[inline]
     pub(crate) fn storage_type(self) -> DataType {
+        match self {
+            DataType::Domain(_) | DataType::Array(_) => self.stored(),
+            t => t,
+        }
+    }
+
+    fn stored(self) -> DataType {
         match self {
             DataType::Domain(id) => {
                 let root = domain::root_type(id);

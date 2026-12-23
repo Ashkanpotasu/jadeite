@@ -7,7 +7,7 @@
 //! zapis w wierszu, w kluczach i w protokole JDBC używa typu bazowego (`storage_type`).
 //! Aktywna mapa domen leży w zmiennej wątku (identycznie jak `enum_type::enter` i `zone::enter`).
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -63,6 +63,9 @@ pub type DomainMap = HashMap<u32, Arc<DomainDef>>;
 
 thread_local! {
     static ACTIVE: RefCell<Option<Arc<DomainMap>>> = const { RefCell::new(None) };
+    /// Czy ten wątek widział już jakieś domeny? Dopóki nie, instrukcje pomijają `ACTIVE`: zmienna wątku z destruktorem kosztuje kilka
+    /// nanosekund na każde sięgnięcie, a większość baz nie ma własnych typów.
+    static USED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Strażnik przywracający poprzednią mapę domen po wyjściu z zakresu.
@@ -72,23 +75,30 @@ pub struct Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        ACTIVE.with(|slot| *slot.borrow_mut() = self.previous.take());
+        if USED.get() {
+            ACTIVE.with(|slot| *slot.borrow_mut() = self.previous.take());
+        }
     }
 }
 
 /// Ustawia aktywną mapę domen na czas życia zwróconego strażnika.
 pub fn enter(map: Option<Arc<DomainMap>>) -> Guard {
-    let previous = ACTIVE.with(|slot| slot.replace(map));
-    Guard { previous }
+    if map.is_some() {
+        USED.set(true);
+    } else if !USED.get() {
+        return Guard { previous: None };
+    }
+    Guard { previous: ACTIVE.with(|slot| slot.replace(map)) }
 }
 
 /// Zwraca aktualnie aktywną mapę domen (np. do przechowania w `Rows` / `Description`).
 pub fn current() -> Option<Arc<DomainMap>> {
-    ACTIVE.with(|slot| slot.borrow().clone())
+    if USED.get() { ACTIVE.with(|slot| slot.borrow().clone()) } else { None }
 }
 
 /// Podmienia aktywną mapę domen w bieżącym zakresie (po `CREATE/ALTER/DROP DOMAIN` w transakcji).
 pub fn replace(map: Option<Arc<DomainMap>>) {
+    USED.set(true);
     ACTIVE.with(|slot| *slot.borrow_mut() = map);
 }
 

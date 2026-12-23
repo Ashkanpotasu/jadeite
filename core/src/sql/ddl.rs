@@ -3079,6 +3079,7 @@ pub fn alter_type(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alter
             if def.by_label(new).is_some() {
                 return Err(sql_err_at("42710", format!("enum label \"{new}\" already exists"), name.pos()));
             }
+            super::labels::renamed(w, env, &def, old, new)?;
             let mut l = (*def.labels[idx]).clone();
             l.label = new.clone();
             def.labels[idx] = Arc::new(l);

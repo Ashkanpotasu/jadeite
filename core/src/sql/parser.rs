@@ -101,7 +101,7 @@ impl PlanKey {
     pub fn fits(&self, schema_version: u64, zone: &Option<Arc<SessionZone>>, search_path: &[String], params: &[Value]) -> bool {
         self.schema_version == schema_version
             && self.zone == *zone
-            && self.search_path.as_ref() == search_path
+            && (std::ptr::eq(&*self.search_path, search_path) || *self.search_path == *search_path)
             && self.types.iter().copied().eq(params.iter().map(Value::data_type))
     }
 }
@@ -2063,7 +2063,7 @@ impl<'a> Parser<'a> {
                 Tok::Quoted(_) => true,
                 _ => false,
             };
-            opclasses.push(if named { Some(p.name()?) } else { None });
+            opclasses.push(if named { Some(p.operator_class()?) } else { None });
             if p.is_op("(") {
                 return Err(p.unsupported("operator class parameters"));
             }
@@ -2107,11 +2107,12 @@ impl<'a> Parser<'a> {
         Ok(Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, include, opclasses, collations, with, predicate })
     }
 
-    /// Kolumna, `(wyrażenie)` albo wywołanie funkcji.
+    /// Kolumna, `(wyrażenie)` albo wywołanie funkcji (także `schemat.funkcja(...)`).
     fn index_part(&mut self) -> Result<IndexPart> {
         let pos = self.pos();
         let parens = self.eat_op("(");
-        if !parens && !matches!(self.peek_at(1), Tok::Op("(")) {
+        let call = |i| matches!(self.peek_at(i), Tok::Op("("));
+        if !parens && !call(1) && !(matches!(self.peek_at(1), Tok::Op(".")) && call(3)) {
             return Ok(IndexPart::Column(self.name()?));
         }
         let start = self.pos();
@@ -2125,6 +2126,19 @@ impl<'a> Parser<'a> {
             Expr::Column { schema: None, table: None, name } => IndexPart::Column(name),
             expr => IndexPart::Expr { expr, text, pos },
         })
+    }
+
+    /// Klasa operatorów, także ze schematem (`public.vector_l2_ops`, jak pisze `pg_dump`). Wszystkie są wbudowane, więc schemat niczego nie wybiera.
+    fn operator_class(&mut self) -> Result<Name> {
+        let n = self.name()?;
+        if !self.eat_op(".") {
+            return Ok(n);
+        }
+        let class = self.name()?;
+        match n.text.as_str() {
+            "public" | "pg_catalog" => Ok(class),
+            _ => Err(sql_err_at("42704", format!("operator class \"{}.{}\" does not exist", n.text, class.text), n.pos)),
+        }
     }
 
     /// Ile słów od pozycji `i` mówi, że obiekt jest tymczasowy: `[GLOBAL | LOCAL] TEMP | TEMPORARY` (przedrostek nic nie zmienia).

@@ -1383,3 +1383,22 @@ Znalezione i poprawione błędy silnika:
 - `check_integrity` zgłaszał fałszywy błąd warunku `WHEN` w tabelach poza `public`.
 
 Uwaga na przyszłość: test psujący tekst potrafi ułożyć `BACKUP TO 'x'`, więc jego sesja ma katalog kopii ustawiony na nieistniejący (`confine_to`); wcześniej zostawiał pliki w `core/`.
+
+## 22j: audyt, próba przejścia z 0.9.0 i przygotowanie wydania 0.10.0 (23 grudnia 2026)
+
+**Znalezione i poprawione błędy** (oba z niewydanego 0.10.0 albo starsze, z testami regresji):
+- `ALTER TYPE ... RENAME VALUE` nie poprawiało etykiety w zapisanych wyrażeniach (`DEFAULT`, `CHECK`, indeksy, `WHEN`, domeny, kolumny generowane), więc tabeli nie dało się potem otworzyć. Teraz teksty przepisuje
+  `labels::renamed` w tej samej transakcji. Test `renamed_label_in_stored_expressions` (`tests/enums.rs`).
+- Funkcje i klasy operatorów ze schematem (`public.lower(x)`, `public.vector_l2_ops`) nie działały w `CREATE INDEX` i `ON CONFLICT`. Test `qualified_functions_and_operator_classes_in_indexes` (`tests/schemas.rs`).
+- Przegląd kodu JDBC i `ffi` nie znalazł innych błędów.
+
+**Próba przejścia z 0.9.0** (JAR z Maven Central → nowy JAR; baza zwykła i zaszyfrowana, także z WAL-em bez checkpointu): wszystkie 1311 linii wyników takie same. Na starym pliku działają nowe funkcje, `REINDEX`, `VACUUM`
+i odtwarzanie do punktu, numeru i ostatniej transakcji. Wersja 0.9.0 odrzuca plik w formacie 26 czytelnym błędem (`XX001 unsupported format version 26`), a niezgodne wersje serwera i sterownika dają `08001` w obie strony.
+
+**Szybkość.** Porównanie z 0.9.0 pokazało, że schematy, `ENUM` i domeny spowolniły każdą instrukcję. Przyczyny i poprawki:
+- szukanie tabeli tworzyło nowy klucz `(schemat, nazwa)`, czyli dwie alokacje na instrukcję → `catalog::NamePair` pyta mapę bez kopiowania, a skrót liczy krótkie FNV-1a;
+- typy użytkownika były wczytywane dwa razy, a zmienne wątku ustawiane nawet bez typów → jedno `type_maps` i znacznik `USED`;
+- `type_maps` brało wspólną blokadę `known`, co dławiło odczyty z 8 wątków → licznik `Objects::no_types_version` (baza bez typów nie dotyka blokady).
+Wyniki i to, czego nie udało się odzyskać: `benchmarks.md`, sekcja 22j.
+
+**Zależności:** `cipher` 0.5.3, reszta bez nowszych wersji; `cargo audit` bez uwag, `THIRD-PARTY-NOTICES` odświeżone.

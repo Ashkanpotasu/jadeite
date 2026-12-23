@@ -49,7 +49,7 @@ Tabela przeniesiona z `README.md` 22 grudnia 2026. Liczby pochodzą z różnych 
 | SQL: INSERT / DELETE `vector(128)` z indeksem HNSW | ~1 200 / ~500 |
 | SQL autocommit INSERT: baza w pamięci / plik `Normal` / plik `Full` | ~580 000 / ~139 000 / ~260 |
 
-Liczby przez JDBC: tabela z ostatniego wydania niżej (21k) i `site/docs/comparison.md`.
+Liczby przez JDBC: tabela z ostatniego wydania niżej (22j) i `site/docs/comparison.md`.
 
 ## Historia pomiarów
 
@@ -770,3 +770,39 @@ tabela `t (id BIGINT PRIMARY KEY, v TEXT)` z tekstem 100 B:
 | INSERT autocommit, baza w pamięci | 580 000 (578 000–587 000) |
 | INSERT autocommit, plik, `Normal` | 139 000 (136 000–142 000) |
 | INSERT autocommit, plik, `Full` | 264 (264–285) |
+
+## 22j: pomiar przed wydaniem 0.10.0 (23 grudnia 2026, macOS arm64)
+
+`jdbc/benchmark` (Java 25.0.5.1+2-LTS, 1 mln wierszy, 5 rund na przemian, mediany, w nawiasie rozrzut):
+
+| Operacja | Jadeite 0.10.0 | H2 2.5.252 | SQLite 3.55.0.0 |
+|---|---|---|---|
+| zapis masowy, 2 indeksy | **828 212/s (2%)** | 123 957/s (18%) | 605 577/s (1%) |
+| rozmiar pliku | 151 MiB | 1875 MiB | **136 MiB** |
+| select po kluczu | **790 152/s (1%)** | 463 571/s (49%) | 513 614/s (1%) |
+| select po indeksie UNIQUE (tekst) | **499 485/s (2%)** | 298 750/s (28%) | 378 596/s (2%) |
+| zakres indeksu, 20 wierszy + JOIN | **79 206/s (1%)** | 1 359/s (9%) | 76 588/s (2%) |
+| odczyt wszystkich wierszy | **4 533 050/s (1%)** | 2 284 544/s (15%) | 2 387 010/s (3%) |
+| GROUP BY, 1000 grup | **8 093 582/s (3%)** | 4 656 742/s (23%) | 2 804 262/s (2%) |
+| JOIN + GROUP BY | **5 861 757/s (4%)** | 5 009 217/s (5%) | 2 759 506/s (2%) |
+| select po kluczu, 8 wątków | **3 159 591/s (2%)** | 1 637 188/s (7%) | 896 712/s (3%) |
+| update po kluczu, 1 transakcja | **1 030 865/s (3%)** | 154 927/s (18%) | 975 898/s (1%) |
+| delete po kluczu, 1 transakcja | **281 170/s (1%)** | 56 968/s (11%) | 233 800/s (3%) |
+| insert, commit co wiersz | 96 469/s (2%) | **116 773/s (13%)** | 24 084/s (5%) |
+| insert, trwały commit co wiersz | 250/s (1%) | – | 254/s (0%) |
+
+**Wobec 0.9.0** (ta sama maszyna, wersje na przemian) prawie każda instrukcja SQL jest trochę wolniejsza, bo zna schematy, `ENUM` i domeny. JDBC: JAR 0.9.0 z Maven Central i nowy, po 6 przebiegów, o ile dłuższy czas:
+select po kluczu 5,0%, JOIN + GROUP BY 5,1%, select z 8 wątków 4,7%, odczyt wszystkich wierszy 3,6%, update 3,1%, UNIQUE 2,3%, reszta do 1,6%.
+
+Silnik (`examples/bench.rs`, 5 przebiegów na przemian, zmiana liczby operacji/s), przed poprawkami z 22j i po nich:
+
+| Operacja | przed | po |
+|---|---|---|
+| SQL INSERT z `IDENTITY` i `UNIQUE` | −12,9% | −6,0% |
+| SQL SELECT po kluczu głównym | −7,8% | −6,6% |
+| SQL INSERT sekwencyjny | −7,1% | −3,6% |
+| SQL UPDATE po kluczu głównym | – | −2,6% |
+
+Pozostałe operacje różnią się najwyżej o 4%, w obie strony (dwie wypadły lepiej o 5–7%). Przynajmniej jeden przebieg nowej wersji zakłóciło coś w tle (najgorsze wyniki bywały o połowę niższe), więc spadki mogą być trochę zawyżone.
+
+JOIN + GROUP BY w poprzedniej kompilacji raz trwał 513, a raz 640 ms, zależnie od procesu Javy; w obecnej stale 510–519 ms. Przyczyny nie znaleziono: przez API Rusta obie wersje są równe (52 ms), więc to raczej ułożenie kodu w pamięci niż plan zapytania.

@@ -6,7 +6,7 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
-## [0.10.0] – unreleased
+## [0.10.0] – 2026-12-23
 
 **Upgrading from 0.9.0:** open the database with 0.10.0; no conversion is needed. Format 25 and older files remain readable, and creating or altering schema objects upgrades the file to format 26 (0.9.0 cannot open format 26, so make a backup first). In server mode, upgrade the server and the clients together (wire protocol is now 24).
 
@@ -82,6 +82,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Fixed
 
+- `CREATE INDEX ... (schema.function(column))` and `ON CONFLICT (schema.function(column))` no longer need extra parentheses, and an operator class can have its schema (`public.vector_l2_ops`), as `pg_dump` writes them. Both gave `42601`.
 - `PreparedStatement.executeBatch` with generated keys returned only the keys of the last row; `getGeneratedKeys` now has the keys of the whole batch. Among others, `saveAll` in Micronaut Data failed because of this.
 - With several threads writing in the default `sync=full` mode, a commit could return a moment before its changes were visible, so the next query on the same connection could miss them. Two readers could also briefly see two commits in a different order. Durability was not affected. Found by the new deterministic concurrency tests.
 - A damaged WAL file or archive segment with valid checksums and an absurd page number could make the database file grow to petabytes (as a sparse file) while opening or restoring. Such pages are now rejected or ignored, and transaction numbers and header counters out of range are reported as corruption.
@@ -810,7 +811,7 @@ First public release.
   Flyway 12+ and Liquibase 5+ plugins, all inside the driver JAR.
 - **Tested** with a Spring Boot application using Hibernate with Flyway, and the same application with Liquibase.
 
-[0.10.0]: https://github.com/Ashkanpotasu/jadeite/compare/v0.9.0...main
+[0.10.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.10.0
 [0.9.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.9.0
 [0.8.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.8.0
 [0.7.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.7.0

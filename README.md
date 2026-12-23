@@ -32,7 +32,7 @@ Java 17 or newer, on Linux, macOS or Windows (x64 and arm64):
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.9.0</version>
+    <version>0.10.0</version>
 </dependency>
 ```
 
@@ -67,7 +67,7 @@ The crate is not on crates.io yet:
 
 ```toml
 [dependencies]
-jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.9.0" }
+jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.10.0" }
 ```
 
 ```rust
@@ -84,7 +84,7 @@ See the [Rust guide](https://ashkanpotasu.github.io/jadeite/rust/) for transacti
 ## Features
 
 - **PostgreSQL SQL:** joins, window functions, recursive and data-modifying `WITH`, `MERGE`, `ON CONFLICT`, views, foreign keys,
-  partial and expression indexes, `information_schema`.
+  schemas, enums and domains, generated columns, temporary tables, partial and expression indexes, `EXPLAIN ANALYZE`, `information_schema`.
 - **Functions, procedures and triggers** in SQL and PL/pgSQL.
 - **PostgreSQL types:** arrays, `jsonb` with GIN indexes and SQL/JSON path, intervals, time zones, ICU collations.
 - **Full-text search** in 31 languages, and **vector search** compatible with pgvector, including HNSW indexes.
@@ -100,8 +100,7 @@ The [full list](https://ashkanpotasu.github.io/jadeite/features/) has the detail
 ## Main limitations
 
 - One transaction writes at a time; any number can read.
-- Not supported yet: temporary tables, domains, generated columns, `CREATE TABLE AS`, `DISTINCT ON`. There is no `pg_catalog`
-  and there are no roles.
+- Not supported: partitioned tables, `GROUPING SETS`, `COPY`, composite types, roles and `pg_catalog`.
 - The server speaks its own protocol, so psql and pgAdmin do not connect. DBeaver and DataGrip work with the driver JAR.
 - A key is at most 512 bytes. A value is at most 1 GiB and is held in memory whole.
 - A database is encrypted when it is created; an existing one can be encrypted only through a backup.
@@ -110,15 +109,15 @@ See [all limitations](https://ashkanpotasu.github.io/jadeite/limitations/).
 
 ## Performance
 
-The same JDBC code on 1 million rows, Jadeite 0.9.0 on a MacBook Air (Apple M5), operations per second:
+The same JDBC code on 1 million rows, Jadeite 0.10.0 on a MacBook Air (Apple M5), operations per second:
 
 | Operation | Jadeite | H2 | SQLite |
 |---|---|---|---|
-| Bulk insert, 2 indexes | **792,000** | 131,000 | 567,000 |
-| Select by primary key | **782,000** | 521,000 | 490,000 |
-| Update by primary key | **1,030,000** | 159,000 | 903,000 |
-| Join and group by, rows | **6,080,000** | 4,570,000 | 2,470,000 |
-| Insert, commit per row, not waiting for the disk | 93,600 | **109,000** | 22,500 |
+| Bulk insert, 2 indexes | **828,000** | 124,000 | 606,000 |
+| Select by primary key | **790,000** | 464,000 | 514,000 |
+| Update by primary key | **1,030,000** | 155,000 | 976,000 |
+| Join and group by, rows | **5,860,000** | 5,010,000 | 2,760,000 |
+| Insert, commit per row, not waiting for the disk | 96,500 | **117,000** | 24,100 |
 
 This is one machine and a synthetic workload written by the author of Jadeite. The
 [full comparison](https://ashkanpotasu.github.io/jadeite/comparison/#benchmark) has all results, the settings and how to run it.

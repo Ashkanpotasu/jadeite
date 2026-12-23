@@ -7,7 +7,7 @@
 //! Ponieważ `types::parse_text`, `types::cast`, `Value::Display` itd. nie przyjmują referencji do katalogu,
 //! aktywna mapa enumów trafia na czas wykonania/wiązania na stos wątku (identycznie jak `zone::enter`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -85,6 +85,9 @@ impl RowsEnums {
 
 thread_local! {
     static ACTIVE: RefCell<Option<Arc<EnumMap>>> = const { RefCell::new(None) };
+    /// Czy ten wątek widział już jakieś enumy? Dopóki nie, instrukcje pomijają `ACTIVE`: zmienna wątku z destruktorem kosztuje kilka
+    /// nanosekund na każde sięgnięcie, a większość baz nie ma własnych typów.
+    static USED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Strażnik przywracający poprzednią mapę enumów po wyjściu z zakresu (bezpieczny przy zagnieżdżeniu i panice).
@@ -94,23 +97,30 @@ pub struct Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        ACTIVE.with(|slot| *slot.borrow_mut() = self.previous.take());
+        if USED.get() {
+            ACTIVE.with(|slot| *slot.borrow_mut() = self.previous.take());
+        }
     }
 }
 
 /// Ustawia aktywną mapę enumów na czas życia zwróconego strażnika.
 pub fn enter(map: Option<Arc<EnumMap>>) -> Guard {
-    let previous = ACTIVE.with(|slot| slot.replace(map));
-    Guard { previous }
+    if map.is_some() {
+        USED.set(true);
+    } else if !USED.get() {
+        return Guard { previous: None };
+    }
+    Guard { previous: ACTIVE.with(|slot| slot.replace(map)) }
 }
 
 /// Zwraca aktualnie aktywną mapę enumów (np. do przechowania w `Rows` / `Description`).
 pub fn current() -> Option<Arc<EnumMap>> {
-    ACTIVE.with(|slot| slot.borrow().clone())
+    if USED.get() { ACTIVE.with(|slot| slot.borrow().clone()) } else { None }
 }
 
 /// Podmienia aktywną mapę enumów w bieżącym zakresie (po `CREATE/ALTER/DROP TYPE` w transakcji).
 pub fn replace(map: Option<Arc<EnumMap>>) {
+    USED.set(true);
     ACTIVE.with(|slot| *slot.borrow_mut() = map);
 }
 
@@ -186,12 +196,30 @@ pub fn wire_type_name_in(map: Option<&EnumMap>, ty: DataType) -> Option<String> 
     map.and_then(|m| m.get(&id)).map(|d| d.name.clone())
 }
 
+/// Napis, którym [`probe`] sprawdza, czy dane miejsce wyrażenia jest etykietą.
+pub(crate) const MARK: &str = "\u{1}jadeite label\u{1}";
+
+thread_local! {
+    /// Sprawdzany typ i to, czy ktoś już przeczytał [`MARK`] jako jego etykietę.
+    static PROBED: Cell<Option<(u32, bool)>> = const { Cell::new(None) };
+}
+
+/// Czy w trakcie `f` napis [`MARK`] został przeczytany jako etykieta typu `id`?
+pub(crate) fn probe(id: u32, f: impl FnOnce()) -> bool {
+    PROBED.set(Some((id, false)));
+    f();
+    PROBED.take().is_some_and(|(_, hit)| hit)
+}
+
 /// Parsuje tekstową etykietę enuma przy użyciu aktywnej mapy.
 pub fn parse_enum(id: u32, s: &str) -> Result<Value> {
     let Some(def) = get(id) else {
         return Err(sql_err("42704", format!("type with id {id} does not exist")));
     };
     let Some(lbl) = def.by_label(s) else {
+        if s == MARK && PROBED.get().is_some_and(|(probed, _)| probed == id) {
+            PROBED.set(Some((id, true)));
+        }
         return Err(sql_err("22P02", format!("invalid input value for enum {}: \"{s}\"", def.display_name())));
     };
     Ok(Value::Enum(Arc::clone(lbl)))

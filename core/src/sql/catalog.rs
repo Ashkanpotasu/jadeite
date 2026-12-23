@@ -3162,6 +3162,8 @@ pub struct Objects {
     next_id: AtomicU32,
     /// Wersja schematu, dla której na pewno nie ma funkcji ani widoków zapisujących (`u64::MAX` = nieznane albo są).
     no_writing_version: AtomicU64,
+    /// To samo dla typów użytkownika: pyta o nie każda instrukcja, a wspólna blokada `known` dławiłaby odczyty z wielu wątków.
+    no_types_version: AtomicU64,
 }
 
 impl Default for Objects {
@@ -3171,6 +3173,7 @@ impl Default for Objects {
             sequences: Mutex::default(),
             next_id: AtomicU32::default(),
             no_writing_version: AtomicU64::new(u64::MAX),
+            no_types_version: AtomicU64::new(u64::MAX),
         }
     }
 }
@@ -3178,23 +3181,86 @@ impl Default for Objects {
 type ObjectKey = (String, String);
 type ReferrerMap = HashMap<ObjectKey, Arc<[Arc<Table>]>>;
 
+/// Mapa według (schemat, nazwa). Domyślny skrót Rusta chroni przed złośliwie dobranymi kluczami, ale na krótkich nazwach jest kilka razy
+/// wolniejszy od FNV-1a, a szuka tu każda instrukcja.
+type Names<V> = HashMap<ObjectKey, V, std::hash::BuildHasherDefault<NameHasher>>;
+
+struct NameHasher(u64);
+
+impl Default for NameHasher {
+    fn default() -> NameHasher {
+        NameHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl std::hash::Hasher for NameHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Para (schemat, nazwa) do szukania w mapach z kluczem `(String, String)` bez budowania takiego klucza: każda instrukcja szuka
+/// swojej tabeli, a dwa napisy na próbę kosztowały do 13% czasu prostego INSERT-u (0.10.0, 22j).
+trait NamePair {
+    fn parts(&self) -> (&str, &str);
+}
+
+impl NamePair for ObjectKey {
+    fn parts(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
+impl NamePair for (&str, &str) {
+    fn parts(&self) -> (&str, &str) {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn NamePair + 'a> for ObjectKey {
+    fn borrow(&self) -> &(dyn NamePair + 'a) {
+        self
+    }
+}
+
+/// Musi dawać ten sam skrót co `(String, String)`.
+impl std::hash::Hash for dyn NamePair + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn NamePair + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn NamePair + '_ {}
+
 #[derive(Default)]
 struct Known {
     version: u64,
     schemas: Option<Arc<HashSet<String>>>,
-    tables: HashMap<ObjectKey, Arc<Table>>,
-    sequences: HashMap<ObjectKey, Arc<Sequence>>,
+    tables: Names<Arc<Table>>,
+    sequences: Names<Arc<Sequence>>,
     /// Widoki; `None` = nie ma takiego (żeby nie szukać go w katalogu przy każdym zapytaniu o tabelę).
-    views: HashMap<ObjectKey, Option<Arc<View>>>,
-    collations: HashMap<ObjectKey, Option<NamedCollation>>,
+    views: Names<Option<Arc<View>>>,
+    collations: Names<Option<NamedCollation>>,
     /// Warianty funkcji wg `(schemat, nazwa)`; pusta lista = nie ma takiej.
-    functions: HashMap<ObjectKey, Arc<[Arc<Function>]>>,
+    functions: Names<Arc<[Arc<Function>]>>,
     /// `(schemat, tabela)` → tabele, które mają do niej klucz obcy. `None` = jeszcze nie policzone.
     referrers: Option<ReferrerMap>,
     /// Nazwy funkcji i widoków, których wywołanie/czytanie może zapisać do bazy (punkt stały na wersję schematu).
     writing: Option<Arc<(HashSet<String>, HashSet<String>)>>,
     /// Typy użytkownika (`ENUM` i `DOMAIN`) wg `(schemat, nazwa)`.
-    types: HashMap<ObjectKey, Option<UserType>>,
+    types: Names<Option<UserType>>,
     /// Wszystkie typy `ENUM` wg `type_id` (`Some(None)` = baza nie ma żadnych typów `ENUM`).
     enum_map: Option<Option<Arc<EnumMap>>>,
     /// Wszystkie domeny wg `type_id` (`Some(None)` = baza nie ma żadnych domen).
@@ -3296,13 +3362,12 @@ impl Objects {
     /// (`EXECUTE` w wywołanej funkcji), dlatego pytamy też samo źródło stron.
     pub fn table_in<P: PageRead>(&self, p: &mut P, private: bool, schema: &str, name: &str) -> Result<Option<Arc<Table>>> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
-        let key = (schema.to_string(), name.to_string());
-        if !private && let Some(t) = self.known(version, |k| k.tables.get(&key).cloned()) {
+        if !private && let Some(t) = self.known(version, |k| k.tables.get(&(schema, name) as &dyn NamePair).cloned()) {
             return Ok(Some(t));
         }
         let table = load(p, schema, name)?.map(Arc::new);
         if let (Some(t), false) = (&table, private) {
-            self.remember(version, |k| drop(k.tables.insert(key, t.clone())));
+            self.remember(version, |k| drop(k.tables.insert((schema.to_string(), name.to_string()), t.clone())));
         }
         Ok(table)
     }
@@ -3333,13 +3398,12 @@ impl Objects {
     /// Widok o tej nazwie w podanym schemacie.
     pub fn view_in<P: PageRead>(&self, p: &mut P, private: bool, schema: &str, name: &str) -> Result<Option<Arc<View>>> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
-        let key = (schema.to_string(), name.to_string());
-        if !private && let Some(v) = self.known(version, |k| k.views.get(&key).cloned()) {
+        if !private && let Some(v) = self.known(version, |k| k.views.get(&(schema, name) as &dyn NamePair).cloned()) {
             return Ok(v);
         }
         let view = load_view(p, schema, name)?.map(Arc::new);
         if !private {
-            self.remember(version, |k| drop(k.views.insert(key, view.clone())));
+            self.remember(version, |k| drop(k.views.insert((schema.to_string(), name.to_string()), view.clone())));
         }
         Ok(view)
     }
@@ -3369,8 +3433,7 @@ impl Objects {
     /// Tabele z kluczem obcym do tabeli `(schema, name)` (także ona sama).
     pub fn referrers<P: PageRead>(&self, p: &mut P, private: bool, schema: &str, name: &str) -> Result<Arc<[Arc<Table>]>> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
-        let target = (schema.to_string(), name.to_string());
-        let find = |m: &HashMap<(String, String), Arc<[Arc<Table>]>>| m.get(&target).cloned().unwrap_or_default();
+        let find = |m: &HashMap<(String, String), Arc<[Arc<Table>]>>| m.get(&(schema, name) as &dyn NamePair).cloned().unwrap_or_default();
         if !private && let Some(r) = self.known(version, |k| k.referrers.as_ref().map(find)) {
             return Ok(r);
         }
@@ -3464,13 +3527,12 @@ impl Objects {
     /// Warianty funkcji użytkownika o tej nazwie w podanym schemacie.
     pub fn functions_in(&self, p: &mut dyn PageRead, private: bool, schema: &str, name: &str) -> Result<Arc<[Arc<Function>]>> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
-        let key = (schema.to_string(), name.to_string());
-        if !private && let Some(f) = self.known(version, |k| k.functions.get(&key).cloned()) {
+        if !private && let Some(f) = self.known(version, |k| k.functions.get(&(schema, name) as &dyn NamePair).cloned()) {
             return Ok(f);
         }
         let list: Arc<[Arc<Function>]> = load_functions(p, schema, name)?.into_iter().map(Arc::new).collect();
         if !private {
-            self.remember(version, |k| drop(k.functions.insert(key, list.clone())));
+            self.remember(version, |k| drop(k.functions.insert((schema.to_string(), name.to_string()), list.clone())));
         }
         Ok(list)
     }
@@ -3514,13 +3576,12 @@ impl Objects {
             return collation::builtin(name);
         }
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
-        let key = (schema.to_string(), name.to_string());
-        if !private && let Some(c) = self.known(version, |k| k.collations.get(&key).cloned()) {
+        if !private && let Some(c) = self.known(version, |k| k.collations.get(&(schema, name) as &dyn NamePair).cloned()) {
             return Ok(c);
         }
         let coll = load_collation(p, schema, name)?.map(|d| d.compile()).transpose()?;
         if !private {
-            self.remember(version, |k| drop(k.collations.insert(key, coll.clone())));
+            self.remember(version, |k| drop(k.collations.insert((schema.to_string(), name.to_string()), coll.clone())));
         }
         Ok(coll)
     }
@@ -3556,8 +3617,7 @@ impl Objects {
     /// Sekwencja ze wspólnym stanem w podanym schemacie. Wołać tylko w transakcji pisarza.
     pub fn sequence_in(&self, p: &mut dyn PageRead, private: bool, schema: &str, name: &str) -> Result<Option<Arc<Sequence>>> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
-        let key = (schema.to_string(), name.to_string());
-        if !private && let Some(s) = self.known(version, |k| k.sequences.get(&key).cloned()) {
+        if !private && let Some(s) = self.known(version, |k| k.sequences.get(&(schema, name) as &dyn NamePair).cloned()) {
             return Ok(Some(s));
         }
         let Some(mut s) = load_sequence(p, schema, name)? else { return Ok(None) };
@@ -3565,7 +3625,7 @@ impl Objects {
         s.state = lock(&self.sequences).entry(s.id).or_insert(s.state).clone();
         let s = Arc::new(s);
         if !private {
-            self.remember(version, |k| drop(k.sequences.insert(key, s.clone())));
+            self.remember(version, |k| drop(k.sequences.insert((schema.to_string(), name.to_string()), s.clone())));
         }
         Ok(Some(s))
     }
@@ -3590,8 +3650,11 @@ impl Objects {
     }
 
     #[allow(clippy::type_complexity)]
-    fn load_type_maps(&self, p: &mut dyn PageRead, private: bool) -> Result<(Option<Arc<EnumMap>>, Option<Arc<DomainMap>>)> {
+    pub fn type_maps(&self, p: &mut dyn PageRead, private: bool) -> Result<(Option<Arc<EnumMap>>, Option<Arc<DomainMap>>)> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
+        if !private && self.no_types_version.load(Ordering::Relaxed) == version {
+            return Ok((None, None));
+        }
         if !private
             && let Some((em, dm)) = self.known(version, |k| Some((k.enum_map.clone()?, k.domain_map.clone()?)))
         {
@@ -3604,6 +3667,7 @@ impl Objects {
             self.remember(version, |k| {
                 k.enum_map = Some(em.clone());
                 k.domain_map = Some(dm.clone());
+                self.no_types_version.store(if em.is_none() && dm.is_none() { version } else { u64::MAX }, Ordering::Relaxed);
             });
         }
         Ok((em, dm))
@@ -3611,24 +3675,23 @@ impl Objects {
 
     /// Pełna mapa typów `ENUM` (`None`, gdy baza nie ma żadnych enumów – szybka ścieżka bez alokacji).
     pub fn enum_map(&self, p: &mut dyn PageRead, private: bool) -> Result<Option<Arc<EnumMap>>> {
-        Ok(self.load_type_maps(p, private)?.0)
+        Ok(self.type_maps(p, private)?.0)
     }
 
     /// Pełna mapa domen (`None`, gdy baza nie ma żadnych domen – szybka ścieżka bez alokacji).
     pub fn domain_map(&self, p: &mut dyn PageRead, private: bool) -> Result<Option<Arc<DomainMap>>> {
-        Ok(self.load_type_maps(p, private)?.1)
+        Ok(self.type_maps(p, private)?.1)
     }
 
     /// Typ użytkownika o tej nazwie w podanym schemacie.
     pub fn type_in(&self, p: &mut dyn PageRead, private: bool, schema: &str, name: &str) -> Result<Option<UserType>> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
-        let key = (schema.to_string(), name.to_string());
-        if !private && let Some(found) = self.known(version, |k| k.types.get(&key).cloned()) {
+        if !private && let Some(found) = self.known(version, |k| k.types.get(&(schema, name) as &dyn NamePair).cloned()) {
             return Ok(found);
         }
         let found = load_type(p, schema, name)?;
         if !private {
-            self.remember(version, |k| drop(k.types.insert(key, found.clone())));
+            self.remember(version, |k| drop(k.types.insert((schema.to_string(), name.to_string()), found.clone())));
         }
         Ok(found)
     }
