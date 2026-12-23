@@ -12,7 +12,9 @@ crc32c = "0.6.9"
 getrandom = "0.4.4"
 icu_collator = "=2.4.1"
 icu_locale_core = "=2.4.0"
+icu_normalizer = "=2.4.0"
 jiff-tzdb = "1.0.0"
 lz4_flex = { version = "0.14.2", default-features = false, features = ["alloc", "std", "safe-encode", "safe-decode", "checked-decode"] }
+sha2 = { version = "=0.11.3", default-features = false }
 snowball_stemmers_rs = "=1.1.0"
 zeroize = "1.9.2"

@@ -4,8 +4,8 @@
 //! Wyniki sprawdzone z prawdziwym PostgreSQL przez CI (`tests/data/postgres/{format,to_char,to_timestamp}.sql`).
 
 mod input;
-mod moment;
-mod number;
+pub(super) mod moment;
+pub(super) mod number;
 mod pattern;
 
 pub use input::{Moment, Template, to_date, to_timestamp};
@@ -83,6 +83,12 @@ pub(super) fn piece(v: &Value) -> String {
     }
 }
 
+/// Tekst jako literał SQL.
+pub(super) fn quote_literal(s: &str) -> String {
+    let s = s.replace('\'', "''");
+    if s.contains('\\') { format!("E'{}'", s.replace('\\', "\\\\")) } else { format!("'{s}'") }
+}
+
 /// Limit długości wyniku `format()` (chroni przed OOM przy `%999999999s`).
 const MAX_FORMAT_LEN: usize = 16 * 1024 * 1024;
 
@@ -118,10 +124,7 @@ pub fn format(fmt: &str, args: &[Value]) -> Result<String> {
             ('L', Value::Null) => "NULL".to_string(),
             ('s', v) => piece(v),
             ('I', v) => super::parser::quote_ident_strict(&piece(v)),
-            (_, v) => {
-                let s = piece(v).replace('\'', "''");
-                if s.contains('\\') { format!("E'{}'", s.replace('\\', "\\\\")) } else { format!("'{s}'") }
-            }
+            (_, v) => quote_literal(&piece(v)),
         };
         let pad = width.saturating_sub(text.chars().count());
         check_length(out.len().saturating_add(text.len()).saturating_add(pad))?;

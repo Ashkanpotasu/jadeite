@@ -1443,3 +1443,17 @@ po 5 razy, różnice w granicach szumu).
 - **Plan `INSERT` z pamięci** obejmuje pominięte kolumny z `DEFAULT` i `IDENTITY`, słowo `DEFAULT` i `RETURNING`. Wcześniej taki `INSERT` był wiązany od nowa za każdym razem, a to najczęstszy zapis z Hibernate. `now()` w `DEFAULT`, funkcja użytkownika i wyzwalacz idą nadal zwykłą drogą.
 - **5% z 0.10.0:** strata jest rozłożona na dziesiątki miejsc po ułamku procenta (profile 0.9.0 i bieżący obok siebie), więc nie ma czego poprawić w jednym miejscu. Zmierzone LTO odzyskuje większość (`docs/benchmarks.md`); decyzja należy do właściciela.
 - Testy: `join_changes.rs` (losowe łączenia wobec `NOT (a <> b)`, które wymusza sprawdzenie każdej pary; wszystkie pary typów liczb, tekstów i dat), `insert_plans.rs` (ten sam ciąg instrukcji w bazie, która nie może użyć planu z pamięci; zmiany schematu między rundami).
+
+## 23b: brakujące funkcje i blokady doradcze (23 grudnia 2026)
+
+- **Tabela funkcji (`sql/builtin.rs`).** Dotąd każda funkcja miała własny kod wybierający wariant po typach argumentów. Nowe są wierszami tabeli (nazwa, typy, wynik), a wariant wybiera to samo `routine::narrow` co przy funkcjach użytkownika, czyli reguły PostgreSQL. Nazwy z tabeli nie są zajęte:
+  własna `factorial(text)` działa dalej, a przy konflikcie wygrywa wariant lepiej pasujący.
+- **Reguła wyboru wariantu** miała lukę: gdy wszystkie znane argumenty są jednego typu, literał bez typu też go dostaje, a zostają warianty, które taki typ przyjmą. Znalezione na `(date, NULL) OVERLAPS (date, date)`; poprawione też dla funkcji użytkownika.
+- **`random()` po `setseed`** ma ten sam algorytm i ziarno co PostgreSQL (xoroshiro128**), stan w sesji. Bez `setseed` losowość jest z systemu, jak dotąd.
+- **`to_number`** idzie po wzorcu znak po znaku jak PostgreSQL, z jego dziwactwami (litera we wzorcu przeskakuje dowolny znak tekstu).
+- **Regresja (`corr`, `regr_*`)** liczona metodą Youngsa–Cramera w jednym przejściu; gdy wszystkie `x` albo `y` są równe, odchylenie to dokładnie 0, nie błąd zaokrągleń.
+- **Blokady doradcze (`advisory.rs`)** leżą w pamięci bazy, a właścicielem jest sesja. Blokady `_xact_` kończą się z transakcją, a w autocommit z instrukcją; przy wyniku czytanym porcjami dopiero z ostatnim wierszem. Wynik czytany w środku funkcji nie kończy instrukcji, bo inaczej blokada znikałaby przed zapisem.
+  `ROLLBACK TO` i blok `EXCEPTION` zwalniają blokady transakcji założone po nich, `COMMIT` w procedurze wszystkie.
+- **Znalezione testami:** przepełnienie w `date_bin` przy skrajnych datach (test skrajnych wartości dla każdego wiersza tabeli) i `statement_timestamp()`, które dawało się włożyć do indeksu.
+- **Zależności:** `sha2` (ta sama rodzina co `argon2` i `aes-gcm`) i `icu_normalizer` (był już pośrednio przez `icu_collator`). Biblioteka: 11,35 → 11,69 MB, a z LTO 8,4 MB.
+- **LTO w CI** tylko dla bibliotek w zadaniu `native`. Sprawdzone lokalnie: trzy zestawy Mavena przeszły na bibliotece zbudowanej z tymi ustawieniami.

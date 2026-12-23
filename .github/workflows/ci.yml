@@ -95,6 +95,10 @@ jobs:
 
   native:
     name: native (${{ matrix.platform }})
+    env:
+      # optymalizacja całej biblioteki naraz: o kilka procent szybciej, ale budowanie trwa dwa razy dłużej, więc tylko tutaj (docs/benchmarks.md, 23a)
+      CARGO_PROFILE_RELEASE_LTO: fat
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
     strategy:
       fail-fast: false
       matrix:
@@ -123,7 +127,7 @@ jobs:
         if: matrix.image
         run: |
           docker run --rm -v "$PWD:/work" -w /work \
-            -e CARGO_TERM_COLOR -e CARGO_PROFILE_RELEASE_STRIP \
+            -e CARGO_TERM_COLOR -e CARGO_PROFILE_RELEASE_STRIP -e CARGO_PROFILE_RELEASE_LTO -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
             "${{ matrix.image }}" sh -euc '
               if ! command -v cargo >/dev/null; then
                 curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal

@@ -817,7 +817,7 @@ fn error_codes() {
         ("SELECT CASE WHEN 1 THEN 2 END", "42804"), ("SELECT CASE WHEN true THEN 1 ELSE 'a'::text END", "42804"), ("SELECT CASE END", "42601"),
         ("SELECT (SELECT x FROM (SELECT 1 AS x) a JOIN (SELECT 2 AS y) b ON true)", "ok"),
         ("INSERT INTO t VALUES (9, 'x') ON CONFLICT (id text_pattern_ops) DO NOTHING", "0A000"), ("BEGIN", "0A000"),
-        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "0A000"), ("SELECT '1'::money", "0A000"), ("SELECT '{}'::xml", "0A000"), ("SELECT 1 ^@ 2", "0A000"),
+        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "0A000"), ("SELECT '1'::money", "0A000"), ("SELECT '{}'::xml", "0A000"), ("SELECT 1 ^@ 2", "42883"),
         ("", "ok"), ("-- nic", "ok"), (";", "ok"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");

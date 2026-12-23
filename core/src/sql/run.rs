@@ -1531,6 +1531,7 @@ enum AggExtra {
     Text(String),
     Bytes(Vec<u8>),
     Moments(super::stats::Moments),
+    Pairs(super::stats::Pairs),
     Ordered(Vec<(Vec<Value>, Value, Option<Value>)>),
 }
 
@@ -1603,6 +1604,9 @@ impl Accumulator {
         }
         let keeps_null = matches!(kind, AggKind::JsonbAgg | AggKind::JsonAgg { .. } | AggKind::ArrayAgg { .. }) || is_object;
         if v1.is_null() && !keeps_null {
+            return Ok(());
+        }
+        if matches!(kind, AggKind::Regression(_)) && v2.as_deref().is_none_or(Value::is_null) {
             return Ok(());
         }
         if a.distinct {
@@ -1689,6 +1693,22 @@ impl Accumulator {
             }
             AggKind::Count => {}
             AggKind::Variance { .. } => self.moments().add(&v1)?,
+            AggKind::AnyValue => {
+                if self.count == 1 {
+                    self.best = v1.into_owned();
+                }
+            }
+            AggKind::Bits(op) => {
+                self.best = if self.count == 1 { v1.into_owned() } else { super::builtin::bitwise(op, &self.best, &v1)? };
+            }
+            AggKind::Regression(_) => {
+                if !matches!(self.extra.as_deref(), Some(AggExtra::Pairs(_))) {
+                    self.extra = Some(Box::new(AggExtra::Pairs(Default::default())));
+                }
+                if let (Some(AggExtra::Pairs(p)), Some(y), Some(x)) = (self.extra.as_deref_mut(), v1.as_f64(), v2.as_deref().and_then(Value::as_f64)) {
+                    p.add(y, x)?;
+                }
+            }
             AggKind::Sum(_) | AggKind::Avg(_) => match (&*v1, v1.as_i64()) {
                 (_, Some(n)) => self.int += i128::from(n),
                 (Value::Numeric(n), _) => self.exact = self.exact.add(n)?,
@@ -1827,6 +1847,10 @@ impl Accumulator {
             {
                 Value::Null
             }
+            AggKind::Regression(what) => match self.extra.as_deref() {
+                Some(AggExtra::Pairs(p)) => p.finish(what),
+                _ => super::stats::Pairs::default().finish(what),
+            },
             AggKind::Variance { exact, sample, root } => match self.extra.as_deref() {
                 Some(AggExtra::Moments(m)) => m.finish(self.count, exact, sample, root)?,
                 _ => Value::Null,

@@ -331,7 +331,10 @@ impl Drop for Block {
 /// Zapamiętane ustawienia sesji ([`SessionHandle::settings_mark`]).
 #[doc(hidden)]
 #[derive(Debug, Clone)]
-pub struct SettingsMark((Settings, Option<Settings>), usize);
+pub struct SettingsMark(Marked, usize);
+
+/// Stan sesji w chwili savepointu: `SET`, `SET LOCAL` i blokady doradcze transakcji.
+pub(crate) type Marked = (Settings, Option<Settings>, crate::advisory::Mark);
 
 /// Wspólny uchwyt ustawień jednej sesji: sesja, jej transakcje i połączenie JDBC widzą te same wartości.
 #[doc(hidden)]
@@ -372,6 +375,9 @@ impl SessionHandle {
             return false;
         }
         st.block = Some(Block { saved: st.session.clone(), local: None, owner: rowlock::new_owner(), locks: None });
+        if let Some(t) = &st.session.temp {
+            t.temp.advisory.begin_block();
+        }
         true
     }
 
@@ -384,12 +390,23 @@ impl SessionHandle {
         {
             st.session = b.saved.clone();
         }
+        if let Some(t) = &st.session.temp {
+            t.temp.advisory.end_block();
+        }
+    }
+
+    /// Koniec instrukcji, której wynik jest już policzony.
+    pub(crate) fn end_statement(&self) {
+        if let Some(t) = &self.state().session.temp {
+            t.temp.advisory.end_statement();
+        }
     }
 
     /// Wartości sesji i `SET LOCAL` w chwili savepointu.
-    pub(crate) fn mark(&self) -> (Settings, Option<Settings>) {
+    pub(crate) fn mark(&self) -> Marked {
         let st = self.state();
-        (st.session.clone(), st.block.as_ref().and_then(|b| b.local.clone()))
+        let advisory = st.session.temp.as_ref().map(|t| t.temp.advisory.mark()).unwrap_or_default();
+        (st.session.clone(), st.block.as_ref().and_then(|b| b.local.clone()), advisory)
     }
 
     /// Ustawienia do zapamiętania przy savepoincie, który sterownik JDBC tworzy przed pierwszym zapisem
@@ -432,8 +449,11 @@ impl SessionHandle {
     }
 
     /// ROLLBACK TO SAVEPOINT: `SET` i `SET LOCAL` wykonane po savepoincie znikają (jak w PostgreSQL).
-    pub(crate) fn restore(&self, (session, local): (Settings, Option<Settings>)) {
+    pub(crate) fn restore(&self, (session, local, advisory): Marked) {
         let mut st = self.state();
+        if let Some(t) = &session.temp {
+            t.temp.advisory.restore(&advisory);
+        }
         st.session = session;
         if let Some(b) = &mut st.block {
             b.local = local;

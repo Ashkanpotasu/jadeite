@@ -94,3 +94,124 @@ impl Moments {
         Ok(Value::Numeric(if root { v.sqrt_to(v.scale())? } else { v }))
     }
 }
+
+/// Statystyki dwóch zmiennych (0.11.0, 23b): `corr`, `covar_*` i `regr_*`; pierwszy argument to `y`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Regression {
+    Corr, CovarPop, CovarSamp, AvgX, AvgY, Count, Intercept, R2, Slope, Sxx, Sxy, Syy,
+}
+
+impl Regression {
+    pub fn of(name: &str) -> Option<Regression> {
+        use Regression::*;
+        Some(match name {
+            "corr" => Corr,
+            "covar_pop" => CovarPop,
+            "covar_samp" => CovarSamp,
+            "regr_avgx" => AvgX,
+            "regr_avgy" => AvgY,
+            "regr_count" => Count,
+            "regr_intercept" => Intercept,
+            "regr_r2" => R2,
+            "regr_slope" => Slope,
+            "regr_sxx" => Sxx,
+            "regr_sxy" => Sxy,
+            "regr_syy" => Syy,
+            _ => return None,
+        })
+    }
+}
+
+/// Sumy i sumy kwadratów odchyleń metodą Youngsa i Cramera, jak w PostgreSQL.
+#[derive(Debug, Default)]
+pub struct Pairs {
+    n: f64,
+    sx: f64,
+    sy: f64,
+    sxx: f64,
+    syy: f64,
+    sxy: f64,
+    /// Wspólna wartość wszystkich `x` (`y`), dopóki są jednakowe: wtedy odchylenie to dokładnie 0, a nie błąd zaokrągleń.
+    same_x: Option<f64>,
+    same_y: Option<f64>,
+}
+
+impl Pairs {
+    pub fn add(&mut self, y: f64, x: f64) -> Result<()> {
+        let before = self.n;
+        let (sx, sy) = (self.sx, self.sy);
+        self.n += 1.0;
+        self.sx += x;
+        self.sy += y;
+        if before == 0.0 {
+            (self.same_x, self.same_y) = (Some(x), Some(y));
+            if !x.is_finite() {
+                (self.sxx, self.sxy) = (f64::NAN, f64::NAN);
+            }
+            if !y.is_finite() {
+                (self.syy, self.sxy) = (f64::NAN, f64::NAN);
+            }
+            return Ok(());
+        }
+        self.same_x = self.same_x.filter(|s| *s == x);
+        self.same_y = self.same_y.filter(|s| *s == y);
+        let (dx, dy) = (x * self.n - self.sx, y * self.n - self.sy);
+        let scale = 1.0 / (self.n * before);
+        if self.same_x.is_none() {
+            self.sxx += dx * dx * scale;
+        }
+        if self.same_y.is_none() {
+            self.syy += dy * dy * scale;
+        }
+        if self.same_x.is_none() && self.same_y.is_none() {
+            self.sxy += dx * dy * scale;
+        }
+        let known = |s: f64, v: f64| s.is_finite() && v.is_finite();
+        let (big_x, big_y) = (self.sx.is_infinite() || self.sxx.is_infinite(), self.sy.is_infinite() || self.syy.is_infinite());
+        if big_x && known(sx, x) || big_y && known(sy, y) || self.sxy.is_infinite() && known(sx, x) && known(sy, y) {
+            return Err(sql_err("22003", "value out of range: overflow"));
+        }
+        for v in [&mut self.sxx, &mut self.syy, &mut self.sxy] {
+            if v.is_infinite() {
+                *v = f64::NAN;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(&self, what: Regression) -> Value {
+        use Regression::*;
+        let Pairs { n, sx, sy, sxx, syy, sxy, .. } = *self;
+        let least = if what == CovarSamp { 2.0 } else { 1.0 };
+        if what == Count {
+            return Value::BigInt(n as i64);
+        }
+        let flat = match what {
+            Corr => sxx == 0.0 || syy == 0.0,
+            Intercept | R2 | Slope => sxx == 0.0,
+            _ => false,
+        };
+        if n < least || flat {
+            return Value::Null;
+        }
+        Value::Double(match what {
+            Corr => {
+                // iloczyn może wyjść poza zakres, choć każdy pierwiastek z osobna się mieści
+                let product = sxx * syy;
+                let root = if product == 0.0 || product.is_infinite() { sxx.sqrt() * syy.sqrt() } else { product.sqrt() };
+                (sxy / root).clamp(-1.0, 1.0)
+            }
+            CovarPop => sxy / n,
+            CovarSamp => sxy / (n - 1.0),
+            AvgX => sx / n,
+            AvgY => sy / n,
+            Intercept => (sy - sx * sxy / sxx) / n,
+            R2 if syy == 0.0 => 1.0,
+            R2 => sxy * sxy / (sxx * syy),
+            Slope => sxy / sxx,
+            Sxx => sxx,
+            Sxy => sxy,
+            Count | Syy => syy,
+        })
+    }
+}

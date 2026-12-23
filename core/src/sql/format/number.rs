@@ -3,6 +3,7 @@
 
 use super::{moment::ordinal, roman};
 use crate::error::{Error, Result, sql_err};
+use crate::sql::numeric::Numeric;
 use crate::sql::types::Value;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -215,6 +216,146 @@ pub fn to_char_number(v: &Value, pattern: &str) -> Result<String> {
     }
     let spaces = spec.pre.saturating_sub(before);
     Ok(Writer::new(&spec, number.into_bytes(), spaces, negative).write(&nodes))
+}
+
+/// `to_number`: czyta liczbę z tekstu według wzorca. Jak w PostgreSQL wzorzec tylko mówi, co pominąć, więc `12,454.8-` przejdzie
+/// przez `99G999D9S`, a litera we wzorcu przeskakuje jeden dowolny znak tekstu. Pusty wzorzec daje NULL.
+pub fn to_number(text: &str, pattern: &str) -> Result<Value> {
+    if pattern.is_empty() {
+        return Ok(Value::Null);
+    }
+    let nodes = tokenize(pattern);
+    let spec = Spec::new(&nodes)?;
+    if spec.science {
+        return Err(sql_err("0A000", "\"EEEE\" not supported for input"));
+    }
+    let mut r = Reader { spec: &spec, text: text.chars().collect(), at: 0, sign: ' ', number: String::new(), before: 0, after: 0, dot: false };
+    for node in &nodes {
+        if r.at >= r.text.len() {
+            break;
+        }
+        r.node(node)?;
+    }
+    let number = r.number.strip_suffix('.').unwrap_or(&r.number);
+    let shown = format!("{}{number}", r.sign);
+    let n: Numeric = shown.trim_start().parse().map_err(|_| sql_err("22P02", format!("invalid input syntax for type numeric: \"{shown}\"")))?;
+    if spec.shift && spec.multi > 0 {
+        let scale = Numeric::from(10i64).power(&Numeric::from(-(spec.multi as i64)))?;
+        return Ok(Value::Numeric(n.mul(&scale)?));
+    }
+    Ok(Value::Numeric(n))
+}
+
+struct Reader<'a> {
+    spec: &'a Spec,
+    text: Vec<char>,
+    at: usize,
+    /// Spacja, dopóki znaku nie było.
+    sign: char,
+    number: String,
+    before: usize,
+    after: usize,
+    dot: bool,
+}
+
+impl Reader<'_> {
+    fn peek(&self) -> char {
+        self.text.get(self.at).copied().unwrap_or('\0')
+    }
+
+    /// Pomija znaki, które na pewno nie są częścią liczby.
+    fn skip(&mut self, n: usize) {
+        for _ in 0..n {
+            if self.at < self.text.len() && !"0123456789.,+-".contains(self.peek()) {
+                self.at += 1;
+            }
+        }
+    }
+
+    fn node(&mut self, node: &Node) -> Result<()> {
+        let Node::Key(key) = node else {
+            self.at += 1;
+            return Ok(());
+        };
+        match key {
+            Key::Nine | Key::Zero | Key::Dot | Key::D => {
+                self.digit(matches!(key, Key::Nine | Key::Zero));
+                self.at += 1;
+            }
+            // `num_in` w PostgreSQL przy czytaniu nigdy się nie włącza, więc z FM przecinki we wzorcu nic nie znaczą
+            Key::Comma | Key::G => {
+                if !self.spec.fill && self.peek() == ',' {
+                    self.at += 1;
+                }
+            }
+            Key::Currency => self.skip(1),
+            Key::Th | Key::ThLower if self.sign != '-' && !self.spec.decimal => self.skip(2),
+            Key::Mi | Key::Pl | Key::Sg => match self.peek() {
+                c @ '-' if *key != Key::Pl => self.signed(c),
+                c @ '+' if *key != Key::Mi => self.signed(c),
+                _ => self.skip(1),
+            },
+            Key::Rn | Key::RnLower => self.roman()?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn signed(&mut self, c: char) {
+        self.sign = c;
+        self.at += 1;
+    }
+
+    fn roman(&mut self) -> Result<()> {
+        while self.peek().is_whitespace() {
+            self.at += 1;
+        }
+        let word: String = self.text[self.at..].iter().take_while(|c| "IVXLCDM".contains(c.to_ascii_uppercase())).collect::<String>().to_uppercase();
+        let n = (1..=3999).find(|n| roman(*n) == word).ok_or_else(|| sql_err("22P02", "invalid Roman numeral"))?;
+        self.at += word.len();
+        self.number = n.to_string();
+        Ok(())
+    }
+
+    fn digit(&mut self, place: bool) {
+        if self.peek() == ' ' {
+            self.at += 1;
+        }
+        if self.sign == ' ' && place && self.before + self.after == 0 {
+            match self.peek() {
+                '-' => self.signed('-'),
+                '+' => self.signed('+'),
+                '<' if self.spec.bracket => self.signed('-'),
+                _ => {}
+            }
+        }
+        let c = self.peek();
+        let mut read = false;
+        if c.is_ascii_digit() {
+            if self.dot && self.after == self.spec.post {
+                return;
+            }
+            self.number.push(c);
+            *(if self.dot { &mut self.after } else { &mut self.before }) += 1;
+            read = true;
+        } else if c == '.' && self.spec.decimal && !self.dot {
+            self.number.push('.');
+            self.dot = true;
+            read = true;
+        }
+        if self.sign != ' ' || self.before + self.after == 0 || self.at >= self.text.len() {
+            return;
+        }
+        // znak za ostatnią cyfrą
+        if self.spec.sign != LeadSign::None {
+            if read && let Some(c @ ('-' | '+')) = self.text.get(self.at + 1) {
+                self.sign = *c;
+                self.at += 1;
+            }
+        } else if !read && (self.spec.plus || self.spec.minus) && matches!(c, '-' | '+') {
+            self.sign = c;
+        }
+    }
 }
 
 /// Liczba przesunięta o `shift` miejsc w lewo i zaokrąglona do `post` miejsc po kropce, jako tekst. `-0` traci minus tylko jako `numeric`.

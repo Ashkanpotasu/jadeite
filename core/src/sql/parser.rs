@@ -157,7 +157,7 @@ pub enum ChangeKind {
 const VIEW_KINDS: &[&str] = &["recursive", "materialized"];
 
 const NOT_REUSABLE: &[&str] = &[
-    "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "nextval", "setval", "currval", "lastval", "pg_create_restore_point", "information_schema", "with",
+    "now", "transaction_timestamp", "statement_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "nextval", "setval", "currval", "lastval", "pg_create_restore_point", "information_schema", "with",
 ];
 
 pub fn parse(sql: &str) -> Result<Parsed> {
@@ -760,6 +760,11 @@ type Tall = (Expr, usize);
 
 fn bx(e: Expr) -> Box<Expr> {
     Box::new(e)
+}
+
+/// Wywołanie funkcji wbudowanej, w które parser zamienia operator albo składnię specjalną.
+fn function(name: &str, args: Vec<Expr>, pos: usize) -> Expr {
+    Expr::Call { schema: None, name: name.into(), args, star: false, distinct: false, variadic: false, agg: None, pos }
 }
 
 impl<'a> Parser<'a> {
@@ -4621,7 +4626,7 @@ impl<'a> Parser<'a> {
         Some(match self.peek() {
             Tok::Op(o) => match *o {
                 "=" | "<>" | "<" | "<=" | ">" | ">=" => bp::CMP,
-                "||" | "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "?" | "?|" | "?&" | "#-" | "@@" | "@?" | "&&" | "<->" | "&" | "|" | "#" | "<<" | ">>" | "<#>" | "<=>" | "<+>" | "<~>" | "<%>" | "~" | "~*" | "!~" | "!~*" => bp::OTHER,
+                "||" | "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "?" | "?|" | "?&" | "#-" | "@@" | "@?" | "^@" | "&&" | "<->" | "&" | "|" | "#" | "<<" | ">>" | "<#>" | "<=>" | "<+>" | "<~>" | "<%>" | "~" | "~*" | "!~" | "!~*" => bp::OTHER,
                 "+" | "-" => bp::ADD,
                 "*" | "/" | "%" => bp::MUL,
                 "^" => bp::EXP,
@@ -4631,7 +4636,7 @@ impl<'a> Parser<'a> {
                 "or" => bp::OR,
                 "and" => bp::AND,
                 "is" | "isnull" | "notnull" => bp::IS,
-                "between" | "in" | "like" | "ilike" | "similar" => bp::RANGE,
+                "between" | "in" | "like" | "ilike" | "similar" | "overlaps" => bp::RANGE,
                 "not" if ["between", "in", "like", "ilike", "similar"].iter().any(|k| self.is_kw_at(1, k)) => bp::RANGE,
                 "collate" => bp::NEG,
                 "at" if self.is_kw_at(1, "time") || self.is_kw_at(1, "local") => bp::NEG,
@@ -4717,6 +4722,19 @@ impl<'a> Parser<'a> {
                 Ok((if power == bp::AND { Expr::And(list) } else { Expr::Or(list) }, height + 1))
             }
             bp::IS => self.is_test(left, lh),
+            bp::RANGE if self.eat_kw("overlaps") => {
+                let (right, rh) = self.expr_bp(bp::RANGE)?;
+                let (Expr::Row(mut args, _), Expr::Row(end, _)) = (left, right) else {
+                    return Err(sql_err_at("42601", "OVERLAPS needs a pair of values on each side", pos));
+                };
+                for (side, items) in [("left", &args), ("right", &end)] {
+                    if items.len() != 2 {
+                        return Err(sql_err_at("42601", format!("wrong number of parameters on {side} side of OVERLAPS expression"), pos));
+                    }
+                }
+                args.extend(end);
+                Ok((function("overlaps", args, pos), lh.max(rh) + 1))
+            }
             bp::RANGE => self.range_test(left, lh),
             bp::NEG if self.eat_kw("collate") => {
                 let collation = self.collation_name(false)?;
@@ -4734,6 +4752,10 @@ impl<'a> Parser<'a> {
                     (vec![zone, left], lh.max(h))
                 };
                 Ok((Expr::Call { schema: None, name: "timezone".into(), args, star: false, distinct: false, variadic: false, agg: None, pos }, height + 1))
+            }
+            _ if self.eat_op("^@") => {
+                let (right, rh) = self.expr_bp(power)?;
+                Ok((function("starts_with", vec![left, right], pos), lh.max(rh) + 1))
             }
             _ => {
                 let op = match self.peek() {
@@ -4823,11 +4845,23 @@ impl<'a> Parser<'a> {
         } else if self.eat_kws(&["distinct", "from"]) {
             let (right, rh) = self.expr_bp(bp::IS)?;
             return Ok((Expr::Distinct { left: expr, right: bx(right), not, pos }, lh.max(rh) + 1));
+        } else if let Some(form) = self.normal_form(self.is_kw_at(1, "normalized")).or_else(|| self.is_kw("normalized").then_some("NFC")) {
+            if !self.is_kw("normalized") {
+                self.advance();
+            }
+            self.advance();
+            let call = function("is_normalized", vec![*expr, Expr::String(form.into())], pos);
+            return Ok((if not { Expr::Not(bx(call)) } else { call }, self.check_height(lh + 2)?));
         } else {
-            self.reject(&["json", "document", "normalized"])?;
+            self.reject(&["json", "document"])?;
             return Err(self.unexpected());
         };
         Ok((e, lh + 1))
+    }
+
+    /// Forma Unicode (`NFC`...) na bieżącej pozycji, o ile `wanted`.
+    fn normal_form(&self, wanted: bool) -> Option<&'static str> {
+        ["NFC", "NFD", "NFKC", "NFKD"].into_iter().find(|f| wanted && self.is_kw(&f.to_lowercase()))
     }
 
     fn range_test(&mut self, left: Expr, lh: usize) -> Result<Tall> {
@@ -4976,7 +5010,7 @@ impl<'a> Parser<'a> {
                 "interval" if matches!(self.peek_at(1), Tok::Op("(")) => {
                     return Err(self.unsupported(&w.to_uppercase()));
                 }
-                "extract" | "substring" | "trim" | "position" | "overlay" if matches!(self.peek_at(1), Tok::Op("(")) => {
+                "extract" | "substring" | "trim" | "position" | "overlay" | "normalize" if matches!(self.peek_at(1), Tok::Op("(")) => {
                     self.i += 2;
                     return self.special_call(&w, pos);
                 }
@@ -5116,6 +5150,15 @@ impl<'a> Parser<'a> {
                 self.advance();
                 self.expect_kw("from")?;
                 ("extract", vec![Expr::String(field), arg(self, 0)?])
+            }
+            "normalize" => {
+                let mut args = vec![arg(self, 0)?];
+                if self.eat_op(",") {
+                    let form = self.normal_form(true).ok_or_else(|| self.unexpected())?;
+                    self.advance();
+                    args.push(Expr::String(form.into()));
+                }
+                ("normalize", args)
             }
             "position" => {
                 let sub = arg(self, bp::RANGE)?;

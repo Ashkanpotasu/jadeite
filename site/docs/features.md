@@ -123,15 +123,22 @@ SELECT name FROM users ORDER BY name;                            -- Ćma, Żaba
 PostgreSQL functions with PostgreSQL result types and error codes:
 
 - **Text:** `substring`, `position`, `trim`, `left`, `right`, `lpad`, `rpad`, `replace`, `split_part`, `concat`,
-  `concat_ws`, `initcap`, `upper`, `lower`, and more.
+  `concat_ws`, `initcap`, `upper`, `lower`, and more; since 0.11.0 also `translate`, `quote_ident`, `quote_literal`, `normalize`, `IS NORMALIZED`,
+  `unistr`, `parse_ident`, `string_to_table` and the prefix operator `^@`.
+- **Bytes** (0.11.0): `length`, `substring`, `position`, `overlay`, `trim` and `reverse` on `bytea`, `get_byte`, `set_bit` and similar, `sha224` to `sha512`, `crc32`, `crc32c`, `convert_to`, `convert_from`.
 - **Numbers:** `round`, `trunc`, `ceil`, `floor`, `mod`, `power`, `sqrt`, `exp`, `ln`, `log` (also exact on `numeric`, 0.6.0), `width_bucket`, operators `^`, `|/`, `||/` (0.6.0), trigonometry, `random`,
-  `greatest`, `least`.
+  `greatest`, `least`. Since 0.11.0 also `gcd`, `lcm`, `div`, `factorial`, `scale`, `to_hex`, `to_number`, `random(min, max)`, `random_normal`, `setseed`, and trigonometry in degrees and hyperbolic.
+- **Statistics** (0.11.0): `corr`, `covar_pop`, `covar_samp` and the `regr_*` family, `bit_and`, `bit_or`, `bit_xor`, `any_value`; all also work as window functions.
 - **Time zones** (0.6.0): `AT TIME ZONE 'Europe/Warsaw'`, zone names and abbreviations in `timestamptz` literals, and a zone argument in
   `date_trunc`, `date_add`, `date_subtract` and `generate_series`. The IANA database is built in. `SET TIME ZONE` changes the zone of one
   session; the default is always UTC, whatever the zone of the computer or the JVM.
 - **Dates:** `now`, `extract`, `date_part`, `date_trunc`, `age`, `justify_*`, `make_interval`, and arithmetic as in
   PostgreSQL (`now() - interval '1 day'`). Formatting: `to_char` (datetimes, numbers and, since 0.6.0, intervals), `to_date`, `to_timestamp`
-  (pattern and epoch seconds) with PostgreSQL template patterns (0.5.0).
+  (pattern and epoch seconds) with PostgreSQL template patterns (0.5.0). Since 0.11.0 also `make_date`, `make_time`, `make_timestamp`, `make_timestamptz`, `date_bin`,
+  `clock_timestamp`, `statement_timestamp`, `OVERLAPS` and `extract(julian ...)`.
+- **Advisory locks** (0.11.0): `pg_advisory_lock`, `pg_try_advisory_lock`, `pg_advisory_unlock` and the `_shared` and `_xact_` variants, for example to let only one instance of an application run a job.
+  Session locks end with the connection, `_xact_` locks with the transaction. Two sessions waiting for each other get `40P01`.
+- **Other** (0.11.0): `pg_typeof`, `num_nulls`, `num_nonnulls`, `pg_sleep`, `uuid_extract_version`, `uuid_extract_timestamp`, and type names called as functions, such as `date(x)`.
 - **Formatting:** `format` with `%s`, `%I`, `%L`, positional `%n$` and width specifiers (0.5.0).
 - **Regular expressions:** operators `~`, `~*`, `!~`, `!~*` and functions `regexp_replace`, `regexp_match`,
   `regexp_matches`, `regexp_split_to_array`, `regexp_split_to_table`, `regexp_count`, `regexp_instr`,

@@ -126,7 +126,7 @@ fn expressions() {
         ("SELECT count(*) FROM w WHERE s COLLATE ci IN (SELECT upper(s) FROM w)", "9"),
         ("SELECT count(*) FROM (SELECT DISTINCT s COLLATE ci FROM w) x", "8"),
         ("SELECT replace('Hello' COLLATE \"en-x-icu\", 'l', 'L')", "HeLLo"),
-        ("SELECT pg_typeof('a' COLLATE ci)", "42883 function pg_typeof(text) does not exist or is not supported"),
+        ("SELECT pg_typeof('a' COLLATE ci)", "text"),
         // Błędy jak w PostgreSQL
         ("SELECT 1 COLLATE ci", "42804 collations are not supported by type integer"),
         ("SELECT 'a' COLLATE nope", "42704 collation \"nope\" for encoding \"UTF8\" does not exist"),

@@ -14,6 +14,8 @@ use super::catalog::{Objects, Sequence, Table, View};
 use super::collation::{self, Collation, Derivation, NamedCollation};
 use super::view::Recorder;
 use super::numeric::Numeric;
+use super::builtin;
+use super::stats::Regression;
 use super::plan::{self, Context, SelectPlan, SortKey};
 use super::rowcmp;
 use super::run::Results;
@@ -34,6 +36,7 @@ use super::window::Window;
 use super::routine::{self, CallArgs, Conflict, Function, Names, UserCall};
 use super::types::{DataType, Value, can_cast, cast, float_overflow, int_value, out_of_range, parse_text, real};
 use crate::error::{Error, Result, sql_err, sql_err_at, no_match};
+use crate::advisory::{Advisory, Key};
 use crate::pager::PageRead;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -78,6 +81,8 @@ pub enum Bound {
     RandomUuid(bool),
     /// `pg_create_restore_point(nazwa)` (8e). W `Box` – rzadkie.
     RestorePoint(Box<RestorePoint>),
+    /// `pg_advisory_lock` i odmiany.
+    Advisory(Box<AdvisoryCall>),
     /// Pary (warunek, wynik) i ELSE. Z `operand` zamiast warunków są wartości do porównania z nim.
     /// W `Box`, żeby nie powiększać każdego węzła wyrażenia.
     Case(Box<Case>),
@@ -223,6 +228,12 @@ pub enum AggKind {
     StringAggBytes,
     /// `array_agg`: zbiera elementy (także NULL) albo tablice o wymiar mniejsze (`array = true`).
     ArrayAgg { elem: DataType, array: bool, distinct: bool },
+    /// `bit_and`, `bit_or`, `bit_xor`.
+    Bits(BinOp),
+    /// `any_value`: pierwsza wartość różna od NULL.
+    AnyValue,
+    /// `corr`, `covar_*`, `regr_*` na parach `(y, x)`.
+    Regression(Regression),
 }
 
 pub fn is_aggregate(name: &str) -> bool {
@@ -242,6 +253,22 @@ pub fn is_aggregate(name: &str) -> bool {
             | "stddev"
             | "stddev_samp"
             | "stddev_pop"
+            | "bit_and"
+            | "bit_or"
+            | "bit_xor"
+            | "any_value"
+            | "corr"
+            | "covar_pop"
+            | "covar_samp"
+            | "regr_avgx"
+            | "regr_avgy"
+            | "regr_count"
+            | "regr_intercept"
+            | "regr_r2"
+            | "regr_slope"
+            | "regr_sxx"
+            | "regr_sxy"
+            | "regr_syy"
             | "jsonb_agg"
             | "jsonb_object_agg"
             | "json_agg"
@@ -260,6 +287,8 @@ impl Aggregate {
                 AggKind::Sum(DataType::Double | DataType::Real | DataType::Vector(_) | DataType::HalfVec(_))
                     | AggKind::Avg(DataType::Double | DataType::Vector(_) | DataType::HalfVec(_))
                     | AggKind::Variance { exact: false, .. }
+                    | AggKind::Regression(_)
+                    | AggKind::AnyValue
                     | AggKind::ArrayAgg { .. }
                     | AggKind::JsonbAgg
                     | AggKind::JsonbObjectAgg
@@ -287,6 +316,87 @@ impl Aggregate {
     }
 }
 
+/// Funkcja blokad doradczych (opis w `advisory.rs`).
+#[derive(Debug, Clone)]
+pub struct AdvisoryCall {
+    kind: AdvisoryKind,
+    /// Numer blokady: jeden `bigint` albo dwa `integer`.
+    args: Vec<Bound>,
+    locks: Arc<Advisory>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AdvisoryKind {
+    Lock { shared: bool, xact: bool, wait: bool },
+    Unlock { shared: bool },
+    UnlockAll,
+}
+
+impl PartialEq for AdvisoryCall {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.args == other.args
+    }
+}
+
+impl AdvisoryKind {
+    fn of(name: &str) -> Option<AdvisoryKind> {
+        let lock = |shared, xact, wait| Some(AdvisoryKind::Lock { shared, xact, wait });
+        match name.strip_prefix("pg_")? {
+            "advisory_lock" => lock(false, false, true),
+            "advisory_lock_shared" => lock(true, false, true),
+            "advisory_xact_lock" => lock(false, true, true),
+            "advisory_xact_lock_shared" => lock(true, true, true),
+            "try_advisory_lock" => lock(false, false, false),
+            "try_advisory_lock_shared" => lock(true, false, false),
+            "try_advisory_xact_lock" => lock(false, true, false),
+            "try_advisory_xact_lock_shared" => lock(true, true, false),
+            "advisory_unlock" => Some(AdvisoryKind::Unlock { shared: false }),
+            "advisory_unlock_shared" => Some(AdvisoryKind::Unlock { shared: true }),
+            "advisory_unlock_all" => Some(AdvisoryKind::UnlockAll),
+            _ => None,
+        }
+    }
+}
+
+pub fn is_advisory(name: &str) -> bool {
+    AdvisoryKind::of(name).is_some()
+}
+
+impl AdvisoryCall {
+    fn run(&self, row: &[Value], cx: Subqueries) -> Result<Value> {
+        let mut key = [0i64; 2];
+        for (k, a) in key.iter_mut().zip(&self.args) {
+            match eval(a, row, cx)?.as_i64() {
+                Some(n) => *k = n,
+                None => return Ok(Value::Null),
+            }
+        }
+        let key = if self.args.len() == 2 { Key::Two(key[0] as i32, key[1] as i32) } else { Key::One(key[0]) };
+        let session = super::seqmem::current_session()
+            .ok_or_else(|| sql_err("0A000", "advisory locks require a session: execute the statement through Db::session()"))?;
+        let holder = &session.advisory;
+        let nothing = Value::Text(String::new()); // `void`
+        Ok(match self.kind {
+            AdvisoryKind::Lock { shared, xact, wait } => {
+                let taken = holder.acquire(&self.locks, key, shared, xact, wait)?;
+                if wait { nothing } else { Value::Boolean(taken) }
+            }
+            AdvisoryKind::Unlock { shared } => {
+                let released = holder.release(&self.locks, key, shared);
+                if !released {
+                    let message = format!("you don't own a lock of type {}", if shared { "ShareLock" } else { "ExclusiveLock" });
+                    routine::emit_notice(routine::Notice { code: "01000", message, detail: None, hint: None });
+                }
+                Value::Boolean(released)
+            }
+            AdvisoryKind::UnlockAll => {
+                holder.release_all(&self.locks);
+                nothing
+            }
+        })
+    }
+}
+
 /// Punkt przywracania: nazwa trafia do `sink`, a po instrukcji do transakcji piszącej (`WriteView::restore_point`).
 #[derive(Debug, Clone)]
 pub struct RestorePoint {
@@ -309,6 +419,7 @@ impl Bound {
             Bound::And(l) | Bound::Or(l) | Bound::Coalesce(l) => l.iter_mut().collect(),
             Bound::Not(e) | Bound::Neg(_, e) | Bound::SetVal(_, e, _) => vec![e],
             Bound::RestorePoint(r) => vec![&mut r.name],
+            Bound::Advisory(c) => c.args.iter_mut().collect(),
             Bound::IsNull { expr, .. } | Bound::IsBool { expr, .. } | Bound::Cast { expr, .. } => vec![expr],
             Bound::Func(_, e, arg) => std::iter::once(&mut **e).chain(arg.as_deref_mut()).collect(),
             Bound::Compare(_, _, l, r) | Bound::Math(_, _, l, r) | Bound::Concat(l, r) | Bound::NullIf(l, r, _) => {
@@ -371,7 +482,7 @@ impl Bound {
     /// Każde policzenie może dać inny wynik, więc nie wolno zmieniać, ile razy się liczy.
     pub fn is_volatile(&self) -> bool {
         self.any(&|e| match e {
-            Bound::NextVal(_) | Bound::SetVal(..) | Bound::CurrVal(_) | Bound::RandomUuid(_) | Bound::RestorePoint(_) => true,
+            Bound::NextVal(_) | Bound::SetVal(..) | Bound::CurrVal(_) | Bound::RandomUuid(_) | Bound::RestorePoint(_) | Bound::Advisory(_) => true,
             Bound::Call(c) => func::is_volatile(c),
             Bound::Array(c) => arrayfn::is_volatile(c),
             Bound::User(c) => c.func.volatility == Volatility::Volatile,
@@ -853,6 +964,10 @@ pub trait Lookup {
     fn restore_points(&self) -> Result<(Arc<Mutex<Vec<String>>>, u64)> {
         Err(sql_err("0A000", "pg_create_restore_point() is supported only in the select list of a plain SELECT"))
     }
+    /// Blokady doradcze bazy.
+    fn advisory(&self) -> Option<Arc<Advisory>> {
+        None
+    }
     fn table(&self, name: &ObjectName) -> Result<Arc<Table>>;
     /// Tabela z `information_schema` i jej wiersze.
     fn system(&self, name: &Name) -> Result<(Table, Vec<Vec<Value>>)>;
@@ -909,6 +1024,10 @@ pub trait Lookup {
 }
 
 impl Lookup for Session<'_> {
+    fn advisory(&self) -> Option<Arc<Advisory>> {
+        Some(self.objects.advisory.clone())
+    }
+
     fn swap_path(&self, schema: Option<&str>) -> Option<Vec<String>> {
         // zwykły przypadek (tabela w `public`, domyślna ścieżka) niczego nie kopiuje
         let plain = |s: &str| s == super::catalog::DEFAULT_SCHEMA && self.search_path.iter().filter(|p| *p != "$user").eq([s]);
@@ -1314,7 +1433,7 @@ impl<'a> Binder<'a> {
         if variadic {
             let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
             let missing = || no_match(format!("function {name}(VARIADIC {}) does not exist or is not supported", types.join(", ")));
-            if let Some(r) = func::bind_variadic(name, decay_args(bound.clone())) {
+            if let Some(r) = func::bind_variadic(name, decay_args(bound.clone())).or_else(|| builtin::bind_variadic(name, decay_args(bound.clone()))) {
                 return r;
             }
             if jsonfn::is_function(name) {
@@ -1324,6 +1443,9 @@ impl<'a> Binder<'a> {
                 return Err(missing());
             }
             return self.user_call(schema, name, CallArgs { args: bound, names: Vec::new(), variadic }, pos);
+        }
+        if builtin::handles_bytes(name, &bound) || name == "random" && bound.len() == 2 {
+            return self.table_call(schema, name, decay_args(bound), pos);
         }
         if tsfn::handles(name, &bound) {
             return tsfn::bind_call(name, decay_args(bound));
@@ -1344,6 +1466,11 @@ impl<'a> Binder<'a> {
             ("now" | "transaction_timestamp" | "current_timestamp", 0) => {
                 constant(Value::Timestamptz(started()), DataType::Timestamptz(6))
             }
+            ("statement_timestamp", 0) => {
+                started(); // znak, że wynik zależy od chwili wykonania (indeksy, zapamiętane plany)
+                constant(Value::Timestamptz(super::seqmem::statement_start()), DataType::Timestamptz(6))
+            }
+            ("pg_typeof", 1) => Ok(builtin::type_of(bound[0].1)),
             ("localtimestamp", 0) => constant(Value::Timestamp(zone::to_local(started())), DataType::Timestamp(6)),
             ("localtime", 0) => constant(Value::Time(zone::to_local(started()).rem_euclid(DAY)), DataType::Time(6)),
             ("current_date", 0) => constant(Value::Date(zone::to_local(started()).div_euclid(DAY) as i32), DataType::Date),
@@ -1523,9 +1650,57 @@ impl<'a> Binder<'a> {
             _ if func::is_function(name) => func::bind(name, decay_args(bound)).unwrap_or_else(|| Err(missing())),
             _ if jsonfn::is_function(name) => jsonfn::bind_call(name, decay_args(bound)),
             _ if arrayfn::is_function(name) => arrayfn::bind_call(name, decay_args(bound)),
+            _ if builtin::is_function(name) => self.table_call(schema, name, decay_args(bound), pos),
+            _ if is_advisory(name) => self.advisory(name, decay_args(bound)).map_err(|e| e.unwrap_or_else(missing)),
             _ if schema.is_some() => Err(missing()),
-            _ => self.user_call(schema, name, CallArgs { args: bound, names: Vec::new(), variadic }, pos),
+            _ => match builtin::cast_target(name) {
+                Some(to) if bound.len() == 1 && !self.has_function(name)? => {
+                    self.explicit_cast(bound.remove(0), to)
+                }
+                _ => self.user_call(schema, name, CallArgs { args: bound, names: Vec::new(), variadic }, pos),
+            },
         }
+    }
+
+    fn has_function(&self, name: &str) -> Result<bool> {
+        Ok(match self.session {
+            Some(s) => !s.functions(None, name)?.is_empty(),
+            None => false,
+        })
+    }
+
+    /// Funkcja z tabeli w `builtin.rs`, chyba że lepiej pasuje funkcja użytkownika o tej samej nazwie.
+    #[inline(never)]
+    fn table_call(&self, schema: Option<&Name>, name: &str, args: Vec<Typed>, pos: usize) -> Result<Typed> {
+        if schema.is_none() && self.has_function(name)? {
+            let list = self.session.map_or_else(|| Ok(Arc::default()), |s| s.functions(None, name))?;
+            let call = CallArgs { args, names: Vec::new(), variadic: false };
+            if routine::choose(name, &list, &call).is_ok_and(|c| builtin::yields_to(name, &call.args, &c.types)) {
+                return self.user_call(None, name, call, pos);
+            }
+            return self.table_call(Some(&Name { text: "pg_catalog".into(), pos }), name, call.args, pos);
+        }
+        let types: Vec<&str> = args.iter().map(|a| a.1.name()).collect();
+        let missing = format!("function {name}({}) does not exist or is not supported", types.join(", "));
+        builtin::bind(name, args)?.ok_or_else(|| no_match(missing))
+    }
+
+    /// `Err(None)` = nie ma takiego wariantu.
+    #[inline(never)]
+    fn advisory(&self, name: &str, args: Vec<Typed>) -> std::result::Result<Typed, Option<Error>> {
+        let kind = AdvisoryKind::of(name).ok_or(None)?;
+        let count = args.len();
+        let to = if count == 2 { DataType::Integer } else { DataType::BigInt };
+        if (kind == AdvisoryKind::UnlockAll) != (count == 0) || !routine::fits(&[to, to][..count.min(2)], &args) || count > 2 {
+            return Err(None);
+        }
+        let args = args.into_iter().map(|a| coerce(a, to).map(|(e, ..)| e)).collect::<Result<_>>()?;
+        let locks = self.session.and_then(|s| s.advisory()).ok_or_else(|| sql_err("0A000", format!("cannot use {name}() here")))?;
+        let t = match kind {
+            AdvisoryKind::Lock { wait: false, .. } | AdvisoryKind::Unlock { .. } => DataType::Boolean,
+            _ => DataType::Text,
+        };
+        Ok(typed(Bound::Advisory(Box::new(AdvisoryCall { kind, args, locks })), Ty::Is(t)))
     }
 
     /// Funkcja użytkownika (nazwy wbudowane mają pierwszeństwo).
@@ -1592,6 +1767,18 @@ impl<'a> Binder<'a> {
                 super::zone::depends_on_types(kt, DataType::Text);
                 super::zone::depends_on_types(vt, DataType::Text);
                 (Some(k), Some(v), kt, Some(vt), Derivation::None)
+            }
+            [y, x] if Regression::of(name).is_some() => {
+                let (y, x) = (self.bind(y)?, self.bind(x)?);
+                let double = DataType::Double;
+                if !routine::fits(&[double, double], &[y.clone(), x.clone()]) {
+                    return Err(no_match(format!("function {name}({}, {}) does not exist", y.1.name(), x.1.name())));
+                }
+                let cast = |a: Typed| -> Result<Bound> {
+                    let (e, t, _) = coerce(a, double)?;
+                    Ok(if t == Ty::Is(double) { e } else { Bound::Cast { expr: Box::new(e), to: double, explicit: false } })
+                };
+                (Some(cast(y)?), Some(cast(x)?), double, Some(double), Derivation::None)
             }
             [val, delim] if name == "string_agg" => {
                 let b1 = self.bind(val)?;
@@ -1697,6 +1884,18 @@ impl<'a> Binder<'a> {
                     t => t,
                 };
                 (if name == "min" { AggKind::Min } else { AggKind::Max }, t, in_deriv)
+            }
+            "bit_and" | "bit_or" | "bit_xor" if ty.is_int() || matches!(ty, DataType::Bit(_) | DataType::VarBit(_)) => {
+                let op = match name {
+                    "bit_and" => BinOp::BitAnd,
+                    "bit_or" => BinOp::BitOr,
+                    _ => BinOp::BitXor,
+                };
+                (AggKind::Bits(op), if ty.is_int() { ty } else { DataType::Bit(None) }, Derivation::None)
+            }
+            "any_value" => (AggKind::AnyValue, ty.general(), in_deriv),
+            _ if let (Some(r), 2) = (Regression::of(name), args.len()) => {
+                (AggKind::Regression(r), if r == Regression::Count { DataType::BigInt } else { DataType::Double }, Derivation::None)
             }
             "bool_and" | "every" if ty == DataType::Boolean => (AggKind::BoolAnd, ty, Derivation::None),
             "bool_or" if ty == DataType::Boolean => (AggKind::BoolOr, ty, Derivation::None),
@@ -2096,6 +2295,10 @@ impl<'a> Binder<'a> {
             Expr::Array(list, pos) if to.element().is_some() => at(self.array(list, to.element().map(|e| e.storage_type().general())), *pos)?,
             e => self.bind(e)?,
         };
+        self.explicit_cast(e, to)
+    }
+
+    fn explicit_cast(&self, e: Typed, to: DataType) -> Result<Typed> {
         let storage_to = to.storage_type();
         let string = |t: DataType| t.is_string() || t.is_bits();
         let (e, ty, d) = match e.1 {
@@ -2707,6 +2910,7 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
         Bound::Outer(..) => unreachable!("outer columns are replaced before evaluation"),
         Bound::RandomUuid(by_time) => Cow::Owned(Value::Uuid(if *by_time { uuid_by_time()? } else { random_uuid()? })),
         Bound::RestorePoint(r) => Cow::Owned(restore_point(r, row, cx)?),
+        Bound::Advisory(c) => Cow::Owned(c.run(row, cx)?),
         Bound::Json(c) => Cow::Owned(jsonfn::eval_json(c, row, cx)?),
         Bound::Call(c) => Cow::Owned(func::eval_call(c, row, cx)?),
         Bound::Ts(c) => Cow::Owned(tsfn::eval_ts(c, row, cx)?),

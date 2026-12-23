@@ -831,4 +831,6 @@ Ustawienia kompilatora, ten sam kod (bez zmian w `INSERT`), wobec 0.9.0:
 | JOIN + GROUP BY | +6,5% | +6,4% | +5,8% | +9,1% |
 | odczyt wszystkich wierszy | −4,7% | +1,3% | −3,3% | +6,1% |
 
-Fat LTO wydłuża budowanie jednego programu z ok. 30 do 66 s, więc miałoby sens tylko dla bibliotek budowanych do wydania, nie dla testów.
+Fat LTO wydłuża budowanie jednego programu z ok. 30 do 66 s, więc od 23b mają je tylko biblioteki budowane w CI do wydania (zadanie `native`), nie testy. Lokalne pomiary są bez LTO.
+
+23b (90 nowych funkcji) wobec 23a: 12 pomiarów tym samym programem, różnice od −0,2% do +2,3%, a pełny skan −4,2%, czyli w granicach szumu między kompilacjami.

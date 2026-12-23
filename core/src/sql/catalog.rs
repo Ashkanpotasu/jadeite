@@ -3175,6 +3175,8 @@ pub struct Objects {
     known: RwLock<Known>,
     /// Stan sekwencji wg numeru – niezależny od wersji schematu i rollbacków.
     sequences: Mutex<HashMap<u32, Arc<Mutex<SequenceState>>>>,
+    /// Blokady doradcze tej bazy.
+    pub(crate) advisory: Arc<crate::advisory::Advisory>,
     next_id: AtomicU32,
     /// Wersja schematu, dla której na pewno nie ma funkcji ani widoków zapisujących (`u64::MAX` = nieznane albo są).
     no_writing_version: AtomicU64,
@@ -3187,6 +3189,7 @@ impl Default for Objects {
         Self {
             known: RwLock::default(),
             sequences: Mutex::default(),
+            advisory: Arc::default(),
             next_id: AtomicU32::default(),
             no_writing_version: AtomicU64::new(u64::MAX),
             no_types_version: AtomicU64::new(u64::MAX),

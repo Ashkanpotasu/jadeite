@@ -16,14 +16,15 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
     - `EXPLAIN` options other than `ANALYZE`, `COSTS`, `TIMING`, `SUMMARY` and `FORMAT TEXT` (no `BUFFERS`, `VERBOSE` or JSON output). `EXPLAIN ANALYZE` counts the time of triggers and foreign keys in the data-changing node, and does not
       show the join between the target and the `FROM` / `USING` source as a separate node.
     - Functions:
-        - Numbers: `gcd`, `lcm`, `div`, `factorial`, `scale`, `to_hex`, `to_number`, `random(min, max)`, `bit_and`, `corr` and the other two-argument statistics.
-        - Text: `translate`, `quote_ident`, `quote_literal` (use `format('%I %L', ...)`), `unistr`, `normalize`, `casefold`, `parse_ident`, `length(bytea)`, `sha256`, `crc32`, the operator `^@` (`starts_with` works), and `format(..., VARIADIC ...)`.
-        - Dates: `make_date`, `make_timestamp`, `date_bin`, `clock_timestamp`, `isfinite`, `OVERLAPS`, `extract(julian ...)`.
-        - JSON: `row_to_json`, `array_to_json` (use `to_json`), `json_object`, `jsonb_to_recordset`, `IS JSON`, `json_value` and `json_table`.
-        - Other: `pg_typeof`, `num_nulls`, `any_value`, `pg_sleep` and advisory locks.
-    - Smaller syntax: `BETWEEN SYMMETRIC`, `TABLE name`, `UPDATE ... SET (a, b) = (SELECT ...)`, `RETURNING old.*` / `new.*`, integers such as `0x1F` and `0b101`, and a negative scale in `numeric(p, s)`.
+        - Numbers: `erf`, `erfc`, `gamma` and `lgamma`.
+        - JSON: `row_to_json`, `array_to_json` (use `to_json`), `json_object`, `json_strip_nulls` (`jsonb_strip_nulls` works), `jsonb_to_recordset`, `IS JSON`, `json_value` and `json_table`.
+        - System information: `current_user`, `current_setting`, `set_config`, `pg_get_serial_sequence`, `pg_size_pretty`, `pg_backend_pid`, `txid_current`, `to_regclass`, `pg_input_is_valid` and the `has_*_privilege` functions.
+        - `convert_to` and `convert_from` know only `UTF8`. `pg_typeof` returns text, not `regtype`.
+    - Smaller syntax: `BETWEEN SYMMETRIC`, `TABLE name`, `UPDATE ... SET (a, b) = (SELECT ...)`, `RETURNING old.*` / `new.*`, integers such as `0x1F` and `0b101`, strings such as `U&'\0041'` (use `E'\u0041'`), and a negative scale in `numeric(p, s)`.
     - `currval` and `lastval` (0.10.0) need a session (a JDBC connection, or `Db::session()` in Rust), and
       `currval` a constant name; after `ALTER SEQUENCE` or `TRUNCATE ... RESTART IDENTITY` they are undefined (`55000`) until the next `nextval`.
+- **Advisory locks** (0.11.0) and `setseed` need a session, like `currval`. The locks live in the memory of the process that opened the database. As in PostgreSQL, waiting for one has no time limit unless you set one (`setQueryTimeout`).
+  A transaction that has already changed data keeps the only write slot while it waits, so take the advisory lock before the first change.
 - **No roles or privileges:** no `CREATE ROLE`, `GRANT` or row-level security. Access is controlled by the file, its password and the server password.
 - **No `pg_catalog`:** `pg_class` and similar tables do not exist; use `information_schema` or JDBC metadata.
 - **No extensions:** vectors are built in, so `CREATE EXTENSION vector` does nothing (0.10.0; earlier versions reject it). Other extensions, except `plpgsql`, give `0A000`.

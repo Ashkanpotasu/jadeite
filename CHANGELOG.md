@@ -8,8 +8,21 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [0.11.0] – unreleased
 
+### Added
+
+- **About 90 PostgreSQL functions** that were missing, with PostgreSQL's result types, errors and argument names (`make_date(year => 2026, ...)`):
+  - Numbers: `gcd`, `lcm`, `div`, `factorial`, `scale`, `min_scale`, `trim_scale`, `to_hex`, `to_bin`, `to_oct`, `to_number`, `random(min, max)`, `random_normal`, `setseed`, hyperbolic functions, `cot`, and trigonometry in degrees (`sind`, `cosd`...).
+  - Text: `translate`, `quote_ident`, `quote_literal`, `quote_nullable`, `unistr`, `normalize`, `IS [NOT] NORMALIZED`, `casefold`, `parse_ident`, `string_to_table`, the operator `^@` and `format(..., VARIADIC array)`.
+  - Bytes: `length`, `substring`, `position`, `overlay`, `trim`, `reverse` and `bit_count` on `bytea`; `get_byte`, `set_byte`, `get_bit`, `set_bit`, `sha224`, `sha256`, `sha384`, `sha512`, `crc32`, `crc32c`, `convert_to`, `convert_from`.
+  - Dates: `make_date`, `make_time`, `make_timestamp`, `make_timestamptz`, `date_bin`, `clock_timestamp`, `statement_timestamp`, `timeofday`, `isfinite`, `OVERLAPS`, `extract(julian ...)`.
+  - Aggregates: `bit_and`, `bit_or`, `bit_xor`, `any_value`, `corr`, `covar_pop`, `covar_samp` and `regr_*`, also as window functions.
+  - Other: `pg_typeof`, `num_nulls`, `num_nonnulls`, `pg_sleep`, `pg_sleep_for`, `pg_sleep_until`, `uuid_extract_version`, `uuid_extract_timestamp`, `pg_client_encoding`, and casts written as calls (`date(x)`, `int4(x)`, `text(x)`).
+  - Your own functions with these names keep working: the variant that fits the arguments better is called, as in PostgreSQL. The new aggregate names are reserved.
+- **Advisory locks:** `pg_advisory_lock`, `pg_try_advisory_lock`, `pg_advisory_unlock`, `pg_advisory_unlock_all` and the `_shared` and `_xact_` variants, with deadlock detection (`40P01`).
+
 ### Changed
 
+- The native libraries in the JAR are built with link-time optimization: 2–11% faster in our measurements.
 - **Faster `UPDATE ... FROM` and `DELETE ... USING`:** matching rows are found by value instead of comparing every target row with every source row, and through the primary key or an index when the source is small.
   Updating a table of 200,000 rows from 2,000 rows takes about 2 ms instead of 8 seconds. Conditions on the source alone now narrow its query and can use its indexes. `EXPLAIN` shows the key that is used.
 - **Faster `INSERT`** into tables with `IDENTITY`, sequences or other defaults, and with `RETURNING` (so also with JDBC generated keys): about 65% more rows per second within one transaction.

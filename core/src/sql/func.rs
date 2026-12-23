@@ -47,6 +47,9 @@ pub enum Scalar {
     ConcatWsVariadic,
     SplitPart,
     StartsWith,
+    /// Funkcja z tabeli w `builtin.rs`.
+    Table(super::builtin::F),
+    FormatVariadic,
     /// `encode(bytea, format)`, `decode(tekst, format)`.
     Encode,
     Decode,
@@ -469,6 +472,14 @@ pub fn bind_variadic(name: &str, mut args: Vec<Typed>) -> Option<Result<Typed>> 
                 return Some(Err(sql_err("42804", "VARIADIC argument must be an array")));
             }
             Some(call(Scalar::ConcatWsVariadic, vec![sep, args.remove(0).0], TEXT))
+        }
+        ("format", 2) => {
+            let (_, t, _) = &args[1];
+            if !is_arr(*t) {
+                return Some(Err(sql_err("42804", "VARIADIC argument must be an array")));
+            }
+            let e = args.pop()?.0;
+            Some(stable_call(Scalar::FormatVariadic, vec![text(args.remove(0))?, e], TEXT))
         }
         _ => None,
     }
@@ -916,7 +927,11 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
 }
 
 pub fn is_volatile(c: &Call) -> bool {
-    c.f == Scalar::Random
+    match c.f {
+        Scalar::Random => true,
+        Scalar::Table(f) => super::builtin::is_volatile(f),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------- obliczanie
@@ -963,6 +978,12 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
             return Ok(best.unwrap_or(Value::Null));
         }
         Scalar::Random => return Ok(Value::Double(random()?)),
+        Scalar::Table(f) => return super::builtin::eval(f, &v),
+        // `format(wzorzec, VARIADIC tablica)`: elementy tablicy to kolejne argumenty
+        Scalar::FormatVariadic => {
+            let args = if let Value::Array(a) = &v[1] { a.elements() } else { &[] };
+            return Ok(v[0].as_str().map(|f| super::format::format(f, args)).transpose()?.map_or(Value::Null, Value::Text));
+        }
         // format nie jest ścisły wobec argumentów: NULL w %s daje pusty tekst, w %L – `NULL`;
         // NULL jako sam wzorzec daje NULL
         Scalar::Format => {
@@ -1238,7 +1259,9 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         | Scalar::Greatest
         | Scalar::Least
         | Scalar::Format
-        | Scalar::Random => unreachable!("handled above"),
+        | Scalar::Random
+        | Scalar::Table(_)
+        | Scalar::FormatVariadic => unreachable!("handled above"),
     })
 }
 
@@ -1428,11 +1451,48 @@ pub(super) fn after_last(count: i32) -> Result<i32> {
     count.checked_add(1).ok_or_else(|| sql_err("22003", "integer out of range"))
 }
 
-fn random() -> Result<f64> {
+pub(super) fn random() -> Result<f64> {
+    // 53 losowe bity → [0, 1)
+    Ok((random_u64()? >> 11) as f64 / (1u64 << 53) as f64)
+}
+
+/// 64 losowe bity: z systemu, a po `setseed` z ciągu tej sesji.
+pub(super) fn random_u64() -> Result<u64> {
+    if let Some(n) = super::seqmem::seeded() {
+        return Ok(n);
+    }
     let mut b = [0; 8];
     getrandom::fill(&mut b).map_err(|e| crate::error::Error::Io(std::io::Error::other(e.to_string())))?;
-    // 53 losowe bity → [0, 1)
-    Ok((u64::from_le_bytes(b) >> 11) as f64 / (1u64 << 53) as f64)
+    Ok(u64::from_le_bytes(b))
+}
+
+/// Powtarzalny ciąg po `setseed`: xoroshiro128**, ten sam algorytm i ziarno co w PostgreSQL, więc `random()` daje te same liczby.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Seeded(u64, u64);
+
+impl Seeded {
+    fn new(seed: f64) -> Seeded {
+        let mut state = (((1u64 << 52) - 1) as f64 * seed) as i64 as u64;
+        let mut next = || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let z = (state ^ state >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let z = (z ^ z >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ z >> 31
+        };
+        Seeded(next(), next())
+    }
+
+    pub(crate) fn next(&mut self) -> u64 {
+        let (a, b) = (self.0, self.1 ^ self.0);
+        let out = a.wrapping_mul(5).rotate_left(7).wrapping_mul(9);
+        self.0 = a.rotate_left(24) ^ b ^ b << 16;
+        self.1 = b.rotate_left(37);
+        out
+    }
+}
+
+pub(super) fn seed(seed: f64) -> Result<()> {
+    super::seqmem::set_seed(Seeded::new(seed))
 }
 
 // ---------------------------------------------------------------- daty
@@ -1460,6 +1520,7 @@ enum Unit {
     Timezone,
     TimezoneHour,
     TimezoneMinute,
+    Julian,
 }
 
 fn unit(name: &str) -> Option<Unit> {
@@ -1482,6 +1543,7 @@ fn unit(name: &str) -> Option<Unit> {
         "doy" => Unit::Doy,
         "isoyear" => Unit::Isoyear,
         "epoch" => Unit::Epoch,
+        "julian" | "j" | "jd" => Unit::Julian,
         "timezone" => Unit::Timezone,
         "timezone_h" | "timezone_hour" => Unit::TimezoneHour,
         "timezone_m" | "timezone_minute" => Unit::TimezoneMinute,
@@ -1531,6 +1593,19 @@ fn extract(field: &str, v: &Value, double: bool) -> Result<Value> {
         Value::Timestamp(us) | Value::Timestamptz(us) => (Some(us.div_euclid(DAY)), Some(us.rem_euclid(DAY))),
         _ => unreachable!("checked when binding"),
     };
+    if u == Unit::Julian && let Some(d) = days {
+        // dni od 1 stycznia 4713 p.n.e.; godzina to ułamek dnia
+        let (day, time) = (d + 2_440_588, time.unwrap_or(0));
+        if double {
+            return Ok(Value::Double(day as f64 + time as f64 / DAY as f64));
+        }
+        let day = Numeric::from(day);
+        if matches!(v, Value::Date(_)) {
+            return Ok(Value::Numeric(day));
+        }
+        let part = Numeric::from(time).div(&DAY.into()).unwrap_or_else(|| Ok(Numeric::default()))?;
+        return Ok(Value::Numeric(day.add(&part)?));
+    }
     let offset = if let Value::Timestamptz(us) = v { Some(zone::session_offset(*us).0) } else { None };
     // wynik = jednostki / 10^skala
     let (units, scale): (i128, u32) = match u {
@@ -1559,7 +1634,7 @@ fn extract(field: &str, v: &Value, double: bool) -> Result<Value> {
             }
         }
         _ => {
-            let Some(d) = days.filter(|_| !matches!(u, Unit::Timezone | Unit::TimezoneHour | Unit::TimezoneMinute)) else {
+            let Some(d) = days.filter(|_| !matches!(u, Unit::Timezone | Unit::TimezoneHour | Unit::TimezoneMinute | Unit::Julian)) else {
                 return Err(not_supported(field, v));
             };
             let (y, m, day) = datetime::civil_from_days(d);

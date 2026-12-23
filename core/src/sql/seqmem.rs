@@ -25,6 +25,16 @@ thread_local! {
     static CURRENT: RefCell<Option<Arc<Temp>>> = const { RefCell::new(None) };
     /// Czy ten wątek wykonywał już instrukcję sesji? Bez niej `CURRENT` jest puste i nie trzeba go ruszać.
     static USED: Cell<bool> = const { Cell::new(false) };
+    /// `statement_timestamp()` bieżącej instrukcji; 0 = nikt jeszcze nie pytał.
+    static STATEMENT: Cell<i64> = const { Cell::new(0) };
+}
+
+/// Początek instrukcji sesji. Zegar jest czytany dopiero przy pierwszym pytaniu, czyli przy planowaniu, zanim cokolwiek się wykona.
+pub(crate) fn statement_start() -> i64 {
+    if STATEMENT.get() == 0 {
+        STATEMENT.set(super::now());
+    }
+    STATEMENT.get()
 }
 
 /// Przywraca poprzednią pamięć po zakończeniu instrukcji.
@@ -41,6 +51,7 @@ impl Drop for Entered {
 /// Instrukcja wykonywana do końca wyniku używa pamięci tej sesji.
 #[must_use]
 pub(crate) fn enter(settings: &Settings) -> Entered {
+    STATEMENT.set(0);
     let session = settings.temp_handle();
     if session.is_some() {
         USED.set(true);
@@ -50,9 +61,53 @@ pub(crate) fn enter(settings: &Settings) -> Entered {
     Entered(CURRENT.replace(session))
 }
 
+/// Następna liczba z ciągu ustawionego przez `setseed` w tej sesji.
+pub(crate) fn seeded() -> Option<u64> {
+    if !USED.get() {
+        return None;
+    }
+    CURRENT.with_borrow(|c| lock(&c.as_ref()?.random).as_mut().map(super::func::Seeded::next))
+}
+
+pub(crate) fn set_seed(seed: super::func::Seeded) -> Result<()> {
+    CURRENT.with_borrow(|c| {
+        let session = c.as_ref().ok_or_else(|| sql_err("0A000", "setseed() requires a session: execute it through Db::session()"))?;
+        *lock(&session.random) = Some(seed);
+        Ok(())
+    })
+}
+
 /// Pamięć bieżącej instrukcji dla wyniku czytanego później ([`Rows`](super::Rows)).
 pub(crate) fn current_session() -> Option<Arc<Temp>> {
     if USED.get() { CURRENT.with_borrow(Clone::clone) } else { None }
+}
+
+/// Sesja wyniku czytanego po kawałku. Gdy to wynik całej instrukcji (`whole`), koniec czytania jest jej końcem, a więc i końcem
+/// blokad doradczych `_xact_` w autocommit. Wyniki czytane w środku instrukcji (np. w funkcji) niczego nie kończą.
+pub(crate) struct Reading {
+    pub(crate) session: Option<Arc<Temp>>,
+    pub(crate) whole: bool,
+}
+
+impl Reading {
+    /// Wynik niezależny od sesji.
+    pub(crate) const NONE: Reading = Reading { session: None, whole: false };
+
+    pub(crate) fn current() -> Reading {
+        Reading { session: current_session(), whole: false }
+    }
+
+    pub(crate) fn end(&self) {
+        if self.whole && let Some(t) = &self.session {
+            t.advisory.end_statement();
+        }
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.end();
+    }
 }
 
 /// Zamienia pamięć wątku z `slot`; bez liczników `Arc`, bo dzieje się to przy każdym wierszu wyniku.

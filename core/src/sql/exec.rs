@@ -95,7 +95,7 @@ pub struct Rows<'a> {
     /// Mapa domen z chwili wykonania zapytania (do leniwego czytania i protokołu).
     domains: Option<Arc<DomainMap>>,
     /// Sesja, której numery z sekwencji widzi `currval` przy leniwym czytaniu.
-    seen: Option<Arc<super::temp::Temp>>,
+    seen: seqmem::Reading,
 }
 
 enum State<'a> {
@@ -108,7 +108,7 @@ enum State<'a> {
 impl<'a> Rows<'a> {
     pub(crate) fn ready(columns: Arc<[ColumnInfo]>, rows: Vec<Vec<Value>>) -> Rows<'a> {
         let rows: Vec<Row> = rows.into_iter().map(|values| Row { columns: columns.clone(), values }).collect();
-        Rows { columns, state: State::Ready(rows.into_iter()), zone: None, enums: enum_type::current(), domains: domain::current(), seen: None }
+        Rows { columns, state: State::Ready(rows.into_iter()), zone: None, enums: enum_type::current(), domains: domain::current(), seen: seqmem::Reading::NONE }
     }
 
     /// Liczba wierszy gotowego wyniku.
@@ -156,11 +156,17 @@ impl<'a> Rows<'a> {
         matches!(self.state, State::Ready(_))
     }
 
+    /// Wynik całej instrukcji sesji: jej koniec to koniec czytania.
+    pub(crate) fn whole_statement(mut self) -> Self {
+        self.seen.whole = true;
+        self
+    }
+
     /// Liczy wszystkie wiersze od razu i uwalnia źródło danych.
     pub(crate) fn into_ready<'b>(self) -> Result<Rows<'b>> {
         let (columns, zone, enums, domains) = (self.columns.clone(), self.zone.clone(), self.enums.clone(), self.domains.clone());
         let rows: Vec<Row> = self.collect::<Result<_>>()?;
-        Ok(Rows { columns, state: State::Ready(rows.into_iter()), zone, enums, domains, seen: None })
+        Ok(Rows { columns, state: State::Ready(rows.into_iter()), zone, enums, domains, seen: seqmem::Reading::NONE })
     }
 }
 
@@ -177,12 +183,13 @@ impl Iterator for Rows<'_> {
                 let _zone = (self.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&self.zone));
                 let _enums = self.enums.as_ref().map(|_| enum_type::enter(self.enums.clone()));
                 let _domains = self.domains.as_ref().map(|_| domain::enter(self.domains.clone()));
-                let _seen = seqmem::Swapped::new(&mut self.seen);
+                let _seen = seqmem::Swapped::new(&mut self.seen.session);
                 r.1.next(&r.0).transpose()
             }
         };
         if !matches!(result, Some(Ok(_))) {
             self.state = State::Done; // zwalnia snapshot od razu, nie dopiero w Drop
+            self.seen.end();
         }
         result.map(|r| r.map(|values| Row { columns: self.columns.clone(), values }))
     }
@@ -776,7 +783,7 @@ pub(crate) fn select<'a>(mut source: Source<'a>, shared: &'a Shared, env: Env, p
     if p.reusable && !env.private && env.ctes.is_none() && env.vars.is_none() {
         let known = shared_plan(&mut source, env, p, s)?;
         let running = (cx(source, Cow::Owned(env.params.to_vec())), Query::new(known.plan.clone()));
-        return Ok((Rows { columns: known.columns.clone(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::current_session() }, Used::default()));
+        return Ok((Rows { columns: known.columns.clone(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::Reading::current() }, Used::default()));
     }
     let session = Session::new(&mut source, &env.shared.objects, env.private, writer).with_search_path(env.search_path());
     let (session, points) = if writer { let (s, p) = session.with_points(); (s, Some(p)) } else { (session, None) };
@@ -784,7 +791,7 @@ pub(crate) fn select<'a>(mut source: Source<'a>, shared: &'a Shared, env: Env, p
     let sequences = session.into_used();
     let running = (cx(source, Cow::Borrowed(&[])), Query::new(Arc::new(plan)));
     note_query(env, &running)?;
-    Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::current_session() }, Used { sequences, points }))
+    Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::Reading::current() }, Used { sequences, points }))
 }
 
 /// `WITH` ze zmianami danych: na liście (18c), jako główna instrukcja (`body`, 0.7.0) albo tu i tu. Jak w PostgreSQL
@@ -818,7 +825,7 @@ fn with_changes(w: &mut WriteView, env: Env, s: &Select, body: Option<&Statement
             };
             let running = (env.cx_rw(&mut read, w), Query::new(Arc::new(plan)));
             note_query(env, &running)?;
-            let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::current_session() }.into_ready()?;
+            let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::Reading::current() }.into_ready()?;
             points = local_pts;
             Outcome { rows: Some(rows), ..Outcome::default() }
         }

@@ -37,6 +37,7 @@ pub fn is_srf(name: &str) -> bool {
             | "json_object_keys"
             | "regexp_matches"
             | "regexp_split_to_table"
+            | "string_to_table"
             | "jsonb_path_query"
             | "jsonb_path_query_tz"
     )
@@ -113,6 +114,12 @@ pub fn bind_with(name: &str, bound: Vec<Typed>, ordinality: bool) -> Result<(Fun
             let (args, types, d) = unnest(bound)?;
             derivs = d;
             (Func::Unnest, args, types.into_iter().map(|t| column("unnest", t)).collect())
+        }
+        "string_to_table" => {
+            let shown = missing(name, &bound);
+            let (e, _, d) = super::arrayfn::bind_call("string_to_array", bound).map_err(|e| if e.sqlstate() == "42883" { shown } else { e })?;
+            derivs = vec![d];
+            (Func::Unnest, vec![e], vec![column(name, DataType::Text)])
         }
         "regexp_matches" | "regexp_split_to_table" => {
             if !(2..=3).contains(&bound.len()) || bound.iter().any(|a| super::func::text(a.clone()).is_none()) {

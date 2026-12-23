@@ -44,6 +44,16 @@ fn variants(function: &str) -> &'static [(&'static [&'static str], &'static [Omi
             (&["string", "pattern", "start", "N"], &[]),
             (&["string", "pattern", "start", "N", "flags"], &[]),
         ],
+        "make_date" => &[(&["year", "month", "day"], &[])],
+        "make_time" => &[(&["hour", "min", "sec"], &[])],
+        "make_timestamp" => &[(&["year", "month", "mday", "hour", "min", "sec"], &[])],
+        "make_timestamptz" => &[
+            (&["year", "month", "mday", "hour", "min", "sec"], &[]),
+            (&["year", "month", "mday", "hour", "min", "sec", "timezone"], &[]),
+        ],
+        "random" => &[(&["min", "max"], &[])],
+        "random_normal" => &[(&["mean", "stddev"], &[Zero, One])],
+        "parse_ident" => &[(&["str", "strict"], &[Yes])],
         _ => &[],
     }
 }
@@ -52,6 +62,7 @@ fn variants(function: &str) -> &'static [(&'static [&'static str], &'static [Omi
 #[derive(Clone, Copy)]
 enum Omitted {
     Zero,
+    One,
     Yes,
     No,
     EmptyObject,
@@ -62,6 +73,7 @@ impl Omitted {
     fn expr(self) -> Expr {
         match self {
             Omitted::Zero => Expr::Number("0".into()),
+            Omitted::One => Expr::Number("1".into()),
             Omitted::Yes => Expr::Boolean(true),
             Omitted::No => Expr::Boolean(false),
             Omitted::EmptyObject => Expr::String("{}".into()),
@@ -86,7 +98,8 @@ fn named(name: Option<Name>, e: Expr) -> Expr {
 
 /// Ustawia argumenty wywołania w kolejności z definicji funkcji. Ostatnie `names.len()` argumentów ma nazwy (różne).
 pub fn arrange(schema: Option<&str>, function: &Name, args: Vec<Expr>, names: Vec<Name>) -> Result<Vec<Expr>> {
-    if schema.is_some_and(|s| s != "pg_catalog") || !super::routine::is_builtin(&function.text) {
+    let table = super::builtin::is_function(&function.text);
+    if schema.is_some_and(|s| s != "pg_catalog") || !table && !super::routine::is_builtin(&function.text) {
         return Ok(keep(args, names));
     }
     let positional = args.len() - names.len();
@@ -108,6 +121,9 @@ pub fn arrange(schema: Option<&str>, function: &Name, args: Vec<Expr>, names: Ve
         let required = params.len() - defaults.len();
         let fill = |(i, from): (usize, Option<usize>)| from.and_then(|f| args[f].take()).unwrap_or_else(|| defaults[i.saturating_sub(required)].expr());
         return Ok(at.into_iter().enumerate().map(fill).collect());
+    }
+    if table {
+        return Ok(keep(args, names)); // może to funkcja użytkownika o tej samej nazwie
     }
     let list: Vec<String> = (0..positional).map(|_| "...".to_string()).chain(names.iter().map(|n| format!("{} => ...", n.text))).collect();
     Err(no_match(format!("function {}({}) does not exist", function.text, list.join(", "))).or_at(function.pos))

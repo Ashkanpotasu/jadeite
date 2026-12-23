@@ -31,6 +31,7 @@
 //! transakcji, które nie trafiły jeszcze do pliku bazy. Nie usuwaj go ręcznie, gdy baza jest
 //! zamknięta po awarii: przy otwarciu zostanie z niego odtworzona.
 
+mod advisory;
 mod backup;
 mod btree;
 mod cache;

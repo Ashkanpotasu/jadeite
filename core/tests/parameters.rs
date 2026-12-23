@@ -164,6 +164,11 @@ fn inferred_types_give_the_same_results_as_literals() {
             let Some((expr, literals)) = parametrize(line.trim_end_matches(';')) else { continue };
             let sql = format!("SELECT {expr}");
             let nulls = vec![Value::Null; literals.len()];
+            // sam pyta o typ, a parametr zawsze jakiś ma
+            if expr.starts_with("pg_typeof(") {
+                skipped += 1;
+                continue;
+            }
             // `date '...'`, `E'...'` itp. nie mają postaci z parametrem
             let Ok(described) = db.read().describe(&sql, &nulls) else {
                 skipped += 1;

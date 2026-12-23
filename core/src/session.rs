@@ -80,7 +80,9 @@ impl<'db> Session<'db> {
             return self.db.backup_to(path).map(|()| 0);
         }
         let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
-        self.db.execute_prepared(&p, sql, params, &self.handle.current(), owner)
+        let result = self.db.execute_prepared(&p, sql, params, &self.handle.current(), owner);
+        self.handle.end_statement();
+        result
     }
 
     /// Jak [`Db::query`]; przyjmuje też `SHOW`.
@@ -93,7 +95,14 @@ impl<'db> Session<'db> {
             return p.session_command_in(&self.handle, self.db.pager.sync_mode())?.ok_or_else(sql::no_rows)?.into_ready();
         }
         let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
-        self.db.query_prepared(&p, sql, params, &self.handle.current(), owner)
+        let result = self.db.query_prepared(&p, sql, params, &self.handle.current(), owner);
+        match result {
+            Ok(rows) if !rows.is_ready() => Ok(rows.whole_statement()),
+            result => {
+                self.handle.end_statement();
+                result
+            }
+        }
     }
 
     /// `CALL` razem z wierszem parametrów `OUT`, jeśli procedura je ma (dla sterownika JDBC).
@@ -101,7 +110,9 @@ impl<'db> Session<'db> {
     pub fn call(&self, sql: &str, params: &[Value]) -> Result<Option<Rows<'static>>> {
         let p = self.db.sql.prepare(sql, params)?;
         let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
-        Ok(self.db.run_prepared(&p, sql, params, &self.handle.current(), owner)?.1)
+        let result = self.db.run_prepared(&p, sql, params, &self.handle.current(), owner);
+        self.handle.end_statement();
+        Ok(result?.1)
     }
 
     /// Transakcja pisząca z ustawieniami tej sesji – patrz [`Db::begin`].
@@ -205,7 +216,7 @@ impl<'db> Session<'db> {
 /// Ustawienia transakcji zapamiętane przez savepoint.
 pub(crate) enum ScopeMark {
     Detached(Option<Settings>),
-    Session((Settings, Option<Settings>)),
+    Session(sql::Marked),
 }
 
 /// Ustawienia widziane przez transakcję piszącą.

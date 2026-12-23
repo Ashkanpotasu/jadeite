@@ -495,7 +495,7 @@ const DIRECT: &[&str] = &[
     "merge_action", "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "age", "current_schema",
     "current_catalog", "current_database", "gen_random_uuid", "uuidv4", "uuidv7", "pg_create_restore_point", "coalesce", "nullif", "lower", "upper", "length",
     "char_length", "character_length", "abs", "round", "nextval", "setval", "currval", "lastval", "mod", "width_bucket", "bit_length", "octet_length",
-    "bit_count", "get_bit", "set_bit", "enum_first", "enum_last", "enum_range",
+    "bit_count", "get_bit", "set_bit", "pg_typeof", "statement_timestamp", "enum_first", "enum_last", "enum_range",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -558,7 +558,7 @@ pub struct Chosen {
     /// Elementy `VARIADIC` trzeba złożyć w tablicę.
     spread: bool,
     /// Typ, którego oczekuje każdy argument.
-    types: Vec<DataType>,
+    pub types: Vec<DataType>,
     /// Brakujące argumenty mają wartości domyślne.
     defaults: bool,
     /// Jest drugi wariant, którego nie da się odróżnić od tego.
@@ -682,11 +682,7 @@ fn choose_matching(procedures: bool, name: &str, list: &[Arc<Function>], call: &
     let mut left: Vec<Chosen> = Vec::new();
     for f in list.iter().filter(|f| f.is_procedure() == procedures) {
         let Some(c) = arrange(f, call) else { continue };
-        let fits = |(to, a): (&DataType, &Typed)| match a.1 {
-            Ty::Unknown => true,
-            Ty::Is(from) => implicit(from, *to),
-        };
-        if !c.types.iter().zip(args).all(fits) {
+        if !fits(&c.types, args) {
             continue;
         }
         // dwa warianty o tych samych typach: wygrywa ten bez `VARIADIC`, a potem ten bez wartości domyślnych
@@ -699,9 +695,32 @@ fn choose_matching(procedures: bool, name: &str, list: &[Arc<Function>], call: &
             },
         }
     }
-    let identical = left.iter().any(|c| c.types.iter().zip(args).all(|(to, a)| a.1 == Ty::Is(*to)));
+    narrow(&mut left, |c| &c.types, args);
+    let kind = if procedures { "procedure" } else { "function" };
+    let shown = || format!("{kind} {name}({})", call.shown());
+    if left.len() > 1 || left.first().is_some_and(|c| c.twin) {
+        return Err(sql_err("42725", format!("{} is not unique", shown()))
+            .with_hint("Could not choose a best candidate function. You might need to add explicit type casts."));
+    }
+    Ok(left.pop().ok_or_else(|| no_match(format!("{} does not exist", shown()))))
+}
+
+/// Czy argumenty dają się podać jako `types` bez jawnego rzutowania?
+pub fn fits(types: &[DataType], args: &[Typed]) -> bool {
+    types.iter().zip(args).all(|(to, a)| match a.1 {
+        Ty::Unknown => true,
+        Ty::Is(from) => implicit(from, *to),
+    })
+}
+
+/// Zostawia warianty najlepiej pasujące do argumentów. Każdy musi już przejść przez [`fits`].
+pub fn narrow<T>(left: &mut Vec<T>, types: impl Fn(&T) -> &[DataType], args: &[Typed]) {
+    if left.len() < 2 {
+        return;
+    }
+    let identical = left.iter().any(|c| types(c).iter().zip(args).all(|(to, a)| a.1 == Ty::Is(*to)));
     let mut keep_best = |score: &dyn Fn(DataType, Ty) -> bool| {
-        let points = |c: &Chosen| c.types.iter().zip(args).filter(|(to, a)| score(**to, a.1)).count();
+        let points = |c: &T| types(c).iter().zip(args).filter(|(to, a)| score(**to, a.1)).count();
         let best = left.iter().map(points).max().unwrap_or(0);
         left.retain(|c| points(c) == best);
     };
@@ -719,14 +738,8 @@ fn choose_matching(procedures: bool, name: &str, list: &[Arc<Function>], call: &
         && known.all(|t| t == first)
     {
         keep_best(&|to, from| from == Ty::Unknown && to.general() == first);
+        keep_best(&|to, from| from == Ty::Unknown && implicit(first, to));
     }
-    let kind = if procedures { "procedure" } else { "function" };
-    let shown = || format!("{kind} {name}({})", call.shown());
-    if left.len() > 1 || left.first().is_some_and(|c| c.twin) {
-        return Err(sql_err("42725", format!("{} is not unique", shown()))
-            .with_hint("Could not choose a best candidate function. You might need to add explicit type casts."));
-    }
-    Ok(left.pop().ok_or_else(|| no_match(format!("{} does not exist", shown()))))
 }
 
 impl Function {

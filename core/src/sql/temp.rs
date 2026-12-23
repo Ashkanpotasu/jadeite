@@ -82,6 +82,10 @@ pub(crate) struct Temp {
     graves: OnceLock<Arc<Graves>>,
     /// Numery z sekwencji wydane tej sesji (`currval`).
     pub(crate) sequences: Mutex<super::seqmem::Seen>,
+    /// Ciąg liczb losowych po `setseed`.
+    pub(crate) random: Mutex<Option<super::func::Seeded>>,
+    /// Blokady doradcze sesji.
+    pub(crate) advisory: crate::advisory::Holder,
 }
 
 impl Temp {
@@ -93,6 +97,8 @@ impl Temp {
             on_commit: AtomicBool::new(false),
             graves: OnceLock::new(),
             sequences: Mutex::default(),
+            random: Mutex::default(),
+            advisory: Default::default(),
         }
     }
 

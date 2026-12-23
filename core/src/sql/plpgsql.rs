@@ -1330,6 +1330,8 @@ impl Run<'_> {
             })?;
         }
         let saved_deferred = mark.as_ref().and(self.host.deferred).map(|d| lock(d).clone());
+        let session = super::seqmem::current_session();
+        let locks = session.as_ref().map(|s| s.advisory.mark());
         self.subtx_depth += 1;
         let result = self.list(&b.body);
         self.subtx_depth -= 1;
@@ -1354,6 +1356,9 @@ impl Run<'_> {
         }
         if let (Some(d), Some(saved)) = (self.host.deferred, saved_deferred) {
             *lock(d) = saved;
+        }
+        if let (Some(s), Some(m)) = (&session, &locks) {
+            s.advisory.restore(m);
         }
         if !self.reraised {
             push_line_context(&mut caught, &self.owner, self.line);
@@ -2443,6 +2448,9 @@ impl Run<'_> {
             }
             Ok(())
         })?;
+        if let Some(s) = super::seqmem::current_session() {
+            s.advisory.end_statement(); // tu kończy się transakcja, choć instrukcja trwa dalej
+        }
         drop(source);
         if !wrote {
             return Err(sql_err("2D000", "invalid transaction termination"));

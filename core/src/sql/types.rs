@@ -258,7 +258,7 @@ impl fmt::Display for DataType {
 
 impl DataType {
     /// Typ tablicy o elementach tego typu (tablica tablic to ta sama tablica, jak w PostgreSQL).
-    pub fn array_of(self) -> DataType {
+    pub const fn array_of(self) -> DataType {
         let s = match self {
             DataType::Array(a) => return DataType::Array(a),
             DataType::Boolean => ScalarType::Boolean,
