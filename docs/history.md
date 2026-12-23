@@ -1425,7 +1425,11 @@ Prośba właściciela: sprawdzić całość, nie tylko nowości, i dopisać test
 - *`to_char` liczb* napisane od nowa (`format/number.rs`), bo pojedyncze poprawki się nie sumowały.
 - *JDBC i serwer*: klucze obce o tej samej nazwie mieszały się w metadanych, `isValid` i `setNetworkTimeout` nie działały po TCP, a przejściowy błąd `accept` kończył nasłuch. Pełna lista jest w `CHANGELOG.md`.
 
-**Sprawdzenia:** 599 testów Rusta w debug i release, clippy na trzech systemach, trzy zestawy Mavena (Spring Boot 4, 3 i 2.7; sterownik 180 testów), 1800 losowych rund zmian schematu z sześciu ziaren po ostatniej poprawce. Szybkość bez zmian (20 pomiarów SQL, stara i nowa wersja naprzemiennie
+**Porównanie z PostgreSQL 19** (609 nowych prób z CI): 17 różnic. Siedem było naszych i są poprawione: `CASCADE` przy wartości domyślnej domeny usuwa całą domenę (z kolumnami), `VALUE` w `CHECK` domeny ma sortowanie typu bazowego, a nie jej własne, `to_char` zna `C`, przyjmuje `RN9`
+i odrzuca `B` z `EEEE`, `LIKE` z samotnym ukośnikiem na końcu nie zawsze jest błędem, `jsonb_build_object(NULL, ...)` ma kod 22023. Reszta to znane braki (`*.differences` z powodami) i dwie próby `vector` w bazie bez rozszerzenia, które usunęliśmy. Przy okazji: usunięcie domeny razem z sekwencją może zabrać kolumny
+także tabeli, którą instrukcja właśnie zmienia, więc `drop_owned_sequence` i `drop_tables` czytają potem jej opis od nowa.
+
+**Sprawdzenia:** 601 testów Rusta w debug i release, clippy na trzech systemach, trzy zestawy Mavena (Spring Boot 4, 3 i 2.7; sterownik 180 testów), 1800 losowych rund zmian schematu z sześciu ziaren po ostatniej poprawce. Szybkość bez zmian (20 pomiarów SQL, stara i nowa wersja naprzemiennie
 po 5 razy, różnice w granicach szumu).
 
 **Znane drobiazgi, świadomie zostawione:** `prepareCall` nie przyjmuje kilku instrukcji w jednym tekście, hasło podane w `--password` widać na liście procesów, `LocalDateTime` w tablicy `timestamptz` jest brane jako UTC, a generator jOOQ bierze jeden z dwóch warunków CHECK o tej samej nazwie w różnych tabelach.

@@ -1177,7 +1177,9 @@ pub fn drop_tables(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists:
         env.check_unused(w, &t.schema, &t.name, "DROP TABLE")?;
         rowlock::table(t.id, &t.name)?;
     }
-    for t in &targets {
+    for (schema, name) in &going {
+        // kaskada poprzedniej tabeli mogła zmienić tę (np. usunąć domenę jednej z kolumn), więc opis jest czytany od nowa
+        let Some(t) = &catalog::load(&mut *w, schema, name)? else { continue };
         view::before_drop(w, env, &t.schema, &t.name, None, cascade, &going)?;
         for mut other in catalog::load_all(w)? {
             // tabele usuwane tą samą instrukcją nie przeszkadzają
@@ -1205,6 +1207,7 @@ pub fn drop_tables(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists:
             }
             routine::drop_list(w, env, &others)?;
         }
+        let Some(t) = &catalog::load(&mut *w, schema, name)? else { continue };
         catalog::drop_table(w, t)?;
     }
     Ok(())
@@ -1726,7 +1729,10 @@ pub(super) fn drop_column(w: &mut WriteView, env: Env, t: &mut Table, mut c: usi
         drop_column(w, env, t, g, true)?;
         c -= usize::from(g < c);
     }
+    let name = t.columns[c].name.clone();
     drop_owned_sequence(w, env, t, c, cascade)?;
+    // razem z sekwencją mogły zniknąć inne kolumny tej tabeli (domena z `nextval`)
+    let Some(c) = t.column(&name) else { return Ok(()) };
     let mut new = t.clone();
     let gone = new.columns.remove(c);
     new.foreign.retain(|f| !f.columns.contains(&c));
@@ -1894,7 +1900,14 @@ fn drop_owned_sequence(w: &mut WriteView, env: Env, t: &mut Table, c: usize, cas
             .with_detail(format!("{d} depends on sequence {}", catalog::display_object(&t.schema, &name)))
             .with_hint(CASCADE_HINT));
     }
-    routine::drop_list(w, env, &others)?;
+    if others.iter().any(|d| matches!(d, Dependent::Domain { .. })) {
+        // domena zabiera kolumny ze wszystkich tabel, może też z tej: zmiany z ręki muszą być w pliku, a potem opis czytany od nowa
+        catalog::save_table(w, t)?;
+        routine::drop_list(w, env, &others)?;
+        *t = catalog::load(&mut *w, &t.schema, &t.name)?.ok_or_else(|| sql_err("XX000", "table disappeared"))?;
+    } else {
+        routine::drop_list(w, env, &others)?;
+    }
     // opis tej tabeli jest w ręku wołającego, więc zmiana z pliku by przepadła
     for d in &others {
         if let Dependent::Default { schema, table, column } = d
@@ -3206,15 +3219,6 @@ pub fn create_domain(
         checks: Vec::new(),
         comment: None,
     };
-    let eff_coll = if def.collation_name.is_some() {
-        def.collation.clone()
-    } else if let DataType::Domain(pid) = def.base_type
-        && let Some(dm) = domain::current()
-    {
-        domain::effective_collation(&dm, pid).2
-    } else {
-        Collation::default()
-    };
     let mut used_names = HashSet::new();
     for (cname, _, expr_sql) in checks {
         let cname = match cname {
@@ -3237,7 +3241,7 @@ pub fn create_domain(
         };
         let expr_sql = names::anchor(w, env, &def.schema, expr_sql)?.unwrap_or_else(|| expr_sql.clone());
         let lookup = Session::new(w, &env.shared.objects, true, false).with_stored_path(&def.schema);
-        domain::bind_check_expr(Some(&lookup), &def, eff_coll.clone(), &expr_sql, zone::Literals::Stored)?;
+        domain::bind_check_expr(Some(&lookup), &def, &expr_sql, zone::Literals::Stored)?;
         def.checks.push(DomainCheck { name: cname, expr: expr_sql, validated: true, comment: None });
     }
     catalog::save_domain(w, &def)?;
@@ -3279,11 +3283,10 @@ fn validate_domain_in_tables(
             continue;
         }
         env.check_unused(w, &t.schema, &t.name, "ALTER DOMAIN")?;
-        let eff_coll = domain::effective_collation(&dm, def.id).2;
         let bound = match check_constraint {
             Some(chk) => {
                 let lookup = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path());
-                Some(domain::bind_check_expr(Some(&lookup), def, eff_coll, &chk.expr, zone::Literals::Utc)?)
+                Some(domain::bind_check_expr(Some(&lookup), def, &chk.expr, zone::Literals::Utc)?)
             }
             None => None,
         };
@@ -3431,12 +3434,9 @@ pub fn alter_domain(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alt
                         picked
                     }
                 };
-                let eff_coll = domain::current()
-                    .as_deref()
-                    .map_or(Collation::default(), |dm| domain::effective_collation(dm, def.id).2);
                 let expr_sql = names::anchor(w, env, &def.schema, expr_sql)?.unwrap_or_else(|| expr_sql.clone());
                 let lookup = Session::new(w, &env.shared.objects, true, false).with_stored_path(&def.schema);
-                domain::bind_check_expr(Some(&lookup), &def, eff_coll, &expr_sql, zone::Literals::Stored)?;
+                domain::bind_check_expr(Some(&lookup), &def, &expr_sql, zone::Literals::Stored)?;
                 let chk = DomainCheck { name: cname, expr: expr_sql, validated: !not_valid, comment: None };
                 if !not_valid {
                     validate_domain_in_tables(w, env, &def, false, Some(&chk))?;
@@ -3489,7 +3489,7 @@ pub fn drop_type(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists: b
     Ok(())
 }
 
-fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usize, cascade: bool, cmd: &str) -> Result<()> {
+pub(super) fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usize, cascade: bool, cmd: &str) -> Result<()> {
     let id = ut.id();
     let t_schema = ut.schema().to_string();
     let t_name = ut.name().to_string();

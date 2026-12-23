@@ -384,6 +384,15 @@ fn array_path(arr: &super::array::Array) -> Vec<Option<String>> {
     arr.elements().iter().map(|v| v.as_str().map(str::to_string)).collect()
 }
 
+/// Błąd klucza NULL; `json_build_object` i `jsonb_build_object` mają w PostgreSQL różne kody.
+fn null_key(json: bool, argument: usize) -> crate::Error {
+    if json {
+        err("22004", "null value not allowed for object key", None)
+    } else {
+        err("22023", format!("argument {argument}: key must not be null"), None)
+    }
+}
+
 /// `jsonb_set_lax(cel, ścieżka, wartość, dopisuj, co z NULL-em)`.
 #[inline(never)]
 fn set_lax(v: &[Value]) -> Result<Value> {
@@ -488,7 +497,7 @@ pub fn eval_json(c: &JsonCall, row: &[Value], cx: Subqueries) -> Result<Value> {
             let mut pairs = Vec::with_capacity(args.len() / 2);
             for (i, kv) in args.chunks(2).enumerate() {
                 if kv[0].is_null() {
-                    return Err(err("22004", format!("argument {}: key must not be null", 2 * i + 1), None));
+                    return Err(null_key(json, 2 * i + 1));
                 }
                 pairs.push((key_text(&kv[0]), &kv[1]));
             }
@@ -553,7 +562,7 @@ pub fn eval_json(c: &JsonCall, row: &[Value], cx: Subqueries) -> Result<Value> {
             let mut pairs = Vec::with_capacity(items.len() / 2);
             for (i, kv) in items.chunks(2).enumerate() {
                 if kv[0].is_null() {
-                    return Err(err("22004", format!("argument {}: key must not be null", 2 * i + 1), None));
+                    return Err(null_key(json, 2 * i + 1));
                 }
                 pairs.push((key_text(&kv[0]), &kv[1]));
             }

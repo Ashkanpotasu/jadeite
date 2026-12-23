@@ -246,11 +246,11 @@ pub struct DomainCheckExpr {
     pub calls: bool,
 }
 
-/// Parsuje i wiąże wyrażenie `CHECK` domeny (`VALUE` jako kolumna `0`).
+/// Parsuje i wiąże wyrażenie `CHECK` domeny (`VALUE` jako kolumna `0`). Jak w PostgreSQL `VALUE` ma typ bazowy, więc i jego sortowanie:
+/// `COLLATE` samej domeny obowiązuje dopiero w domenach zbudowanych na niej.
 pub(crate) fn bind_check_expr(
     lookup: Option<&dyn Lookup>,
     def: &DomainDef,
-    coll: Collation,
     sql: &str,
     literals: zone::Literals,
 ) -> Result<Bound> {
@@ -258,11 +258,10 @@ pub(crate) fn bind_check_expr(
     let _zone = zone::literals(literals);
     let value_ty = storage_type_in(current().as_deref(), def.root_type);
     let mut col = Column::plain("value".into(), value_ty);
-    col.collation = coll;
-    if !col.collation.is_default() {
-        let (cs, cn, _) = current().as_deref().map_or((None, None, Collation::default()), |m| effective_collation(m, def.id));
-        col.collation_schema = cs;
-        col.collation_name = cn;
+    if let DataType::Domain(parent) = def.base_type
+        && let Some(map) = current()
+    {
+        (col.collation_schema, col.collation_name, col.collation) = effective_collation(&map, parent);
     }
     let table = Table::in_schema(0, 0, String::new(), String::new(), vec![col], Vec::new(), String::new(), Vec::new(), Vec::new());
     let scope = [ScopeTable { schema: None, visible: "", table: &table, offset: 0 }];
@@ -287,10 +286,9 @@ pub(crate) fn bind_levels(
         if !def.not_null && def.checks.is_empty() {
             continue;
         }
-        let (_, _, coll) = effective_collation(map, def.id);
         let mut checks = Vec::with_capacity(def.checks.len());
         for chk in &def.checks {
-            let bound = bind_check_expr(lookup, &def, coll.clone(), &chk.expr, zone::Literals::Utc)?;
+            let bound = bind_check_expr(lookup, &def, &chk.expr, zone::Literals::Utc)?;
             calls |= bound.has_subquery();
             checks.push((chk.name.clone(), bound));
         }

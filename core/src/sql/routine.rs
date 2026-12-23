@@ -1838,7 +1838,8 @@ pub(super) enum Dependent {
     Index { schema: String, table: String, name: String },
     Trigger { schema: String, table: String, name: String },
     ViewTrigger { schema: String, view: String, name: String },
-    DomainDefault { schema: String, domain: String },
+    /// Domena, której wartość domyślna tego używa; jak w PostgreSQL znika cała, razem z kolumnami tego typu.
+    Domain { schema: String, domain: String },
     DomainCheck { schema: String, domain: String, name: String },
     /// Funkcja z wartością domyślną parametru, która tego używa; `signature` = `qualified_signature()`.
     Function { shown: String, signature: String },
@@ -1852,7 +1853,7 @@ impl std::fmt::Display for Dependent {
             Dependent::Generated { schema, table, column } => write!(f, "column {column} of table {}", catalog::display_object(schema, table)),
             Dependent::Default { schema, table, column } => write!(f, "default value for column {column} of table {}", catalog::display_object(schema, table)),
             Dependent::Check { schema, table, name } => write!(f, "constraint {name} on table {}", catalog::display_object(schema, table)),
-            Dependent::DomainDefault { schema, domain } => write!(f, "default value for domain {}", catalog::display_object(schema, domain)),
+            Dependent::Domain { schema, domain } => write!(f, "type {}", catalog::display_object(schema, domain)),
             Dependent::DomainCheck { schema, domain, name } => write!(f, "constraint {name} on domain {}", catalog::display_object(schema, domain)),
             Dependent::Function { shown, .. } => write!(f, "function {shown}"),
             Dependent::Index { name, .. } => write!(f, "index {name}"),
@@ -1867,7 +1868,7 @@ impl Dependent {
         match self {
             Dependent::View { .. }
             | Dependent::ViewTrigger { .. }
-            | Dependent::DomainDefault { .. }
+            | Dependent::Domain { .. }
             | Dependent::DomainCheck { .. }
             | Dependent::Function { .. } => None,
             Dependent::Default { schema, table, .. }
@@ -1954,7 +1955,6 @@ pub(super) fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Ve
         out.extend(t.indexes.iter().filter(uses).map(|ix| Dependent::Index { schema: schema.clone(), table: table.clone(), name: ix.name.clone() }));
     }
     let (_, all_domains) = catalog::load_all_types(&mut *w)?;
-    let dm: super::domain::DomainMap = all_domains.iter().cloned().map(|d| (d.id, Arc::new(d))).collect();
     for d in &all_domains {
         let path = [d.schema.clone(), "public".into()];
         let session = Session::new(&mut *w, &env.shared.objects, true, true).with_search_path(&path);
@@ -1964,11 +1964,10 @@ pub(super) fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Ve
             && let Ok(e) = super::parser::parse_expr(def_sql)
             && calls_function(&plain.assign(&e, &d.name, d.root_type)?, &signature)
         {
-            out.push(Dependent::DomainDefault { schema: d.schema.clone(), domain: d.name.clone() });
+            out.push(Dependent::Domain { schema: d.schema.clone(), domain: d.name.clone() });
         }
-        let eff_coll = super::domain::effective_collation(&dm, d.id).2;
         for chk in &d.checks {
-            if let Ok(b) = super::domain::bind_check_expr(Some(&session), d, eff_coll.clone(), &chk.expr, super::zone::Literals::Utc)
+            if let Ok(b) = super::domain::bind_check_expr(Some(&session), d, &chk.expr, super::zone::Literals::Utc)
                 && calls_function(&b, &signature)
             {
                 out.push(Dependent::DomainCheck { schema: d.schema.clone(), domain: d.name.clone(), name: chk.name.clone() });
@@ -2031,12 +2030,10 @@ pub(super) fn drop_list(w: &mut WriteView, env: Env, list: &[Dependent]) -> Resu
             v.triggers.retain(|tr| tr.name != *name);
             catalog::save_view(w, &v)?;
         }
-        if let Dependent::DomainDefault { schema, domain: dname } = d
-            && let Some(catalog::UserType::Domain(dom)) = catalog::load_type(&mut *w, schema, dname)?
+        if let Dependent::Domain { schema, domain: dname } = d
+            && let Some(dom) = catalog::load_type(&mut *w, schema, dname)?
         {
-            let mut dom = (*dom).clone();
-            dom.default = None;
-            catalog::save_domain(w, &dom)?;
+            super::ddl::drop_user_type(w, env, dom, 0, true, "DROP DOMAIN")?;
         }
         if let Dependent::DomainCheck { schema, domain: dname, name } = d
             && let Some(catalog::UserType::Domain(dom)) = catalog::load_type(&mut *w, schema, dname)?
@@ -2046,7 +2043,7 @@ pub(super) fn drop_list(w: &mut WriteView, env: Env, list: &[Dependent]) -> Resu
             catalog::save_domain(w, &dom)?;
         }
     }
-    if list.iter().any(|d| matches!(d, Dependent::DomainDefault { .. } | Dependent::DomainCheck { .. })) {
+    if list.iter().any(|d| matches!(d, Dependent::DomainCheck { .. })) {
         let emap = env.shared.objects.enum_map(&mut *w, true)?;
         let dmap = env.shared.objects.domain_map(&mut *w, true)?;
         super::enum_type::replace(emap);
@@ -2066,7 +2063,7 @@ pub(super) fn drop_list(w: &mut WriteView, env: Env, list: &[Dependent]) -> Resu
             match d {
                 Dependent::View { .. }
                 | Dependent::ViewTrigger { .. }
-                | Dependent::DomainDefault { .. }
+                | Dependent::Domain { .. }
                 | Dependent::DomainCheck { .. }
                 | Dependent::Function { .. } => {}
                 Dependent::Generated { column, .. } => gone.push(column),

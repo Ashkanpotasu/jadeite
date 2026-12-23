@@ -14,7 +14,7 @@ enum Key {
 const KEYS: &[(&str, Key)] = &[
     (",", Key::Comma), (".", Key::Dot), ("0", Key::Zero), ("9", Key::Nine), ("EEEE", Key::Eeee), ("FM", Key::Fm), ("MI", Key::Mi),
     ("PL", Key::Pl), ("PR", Key::Pr), ("RN", Key::Rn), ("SG", Key::Sg), ("SP", Key::Skip), ("TH", Key::Th), ("B", Key::Blank),
-    ("D", Key::D), ("G", Key::G), ("L", Key::Currency), ("S", Key::S), ("V", Key::V),
+    ("C", Key::Skip),     ("D", Key::D), ("G", Key::G), ("L", Key::Currency), ("S", Key::S), ("V", Key::V),
 ];
 
 enum Node {
@@ -85,6 +85,8 @@ struct Spec {
     plus: bool,
     bracket: bool,
     roman: bool,
+    /// `B` przed pierwszą cyfrą wzorca.
+    blank: bool,
     shift: bool,
     science: bool,
 }
@@ -99,7 +101,7 @@ impl Spec {
             }
             s.add(*key)?;
         }
-        if s.roman && (s.pre + s.post + s.multi > 0 || s.decimal || s.minus || s.plus || s.bracket || s.shift || s.science || s.sign != LeadSign::None) {
+        if s.roman && (s.zero || s.blank || s.decimal || s.minus || s.plus || s.bracket || s.shift || s.science || s.sign != LeadSign::None) {
             return Err(bad("\"RN\" is incompatible with other formats"));
         }
         Ok(s)
@@ -131,6 +133,7 @@ impl Spec {
                 self.decimal = true;
             }
             Key::Fm => self.fill = true,
+            Key::Blank => self.blank |= self.pre + self.post == 0,
             Key::S => {
                 if self.sign != LeadSign::None {
                     return Err(bad("cannot use \"S\" twice"));
@@ -174,7 +177,7 @@ impl Spec {
                 if self.science {
                     return Err(bad("cannot use \"EEEE\" twice"));
                 }
-                if self.fill || self.sign != LeadSign::None || self.bracket || self.minus || self.plus || self.roman || self.shift {
+                if self.blank || self.fill || self.sign != LeadSign::None || self.bracket || self.minus || self.plus || self.roman || self.shift {
                     return Err(bad("\"EEEE\" is incompatible with other formats"));
                 }
                 self.science = true;
@@ -519,7 +522,7 @@ mod tests {
             let v = Value::Numeric(n.parse().unwrap());
             assert_eq!(to_char_number(&v, pattern).unwrap(), expected, "to_char({n}, '{pattern}')");
         }
-        for pattern in ["9.9.9", "S9S", "9PR9", "EEEE9", "9V9.9", "FM9EEEE", "RN9"] {
+        for pattern in ["9.9.9", "S9S", "9PR9", "EEEE9", "9V9.9", "FM9EEEE", "RN0", "BRN", "B9EEEE"] {
             assert_eq!(to_char_number(&Value::Integer(1), pattern).unwrap_err().sqlstate(), "42601", "{pattern}");
         }
     }

@@ -2942,14 +2942,15 @@ fn like(s: &str, pattern: &str, escape: Option<char>, ci: bool) -> Result<bool> 
         Any,
         One,
         Char(char),
+        /// Znak ucieczki na końcu wzorca: błąd dopiero wtedy, gdy dopasowanie do niego dojdzie i zostanie jeszcze tekst (jak w PostgreSQL).
+        Broken,
     }
     let fold = |c: char| if ci { lower(c) } else { c };
     let mut pat = Vec::with_capacity(pattern.len());
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
         pat.push(if Some(c) == escape {
-            let next = chars.next();
-            P::Char(fold(next.ok_or_else(|| sql_err("22025", "LIKE pattern must not end with escape character"))?))
+            chars.next().map_or(P::Broken, |next| P::Char(fold(next)))
         } else {
             match c {
                 '%' => P::Any,
@@ -2972,6 +2973,7 @@ fn like(s: &str, pattern: &str, escape: Option<char>, ci: bool) -> Result<bool> 
             (None, Some(_)) => return Ok(false), // tekst się skończył, a wzorzec chce więcej
             (Some(c), Some(P::Char(want))) => fold(c) == *want,
             (Some(_), Some(P::One)) => true,
+            (Some(_), Some(P::Broken)) => return Err(sql_err("22025", "LIKE pattern must not end with escape character")),
             _ => false,
         };
         if hit {
@@ -3003,7 +3005,9 @@ mod tests {
             assert_eq!(like(s, p, Some('\\'), false).unwrap(), want, "{s} LIKE {p}");
         }
         assert!(like("ŻÓŁW", "ż%w", None, true).unwrap());
-        assert!(like("abc", "a\\", Some('\\'), false).is_err());
+        for (s, p, want) in [("abc", "a\\", None), ("abc", "%\\", None), ("abc", "abc\\", Some(false)), ("abc", "x\\", Some(false)), ("", "%\\", Some(false))] {
+            assert_eq!(like(s, p, Some('\\'), false).ok(), want, "{s} LIKE {p}");
+        }
         // wrogi wzorzec nie może zawiesić bazy
         assert!(!like(&"a".repeat(3000), &("%a".repeat(50) + "b"), None, false).unwrap());
     }

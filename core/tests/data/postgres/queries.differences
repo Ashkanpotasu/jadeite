@@ -1,0 +1,13 @@
+# Świadome różnice wobec PostgreSQL: instrukcja<TAB>wynik w Jadeite. Każda z powodem.
+
+# Pierwiastek sześcienny z biblioteki systemu (w CI glibc) myli się o ostatni bit; u nas najbliższa dokładnemu wynikowi (jak w operators.differences).
+SELECT log(100), log(2.0, 64.0), ln(1), exp(0::numeric), cbrt(27)	2|6.0000000000000000|0|1.0000000000000000|3
+
+# Nieobsługiwane: extract(julian ...), daty inne niż ISO, słowa 'epoch'/'today' i lata przed naszą erą (site/docs/limitations.md).
+SELECT extract(second FROM time '10:20:30.5'), extract(milliseconds FROM time '10:20:30.5'), extract(julian FROM date '2000-01-01')	ERROR 22023
+SELECT 'epoch'::timestamp, 'today'::date = current_date, 'tomorrow'::date - 'yesterday'::date, now() = current_timestamp	ERROR 22007
+SELECT '20240105'::date, 'Jan 5, 2024'::date, '5 January 2024'::date, '2024/01/05'::date, '1/5/2024'::date	ERROR 22007
+SELECT date '0044-03-15 BC' < date '0001-01-01'	ERROR 22007
+
+# Agregat bez ORDER BY nie ma ustalonej kolejności: PostgreSQL sortuje wejście pod sąsiedni agregat z ORDER BY, my zostawiamy kolejność wierszy.
+SELECT json_agg(x), jsonb_agg(x ORDER BY x DESC), string_agg(x::text, '-' ORDER BY x), array_agg(x), jsonb_object_agg(x, x*2) FROM (VALUES (1),(2)) v(x)	[1, 2]|[2, 1]|1-2|{1,2}|{"1": 2, "2": 4}

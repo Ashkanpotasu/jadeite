@@ -10,7 +10,7 @@ use crate::pager::WriteView;
 
 use super::ast::Expr;
 use super::catalog::{self, CatalogCollations, Part, Table, View};
-use super::domain::{self, DomainMap};
+use super::domain;
 use super::enum_type::{self, EnumDef};
 use super::exec::Env;
 use super::expr::{Binder, Lookup, ScopeTable, Session};
@@ -177,7 +177,6 @@ pub fn renamed(w: &mut WriteView, env: Env, def: &EnumDef, old: &str, new: &str)
         views.extend(r.view(w, env, &v)?);
     }
     let mut domains = catalog::load_all_types(&mut *w)?.1;
-    let map: DomainMap = domains.iter().cloned().map(|d| (d.id, Arc::new(d))).collect();
     let mut changed_domains = Vec::new();
     for d in &mut domains {
         let before = d.clone();
@@ -191,9 +190,8 @@ pub fn renamed(w: &mut WriteView, env: Env, def: &EnumDef, old: &str, new: &str)
             *text = new;
             changed = true;
         }
-        let collation = domain::effective_collation(&map, d.id).2;
         for c in &mut d.checks {
-            let mut bind = |t: &str| domain::bind_check_expr(Some(&session), &before, collation.clone(), t, zone::Literals::Utc).map(drop);
+            let mut bind = |t: &str| domain::bind_check_expr(Some(&session), &before, t, zone::Literals::Utc).map(drop);
             if let Some(new) = r.text(&c.expr, &mut bind)? {
                 c.expr = new;
                 changed = true;

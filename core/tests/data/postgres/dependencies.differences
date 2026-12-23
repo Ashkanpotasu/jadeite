@@ -1,0 +1,4 @@
+# Świadome różnice wobec PostgreSQL: instrukcja<TAB>wynik w Jadeite. Każda z powodem.
+
+# PostgreSQL liczy też pięć domen, które sam ma w information_schema (sql_identifier, yes_or_no...); u nas ich nie ma.
+SELECT count(*) FROM information_schema.domains	1

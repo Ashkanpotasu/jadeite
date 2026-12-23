@@ -80,8 +80,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   directory now fails at once (`58030`) and creates no database file. Before, the database opened, commits succeeded, and nothing was archived; only an
   explicit `checkpoint()` reported it. Create the directory before connecting. In server mode the server still creates it.
 - **Error code:** writing to a view that is not automatically updatable gives `55000`, as in PostgreSQL, instead of `0A000`.
-- **Dependencies are checked more strictly, as in PostgreSQL:** dropping a function or type gives `2BP01` when the default value of a function parameter uses it, and dropping a sequence, or the table that owns it, when another column's or domain's default uses it. `CASCADE` drops that function, or only the default of the column or domain. `nextval` in an index gives `42P17`.
+- **Dependencies are checked more strictly, as in PostgreSQL:** dropping a function or type gives `2BP01` when the default value of a function parameter uses it, and dropping a sequence, or the table that owns it, when another column's or domain's default uses it. `CASCADE` drops that function, only the default of a column, but a whole domain with the columns that use it. `nextval` in an index gives `42P17`.
 - **Stricter domain rules and indexes:** `ALTER DOMAIN ... SET NOT NULL` and `ADD CHECK` also fail (`23502`, `23514`) when an index expression casts to the domain and an existing row no longer passes.
+- **Error codes:** `jsonb_build_object` with a `NULL` key gives `22023` instead of `22004`. `LIKE` with a lone escape character at the end of the pattern gives `22025` only when the match gets that far, so `'abc' LIKE 'abc\'` is false.
 - **JDBC metadata:** `getBestRowIdentifier` returns the primary key columns. `supportsSelectForUpdate`, `supportsStoredProcedures`, `supportsStoredFunctionsUsingCallSyntax`, `supportsMultipleResultSets` and `supportsSubqueriesInQuantifieds` now return `true`. An empty schema or table name means "no filter", as in pgjdbc.
 
 ### Fixed

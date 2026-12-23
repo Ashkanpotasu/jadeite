@@ -161,8 +161,6 @@ SELECT generate_subscripts(ARRAY[5,6], 1)
 SELECT ARRAY[1, 2.5, 3], ARRAY['a', NULL], ARRAY[]::int[], ARRAY[1::bigint, 2]
 SELECT ARRAY[]
 SELECT ARRAY[1, 'a']
-SELECT '[1,2,3]'::vector <-> '[1,2,4]', '[1,0]'::vector <=> '[0,1]', '[1,2]'::vector <#> '[3,4]', '[1,2]'::vector + '[1,1]'
-SELECT '[1,2]'::vector <-> '[1,2,3]'
 SELECT to_tsvector('english', 'The quick brown foxes jumped'), to_tsquery('english', 'fox & jump'), to_tsvector('english', 'The quick foxes') @@ plainto_tsquery('english', 'fox')
 SELECT ts_headline('english', 'The quick brown fox', to_tsquery('fox')), websearch_to_tsquery('english', '"quick fox" -lazy or dog')
 CREATE TABLE e (id int PRIMARY KEY, dept text, sal int, boss int)

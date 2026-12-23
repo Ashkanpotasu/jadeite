@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (23 grudnia 2026): wszystkie kroki 0.10.0 (`22a`–`22j`) zrobione, format 26, protokół 24; wersje w repozytorium `0.10.0-SNAPSHOT` (Java) i `0.10.0` (crate-y). Audyt całego programu też zrobiony (opis na końcu `docs/history.md`), dokumenty gotowe do wydania z datą 23 grudnia 2026 (gdy tag powstanie innego dnia, popraw ją w `CHANGELOG.md`,
-`RELEASING.md` i w tabeli wersji niżej). Czeka: `.expected` dla `queries`, `plpgsql`, `ddl`, `dependencies` i `format_numbers` z CI (do tego czasu zadanie `postgres` jest czerwone), potem porównanie i ewentualne poprawki. Następne: tag `v0.10.0` (właściciel), potem podbicie wersji do `0.11.0`.
+`RELEASING.md` i w tabeli wersji niżej). Następne: tag `v0.10.0` (właściciel), potem podbicie wersji do `0.11.0`.
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -1066,6 +1066,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Zależności w zapisanych tekstach (audyt 0.10.0)**: co używa typu, sortowania albo sekwencji, mówi `names::dependents`, a funkcji – `routine::dependents`; `DROP` i `CASCADE` korzystają tylko z nich. Opisy odwołują się do siebie nawzajem, więc **przed przeniesieniem albo zmianą nazwy
   przeczytaj wszystkie opisy, a dopiero potem zapisuj**. Każda implementacja `Lookup`, która wiąże zapisany tekst, musi mieć `swap_path`/`restore_path`, a kod czytający opis tabeli – ustawione mapy typów (`ENUM`, domeny). Zmiana, przez którą wyrażenie z indeksu może dać błąd dla istniejącego wiersza
   (funkcja, domena), musi zbudować ten indeks od nowa (`routine::rebuild_indexes_with`), bo usunięcie wiersza liczy wpis ponownie.
+- **`CASCADE` może zmienić tabelę, którą masz w ręku (audyt 0.10.0)**: `Dependent::Domain` usuwa całą domenę z jej kolumnami w każdej tabeli. Po `routine::drop_list` opis tabeli czytaj od nowa (`drop_owned_sequence`, `drop_tables`), a numer kolumny szukaj po nazwie.
+- **`VALUE` w `CHECK` domeny** ma sortowanie typu bazowego, jak w PostgreSQL; `COLLATE` domeny działa dopiero w domenach zbudowanych na niej.
 - **Rzutowanie na domenę nie jest stałą (audyt 0.10.0)**: jej `CHECK` może wołać funkcję użytkownika, a tej nie wolno liczyć przy wyborze klucza lub indeksu (`Cx.source` jest wtedy pożyczone).
 - **Panika w instrukcji (audyt 0.10.0)**: `Transaction::sql`/`run` ustawiają `failed` przed pracą i zdejmują dopiero po niej. Nowa droga wykonania SQL w transakcji musi robić to samo.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…

@@ -45,7 +45,7 @@ fn collation_moves_with_everything_that_uses_it() {
             (command, "ok"),
             ("SELECT id FROM k WHERE name = 'AB' AND n = 'AL'", "1"),
             ("SELECT count(*) FROM rows_of()", "1"),
-            ("INSERT INTO k VALUES (2, 'x', 'root', 'y')", "23514"),
+            ("INSERT INTO k VALUES (2, 'x', 'ROOT', 'y')", "23514"),
         ]);
         assert_eq!(run(&db, &format!("SELECT count(*) FROM k WHERE other = 'x' COLLATE {moved}.ci")), "1");
     }
@@ -111,7 +111,9 @@ fn sequence_used_elsewhere_is_not_lost() {
         ("CREATE TABLE d (n numbered, m int)", "ok"),
         ("DROP SEQUENCE sq", "2BP01"),
         ("DROP SEQUENCE sq CASCADE", "ok"),
-        ("INSERT INTO d (m) VALUES (1) RETURNING n, m", "NULL|1"),
+        // jak w PostgreSQL znika cała domena, a z nią kolumna
+        ("INSERT INTO d (m) VALUES (1) RETURNING n, m", "42703"),
+        ("INSERT INTO d VALUES (1) RETURNING m", "1"),
         // druga kolumna tej samej tabeli
         ("CREATE TABLE e (id serial, k int DEFAULT 3)", "ok"),
         ("ALTER TABLE e ALTER COLUMN k SET DEFAULT nextval('e_id_seq')", "ok"),
@@ -312,4 +314,51 @@ fn stricter_domain_used_by_an_index() {
     run("ALTER DOMAIN d SET NOT NULL");
     assert_eq!(code("INSERT INTO t VALUES (1, NULL)"), "23502");
     db.check_integrity().unwrap();
+}
+
+/// Sekwencja kolumny zabiera ze sobą domenę, która bierze z niej numery, a ta – kolumny tej samej albo innej usuwanej tabeli.
+#[test]
+fn domain_dropped_with_a_sequence_takes_columns_along() {
+    for drop in ["ALTER TABLE a DROP COLUMN id CASCADE", "ALTER TABLE a ADD COLUMN z int DEFAULT 5, DROP COLUMN id CASCADE", "DROP TABLE a CASCADE", "DROP TABLE a, b CASCADE", "DROP TABLE b, a CASCADE", "DROP SEQUENCE a_id_seq CASCADE"] {
+        let db = Db::memory().unwrap();
+        check(&db, &[
+            ("CREATE TABLE a (x int, id serial, y int)", "ok"),
+            ("CREATE DOMAIN num AS int DEFAULT nextval('a_id_seq')", "ok"),
+            ("ALTER TABLE a ADD COLUMN n num", "ok"),
+            ("ALTER TABLE a ADD COLUMN last text DEFAULT 'l'", "ok"),
+            ("CREATE INDEX ON a (n)", "ok"),
+            ("CREATE INDEX ON a (y, last)", "ok"),
+            ("CREATE TABLE b (n num UNIQUE, k int, s int GENERATED ALWAYS AS (n + 1) STORED)", "ok"),
+            ("INSERT INTO a (x, y) VALUES (1, 2), (3, 4)", "ok"),
+            ("INSERT INTO b (k) VALUES (7)", "ok"),
+            ("DROP TABLE a", "2BP01"),
+            (drop, "ok"),
+            ("CREATE TABLE other (x int)", "ok"),
+            ("INSERT INTO other SELECT * FROM generate_series(1, 500)", "ok"),
+        ]);
+        if drop.starts_with("ALTER") || drop.starts_with("DROP SEQ") {
+            check(&db, &[("SELECT x, y, last FROM a WHERE y = 2", "1|2|l"), ("SELECT n FROM a", "42703")]);
+        }
+        if !drop.contains("b") {
+            check(&db, &[("SELECT * FROM b", "7"), ("SELECT n FROM b", "42703")]);
+        }
+        db.check_integrity().unwrap_or_else(|e| panic!("{drop}: {e}"));
+    }
+}
+
+/// `COLLATE` domeny nie dotyczy jej własnego `CHECK`, dopiero domen zbudowanych na niej (jak w PostgreSQL).
+#[test]
+fn domain_check_compares_with_the_base_collation() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)", "ok"),
+        ("CREATE DOMAIN nick AS text COLLATE ci CHECK (VALUE <> 'ROOT')", "ok"),
+        ("CREATE DOMAIN nick2 AS nick CHECK (VALUE <> 'ADMIN')", "ok"),
+        ("CREATE TABLE t (a nick, b nick2)", "ok"),
+        ("INSERT INTO t (a) VALUES ('root')", "ok"),
+        ("INSERT INTO t (a) VALUES ('ROOT')", "23514"),
+        ("INSERT INTO t (b) VALUES ('admin')", "23514"),
+        ("ALTER DOMAIN nick ADD CHECK (VALUE <> 'GUEST')", "ok"),
+        ("INSERT INTO t (a) VALUES ('guest')", "ok"),
+    ]);
 }

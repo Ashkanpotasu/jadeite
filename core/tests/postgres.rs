@@ -102,6 +102,15 @@ fn apply_session(session: &Session, zone: &str, search_path: Option<&str>) {
 
 #[test]
 fn results_match_postgres() {
+    // w debug ramki są wielokrotnie większe, więc rekurencja z plików `.sql` nie mieści się na stosie wątku testu (2 MiB)
+    let stack = if cfg!(debug_assertions) { 16 << 20 } else { 2 << 20 };
+    let done = std::thread::Builder::new().stack_size(stack).spawn(compare_all).unwrap().join();
+    if let Err(panic) = done {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn compare_all() {
     let path = std::env::temp_dir().join(format!("jadeite-postgres-{}.jdt", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_file_name(format!("{}-wal", path.file_name().unwrap().to_string_lossy())));

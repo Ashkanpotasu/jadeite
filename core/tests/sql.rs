@@ -787,7 +787,7 @@ fn error_codes() {
         ("SELECT 1 FROM t WHERE id", "42804"), ("SELECT 2::bigint::bool", "42846"), ("SELECT 1::nope", "42704"),
         ("SELECT 1 / 0", "22012"), ("SELECT 1 % 0", "22012"), ("SELECT 1::float8 / 0", "22012"), ("SELECT 2147483647 + 1", "22003"),
         ("SELECT 9223372036854775807 + 1", "22003"), ("SELECT 300::smallint * 300::smallint", "22003"), ("SELECT -(-32768)::smallint", "22003"),
-        ("SELECT 1e300::float8 * 1e300", "22003"), ("SELECT 'a' LIKE 'a\\'", "22025"), ("SELECT 'a' LIKE 'a' ESCAPE 'xy'", "22019"),
+        ("SELECT 1e300::float8 * 1e300", "22003"), ("SELECT 'ab' LIKE 'a\\'", "22025"), ("SELECT 'a' LIKE 'a' ESCAPE 'xy'", "22019"),
         ("SELECT 1.5::float8 % 2", "42883"), ("SELECT 1.5 / 0", "22012"), ("SELECT 99999999999999999999::bigint", "22003"),
         ("SELECT id FROM t ORDER BY 2", "42P10"), ("SELECT id FROM t ORDER BY 'x'", "42601"), ("SELECT id AS a, n AS a FROM t ORDER BY a", "42702"),
         ("SELECT id FROM t LIMIT -1", "2201W"), ("SELECT id FROM t OFFSET -1", "2201X"), ("SELECT id FROM t LIMIT id", "42P10"),

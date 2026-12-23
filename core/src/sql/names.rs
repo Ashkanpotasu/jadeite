@@ -240,7 +240,7 @@ pub(super) fn dependents(w: &mut WriteView, kind: Kind, schema: &str, name: &str
         if let Some(text) = &d.default
             && wanted.is_in(w, &d.schema, text)?
         {
-            out.push(Dependent::DomainDefault { schema: d.schema.clone(), domain: d.name.clone() });
+            out.push(Dependent::Domain { schema: d.schema.clone(), domain: d.name.clone() });
         }
         for c in &d.checks {
             if wanted.is_in(w, &d.schema, &c.expr)? {

@@ -727,11 +727,10 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
         if let Some(def_sql) = &d.default {
             parser::parse_expr(def_sql).map_err(|_| Error::Corruption(format!("domain \"{}\" has invalid default expression", d.name)))?;
         }
-        if let Some(dm) = domain_map.as_deref() {
-            let (_, _, coll) = domain::effective_collation(dm, d.id);
+        if domain_map.is_some() {
             let lookup = catalog::CatalogCollations::with_schema(&mut pager, &d.schema);
             for chk in &d.checks {
-                domain::bind_check_expr(Some(&lookup), d, coll.clone(), &chk.expr, zone::Literals::Utc)
+                domain::bind_check_expr(Some(&lookup), d, &chk.expr, zone::Literals::Utc)
                     .map_err(|e| Error::Corruption(format!("domain \"{}\" check \"{}\" is invalid: {e}", d.name, chk.name)))?;
             }
         }

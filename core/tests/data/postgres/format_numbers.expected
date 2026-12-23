@@ -1,0 +1,48 @@
+format('%I %I %I %I', 'abc', 'select', 'Abc', 'a_1')	abc "select" "Abc" a_1
+format('%I %I %I', 'user', 'timestamp', 'name')	"user" "timestamp" name
+format('|%*s|%-*s|', 5, 'a', 5, 'b')	|    a|b    |
+format('|%*s|', -5, 'a')	|a    |
+format('|%*s|', NULL, 'a')	|a|
+format('|%*2$s|', 'a', 6)	ERROR 22023
+format('|%2$*1$s|', 6, 'a')	|     a|
+format('%3$s %s', 'a', 'b', 'c', 'd')	c d
+format('%2$s %s %1$s', 'a', 'b', 'c')	b c a
+format('%1$', 'a')	ERROR 22023
+format('%2$s', 'a')	ERROR 22023
+format('%-s|%-L|', 'a', 'b')	a|'b'|
+format('%5%|')	ERROR 22023
+format('%2147483648s', 'a')	ERROR 22003
+to_char(1, 'FM0.00') || '|' || to_char(0.5, 'FM9.99') || '|' || to_char(12, 'FM999.99') || '|' || to_char(12.1, 'FM990.00')	1.00|.5|12.|12.10
+to_char(-12.5, 'S999.99') || '|' || to_char(12.5, '999.99S') || '|' || to_char(-12.5, '999.99S') || '|' || to_char(-5, 'S0009')	 -12.50| 12.50+| 12.50-|-0005
+to_char(-12.5, '999.99MI') || '|' || to_char(12.5, 'MI999.99') || '|' || to_char(-12.5, 'FM999.99MI') || '|' || to_char(12, 'FM999MI')	 12.50-|  12.50|12.5-|12
+to_char(-12, '999PR') || '|' || to_char(12, '999PR') || '|' || to_char(-12, 'FM999PR')	 <12>|  12 |<12>
+to_char(-12, 'PL999') || '|' || to_char(12, 'PL999') || '|' || to_char(-12, 'SG999') || '|' || to_char(12, '999SG')	  -12|+  12|- 12| 12+
+to_char(1, '9th') || '|' || to_char(22, '99TH') || '|' || to_char(113, '999th') || '|' || to_char(-1, '9th') || '|' || to_char(1.5, '9.9th')	 1st| 22ND| 113th|-1| 1.5
+to_char(1234567.891, '9,999,999.99') || '|' || to_char(12, '9,999') || '|' || to_char(12, '0,000') || '|' || to_char(1234, 'FM9G999')	 1,234,567.89|    12| 0,012|1,234
+to_char(12.3, '99V9') || '|' || to_char(12.34, '99V999') || '|' || to_char(0.1, '9V9')	 123| 12340|  1
+to_char(12345, '9.99EEEE') || '|' || to_char(0.00012, '9.9EEEE') || '|' || to_char(-5, '9.99EEEE') || '|' || to_char(0, '9.9EEEE')	 1.23e+04| 1.2e-04|-5.00e+00| 0.0e+00
+to_char(1234.5::float8, '999') || '|' || to_char(-1234, '99') || '|' || to_char(123456, 'FM999')	 ###|-##|###
+to_char(0, '9') || '|' || to_char(0, '9.9') || '|' || to_char(0, 'FM9.9') || '|' || to_char(0.1, '0.9') || '|' || to_char(0, '999')	 0|  .0|0.| 0.1|   0
+to_char(485, 'RN') || '|' || to_char(485, 'FMRN') || '|' || to_char(0, 'RN') || '|' || to_char(4000, 'FMRN') || '|' || to_char(9, 'FMrn')	        CDLXXXV|CDLXXXV|###############|###############|ix
+to_char(5.5, 'FMRN') || '|' || to_char(12, 'B999') || '|' || to_char(0, 'B999') || '|' || to_char(0, 'B9.9')	VI|  12|   0|  .0
+to_char(1, '"a"9"b"') || '|' || to_char(12, '9 9') || '|' || to_char(12, '9\"9') || '|' || to_char(148, 'abc999')	a 1b| 1 2| 1"2|a 148
+to_char('NaN'::float8, '999.99') || '|' || to_char('Infinity'::float8, '999.99')	 NaN| ###.##
+to_char(1.23456789012345678::float8, '9.99999999999999999') || '|' || to_char(0.1::real, '9.999999999')	 1.23456789012346|  .10000
+to_char(123456789012::bigint, '999999999999') || '|' || to_char(1.005, '9.99') || '|' || to_char(-0.001, '9.99') || '|' || to_char(9.999, '9.99')	 123456789012| 1.01|  .00| #.##
+to_char(12, '')	
+to_char(12, 'FM') || '|'	|
+to_char(NULL::int, '999')	<NULL>
+to_char(12, '99.9.9')	ERROR 42601
+to_char(12, '99SS')	ERROR 42601
+to_char(12, '99S9')	 +12
+to_char(12, 'S99PR')	ERROR 42601
+to_char(12, 'MI99S')	ERROR 42601
+to_char(12, '9PR9')	ERROR 42601
+to_char(12, '99VV9')	 120
+to_char(12, '9.9V9')	ERROR 42601
+to_char(12, '9EEEE9')	ERROR 42601
+to_char(12, 'EEEE')	 1e+01
+to_char(12, 'RN9')	            XII
+to_char(12, '99PRMI')	1 2 
+to_char(12, '9.9EEEE,')	ERROR 42601
+to_char(12, 'B9.9EEEE')	ERROR 42601
