@@ -1,0 +1,251 @@
+gcd(12, 18)	6
+gcd(0, 0)	0
+gcd(-12, 18)	6
+gcd(1.50, 0.6)	0.30
+gcd(12, 18::bigint)	6
+lcm(4, 6)	12
+lcm(0, 6)	0
+lcm(1.5, 0.35)	10.50
+lcm(2147483647, 2147483646)	ERROR 22003
+gcd((-2147483648)::int, 0)	ERROR 22003
+div(7.5, 2)	3
+div(-7.5, 2)	-3
+div(7, 0)	ERROR 22012
+factorial(0)	1
+factorial(25)	15511210043330985984000000
+factorial(-1)	ERROR 22003
+scale(1.2300)	4
+min_scale(1.2300)	2
+min_scale(100)	0
+trim_scale(1.2300)	1.23
+trim_scale(1200)	1200
+to_hex(-1)	ffffffff
+to_hex(255::bigint)	ff
+to_hex((-1)::bigint)	ffffffffffffffff
+to_bin(10)	1010
+to_oct(-8)	37777777770
+sinh(1)	1.1752011936438014
+cosh(1)	1.5430806348152437
+tanh(0.5)	0.46211715726000974
+acosh(1)	0
+acosh(0.5)	ERROR 22003
+atanh(1)	Infinity
+atanh(2)	ERROR 22003
+cot(0.5)	1.830487721712452
+cot(0)	Infinity
+sind(30)	0.5
+sind(-150)	-0.5
+sind(720)	0
+cosd(60)	0.5
+cosd(90)	0
+cosd(120)	-0.5
+tand(45)	1
+tand(135)	-1
+tand(90)	Infinity
+cotd(45)	1
+cotd(0)	Infinity
+asind(0.5)	30
+asind(-1)	-90
+acosd(0.5)	60
+acosd(-0.5)	120
+atand(1)	45
+atan2d(1, 1)	45
+atan2d(-1, 0)	-90
+asind(2)	ERROR 22003
+sind('infinity')	ERROR 22003
+to_number('12,454.8-', '99G999D9S')	-12454.8
+to_number('-34,338,492', '99G999G999')	-34338492
+to_number('-34,338,492.654,878', '99G999G999D999G999')	-34338492.654878
+to_number('<564646.654564>', '999999.999999PR')	-564646.654564
+to_number('0.00001-', '9.999999S')	-0.00001
+to_number('5.01-', 'FM9.999999S')	-5.01
+to_number('5.01-', 'FM9.999999MI')	-5.01
+to_number('5 4 4 4 4 8 . 7 8', '9 9 9 9 9 9 . 9 9')	544448.78
+to_number('.01', 'FM9.99')	0.01
+to_number('.0', '99999999.99999999')	0.0
+to_number('0', '99.99')	0
+to_number('.-01', 'S99.99')	-0.01
+to_number('.01-', '99.99S')	-0.01
+to_number(' . 0 1-', ' 9 9 . 9 9 S')	-0.01
+to_number('34,50', '999,99')	3450
+to_number('123,000', '999G')	123
+to_number('123456', '999G999')	123456
+to_number('$1234.56', 'L9,999.99')	1234.56
+to_number('$1234.56', 'L99,999.99')	1234.56
+to_number('$1,234.56', 'L99,999.99')	1234.56
+to_number('1234.56', 'L99,999.99')	1234.56
+to_number('1,234.56', 'L99,999.99')	1234.56
+to_number('42nd', '99th')	42
+to_number('123456', '99999V99')	1234.560000000000000000
+to_number('1234', '9')	1
+to_number('abc', '999')	ERROR 22P02
+to_number('', '999')	ERROR 22P02
+to_number('12', '')	<NULL>
+to_number('1e5', '9EEEE')	ERROR 0A000
+to_number('CvIiI', 'rn')	108
+to_number('MMXX  ', 'RN')	2020
+to_number('  XIV  ', '  RN')	14
+to_number('viv', 'RN')	ERROR 22P02
+to_number('+12', '99')	12
+to_number('12.5', '99')	12
+translate('12345', '143', 'ax')	a2x5
+translate('zażółć', 'żół', 'zol')	zazolć
+translate('abc', '', 'x')	abc
+quote_ident('abc')	abc
+quote_ident('Abc d')	"Abc d"
+quote_ident('select')	"select"
+quote_ident('a"b')	"a""b"
+quote_literal('O''Reilly')	'O''Reilly'
+quote_literal(E'a\\b')	E'a\\\\b'
+quote_literal(42.5)	'42.5'
+quote_literal(NULL::text)	<NULL>
+quote_nullable(NULL::text)	NULL
+quote_nullable(true)	'true'
+unistr('d\0061t\+000061')	data
+unistr('d\u0061t\U00000061')	data
+unistr('\D83D\DE00')	😀
+unistr('a\\b')	a\\b
+unistr('\xyz')	ERROR 42601
+unistr('\D83D')	ERROR 42601
+normalize(E'\u0061\u0308bc', NFC) = E'\u00E4bc'	t
+normalize(E'\u00E4bc', NFD) = E'\u0061\u0308bc'	t
+normalize('ﬁ', NFKC)	fi
+length(normalize('ż', NFD))	2
+E'\u00C5' IS NORMALIZED	t
+E'\u00C5' IS NFD NORMALIZED	f
+E'\u0061\u030A' IS NOT NFC NORMALIZED	t
+is_normalized('a', 'abc')	ERROR 22023
+parse_ident('"SomeSchema".someTable')	{SomeSchema,sometable}
+parse_ident('Schemax.Tabley[]', false)	{schemax,tabley}
+parse_ident('foo.boo[]')	ERROR 22023
+parse_ident('foo.')	ERROR 22023
+parse_ident('')	ERROR 22023
+parse_ident('"abc')	ERROR 22023
+length('\x010203'::bytea)	3
+sha224('abc'::bytea)	\\x23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7
+sha256('abc'::bytea)	\\xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+sha384('abc'::bytea)	\\xcb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7
+sha512('abc'::bytea)	\\xddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f
+crc32('The quick brown fox jumps over the lazy dog.'::bytea)	1368401385
+crc32c('The quick brown fox jumps over the lazy dog.'::bytea)	419469235
+bit_count('\x1234567890'::bytea)	15
+get_byte('\x1234567890'::bytea, 4)	144
+get_byte('\x12'::bytea, 1)	ERROR 2202E
+set_byte('\x1234567890'::bytea, 4, 64)	\\x1234567840
+get_bit('\x1234567890'::bytea, 30)	1
+set_bit('\x1234567890'::bytea, 30, 0)	\\x1234563890
+set_bit('\x12'::bytea, 0, 2)	ERROR 22023
+btrim('\x1234567890'::bytea, '\x9012'::bytea)	\\x345678
+ltrim('\x1234567890'::bytea, '\x9012'::bytea)	\\x34567890
+rtrim('\x1234567890'::bytea, '\x9012'::bytea)	\\x12345678
+substring('\x1234567890'::bytea from 3 for 2)	\\x5678
+substring('\x1234567890'::bytea from -1 for 3)	\\x12
+substring('\x1234567890'::bytea from 2 for -1)	ERROR 22011
+substr('\x1234567890'::bytea, 4)	\\x7890
+position('\x5678'::bytea in '\x1234567890'::bytea)	3
+position(''::bytea in '\x12'::bytea)	1
+overlay('\x1234567890'::bytea placing '\x0203'::bytea from 2 for 3)	\\x12020390
+overlay('\x1234567890'::bytea placing '\x0203'::bytea from 0)	ERROR 22011
+reverse('\xabcd'::bytea)	\\xcdab
+convert_to('zażółć', 'UTF8')	\\x7a61c5bcc3b3c582c487
+convert_from('\x7a61c5bc'::bytea, 'UTF8')	zaż
+convert_from('\xff'::bytea, 'UTF8')	ERROR 22021
+'alphabet' ^@ 'alph'	t
+'alphabet' ^@ 'bet'	f
+NULL ^@ 'a'	<NULL>
+format('%s-%s', VARIADIC ARRAY['a', 'b'])	a-b
+format('%2$s', VARIADIC ARRAY[1, 2])	2
+format('x', VARIADIC NULL::text[])	x
+make_date(2013, 7, 15)	2013-07-15
+make_date(2013, 2, 30)	ERROR 22008
+make_date(0, 7, 15)	ERROR 22008
+make_date(2013, 13, 1)	ERROR 22008
+make_time(8, 15, 23.5)	08:15:23.5
+make_time(24, 0, 0)	24:00:00
+make_time(24, 0, 1)	ERROR 22008
+make_time(10, 55, 100.1)	ERROR 22008
+make_timestamp(2014, 12, 28, 6, 30, 45.887)	2014-12-28 06:30:45.887
+make_timestamptz(2013, 7, 15, 8, 15, 23.5)	2013-07-15 08:15:23.5+00
+make_timestamptz(2014, 12, 10, 0, 0, 0, 'Europe/Prague')	2014-12-09 23:00:00+00
+make_timestamptz(1973, 7, 15, 8, 15, 55.33, '+02:00')	1973-07-15 06:15:55.33+00
+make_timestamptz(1973, 7, 15, 8, 15, 55.33, '-2')	1973-07-15 10:15:55.33+00
+make_timestamptz(1973, 7, 15, 8, 15, 55.33, '2')	ERROR 22023
+make_timestamptz(1973, 7, 15, 8, 15, 55.33, '+16')	ERROR 22023
+make_timestamptz(2014, 12, 10, 10, 10, 10, 'NO/SUCH')	ERROR 22023
+make_timestamptz(year => 2013, month => 7, mday => 15, hour => 8, min => 15, sec => 23.5, timezone => 'UTC')	2013-07-15 08:15:23.5+00
+date_bin('15 minutes', timestamp '2020-02-11 15:44:17', timestamp '2001-01-01')	2020-02-11 15:30:00
+date_bin('15 minutes', timestamp '2020-02-11 15:44:17', timestamp '2001-01-01 00:02:30')	2020-02-11 15:32:30
+date_bin('1 day 1 hour', timestamptz '2020-02-11 15:44:17+00', timestamptz '2021-01-01 00:00+00')	2020-02-11 00:00:00+00
+date_bin('5 months', timestamp '2020-02-01', timestamp '2001-01-01')	ERROR 0A000
+date_bin('0 days', timestamp '2020-02-01', timestamp '2001-01-01')	ERROR 22008
+date_bin('-2 days', timestamp '2020-02-01', timestamp '2001-01-01')	ERROR 22008
+isfinite(date '2026-01-01')	t
+isfinite(interval '4 hours')	t
+isfinite(timestamp '2026-01-01 10:00')	t
+(date '2001-02-16', date '2001-12-21') OVERLAPS (date '2001-10-30', date '2002-10-30')	t
+(date '2001-02-16', interval '100 days') OVERLAPS (date '2001-10-30', date '2002-10-30')	f
+(date '2001-10-29', date '2001-10-30') OVERLAPS (date '2001-10-30', date '2001-10-31')	f
+(date '2001-10-30', date '2001-10-30') OVERLAPS (date '2001-10-30', date '2001-10-31')	t
+(time '10:00', time '12:00') OVERLAPS (time '11:00', interval '1 hour')	t
+(time '23:30', interval '1 hour') OVERLAPS (time '00:00', time '00:10')	f
+(date '2001-01-01', NULL) OVERLAPS (date '2001-01-01', date '2001-02-01')	<NULL>
+(date '2001-01-01', date '2001-03-01') OVERLAPS (date '2001-02-01', NULL)	t
+(date '2001-01-01', date '2001-01-02') OVERLAPS (date '2001-02-01', NULL)	<NULL>
+(1, 2, 3) OVERLAPS (1, 2)	ERROR 42601
+extract(julian from date '2020-08-11')	2459073
+extract(julian from timestamp '2020-08-11 12:00')	2459073.50000000000000000000
+date_part('julian', timestamp '2020-08-11 18:00')	2459073.75
+extract(julian from time '10:00')	ERROR 0A000
+uuid_extract_version('41db1265-8bc1-4ab3-992f-885799a4af1d')	4
+uuid_extract_timestamp('C232AB00-9414-11EC-B3C8-9F6BDECED846')	2022-02-22 19:22:22+00
+uuid_extract_timestamp('017F22E2-79B0-7CC3-98C4-DC0C0C07398F')	2022-02-22 19:22:22+00
+uuid_extract_timestamp('41db1265-8bc1-4ab3-992f-885799a4af1d')	<NULL>
+uuid_extract_version('00000000-0000-0000-0000-000000000000')	<NULL>
+pg_typeof(1)	integer
+pg_typeof('a')	unknown
+pg_typeof('a'::varchar(3))	character varying
+pg_typeof(ARRAY[1.5])	numeric[]
+pg_typeof(now())	timestamp with time zone
+pg_typeof(NULL::int[])	integer[]
+num_nulls(1, NULL, 'a', NULL)	2
+num_nonnulls(1, NULL, 'a', NULL)	2
+num_nulls(VARIADIC ARRAY[1, NULL])	1
+num_nulls(VARIADIC NULL::int[])	<NULL>
+num_nulls()	ERROR 42883
+pg_client_encoding()	UTF8
+date(timestamp '2026-01-02 10:00')	2026-01-02
+int4(2.5)	3
+int8('12')	12
+float8(1)	1
+text(12)	12
+bool('t')	t
+(SELECT bit_and(v) FROM (VALUES (12), (10), (NULL)) t(v))	8
+(SELECT bit_or(v) FROM (VALUES (12), (10)) t(v))	14
+(SELECT bit_xor(v) FROM (VALUES (12::smallint), (10::smallint)) t(v))	6
+(SELECT bit_and(v) FROM (VALUES (B'1100'), (B'1010')) t(v))	1000
+(SELECT bit_or(v) FROM (VALUES (1)) t(v) WHERE false)	<NULL>
+(SELECT any_value(v) FROM (VALUES (NULL), (7)) t(v))	7
+(SELECT corr(y, x) FROM (VALUES (1, 2), (2, 4), (4, 5)) t(y, x))	0.9285714285714286
+(SELECT corr(y, x) FROM (VALUES (1, 2), (1, 4)) t(y, x))	<NULL>
+(SELECT covar_pop(y, x) FROM (VALUES (1, 2), (2, 4), (4, 5)) t(y, x))	1.4444444444444444
+(SELECT covar_samp(y, x) FROM (VALUES (1, 2), (2, 4), (4, 5)) t(y, x))	2.1666666666666665
+(SELECT covar_samp(y, x) FROM (VALUES (1, 2)) t(y, x))	<NULL>
+(SELECT covar_pop(y, x) FROM (VALUES (1, 2)) t(y, x))	0
+(SELECT regr_avgx(y, x) FROM (VALUES (1, 2), (2, 4), (NULL, 5)) t(y, x))	3
+(SELECT regr_avgy(y, x) FROM (VALUES (1, 2), (2, 4), (NULL, 5)) t(y, x))	1.5
+(SELECT regr_count(y, x) FROM (VALUES (1, 2), (2, 4), (NULL, 5)) t(y, x))	2
+(SELECT regr_count(y, x) FROM (VALUES (1, 2)) t(y, x) WHERE false)	0
+(SELECT regr_intercept(y, x) FROM (VALUES (1, 2), (2, 4), (4, 5)) t(y, x))	-1.0714285714285718
+(SELECT regr_r2(y, x) FROM (VALUES (1, 2), (2, 4), (4, 5)) t(y, x))	0.8622448979591838
+(SELECT regr_r2(y, x) FROM (VALUES (1, 2), (1, 4)) t(y, x))	1
+(SELECT regr_slope(y, x) FROM (VALUES (1, 2), (2, 4), (4, 5)) t(y, x))	0.9285714285714286
+(SELECT regr_slope(y, x) FROM (VALUES (1, 0.1), (2, 0.1), (3, 0.1)) t(y, x))	<NULL>
+(SELECT regr_sxx(y, x) FROM (VALUES (1, 2), (2, 4), (4, 5)) t(y, x))	4.666666666666666
+(SELECT regr_sxy(y, x) FROM (VALUES (1, 2), (2, 4), (4, 5)) t(y, x))	4.333333333333333
+(SELECT regr_syy(y, x) FROM (VALUES (1, 2), (2, 4), (4, 5)) t(y, x))	4.666666666666666
+(SELECT string_agg(v, '|') FROM string_to_table('a,b,,c', ',') v)	a|b||c
+(SELECT string_agg(coalesce(v, '?'), '|') FROM string_to_table('a,b,,c', ',', '') v)	a|b|?|c
+(SELECT string_agg(v, '|') FROM string_to_table('abc', NULL) v)	a|b|c
+(SELECT string_to_table FROM string_to_table('x', ','))	x
+pg_advisory_unlock(123456)	f
+pg_try_advisory_lock(1, 2)	t

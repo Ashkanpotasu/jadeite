@@ -890,7 +890,7 @@ fn zone_of(name: &str) -> Result<Zone> {
         return Zone::find(name);
     };
     let at = |i: usize| parts.get(i).copied().unwrap_or(0);
-    if at(0) > 18 || at(1) > 59 || at(2) > 59 || at(0) == 18 && at(1) + at(2) > 0 {
+    if at(0) > 15 || at(1) > 59 || at(2) > 59 {
         return Err(sql_err("22023", format!("numeric time zone \"{name}\" out of range")));
     }
     let seconds = at(0) * 3600 + at(1) * 60 + at(2);
