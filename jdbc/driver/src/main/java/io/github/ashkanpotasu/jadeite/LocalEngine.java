@@ -126,7 +126,7 @@ final class LocalEngine implements Engine {
     }
 
     @Override
-    public boolean ping(long conn) {
+    public boolean ping(long conn, int timeout) {
         return true; // baza wbudowana: otwarte połączenie zawsze działa
     }
 }

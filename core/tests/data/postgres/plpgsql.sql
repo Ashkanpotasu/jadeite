@@ -1,0 +1,76 @@
+-- mode: statements
+-- Sonda funkcji, PL/pgSQL i wyzwalaczy (uzupełnia routines.sql i triggers.sql) (audyt 0.10.0, grudzień 2026).
+-- Jedna instrukcja na linię; CI `postgres` liczy `.expected` na świeżej bazie `jd_probe`.
+
+CREATE TABLE log (n serial PRIMARY KEY, m text)
+CREATE FUNCTION f1(a int, b int DEFAULT 5) RETURNS int LANGUAGE plpgsql AS $$ DECLARE r int := 0; i int; BEGIN FOR i IN REVERSE 5..1 BY 2 LOOP r := r * 10 + i; END LOOP; <<outer>> WHILE true LOOP a := a + 1; CONTINUE outer WHEN a < 3; EXIT outer; END LOOP; RETURN r + a + b; END $$
+SELECT f1(1), f1(1, 1), f1(b => 2, a => 10)
+CREATE FUNCTION f2(x int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN CASE x WHEN 1, 2 THEN RETURN 'low'; WHEN 3 THEN RETURN 'three'; END CASE; END $$
+SELECT f2(1), f2(3)
+SELECT f2(9)
+CREATE FUNCTION f3(x int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE st text; msg text; BEGIN BEGIN PERFORM 1 / x; RETURN 'ok'; EXCEPTION WHEN division_by_zero THEN GET STACKED DIAGNOSTICS st = RETURNED_SQLSTATE, msg = MESSAGE_TEXT; RETURN st || ':' || msg || ':' || SQLSTATE || ':' || SQLERRM; END; END $$
+SELECT f3(1), f3(0)
+CREATE FUNCTION f4() RETURNS int LANGUAGE plpgsql AS $$ DECLARE n int; BEGIN INSERT INTO log(m) VALUES ('keep'); BEGIN INSERT INTO log(m) VALUES ('lost'); RAISE EXCEPTION 'boom %', 5 USING ERRCODE = 'P0099', DETAIL = 'd', HINT = 'h'; EXCEPTION WHEN SQLSTATE 'P0099' THEN NULL; WHEN OTHERS THEN RAISE; END; GET DIAGNOSTICS n = ROW_COUNT; SELECT count(*) INTO n FROM log; RETURN n; END $$
+SELECT f4()
+SELECT m FROM log
+CREATE FUNCTION f5() RETURNS SETOF int LANGUAGE plpgsql AS $$ DECLARE c CURSOR (k int) FOR SELECT g FROM generate_series(1, k) g; v int; BEGIN OPEN c(4); LOOP FETCH c INTO v; EXIT WHEN NOT FOUND; IF v % 2 = 0 THEN RETURN NEXT v; END IF; END LOOP; CLOSE c; RETURN QUERY SELECT 100; RETURN QUERY EXECUTE 'SELECT $1 + 1' USING 200; END $$
+SELECT * FROM f5()
+CREATE FUNCTION f6(OUT a int, OUT b text) LANGUAGE plpgsql AS $$ BEGIN a := 1; b := 'x'; END $$
+SELECT * FROM f6()
+CREATE FUNCTION f7(VARIADIC xs int[]) RETURNS int LANGUAGE plpgsql AS $$ DECLARE s int := 0; x int; BEGIN FOREACH x IN ARRAY xs LOOP s := s + x; END LOOP; RETURN s; END $$
+SELECT f7(1,2,3), f7(VARIADIC ARRAY[4,5])
+CREATE FUNCTION f8(t text) RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE n bigint; BEGIN EXECUTE format('SELECT count(*) FROM %I WHERE n > $1', t) INTO n USING 0; RETURN n; END $$
+SELECT f8('log')
+CREATE FUNCTION f9() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; out text := ''; BEGIN FOR r IN SELECT g AS a, g * 2 AS b FROM generate_series(1, 3) g LOOP out := out || r.a || '-' || r.b || ';'; END LOOP; IF NOT FOUND THEN out := 'none'; END IF; RETURN out; END $$
+SELECT f9()
+CREATE FUNCTION f10() RETURNS int LANGUAGE plpgsql AS $$ DECLARE x int; BEGIN SELECT n INTO STRICT x FROM log WHERE n = -1; RETURN x; EXCEPTION WHEN no_data_found THEN RETURN -1; END $$
+SELECT f10()
+CREATE FUNCTION f11() RETURNS int LANGUAGE plpgsql AS $$ DECLARE a int := 1; BEGIN DECLARE a int := 2; BEGIN a := a + 1; END; RETURN a; END $$
+SELECT f11()
+CREATE FUNCTION f12() RETURNS int LANGUAGE plpgsql AS $$ DECLARE c CONSTANT int := 1; BEGIN c := 2; RETURN c; END $$
+CREATE FUNCTION f13() RETURNS int LANGUAGE plpgsql AS $$ DECLARE c int NOT NULL := 1; BEGIN c := NULL; RETURN c; END $$
+SELECT f13()
+CREATE FUNCTION f14(a int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF a > 1 THEN RETURN 1; END IF; END $$
+SELECT f14(0)
+CREATE FUNCTION f15() RETURNS int LANGUAGE plpgsql AS $$ BEGIN ASSERT 1 = 2, 'bad'; RETURN 1; END $$
+SELECT f15()
+CREATE FUNCTION fact(n int) RETURNS numeric LANGUAGE plpgsql AS $$ BEGIN IF n <= 1 THEN RETURN 1; END IF; RETURN n * fact(n - 1); END $$
+SELECT fact(20)
+CREATE PROCEDURE pr(INOUT x int, y int) LANGUAGE plpgsql AS $$ BEGIN x := x + y; END $$
+CALL pr(1, 2)
+CREATE TABLE t (id int PRIMARY KEY, v int, upd int DEFAULT 0)
+CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log(m) VALUES (TG_OP || TG_WHEN || TG_LEVEL || TG_TABLE_NAME || coalesce(OLD.v::text, '-') || coalesce(NEW.v::text, '-')); IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; NEW.upd := NEW.upd + 1; RETURN NEW; END $$
+CREATE TRIGGER t1 BEFORE INSERT OR UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION tg()
+INSERT INTO t VALUES (1, 10), (2, 20) RETURNING *
+UPDATE t SET v = v + 1 WHERE id = 1 RETURNING *
+DELETE FROM t WHERE id = 2
+SELECT m FROM log ORDER BY n
+CREATE FUNCTION skip() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$
+CREATE TRIGGER t2 BEFORE UPDATE ON t FOR EACH ROW WHEN (NEW.v > 100) EXECUTE FUNCTION skip()
+UPDATE t SET v = 500
+UPDATE t SET v = 50
+CREATE FUNCTION sq(x int) RETURNS int LANGUAGE sql AS 'SELECT x * x'
+SELECT sq(g) FROM generate_series(1,3) g
+SELECT sum(sq(v)) FROM t
+CREATE FUNCTION addlog(x text) RETURNS int LANGUAGE sql AS 'INSERT INTO log(m) VALUES (x) RETURNING n'
+DO $$ DECLARE i int; BEGIN FOR i IN 1..3 LOOP INSERT INTO log(m) VALUES ('do' || i); END LOOP; END $$
+SELECT count(*) FROM log WHERE m LIKE 'do%'
+CREATE PROCEDURE pc() LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log(m) VALUES ('c1'); COMMIT; INSERT INTO log(m) VALUES ('c2'); ROLLBACK; INSERT INTO log(m) VALUES ('c3'); END $$
+CALL pc()
+SELECT m FROM log WHERE m LIKE 'c%' ORDER BY n
+CREATE FUNCTION retrow() RETURNS SETOF t LANGUAGE sql AS 'SELECT * FROM t'
+SELECT * FROM retrow()
+CREATE FUNCTION rt() RETURNS TABLE (a int, b text) LANGUAGE plpgsql AS $$ BEGIN FOR a, b IN SELECT g, 'x' || g FROM generate_series(1,2) g LOOP RETURN NEXT; END LOOP; END $$
+SELECT * FROM rt() ORDER BY a DESC
+DROP FUNCTION tg()
+DROP FUNCTION tg() CASCADE
+UPDATE t SET v = 1 RETURNING upd
+CREATE FUNCTION bad() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 'abc'; END $$
+SELECT bad()
+CREATE FUNCTION amb(n int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(n) FROM log); END $$
+SELECT amb(1)
+SELECT nofunc(1)
+SELECT f1('x')
+SELECT f1()
+CREATE FUNCTION strictf(a int) RETURNS int LANGUAGE sql STRICT AS 'SELECT 1'
+SELECT strictf(NULL)

@@ -99,7 +99,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             + " END::smallint AS \"DEFERRABILITY\""
             + " FROM information_schema.referential_constraints rc"
             + " JOIN information_schema.key_column_usage fk ON fk.constraint_name = rc.constraint_name"
-            + "  AND fk.constraint_schema = rc.constraint_schema"
+            + "  AND fk.constraint_schema = rc.constraint_schema AND fk.table_name = rc.table_name"
             + " JOIN information_schema.table_constraints tc ON tc.constraint_name = fk.constraint_name"
             + "  AND tc.constraint_schema = fk.constraint_schema AND tc.table_schema = fk.table_schema"
             + "  AND tc.table_name = fk.table_name"
@@ -124,18 +124,18 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             sql = new StringBuilder(base);
         }
 
-        /** Warunek ze wzorcem JDBC ({@code %}, {@code _}, ucieczka {@code \}); NULL = bez warunku. */
+        /** Warunek ze wzorcem JDBC ({@code %}, {@code _}, ucieczka {@code \}); NULL i pusty napis = bez warunku, jak w pgjdbc. */
         Query like(String column, String pattern) {
-            if (pattern != null) {
+            if (pattern != null && !pattern.isEmpty()) {
                 sql.append(" AND ").append(column).append(" LIKE ? ESCAPE '\\'");
                 params.add(pattern);
             }
             return this;
         }
 
-        /** Dokładna nazwa; NULL = bez warunku. */
+        /** Dokładna nazwa; NULL i pusty napis = bez warunku, jak w pgjdbc. */
         Query eq(String column, String value) {
-            if (value != null) {
+            if (value != null && !value.isEmpty()) {
                 sql.append(" AND ").append(column).append(" = ?");
                 params.add(value);
             }
@@ -282,6 +282,10 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
         List<String> rows = new ArrayList<>();
         List<String> values = new ArrayList<>();
         for (Engine.Index ix : connection.engine().indexes(connection.handle())) {
+            // od razu tylko szukana tabela: narzędzia pytają o każdą po kolei, a lista obejmuje całą bazę
+            if (differs(schema, ix.schema()) || differs(table, ix.table())) {
+                continue;
+            }
             for (int i = 0; i < ix.parts().size(); i++) {
                 rows.add("(?, ?, ?, ?, ?, ?, ?, ?)");
                 values.addAll(Arrays.asList(ix.schema(), ix.table(), ix.unique() ? "f" : "t", ix.name(), Integer.toString(i + 1),
@@ -302,7 +306,34 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
         if (unique) {
             q.and("NOT v.nu::boolean");
         }
-        return q.eq("v.s", schema).eq("v.t", table).run("4, 6, 8");
+        return q.run("4, 6, 8");
+    }
+
+    /** Czy obiekt o nazwie {@code name} odpada przez warunek {@code wanted} (NULL i pusty napis = bez warunku). */
+    private static boolean differs(String wanted, String name) {
+        return wanted != null && !wanted.isEmpty() && !wanted.equals(name);
+    }
+
+    /** Kolumny klucza głównego, jak w pgjdbc; bez klucza głównego pusty wynik. */
+    @Override
+    public ResultSet getBestRowIdentifier(String catalog, String schema, String table, int scope, boolean nullable)
+            throws SQLException {
+        Query q = new Query("SELECT " + scope + "::smallint AS \"SCOPE\", c.column_name AS \"COLUMN_NAME\","
+                + " " + jdbcType("c.udt_name", "c.data_type") + " AS \"DATA_TYPE\", COALESCE(c.domain_name, c.udt_name) AS \"TYPE_NAME\","
+                + " " + columnSize("c.udt_name", "c.character_maximum_length", "c.numeric_precision") + " AS \"COLUMN_SIZE\","
+                + " NULL::integer AS \"BUFFER_LENGTH\","
+                + " (" + decimalDigits("c.udt_name", "c.numeric_scale", "c.datetime_precision") + ")::smallint AS \"DECIMAL_DIGITS\","
+                + " " + bestRowNotPseudo + "::smallint AS \"PSEUDO_COLUMN\""
+                + " FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage k"
+                + " ON k.constraint_name = tc.constraint_name AND k.constraint_schema = tc.constraint_schema"
+                + " AND k.table_schema = tc.table_schema AND k.table_name = tc.table_name"
+                + " JOIN information_schema.columns c ON c.table_schema = k.table_schema AND c.table_name = k.table_name"
+                + " AND c.column_name = k.column_name"
+                + " WHERE tc.constraint_type = 'PRIMARY KEY'");
+        if (!catalogMatches(catalog)) {
+            q.and("false");
+        }
+        return q.eq("k.table_schema", schema).eq("k.table_name", table).run("k.table_schema, k.table_name, k.ordinal_position");
     }
 
     @Override
@@ -534,13 +565,6 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
     @Override
     public ResultSet getTablePrivileges(String catalog, String schemaPattern, String tableNamePattern) throws SQLException {
         return empty("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "GRANTOR", "GRANTEE", "PRIVILEGE", "IS_GRANTABLE");
-    }
-
-    @Override
-    public ResultSet getBestRowIdentifier(String catalog, String schema, String table, int scope, boolean nullable)
-            throws SQLException {
-        return empty("SCOPE", "COLUMN_NAME", "DATA_TYPE", "TYPE_NAME", "COLUMN_SIZE", "BUFFER_LENGTH", "DECIMAL_DIGITS",
-                "PSEUDO_COLUMN");
     }
 
     @Override
@@ -915,7 +939,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean supportsMultipleResultSets() {
-        return false;
+        return true;
     }
 
     @Override
@@ -1040,12 +1064,12 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean supportsSelectForUpdate() {
-        return false;
+        return true;
     }
 
     @Override
     public boolean supportsStoredProcedures() {
-        return false;
+        return true;
     }
 
     @Override
@@ -1065,7 +1089,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean supportsSubqueriesInQuantifieds() {
-        return false;
+        return true;
     }
 
     @Override
@@ -1360,7 +1384,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean supportsStoredFunctionsUsingCallSyntax() {
-        return false;
+        return true;
     }
 
     @Override

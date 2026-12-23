@@ -67,7 +67,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `ALTER TABLE` / `VIEW` / `MATERIALIZED VIEW` / `SEQUENCE` / `FUNCTION` / `PROCEDURE` / `ROUTINE` / `COLLATION ... SET SCHEMA new_schema` with collision checks and dependency/view updates.
   - `SET [LOCAL] search_path`, `SHOW search_path`, `RESET search_path`, `SET SCHEMA 'x'`, `current_schema()`, and `current_schemas(include_implicit)` (returning `NULL` for `NULL`). Plan, `describe`, and PL/pgSQL caches are isolated per `search_path`.
   - Qualified `schema.object` names across tables, views, materialized views, indexes, sequences, functions, procedures, triggers (`TG_TABLE_SCHEMA`), collations, foreign keys, `REINDEX SCHEMA`, and `information_schema`. View and materialized view definitions pin resolved schemas at creation time; table and view namespaces shadow each other according to `search_path`.
-  - Stored expressions (`CHECK`, `DEFAULT`, generated columns, indexes, trigger `WHEN`, domains, function parameter defaults) do not depend on the session's `search_path`: names are resolved when the object is created, and follow later renames and `SET SCHEMA`. Moving an overloaded function that something uses gives `0A000`.
+  - Stored expressions (`CHECK`, `DEFAULT`, generated columns, indexes, trigger `WHEN`, domains, function parameter defaults) do not depend on the session's `search_path`: names are resolved when the object is created, and follow later renames and `SET SCHEMA`. Moving a function gives `0A000` when that would change which variant an existing object calls.
   - Row-level locks are keyed by `(table_id, key)` so identically named tables with the same primary keys in different schemas do not block each other.
   - **JDBC, Flyway & Liquibase:** `Connection.setSchema`/`getSchema`, schema-qualified `DatabaseMetaData` (`getIndexInfo` carries `TABLE_SCHEM` over protocol 23, `getPrimaryKeys`/`getImportedKeys`/`getExportedKeys`/`getCrossReference`, `getProcedures`/`getProcedureColumns`/`getFunctionColumns`), `supportsSchemasInProcedureCalls()` and `supportsSchemasInIndexDefinitions()` now return `true`, and multi-schema support in the Flyway and Liquibase plugins.
 
@@ -79,6 +79,10 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **Missing WAL archive directory:** opening a database file with `walArchive` (Rust: `Options::wal_archive`) set to a path that does not exist or is not a
   directory now fails at once (`58030`) and creates no database file. Before, the database opened, commits succeeded, and nothing was archived; only an
   explicit `checkpoint()` reported it. Create the directory before connecting. In server mode the server still creates it.
+- **Error code:** writing to a view that is not automatically updatable gives `55000`, as in PostgreSQL, instead of `0A000`.
+- **Dependencies are checked more strictly, as in PostgreSQL:** dropping a function or type gives `2BP01` when the default value of a function parameter uses it, and dropping a sequence, or the table that owns it, when another column's or domain's default uses it. `CASCADE` drops that function, or only the default of the column or domain. `nextval` in an index gives `42P17`.
+- **Stricter domain rules and indexes:** `ALTER DOMAIN ... SET NOT NULL` and `ADD CHECK` also fail (`23502`, `23514`) when an index expression casts to the domain and an existing row no longer passes.
+- **JDBC metadata:** `getBestRowIdentifier` returns the primary key columns. `supportsSelectForUpdate`, `supportsStoredProcedures`, `supportsStoredFunctionsUsingCallSyntax`, `supportsMultipleResultSets` and `supportsSubqueriesInQuantifieds` now return `true`. An empty schema or table name means "no filter", as in pgjdbc.
 
 ### Fixed
 
@@ -86,6 +90,17 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - `PreparedStatement.executeBatch` with generated keys returned only the keys of the last row; `getGeneratedKeys` now has the keys of the whole batch. Among others, `saveAll` in Micronaut Data failed because of this.
 - With several threads writing in the default `sync=full` mode, a commit could return a moment before its changes were visible, so the next query on the same connection could miss them. Two readers could also briefly see two commits in a different order. Durability was not affected. Found by the new deterministic concurrency tests.
 - A damaged WAL file or archive segment with valid checksums and an absurd page number could make the database file grow to petabytes (as a sparse file) while opening or restoring. Such pages are now rejected or ignored, and transaction numbers and header counters out of range are reported as corruption.
+- **Found by a full audit of the software before this release:**
+  - `to_char` of numbers now matches PostgreSQL for all patterns (`S`, `SG`, `PL`, `MI`, `PR`, `TH`, `V`, `EEEE`, `RN`, `B`, group separators and text between digits), and `format()` handles widths and argument positions the same way.
+  - Renaming a table to a name that a view uses for something else could break that view.
+  - An error inside the engine (`XX000`) in the middle of a statement left a JDBC transaction that could still be committed with half of the statement done. The transaction is now aborted and can only be rolled back.
+  - A label before a PL/pgSQL block or loop can have the name of a keyword (`<<outer>>`).
+  - Moving, renaming or dropping collations, schemas, domains and functions that index expressions, domains or parameter defaults use could make a table, or the whole database, impossible to open (features new in 0.10.0).
+  - **JDBC:** `getImportedKeys`, `getExportedKeys` and `getCrossReference` mixed the columns of two foreign keys with the same name in different tables. `getIndexInfo` failed in databases with enums or domains.
+  - **JDBC:** `isValid(timeout)` and `setNetworkTimeout` had no effect in server mode, so a silent server could block a connection pool forever.
+  - **JDBC:** `findColumn` prefers the exact name when columns differ only in case (`a` and `A`). Generated key columns are quoted, so names such as `user` or `userId` work. `setObject` accepts `NaN` and infinities given as text or for another numeric type, and `getInt` of a text such as `1e999999999` fails at once instead of using all memory.
+  - **JDBC:** a `PreparedStatement` batch works with several statements in one text. Intervals inside arrays have the same signs as in PostgreSQL (`-1 days +02:00:00`), and an array of enum values keeps its lower bounds when written back.
+  - **Server:** a temporary error while accepting a connection (such as too many open files) no longer stops the server from accepting new ones, and the start-up message shows the real address.
 
 ## [0.9.0] – 2026-12-21
 

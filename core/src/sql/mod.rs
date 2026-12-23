@@ -210,7 +210,7 @@ pub enum IndexPart {
 }
 
 /// Indeksy wszystkich tabel: najpierw klucz główny, potem indeksy w kolejności z opisu tabeli. Bez tabel tymczasowych innych sesji.
-pub(crate) fn indexes(p: &mut dyn PageRead, settings: &Settings) -> Result<Vec<IndexInfo>> {
+fn indexes(p: &mut dyn PageRead, settings: &Settings) -> Result<Vec<IndexInfo>> {
     let mut out = Vec::new();
     for t in catalog::load_all(p)?.into_iter().filter(|t| temp::visible(&t.schema, settings.search_path())) {
         let column = |i: &usize| match t.columns.get(*i) {
@@ -504,6 +504,14 @@ impl Shared {
             _ => Err(sql_err("25006", "cannot change data in a read-only transaction")),
         };
         rows.map_err(|e| e.with_char_position(sql))
+    }
+
+    /// Indeksy widoczne dla sesji. Wyrażenia w opisach tabel mogą używać typów użytkownika, więc najpierw są wczytywane typy.
+    pub fn indexes<P: PageRead>(&self, p: &mut P, private: bool, settings: &Settings) -> Result<Vec<IndexInfo>> {
+        routine::enter();
+        let (enums, domains) = self.objects.type_maps(p, private)?;
+        let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
+        indexes(p, settings)
     }
 
     /// Typy parametrów i kolumny wyniku bez wykonania instrukcji. `private`: transakcja zmieniła schemat.

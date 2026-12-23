@@ -794,10 +794,7 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
                 }
                 DataType::Time(_) => call(S::ToCharMoment, vec![e, pattern], TEXT),
                 DataType::Interval(..) => stable_call(S::ToCharMoment, vec![e, pattern], TEXT),
-                t if t.is_int() || t == DataType::Numeric(None) || matches!(t, DataType::Numeric(_)) || t == DOUBLE || t == DataType::Real => {
-                    let e = if matches!(t, DataType::Numeric(_)) { e } else { Bound::Cast { expr: Box::new(e), to: NUMERIC, explicit: false } };
-                    call(S::ToCharNumber, vec![e, pattern], TEXT)
-                }
+                t if t.is_int() || matches!(t, DataType::Numeric(_) | DataType::Double | DataType::Real) => call(S::ToCharNumber, vec![e, pattern], TEXT),
                 _ => return None,
             }
         }

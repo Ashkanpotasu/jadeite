@@ -97,34 +97,30 @@ final class Wire {
             return new Interval(months, days, 0, formatInterval(months, days, 0));
         }
 
+        /** Jedna część jak w PostgreSQL: {@code -1 days}, a dodatnia po ujemnej ma plus. Zwraca, czy ostatnia zapisana jest ujemna. */
+        private static boolean part(StringBuilder sb, int value, String unit, boolean afterNegative) {
+            if (value == 0) {
+                return afterNegative;
+            }
+            sb.append(sb.isEmpty() ? "" : " ").append(afterNegative && value > 0 ? "+" : "").append(value).append(' ').append(unit).append(value == 1 ? "" : "s");
+            return value < 0;
+        }
+
         private static String formatInterval(int months, int days, long micros) {
             StringBuilder sb = new StringBuilder();
-            int years = months / 12;
-            int mons = months % 12;
-            if (years != 0) {
-                sb.append(years).append(Math.abs(years) == 1 ? " year" : " years");
-            }
-            if (mons != 0) {
-                if (!sb.isEmpty()) sb.append(' ');
-                sb.append(mons).append(Math.abs(mons) == 1 ? " mon" : " mons");
-            }
-            if (days != 0) {
-                if (!sb.isEmpty()) sb.append(' ');
-                sb.append(days).append(Math.abs(days) == 1 ? " day" : " days");
-            }
+            boolean negative = part(sb, months / 12, "year", false);
+            negative = part(sb, months % 12, "mon", negative);
+            negative = part(sb, days, "day", negative);
             if (micros != 0 || sb.isEmpty()) {
-                if (!sb.isEmpty()) sb.append(' ');
-                boolean neg = micros < 0;
-                long abs = neg ? (micros == Long.MIN_VALUE ? Long.MAX_VALUE : -micros) : micros;
-                long totalSec = abs / 1_000_000L;
-                long remUs = abs % 1_000_000L;
-                long h = totalSec / 3600;
-                long m = (totalSec % 3600) / 60;
-                long s = totalSec % 60;
-                if (neg) sb.append('-');
-                sb.append(String.format("%02d:%02d:%02d", h, m, s));
-                if (remUs != 0) {
-                    sb.append('.').append(String.format("%06d", remUs).replaceAll("0+$", ""));
+                if (!sb.isEmpty()) {
+                    sb.append(' ');
+                }
+                sb.append(micros < 0 ? "-" : negative ? "+" : "");
+                long seconds = Math.abs(micros / 1_000_000L);
+                long rest = Math.abs(micros % 1_000_000L);
+                sb.append(String.format("%02d:%02d:%02d", seconds / 3600, seconds % 3600 / 60, seconds % 60));
+                if (rest != 0) {
+                    sb.append('.').append(String.format("%06d", rest).replaceAll("0+$", ""));
                 }
             }
             return sb.toString();

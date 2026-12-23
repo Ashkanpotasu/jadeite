@@ -219,12 +219,38 @@ final class RemoteEngine implements Engine {
     }
 
     @Override
-    public boolean ping(long conn) {
+    public synchronized boolean ping(long conn, int timeout) {
         try {
-            request(new Wire.Writer().u8(PING).u64(conn));
+            int usual = networkTimeout();
+            boolean shorter = timeout > 0 && (usual == 0 || timeout < usual);
+            if (shorter) {
+                setNetworkTimeout(timeout);
+            }
+            request(new Wire.Writer().u8(PING).u64(conn)); // po przekroczeniu czasu zrywa połączenie, więc nie ma czego przywracać
+            if (shorter) {
+                setNetworkTimeout(usual);
+            }
             return true;
         } catch (SQLException e) {
             return false;
+        }
+    }
+
+    @Override
+    public void setNetworkTimeout(int milliseconds) throws SQLException {
+        try {
+            socket.setSoTimeout(milliseconds);
+        } catch (IOException e) {
+            throw new SQLNonTransientConnectionException("the connection to the Jadeite server failed: " + e, "08006", e);
+        }
+    }
+
+    @Override
+    public int networkTimeout() throws SQLException {
+        try {
+            return socket.getSoTimeout();
+        } catch (IOException e) {
+            throw new SQLNonTransientConnectionException("the connection to the Jadeite server failed: " + e, "08006", e);
         }
     }
 

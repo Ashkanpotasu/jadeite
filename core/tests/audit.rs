@@ -1,0 +1,315 @@
+//! Błędy znalezione w audycie całego programu przed 0.10.0 (grudzień 2026), po jednym teście na rodzaj. Wartości zgodne
+//! z PostgreSQL sprawdzają pliki z `data/postgres/`, a tu są zależności między obiektami, kody błędów i odczyt opisów.
+
+use jadeite::{Db, Error, Value};
+
+/// Wynik instrukcji: wiersze (`a|b;c|d`), dla zmian bez wierszy `ok`, a dla błędu jego kod i treść.
+fn run(db: &Db, sql: &str) -> String {
+    let fail = |e: Error| format!("{} {e}", e.sqlstate());
+    let is_query = ["SELECT", "WITH"].iter().any(|k| sql.starts_with(k)) || sql.contains("RETURNING");
+    if !is_query {
+        return db.execute(sql, &[]).map_or_else(fail, |_| "ok".into());
+    }
+    let show = |v: &Value| if v.is_null() { "NULL".to_string() } else { v.to_string() };
+    let rows: jadeite::Result<Vec<String>> = db
+        .query(sql, &[])
+        .and_then(|rows| rows.map(|r| r.map(|r| r.values().iter().map(show).collect::<Vec<_>>().join("|"))).collect());
+    rows.map_or_else(fail, |r| r.join(";"))
+}
+
+/// `oczekiwany` równy pięciu znakom kodu porównuje tylko kod błędu.
+fn check(db: &Db, cases: &[(&str, &str)]) {
+    for (sql, want) in cases {
+        let got = run(db, sql);
+        let is_code = want.len() == 5 && want.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()) && want.starts_with(['0', '2', '4', '5']);
+        assert!(if is_code { got.starts_with(want) } else { got == *want }, "{sql}\n  got:  {got}\n  want: {want}");
+    }
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn collation_moves_with_everything_that_uses_it() {
+    let setup = [
+        ("CREATE SCHEMA s1", "ok"),
+        ("CREATE COLLATION s1.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)", "ok"),
+        ("CREATE DOMAIN nick AS text COLLATE s1.ci CHECK (VALUE <> 'ROOT')", "ok"),
+        ("CREATE TABLE k (id int PRIMARY KEY, name text COLLATE s1.ci, n nick, other text)", "ok"),
+        ("CREATE INDEX ki ON k (lower(other COLLATE s1.ci), other COLLATE s1.ci)", "ok"),
+        ("CREATE FUNCTION rows_of() RETURNS SETOF k LANGUAGE sql AS 'SELECT * FROM k'", "ok"),
+        ("INSERT INTO k VALUES (1, 'Ab', 'Al', 'X')", "ok"),
+    ];
+    for (command, moved) in [("ALTER COLLATION s1.ci SET SCHEMA public", "public"), ("ALTER SCHEMA s1 RENAME TO s2", "s2")] {
+        let db = Db::memory().unwrap();
+        check(&db, &setup);
+        check(&db, &[
+            (command, "ok"),
+            ("SELECT id FROM k WHERE name = 'AB' AND n = 'AL'", "1"),
+            ("SELECT count(*) FROM rows_of()", "1"),
+            ("INSERT INTO k VALUES (2, 'x', 'root', 'y')", "23514"),
+        ]);
+        assert_eq!(run(&db, &format!("SELECT count(*) FROM k WHERE other = 'x' COLLATE {moved}.ci")), "1");
+    }
+}
+
+#[test]
+fn dropped_collation_takes_domains_with_it() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)", "ok"),
+        ("CREATE DOMAIN nick AS text COLLATE ci", "ok"),
+        ("DROP COLLATION ci", "2BP01"),
+        // domena, która używa sortowania tylko w warunku, traci sam warunek
+        ("CREATE DOMAIN checked AS text CHECK (VALUE <> 'x' COLLATE ci)", "ok"),
+        ("CREATE TABLE p (id int PRIMARY KEY, n nick UNIQUE, c checked)", "ok"),
+        ("INSERT INTO p VALUES (1, 'al', 'a')", "ok"),
+        ("INSERT INTO p VALUES (2, 'bo', 'X')", "23514"),
+        ("DROP COLLATION ci CASCADE", "ok"),
+        ("SELECT * FROM p", "1|a"),
+        ("INSERT INTO p VALUES (2, 'X')", "ok"),
+        ("SELECT domain_name FROM information_schema.domains", "checked"),
+    ]);
+}
+
+#[test]
+fn dropped_type_and_function_take_default_arguments_with_them() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE TYPE mood AS ENUM ('a', 'b')", "ok"),
+        ("CREATE FUNCTION shown(t text DEFAULT ('a'::mood)::text) RETURNS text LANGUAGE sql AS 'SELECT t'", "ok"),
+        ("CREATE DOMAIN d AS text CHECK (VALUE <> ('b'::mood)::text)", "ok"),
+        ("CREATE TABLE q (id int, v d, w mood)", "ok"),
+        ("INSERT INTO q VALUES (1, 'zz', 'a')", "ok"),
+        ("DROP TYPE mood", "2BP01"),
+        ("DROP TYPE mood CASCADE", "ok"),
+        ("SELECT * FROM q", "1|zz"),
+        ("SELECT shown()", "42883"),
+        ("CREATE FUNCTION one() RETURNS int LANGUAGE sql AS 'SELECT 1'", "ok"),
+        ("CREATE FUNCTION same(x int DEFAULT one()) RETURNS int LANGUAGE sql AS 'SELECT x'", "ok"),
+        ("DROP FUNCTION one()", "2BP01"),
+        ("DROP FUNCTION one() CASCADE", "ok"),
+        ("SELECT same(1)", "42883"),
+    ]);
+}
+
+#[test]
+fn sequence_used_elsewhere_is_not_lost() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE TABLE a (id serial PRIMARY KEY, x int)", "ok"),
+        // nazwa sekwencji w zwykłym napisie to jeszcze nie sekwencja
+        ("CREATE TABLE b (id int DEFAULT nextval('a_id_seq'), t text DEFAULT 'a_id_seq')", "ok"),
+        ("DROP TABLE a", "2BP01"),
+        ("ALTER TABLE a DROP COLUMN id", "2BP01"),
+        ("INSERT INTO b DEFAULT VALUES RETURNING id, t", "1|a_id_seq"),
+        ("DROP TABLE a CASCADE", "ok"),
+        ("INSERT INTO b DEFAULT VALUES RETURNING id, t", "NULL|a_id_seq"),
+        ("CREATE SEQUENCE sq", "ok"),
+        ("CREATE TABLE c (t text DEFAULT 'sq')", "ok"),
+        ("DROP SEQUENCE sq", "ok"),
+        ("CREATE SEQUENCE sq", "ok"),
+        ("CREATE DOMAIN numbered AS int DEFAULT nextval('sq')", "ok"),
+        ("CREATE TABLE d (n numbered, m int)", "ok"),
+        ("DROP SEQUENCE sq", "2BP01"),
+        ("DROP SEQUENCE sq CASCADE", "ok"),
+        ("INSERT INTO d (m) VALUES (1) RETURNING n, m", "NULL|1"),
+        // druga kolumna tej samej tabeli
+        ("CREATE TABLE e (id serial, k int DEFAULT 3)", "ok"),
+        ("ALTER TABLE e ALTER COLUMN k SET DEFAULT nextval('e_id_seq')", "ok"),
+        ("ALTER TABLE e DROP COLUMN id CASCADE", "ok"),
+        ("INSERT INTO e DEFAULT VALUES RETURNING k", "NULL"),
+        // obie tabele znikają razem, więc nikt nie zostaje bez sekwencji
+        ("CREATE TABLE g (id serial)", "ok"),
+        ("CREATE TABLE h (id int DEFAULT nextval('g_id_seq'))", "ok"),
+        ("DROP TABLE g, h", "ok"),
+    ]);
+}
+
+#[test]
+fn renamed_schema_keeps_functions_that_return_its_rows() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE SCHEMA s1", "ok"),
+        ("CREATE TABLE s1.t (id int)", "ok"),
+        ("INSERT INTO s1.t VALUES (5)", "ok"),
+        ("CREATE FUNCTION s1.all_rows() RETURNS SETOF s1.t LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 7; END $$", "ok"),
+        ("CREATE FUNCTION outside() RETURNS SETOF s1.t LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 8; END $$", "ok"),
+        ("ALTER SCHEMA s1 RENAME TO s2", "ok"),
+        ("SELECT id FROM s2.all_rows()", "7"),
+        ("SELECT id FROM outside()", "8"),
+    ]);
+}
+
+#[test]
+fn renamed_table_may_take_a_name_used_in_a_view() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE TABLE t (id int, u int)", "ok"),
+        ("INSERT INTO t VALUES (1, 2)", "ok"),
+        ("CREATE VIEW v AS WITH x AS (SELECT id FROM t) SELECT x.id, t.u FROM x JOIN t ON t.id = x.id", "ok"),
+        ("ALTER TABLE t RENAME TO x", "ok"), // tak nazywa się już zapytanie z WITH
+        ("SELECT * FROM v", "1|2"),
+        ("ALTER TABLE x RENAME TO u", "ok"), // a tak kolumna
+        ("SELECT * FROM v", "1|2"),
+        ("SELECT count(*) FROM information_schema.views", "1"),
+    ]);
+}
+
+#[test]
+fn descriptions_with_user_types_are_readable() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE TYPE mood AS ENUM ('sad', 'ok')", "ok"),
+        ("CREATE DOMAIN pos AS int CHECK (VALUE > 0)", "ok"),
+        ("CREATE TABLE t (id int PRIMARY KEY, m mood DEFAULT 'ok', p pos)", "ok"),
+        ("CREATE INDEX happy ON t ((p::pos)) WHERE m = 'ok'::mood", "ok"),
+    ]);
+    // zadziała też w wątku, który nie widział jeszcze żadnego typu użytkownika
+    let names = std::thread::scope(|s| s.spawn(|| db.indexes().unwrap().into_iter().map(|i| i.name).collect::<Vec<_>>()).join().unwrap());
+    assert_eq!(names, ["t_pkey", "happy"]);
+    assert_eq!(db.read().indexes().unwrap().len(), 2);
+    assert_eq!(db.begin().unwrap().indexes().unwrap().len(), 2);
+}
+
+#[test]
+fn new_overload_does_not_take_over_a_domain_argument() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE DOMAIN pos AS int CHECK (VALUE > 0)", "ok"),
+        ("CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 2'", "ok"),
+        ("CREATE TABLE t (a pos, g int GENERATED ALWAYS AS (f(a)) STORED)", "ok"),
+        ("CREATE FUNCTION f(x bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT x - 7'", "ok"),
+        ("INSERT INTO t (a) VALUES (4)", "ok"),
+        ("SELECT a, g, f(a), f(4::bigint) FROM t", "4|8|8|-3"),
+    ]);
+}
+
+#[test]
+fn domain_with_a_user_function_works_as_a_search_key() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE FUNCTION small(x int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT x < 100'", "ok"),
+        ("CREATE DOMAIN tiny AS int CHECK (small(VALUE))", "ok"),
+        ("CREATE TABLE t (id int PRIMARY KEY, b text)", "ok"),
+        ("INSERT INTO t VALUES (1, 'x'), (2, 'y')", "ok"),
+        ("SELECT b FROM t WHERE id = 2::tiny", "y"),
+        ("SELECT b FROM t WHERE id = 200::tiny", "23514"),
+        ("UPDATE t SET b = 'z' WHERE id = 1::tiny", "ok"),
+        ("SELECT b FROM t WHERE id IN (1::tiny, 5)", "z"),
+    ]);
+}
+
+#[test]
+fn codes_of_refused_statements() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE SEQUENCE sq", "ok"),
+        ("CREATE TABLE t (id int PRIMARY KEY, a int)", "ok"),
+        ("CREATE INDEX ON t ((nextval('sq')))", "42P17"),
+        ("CREATE TABLE g (id int, n bigint GENERATED ALWAYS AS (nextval('sq')) STORED)", "42P17"),
+        // HikariCP zamyka połączenie po 0A000, a zapis do takiego widoku to zwykły błąd aplikacji
+        ("CREATE VIEW v AS SELECT a, count(*) AS n FROM t GROUP BY a", "ok"),
+        ("INSERT INTO v VALUES (1, 2)", "55000"),
+        ("UPDATE v SET a = 1", "55000"),
+        ("DELETE FROM v", "55000"),
+    ]);
+}
+
+#[test]
+fn labels_named_like_keywords() {
+    let db = Db::memory().unwrap();
+    let body = "DECLARE i int := 0; BEGIN <<outer>> LOOP <<inner>> LOOP i := i + 1; CONTINUE outer WHEN i < 5; EXIT outer; END LOOP inner; END LOOP outer; RETURN i; END";
+    assert_eq!(run(&db, &format!("CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ {body} $$")), "ok");
+    assert_eq!(run(&db, "SELECT f()"), "5");
+}
+
+#[test]
+fn numbers_and_names_in_text_functions() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("SELECT to_char(1, 'FM0.00'), to_char(-12.5, 'S999.99'), to_char(12, 'FM999.99')", "1.00| -12.50|12."),
+        ("SELECT format('%I %I %L', 'abc', 'a b', 'it''s')", "abc \"a b\" 'it''s'"),
+        ("SELECT format('%2$s %s %1$s|%*s|%-5s|', 'a', 'b', 4, 'c')", "22P02"),
+        ("SELECT format('|%5s|%-5s|%*s|', 'a', 'b', 4, 'c')", "|    a|b    |   c|"),
+    ]);
+}
+
+/// `CHECK` domeny szuka funkcji w schemacie domeny, także gdy domeny używa indeks tabeli z innego schematu (przy czytaniu tabeli z pliku).
+#[test]
+fn index_with_a_domain_from_another_schema() {
+    let db = Db::memory().unwrap();
+    let s = db.session();
+    for sql in [
+        "CREATE SCHEMA s1",
+        "CREATE SCHEMA s2",
+        "CREATE DOMAIN s2.pos AS int CHECK (VALUE > 0)",
+        "CREATE FUNCTION s2.f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 2'",
+        "CREATE TABLE s1.u (id int PRIMARY KEY, a int)",
+        "CREATE INDEX ui ON s1.u ((a::s2.pos))",
+        "ALTER DOMAIN s2.pos ADD CHECK (s2.f(VALUE) < 1000)",
+        "INSERT INTO s1.u VALUES (1, 2)",
+        "ALTER SCHEMA s2 RENAME TO s3",
+        "INSERT INTO s1.u VALUES (2, 3)",
+        "ALTER SCHEMA s1 RENAME TO s4",
+    ] {
+        s.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(s.query("SELECT count(*) FROM s4.u WHERE a::s3.pos = 3", &[]).unwrap().next().unwrap().unwrap()[0], Value::BigInt(1));
+    assert_eq!(s.execute("INSERT INTO s4.u VALUES (3, 600)", &[]).unwrap_err().sqlstate(), "23514");
+    db.check_integrity().unwrap();
+}
+
+/// Przeniesienie funkcji do schematu, w którym jest inny wariant o tej nazwie, nie może popsuć zapisanych wywołań.
+#[test]
+fn function_moved_next_to_another_variant() {
+    let db = Db::memory().unwrap();
+    let s = db.session();
+    let run = |sql: &str| s.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let code = |sql: &str| s.execute(sql, &[]).unwrap_err().sqlstate().to_string();
+    run("CREATE SCHEMA s2");
+    run("CREATE FUNCTION s2.f(x bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT x - 7'");
+    run("CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 2'");
+    run("CREATE TABLE u (id int, a int DEFAULT f(3), CHECK (f(NULL) > 0))");
+    assert_eq!(code("ALTER FUNCTION f(int) SET SCHEMA s2"), "0A000"); // `f(NULL)` byłoby niejednoznaczne
+    run("INSERT INTO u VALUES (1)");
+    run("ALTER TABLE u DROP CONSTRAINT u_check");
+    run("ALTER FUNCTION f(int) SET SCHEMA s2");
+    run("INSERT INTO u VALUES (2)");
+    // `s2.g(smallint)` przejąłby wywołanie `s2.g(1::smallint)`
+    run("CREATE FUNCTION s2.g(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'");
+    run("CREATE VIEW v AS SELECT s2.g(1::smallint) AS n");
+    run("CREATE FUNCTION g(x smallint) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 2'");
+    assert_eq!(code("ALTER FUNCTION g(smallint) SET SCHEMA s2"), "0A000");
+    // wyzwalacz zostaje przy swojej funkcji, gdy przenosi się inny wariant o tej nazwie
+    run("CREATE FUNCTION h() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := 99; RETURN NEW; END $$");
+    run("CREATE FUNCTION h(x int) RETURNS int LANGUAGE sql AS 'SELECT x'");
+    run("CREATE TRIGGER tg BEFORE INSERT ON u FOR EACH ROW EXECUTE FUNCTION h()");
+    run("ALTER FUNCTION h(int) SET SCHEMA s2");
+    run("INSERT INTO u VALUES (3)");
+    let rows: Vec<String> = s.query("SELECT a FROM u ORDER BY id", &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect();
+    assert_eq!(rows, ["6", "6", "99"]);
+    db.check_integrity().unwrap();
+}
+
+/// Zaostrzenie domeny nie może zostawić wiersza, dla którego nie da się policzyć wpisu indeksu (nie dałoby się go nawet usunąć).
+#[test]
+fn stricter_domain_used_by_an_index() {
+    let db = Db::memory().unwrap();
+    let s = db.session();
+    let run = |sql: &str| s.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let code = |sql: &str| s.execute(sql, &[]).unwrap_err().sqlstate().to_string();
+    run("CREATE FUNCTION small(x int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT x < 100'");
+    run("CREATE DOMAIN d AS int CHECK (small(VALUE))");
+    run("CREATE TABLE t (id int PRIMARY KEY, a int)");
+    run("CREATE INDEX ti ON t ((a::d))");
+    run("INSERT INTO t VALUES (1, NULL), (2, 50)");
+    assert_eq!(code("ALTER DOMAIN d SET NOT NULL"), "23502");
+    assert_eq!(code("ALTER DOMAIN d ADD NOT NULL"), "23502");
+    assert_eq!(code("ALTER DOMAIN d ADD CHECK (VALUE < 10)"), "23514");
+    assert_eq!(code("CREATE OR REPLACE FUNCTION small(x int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT x < 5'"), "23514");
+    run("DELETE FROM t WHERE a = 50");
+    run("ALTER DOMAIN d ADD CHECK (VALUE < 10)");
+    run("DELETE FROM t");
+    run("ALTER DOMAIN d SET NOT NULL");
+    assert_eq!(code("INSERT INTO t VALUES (1, NULL)"), "23502");
+    db.check_integrity().unwrap();
+}

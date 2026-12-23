@@ -528,16 +528,19 @@ impl<'a> In<'a> {
                     let mut total = 1usize;
                     for _ in 0..ndims {
                         let len = self.u32()?;
-                        let _lower = i32::from_le_bytes(self.array()?);
+                        let lower = i32::from_le_bytes(self.array()?);
                         if len == 0 {
                             return Err(protocol("zero-length array dimension"));
                         }
-                        let len_i32 = i32::try_from(len).map_err(|_| protocol("array dimension overflow"))?;
+                        let d = Dimension { len, lower };
+                        if d.upper() > i64::from(i32::MAX) {
+                            return Err(protocol("array subscript out of range"));
+                        }
                         total = total.checked_mul(len as usize).ok_or_else(|| protocol("array size overflow"))?;
                         if total > MAX_ITEMS {
                             return Err(protocol("too many array elements"));
                         }
-                        dims.push(len_i32);
+                        dims.push(d);
                     }
                     let total = if ndims == 0 { 0 } else { total };
                     if total > self.buf.len() {

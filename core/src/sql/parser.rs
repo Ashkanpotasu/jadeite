@@ -44,6 +44,16 @@ const RESERVED: &[&str] = &[
     "user", "using", "variadic", "verbose", "when", "where", "window", "with",
 ];
 
+/// Słowa kluczowe, które mogą być nazwą kolumny, ale PostgreSQL i tak bierze je w cudzysłów (`quote_ident`, `format('%I')`).
+const QUOTED_WORDS: &[&str] = &[
+    "between", "bigint", "bit", "boolean", "char", "character", "coalesce", "dec", "decimal", "exists", "extract", "float", "greatest",
+    "grouping", "inout", "int", "integer", "interval", "json", "json_array", "json_arrayagg", "json_exists", "json_object",
+    "json_objectagg", "json_query", "json_scalar", "json_serialize", "json_table", "json_value", "least", "merge_action", "national",
+    "nchar", "none", "normalize", "nullif", "numeric", "out", "overlay", "position", "precision", "real", "row", "setof", "smallint",
+    "substring", "time", "timestamp", "treat", "trim", "values", "varchar", "xmlattributes", "xmlconcat", "xmlelement", "xmlexists",
+    "xmlforest", "xmlnamespaces", "xmlparse", "xmlpi", "xmlroot", "xmlserialize", "xmltable",
+];
+
 /// Słowa, które nie mogą być aliasem bez `AS`, choć nie są zastrzeżone.
 const NOT_BARE_ALIAS: &[&str] = &[
     "between", "day", "filter", "hour", "minute", "month", "over", "precision", "second", "set", "varying",
@@ -698,6 +708,11 @@ pub fn quote_ident(name: &str) -> String {
         && !name.starts_with(|c: char| c.is_ascii_digit())
         && !RESERVED.contains(&name);
     if simple { name.to_string() } else { format!("\"{}\"", name.replace('"', "\"\"")) }
+}
+
+/// Nazwa w cudzysłowie wtedy, gdy daje go PostgreSQL w `format('%I', ...)`.
+pub fn quote_ident_strict(name: &str) -> String {
+    if QUOTED_WORDS.contains(&name) { format!("\"{name}\"") } else { quote_ident(name) }
 }
 
 /// Zmienia w tekście wyrażenia nazwę kolumny (`table` = nazwę tabeli przed kropką).

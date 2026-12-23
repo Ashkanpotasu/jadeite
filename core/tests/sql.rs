@@ -5415,7 +5415,7 @@ fn writing_through_views_like_postgres() {
             "update" => format!("UPDATE {view} SET id = 1"),
             _ => format!("DELETE FROM {view}"),
         };
-        fails(&statement, "0A000", &format!("cannot {message} view \"{view}\""), Some(detail));
+        fails(&statement, "55000", &format!("cannot {message} view \"{view}\""), Some(detail));
     }
     // podpowiedzi jak w PostgreSQL
     let hint = |sql: &str| sql_error(db.execute(sql, &[])).hint;
@@ -5437,7 +5437,7 @@ fn writing_through_views_like_postgres() {
     assert_eq!(show(&db, "SELECT * FROM v2"), "30|24");
     fails("INSERT INTO d2 VALUES (1)", "42P01", "relation \"d2\" does not exist", None);
     run("CREATE VIEW d2 AS SELECT b FROM d");
-    fails("INSERT INTO d2 VALUES (1)", "0A000", "cannot insert into view \"d\"", Some("Views containing DISTINCT are not automatically updatable."));
+    fails("INSERT INTO d2 VALUES (1)", "55000", "cannot insert into view \"d\"", Some("Views containing DISTINCT are not automatically updatable."));
 
     // information_schema
     assert_eq!(
@@ -5677,7 +5677,7 @@ fn materialized_views_like_postgres() {
     // przez widok na widoku zmaterializowanym też nie
     run(&db, "CREATE VIEW over_m AS SELECT g, total FROM m");
     let e = sql_error(db.execute("UPDATE over_m SET total = 1", &[]));
-    assert_eq!((e.code, e.detail.as_deref()), ("0A000", Some("Views that do not select from a single table or view are not automatically updatable.")));
+    assert_eq!((e.code, e.detail.as_deref()), ("55000", Some("Views that do not select from a single table or view are not automatically updatable.")));
 
     // zależności jak w PostgreSQL
     let e = sql_error(db.execute("DROP TABLE t", &[]));
@@ -9561,7 +9561,7 @@ fn set_returning_functions_in_select() {
         ("UPDATE s SET a = generate_series(1, 3)", "0A000"),
         ("DELETE FROM s WHERE a = generate_series(1, 3)", "0A000"),
         ("DELETE FROM s WHERE a = 1 RETURNING generate_series(1, 3)", "0A000"),
-        ("INSERT INTO v VALUES (1)", "0A000"),
+        ("INSERT INTO v VALUES (1)", "55000"),
         ("CREATE TABLE x (a INT DEFAULT generate_series(1, 2))", "0A000"),
         ("CREATE TABLE x (a INT CHECK (a = generate_series(1, 2)))", "0A000"),
         ("CREATE INDEX ON s ((generate_series(1, a)))", "0A000"),

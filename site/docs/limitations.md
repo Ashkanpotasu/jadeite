@@ -15,7 +15,14 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
     - Statements: `COPY`, `LOCK TABLE`, `PREPARE`, `DECLARE CURSOR`, `LISTEN` / `NOTIFY`, `ANALYZE` (the planner does not need it).
     - `EXPLAIN` options other than `ANALYZE`, `COSTS`, `TIMING`, `SUMMARY` and `FORMAT TEXT` (no `BUFFERS`, `VERBOSE` or JSON output). `EXPLAIN ANALYZE` counts the time of triggers and foreign keys in the data-changing node, and does not
       show the join between the target and the `FROM` / `USING` source as a separate node.
-    - Functions: `sha256`, `bit_and`, advisory locks, `json_value` and `json_table`. `currval` and `lastval` (0.10.0) need a session (a JDBC connection, or `Db::session()` in Rust), and
+    - Functions:
+        - Numbers: `gcd`, `lcm`, `div`, `factorial`, `scale`, `to_hex`, `to_number`, `random(min, max)`, `bit_and`, `corr` and the other two-argument statistics.
+        - Text: `translate`, `quote_ident`, `quote_literal` (use `format('%I %L', ...)`), `unistr`, `normalize`, `casefold`, `parse_ident`, `length(bytea)`, `sha256`, `crc32`, the operator `^@` (`starts_with` works), and `format(..., VARIADIC ...)`.
+        - Dates: `make_date`, `make_timestamp`, `date_bin`, `clock_timestamp`, `isfinite`, `OVERLAPS`, `extract(julian ...)`.
+        - JSON: `row_to_json`, `array_to_json` (use `to_json`), `json_object`, `jsonb_to_recordset`, `IS JSON`, `json_value` and `json_table`.
+        - Other: `pg_typeof`, `num_nulls`, `any_value`, `pg_sleep` and advisory locks.
+    - Smaller syntax: `BETWEEN SYMMETRIC`, `TABLE name`, `UPDATE ... SET (a, b) = (SELECT ...)`, `RETURNING old.*` / `new.*`, integers such as `0x1F` and `0b101`, and a negative scale in `numeric(p, s)`.
+    - `currval` and `lastval` (0.10.0) need a session (a JDBC connection, or `Db::session()` in Rust), and
       `currval` a constant name; after `ALTER SEQUENCE` or `TRUNCATE ... RESTART IDENTITY` they are undefined (`55000`) until the next `nextval`.
 - **No roles or privileges:** no `CREATE ROLE`, `GRANT` or row-level security. Access is controlled by the file, its password and the server password.
 - **No `pg_catalog`:** `pg_class` and similar tables do not exist; use `information_schema` or JDBC metadata.
@@ -43,7 +50,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   `COMMIT` and `ROLLBACK` work only in a `DO` block or procedure started outside a transaction, and not inside a block with `EXCEPTION` (`2D000`).
   A built-in function cannot be overloaded or replaced. Recursion depth scales with the thread stack (in Java, `-Xss`) and raises `54001` before overflowing. As in PostgreSQL, dropping a table does not
   drop the functions that read it. A new variant that would change which function an existing view, default, constraint, index or trigger calls is rejected (`0A000`).
-  `ALTER FUNCTION ... SET SCHEMA` is rejected (`0A000`) when the function is overloaded and something uses it (0.10.0).
+  `ALTER FUNCTION ... SET SCHEMA` is rejected (`0A000`) when it would change which variant an existing object calls (0.10.0).
+- **Domains in index expressions** (0.10.0): `ALTER DOMAIN ... SET NOT NULL` or `ADD CHECK` (also `NOT VALID`) fails when an index casts to the domain and an existing row does not pass. PostgreSQL accepts it and keeps the old index entries.
 - **Generated columns** (0.10.0): replacing a function with `CREATE OR REPLACE FUNCTION` does not recompute stored values (as in PostgreSQL); use `ALTER COLUMN ... SET EXPRESSION` to recompute them. Changing the type of a generated column
   computes its values again from the expression, while PostgreSQL casts the stored ones.
 - **Comments** (0.10.0): there is no `obj_description` or `col_description`, so read comments through JDBC `DatabaseMetaData` (`REMARKS`). It covers tables, views, columns, functions, procedures and types; comments on indexes, constraints,
@@ -62,7 +70,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   time, it would not let other writers in anyway). `REFRESH` holds the new rows in memory before writing them. Liquibase `dropAll` does not drop
   materialized views (it does not with PostgreSQL either), unless they read a table that it drops.
 - **Set-returning functions** with several result columns (`jsonb_each`, `unnest` with several arrays) work only in `FROM`, not in the select list.
-- **Time:** dates use ISO format only, and zone offsets are limited to 18 hours. Outside UTC, a view, `CHECK`, `DEFAULT` or index expression
+- **Time:** dates use ISO format only (no `'January 8, 1999'`, `'today'` or `'epoch'`), and zone offsets are limited to 18 hours. Outside UTC, a view, `CHECK`, `DEFAULT` or index expression
   cannot contain a `timestamptz` literal without an offset (`0A000`). In Rust, a `Value` printed outside a query is always in UTC. There is no `time with time zone` type and no `pg_timezone_names` view. Time zone rules are part of the library: if a new
   version changes the rules of a zone, recreate indexes on `AT TIME ZONE` expressions that use it.
 - **Special values:** `interval` has no infinity, and `numeric` has no `NaN` or infinity.
@@ -114,7 +122,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Not yet supported:** updatable result sets, `TYPE_SCROLL_SENSITIVE`, and `{fn ...}` escapes.
 - **jOOQ code generator:** use `io.github.ashkanpotasu.jadeite.jooq.JadeiteDatabase` (see [Getting started](getting-started.md#other-java-frameworks)); `org.jooq.meta.postgres.PostgresDatabase` and
   `DSLContext.meta()` need `pg_catalog`. Indexes on expressions are left out, and a function that returns `SETOF` a single value (`SETOF bigint`) becomes an ordinary function, not a table. `vector` and `tsvector` columns have the type `Object`.
-- **Several statements in one call** (0.10.0) work with `execute`, `executeUpdate` and `executeQuery`, but not in a `PreparedStatement` batch. Their rows are kept in memory.
+- **Several statements in one call** (0.10.0) work with `execute`, `executeUpdate`, `executeQuery` and `PreparedStatement` batches, but not in a `CallableStatement`. Their rows are kept in memory.
 - **Scrollable result sets** (0.10.0) keep all their rows in memory; use the default forward-only type for large results.
 - **Named parameters in `CallableStatement`** (0.10.0) work for `?` placeholders in procedure and function calls. If overloaded routines put the name in different places, you get `42725`; use the index or `name => ?`.
 - **Liquibase:** `createProcedure` works; `createTrigger` and `createFunction` exist only in the paid Liquibase, so create triggers in `<sql splitStatements="false">`. `diff` is not tested,

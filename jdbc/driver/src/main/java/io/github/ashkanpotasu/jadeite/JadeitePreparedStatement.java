@@ -35,6 +35,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 /** Instrukcja z parametrami {@code ?} (zamienianymi na {@code $n}); tekst jest parsowany raz i pamiętany w bazie. */
@@ -50,6 +51,8 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
     private static final int BATCH_PART = 16 << 20;
     /** Zakodowane parametry kolejnych wierszy wsadu (kodowanie raz, przy {@code addBatch}). */
     private final List<byte[]> batch = new ArrayList<>();
+    /** To samo, gdy w tekście jest kilka instrukcji: na wiersz wsadu parametry każdej z nich. */
+    private final List<List<byte[]>> partsBatch = new ArrayList<>();
 
     JadeitePreparedStatement(JadeiteConnection conn, String sql, String[] returning) {
         super(conn);
@@ -103,9 +106,14 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
 
     /** Kilka instrukcji: każda bierze kolejne parametry (jej tekst liczy je od {@code $1}). */
     private boolean runParams() throws SQLException {
-        if (parts == null) {
-            return run(sql, encode(params), returning);
-        }
+        return parts == null ? run(sql, encode(params), returning) : runParts(encodeParts());
+    }
+
+    private boolean runParts(List<byte[]> encoded) throws SQLException {
+        return runAll(parts.size(), i -> run(parts.get(i).sql(), encoded.get(i), returning) ? 1 : 0);
+    }
+
+    private List<byte[]> encodeParts() throws SQLException {
         checkOpen();
         List<byte[]> encoded = new ArrayList<>();
         int from = 0;
@@ -113,7 +121,7 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
             encoded.add(encode(Arrays.copyOfRange(params, from, from + part.params()), from));
             from += part.params();
         }
-        return runAll(parts.size(), i -> run(parts.get(i).sql(), encoded.get(i), returning) ? 1 : 0);
+        return encoded;
     }
 
     @Override
@@ -139,18 +147,29 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
     @Override
     public void addBatch() throws SQLException {
         checkOpen();
-        batch.add(encode(params)); // brakujący parametr zgłaszamy od razu
+        // brakujący parametr zgłaszamy od razu
+        if (parts == null) {
+            batch.add(encode(params));
+        } else {
+            partsBatch.add(encodeParts());
+        }
     }
 
     @Override
     public void clearBatch() throws SQLException {
         checkOpen();
         batch.clear();
+        partsBatch.clear();
     }
 
     @Override
     public long[] executeLargeBatch() throws SQLException {
         checkOpen();
+        if (parts != null) {
+            List<List<byte[]>> todo = new ArrayList<>(partsBatch);
+            partsBatch.clear();
+            return runBatch(todo.size(), i -> singleCount(runParts(todo.get(i))));
+        }
         List<byte[]> todo = new ArrayList<>(batch);
         batch.clear();
         if (!todo.isEmpty() && returning == null && !catalog && conn.engine().hasBatches()) {
@@ -428,8 +447,8 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
                 case Types.TINYINT, Types.SMALLINT -> (short) number(x).intValueExact();
                 case Types.INTEGER -> number(x).intValueExact();
                 case Types.BIGINT -> number(x).longValueExact();
-                case Types.REAL -> number(x).floatValue();
-                case Types.FLOAT, Types.DOUBLE -> number(x).doubleValue();
+                case Types.REAL -> isSpecial(x) ? (Object) Float.valueOf(x.toString().strip()) : (Object) number(x).floatValue();
+                case Types.FLOAT, Types.DOUBLE -> isSpecial(x) ? (Object) Double.valueOf(x.toString().strip()) : (Object) number(x).doubleValue();
                 case Types.NUMERIC, Types.DECIMAL -> number(x);
                 case Types.CHAR, Types.VARCHAR, Types.LONGVARCHAR, Types.NCHAR, Types.NVARCHAR, Types.LONGNVARCHAR, Types.CLOB, Types.NCLOB ->
                         x instanceof Boolean || x instanceof Number || x instanceof String || x instanceof UUID ? Floats.text(x) : x;
@@ -451,6 +470,12 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
     private static boolean hasSqlType(Object x) {
         return x instanceof Array || x instanceof Blob || x instanceof Clob || x.getClass().isArray()
                 || x.getClass().getName().startsWith("java.");
+    }
+
+    /** {@code NaN} i nieskończoności, których {@link BigDecimal} nie zna. */
+    private static boolean isSpecial(Object x) {
+        return x instanceof Double d && !Double.isFinite(d) || x instanceof Float f && !Float.isFinite(f)
+                || x instanceof String s && Set.of("NaN", "Infinity", "-Infinity").contains(s.strip());
     }
 
     private static BigDecimal number(Object x) {

@@ -425,7 +425,7 @@ public final class JadeiteConnection implements Connection {
         if (timeout < 0) {
             throw new SQLException("timeout is negative", "HY092");
         }
-        return !closed && engine.ping(handle); // wbudowana: zawsze true; zdalna: pyta serwer
+        return !closed && engine.ping(handle, (int) Math.min(timeout * 1000L, Integer.MAX_VALUE)); // wbudowana: zawsze true; zdalna: pyta serwer
     }
 
     // ---- reszta Connection ----
@@ -623,13 +623,17 @@ public final class JadeiteConnection implements Connection {
 
     @Override
     public void setNetworkTimeout(Executor executor, int milliseconds) throws SQLException {
-        checkOpen(); // baza wbudowana – bez sieci
+        checkOpen();
+        if (milliseconds < 0) {
+            throw new SQLException("network timeout is negative", "HY024");
+        }
+        engine.setNetworkTimeout(milliseconds); // baza wbudowana nie ma sieci, więc tam nic to nie zmienia
     }
 
     @Override
     public int getNetworkTimeout() throws SQLException {
         checkOpen();
-        return 0;
+        return engine.networkTimeout();
     }
 
     @Override

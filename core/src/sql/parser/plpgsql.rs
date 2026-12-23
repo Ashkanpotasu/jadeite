@@ -19,6 +19,12 @@ const MAX_BLOCKS: usize = 50;
 /// Od tych słów zaczyna się zapytanie w `FOR ... IN`.
 const QUERY_START: [&str; 4] = ["select", "with", "values", "table"];
 
+/// Słowa zastrzeżone samego PL/pgSQL: nie mogą być etykietą.
+const LANGUAGE_WORDS: &[&str] = &[
+    "all", "begin", "by", "case", "declare", "else", "end", "execute", "for", "foreach", "from", "if", "in", "into", "loop", "not", "null",
+    "or", "strict", "then", "to", "using", "when", "while",
+];
+
 /// Blok albo pętla, w której właśnie jesteśmy.
 struct Enclosing {
     id: usize,
@@ -204,9 +210,21 @@ impl Pl<'_> {
         if !self.p.eat_op("<<") {
             return Ok(None);
         }
-        let name = self.p.name()?;
+        let name = self.label_name()?;
         self.p.expect_op(">>")?;
         Ok(Some(name.text))
+    }
+
+    /// Etykietą może być też słowo zastrzeżone w SQL (`<<outer>>`), byle nie w PL/pgSQL.
+    fn label_name(&mut self) -> Result<Name> {
+        let pos = self.p.pos();
+        match self.p.peek().clone() {
+            Tok::Word(text) if !LANGUAGE_WORDS.contains(&text.as_str()) => {
+                self.p.advance();
+                Ok(Name { text, pos })
+            }
+            _ => self.p.name(),
+        }
     }
 
     /// Nazwa po `END` i `END LOOP`: musi być etykietą tego samego bloku.
@@ -215,7 +233,7 @@ impl Pl<'_> {
         if self.p.is_op(";") || self.p.peek() == &Tok::Eof {
             return Ok(());
         }
-        let name = self.p.name()?;
+        let name = self.label_name()?;
         match label {
             Some(l) if l == name.text => Ok(()),
             Some(l) => Err(syntax(format!("end label \"{}\" differs from block's label \"{l}\"", name.text), name.pos)),
@@ -923,7 +941,7 @@ impl Pl<'_> {
                 syntax(if again { "CONTINUE cannot be used outside a loop" } else { "EXIT cannot be used outside a loop, unless it has a label" }, pos)
             })?
         } else {
-            let name = self.p.name()?;
+            let name = self.label_name()?;
             let found = self.enclosing.iter().rev().find(|e| e.label.as_ref() == Some(&name.text));
             let missing = || syntax(format!("there is no label \"{}\" attached to any block or loop enclosing this statement", name.text), name.pos);
             let found = found.ok_or_else(missing)?;

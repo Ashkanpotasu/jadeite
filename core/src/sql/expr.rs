@@ -349,9 +349,12 @@ impl Bound {
         }
     }
 
-    /// Wyrażenie bez kolumn i podzapytań (i bez efektów ubocznych) ma jedną, znaną już wartość.
+    /// Wyrażenie bez kolumn, podzapytań i funkcji użytkownika (także tych z `CHECK` domeny) oraz bez efektów ubocznych ma jedną, znaną już
+    /// wartość. Wolno je liczyć w trakcie wyboru klucza, gdy źródło stron jest zajęte.
     pub fn is_const(&self) -> bool {
-        !self.is_volatile() && !self.any(&|e| matches!(e, Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Window(_) | Bound::Srf(_) | Bound::Subquery(_) | Bound::User(_)))
+        !self.is_volatile()
+            && !self.has_subquery()
+            && !self.any(&|e| matches!(e, Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Window(_) | Bound::Srf(_)))
     }
 
     /// Wynik zależy tylko od argumentów (IMMUTABLE w PostgreSQL) – warunek użycia w indeksie.

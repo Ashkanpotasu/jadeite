@@ -1,0 +1,443 @@
+//! Losowe zmiany schematu na powiązanych ze sobą obiektach (audyt 0.10.0): tabele, widoki, funkcje, wyzwalacze, typy, domeny,
+//! sekwencje i indeksy w trzech schematach. Zapisane wyrażenia odwołują się do siebie nawzajem, więc każda zmiana nazwy, schematu,
+//! typu albo usunięcie może zepsuć coś, czego nie dotyka wprost.
+//!
+//! Po każdej instrukcji: każdą tabelę i widok da się odczytać, a nieudana albo wycofana instrukcja niczego nie zmienia.
+//! Co jakiś czas baza jest otwierana od nowa i musi wyglądać tak samo. `JADEITE_DDL_ROUNDS` i `JADEITE_DDL_SEED` jak w innych
+//! testach losowych, `JADEITE_DDL_LOG=1` wypisuje każdą instrukcję przed wykonaniem.
+
+use jadeite::{Db, Error, Options, Session, SyncMode};
+use std::fmt::Write;
+use std::path::PathBuf;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+    fn pick<'a>(&mut self, list: &[&'a str]) -> &'a str {
+        list[self.next(list.len())]
+    }
+}
+
+const SCHEMAS: &[&str] = &["public", "s1", "s2"];
+
+const SETUP: &[&str] = &[
+    "CREATE SCHEMA s1",
+    "CREATE SCHEMA s2",
+    "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+    "CREATE DOMAIN pos AS int CHECK (VALUE > 0)",
+    "CREATE SEQUENCE sq",
+    "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 2'",
+    "CREATE FUNCTION s1.g(x int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN x + 1; END $$",
+    "CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+    "CREATE TABLE t (id int PRIMARY KEY, a int DEFAULT 5, b text, m mood DEFAULT 'ok', CHECK (a > 0))",
+    "CREATE TABLE s1.u (id int DEFAULT nextval('sq') PRIMARY KEY, a pos, b text UNIQUE, r int REFERENCES t ON DELETE CASCADE, g int GENERATED ALWAYS AS (f(a)) STORED)",
+    "INSERT INTO t (id, b) VALUES (1, 'x'), (2, 'y'), (3, NULL)",
+    "INSERT INTO s1.u (a, b, r) VALUES (1, 'p', 1), (7, 'q', 2)",
+    "CREATE INDEX ti ON t (f(a), lower(b)) WHERE m <> 'sad'",
+    "CREATE VIEW v AS SELECT id, a, b AS bb FROM t WHERE a > 1",
+    "CREATE VIEW s2.w AS SELECT v.id, u.a, f(u.a) AS fa, m FROM v JOIN s1.u ON u.r = v.id JOIN t ON t.id = v.id",
+    "CREATE MATERIALIZED VIEW mv AS SELECT m, count(*) AS n FROM t GROUP BY m",
+    "CREATE VIEW n AS WITH x AS (SELECT a, m FROM t) SELECT a, (SELECT max(u.a) FROM s1.u WHERE u.a > x.a) AS top FROM x WHERE EXISTS (SELECT 1 FROM t WHERE t.a = x.a) ORDER BY a DESC",
+    "CREATE VIEW s1.gr AS SELECT a, count(*) AS n FROM t GROUP BY a UNION SELECT id, f(id) FROM s1.u ORDER BY a",
+    "CREATE COLLATION s1.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+    "CREATE DOMAIN s2.nick AS text COLLATE s1.ci CHECK (VALUE <> 'ROOT')",
+    "CREATE TABLE s2.nicks (id int PRIMARY KEY, n s2.nick UNIQUE)",
+    "INSERT INTO s2.nicks VALUES (1, 'Al'), (2, 'bo')",
+    "CREATE TABLE s2.k (id int, name text COLLATE s1.ci, moods mood[] DEFAULT ARRAY['ok']::mood[], p pos[], PRIMARY KEY (id) DEFERRABLE)",
+    "INSERT INTO s2.k (id, name, p) VALUES (1, 'Ab', '{1,2}'), (2, 'cd', NULL)",
+    "CREATE INDEX ki ON s2.k (name, lower(name COLLATE s1.ci)) INCLUDE (moods)",
+    "CREATE INDEX kg ON s2.k USING gin (moods)",
+    "CREATE VIEW s2.kv AS SELECT k.id, name, moods[1] AS first, 'ok'::mood = ANY (moods) AS has FROM s2.k WHERE name = 'AB' COLLATE s1.ci OR id > 1",
+    "CREATE FUNCTION ins() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+    "CREATE TRIGGER vt INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION ins()",
+    "CREATE FUNCTION rows_of() RETURNS SETOF t LANGUAGE sql AS 'SELECT * FROM t'",
+    "CREATE TRIGGER tg BEFORE UPDATE OF a ON t FOR EACH ROW WHEN (OLD.a <> NEW.a) EXECUTE FUNCTION tr()",
+];
+
+/// `{t}` tabela, `{v}` widok, `{r}` dowolna relacja, `{c}` kolumna, `{n}` nowa nazwa, `{s}` schemat, `{f}` funkcja, `{e}` typ, `{d}` domena,
+/// `{q}` sekwencja, `{y}` typ kolumny, `{x}` wyrażenie z kolumnami, `{b}` warunek, `{k}` CASCADE albo nic.
+const CHANGES: &[&str] = &[
+    "ALTER TABLE {t} RENAME TO {n}",
+    "ALTER TABLE {t} RENAME COLUMN {c} TO {c}",
+    "ALTER TABLE {t} RENAME COLUMN {c} TO {c}",
+    "ALTER TABLE {t} SET SCHEMA {s}",
+    "ALTER TABLE {t} ADD COLUMN {c} {y}",
+    "ALTER TABLE {t} ADD COLUMN {c} {y} DEFAULT {x}",
+    "ALTER TABLE {t} ADD COLUMN {c} int GENERATED ALWAYS AS ({x}) STORED",
+    "ALTER TABLE {t} DROP COLUMN {c}{k}",
+    "ALTER TABLE {t} ALTER COLUMN {c} TYPE {y}",
+    "ALTER TABLE {t} ALTER COLUMN {c} TYPE {y} USING {x}",
+    "ALTER TABLE {t} ALTER COLUMN {c} SET DEFAULT {x}",
+    "ALTER TABLE {t} ALTER COLUMN {c} DROP DEFAULT",
+    "ALTER TABLE {t} ALTER COLUMN {c} SET NOT NULL",
+    "ALTER TABLE {t} ADD CHECK ({b})",
+    "ALTER TABLE {t} ADD UNIQUE ({c})",
+    "ALTER TABLE {t} ADD FOREIGN KEY ({c}) REFERENCES {t} ({c}) ON DELETE CASCADE",
+    "ALTER TABLE {t} DROP CONSTRAINT {n}{k}",
+    "CREATE INDEX {n} ON {t} ({c})",
+    "CREATE INDEX ON {t} (({x})) WHERE {b}",
+    "CREATE UNIQUE INDEX ON {t} ({c}, id) INCLUDE ({c})",
+    "DROP INDEX {n}",
+    "DROP TABLE {t}{k}",
+    "CREATE TABLE {s}.{n} (id int PRIMARY KEY, {c} {y}, {c} {y}, CHECK ({b}))",
+    "CREATE TABLE {s}.{n} AS SELECT * FROM {r}",
+    "CREATE VIEW {s}.{n} AS SELECT * FROM {r}",
+    "CREATE VIEW {s}.{n} AS SELECT {x} AS a, x.* FROM {t} x WHERE {b}",
+    "CREATE VIEW {s}.{n} AS SELECT x.id, y.{c} FROM {r} x JOIN {r} y USING (id)",
+    "CREATE OR REPLACE VIEW {v} AS SELECT * FROM {r}",
+    "CREATE MATERIALIZED VIEW {s}.{n} AS SELECT {x} AS z, count(*) AS n FROM {t} GROUP BY 1",
+    "DROP VIEW {v}{k}",
+    "DROP MATERIALIZED VIEW {v}{k}",
+    "ALTER VIEW {v} RENAME TO {n}",
+    "ALTER VIEW {v} SET SCHEMA {s}",
+    "ALTER MATERIALIZED VIEW {v} RENAME TO {n}",
+    "ALTER MATERIALIZED VIEW {v} SET SCHEMA {s}",
+    "ALTER TYPE {e} RENAME TO {n}",
+    "ALTER TYPE {e} SET SCHEMA {s}",
+    "ALTER TYPE {e} RENAME VALUE '{l}' TO '{l}'",
+    "ALTER TYPE {e} ADD VALUE '{l}' BEFORE '{l}'",
+    "DROP TYPE {e}{k}",
+    "CREATE TYPE {s}.{n} AS ENUM ('ok', 'sad', 'it''s')",
+    "ALTER DOMAIN {d} RENAME TO {n}",
+    "ALTER DOMAIN {d} SET SCHEMA {s}",
+    "ALTER DOMAIN {d} ADD CHECK (f(VALUE) < 1000)",
+    "ALTER DOMAIN {d} SET DEFAULT 3",
+    "DROP DOMAIN {d}{k}",
+    "CREATE DOMAIN {s}.{n} AS int DEFAULT 4 CHECK (VALUE < 100)",
+    "CREATE OR REPLACE FUNCTION {f}(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 3'",
+    "CREATE FUNCTION {s}.{n}(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 7'",
+    "CREATE FUNCTION {s}.f(x bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT x - 7'",
+    "ALTER FUNCTION {f}(int) RENAME TO {n}",
+    "ALTER FUNCTION {f}(int) SET SCHEMA {s}",
+    "ALTER FUNCTION tr() SET SCHEMA {s}",
+    "DROP FUNCTION {f}(int){k}",
+    "ALTER SEQUENCE {q} RENAME TO {n}",
+    "ALTER SEQUENCE {q} SET SCHEMA {s}",
+    "DROP SEQUENCE {q}{k}",
+    "CREATE SEQUENCE {s}.{n}",
+    "ALTER SCHEMA {s} RENAME TO s3",
+    "ALTER SCHEMA s3 RENAME TO {s}",
+    "CREATE SCHEMA {s}",
+    "DROP SCHEMA {s}{k}",
+    "CREATE TRIGGER {n} BEFORE INSERT OR UPDATE OF {c} ON {t} FOR EACH ROW WHEN (NEW.{c} IS NOT NULL) EXECUTE FUNCTION tr()",
+    "ALTER TRIGGER tg ON {t} RENAME TO {n}",
+    "DROP TRIGGER tg ON {t}",
+    "CREATE TRIGGER {n} INSTEAD OF UPDATE ON {v} FOR EACH ROW EXECUTE FUNCTION ins()",
+    "ALTER FUNCTION ins() SET SCHEMA {s}",
+    "ALTER TRIGGER vt ON {v} RENAME TO {n}",
+    "ALTER TABLE {t} DISABLE TRIGGER ALL",
+    "ALTER COLLATION {s}.ci SET SCHEMA {s}",
+    "DROP COLLATION {s}.ci{k}",
+    "ALTER TABLE {t} ALTER COLUMN {c} TYPE text COLLATE s1.ci",
+    "ALTER TABLE {t} ALTER COLUMN {c} DROP NOT NULL",
+    "ALTER TABLE {t} ADD COLUMN {c} {y}[]",
+    "ALTER TABLE {t} DROP CONSTRAINT k_pkey{k}",
+    "ALTER TABLE {t} ADD PRIMARY KEY (id)",
+    "ALTER TABLE {t} ALTER COLUMN {c} DROP EXPRESSION",
+    "ALTER TABLE {t} ALTER COLUMN {c} ADD GENERATED ALWAYS AS IDENTITY",
+    "ALTER TABLE {t} RENAME CONSTRAINT t_a_check TO {n}",
+    "ALTER INDEX {n} RENAME TO {n}",
+    "ALTER DOMAIN {d} DROP CONSTRAINT pos_check",
+    "ALTER DOMAIN {d} SET NOT NULL",
+    "CREATE DOMAIN {s}.{n} AS {d} CHECK (VALUE <> 50)",
+    "CREATE DOMAIN {s}.{n} AS {e} DEFAULT 'ok' CHECK (VALUE <> 'happy')",
+    "CREATE TEMP TABLE {n} (id {d}, m {e} DEFAULT 'ok', c int DEFAULT f(2))",
+    "CREATE TEMP VIEW {n} AS SELECT * FROM {r}",
+    "TRUNCATE {t} CASCADE",
+    "REINDEX TABLE {t}",
+    "CREATE OR REPLACE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := f(NEW.id); RETURN NEW; END $$",
+    "INSERT INTO {t} SELECT * FROM {t} ON CONFLICT DO NOTHING",
+    "COMMENT ON COLUMN {t}.{c} IS 'c'",
+    "COMMENT ON VIEW {v} IS 'v'",
+    "INSERT INTO {t} (id, {c}) VALUES (9, {x0})",
+    "INSERT INTO {t} (id) VALUES (10), (11)",
+    "UPDATE {t} SET {c} = DEFAULT",
+    "UPDATE {t} SET {c} = {x}",
+    "DELETE FROM {t} WHERE {b}",
+    "REFRESH MATERIALIZED VIEW {v}",
+    "SET search_path = {s}, public",
+    "SET search_path = {s}",
+    "RESET search_path",
+];
+
+/// Pierwsza kolumna każdego wiersza.
+fn column(s: &Session, sql: &str) -> Vec<String> {
+    s.query(sql, &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect()
+}
+
+struct Names { tables: Vec<String>, views: Vec<String>, functions: Vec<String>, enums: Vec<String>, domains: Vec<String>, sequences: Vec<String> }
+
+fn names(s: &Session) -> Names {
+    let list = |sql: &str| column(s, sql);
+    let user = "NOT IN ('information_schema', 'pg_catalog')";
+    Names {
+        tables: list(&format!("SELECT table_schema || '.' || quote FROM (SELECT table_schema, table_name AS quote FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND table_schema {user}) x ORDER BY 1")),
+        views: list(&format!("SELECT table_schema || '.' || table_name FROM information_schema.views WHERE table_schema {user} ORDER BY 1")),
+        functions: list(&format!("SELECT routine_schema || '.' || routine_name FROM information_schema.routines WHERE routine_schema {user} AND data_type = 'integer' ORDER BY 1")),
+        enums: list(&format!("SELECT DISTINCT udt_schema || '.' || udt_name FROM information_schema.columns WHERE data_type = 'USER-DEFINED' AND table_schema {user} ORDER BY 1")),
+        domains: list(&format!("SELECT domain_schema || '.' || domain_name FROM information_schema.domains WHERE domain_schema {user} ORDER BY 1")),
+        sequences: list(&format!("SELECT sequence_schema || '.' || sequence_name FROM information_schema.sequences WHERE sequence_schema {user} ORDER BY 1")),
+    }
+}
+
+fn expression(rng: &mut Rng, depth: usize, constant: bool) -> String {
+    let c = if constant { rng.pick(&["1", "2", "5"]) } else { rng.pick(&["a", "b", "id", "c", "m"]) };
+    match rng.next(if depth == 0 { 3 } else { 9 }) {
+        0 | 1 => c.to_string(),
+        2 => rng.pick(&["1", "'ok'", "NULL", "nextval('sq')", "'sad'"]).to_string(),
+        3 => format!("f({})", expression(rng, depth - 1, constant)),
+        4 => format!("s1.g({})", expression(rng, depth - 1, constant)),
+        5 => format!("{} + 1", expression(rng, depth - 1, constant)),
+        6 => format!("length({}::text)", expression(rng, depth - 1, constant)),
+        7 => format!("({})::public.pos", expression(rng, depth - 1, constant)),
+        _ => format!("CASE WHEN {c} IS NULL THEN 1 ELSE {} END", expression(rng, depth - 1, constant)),
+    }
+}
+
+fn condition(rng: &mut Rng) -> String {
+    match rng.next(5) {
+        0 => "m <> 'sad'".into(),
+        1 => "m = 'ok'::mood OR a > 0".into(),
+        2 => format!("{} IS NOT NULL", expression(rng, 1, false)),
+        3 => format!("f(id) > {}", rng.next(4)),
+        _ => format!("{} > 0", expression(rng, 1, false)),
+    }
+}
+
+fn fill(rng: &mut Rng, template: &str, n: &Names) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(at) = rest.find('{') {
+        out += &rest[..at];
+        let end = at + rest[at..].find('}').unwrap();
+        let of = |rng: &mut Rng, list: &[String]| if list.is_empty() { "public.t".to_string() } else { list[rng.next(list.len())].clone() };
+        out += &match &rest[at + 1..end] {
+            "t" => of(rng, &n.tables),
+            "v" => of(rng, &n.views),
+            "r" => if rng.next(2) == 0 { of(rng, &n.tables) } else { of(rng, &n.views) },
+            "f" => of(rng, &n.functions),
+            "e" => of(rng, &n.enums),
+            "d" => of(rng, &n.domains),
+            "q" => of(rng, &n.sequences),
+            "c" => rng.pick(&["a", "b", "c", "m", "id", "\"order\"", "g", "\"X y\""]).to_string(),
+            "n" => rng.pick(&["t", "u", "v", "w", "x", "f", "g", "sq", "mood", "pos", "\"user\"", "ti", "\"A b\"", "tg", "u_b_key", "t_a_check"]).to_string(),
+            "s" => rng.pick(SCHEMAS).to_string(),
+            "l" => rng.pick(&["sad", "ok", "happy", "new", "it''s"]).to_string(),
+            "y" => match rng.next(7) {
+                0 => of(rng, &n.enums),
+                1 | 2 => of(rng, &n.domains),
+                3 => "bigint".into(),
+                4 => "varchar(20)".into(),
+                5 => "int".into(),
+                _ => "text".into(),
+            },
+            "x" => expression(rng, 2, false),
+            "x0" => expression(rng, 1, true),
+            "b" => condition(rng),
+            "k" => rng.pick(&["", " CASCADE"]).to_string(),
+            other => panic!("unknown placeholder {other}"),
+        };
+        rest = &rest[end + 1..];
+    }
+    out + rest
+}
+
+/// `schemat.nazwa` z cudzysłowami tam, gdzie trzeba: `information_schema` podaje nazwy bez nich.
+fn quoted(name: &str) -> String {
+    let (schema, name) = name.split_once('.').unwrap();
+    format!("{schema}.\"{name}\"")
+}
+
+/// Wszystko, co widać w bazie: opisy obiektów, teksty wyrażeń, indeksy i wiersze. Relacja, której nie da się odczytać, przerywa test.
+fn dump(db: &Db, s: &Session) -> Result<String, String> {
+    let mut out = String::new();
+    for (table, columns) in [
+        ("schemata", "schema_name"),
+        ("columns", "table_schema, table_name, ordinal_position, column_name, column_default, is_nullable, data_type, udt_schema, udt_name, domain_schema, domain_name, generation_expression"),
+        ("views", "table_schema, table_name, view_definition"),
+        ("check_constraints", "constraint_schema, constraint_name, check_clause"),
+        ("table_constraints", "table_schema, table_name, constraint_schema, constraint_name, constraint_type"),
+        ("domains", "domain_schema, domain_name, domain_default, data_type"),
+        ("sequences", "sequence_schema, sequence_name"),
+        ("routines", "routine_schema, routine_name, specific_name, data_type"),
+        ("triggers", "trigger_schema, trigger_name, event_manipulation, event_object_table, action_condition, action_statement"),
+    ] {
+        let rows = s.query(&format!("SELECT {columns} FROM information_schema.{table}"), &[]).map_err(|e| format!("{table}: {e}"))?;
+        let mut lines = Vec::new();
+        for r in rows {
+            lines.push(format!("{table}: {:?}", r.map_err(|e| format!("{table}: {e}"))?.values()));
+        }
+        lines.sort();
+        out += &lines.join("\n");
+        out.push('\n');
+    }
+    writeln!(out, "{:?}", db.indexes().map_err(|e| format!("indexes: {e}"))?).unwrap();
+    let n = names(s);
+    for name in n.tables.iter().chain(&n.views) {
+        let name = quoted(name);
+        let rows = match s.query(&format!("SELECT * FROM {name}"), &[]) {
+            Ok(rows) => rows,
+            Err(e) => return Err(format!("{name} cannot be read: {} {e}", e.sqlstate())),
+        };
+        let mut lines = Vec::new();
+        for r in rows {
+            match r {
+                Ok(r) => lines.push(format!("{:?}", r.values())),
+                // widok może liczyć coś, co na nowych danych się nie udaje (np. tekst nie jest liczbą)
+                Err(Error::Sql(e)) if ["22", "23"].iter().any(|c| e.code.starts_with(c)) => {
+                    lines = vec![e.code.to_string()];
+                    break;
+                }
+                Err(e) => return Err(format!("{name} cannot be read: {} {e}", e.sqlstate())),
+            }
+        }
+        lines.sort();
+        writeln!(out, "{name}: {lines:?}").unwrap();
+    }
+    Ok(out)
+}
+
+/// Zapis do każdej tabeli musi znaleźć wszystko, czego używają jej wyrażenia: wartości domyślne liczy dopiero on. Wycofywany.
+fn check_writes(s: &Session) -> Result<(), String> {
+    for name in names(s).tables {
+        let name = quoted(&name);
+        let mut tx = s.begin().map_err(|e| e.to_string())?;
+        for sql in [format!("INSERT INTO {name} DEFAULT VALUES"), format!("INSERT INTO {name} SELECT * FROM {name}"), format!("DELETE FROM {name}")] {
+            tx.execute("SAVEPOINT x", &[]).unwrap();
+            if let Err(e) = tx.execute(&sql, &[]) {
+                // treści funkcji nikt nie poprawia, więc błąd z jej wnętrza jest w porządku
+                let inside = matches!(&e, Error::Sql(e) if e.context.is_some());
+                if !inside && !["22", "23", "428C9"].iter().any(|c| e.sqlstate().starts_with(c)) {
+                    return Err(format!("{sql}: {} {e}", e.sqlstate()));
+                }
+                tx.execute("ROLLBACK TO x", &[]).unwrap();
+            }
+        }
+        tx.rollback();
+    }
+    Ok(())
+}
+
+fn env(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
+fn options() -> Options {
+    Options { sync: SyncMode::Normal, ..Options::default() }
+}
+
+fn round(seed: u64) -> Result<usize, String> {
+    let path: PathBuf = std::env::temp_dir().join(format!("jadeite-ddl-{}-{seed}.jdt", std::process::id()));
+    let wal = path.with_extension("jdt-wal");
+    let clean = || {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&wal);
+    };
+    clean();
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut db = Db::open_with(&path, options()).unwrap();
+    for sql in SETUP {
+        db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let mut history: Vec<String> = Vec::new();
+    let mut done = 0;
+    for _ in 0..3 {
+        {
+            let s = db.session();
+            let mut before = dump(&db, &s)?;
+            for _ in 0..25 {
+                let template = rng.pick(CHANGES);
+                let sql = fill(&mut rng, template, &names(&s));
+                let fail = |what: String| Err(format!("{what}\n  after: {sql}\n  history:\n    {}", history.join(";\n    ")));
+                let undo = rng.next(4) == 0 && !sql.contains("search_path");
+                if std::env::var_os("JADEITE_DDL_LOG").is_some() {
+                    eprintln!("{sql}{}", if undo { " -- rolled back" } else { "" });
+                }
+                let result = if undo {
+                    let mut tx = s.begin().unwrap();
+                    let r = tx.execute(&sql, &[]);
+                    tx.rollback();
+                    r
+                } else {
+                    s.execute(&sql, &[])
+                };
+                if let Err(e) = &result
+                    && ["XX", "58"].iter().any(|c| e.sqlstate().starts_with(c))
+                {
+                    return fail(format!("{} {e}", e.sqlstate()));
+                }
+                let after = match dump(&db, &s) {
+                    Ok(d) => d,
+                    Err(e) => return fail(e),
+                };
+                if (undo || result.is_err()) && before != after {
+                    return fail(format!("statement had an effect although it {}:\n{}", if undo { "was rolled back" } else { "failed" }, difference(&before, &after)));
+                }
+                if let Err(e) = db.check_integrity() {
+                    return fail(format!("integrity: {e}"));
+                }
+                if !undo && result.is_ok() {
+                    if let Err(e) = check_writes(&s) {
+                        return fail(format!("cannot write: {e}"));
+                    }
+                    done += 1;
+                    history.push(sql);
+                }
+                before = after;
+            }
+        }
+        let before = dump(&db, &db.session())?;
+        db.close().unwrap();
+        db = Db::open_with(&path, options()).map_err(|e| format!("reopen: {e}\n  history:\n    {}", history.join(";\n    ")))?;
+        let after = dump(&db, &db.session()).map_err(|e| format!("after reopening: {e}\n  history:\n    {}", history.join(";\n    ")))?;
+        if before != after {
+            return Err(format!("reopening changed the database:\n{}\n  history:\n    {}", difference(&before, &after), history.join(";\n    ")));
+        }
+    }
+    db.close().unwrap();
+    clean();
+    Ok(done)
+}
+
+fn difference(a: &str, b: &str) -> String {
+    let (a, b): (Vec<_>, Vec<_>) = (a.lines().collect(), b.lines().collect());
+    let only = |x: &[&str], y: &[&str], sign: char| x.iter().filter(|l| !y.contains(l)).fold(String::new(), |all, l| format!("{all}  {sign} {l}\n"));
+    only(&a, &b, '-') + &only(&b, &a, '+')
+}
+
+#[test]
+fn random_schema_changes_keep_everything_readable() {
+    let rounds = env("JADEITE_DDL_ROUNDS").unwrap_or(if cfg!(debug_assertions) { 20 } else { 200 });
+    let first = env("JADEITE_DDL_SEED").unwrap_or(1);
+    let next = std::sync::atomic::AtomicU64::new(first);
+    let failures = std::sync::Mutex::new(Vec::new());
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if seed >= first + rounds {
+                        break;
+                    }
+                    let result = std::panic::catch_unwind(|| round(seed)).unwrap_or_else(|_| Err("panic".into()));
+                    match result {
+                        Ok(n) => { done.fetch_add(n, std::sync::atomic::Ordering::Relaxed); }
+                        Err(e) => failures.lock().unwrap().push(format!("seed {seed}: {e}")),
+                    }
+                }
+            });
+        }
+    });
+    let done = done.into_inner();
+    let failures = failures.into_inner().unwrap();
+    assert!(failures.is_empty(), "{} failures\n{}", failures.len(), failures.join("\n\n"));
+    // inaczej wzorce przestały pasować do schematu i test niczego nie sprawdza
+    assert!(done as u64 > rounds * 10, "only {done} statements succeeded in {rounds} rounds");
+}

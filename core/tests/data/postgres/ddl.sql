@@ -1,0 +1,95 @@
+-- mode: statements
+-- Sonda tabel, ograniczeń, kluczy obcych, widoków z zapisem i sekwencji (audyt 0.10.0, grudzień 2026).
+-- Jedna instrukcja na linię; CI `postgres` liczy `.expected` na świeżej bazie `jd_probe`.
+
+CREATE TABLE par (id int PRIMARY KEY, u text UNIQUE)
+CREATE TABLE ch (id int PRIMARY KEY, p int REFERENCES par ON DELETE CASCADE ON UPDATE CASCADE, q text REFERENCES par (u) ON DELETE SET NULL ON UPDATE SET DEFAULT DEFAULT 'zz')
+INSERT INTO par VALUES (1,'a'),(2,'b'),(3,'zz')
+INSERT INTO ch VALUES (1,1,'a'),(2,1,'b'),(3,2,'b'),(4,NULL,NULL)
+INSERT INTO ch VALUES (5, 99, NULL)
+UPDATE par SET id = 10 WHERE id = 1
+SELECT * FROM ch ORDER BY id
+UPDATE par SET u = 'bb' WHERE u = 'b'
+SELECT q FROM ch ORDER BY id
+DELETE FROM par WHERE id = 10
+SELECT * FROM ch ORDER BY id
+DELETE FROM par WHERE id = 3
+SELECT * FROM ch ORDER BY id
+CREATE TABLE self (id int PRIMARY KEY, up int REFERENCES self)
+INSERT INTO self VALUES (1, 2), (2, 1)
+DELETE FROM self WHERE id = 1
+DELETE FROM self
+CREATE TABLE ck (a int CHECK (a > 0), b int NOT NULL, CONSTRAINT ab CHECK (a < b))
+INSERT INTO ck VALUES (NULL, 1)
+INSERT INTO ck VALUES (0, 1)
+INSERT INTO ck VALUES (5, 1)
+INSERT INTO ck (a) VALUES (5)
+INSERT INTO par VALUES (2, 'x')
+INSERT INTO par VALUES (20, NULL), (21, NULL)
+CREATE TABLE un (a int, b int, UNIQUE (a, b))
+INSERT INTO un VALUES (1, NULL), (1, NULL), (1, 1)
+INSERT INTO un VALUES (1, 1)
+ALTER TABLE un ADD CONSTRAINT x UNIQUE (a)
+ALTER TABLE un ADD COLUMN c int NOT NULL
+ALTER TABLE un ADD COLUMN c int NOT NULL DEFAULT 7
+ALTER TABLE un ADD COLUMN d text DEFAULT 'q' || 'w'
+SELECT c, d FROM un LIMIT 1
+ALTER TABLE un ALTER c TYPE text USING 'v' || c
+SELECT c FROM un LIMIT 1
+ALTER TABLE un ALTER d TYPE int
+ALTER TABLE un DROP COLUMN a
+SELECT * FROM un ORDER BY b
+CREATE VIEW v AS SELECT id, u FROM par WHERE id < 100 WITH CHECK OPTION
+INSERT INTO v VALUES (200, 'n')
+INSERT INTO v VALUES (50, 'n')
+UPDATE v SET id = id + 1 WHERE u = 'n' RETURNING id
+DELETE FROM v WHERE id = 51
+CREATE VIEW v2 AS SELECT u, count(*) AS n FROM par GROUP BY u
+INSERT INTO v2 VALUES ('a', 1)
+DROP TABLE par
+ALTER TABLE par DROP COLUMN u
+CREATE MATERIALIZED VIEW mv AS SELECT count(*) AS n FROM par
+INSERT INTO par VALUES (30, 'k')
+SELECT n FROM mv
+REFRESH MATERIALIZED VIEW mv
+SELECT n FROM mv
+CREATE SEQUENCE s START 5 INCREMENT -2 MINVALUE 0 MAXVALUE 5 CYCLE
+SELECT nextval('s'), nextval('s'), nextval('s'), nextval('s')
+SELECT setval('s', 3), nextval('s'), setval('s', 3, false), nextval('s')
+CREATE SEQUENCE s2 MAXVALUE 1
+CREATE TABLE idt (id int GENERATED ALWAYS AS IDENTITY, x int)
+INSERT INTO idt VALUES (5, 1)
+INSERT INTO idt OVERRIDING SYSTEM VALUE VALUES (5, 1) RETURNING id
+INSERT INTO idt (x) VALUES (2) RETURNING id
+UPDATE idt SET id = 9
+TRUNCATE idt RESTART IDENTITY
+INSERT INTO idt (x) VALUES (2) RETURNING id
+CREATE TABLE dd (a int, b int GENERATED ALWAYS AS (a * 2) STORED, c text DEFAULT upper('x'))
+INSERT INTO dd (a, b) VALUES (1, 5)
+CREATE TABLE IF NOT EXISTS dd (z int)
+CREATE TABLE dd (z int)
+DROP TABLE IF EXISTS nothing
+DROP TABLE nothing
+CREATE TABLE d2 (a int, a int)
+CREATE TABLE d2 (a int PRIMARY KEY, b int PRIMARY KEY)
+CREATE TABLE d2 (a int REFERENCES par (nope))
+CREATE TABLE d2 (a int REFERENCES un (b))
+CREATE INDEX i ON par (nope)
+CREATE INDEX v ON par (u)
+INSERT INTO par (id, id) VALUES (1, 2)
+INSERT INTO par (id) VALUES (1, 2)
+INSERT INTO par (id, u) VALUES (1)
+UPDATE par SET id = 1, id = 2
+SELECT 'x'::nope
+CREATE TABLE inet (a nope)
+ALTER TABLE ck RENAME TO par
+ALTER TABLE ck DROP CONSTRAINT nope
+ALTER TABLE ck DROP CONSTRAINT IF EXISTS nope
+CREATE TABLE vc (a varchar(3), b char(3), n numeric(4,1), s smallint)
+INSERT INTO vc VALUES ('abcd', 'x', 1, 1)
+INSERT INTO vc VALUES ('abc  ', 'x    ', 999.96, 1)
+INSERT INTO vc VALUES ('abc  ', 'x    ', 999.94, 1) RETURNING a || '|', b || '|', n
+INSERT INTO vc (s) VALUES (40000)
+SELECT a = 'abc', length(b), b = 'x  ' FROM vc
+CREATE TABLE def (id int PRIMARY KEY, r int REFERENCES def DEFERRABLE INITIALLY DEFERRED)
+SELECT count(*) FROM def

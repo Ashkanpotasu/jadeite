@@ -95,8 +95,9 @@ fn defaults_and_names() {
     ]);
     run(&db, &["CREATE OR REPLACE FUNCTION p(a int, b int DEFAULT 3) RETURNS int LANGUAGE sql AS 'SELECT a * b'"]);
     assert_eq!(one(&db, "SELECT p(5)"), "15");
-    // funkcja z wartości domyślnej jest potrzebna dopiero przy wywołaniu, jak reszta treści
-    run(&db, &["DROP FUNCTION p(int, int)"]);
+    // wartość domyślna parametru tworzy zależność (jak w PostgreSQL), w odróżnieniu od treści funkcji
+    assert_eq!(fail(&db, "DROP FUNCTION p(int, int)").code, "2BP01");
+    run(&db, &["DROP FUNCTION p(int, int) CASCADE"]);
     assert_eq!(fail(&db, "SELECT twice()").code, "42883");
 }
 

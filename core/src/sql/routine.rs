@@ -699,17 +699,22 @@ fn choose_matching(procedures: bool, name: &str, list: &[Arc<Function>], call: &
             },
         }
     }
+    let identical = left.iter().any(|c| c.types.iter().zip(args).all(|(to, a)| a.1 == Ty::Is(*to)));
     let mut keep_best = |score: &dyn Fn(DataType, Ty) -> bool| {
         let points = |c: &Chosen| c.types.iter().zip(args).filter(|(to, a)| score(**to, a.1)).count();
         let best = left.iter().map(points).max().unwrap_or(0);
         left.retain(|c| points(c) == best);
     };
-    let exact = |to: DataType, from: Ty| matches!(from, Ty::Is(t) if t.general() == to.general());
+    // jak w PostgreSQL: wariant z dokładnie tą domeną wygrywa, poza tym domena liczy się jak jej typ bazowy
+    if identical {
+        keep_best(&|to, from| from == Ty::Is(to));
+    }
+    let exact = |to: DataType, from: Ty| matches!(from, Ty::Is(t) if t.unwrap_domain().general() == to.general());
     keep_best(&exact);
     keep_best(&|to, from| from != Ty::Unknown && (exact(to, from) || is_preferred(to)));
     keep_best(&|to, from| from == Ty::Unknown && to.is_string());
     // nieznane typy zgadujemy na podstawie znanych, gdy te są jednakowe
-    let mut known = args.iter().filter_map(|a| if let Ty::Is(t) = a.1 { Some(t.general()) } else { None });
+    let mut known = args.iter().filter_map(|a| if let Ty::Is(t) = a.1 { Some(t.unwrap_domain().general()) } else { None });
     if let Some(first) = known.next()
         && known.all(|t| t == first)
     {
@@ -1824,7 +1829,7 @@ pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exis
 
 /// To, co woła funkcję. Zależności od funkcji nie zapisujemy w pliku: wynikają z ponownego związania zapisanych wyrażeń.
 #[derive(Debug, PartialEq)]
-enum Dependent {
+pub(super) enum Dependent {
     /// Kolumna generowana, której wyrażenie woła funkcję.
     Generated { schema: String, table: String, column: String },
     View { schema: String, name: String, materialized: bool },
@@ -1835,6 +1840,8 @@ enum Dependent {
     ViewTrigger { schema: String, view: String, name: String },
     DomainDefault { schema: String, domain: String },
     DomainCheck { schema: String, domain: String, name: String },
+    /// Funkcja z wartością domyślną parametru, która tego używa; `signature` = `qualified_signature()`.
+    Function { shown: String, signature: String },
 }
 
 impl std::fmt::Display for Dependent {
@@ -1847,6 +1854,7 @@ impl std::fmt::Display for Dependent {
             Dependent::Check { schema, table, name } => write!(f, "constraint {name} on table {}", catalog::display_object(schema, table)),
             Dependent::DomainDefault { schema, domain } => write!(f, "default value for domain {}", catalog::display_object(schema, domain)),
             Dependent::DomainCheck { schema, domain, name } => write!(f, "constraint {name} on domain {}", catalog::display_object(schema, domain)),
+            Dependent::Function { shown, .. } => write!(f, "function {shown}"),
             Dependent::Index { name, .. } => write!(f, "index {name}"),
             Dependent::Trigger { schema, table, name } => write!(f, "trigger {name} on table {}", catalog::display_object(schema, table)),
             Dependent::ViewTrigger { schema, view, name } => write!(f, "trigger {name} on view {}", catalog::display_object(schema, view)),
@@ -1857,7 +1865,11 @@ impl std::fmt::Display for Dependent {
 impl Dependent {
     fn table(&self) -> Option<(&str, &str)> {
         match self {
-            Dependent::View { .. } | Dependent::ViewTrigger { .. } | Dependent::DomainDefault { .. } | Dependent::DomainCheck { .. } => None,
+            Dependent::View { .. }
+            | Dependent::ViewTrigger { .. }
+            | Dependent::DomainDefault { .. }
+            | Dependent::DomainCheck { .. }
+            | Dependent::Function { .. } => None,
             Dependent::Default { schema, table, .. }
             | Dependent::Generated { schema, table, .. }
             | Dependent::Check { schema, table, .. }
@@ -1876,7 +1888,7 @@ fn calls_function(e: &Bound, signature: &str) -> bool {
 }
 
 /// Widoki i części tabel, które wołają funkcję.
-fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Vec<Dependent>> {
+pub(super) fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Vec<Dependent>> {
     let env = Env { private: true, ctes: None, params: &[], ..env };
     let signature = f.qualified_signature();
     let mut out = Vec::new();
@@ -1963,6 +1975,19 @@ fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Vec<Dependent
             }
         }
     }
+    for g in catalog::load_all_functions(&mut *w)?.iter().filter(|g| g.qualified_signature() != signature) {
+        let session = Session::new(&mut *w, &env.shared.objects, true, true).with_stored_path(&g.schema);
+        let _literals = super::zone::literals(super::zone::Literals::Utc);
+        let plain = Binder::plain(&[], env.now, Some(&session));
+        for p in &g.params {
+            if let Some((_, text)) = &p.default
+                && calls_function(&plain.assign(&parser::parse_expr(text)?, &p.name, p.ty)?, &signature)
+            {
+                out.push(Dependent::Function { shown: g.display_signature(), signature: g.qualified_signature() });
+                break;
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -1980,7 +2005,18 @@ pub(crate) fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade
         set_detail(&mut e, lines.join("\n"));
         return Err(e.with_hint(CASCADE_HINT));
     }
-    for d in &list {
+    drop_list(w, env, &list)
+}
+
+/// Usuwa wymienione części opisów (`CASCADE`). Lista może wskazywać coś, co zniknęło przed chwilą razem z innym obiektem.
+pub(super) fn drop_list(w: &mut WriteView, env: Env, list: &[Dependent]) -> Result<()> {
+    for d in list {
+        if let Dependent::Function { signature, .. } = d
+            && let Some(f) = catalog::load_all_functions(&mut *w)?.into_iter().find(|f| f.qualified_signature() == *signature)
+        {
+            drop_dependents(w, env, &f, true)?;
+            catalog::drop_function(w, &f)?;
+        }
         // poprzedni widok z listy mógł już pociągnąć ten za sobą
         if let Dependent::View { schema, name, materialized } = d
             && catalog::load_view(&mut *w, schema, name)?.is_some()
@@ -2028,7 +2064,11 @@ pub(crate) fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade
         let mut gone = Vec::new();
         for d in parts {
             match d {
-                Dependent::View { .. } | Dependent::ViewTrigger { .. } | Dependent::DomainDefault { .. } | Dependent::DomainCheck { .. } => {}
+                Dependent::View { .. }
+                | Dependent::ViewTrigger { .. }
+                | Dependent::DomainDefault { .. }
+                | Dependent::DomainCheck { .. }
+                | Dependent::Function { .. } => {}
                 Dependent::Generated { column, .. } => gone.push(column),
                 Dependent::Default { column, .. } => t.columns.iter_mut().filter(|c| c.name == *column).for_each(|c| c.default = None),
                 Dependent::Check { name, .. } => t.checks.retain(|c| c.name != *name),
@@ -2063,11 +2103,30 @@ fn rebuild_indexes(w: &mut WriteView, env: Env, schema: &str, name: &str) -> Res
     while let Some(f) = all.iter().find(|f| !changed.contains(f.name()) && f.calls.iter().any(|c| changed.contains(c))) {
         changed.insert(f.name().to_string());
     }
+    rebuild_indexes_with(w, env, &|e| calls_any(e, &changed))
+}
+
+/// Czy wyrażenie woła funkcję o jednej z tych nazw, wprost albo w `CHECK` domeny?
+fn calls_any(e: &Bound, names: &HashSet<String>) -> bool {
+    e.any(&|e| match e {
+        Bound::User(c) => names.contains(c.func.name()),
+        Bound::DomainCheck(d) => d.elem_levels.iter().chain(&d.levels).any(|l| l.checks.iter().any(|(_, b)| calls_any(b, names))),
+        _ => false,
+    })
+}
+
+/// Po zaostrzeniu domeny: indeksy, których wyrażenie na nią rzutuje (może też robić to wołana funkcja), powstają od nowa. Wiersz, dla
+/// którego wyrażenia nie da się już policzyć, daje błąd od razu – inaczej nie dałoby się go później ani zmienić, ani usunąć.
+pub fn rebuild_domain_indexes(w: &mut WriteView, env: Env) -> Result<()> {
+    rebuild_indexes_with(w, env, &|e| e.any(&|e| matches!(e, Bound::User(_) | Bound::DomainCheck(_))))
+}
+
+/// Buduje od nowa indeksy, w których któreś wyrażenie spełnia `uses`.
+fn rebuild_indexes_with(w: &mut WriteView, env: Env, uses: &dyn Fn(&Bound) -> bool) -> Result<()> {
     for mut t in catalog::load_all_unbound(w)? {
         // przy okazji błąd, gdy funkcja z indeksu przestała być IMMUTABLE
         t.bind_indexes(Some(&CatalogCollations::with_schema(w, &t.schema)))?;
-        let uses = |ix: &catalog::Index| ix.exprs().any(|e| e.bound.any(&|e| matches!(e, Bound::User(c) if changed.contains(c.func.name()))));
-        let list: Vec<usize> = (0..t.indexes.len()).filter(|&i| uses(&t.indexes[i])).collect();
+        let list: Vec<usize> = (0..t.indexes.len()).filter(|&i| t.indexes[i].exprs().any(|e| uses(&e.bound))).collect();
         if list.is_empty() {
             continue;
         }

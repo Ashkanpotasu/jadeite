@@ -204,7 +204,7 @@ fn distinct_on() {
     db.execute("CREATE VIEW v AS SELECT DISTINCT ON (g) * FROM t ORDER BY g, id", &[]).unwrap();
     db.execute("ALTER TABLE t RENAME COLUMN g TO grp", &[]).unwrap();
     assert_eq!(text(db.query("SELECT id, g FROM v", &[])), "1|1;3|2;4|NULL");
-    assert_eq!(code(db.execute("DELETE FROM v", &[]).unwrap_err()), "0A000 cannot delete from view \"v\"");
+    assert_eq!(code(db.execute("DELETE FROM v", &[]).unwrap_err()), "55000 cannot delete from view \"v\"");
     db.check_integrity().unwrap();
 }
 

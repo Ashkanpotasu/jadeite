@@ -99,8 +99,18 @@ interface Engine {
     /** Czyszczenie archiwum WAL; zwraca liczbę usuniętych segmentów. */
     long pruneArchive(byte[] request) throws SQLException;
 
-    /** Sprawdzenie, że połączenie żyje ({@code Connection.isValid}); silnik lokalny zawsze odpowiada {@code true}. */
-    boolean ping(long conn);
+    /**
+     * Sprawdzenie, że połączenie żyje ({@code Connection.isValid}); silnik lokalny zawsze odpowiada {@code true}. {@code timeout} w
+     * milisekundach (0 = limit połączenia); po nim odpowiedzią jest {@code false}, a połączenie jest stracone.
+     */
+    boolean ping(long conn, int timeout);
+
+    /** Limit czekania na odpowiedź serwera w milisekundach (0 = bez); silnik lokalny nie ma na co czekać. */
+    default void setNetworkTimeout(int milliseconds) throws SQLException {}
+
+    default int networkTimeout() throws SQLException {
+        return 0;
+    }
 
     /** Część klucza indeksu: nazwa kolumny albo tekst wyrażenia; {@code desc} = kierunek DESC. */
     record Part(String text, boolean desc) {}

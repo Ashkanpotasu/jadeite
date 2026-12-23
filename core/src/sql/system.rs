@@ -146,6 +146,11 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
         "constraint_column_usage" => {
             "table_catalog table_schema table_name column_name constraint_catalog constraint_schema constraint_name"
         }
+        // nazwa klucza obcego może się powtórzyć w innej tabeli, a standard nie podaje tu tabeli; sterownik JDBC jej potrzebuje
+        "referential_constraints" if CATALOG_SCOPE.get() => {
+            "constraint_catalog constraint_schema constraint_name unique_constraint_catalog unique_constraint_schema \
+             unique_constraint_name match_option update_rule delete_rule table_name"
+        }
         "referential_constraints" => {
             "constraint_catalog constraint_schema constraint_name unique_constraint_catalog unique_constraint_schema \
              unique_constraint_name match_option update_rule delete_rule"
@@ -547,7 +552,9 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
                         "referential_constraints" => {
                             if let (Some(f), Some((p, key, ..))) = (foreign, &target) {
                                 let rest = [text("NONE"), rule(f.on_update), rule(f.on_delete)];
-                                rows.push([&id[..], &full(&p.schema, key), &rest].concat());
+                                let table = [text(&t.name)];
+                                let table = if catalog_scope { &table[..] } else { &[] };
+                                rows.push([&id[..], &full(&p.schema, key), &rest, table].concat());
                             }
                         }
                         "check_constraints" if c.kind == "CHECK" => {

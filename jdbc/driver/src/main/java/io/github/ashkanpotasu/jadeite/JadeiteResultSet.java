@@ -405,6 +405,11 @@ final class JadeiteResultSet implements ResultSet {
     @Override
     public int findColumn(String label) throws SQLException {
         checkOpen();
+        for (int i = 0; i < columns.length; i++) { // przy kolumnach "a" i "A" dokładna nazwa ma pierwszeństwo
+            if (columns[i].name().equals(label)) {
+                return i + 1;
+            }
+        }
         for (int i = 0; i < columns.length; i++) {
             if (columns[i].name().equalsIgnoreCase(label)) {
                 return i + 1;
@@ -459,8 +464,8 @@ final class JadeiteResultSet implements ResultSet {
         if (v instanceof Boolean b) {
             return b;
         }
-        if (v instanceof Number n && isWhole(n) && (n.longValue() == 0 || n.longValue() == 1)) {
-            return n.longValue() == 1;
+        if (v instanceof Number n && (n.doubleValue() == 0 || n.doubleValue() == 1)) {
+            return n.doubleValue() == 1;
         }
         if (v instanceof String s) {
             return switch (s.strip().toLowerCase(Locale.ROOT)) {
@@ -472,34 +477,18 @@ final class JadeiteResultSet implements ResultSet {
         throw new SQLDataException("Cannot cast to boolean: \"" + Wire.text(v) + "\"", "22P02");
     }
 
-    private static boolean isWhole(Number n) {
-        if (n instanceof Short || n instanceof Integer || n instanceof Long) {
-            return true;
-        }
-        if (n instanceof BigDecimal d) {
-            return d.signum() == 0 || d.stripTrailingZeros().scale() <= 0;
-        }
-        if (n instanceof Double d) {
-            return d == Math.rint(d);
-        }
-        if (n instanceof Float f) {
-            return f == Math.rint(f);
-        }
-        return false;
-    }
-
     /** Liczba całkowita z zakresu [min, max]; ułamek jest obcinany (jak w sterowniku PostgreSQL). */
     private long whole(int i, String type, long min, long max) throws SQLException {
         Object v = value(i);
         BigDecimal d;
         if (v == null) {
             return 0;
-        } else if (v instanceof Short s) {
-            d = BigDecimal.valueOf(s);
-        } else if (v instanceof Integer n) {
-            d = BigDecimal.valueOf(n);
-        } else if (v instanceof Long n) {
-            d = BigDecimal.valueOf(n);
+        } else if (v instanceof Integer || v instanceof Long || v instanceof Short) { // zwykły przypadek, bez BigDecimal
+            long n = ((Number) v).longValue();
+            if (n < min || n > max) {
+                throw bad(type, v);
+            }
+            return n;
         } else if (v instanceof Boolean b) {
             d = b ? BigDecimal.ONE : BigDecimal.ZERO;
         } else if (v instanceof BigDecimal n) {
@@ -515,6 +504,9 @@ final class JadeiteResultSet implements ResultSet {
                 throw bad(type, v);
             }
         } else {
+            throw bad(type, v);
+        }
+        if (d.precision() - (long) d.scale() > 20) { // np. tekst '1e999999999': tylu cyfr nie da się nawet wypisać
             throw bad(type, v);
         }
         BigInteger n = d.toBigInteger();

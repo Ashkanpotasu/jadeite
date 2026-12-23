@@ -1402,3 +1402,30 @@ i odtwarzanie do punktu, numeru i ostatniej transakcji. Wersja 0.9.0 odrzuca pli
 Wyniki i to, czego nie udało się odzyskać: `benchmarks.md`, sekcja 22j.
 
 **Zależności:** `cipher` 0.5.3, reszta bez nowszych wersji; `cargo audit` bez uwag, `THIRD-PARTY-NOTICES` odświeżone.
+
+## Audyt całego programu przed 0.10.0 (23 grudnia 2026)
+
+Prośba właściciela: sprawdzić całość, nie tylko nowości, i dopisać testy. Osobnego audytu wersji 0.7–0.9 nie było, bo cały ich kod jest w obecnej. Format 26 i protokół 24 bez zmian.
+
+**Nowe testy** (szukały błędów i zostają na stałe):
+- `core/tests/schema_changes.rs`: losowe zmiany schematu na obiektach, które używają się nawzajem. Po każdej instrukcji wszystko musi dać się odczytać i zapisać, a nieudana niczego nie zmienia. Ten test znalazł najwięcej.
+- `core/tests/logic.rs`: prawa logiki SQL na losowych zapytaniach (np. wiersze z `p`, `NOT p` i `p IS NULL` to razem wszystkie). Widzi błędy wspólne dla obu dróg, które porównuje `differential.rs`.
+- `core/src/panic_tests.rs`: panika w środku instrukcji.
+- `core/tests/audit.rs` i `AuditTest.java`: po jednym teście na znaleziony rodzaj błędu.
+- `data/postgres/{queries,plpgsql,ddl,dependencies,format_numbers}.sql`: ok. 600 nowych prób porównywanych z PostgreSQL 19.
+
+**Znalezione i poprawione, w skrócie:**
+- *Zapisane wyrażenia i zależności* (prawie wszystko w nowościach 0.10.0): przeniesienie, zmiana nazwy albo usunięcie sortowania, schematu, domeny, funkcji lub sekwencji używanej w cudzym opisie mogło uczynić tabelę albo całą bazę nieczytelną. Opisy odwołują się do siebie nawzajem, więc
+  wszystkie trzeba przeczytać, zanim ruszy się pierwszy. Zależności liczy teraz jedno miejsce, `names::dependents`.
+- *`ALTER SCHEMA ... RENAME` a domena z `CHECK` wołającym funkcję*: `CatalogCollations` nie przełączało ścieżki nazw i bazy nie dało się otworzyć (ziarno 85).
+- *Zaostrzenie domeny używanej w indeksie*: wpisu dla starego wiersza nie dało się już policzyć, więc wiersza nie można było usunąć (ziarno 50172). Takie indeksy powstają teraz od nowa (`routine::rebuild_domain_indexes`) i błąd jest od razu.
+  Świadoma różnica: PostgreSQL to przyjmuje, bo przy usuwaniu nie liczy wyrażenia ponownie.
+- *Panika w środku instrukcji*: warstwa JDBC ją łapie, ale transakcję dało się potem zatwierdzić ze zmianami do połowy. `Transaction::sql` i `run` ustawiają `failed` przed pracą i zdejmują po niej.
+- *Funkcja użytkownika w `CHECK` domeny*: rzutowanie stałej wyglądało na stałą, więc funkcja była liczona przy wyborze indeksu i kończyło się paniką `RefCell`.
+- *`to_char` liczb* napisane od nowa (`format/number.rs`), bo pojedyncze poprawki się nie sumowały.
+- *JDBC i serwer*: klucze obce o tej samej nazwie mieszały się w metadanych, `isValid` i `setNetworkTimeout` nie działały po TCP, a przejściowy błąd `accept` kończył nasłuch. Pełna lista jest w `CHANGELOG.md`.
+
+**Sprawdzenia:** 599 testów Rusta w debug i release, clippy na trzech systemach, trzy zestawy Mavena (Spring Boot 4, 3 i 2.7; sterownik 180 testów), 1800 losowych rund zmian schematu z sześciu ziaren po ostatniej poprawce. Szybkość bez zmian (20 pomiarów SQL, stara i nowa wersja naprzemiennie
+po 5 razy, różnice w granicach szumu).
+
+**Znane drobiazgi, świadomie zostawione:** `prepareCall` nie przyjmuje kilku instrukcji w jednym tekście, hasło podane w `--password` widać na liście procesów, `LocalDateTime` w tablicy `timestamptz` jest brane jako UTC, a generator jOOQ bierze jeden z dwóch warunków CHECK o tej samej nazwie w różnych tabelach.

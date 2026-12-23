@@ -281,7 +281,7 @@ public final class JadeiteServer implements AutoCloseable {
                 // sprzątanie przy zamykaniu JVM nie ma komu zgłosić błędu
             }
         }));
-        System.out.println("Jadeite server listening on 127.0.0.1:" + server.port() + ", databases in " + server.baseDir);
+        System.out.println("Jadeite server listening on " + server.bind + ":" + server.port() + ", databases in " + server.baseDir);
         // wątek nasłuchu nie jest demonem, więc JVM zostaje przy życiu po powrocie z main
     }
 
@@ -291,11 +291,13 @@ public final class JadeiteServer implements AutoCloseable {
             try {
                 socket = serverSocket.accept();
             } catch (IOException e) {
-                if (running) {
-                    // nie stop(): np. wyczerpane deskryptory – bez śladu serwer wyglądałby na żywy, a nie przyjmował połączeń
-                    System.err.println("Jadeite server stopped accepting connections: " + e);
+                if (!running || serverSocket.isClosed()) {
+                    return;
                 }
-                return;
+                // przejściowe (np. wyczerpane deskryptory plików): następne połączenia mają się znowu udawać
+                System.err.println("Jadeite server cannot accept a connection: " + e);
+                pause();
+                continue;
             }
             if (handlers.size() >= maxConnections) {
                 ExecutorService pool = rejectPool;
@@ -310,13 +312,20 @@ public final class JadeiteServer implements AutoCloseable {
             handlers.add(h);
             try {
                 h.thread.start();
-            } catch (Throwable t) {
+            } catch (Throwable t) { // zwykle OutOfMemoryError: system nie dał kolejnego wątku; już połączeni pracują dalej
                 handlers.remove(h);
                 closeQuietly(socket);
-                if (t instanceof Error err) {
-                    throw err;
-                }
+                System.err.println("Jadeite server cannot serve a connection: " + t);
             }
+        }
+    }
+
+    /** Krótka przerwa przed ponowieniem, żeby trwały błąd nie zajął całego procesora. */
+    private static void pause() {
+        try {
+            Thread.sleep(100);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

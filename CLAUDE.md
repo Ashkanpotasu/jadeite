@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (23 grudnia 2026): wszystkie kroki 0.10.0 (`22a`–`22j`) zrobione, format 26, protokół 24; wersje w repozytorium `0.10.0-SNAPSHOT` (Java) i `0.10.0` (crate-y), dokumenty gotowe do wydania z datą 23 grudnia 2026 (gdy tag powstanie innego dnia, popraw ją w `CHANGELOG.md`,
-`RELEASING.md` i w tabeli wersji niżej). Następne: tag `v0.10.0` (właściciel), potem podbicie wersji do `0.11.0`.
+Stan (23 grudnia 2026): wszystkie kroki 0.10.0 (`22a`–`22j`) zrobione, format 26, protokół 24; wersje w repozytorium `0.10.0-SNAPSHOT` (Java) i `0.10.0` (crate-y). Audyt całego programu też zrobiony (opis na końcu `docs/history.md`), dokumenty gotowe do wydania z datą 23 grudnia 2026 (gdy tag powstanie innego dnia, popraw ją w `CHANGELOG.md`,
+`RELEASING.md` i w tabeli wersji niżej). Czeka: `.expected` dla `queries`, `plpgsql`, `ddl`, `dependencies` i `format_numbers` z CI (do tego czasu zadanie `postgres` jest czerwone), potem porównanie i ewentualne poprawki. Następne: tag `v0.10.0` (właściciel), potem podbicie wersji do `0.11.0`.
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -207,6 +207,10 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/crash_tests.rs` | Testy awarii przy każdej operacji zapisu (oba tryby `SyncMode`) + awaria w trakcie odtwarzania |
 | `src/sync.rs`, `src/sched_tests.rs` | Blokady, liczniki i zegar silnika (0.10.0, 22i): w zwykłej kompilacji to `std`, w testach mogą iść przez planistę, który wybiera kolejność wątków z ziarna i ma własny zegar (to samo ziarno = ten sam przebieg). `JADEITE_SCHED_ROUNDS`/`SEED`/`TRACE` |
 | `src/fuzz_tests.rs` | Psucie plików (22i): WAL, nagłówek, blok klucza, segmenty archiwum, także z poprawną sumą kontrolną. `JADEITE_FILE_ROUNDS`/`SEED` |
+| `src/panic_tests.rs` | Panika w środku instrukcji: transakcja musi zostać przerwana (audyt 0.10.0) |
+| `tests/schema_changes.rs` | Losowe zmiany schematu na powiązanych obiektach (audyt 0.10.0); **nowy rodzaj obiektu albo zależności dopisz też tutaj**. `JADEITE_DDL_ROUNDS`/`SEED`/`LOG` |
+| `tests/logic.rs` | Prawa logiki SQL na losowych zapytaniach (audyt 0.10.0). `JADEITE_LOGIC_ROUNDS`/`SEED` |
+| `tests/audit.rs`, Java `AuditTest` | Błędy znalezione w audycie 0.10.0, po jednym teście na rodzaj |
 | `tests/fuzz.rs` | Psucie tekstu SQL i PL/pgSQL (22i): materiałem są napisy z naszych testów; pilnuje też, że opis kolumn i widok dają to samo co zapytanie. `JADEITE_FUZZ_ROUNDS`/`SEED`/`LOG` |
 | `src/page.rs` | Stałe stron, typy stron, CRC32C, helpery odczytu/zapisu liczb (little-endian) |
 | `src/pager.rs` | Nagłówek, indeks wersji stron (MVCC), snapshoty (`Snapshot`/`View`), pisarz (`WriteView`), commit/rollback, group commit, checkpoint; traity `PageRead`/`PageWrite` |
@@ -225,7 +229,8 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/json.rs` | `Jsonb` (postać binarna), `Json` (sprawdzony tekst): parser z błędami jak w PostgreSQL, nawigacja bez kopiowania (`Node`), kolejność i klucz indeksu, `@>`, `\|\|`, `jsonb_set` itd. |
 | `src/sql/jsonfn.rs` | Operatory i funkcje JSON w SQL: wiązanie typów (`bind_op`, `bind_call`) → `Bound::Json(JsonCall)`, wykonanie (`eval_json`), agregaty `jsonb_agg`/`jsonb_object_agg` |
 | `src/sql/func.rs` | Funkcje skalarne jak w PostgreSQL (tekst, liczby, `extract`/`date_part`/`date_trunc`, `greatest`/`least`, `random`): wiązanie (`bind` → `Bound::Call(Call)`, wybór wariantu jak w PostgreSQL) i wykonanie (`eval_call`); `Call::stable` = funkcja STABLE (nie do indeksu) |
-| `src/sql/format.rs` | `to_char` liczb, `to_timestamp(epoka)` i `format` (0.5.0, 16b); `format` nieścisły wobec argumentów; zgodność CI w `data/postgres/format.sql` |
+| `src/sql/format/number.rs` | `to_char` liczb według wzorca (audyt 0.10.0); zgodność CI w `data/postgres/format_numbers.sql` |
+| `src/sql/format.rs` | `to_timestamp(epoka)` i `format` (0.5.0, 16b); `format` nieścisły wobec argumentów; zgodność CI w `data/postgres/format.sql` |
 | `src/sql/format/{pattern,moment,input}.rs` | Daty i czas według wzorca (0.6.0, 18h–18i): wspólny podział wzorca (`FM` tylko na następne pole), zapis (`to_char` chwil, `time` i interwałów), czytanie (`to_date`, `to_timestamp`); zgodność CI w `data/postgres/{to_char,to_timestamp}.sql` |
 | `src/sql/regex.rs` | Własny silnik ARE (0.5.0, 16e1): parser wzorców + matcher CPS (najdłuższe na najwcześniejszej pozycji, backtracking); operatory `~`/`~*`/`!~`/`!~*` przez `Scalar::Regex`; zgodność CI w `data/postgres/regex.sql` |
 | `src/sql/jsonpath.rs` | Ścieżki SQL/JSON (0.5.0, 16f; przebudowane w 0.7.0, 19c): budowa ścieżki (`Expr`, `Step`, `Method`), druk kanoniczny (`to_string` jak `jsonpath_out`), `path_match`/`path_first`/`path_array`; typ `jsonpath` (kod katalogu 28), operatory `@?`/`@@` i `jsonb_path_*`; zgodność CI w `data/postgres/{jsonpath,jsonpath_methods}.sql` |
@@ -765,7 +770,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   nazwa kolumny czytanej wyżej. Kolumna użyta w `JOIN ... USING` (`ColumnRef::in_using`) → `0A000` (przepisania `USING` jeszcze nie ma).
   Krok 2 (zapis): jak przepisanie w PostgreSQL – `view::writable` sprowadza widok (rekurencyjnie, przez widoki pod nim) do tabeli bazowej
   (`Writable`): zapytanie widoku wiązane z kolumnami relacji w FROM (`bind_level`, powody „not automatically updatable” w kolejności
-  PostgreSQL, błąd 0A000 z detalem), kolumna widoku → miejsce w „wierszu rozszerzonym” = wiersz tabeli + kolumny liczone kolejnych widoków
+  PostgreSQL, błąd 55000 z detalem), kolumna widoku → miejsce w „wierszu rozszerzonym” = wiersz tabeli + kolumny liczone kolejnych widoków
   (tylko miejsce < liczby kolumn tabeli można zmieniać; inaczej `cannot insert into column ... of view ...` z nazwą widoku, w którym kolumna
   jest liczona). Wyrażenia instrukcji wiąże się z kolumnami widoku (`shape`), potem `remap`. Warunki widoków + WHERE dzielone na część nad
   kolumnami tabeli (indeksy, `matching`) i resztę na wierszu rozszerzonym. `CHECK OPTION` jak `rewriteTargetView`: warunek widoku sprawdzany,
@@ -1058,6 +1063,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Nazwy w zapisanych wyrażeniach (0.10.0, 22d i 22i, `expr::stored_path`, `names.rs`)**: funkcje, typy, sortowania i sekwencje z CHECK, DEFAULT, WHEN, indeksów, domen i kolumn generowanych są szukane tylko w schemacie obiektu i w `public`, nigdy w `search_path` sesji. Nazwa z innego
   schematu dostaje go w tekście przy tworzeniu (`names::anchored`). **Nowe miejsce zapisujące wyrażenie w katalogu musi iść przez `anchored`, być wiązane przez `Session::with_stored_path` albo `in_schema` i trafić do `names::moved` oraz `labels::renamed`** (inaczej `RENAME`, `SET SCHEMA` albo `RENAME VALUE` je zepsuje, a tabeli nie da się otworzyć).
   Zwykły przypadek (`public` i domyślna ścieżka) nic nie kopiuje; bez tego skrótu zapis zwalniał o 10%.
+- **Zależności w zapisanych tekstach (audyt 0.10.0)**: co używa typu, sortowania albo sekwencji, mówi `names::dependents`, a funkcji – `routine::dependents`; `DROP` i `CASCADE` korzystają tylko z nich. Opisy odwołują się do siebie nawzajem, więc **przed przeniesieniem albo zmianą nazwy
+  przeczytaj wszystkie opisy, a dopiero potem zapisuj**. Każda implementacja `Lookup`, która wiąże zapisany tekst, musi mieć `swap_path`/`restore_path`, a kod czytający opis tabeli – ustawione mapy typów (`ENUM`, domeny). Zmiana, przez którą wyrażenie z indeksu może dać błąd dla istniejącego wiersza
+  (funkcja, domena), musi zbudować ten indeks od nowa (`routine::rebuild_indexes_with`), bo usunięcie wiersza liczy wpis ponownie.
+- **Rzutowanie na domenę nie jest stałą (audyt 0.10.0)**: jej `CHECK` może wołać funkcję użytkownika, a tej nie wolno liczyć przy wyborze klucza lub indeksu (`Cx.source` jest wtedy pożyczone).
+- **Panika w instrukcji (audyt 0.10.0)**: `Transaction::sql`/`run` ustawiają `failed` przed pracą i zdejmują dopiero po niej. Nowa droga wykonania SQL w transakcji musi robić to samo.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
   idzie jako `double precision`, `numeric` zostaje `numeric`; `extract` zwraca `numeric` (sekundy ze skalą 6), `date_part` – `double`;
   `date_trunc(date)` daje `timestamptz`. Składnia specjalna (`extract(f FROM x)`, `substring(x FROM a FOR b)`, `position(a IN b)`,
@@ -1134,7 +1144,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - JDBC: brak wyników modyfikowalnych i `TYPE_SCROLL_SENSITIVE` (przewijany wynik trzyma wszystkie wiersze w pamięci), sekwencji `{fn ...}`; `Blob`/`Clob` to kopie całej wartości w pamięci (`bytea`/`text`, bez dużych obiektów `oid`); `busyTimeout`
   i inne ustawienia są wspólne dla bazy (bierze je pierwsze połączenie); `date_trunc(.., ?)` z `java.sql.Timestamp` liczy
   na czasie lokalnym JVM (świadomie: sesja jest w UTC, a pgjdbc ustawia jej strefę JVM); lokalny `./mvnw package` wkłada do JAR-a tylko bibliotekę bieżącego
-  systemu (komplet składa CI); nazwy kluczy obcych łączone bez tabeli; `getIndexInfo`: `CARDINALITY`/`PAGES` = 0.
+  systemu (komplet składa CI); `getIndexInfo`: `CARDINALITY`/`PAGES` = 0.
 - Liquibase: `createTrigger` i `createFunction` są tylko w płatnej wersji (wyzwalacze przez `<sql>`); `diff` nietestowane, `generateChangelog` tylko podstawowo.
 - `SET` tylko dla `search_path` (22a), `TIME ZONE` (18l), `synchronous_commit` (19g) i parametrów `hnsw.*` (8d2a).
 - `INTERVAL`: brak nieskończoności (`infinity`), wyjścia w stylu SQL-standard / ISO i `IntervalStyle`, wejścia ISO w postaci

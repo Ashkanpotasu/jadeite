@@ -19,7 +19,7 @@ use super::exec::Env;
 use super::expr::{parse_regclass, stored_path};
 use super::lexer::{Tok, Token, tokenize};
 use super::parser::{parse_expr, quote_ident};
-use super::routine::Param;
+use super::routine::{Dependent, Param};
 use super::temp;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -160,6 +160,103 @@ fn replace(text: &str, edits: Vec<(usize, usize, String)>) -> Option<String> {
         out.replace_range(start..end, &new);
     }
     Some(out)
+}
+
+/// Obiekt szukany w zapisanych tekstach.
+struct Wanted<'a> {
+    kind: Kind,
+    schema: &'a str,
+    name: &'a str,
+}
+
+impl Wanted<'_> {
+    /// Czy tekst z opisu obiektu ze schematu `home` używa tego obiektu?
+    fn is_in(&self, p: &mut dyn PageRead, home: &str, text: &str) -> Result<bool> {
+        if !text.to_lowercase().contains(&self.name.to_lowercase()) {
+            return Ok(false); // zwykły przypadek, bez dzielenia tekstu na słowa
+        }
+        for f in find(text)?.into_iter().filter(|f| f.kind == self.kind && f.name == self.name) {
+            let schema = match f.schema {
+                Some(s) => Some(s),
+                None => resolve(p, &stored_path(home), &f)?,
+            };
+            if schema.as_deref() == Some(self.schema) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Wszystko, czego zapisane wyrażenie używa typu, sortowania albo sekwencji. Funkcje szuka `routine::dependents` (tam liczą się też typy
+/// argumentów), a widoki każdy rodzaj obiektu po swojemu.
+pub(super) fn dependents(w: &mut WriteView, kind: Kind, schema: &str, name: &str) -> Result<Vec<Dependent>> {
+    let wanted = Wanted { kind, schema, name };
+    let mut out = Vec::new();
+    for t in catalog::load_all_unbound(&mut *w)? {
+        let part = || (t.schema.clone(), t.name.clone());
+        for c in &t.columns {
+            if let Some((_, text)) = &c.default
+                && wanted.is_in(w, &t.schema, text)?
+            {
+                let ((schema, table), column) = (part(), c.name.clone());
+                out.push(if c.generated { Dependent::Generated { schema, table, column } } else { Dependent::Default { schema, table, column } });
+            }
+        }
+        for c in &t.checks {
+            if wanted.is_in(w, &t.schema, &c.text)? {
+                let (schema, table) = part();
+                out.push(Dependent::Check { schema, table, name: c.name.clone() });
+            }
+        }
+        for ix in &t.indexes {
+            for e in ix.exprs() {
+                if wanted.is_in(w, &t.schema, &e.text)? {
+                    let (schema, table) = part();
+                    out.push(Dependent::Index { schema, table, name: ix.name.clone() });
+                    break;
+                }
+            }
+        }
+        for tr in &t.triggers {
+            if let Some((_, text)) = &tr.when
+                && wanted.is_in(w, &t.schema, text)?
+            {
+                let (schema, table) = part();
+                out.push(Dependent::Trigger { schema, table, name: tr.name.clone() });
+            }
+        }
+    }
+    for v in catalog::load_all_views(&mut *w)? {
+        for tr in &v.triggers {
+            if let Some((_, text)) = &tr.when
+                && wanted.is_in(w, &v.schema, text)?
+            {
+                out.push(Dependent::ViewTrigger { schema: v.schema.clone(), view: v.name.clone(), name: tr.name.clone() });
+            }
+        }
+    }
+    for d in catalog::load_all_types(&mut *w)?.1 {
+        if let Some(text) = &d.default
+            && wanted.is_in(w, &d.schema, text)?
+        {
+            out.push(Dependent::DomainDefault { schema: d.schema.clone(), domain: d.name.clone() });
+        }
+        for c in &d.checks {
+            if wanted.is_in(w, &d.schema, &c.expr)? {
+                out.push(Dependent::DomainCheck { schema: d.schema.clone(), domain: d.name.clone(), name: c.name.clone() });
+            }
+        }
+    }
+    for f in catalog::load_all_functions(&mut *w)? {
+        for (_, text) in f.params.iter().filter_map(|p| p.default.as_ref()) {
+            if wanted.is_in(w, &f.schema, text)? {
+                out.push(Dependent::Function { shown: f.display_signature(), signature: f.qualified_signature() });
+                break;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Tekst wyrażenia ze schematami przy nazwach spoza schematu `schema`. `None` = bez zmian.

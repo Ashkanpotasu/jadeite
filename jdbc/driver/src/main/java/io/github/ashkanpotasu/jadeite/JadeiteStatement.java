@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -196,7 +197,21 @@ class JadeiteStatement implements Statement {
             return sql;
         }
         // przed końcowymi komentarzami i średnikami (za `-- ...` RETURNING trafiłby do komentarza)
-        return sql.substring(0, SqlText.codeEnd(sql)) + " RETURNING " + (columns.length == 0 ? "*" : String.join(", ", columns));
+        return sql.substring(0, SqlText.codeEnd(sql)) + " RETURNING " + (columns.length == 0 ? "*"
+                : String.join(", ", Arrays.stream(columns).map(JadeiteStatement::returned).toList()));
+    }
+
+    /**
+     * Nazwa kolumny z {@code prepareStatement(sql, new String[] {...})}. W cudzysłowie, bo może być słowem kluczowym ({@code user}) albo mieć
+     * wielkie litery ({@code "userId"}); sterownik PostgreSQL robi tak samo. Same wielkie litery ({@code ID}) to zwykła nazwa zapisana inaczej.
+     */
+    private static String returned(String column) {
+        String name = column.strip();
+        if (name.startsWith("\"") || name.equals("*")) {
+            return name;
+        }
+        String plain = name.equals(name.toUpperCase(Locale.ROOT)) ? name.toLowerCase(Locale.ROOT) : name;
+        return '"' + plain.replace("\"", "\"\"") + '"';
     }
 
     /** INSERT, UPDATE albo DELETE, także za listą {@code WITH} (jej zapytania stoją w nawiasach). */

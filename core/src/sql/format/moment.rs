@@ -187,7 +187,7 @@ impl Fields {
 }
 
 /// Angielska końcówka liczebnika porządkowego.
-fn ordinal(number: &str) -> &'static str {
+pub(super) fn ordinal(number: &str) -> &'static str {
     let digits = number.as_bytes();
     let teen = digits.len() > 1 && digits[digits.len() - 2] == b'1';
     match digits.last() {

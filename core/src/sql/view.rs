@@ -540,11 +540,14 @@ pub fn before_rename(w: &mut WriteView, env: Env, schema: &str, relation: &str, 
         let mut edits = Vec::new();
         match column {
             None => {
+                // nowa nazwa stoi już w tekście (inna tabela, alias, WITH...): relacja zachowuje starą jako alias, żeby się nie pomyliły
+                let taken = tokens.iter().any(|t| matches!(&t.tok, Tok::Word(w) | Tok::Quoted(w) if w == new));
                 for r in relations.iter().filter(|r| r.schema == schema && r.name == relation) {
                     let (start, end) = relation_span(&tokens, r.pos)?;
-                    edits.push((start, end, qualified_ident(schema, new)));
+                    let alias = if taken && !r.aliased { format!(" AS {}", quote_ident(relation)) } else { String::new() };
+                    edits.push((start, end, qualified_ident(schema, new) + &alias));
                 }
-                for c in rec.refs.borrow().iter() {
+                for c in rec.refs.borrow().iter().filter(|_| !taken) {
                     let r = &relations[c.relation];
                     if let (Some(q), true, false) = (c.qualifier, r.schema == schema && r.name == relation, r.aliased) {
                         edits.push((q, tokens[token_at(&tokens, q)?].end, quote_ident(new)));
@@ -1098,7 +1101,7 @@ fn resolve(b: &Binder, v: &View, op: Op, instead: Instead, above: bool, depth: u
         bind_level(b, &v.query, op != Op::Delete)?
     };
     let level = level.map_err(|reason| {
-        let mut e = sql_err("0A000", format!("cannot {} view \"{}\"", op.on_view(), v.name));
+        let mut e = sql_err("55000", format!("cannot {} view \"{}\"", op.on_view(), v.name));
         set_detail(&mut e, reason.into());
         e.with_hint(op.hint())
     })?;
@@ -1149,7 +1152,7 @@ fn triggered(b: &Binder, v: &View) -> Result<Writable> {
     Ok(Writable { shape: table.clone(), table, map, computed: vec![], origin: vec![], filter: vec![], checks: vec![], instead: Some(kind) })
 }
 
-/// Widok jako cel INSERT, UPDATE albo DELETE; błąd 0A000, gdy nie da się przez niego zmieniać danych. `merge` = zdarzenia z MERGE.
+/// Widok jako cel INSERT, UPDATE albo DELETE; błąd 55000, gdy nie da się przez niego zmieniać danych. `merge` = zdarzenia z MERGE.
 pub fn writable(b: &Binder, v: &View, op: Op, merge: Option<u8>) -> Result<Writable> {
     let instead = merge.map_or(Instead::Events(op.event()), Instead::Merge);
     resolve(&Binder { ctes: None, ..*b }, v, op, instead, false, 0) // zapytanie widoku nie widzi WITH instrukcji
@@ -1159,7 +1162,7 @@ pub fn writable(b: &Binder, v: &View, op: Op, merge: Option<u8>) -> Result<Writa
 pub fn updatability(b: &Binder, v: &View) -> Result<Option<Vec<bool>>> {
     match resolve(b, v, Op::Delete, Instead::Ignore, false, 0) {
         Ok(w) => Ok(Some(w.map.iter().map(|&p| p < w.table.columns.len()).collect())),
-        Err(e) if e.sqlstate() == "0A000" => Ok(None),
+        Err(e) if e.sqlstate() == "55000" => Ok(None),
         Err(e) => Err(e),
     }
 }

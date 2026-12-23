@@ -14,7 +14,7 @@ use super::domain::{self, DomainCheck, DomainDef};
 use super::enum_type::{self, EnumDef, EnumLabel};
 use super::exec::{Checks, ColumnInfo, Env, add_index_entry, bind_checks, bind_generated, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
 use super::plan::output_name;
-use super::routine::{self, InUse};
+use super::routine::{self, Dependent, InUse};
 use super::expr::{Binder, Bound, ScopeTable, Session, eval};
 use super::names::{self, Kind, Moves};
 use super::foreign::{key_of, missing_parent, parent_exists};
@@ -258,47 +258,53 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
     if comment.is_some() {
         catalog::comment_schema(w, new_s, &comment)?;
     }
+    // Opisy wskazują na siebie nawzajem (sortowania, typy, wiersze tabel), więc wszystkie trzeba przeczytać, zanim ruszy się pierwszy
+    let (enums, domains) = catalog::load_all_types(&mut *w)?;
+    let functions = catalog::load_all_functions(&mut *w)?;
+    let views = catalog::load_all_views(&mut *w)?;
+    let tables = catalog::load_all_unbound(&mut *w)?;
     // Przenieś sekwencje
     for seq in catalog::load_sequences_in(&mut *w, old_s)? {
         catalog::move_sequence(w, &seq, new_s)?;
     }
     // Przenieś sortowania
+    let to_new = |schema: &str, _: &str| (schema == old_s).then(|| new_s.clone());
     for mut c in catalog::load_collations_in(&mut *w, old_s)? {
         catalog::drop_collation(w, old_s, &c.name)?;
         c.schema = new_s.clone();
         catalog::save_collation(w, &c)?;
     }
     // Przenieś typy użytkownika (ENUM i DOMAIN)
-    let (enums, domains) = catalog::load_types_in(&mut *w, old_s)?;
-    for ty in enums {
-        catalog::move_enum(w, &ty, new_s, &ty.name)?;
+    for ty in enums.iter().filter(|e| e.schema == *old_s) {
+        catalog::move_enum(w, ty, new_s, &ty.name)?;
     }
-    for d in domains {
-        catalog::move_domain(w, &d, new_s, &d.name)?;
+    for mut d in domains {
+        let moved = move_collation(&mut d.collation_schema, d.collation_name.as_deref(), &to_new);
+        if d.schema == *old_s {
+            catalog::move_domain(w, &d, new_s, &d.name)?;
+        } else if moved {
+            catalog::save_domain(w, &d)?;
+        }
     }
     refresh_types(w, env)?;
-    // Przenieś funkcje
-    for mut f in catalog::load_functions_in(&mut *w, old_s)? {
-        catalog::drop_function(w, &f)?;
-        f.schema = new_s.clone();
-        if let Some((rs, _)) = &mut f.row_of
-            && rs == old_s
-        {
-            *rs = new_s.clone();
+    // Przenieś funkcje i popraw te, które zwracają wiersz przenoszonej tabeli
+    for mut f in functions {
+        let in_old = f.schema == *old_s;
+        let row_of = f.row_of.as_mut().filter(|(schema, _)| schema == old_s);
+        if !in_old && row_of.is_none() {
+            continue;
+        }
+        if let Some((schema, _)) = row_of {
+            *schema = new_s.clone();
+        }
+        if in_old {
+            catalog::drop_function(w, &f)?;
+            f.schema = new_s.clone();
         }
         catalog::save_function(w, &f)?;
     }
-    // Zaktualizuj `row_of` w funkcjach z innych schematów
-    for mut f in catalog::load_all_functions(&mut *w)? {
-        if let Some((rs, _)) = &mut f.row_of
-            && rs == old_s
-        {
-            *rs = new_s.clone();
-            catalog::save_function(w, &f)?;
-        }
-    }
     // Przenieś widoki i zaktualizuj schematy funkcji wyzwalaczy
-    for mut v in catalog::load_all_views(&mut *w)? {
+    for mut v in views {
         let in_old = v.schema == *old_s;
         let mut trig_changed = false;
         for tr in &mut v.triggers {
@@ -316,9 +322,9 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
         }
     }
     // Przenieś tabele, ich indeksy oraz zaktualizuj FK/wyzwalacze/sortowania we wszystkich tabelach
-    for mut t in catalog::load_all_unbound(&mut *w)? {
+    for mut t in tables {
         let in_old = t.schema == *old_s;
-        let mut changed = false;
+        let mut changed = move_collations(&mut t, &to_new);
         for f in &mut t.foreign {
             if f.schema == *old_s {
                 f.schema = new_s.clone();
@@ -329,20 +335,6 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
             if tr.function_schema == *old_s {
                 tr.function_schema = new_s.clone();
                 changed = true;
-            }
-        }
-        for col in &mut t.columns {
-            if col.collation_schema.as_deref() == Some(old_s.as_str()) {
-                col.collation_schema = Some(new_s.clone());
-                changed = true;
-            }
-        }
-        for ix in &mut t.indexes {
-            for c in ix.collations.iter_mut().flatten() {
-                if c.0 == *old_s {
-                    c.0 = new_s.clone();
-                    changed = true;
-                }
             }
         }
         if in_old {
@@ -365,6 +357,33 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
         crate::cache::lock(d).rename_schema(old_s, new_s);
     }
     catalog::drop_schema_entry(w, old_s)
+}
+
+/// Nowy schemat sortowania o podanym schemacie i nazwie; `None` = zostaje na miejscu.
+type NewHome<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
+
+fn move_collation(schema: &mut Option<String>, name: Option<&str>, to: NewHome) -> bool {
+    let new = schema.as_deref().zip(name).and_then(|(s, n)| to(s, n));
+    let moved = new.is_some();
+    if moved {
+        *schema = new;
+    }
+    moved
+}
+
+/// Poprawia schematy sortowań w opisie tabeli (kolumny i części indeksów). Czy coś się zmieniło?
+fn move_collations(t: &mut Table, to: NewHome) -> bool {
+    let mut changed = false;
+    for c in &mut t.columns {
+        changed |= move_collation(&mut c.collation_schema, c.collation_name.as_deref(), to);
+    }
+    for (schema, name) in t.indexes.iter_mut().flat_map(|ix| ix.collations.iter_mut().flatten()) {
+        if let Some(new) = to(schema, name) {
+            *schema = new;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// `SET SCHEMA`: obiekt tymczasowy zostaje w swoim schemacie.
@@ -568,29 +587,24 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
                 .ok_or_else(|| collation::unknown(&name.name))?;
             view::before_collation_set_schema(w, env, &old_schema, &coll.name, &target)?;
             names::moved(w, &Moves::one(Kind::Collation, [&old_schema, &coll.name], [&target, &coll.name]))?;
+            // przed przeniesieniem: potem tabel i domen z tym sortowaniem nie dałoby się przeczytać
+            let tables = catalog::load_all_unbound(&mut *w)?;
+            let domains = catalog::load_all_types(&mut *w)?.1;
             catalog::drop_collation(w, &old_schema, &coll.name)?;
             def.schema = target.clone();
             catalog::save_collation(w, &def)?;
-            for mut t in catalog::load_all_unbound(&mut *w)? {
-                let mut changed = false;
-                for c in &mut t.columns {
-                    if c.collation_schema.as_deref() == Some(old_schema.as_str()) && c.collation_name.as_deref() == Some(coll.name.as_str()) {
-                        c.collation_schema = Some(target.clone());
-                        changed = true;
-                    }
-                }
-                for ix in &mut t.indexes {
-                    for c in ix.collations.iter_mut().flatten() {
-                        if c.0 == old_schema && c.1 == coll.name {
-                            c.0 = target.clone();
-                            changed = true;
-                        }
-                    }
-                }
-                if changed {
+            let to = |schema: &str, name: &str| (schema == old_schema && name == coll.name).then(|| target.clone());
+            for mut t in tables {
+                if move_collations(&mut t, &to) {
                     catalog::save_table(w, &t)?;
                 }
             }
+            for mut d in domains {
+                if move_collation(&mut d.collation_schema, d.collation_name.as_deref(), &to) {
+                    catalog::save_domain(w, &d)?;
+                }
+            }
+            refresh_types(w, env)?;
             Ok(())
         }
         SchemaObjKind::Function | SchemaObjKind::Procedure | SchemaObjKind::Routine => {
@@ -613,6 +627,11 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
             }
             let old_schema = f.schema.clone();
             let fname = f.name().to_string();
+            // kto woła którą z funkcji, które za chwilę będą wariantami tej samej nazwy
+            let mut users = Vec::new();
+            for g in existing.iter().chain((!existing.is_empty()).then_some(&f)) {
+                users.push(routine::dependents(w, env, g)?);
+            }
             if catalog::load_functions(&mut *w, &old_schema, &fname)?.len() == 1 {
                 view::before_function_set_schema(w, env, &old_schema, &fname, &target)?;
                 names::moved(w, &Moves::one(Kind::Function, [&old_schema, &fname], [&target, &fname]))?;
@@ -625,28 +644,43 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
             catalog::drop_function(w, &f)?;
             f.schema = target.clone();
             catalog::save_function(w, &f)?;
-            for mut t in catalog::load_all_unbound(&mut *w)? {
-                let mut changed = false;
-                for tr in &mut t.triggers {
-                    if tr.function_schema == old_schema && tr.function == fname {
-                        tr.function_schema = target.clone();
-                        changed = true;
+            // wyzwalacz woła zawsze wariant bez parametrów
+            if f.vars.list.is_empty() {
+                for mut t in catalog::load_all_unbound(&mut *w)? {
+                    let mut changed = false;
+                    for tr in &mut t.triggers {
+                        if tr.function_schema == old_schema && tr.function == fname {
+                            tr.function_schema = target.clone();
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        catalog::save_table(w, &t)?;
                     }
                 }
-                if changed {
-                    catalog::save_table(w, &t)?;
+                for mut v in catalog::load_all_views(&mut *w)? {
+                    let mut changed = false;
+                    for tr in &mut v.triggers {
+                        if tr.function_schema == old_schema && tr.function == fname {
+                            tr.function_schema = target.clone();
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        catalog::save_view(w, &v)?;
+                    }
                 }
             }
-            for mut v in catalog::load_all_views(&mut *w)? {
-                let mut changed = false;
-                for tr in &mut v.triggers {
-                    if tr.function_schema == old_schema && tr.function == fname {
-                        tr.function_schema = target.clone();
-                        changed = true;
-                    }
-                }
-                if changed {
-                    catalog::save_view(w, &v)?;
+            // w tekstach jest sama nazwa, więc obok innego wariantu zapisane wywołanie mogłoby zmienić znaczenie albo stać się niejednoznaczne
+            for (g, before) in existing.iter().chain(std::iter::once(&f)).zip(users) {
+                let same = match routine::dependents(w, env, g) {
+                    Ok(after) => after == before,
+                    Err(Error::Sql(e)) if e.code == "42725" => false,
+                    Err(e) => return Err(e),
+                };
+                if !same {
+                    let msg = format!("cannot move function {} to schema \"{target}\" because it has another function with this name and existing objects use one of them", f.signature());
+                    return Err(sql_err_at("0A000", msg, name.pos()));
                 }
             }
             Ok(())
@@ -1161,6 +1195,16 @@ pub fn drop_tables(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists:
             other.foreign.retain(|f| !(f.schema == t.schema && f.table == t.name));
             catalog::save_table(w, &other)?;
         }
+        for name in t.columns.iter().filter_map(|c| c.sequence.as_ref()) {
+            let goes = |table: (&str, &str), _: &str| going.iter().any(|(gs, gn)| (gs.as_str(), gn.as_str()) == table);
+            let others = sequence_dependents(w, &t.schema, name, &goes)?;
+            if !cascade && let Some(d) = others.first() {
+                let mut e = sql_err("2BP01", format!("cannot drop table {} because other objects depend on it", catalog::display_object(&t.schema, &t.name)));
+                set_detail(&mut e, format!("{d} depends on sequence {}", catalog::display_object(&t.schema, name)));
+                return Err(e.with_hint(CASCADE_HINT));
+            }
+            routine::drop_list(w, env, &others)?;
+        }
         catalog::drop_table(w, t)?;
     }
     Ok(())
@@ -1470,7 +1514,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 let msg = format!("column \"{}\" of relation \"{}\" is not an identity column", name.text, t.name);
                 return Err(sql_err_at("55000", msg, name.pos));
             }
-            drop_owned_sequence(w, env, &t.schema, &mut t.columns[c])?;
+            drop_owned_sequence(w, env, t, c, false)?;
         }
         Alter::SetSchema(new_schema) => {
             return move_table_schema(w, env, t, new_schema);
@@ -1682,9 +1726,9 @@ pub(super) fn drop_column(w: &mut WriteView, env: Env, t: &mut Table, mut c: usi
         drop_column(w, env, t, g, true)?;
         c -= usize::from(g < c);
     }
+    drop_owned_sequence(w, env, t, c, cascade)?;
     let mut new = t.clone();
-    let mut gone = new.columns.remove(c);
-    drop_owned_sequence(w, env, &t.schema, &mut gone)?;
+    let gone = new.columns.remove(c);
     new.foreign.retain(|f| !f.columns.contains(&c));
     new.checks.retain(|check| {
         let mut uses = false;
@@ -1841,13 +1885,35 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
     })
 }
 
-fn drop_owned_sequence(w: &mut WriteView, env: Env, schema: &str, c: &mut Column) -> Result<()> {
-    if let Some(name) = c.sequence.take()
-        && let Some(s) = env.shared.objects.sequence_in(w, true, schema, &name)?
-    {
+fn drop_owned_sequence(w: &mut WriteView, env: Env, t: &mut Table, c: usize, cascade: bool) -> Result<()> {
+    let Some(name) = t.columns[c].sequence.take() else { return Ok(()) };
+    let own = t.columns[c].name.clone();
+    let others = sequence_dependents(w, &t.schema, &name, &|table, column| t.same_as(table.0, table.1) && column == own)?;
+    if !cascade && let Some(d) = others.first() {
+        return Err(sql_err("2BP01", format!("cannot drop column {own} of table {} because other objects depend on it", t.name))
+            .with_detail(format!("{d} depends on sequence {}", catalog::display_object(&t.schema, &name)))
+            .with_hint(CASCADE_HINT));
+    }
+    routine::drop_list(w, env, &others)?;
+    // opis tej tabeli jest w ręku wołającego, więc zmiana z pliku by przepadła
+    for d in &others {
+        if let Dependent::Default { schema, table, column } = d
+            && t.same_as(schema, table)
+        {
+            t.columns.iter_mut().filter(|x| x.name == *column).for_each(|x| x.default = None);
+        }
+    }
+    if let Some(s) = env.shared.objects.sequence_in(w, true, &t.schema, &name)? {
         catalog::drop_sequence(w, &s)?;
     }
     Ok(())
+}
+
+/// Kto poza `skip` ((schemat, tabela), kolumna) bierze numery z tej sekwencji?
+fn sequence_dependents(w: &mut WriteView, schema: &str, name: &str, skip: &dyn Fn((&str, &str), &str) -> bool) -> Result<Vec<Dependent>> {
+    let mut list = names::dependents(w, names::Kind::Sequence, schema, name)?;
+    list.retain(|d| !matches!(d, Dependent::Default { schema, table, column } if skip((schema, table), column)));
+    Ok(list)
 }
 
 /// Zmienia nazwę w tekstach CHECK i wyrażeń indeksów.
@@ -2331,43 +2397,32 @@ pub fn drop_sequence(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: boo
     let Some(seq) = found else {
         return no_sequence(n, if_exists);
     };
-    let seq_name = &seq.name;
-    let quoted = [
-        format!("'{seq_name}'"),
-        format!("'\"{seq_name}\"'"),
-        format!("'{}.{seq_name}'", seq.schema),
-        format!("'\"{}\".\"{seq_name}\"'", seq.schema),
-    ];
-    let uses = |c: &Column| !c.generated && c.default.as_ref().is_some_and(|(_, text)| quoted.iter().any(|q| text.to_lowercase().contains(&q.to_lowercase())));
-    for mut t in catalog::load_all(w)? {
-        if temp::is_temp_schema(&seq.schema) && t.schema != seq.schema {
-            continue; // sekwencji tymczasowej używa tylko jej sesja; `nextval('s')` gdzie indziej to inna sekwencja o tej nazwie
-        }
-        let mut changed = false;
-        let table = t.name.clone();
-        for c in t.columns.iter_mut() {
-            let owner = t.schema == seq.schema && c.sequence.as_ref() == Some(&seq.name);
-            if owner && c.identity.is_some() {
-                let msg = format!("cannot drop sequence {} because column {} of table {table} requires it", seq.name, c.name);
-                let hint = format!("You can drop column {} of table {table} instead.", c.name);
-                return Err(sql_err_at("2BP01", msg, n.pos()).with_hint(hint));
-            }
-            if !owner && !uses(c) {
-                continue;
-            }
-            if !cascade {
-                let msg = format!("cannot drop sequence {} because other objects depend on it", seq.name);
-                return Err(sql_err_at("2BP01", msg, n.pos()).with_hint(CASCADE_HINT));
-            }
-            c.default = None;
-            if owner {
-                c.sequence = None;
-            }
-            changed = true;
-        }
-        if changed {
-            catalog::save_table(w, &t)?;
-        }
+    // kolumna tabeli, do której ta sekwencja należy (`serial`, IDENTITY)
+    let owner = catalog::load_all_unbound(&mut *w)?
+        .into_iter()
+        .filter(|t| t.schema == seq.schema)
+        .find_map(|t| t.columns.iter().position(|c| c.sequence.as_ref() == Some(&seq.name)).map(|c| (t, c)));
+    if let Some((t, c)) = &owner
+        && t.columns[*c].identity.is_some()
+    {
+        let (table, column) = (&t.name, &t.columns[*c].name);
+        let msg = format!("cannot drop sequence {} because column {column} of table {table} requires it", seq.name);
+        let hint = format!("You can drop column {column} of table {table} instead.");
+        return Err(sql_err_at("2BP01", msg, n.pos()).with_hint(hint));
+    }
+    let dependents = names::dependents(w, names::Kind::Sequence, &seq.schema, &seq.name)?;
+    // `serial` nie ma tekstu DEFAULT: numery bierze wprost ze swojej sekwencji (z własnym DEFAULT już jej nie używa)
+    let serial = owner.as_ref().is_some_and(|(t, c)| t.columns[*c].default.is_none());
+    if !cascade && (serial || !dependents.is_empty()) {
+        let msg = format!("cannot drop sequence {} because other objects depend on it", seq.name);
+        return Err(sql_err_at("2BP01", msg, n.pos()).with_hint(CASCADE_HINT));
+    }
+    routine::drop_list(w, env, &dependents)?;
+    if let Some((t, c)) = owner
+        && let Some(mut t) = catalog::load(&mut *w, &t.schema, &t.name)?
+    {
+        t.columns[c].sequence = None;
+        catalog::save_table(w, &t)?;
     }
     catalog::drop_sequence(w, &seq)
 }
@@ -2751,99 +2806,78 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[ObjectName], if_exis
             .into_iter()
             .filter(|v| select_uses_collation(&v.query, target_schema, target))
             .collect();
-        let tables = catalog::load_all(w)?;
-        let uses = |t: &Table| t.columns.iter().any(matches_col);
-        let table_depends = tables.iter().any(|t| {
-            t.columns.iter().any(|c| matches_col(c) || c.default.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target_schema, target)))
-                || t.checks.iter().any(|c| expr_uses_collation(&c.expr, target_schema, target))
-                || t.triggers.iter().any(|tr| tr.when.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target_schema, target)))
-                || t.indexes.iter().any(|ix| ix.collations.iter().any(matches_ix) || ix.exprs().any(|e| expr_uses_collation(&e.expr, target_schema, target)))
-        });
-        let when_uses = |tr: &catalog::Trigger| tr.when.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target_schema, target));
-        let view_triggers = catalog::load_all_views(&mut *w)?.iter().any(|v| v.triggers.iter().any(when_uses));
-        if (!dep_views.is_empty() || table_depends || view_triggers) && !cascade {
+        let dep_domains: Vec<DomainDef> = catalog::load_all_types(&mut *w)?
+            .1
+            .into_iter()
+            .filter(|d| d.collation_name.as_deref() == Some(target) && d.collation_schema.as_deref() == Some(target_schema))
+            .collect();
+        let tables = catalog::load_all_unbound(&mut *w)?;
+        let in_table = |t: &Table| t.columns.iter().any(matches_col) || t.indexes.iter().any(|ix| ix.collations.iter().any(matches_ix));
+        let dependents = names::dependents(w, names::Kind::Collation, target_schema, target)?;
+        if (!dep_views.is_empty() || !dep_domains.is_empty() || !dependents.is_empty() || tables.iter().any(in_table)) && !cascade {
             let msg = format!("cannot drop collation \"{}\" because other objects depend on it", n.name.text);
             return Err(sql_err_at("2BP01", msg, n.pos()).with_hint(CASCADE_HINT));
         }
         for v in dep_views {
-            if catalog::load_view(&mut *w, &v.schema, &v.name)?.is_some() {
-                let obj = ObjectName::qualified(Name { text: v.schema, pos: n.pos() }, Name { text: v.name, pos: n.pos() });
-                view::drop_views(w, env, &[obj], true, true, v.materialized)?;
+            drop_whole_view(w, env, &v.schema, &v.name, v.materialized)?;
+        }
+        routine::drop_list(w, env, &dependents)?;
+        for d in dep_domains {
+            if let Some(still) = catalog::load_type(&mut *w, &d.schema, &d.name)? {
+                drop_user_type(w, env, still, n.pos(), true, "DROP COLLATION")?;
             }
         }
-        // widok zmaterializowany nie może stracić samej kolumny, więc znika cały
-        for m in tables.iter().filter(|t| t.materialized.is_some() && uses(t)) {
-            if catalog::load_view(&mut *w, &m.schema, &m.name)?.is_some() {
-                let obj = ObjectName::qualified(Name { text: m.schema.clone(), pos: n.pos() }, Name { text: m.name.clone(), pos: n.pos() });
-                view::drop_views(w, env, &[obj], true, true, true)?;
+        drop_columns(w, env, &tables, &matches_col, &|ix| ix.collations.iter().any(matches_ix), "DROP COLLATION")?;
+        catalog::drop_collation(w, target_schema, target)?;
+    }
+    Ok(())
+}
+
+fn drop_whole_view(w: &mut WriteView, env: Env, schema: &str, name: &str, materialized: bool) -> Result<()> {
+    if catalog::load_view(&mut *w, schema, name)?.is_none() {
+        return Ok(()); // zniknął razem z innym
+    }
+    let target = ObjectName::qualified(Name { text: schema.to_string(), pos: 0 }, Name { text: name.to_string(), pos: 0 });
+    view::drop_views(w, env, &[target], true, true, materialized)
+}
+
+/// Usuwa ze wszystkich tabel kolumny i indeksy, które wskażą `column` i `index` (`DROP TYPE`/`DROP COLLATION ... CASCADE`).
+/// `tables` = opisy sprzed usuwania.
+fn drop_columns(
+    w: &mut WriteView,
+    env: Env,
+    tables: &[Table],
+    column: &dyn Fn(&Column) -> bool,
+    index: &dyn Fn(&Index) -> bool,
+    command: &str,
+) -> Result<()> {
+    // widok zmaterializowany nie może stracić samej kolumny, więc znika cały
+    for m in tables.iter().filter(|t| t.materialized.is_some() && t.columns.iter().any(column)) {
+        drop_whole_view(w, env, &m.schema, &m.name, true)?;
+    }
+    for old in tables {
+        // kaskada poprzedniej tabeli mogła zmienić albo usunąć tę, więc opis trzeba wczytać od nowa
+        let Some(mut t) = catalog::load(&mut *w, &old.schema, &old.name)? else { continue };
+        if !t.columns.iter().any(column) && !t.indexes.iter().any(index) {
+            continue;
+        }
+        env.check_unused(w, &t.schema, &t.name, command)?;
+        rowlock::table(t.id, &t.name)?;
+        for c in (0..t.columns.len()).rev() {
+            // mogła zniknąć razem z kolumną, z której była liczona
+            if t.columns.get(c).is_some_and(column) {
+                let name = t.columns[c].name.clone();
+                view::before_drop(w, env, &t.schema, &t.name, Some(&name), true, &[])?;
+                drop_column(w, env, &mut t, c, true)?;
             }
         }
-        for (ts, tname) in tables.into_iter().map(|t| (t.schema, t.name)) {
-            // kaskada poprzedniej tabeli mogła zmienić albo usunąć tę, więc opis trzeba wczytać od nowa
-            let Some(mut t) = catalog::load(&mut *w, &ts, &tname)? else { continue };
-            let touches = t.columns.iter().any(|c| matches_col(c) || c.default.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target_schema, target)))
-                || t.indexes.iter().any(|ix| ix.collations.iter().any(matches_ix) || ix.exprs().any(|e| expr_uses_collation(&e.expr, target_schema, target)))
-                || t.checks.iter().any(|c| expr_uses_collation(&c.expr, target_schema, target))
-                || t.triggers.iter().any(|tr| tr.when.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target_schema, target)));
-            if !touches {
-                continue;
-            }
-            env.check_unused(w, &t.schema, &t.name, "DROP COLLATION")?;
-            rowlock::table(t.id, &t.name)?;
-            let mut changed = false;
-            for c in (0..t.columns.len()).rev() {
-                let Some(col) = t.columns.get(c) else { continue }; // zniknęła razem z kolumną, z której była liczona
-                let in_expr = col.default.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target_schema, target));
-                if matches_col(col) || (col.generated && in_expr) {
-                    let col_name = t.columns[c].name.clone();
-                    view::before_drop(w, env, &t.schema, &t.name, Some(&col_name), true, &[])?;
-                    drop_column(w, env, &mut t, c, true)?;
-                    changed = true;
-                } else if in_expr {
-                    t.columns[c].default = None;
-                    changed = true;
-                }
-            }
-            let drop_ix: Vec<usize> = t
-                .indexes
-                .iter()
-                .enumerate()
-                .filter(|(_, ix)| {
-                    ix.collations.iter().any(matches_ix)
-                        || ix.exprs().any(|e| expr_uses_collation(&e.expr, target_schema, target))
-                })
-                .map(|(i, _)| i)
-                .collect();
-            for i in drop_ix.into_iter().rev() {
+        for i in (0..t.indexes.len()).rev() {
+            if index(&t.indexes[i]) {
                 let ix = t.indexes.remove(i);
                 destroy_index(w, &t.schema, &ix)?;
-                changed = true;
-            }
-            let checks_before = t.checks.len();
-            t.checks.retain(|c| !expr_uses_collation(&c.expr, target_schema, target));
-            if t.checks.len() != checks_before {
-                changed = true;
-            }
-            let triggers_before = t.triggers.len();
-            t.triggers.retain(|tr| !tr.when.as_ref().is_some_and(|(e, _)| expr_uses_collation(e, target_schema, target)));
-            if t.triggers.len() != triggers_before {
-                changed = true;
-            }
-            if changed {
-                catalog::save_table(w, &t)?;
             }
         }
-        for mut v in catalog::load_all_views(&mut *w)? {
-            let before = v.triggers.len();
-            if v.triggers.iter().any(when_uses) {
-                env.check_unused(w, &v.schema, &v.name, "DROP COLLATION")?;
-                v.triggers.retain(|tr| !when_uses(tr));
-                if v.triggers.len() != before {
-                    catalog::save_view(w, &v)?;
-                }
-            }
-        }
-        catalog::drop_collation(w, target_schema, target)?;
+        catalog::save_table(w, &t)?;
     }
     Ok(())
 }
@@ -3318,6 +3352,7 @@ pub fn alter_domain(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alt
                 def.not_null = true;
                 catalog::save_domain(w, &def)?;
                 refresh_types(w, env)?;
+                routine::rebuild_domain_indexes(w, env)?;
             }
             Ok(())
         }
@@ -3373,6 +3408,7 @@ pub fn alter_domain(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alt
                     def.not_null = true;
                     catalog::save_domain(w, &def)?;
                     refresh_types(w, env)?;
+                    routine::rebuild_domain_indexes(w, env)?;
                 }
                 Ok(())
             }
@@ -3407,7 +3443,8 @@ pub fn alter_domain(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alt
                 }
                 def.checks.push(chk);
                 catalog::save_domain(w, &def)?;
-                refresh_types(w, env)
+                refresh_types(w, env)?;
+                routine::rebuild_domain_indexes(w, env)
             }
         },
     }
@@ -3457,17 +3494,8 @@ fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usize, cascade
     let t_schema = ut.schema().to_string();
     let t_name = ut.name().to_string();
     let matches_col = |c: &Column| raw_user_type_id_of(c.ty) == Some(id);
-    let uses_expr = |e: &Expr| expr_uses_type(e, &t_schema, &t_name);
-    let (_, all_domains) = catalog::load_all_types(&mut *w)?;
-    let dep_domains: Vec<DomainDef> = all_domains
-        .into_iter()
-        .filter(|d| {
-            d.id != id
-                && (raw_user_type_id_of(d.base_type) == Some(id)
-                    || d.default.as_deref().is_some_and(|s| parse_expr(s).is_ok_and(|e| uses_expr(&e)))
-                    || d.checks.iter().any(|c| parse_expr(&c.expr).is_ok_and(|e| uses_expr(&e))))
-        })
-        .collect();
+    let dep_domains: Vec<DomainDef> =
+        catalog::load_all_types(&mut *w)?.1.into_iter().filter(|d| d.id != id && raw_user_type_id_of(d.base_type) == Some(id)).collect();
     let dep_views: Vec<_> = catalog::load_all_views(&mut *w)?
         .into_iter()
         .filter(|v| {
@@ -3475,15 +3503,9 @@ fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usize, cascade
                 || select_uses_type(&v.query, &t_schema, &t_name)
         })
         .collect();
-    let tables = catalog::load_all(w)?;
-    let table_depends = tables.iter().any(|t| {
-        t.columns.iter().any(|c| matches_col(c) || c.default.as_ref().is_some_and(|(e, _)| uses_expr(e)))
-            || t.checks.iter().any(|c| uses_expr(&c.expr))
-            || t.triggers.iter().any(|tr| tr.when.as_ref().is_some_and(|(e, _)| uses_expr(e)))
-            || t.indexes.iter().any(|ix| ix.exprs().any(|e| uses_expr(&e.expr)))
-    });
-    let when_uses = |tr: &catalog::Trigger| tr.when.as_ref().is_some_and(|(e, _)| uses_expr(e));
-    let view_triggers = catalog::load_all_views(&mut *w)?.iter().any(|v| v.triggers.iter().any(when_uses));
+    let tables = catalog::load_all_unbound(&mut *w)?;
+    let table_depends = tables.iter().any(|t| t.columns.iter().any(matches_col));
+    let dependents = names::dependents(w, names::Kind::Type, &t_schema, &t_name)?;
     let dep_funcs: Vec<_> = catalog::load_all_functions(&mut *w)?
         .into_iter()
         .filter(|f| {
@@ -3492,7 +3514,7 @@ fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usize, cascade
                 || f.outs.iter().any(|(_, ty)| raw_user_type_id_of(*ty) == Some(id))
         })
         .collect();
-    if (!dep_domains.is_empty() || !dep_views.is_empty() || table_depends || view_triggers || !dep_funcs.is_empty()) && !cascade {
+    if (!dep_domains.is_empty() || !dep_views.is_empty() || table_depends || !dependents.is_empty() || !dep_funcs.is_empty()) && !cascade {
         let what = match ut {
             UserType::Enum(_) => "type",
             UserType::Domain(_) => "domain",
@@ -3515,78 +3537,10 @@ fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usize, cascade
         }
     }
     for v in dep_views {
-        if catalog::load_view(&mut *w, &v.schema, &v.name)?.is_some() {
-            let obj = ObjectName::qualified(Name { text: v.schema, pos }, Name { text: v.name, pos });
-            view::drop_views(w, env, &[obj], true, true, v.materialized)?;
-        }
+        drop_whole_view(w, env, &v.schema, &v.name, v.materialized)?;
     }
-    for m in tables.iter().filter(|t| t.materialized.is_some() && t.columns.iter().any(matches_col)) {
-        if catalog::load_view(&mut *w, &m.schema, &m.name)?.is_some() {
-            let obj = ObjectName::qualified(Name { text: m.schema.clone(), pos }, Name { text: m.name.clone(), pos });
-            view::drop_views(w, env, &[obj], true, true, true)?;
-        }
-    }
-    for (ts, tname) in tables.into_iter().map(|t| (t.schema, t.name)) {
-        let Some(mut t) = catalog::load(&mut *w, &ts, &tname)? else { continue };
-        let touches = t.columns.iter().any(|c| matches_col(c) || c.default.as_ref().is_some_and(|(e, _)| uses_expr(e)))
-            || t.indexes.iter().any(|ix| ix.exprs().any(|e| uses_expr(&e.expr)))
-            || t.checks.iter().any(|c| uses_expr(&c.expr))
-            || t.triggers.iter().any(|tr| tr.when.as_ref().is_some_and(|(e, _)| uses_expr(e)));
-        if !touches {
-            continue;
-        }
-        env.check_unused(w, &t.schema, &t.name, cmd)?;
-        rowlock::table(t.id, &t.name)?;
-        let mut changed = false;
-        for c in (0..t.columns.len()).rev() {
-            let Some(col) = t.columns.get(c) else { continue };
-            let in_expr = col.default.as_ref().is_some_and(|(e, _)| uses_expr(e));
-            if matches_col(col) || (col.generated && in_expr) {
-                let col_name = t.columns[c].name.clone();
-                view::before_drop(w, env, &t.schema, &t.name, Some(&col_name), true, &[])?;
-                drop_column(w, env, &mut t, c, true)?;
-                changed = true;
-            } else if in_expr {
-                t.columns[c].default = None;
-                changed = true;
-            }
-        }
-        let drop_ix: Vec<usize> = t
-            .indexes
-            .iter()
-            .enumerate()
-            .filter(|(_, ix)| ix.exprs().any(|e| uses_expr(&e.expr)))
-            .map(|(i, _)| i)
-            .collect();
-        for i in drop_ix.into_iter().rev() {
-            let ix = t.indexes.remove(i);
-            destroy_index(w, &t.schema, &ix)?;
-            changed = true;
-        }
-        let checks_before = t.checks.len();
-        t.checks.retain(|c| !uses_expr(&c.expr));
-        if t.checks.len() != checks_before {
-            changed = true;
-        }
-        let triggers_before = t.triggers.len();
-        t.triggers.retain(|tr| !tr.when.as_ref().is_some_and(|(e, _)| uses_expr(e)));
-        if t.triggers.len() != triggers_before {
-            changed = true;
-        }
-        if changed {
-            catalog::save_table(w, &t)?;
-        }
-    }
-    for mut v in catalog::load_all_views(&mut *w)? {
-        let before = v.triggers.len();
-        if v.triggers.iter().any(when_uses) {
-            env.check_unused(w, &v.schema, &v.name, cmd)?;
-            v.triggers.retain(|tr| !when_uses(tr));
-            if v.triggers.len() != before {
-                catalog::save_view(w, &v)?;
-            }
-        }
-    }
+    routine::drop_list(w, env, &dependents)?;
+    drop_columns(w, env, &tables, &matches_col, &|_| false, cmd)?;
     match ut {
         UserType::Enum(def) => catalog::drop_enum(w, &def)?,
         UserType::Domain(def) => catalog::drop_domain(w, &def)?,

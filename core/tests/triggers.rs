@@ -971,9 +971,9 @@ fn audit_090_trigger_and_fk_fixes() {
     db.execute("CREATE TRIGGER tr_keep BEFORE UPDATE ON fc FOR EACH ROW EXECUTE FUNCTION keep_pid()", &[]).unwrap();
     assert_eq!(fail(&db, "UPDATE fp SET id = 2 WHERE id = 1").code, "23503");
 
-    // A2 #6: MERGE INTO nieaktualizowalny widok ... DO NOTHING daje 0A000
+    // A2 #6: MERGE INTO nieaktualizowalny widok ... DO NOTHING daje błąd (55000, jak w PostgreSQL)
     db.execute("CREATE VIEW v_agg AS SELECT count(*) AS n FROM fp", &[]).unwrap();
-    assert_eq!(fail(&db, "MERGE INTO v_agg USING (VALUES (0)) s(n) ON v_agg.n = s.n WHEN MATCHED THEN DO NOTHING").code, "0A000");
+    assert_eq!(fail(&db, "MERGE INTO v_agg USING (VALUES (0)) s(n) ON v_agg.n = s.n WHEN MATCHED THEN DO NOTHING").code, "55000");
 
     // A2 #7: WITH z dwoma UPDATE odpala oba wyzwalacze statement UPDATE OF a i UPDATE OF b
     db.execute("CREATE TABLE mt (id int PRIMARY KEY, a int, b int)", &[]).unwrap();

@@ -9,6 +9,7 @@
 use std::cell::{Cell, RefCell};
 
 use super::*;
+use crate::sql::array::{Array, Dimension};
 use crate::sql::domain::{self, DomainMap};
 use crate::sql::expr::Typed;
 
@@ -133,7 +134,7 @@ pub enum Open {
     /// `java.sql.Timestamp` i `java.sql.Date`: dla `timestamptz` ta sama chwila, dla innych typów czas lokalny JVM.
     Moment { local: Value, instant: i64 },
     /// Tablica enumów (`createArrayOf("mood", ...)`): nazwa typu elementów, wymiary i etykiety.
-    Array { type_name: String, dims: Vec<i32>, items: Vec<Option<String>> },
+    Array { type_name: String, dims: Vec<Dimension>, items: Vec<Option<String>> },
 }
 
 impl Open {
@@ -181,18 +182,7 @@ impl Open {
                         Some(s) => crate::sql::types::parse_text(&s, elem)?,
                     });
                 }
-                let arr = if dims.is_empty() {
-                    crate::sql::array::Array::new(elem, vals)
-                } else {
-                    let ds: Vec<crate::sql::array::Dimension> = dims
-                        .into_iter()
-                        .map(|len| {
-                            let len = u32::try_from(len).map_err(|_| sql_err("2202E", "invalid array dimension length"))?;
-                            Ok(crate::sql::array::Dimension { lower: 1, len })
-                        })
-                        .collect::<Result<_>>()?;
-                    crate::sql::array::Array::with_dims(elem, ds, vals)?
-                };
+                let arr = if dims.is_empty() { Array::new(elem, vals) } else { Array::with_dims(elem, dims, vals)? };
                 Ok(arr.into())
             }
         }

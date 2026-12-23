@@ -56,6 +56,8 @@ mod crash_tests;
 mod fuzz_tests;
 #[cfg(test)]
 mod sched_tests;
+#[cfg(test)]
+mod panic_tests;
 
 use crate::sync::Mutex;
 use std::ops::Bound;
@@ -458,7 +460,7 @@ impl Db {
 
     /// Indeksy wszystkich tabel (z kluczami głównymi) w bieżącym stanie bazy, bez tabel tymczasowych.
     pub fn indexes(&self) -> Result<Vec<IndexInfo>> {
-        sql::indexes(&mut self.pager.snapshot().view(), &Settings::default())
+        self.sql.indexes(&mut self.pager.snapshot().view(), false, &Settings::default())
     }
 
     /// Opisuje instrukcję SQL bez jej wykonania: liczba parametrów, czy zwraca wiersze i czy
@@ -592,7 +594,7 @@ impl ReadTransaction<'_> {
     /// Indeksy widoczne w tym snapshocie – patrz [`Db::indexes`].
     pub fn indexes(&self) -> Result<Vec<IndexInfo>> {
         let settings = self.session.as_ref().map(SessionHandle::current).unwrap_or_default();
-        sql::indexes(&mut self.snap.view(), &settings)
+        self.db.sql.indexes(&mut self.snap.view(), false, &settings)
     }
 
     /// Typy parametrów `$n` i kolumny wyniku instrukcji bez jej wykonania (sterownik JDBC). Typ parametru daje wartość z `params`, a dla NULL-a – miejsce
@@ -914,7 +916,11 @@ impl<'db> Transaction<'db> {
     /// Indeksy z uwzględnieniem zmian schematu tej transakcji – patrz [`Db::indexes`].
     /// Błąd odczytu przerywa transakcję, jak w [`execute`](Transaction::execute).
     pub fn indexes(&mut self) -> Result<Vec<IndexInfo>> {
-        self.sql(|view, scope, _| sql::indexes(view, &scope.current()))
+        let db = self.db;
+        self.sql(|view, scope, _| {
+            let private = view.schema_changed();
+            db.sql.indexes(view, private, &scope.current())
+        })
     }
 
     /// Jak [`ReadTransaction::describe`], ze zmianami schematu tej transakcji. Błąd ją przerywa, jak każdy błąd SQL.
@@ -949,7 +955,10 @@ impl<'db> Transaction<'db> {
             let guard = rowlock::enter(&self.db.locks, self.owner, false, retry);
             let before = retry.then(|| self.deferred.clone());
             let deferred = Mutex::new(std::mem::take(&mut self.deferred));
+            // Panika w środku instrukcji (łapie ją np. warstwa JDBC) zostawia transakcję przerwaną, a nie zmienioną do połowy.
+            self.failed = true;
             let result = op(view, &mut self.scope, &deferred);
+            self.failed = false;
             self.deferred = deferred.into_inner().unwrap_or_else(|e| e.into_inner());
             let blocker = rowlock::take_retry();
             drop(guard);
@@ -995,7 +1004,11 @@ impl<'db> Transaction<'db> {
     pub fn rollback(self) {}
 
     fn run<T>(&mut self, op: impl FnOnce(&mut BTree<&mut WriteView<'_>>) -> Result<T>) -> Result<T> {
-        let result = op(&mut BTree::new(self.view()?, Root::Kv));
+        self.view()?;
+        let Some(view) = self.view.as_mut() else { return Err(Error::TransactionAborted) };
+        self.failed = true; // jak w `sql`: panika nie może zostawić drzewa zmienionego do połowy
+        let result = op(&mut BTree::new(view, Root::Kv));
+        self.failed = false;
         if let Err(Error::Io(_) | Error::Corruption(_)) = &result {
             // Drzewo mogło zostać zmienione do połowy – bezpieczny stan to ostatni commit albo savepoint.
             self.fail();

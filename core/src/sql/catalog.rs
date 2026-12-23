@@ -529,23 +529,39 @@ impl Index {
 /// Dostęp do zdefiniowanych sortowań i funkcji bezpośrednio z drzewa katalogu.
 pub struct CatalogCollations<'a> {
     pager: RefCell<&'a mut (dyn PageRead + 'a)>,
-    search: Vec<String>,
+    /// Zmienia się na czas wiązania wyrażenia innego obiektu, np. CHECK domeny z innego schematu ([`super::expr::in_schema`]).
+    search: RefCell<Vec<String>>,
 }
 
 impl<'a> CatalogCollations<'a> {
     pub fn with_schema(pager: &'a mut (dyn PageRead + 'a), schema: &str) -> Self {
-        let search = if schema == DEFAULT_SCHEMA {
-            vec![DEFAULT_SCHEMA.to_string()]
-        } else {
-            vec![schema.to_string(), DEFAULT_SCHEMA.to_string()]
-        };
-        CatalogCollations { pager: RefCell::new(pager), search }
+        CatalogCollations { pager: RefCell::new(pager), search: RefCell::new(super::expr::stored_path(schema)) }
+    }
+}
+
+/// Sekwencja w wyrażeniu, które ma być niezmienne; miejsce wiązania zamienia to na własny komunikat (`impure`).
+const NO_SEQUENCES: &str = "sequences are not allowed here";
+
+/// Błąd 42P17 z podanym tekstem zamiast informacji o sekwencji; inne błędy bez zmian.
+fn impure(e: Error, message: &str) -> Error {
+    match &e {
+        Error::Sql(s) if s.message == NO_SEQUENCES => sql_err("42P17", message),
+        _ => e,
     }
 }
 
 impl Lookup for CatalogCollations<'_> {
+    fn swap_path(&self, schema: Option<&str>) -> Option<Vec<String>> {
+        let schema = schema.filter(|s| !s.is_empty())?;
+        Some(self.search.replace(super::expr::stored_path(schema)))
+    }
+    fn restore_path(&self, path: Option<Vec<String>>) {
+        if let Some(path) = path {
+            self.search.replace(path);
+        }
+    }
     fn sequence(&self, _: Option<&str>, _: &str) -> Result<super::expr::SequenceRef> {
-        Err(sql_err("XX000", "unexpected sequence lookup"))
+        Err(sql_err("42P17", NO_SEQUENCES))
     }
     fn table(&self, name: &ObjectName) -> Result<Arc<Table>> {
         Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.name.text), name.pos()))
@@ -558,7 +574,7 @@ impl Lookup for CatalogCollations<'_> {
         match schema {
             Some(s) => Ok(load_functions(&mut **p, s, name)?.into_iter().map(Arc::new).collect()),
             None => {
-                for s in &self.search {
+                for s in self.search.borrow().iter() {
                     let list = load_functions(&mut **p, s, name)?;
                     if !list.is_empty() {
                         return Ok(list.into_iter().map(Arc::new).collect());
@@ -574,7 +590,7 @@ impl Lookup for CatalogCollations<'_> {
     }
     fn collation(&self, name: &ObjectName) -> Result<NamedCollation> {
         let mut p = self.pager.borrow_mut();
-        resolve_collation_in(&mut **p, &self.search, name.schema_str(), &name.name.text)?
+        resolve_collation_in(&mut **p, &self.search.borrow(), name.schema_str(), &name.name.text)?
             .ok_or_else(|| super::collation::unknown(&name.name))
     }
     fn resolve_type(&self, name: &ObjectName) -> Result<Option<UserType>> {
@@ -583,7 +599,7 @@ impl Lookup for CatalogCollations<'_> {
             Some("pg_catalog") | Some("information_schema") => Ok(None),
             Some(s) => load_type(&mut **p, s, &name.name.text),
             None => {
-                for s in &self.search {
+                for s in self.search.borrow().iter() {
                     if super::temp::skipped(s) {
                         continue;
                     }
@@ -609,7 +625,7 @@ impl Lookup for CatalogCollations<'_> {
         }
     }
     fn current_schema(&self) -> Result<Option<String>> {
-        Ok(self.search.first().cloned())
+        Ok(self.search.borrow().first().cloned())
     }
 }
 
@@ -631,8 +647,8 @@ pub fn bind_index_expr(
         true => Ok((b.boolean(e, "WHERE")?, DataType::Boolean, Derivation::None)),
         false => b.output_with_derivation(e),
     });
-    let (bound, ty, deriv) = bound?;
     let what = if predicate { "predicate" } else { "expression" };
+    let (bound, ty, deriv) = bound.map_err(|e| impure(e, &format!("functions in index {what} must be marked IMMUTABLE")))?;
     if bound.any(&|e| matches!(e, BoundExpr::Subquery(_))) {
         return Err(sql_err("0A000", format!("cannot use subquery in index {what}")));
     }
@@ -667,7 +683,7 @@ pub fn bind_generated(t: &Table, c: usize, stored: bool, lookup: Option<&dyn Loo
     let now = std::cell::OnceCell::new();
     let b = Binder { tables: &scope, ..Binder::plain(&[], &now, lookup) };
     let (bound, zone) = zone::watch(|| b.assign(e, &col.name, col.ty));
-    let bound = bound?;
+    let bound = bound.map_err(|e| impure(e, "generation expression is not immutable"))?;
     let mut calls = Vec::new();
     super::parser::expr_calls(e, &mut calls);
     let schema_stable = calls.iter().any(|c| c == "current_schema" || c == "current_schemas");
