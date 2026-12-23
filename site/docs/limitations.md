@@ -111,6 +111,9 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 ## JDBC
 
 - **Not yet supported:** updatable result sets, `TYPE_SCROLL_SENSITIVE`, and `{fn ...}` escapes.
+- **jOOQ code generator:** `org.jooq.meta.postgres.PostgresDatabase` and `DSLContext.meta()` with the PostgreSQL dialect need `pg_catalog`. `org.jooq.meta.jdbc.JDBCDatabase` works, but generates
+  `Object` for types such as `bigint` and `text` unless you list them as `forcedTypes`, and leaves out enums, sequences and routines.
+- **Several statements in one call** (0.10.0) work with `execute`, `executeUpdate` and `executeQuery`, but not in a `PreparedStatement` batch. Their rows are kept in memory.
 - **Scrollable result sets** (0.10.0) keep all their rows in memory; use the default forward-only type for large results.
 - **Named parameters in `CallableStatement`** (0.10.0) work for `?` placeholders in procedure and function calls. If overloaded routines put the name in different places, you get `42725`; use the index or `name => ?`.
 - **Liquibase:** `createProcedure` works; `createTrigger` and `createFunction` exist only in the paid Liquibase, so create triggers in `<sql splitStatements="false">`. `diff` is not tested,

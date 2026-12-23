@@ -1591,6 +1591,119 @@ class DriverTest {
 
     /** Duży wsad idzie do biblioteki w kilku częściach (po 16 MiB), a wiersz większy niż część – osobno. */
     @Test
+    void batchesReturnKeysOfEveryRow() throws SQLException {
+        try (Connection c = open(); Statement s = c.createStatement()) {
+            s.execute("CREATE TABLE t (id bigserial PRIMARY KEY, v text UNIQUE)");
+            for (boolean auto : new boolean[] {true, false}) {
+                c.setAutoCommit(auto);
+                s.execute("TRUNCATE t RESTART IDENTITY");
+                try (PreparedStatement p = c.prepareStatement("INSERT INTO t (v) VALUES (?)", new String[] {"id"})) {
+                    for (String v : List.of("a", "b", "c")) {
+                        p.setString(1, v);
+                        p.addBatch();
+                    }
+                    assertArrayEquals(new int[] {1, 1, 1}, p.executeBatch());
+                    assertEquals(List.of("1", "2", "3"), column(p.getGeneratedKeys()));
+                    assertEquals(0, p.executeBatch().length); // pusty wsad: bez starych kluczy
+                    assertEquals(List.of(), column(p.getGeneratedKeys()));
+                    for (String v : List.of("d", "a")) {
+                        p.setString(1, v);
+                        p.addBatch();
+                    }
+                    BatchUpdateException e = assertThrows(BatchUpdateException.class, p::executeBatch);
+                    assertArrayEquals(new int[] {1}, e.getUpdateCounts());
+                    assertEquals(List.of(), column(p.getGeneratedKeys()));
+                }
+                if (!auto) {
+                    c.rollback();
+                }
+            }
+            // jedna pozycja wsadu może dać kilka kluczy albo żadnego
+            c.setAutoCommit(true);
+            s.execute("TRUNCATE t RESTART IDENTITY");
+            s.execute("INSERT INTO t (v) VALUES ('x1'), ('x2'), ('y')");
+            try (PreparedStatement p = c.prepareStatement("DELETE FROM t WHERE v LIKE ?", Statement.RETURN_GENERATED_KEYS)) {
+                for (String v : List.of("x%", "none", "y")) {
+                    p.setString(1, v);
+                    p.addBatch();
+                }
+                assertArrayEquals(new int[] {2, 0, 1}, p.executeBatch());
+                assertEquals(List.of("1", "2", "3"), column(p.getGeneratedKeys()));
+            }
+        }
+    }
+
+    @Test
+    void severalStatementsInOneText() throws SQLException {
+        try (Connection c = open(); Statement s = c.createStatement()) {
+            // średniki w napisach, komentarzach i treści funkcji nie dzielą tekstu
+            assertFalse(s.execute("""
+                    CREATE TABLE t (id int PRIMARY KEY, v text); -- uwaga; średnik
+                    CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;;
+                    INSERT INTO t VALUES (1, 'a;b'), (2, 'c'); /* x; */
+                    SELECT id FROM t ORDER BY id; UPDATE t SET v = 'z'; SELECT v FROM t;
+                    """));
+            assertEquals(0, s.getUpdateCount());
+            assertFalse(s.getMoreResults());
+            assertEquals(0, s.getUpdateCount());
+            assertFalse(s.getMoreResults());
+            assertEquals(2, s.getUpdateCount());
+            assertTrue(s.getMoreResults());
+            assertEquals(-1, s.getUpdateCount());
+            ResultSet first = s.getResultSet();
+            assertFalse(s.getMoreResults(Statement.KEEP_CURRENT_RESULT));
+            assertEquals(List.of("1", "2"), column(first));
+            assertEquals(2, s.getUpdateCount());
+            assertTrue(s.getMoreResults());
+            assertEquals(List.of("z", "z"), column(s.getResultSet()));
+            assertFalse(s.getMoreResults());
+            assertEquals(-1, s.getUpdateCount());
+
+            // w autocommit błąd cofa cały tekst, a połączenie działa dalej w autocommit
+            SQLException e = assertThrows(SQLException.class, () -> s.execute("INSERT INTO t VALUES (3, 'x'); INSERT INTO t VALUES (1, 'x')"));
+            assertEquals("23505", e.getSQLState());
+            assertTrue(c.getAutoCommit());
+            assertEquals(List.of("2"), query(c, "SELECT count(*) FROM t"));
+            assertEquals("25001", assertThrows(SQLException.class, () -> s.execute("SELECT 1; VACUUM")).getSQLState());
+            // w transakcji zostaje wcześniejsza praca do decyzji aplikacji
+            c.setAutoCommit(false);
+            s.execute("INSERT INTO t VALUES (3, 'x'); INSERT INTO t VALUES (4, 'x')");
+            assertFalse(c.getAutoCommit());
+            c.rollback();
+            c.setAutoCommit(true);
+            assertEquals(List.of("2"), query(c, "SELECT count(*) FROM t"));
+
+            assertEquals(1, s.executeUpdate("INSERT INTO t VALUES (5, 'x'); DELETE FROM t WHERE id > 1"));
+            assertEquals("0100E", assertThrows(SQLException.class, () -> s.executeUpdate("DELETE FROM t; SELECT 1")).getSQLState());
+            assertEquals("0100E", assertThrows(SQLException.class, () -> s.executeQuery("SELECT 1; SELECT 2")).getSQLState());
+            s.addBatch("INSERT INTO t VALUES (10, 'x'); INSERT INTO t VALUES (11, 'x')");
+            s.addBatch("INSERT INTO t VALUES (12, 'x')");
+            assertArrayEquals(new int[] {1, 1}, s.executeBatch());
+
+            // parametry idą kolejno przez wszystkie instrukcje
+            try (PreparedStatement p = c.prepareStatement("DELETE FROM t WHERE id < ?; INSERT INTO t VALUES (?, ?); SELECT v FROM t WHERE id = ?")) {
+                p.setInt(1, 100);
+                p.setInt(2, 7);
+                p.setString(3, "seven");
+                assertEquals("No value specified for parameter 4.", assertThrows(SQLException.class, p::execute).getMessage());
+                p.setInt(4, 7);
+                assertFalse(p.execute());
+                assertFalse(p.getMoreResults());
+                assertTrue(p.getMoreResults());
+                assertEquals(List.of("seven"), column(p.getResultSet()));
+            }
+            // pętla opisana w dokumentacji JDBC kończy się, a zamknięcie ostatniego wyniku zamyka instrukcję
+            Statement last = c.createStatement();
+            last.closeOnCompletion();
+            assertTrue(last.execute("SELECT 1; SELECT 2"));
+            assertTrue(last.getMoreResults());
+            assertFalse(last.isClosed());
+            last.getResultSet().close();
+            assertTrue(last.isClosed());
+        }
+    }
+
+    @Test
     void largeBatchesAreSplit() throws SQLException {
         try (Connection c = open()) {
             exec(c, "CREATE TABLE t (id INT PRIMARY KEY, data BYTEA)");

@@ -1,5 +1,8 @@
 package io.github.ashkanpotasu.jadeite.hibernate;
 
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Proxy;
+import java.math.BigDecimal;
 import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -52,9 +55,29 @@ final class DurationJdbcType implements JdbcType {
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     public <T> JdbcLiteralFormatter<T> getJdbcLiteralFormatter(JavaType<T> javaType) {
-        return (appender, value, dialect, options) ->
-                dialect.appendIntervalLiteral(appender, javaType.unwrap(value, Duration.class, options));
+        // Proxy, a nie zwykła klasa: w sygnaturze metody jest `SqlAppender`, który w Hibernate 8 ma inny pakiet
+        return (JdbcLiteralFormatter<T>) Proxy.newProxyInstance(DurationJdbcType.class.getClassLoader(), new Class<?>[] { JdbcLiteralFormatter.class },
+                (proxy, method, args) -> {
+                    if (method.getDeclaringClass() == Object.class) {
+                        return switch (method.getName()) {
+                            case "equals" -> proxy == args[0];
+                            case "hashCode" -> System.identityHashCode(proxy);
+                            default -> "DurationJdbcType literal";
+                        };
+                    }
+                    if (method.isDefault()) {
+                        return InvocationHandler.invokeDefault(proxy, method, args);
+                    }
+                    ((Appendable) args[0]).append(literal(javaType.unwrap((T) args[1], Duration.class, (WrapperOptions) args[3])));
+                    return null;
+                });
+    }
+
+    /** Jak {@code appendIntervalLiteral} w dialekcie PostgreSQL. */
+    private static String literal(Duration d) {
+        return "interval '" + BigDecimal.valueOf(d.getSeconds()).add(BigDecimal.valueOf(d.getNano(), 9)).toPlainString() + " second'";
     }
 
     @Override

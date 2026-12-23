@@ -265,6 +265,17 @@ public final class JadeiteConnection implements Connection {
         autoCommit = on;
     }
 
+    /** Koniec wspólnej transakcji kilku instrukcji z jednego tekstu: powrót do autocommit, po błędzie z wycofaniem. */
+    void endImplicit(boolean failed) throws SQLException {
+        if (closed) {
+            return;
+        }
+        if (failed) {
+            engine.rollback(handle());
+        }
+        setAutoCommit(true);
+    }
+
     @Override
     public boolean getAutoCommit() throws SQLException {
         checkOpen();

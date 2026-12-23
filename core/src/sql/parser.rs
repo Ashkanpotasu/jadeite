@@ -5205,6 +5205,9 @@ impl<'a> Parser<'a> {
                 args = named::arrange(schema.as_ref().map(|s| s.text.as_str()), &name, args, names)?;
             }
         }
+        if matches!(name.text.as_str(), "nextval" | "setval" | "currval") {
+            args.iter_mut().take(1).for_each(plain_sequence_name);
+        }
         self.call_rest(schema, name, args, height, [star, distinct, variadic])
     }
 
@@ -5248,6 +5251,17 @@ impl<'a> Parser<'a> {
         let height = self.check_height(height.max(self.tallest) + 2)?;
         self.tallest = outer.max(height);
         Ok((Expr::Window { call: bx(call), over: Box::new(over), pos }, height))
+    }
+}
+
+/// `'s'::regclass` → `'s'`: typu `regclass` nie mamy, ale tak zapisuje nazwę sekwencji `pg_dump` i narzędzia PostgreSQL.
+fn plain_sequence_name(e: &mut Expr) {
+    if let Expr::Cast { expr, to: TypeName::Custom { name, array: false }, .. } = e
+        && name.name.text == "regclass"
+        && name.schema.as_ref().is_none_or(|s| s.text == "pg_catalog")
+        && matches!(**expr, Expr::String(_))
+    {
+        *e = std::mem::replace(&mut **expr, Expr::Null);
     }
 }
 

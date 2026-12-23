@@ -1336,3 +1336,24 @@ Format 26 (jeszcze niewydany) i protokół 24 bez nowego numeru.
 - **Pomiar zwykłych zapytań (5 naprzemiennych przebiegów, mediany, czas stara → nowa):** odczyt po kluczu +3,8%, przez indeks −5,4%, `ORDER BY ... DESC LIMIT` −4,8%, skan −7,1%, `generate_series` −1,8%, `DISTINCT` +3,0%, `GROUP BY` −3,1%, JOIN −0,7%, UPDATE +0,1% (w granicach szumu).
 - **Sondy na PG 19:** 4 165/4 165 po czterech poprawkach: `date - time` i `timestamp ± time` działają (`time` staje się interwałem), `time + time` → 42725, `DISTINCT ON` z funkcją zwracającą wiersze i ORDER BY wybiera wiersze przed jej policzeniem,
   a `ADD PRIMARY KEY ... DEFERRABLE` zgłasza powtórzenia przed NULL-ami.
+
+## 22h: próby z kolejnymi stosami Java (23 grudnia 2026)
+
+Próby leżą poza repozytorium, w `~/jadeite-trials/stacks`. Wspólny schemat (`schema.sql`): dwa schematy, enum, domena, kolumna generowana, komentarze, wyzwalacze PL/pgSQL, funkcje i procedura. Format 26 i protokół 24 bez zmian.
+
+| Stos | Wynik |
+|---|---|
+| Spring Data JDBC 4.2 (Boot 4.2) | nie wstawał („Cannot determine a dialect”); po dodaniu `JadeiteDialectProvider` wszystkie próby przechodzą |
+| Quarkus 4.0 (Hibernate 8.0 CR) i 3.40 (Hibernate 7) | dialekt nie ładował się w Hibernate 8; po poprawce działa, wymaga `version-check.enabled=false` |
+| Micronaut Data 5.2 | `saveAll` padał przez klucze wsadu; po poprawce działa |
+| Jdbi 3.56 | działa; klucze z `prepareBatch` jak wyżej |
+| jOOQ 3.21, dialekt POSTGRES | działa poza `WITH TIES`, `WITHIN GROUP`, `ROLLUP`, `row(...)` w liście SELECT i `meta()` (`pg_catalog`); generator tylko przez `JDBCDatabase` |
+| Pagila (schemat z `pg_dump`) | nie wczytuje się w całości, patrz niżej |
+
+- **Błąd: klucze generowane z wsadu.** `executeBatch` oddawał tylko klucze ostatniego wiersza, bo każda następna instrukcja zamykała poprzedni wynik. `runBatch` zbiera je teraz w jeden wynik.
+- **Kilka instrukcji w jednym wywołaniu** (`JadeiteStatement.runAll`): tekst dzieli sterownik (`SqlText.split`), bo rdzeń wykonuje zawsze jedną. W autocommit wspólna transakcja, jak w PostgreSQL. Wyniki są w pamięci, bo następna instrukcja
+  mogłaby zmienić to, co pierwsza jeszcze czyta.
+- **Hibernate 8** przeniósł `SqlAppender` do innego pakietu, a stoi on w sygnaturze `JdbcLiteralFormatter`. Dlatego `DurationJdbcType` tworzy formater przez `Proxy`. W testach repozytorium Hibernate 8 nie ma, bo nie jest jeszcze wydany.
+- **Pagila:** dodane `'s'::regclass` w funkcjach sekwencji i `uuidv7()`. Zostają: partycje, `GIST`, kolumny `VIRTUAL`, `CREATE AGGREGATE`, `OPERATOR(pg_catalog.+)`, `REVOKE`, typy i klasy operatorów pgvector z nazwą schematu
+  oraz ustawienia z początku zrzutu (`SET statement_timeout`, `client_encoding`, `check_function_bodies`...).
+- **Testy:** `DriverTest.batchesReturnKeysOfEveryRow`, `severalStatementsInOneText`, `SpringDataTest`, `small_features.rs::uuid_versions_and_regclass_names`.

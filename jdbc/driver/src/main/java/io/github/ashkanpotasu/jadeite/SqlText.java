@@ -126,6 +126,27 @@ final class SqlText {
         return new Translated(out.toString(), n);
     }
 
+    /** Instrukcje rozdzielone średnikami (poza napisami i komentarzami), bez pustych. */
+    static List<String> split(String sql) {
+        if (sql.indexOf(';') < 0) {
+            return List.of(sql);
+        }
+        List<String> parts = new ArrayList<>();
+        int start = 0, i = 0, len = sql.length();
+        while (i <= len) {
+            if (i == len || sql.charAt(i) == ';') {
+                String part = sql.substring(start, i);
+                if (codeEnd(part) > 0) {
+                    parts.add(part);
+                }
+                start = ++i;
+            } else {
+                i = Math.max(skip(sql, i), i + 1);
+            }
+        }
+        return parts;
+    }
+
     /** Słowa (małymi literami) poza napisami, komentarzami i nawiasami – do rozpoznania rodzaju instrukcji. */
     static List<String> words(String sql) {
         List<String> words = new ArrayList<>();

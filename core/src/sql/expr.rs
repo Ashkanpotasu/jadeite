@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::arrayfn::{self, ArrayCall, Part};
 use super::ast::{Volatility, AggSpec, BinOp, Expr, Name, ObjectName, Over, Select, Subscript, TypeName};
@@ -73,7 +74,8 @@ pub enum Bound {
     SetVal(SequenceRef, Box<Bound>, bool),
     /// `currval(sekwencja)`; bez sekwencji `lastval()`.
     CurrVal(Option<SequenceRef>),
-    RandomUuid,
+    /// Losowy UUID w wersji 4 albo (`true`) 7, ułożony według czasu.
+    RandomUuid(bool),
     /// `pg_create_restore_point(nazwa)` (8e). W `Box` – rzadkie.
     RestorePoint(Box<RestorePoint>),
     /// Pary (warunek, wynik) i ELSE. Z `operand` zamiast warunków są wartości do porównania z nim.
@@ -303,7 +305,7 @@ impl PartialEq for RestorePoint {
 impl Bound {
     fn children_mut(&mut self) -> Vec<&mut Bound> {
         match self {
-            Bound::Const(_) | Bound::Param(_) | Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Window(_) | Bound::Srf(_) | Bound::NextVal(_) | Bound::CurrVal(_) | Bound::RandomUuid => vec![],
+            Bound::Const(_) | Bound::Param(_) | Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Window(_) | Bound::Srf(_) | Bound::NextVal(_) | Bound::CurrVal(_) | Bound::RandomUuid(_) => vec![],
             Bound::And(l) | Bound::Or(l) | Bound::Coalesce(l) => l.iter_mut().collect(),
             Bound::Not(e) | Bound::Neg(_, e) | Bound::SetVal(_, e, _) => vec![e],
             Bound::RestorePoint(r) => vec![&mut r.name],
@@ -366,7 +368,7 @@ impl Bound {
     /// Każde policzenie może dać inny wynik, więc nie wolno zmieniać, ile razy się liczy.
     pub fn is_volatile(&self) -> bool {
         self.any(&|e| match e {
-            Bound::NextVal(_) | Bound::SetVal(..) | Bound::CurrVal(_) | Bound::RandomUuid | Bound::RestorePoint(_) => true,
+            Bound::NextVal(_) | Bound::SetVal(..) | Bound::CurrVal(_) | Bound::RandomUuid(_) | Bound::RestorePoint(_) => true,
             Bound::Call(c) => func::is_volatile(c),
             Bound::Array(c) => arrayfn::is_volatile(c),
             Bound::User(c) => c.func.volatility == Volatility::Volatile,
@@ -1423,7 +1425,7 @@ impl<'a> Binder<'a> {
                 constant(Value::Array(Box::new(arr)), DataType::Text.array_of())
             }
             ("current_catalog" | "current_database", 0) => constant(Value::Text(super::system::CATALOG.into()), DataType::Text),
-            ("gen_random_uuid", 0) => Ok(typed(Bound::RandomUuid, Ty::Is(DataType::Uuid))),
+            ("gen_random_uuid" | "uuidv4" | "uuidv7", 0) => Ok(typed(Bound::RandomUuid(name == "uuidv7"), Ty::Is(DataType::Uuid))),
             ("pg_create_restore_point", 1) => {
                 let lookup = self.session.ok_or_else(|| sql_err("0A000", "cannot use pg_create_restore_point() here"))?;
                 let (sink, n) = lookup.restore_points()?;
@@ -2702,7 +2704,7 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
         Bound::CurrVal(s) => Cow::Owned(Value::BigInt(seqmem::current(s.as_ref().map(|s| &*s.0))?)),
         Bound::Case(_) | Bound::Subquery(_) => return eval_nested(e, row, cx),
         Bound::Outer(..) => unreachable!("outer columns are replaced before evaluation"),
-        Bound::RandomUuid => Cow::Owned(Value::Uuid(random_uuid()?)),
+        Bound::RandomUuid(by_time) => Cow::Owned(Value::Uuid(if *by_time { uuid_by_time()? } else { random_uuid()? })),
         Bound::RestorePoint(r) => Cow::Owned(restore_point(r, row, cx)?),
         Bound::Json(c) => Cow::Owned(jsonfn::eval_json(c, row, cx)?),
         Bound::Call(c) => Cow::Owned(func::eval_call(c, row, cx)?),
@@ -2739,6 +2741,24 @@ fn random_uuid() -> Result<[u8; 16]> {
     getrandom::fill(&mut u).map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
     u[6] = u[6] & 0x0F | 0x40;
     u[8] = u[8] & 0x3F | 0x80;
+    Ok(u)
+}
+
+/// UUID w wersji 7, bity jak w PostgreSQL: milisekundy od 1970, ich ułamek w 12 bitach, reszta losowa. Kolejne w tym samym wątku
+/// zawsze rosną, więc wiersze trafiają na koniec klucza głównego.
+fn uuid_by_time() -> Result<[u8; 16]> {
+    /// Najmniejsza różnica widoczna w 12 bitach ułamka milisekundy.
+    const STEP: i64 = 1_000_000 / 4096 + 1;
+    thread_local!(static LAST: Cell<i64> = const { Cell::new(0) });
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64);
+    let ns = LAST.with(|last| {
+        last.set(now.max(last.get() + STEP));
+        last.get()
+    });
+    let mut u = random_uuid()?;
+    u[..6].copy_from_slice(&(ns / 1_000_000).to_be_bytes()[2..]);
+    let part = ((ns % 1_000_000) * 4096 / 1_000_000) as u16;
+    u[6..8].copy_from_slice(&(0x7000 | part).to_be_bytes());
     Ok(u)
 }
 

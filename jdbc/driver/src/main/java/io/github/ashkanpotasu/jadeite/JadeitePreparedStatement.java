@@ -44,6 +44,8 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
     final String sql;
     final String[] returning;
     final Object[] params;
+    /** Kolejne instrukcje, gdy w tekście jest ich kilka; inaczej {@code null}. */
+    private final List<SqlText.Translated> parts;
     /** Najwięcej bajtów parametrów w jednym wywołaniu biblioteki natywnej (tablica w Javie nie może mieć ponad 2 GiB). */
     private static final int BATCH_PART = 16 << 20;
     /** Zakodowane parametry kolejnych wierszy wsadu (kodowanie raz, przy {@code addBatch}). */
@@ -56,6 +58,8 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
         this.returning = returning;
         this.params = new Object[t.params()];
         Arrays.fill(params, UNSET);
+        List<String> texts = SqlText.split(sql);
+        this.parts = texts.size() < 2 ? null : texts.stream().map(SqlText::translate).toList();
     }
 
     JadeitePreparedStatement(JadeiteConnection conn, String translatedSql, int paramCount, String[] returning) {
@@ -63,14 +67,20 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
         this.sql = translatedSql;
         this.returning = returning;
         this.params = new Object[paramCount];
+        this.parts = null;
         Arrays.fill(params, UNSET);
     }
 
     byte[] encode(Object[] values) throws SQLException {
+        return encode(values, 0);
+    }
+
+    /** {@code before} = ile parametrów stoi przed tymi (do numeru w błędzie). */
+    private byte[] encode(Object[] values, int before) throws SQLException {
         Wire.Writer w = new Wire.Writer().u32(values.length);
         for (int i = 0; i < values.length; i++) {
             if (values[i] == UNSET) {
-                throw new SQLException("No value specified for parameter " + (i + 1) + ".", "22023");
+                throw new SQLException("No value specified for parameter " + (before + i + 1) + ".", "22023");
             }
             w.value(values[i]);
         }
@@ -91,12 +101,24 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
 
     // ---- wykonanie ----
 
+    /** Kilka instrukcji: każda bierze kolejne parametry (jej tekst liczy je od {@code $1}). */
+    private boolean runParams() throws SQLException {
+        if (parts == null) {
+            return run(sql, encode(params), returning);
+        }
+        checkOpen();
+        List<byte[]> encoded = new ArrayList<>();
+        int from = 0;
+        for (SqlText.Translated part : parts) {
+            encoded.add(encode(Arrays.copyOfRange(params, from, from + part.params()), from));
+            from += part.params();
+        }
+        return runAll(parts.size(), i -> run(parts.get(i).sql(), encoded.get(i), returning) ? 1 : 0);
+    }
+
     @Override
     public ResultSet executeQuery() throws SQLException {
-        if (!run(sql, encode(params), returning)) {
-            throw noRows();
-        }
-        return getResultSet();
+        return singleResult(runParams());
     }
 
     @Override
@@ -106,16 +128,12 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
 
     @Override
     public long executeLargeUpdate() throws SQLException {
-        if (run(sql, encode(params), returning)) {
-            closeResults();
-            throw unexpectedRows();
-        }
-        return getLargeUpdateCount();
+        return singleCount(runParams());
     }
 
     @Override
     public boolean execute() throws SQLException {
-        return run(sql, encode(params), returning);
+        return runParams();
     }
 
     @Override

@@ -284,6 +284,29 @@ fn add_generated_identity() {
 }
 
 #[test]
+fn uuid_versions_and_regclass_names() {
+    let db = Db::memory().unwrap();
+    db.execute("CREATE SCHEMA s", &[]).unwrap();
+    db.execute("CREATE SEQUENCE s.n", &[]).unwrap();
+    // tak zapisuje wartości domyślne `pg_dump`
+    db.execute("CREATE TABLE s.t (id int DEFAULT nextval('s.n'::regclass) PRIMARY KEY, u uuid DEFAULT uuidv7())", &[]).unwrap();
+    db.execute("INSERT INTO s.t (u) SELECT uuidv7() FROM generate_series(1, 3)", &[]).unwrap();
+    for (sql, expected) in [
+        ("SELECT string_agg(id::text, ',' ORDER BY u) FROM s.t", "1,2,3"),
+        ("SELECT nextval('s.n'::pg_catalog.regclass), setval(CAST('s.n' AS regclass), 9), nextval('s.n')", "4|9|10"),
+        ("SELECT count(DISTINCT u), min(substr(u::text, 15, 1)), max(substr(u::text, 15, 1)) FROM (SELECT uuidv7() u FROM generate_series(1, 5000)) x", "5000|7|7"),
+        ("SELECT bool_and(u > p) FROM (SELECT u, lag(u) OVER (ORDER BY g) p FROM (SELECT g, uuidv7() u FROM generate_series(1, 5000) g) y) x", "true"),
+        // pierwsze 12 cyfr to milisekundy od 1970
+        ("SELECT abs(('x' || substr(replace(uuidv7()::text, '-', ''), 1, 12))::bit(48)::bigint - extract(epoch FROM now()) * 1000) < 60000", "true"),
+        ("SELECT substr(uuidv4()::text, 15, 1), uuidv4() = uuidv4()", "4|false"),
+    ] {
+        assert_eq!(text(db.query(sql, &[])), expected, "{sql}");
+    }
+    assert_eq!(text(db.query("SELECT 's.n'::regclass", &[])), "42704 type \"regclass\" does not exist");
+    assert!(db.execute("CREATE INDEX ON s.t (uuidv7())", &[]).map_err(code).unwrap_err().starts_with("42P17"));
+}
+
+#[test]
 fn deferrable_primary_key() {
     let dir = std::env::temp_dir().join(format!("jadeite-defpk-{}", std::process::id()));
     let _ = std::fs::remove_file(&dir);

@@ -187,6 +187,19 @@ final class JadeiteResultSet implements ResultSet {
         index = -1;
     }
 
+    /** Czyta wynik do końca (najwyżej {@code maxRows}), żeby nie zależał od następnych instrukcji. */
+    void keepInMemory() throws SQLException {
+        if (!scrollable) {
+            makeScrollable();
+            scrollable = false;
+        }
+    }
+
+    /** Dokłada wiersze innego wyniku o tych samych kolumnach (klucze z kolejnych instrukcji wsadu). */
+    void append(JadeiteResultSet other) {
+        rows.addAll(other.rows);
+    }
+
     /** Zamienia świeży wynik w przewijany: wszystkie wiersze (najwyżej {@code maxRows}) trafiają do pamięci, jak w pgjdbc. */
     void makeScrollable() throws SQLException {
         List<Object[]> all = new ArrayList<>(rows);

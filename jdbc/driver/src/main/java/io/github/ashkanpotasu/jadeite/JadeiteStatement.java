@@ -6,8 +6,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLWarning;
 import java.sql.Statement;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Deque;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -31,6 +33,8 @@ class JadeiteStatement implements Statement {
     private JadeiteResultSet current;
     long updateCount = -1; // ustawia też JadeitePreparedStatement (wsad jednym wywołaniem)
     private JadeiteResultSet generatedKeys;
+    /** Wyniki dalszych instrukcji z tekstu, w którym było ich kilka (po kolei dla {@link #getMoreResults()}). */
+    private final Deque<Result> pending = new ArrayDeque<>();
     private SQLWarning warnings;
     private boolean keepWarnings;
     private int maxRows;
@@ -46,6 +50,9 @@ class JadeiteStatement implements Statement {
     JadeiteStatement(JadeiteConnection conn) {
         this.conn = conn;
     }
+
+    /** Wynik jednej instrukcji: wiersze albo ({@code rows == null}) liczba zmienionych wierszy. */
+    private record Result(JadeiteResultSet rows, long count) {}
 
     void checkOpen() throws SQLException {
         if (closed) {
@@ -88,6 +95,98 @@ class JadeiteStatement implements Statement {
         return true;
     }
 
+    /**
+     * Wykonuje instrukcje z jednego tekstu po kolei, jak pgjdbc: w autocommit w jednej wspólnej transakcji (błąd cofa wszystkie), a poza nim
+     * w bieżącej. Wyniki są zbierane w pamięci; pierwszy staje się bieżącym. Zwraca {@code true}, gdy są nim wiersze.
+     */
+    boolean runAll(int size, BatchStep step) throws SQLException {
+        checkOpen();
+        closeResults();
+        boolean own = conn.getAutoCommit();
+        boolean nested = inBatch; // tekst z kilkoma instrukcjami może być jedną pozycją wsadu
+        List<Result> results = new ArrayList<>();
+        JadeiteResultSet keys = null;
+        if (!nested) {
+            warnings = null;
+            cancelled = false;
+        }
+        boolean kept = keepWarnings;
+        keepWarnings = true;
+        inBatch = true;
+        boolean done = false;
+        if (own) {
+            conn.setAutoCommit(false);
+        }
+        try {
+            for (int i = 0; i < size; i++) {
+                step.run(i);
+                if (current != null) {
+                    current.keepInMemory();
+                }
+                results.add(new Result(current, updateCount));
+                current = null; // żeby następna instrukcja go nie zamknęła
+                if (keys == null) {
+                    keys = generatedKeys;
+                    generatedKeys = null;
+                }
+            }
+            if (own) {
+                conn.commit();
+            }
+            done = true;
+        } finally {
+            inBatch = nested;
+            keepWarnings = kept;
+            if (!done) {
+                closeResults();
+            }
+            if (own) {
+                conn.endImplicit(!done);
+            }
+        }
+        generatedKeys = keys;
+        pending.addAll(results);
+        return nextResult();
+    }
+
+    private boolean nextResult() {
+        Result r = pending.poll();
+        current = r == null ? null : r.rows();
+        updateCount = r == null || r.rows() != null ? -1 : r.count();
+        return current != null;
+    }
+
+    /** Wykonuje tekst, w którym może być kilka instrukcji. */
+    private boolean runText(String sql, String[] returning) throws SQLException {
+        List<String> parts = SqlText.split(sql);
+        if (parts.size() < 2) {
+            return run(sql, NO_PARAMS, returning);
+        }
+        return runAll(parts.size(), i -> run(parts.get(i), NO_PARAMS, returning) ? 1 : 0);
+    }
+
+    /** Po {@code executeQuery}: wynik ma być jeden i mają nim być wiersze. */
+    ResultSet singleResult(boolean rows) throws SQLException {
+        if (!rows) {
+            closeResults();
+            throw noRows();
+        }
+        if (!pending.isEmpty()) {
+            closeResults();
+            throw new SQLException("Multiple ResultSets were returned by the query.", "0100E");
+        }
+        return current;
+    }
+
+    /** Po {@code executeUpdate}: żadna instrukcja nie może dać wierszy; wynik to liczba z pierwszej. */
+    long singleCount(boolean rows) throws SQLException {
+        if (rows || pending.stream().anyMatch(r -> r.rows() != null)) {
+            closeResults();
+            throw unexpectedRows();
+        }
+        return updateCount;
+    }
+
     private static final Set<String> RETURNABLE = Set.of("insert", "update", "delete");
 
     /** Dopisuje {@code RETURNING} do INSERT/UPDATE/DELETE, które go jeszcze nie mają (jak sterownik PostgreSQL). */
@@ -116,6 +215,12 @@ class JadeiteStatement implements Statement {
     }
 
     void closeResults() throws SQLException {
+        for (Result r : pending) {
+            if (r.rows() != null) {
+                r.rows().closeQuietly();
+            }
+        }
+        pending.clear();
         if (current != null) {
             current.closeQuietly();
             current = null;
@@ -129,6 +234,12 @@ class JadeiteStatement implements Statement {
 
     /** Zamyka bieżący wynik bez uruchamiania {@code closeOnCompletion} (wewnętrzne przechwycenie parametrów {@code OUT}). */
     void detachAndCloseResults() {
+        for (Result r : pending) {
+            if (r.rows() != null) {
+                r.rows().closeQuietly();
+            }
+        }
+        pending.clear();
         if (current != null) {
             JadeiteResultSet rs = current;
             current = null;
@@ -143,7 +254,7 @@ class JadeiteStatement implements Statement {
 
     /** Wywoływane przez wynik przy zamknięciu (dla {@code closeOnCompletion}). */
     void resultClosed(JadeiteResultSet rs) {
-        if (rs == current && closeOnCompletion) {
+        if (rs == current && closeOnCompletion && pending.isEmpty()) {
             closeQuietly();
         }
     }
@@ -168,10 +279,7 @@ class JadeiteStatement implements Statement {
 
     @Override
     public ResultSet executeQuery(String sql) throws SQLException {
-        if (!run(sql, NO_PARAMS, null)) {
-            throw noRows();
-        }
-        return current;
+        return singleResult(runText(sql, null));
     }
 
     @Override
@@ -181,16 +289,12 @@ class JadeiteStatement implements Statement {
 
     @Override
     public long executeLargeUpdate(String sql) throws SQLException {
-        if (run(sql, NO_PARAMS, null)) {
-            closeResults();
-            throw unexpectedRows();
-        }
-        return updateCount;
+        return singleCount(runText(sql, null));
     }
 
     @Override
     public boolean execute(String sql) throws SQLException {
-        return run(sql, NO_PARAMS, null);
+        return runText(sql, null);
     }
 
     @Override
@@ -223,16 +327,12 @@ class JadeiteStatement implements Statement {
 
     @Override
     public long executeLargeUpdate(String sql, String[] columnNames) throws SQLException {
-        if (run(sql, NO_PARAMS, columnNames == null ? new String[0] : columnNames)) {
-            closeResults();
-            throw unexpectedRows();
-        }
-        return updateCount;
+        return singleCount(runText(sql, columnNames == null ? new String[0] : columnNames));
     }
 
     @Override
     public boolean execute(String sql, int autoGeneratedKeys) throws SQLException {
-        return run(sql, NO_PARAMS, autoGeneratedKeys == RETURN_GENERATED_KEYS ? new String[0] : null);
+        return runText(sql, autoGeneratedKeys == RETURN_GENERATED_KEYS ? new String[0] : null);
     }
 
     @Override
@@ -242,7 +342,7 @@ class JadeiteStatement implements Statement {
 
     @Override
     public boolean execute(String sql, String[] columnNames) throws SQLException {
-        return run(sql, NO_PARAMS, columnNames == null ? new String[0] : columnNames);
+        return runText(sql, columnNames == null ? new String[0] : columnNames);
     }
 
     @Override
@@ -265,14 +365,19 @@ class JadeiteStatement implements Statement {
 
     @Override
     public boolean getMoreResults() throws SQLException {
-        checkOpen();
-        closeResults(); // jedna instrukcja = jeden wynik
-        return false;
+        return getMoreResults(CLOSE_CURRENT_RESULT);
     }
 
+    /** Następny wynik jest tylko wtedy, gdy w tekście było kilka instrukcji. */
     @Override
-    public boolean getMoreResults(int current) throws SQLException {
-        return getMoreResults();
+    public boolean getMoreResults(int what) throws SQLException {
+        checkOpen();
+        JadeiteResultSet old = current;
+        boolean rows = nextResult(); // najpierw następny: zamknięcie ostatniego może zamknąć instrukcję
+        if (old != null && what != KEEP_CURRENT_RESULT) {
+            old.closeQuietly();
+        }
+        return rows;
     }
 
     @Override
@@ -330,6 +435,7 @@ class JadeiteStatement implements Statement {
     /** Wykonuje wsad do pierwszego błędu. {@code cancel()} przerywa cały wsad, limit czasu liczy się dla każdej instrukcji osobno. */
     long[] runBatch(int size, BatchStep step) throws SQLException {
         long[] counts = new long[size];
+        JadeiteResultSet keys = null; // klucze ze wszystkich instrukcji wsadu, jak w pgjdbc
         warnings = null;
         keepWarnings = true;
         cancelled = false;
@@ -338,6 +444,12 @@ class JadeiteStatement implements Statement {
             for (int i = 0; i < size; i++) {
                 try {
                     counts[i] = step.run(i);
+                    if (keys == null) {
+                        keys = generatedKeys;
+                    } else if (generatedKeys != null) {
+                        keys.append(generatedKeys);
+                    }
+                    generatedKeys = null; // następna instrukcja zamknęłaby je
                 } catch (SQLException e) {
                     throw batchFailure(e, Arrays.copyOf(counts, i));
                 }
@@ -346,6 +458,7 @@ class JadeiteStatement implements Statement {
             inBatch = false;
             keepWarnings = false;
         }
+        generatedKeys = keys;
         return counts;
     }
 

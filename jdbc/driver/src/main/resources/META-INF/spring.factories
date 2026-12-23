@@ -1,1 +1,2 @@
 org.springframework.context.ApplicationListener=io.github.ashkanpotasu.jadeite.springboot.JadeiteDriverDefault
+org.springframework.data.jdbc.core.dialect.DialectResolver$JdbcDialectProvider=io.github.ashkanpotasu.jadeite.springdata.JadeiteDialectProvider

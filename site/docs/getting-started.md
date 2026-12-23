@@ -110,6 +110,25 @@ That is all:
     - `PROPAGATION_NESTED` (savepoints, 0.2.0) works with `JdbcTransactionManager`; Spring's `JpaTransactionManager`
       does not support it with any database.
 
+## Other Java frameworks
+
+Tried since 0.10.0 with an application that uses schemas, an enum, a domain, triggers and functions:
+
+- **Spring Data JDBC** (Spring Boot 3.5 and 4) works without configuration.
+- **Quarkus** 3.40 and 4.0 need the driver and dialect in `application.properties`, because Quarkus knows only the databases on its own list:
+
+    ```properties
+    quarkus.datasource.db-kind=other
+    quarkus.datasource.jdbc.driver=io.github.ashkanpotasu.jadeite.JadeiteDriver
+    quarkus.datasource.jdbc.url=jdbc:jadeite:./data/app.jdt
+    quarkus.hibernate-orm.dialect=io.github.ashkanpotasu.jadeite.hibernate.JadeiteDialect
+    quarkus.hibernate-orm.database.version-check.enabled=false
+    ```
+
+- **Micronaut Data JDBC** 5.2: set `datasources.default.dialect=POSTGRES` and `@JdbcRepository(dialect = Dialect.POSTGRES)`.
+- **jOOQ** 3.21: use `SQLDialect.POSTGRES`. For the code generator see [Limitations](limitations.md).
+- **Jdbi** 3 and **MyBatis** work as with any JDBC driver.
+
 ## Time zone
 
 A session starts in UTC, not in the JVM's time zone. `SET TIME ZONE` changes it for one connection, so with a connection pool
