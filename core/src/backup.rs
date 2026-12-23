@@ -11,7 +11,7 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use crate::sync::Mutex;
 
 use crate::crypto::{self, Cipher, Layout};
 use crate::error::{Error, Result, sql_err};

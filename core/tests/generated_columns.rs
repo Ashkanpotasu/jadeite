@@ -377,7 +377,7 @@ fn other_stored_expressions_do_not_depend_on_the_search_path() {
         "SET search_path = public",
         "CREATE FUNCTION twice(n int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT -1'",
         "INSERT INTO app.t (a) VALUES (1), (60)",
-        "ALTER TABLE app.t ALTER COLUMN d SET DEFAULT twice(5), ADD COLUMN z INT DEFAULT twice(3), ADD CHECK (twice(d) > 0)",
+        "ALTER TABLE app.t ALTER COLUMN d SET DEFAULT app.twice(5), ADD COLUMN z INT DEFAULT app.twice(3), ADD CHECK (app.twice(d) > 0)",
         "INSERT INTO app.t (a, e) VALUES (2, 4)",
     ] {
         run(sql);

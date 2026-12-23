@@ -4,8 +4,8 @@
 //! ([`NodeKind::Set`], [`NodeKind::Cte`]), więc ORDER BY i LIMIT działają bez osobnego kodu.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use crate::sync::atomic::{AtomicUsize, Ordering};
+use crate::sync::{Arc, Mutex};
 
 use super::ast::*;
 use super::catalog::{Column, Table};

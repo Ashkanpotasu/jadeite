@@ -40,9 +40,9 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use crate::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::Duration;
 
 use crate::interrupt;
 use crate::{Options, SyncMode};
@@ -113,6 +113,9 @@ pub struct Header {
     pub lineage: u64,
 }
 
+/// Największa wartość licznika z nagłówka lub z WAL-a, w którą wierzymy.
+const MAX_COUNTER: u64 = i64::MAX as u64;
+
 impl Header {
     pub fn new() -> Header {
         Header {
@@ -173,6 +176,10 @@ impl Header {
         };
         if h.page_count == 0 {
             return Err(Error::Corruption("header claims zero pages".into()));
+        }
+        // Liczniki rosną po jednym, więc uczciwie nigdy tam nie dojdą, a dalsze dodawanie mogłoby się przepełnić.
+        if [h.change_counter, h.schema_version, h.commit].iter().any(|&n| n > MAX_COUNTER) {
+            return Err(Error::Corruption("header counter out of range".into()));
         }
         Ok(h)
     }
@@ -528,10 +535,14 @@ pub(crate) const READER_SHARDS: usize = 16;
 
 /// Numer części rejestru dla bieżącego wątku (stały przez cały czas życia wątku).
 pub(crate) fn reader_shard() -> usize {
-    use std::sync::atomic::AtomicUsize;
+    use crate::sync::atomic::AtomicUsize;
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
         static SHARD: usize = NEXT.fetch_add(1, Ordering::Relaxed) % READER_SHARDS;
+    }
+    #[cfg(test)]
+    if let Some(i) = crate::sync::sched::index() {
+        return i % READER_SHARDS; // pod planistą nie może zależeć od innych testów w tym procesie
     }
     SHARD.with(|s| *s)
 }
@@ -617,6 +628,10 @@ impl Pager {
             }
             let mut pages: Vec<_> = latest.into_iter().collect();
             pages.sort_unstable();
+            // Każda strona dopisana za końcem pliku ma ramkę, więc numer ponad tę sumę to albo strona ucięta przez VACUUM (niepotrzebna),
+            // albo uszkodzenie: zapisanie jej zrobiłoby z bazy plik wielkości petabajtów. Braki wykryje sprawdzenie długości niżej.
+            let end = db.size()? / writer.page_len() as u64 + 1 + pages.len() as u64;
+            pages.retain(|&(page, _)| page < end || page == KEY_PAGE);
             let mut wal_in = WalReader::new(&*wal, writer.page_len());
             let mut db_out = DbWriter::new(&*db, writer.page_len());
             for (i, &(page, off)) in pages.iter().enumerate() {
@@ -684,6 +699,9 @@ impl Pager {
         writer.set_page_len(&*wal, layout.page_len())?;
         let on_disk = header;
         if let Some(last) = recovered.last {
+            if last.number > MAX_COUNTER {
+                return Err(Error::Corruption("WAL transaction number out of range".into()));
+            }
             header.commit = header.commit.max(last.number);
         }
         let last_time = recovered.last.map_or(0, |c| c.time);
@@ -915,7 +933,7 @@ impl Pager {
 
     /// Jak [`begin`](Pager::begin), ale czeka najwyżej `timeout` (zero = wcale).
     pub fn begin_within(&self, timeout: Duration) -> Result<WriteView<'_>> {
-        let deadline = Instant::now().checked_add(timeout);
+        let deadline = crate::sync::now().checked_add(timeout);
         let mut slot = lock(&self.writer);
         let st = loop {
             if let Some(st) = slot.take() {
@@ -925,7 +943,7 @@ impl Pager {
             let interruptible = interrupt::check_interrupt()?;
             let mut wait = Duration::from_secs(3600); // bez terminu: i tak czekamy w pętli
             if let Some(d) = deadline {
-                wait = d.saturating_duration_since(Instant::now());
+                wait = d.saturating_duration_since(crate::sync::now());
                 if wait.is_zero() {
                     return Err(Error::Busy);
                 }
@@ -976,9 +994,11 @@ impl Pager {
         self.versioned.store(v.pages.len(), Ordering::Release);
     }
 
+    /// Ogłasza commit nowym czytelnikom. Bierze wszystkie części rejestru naraz (w tej samej kolejności co checkpoint): przy braniu po jednej
+    /// jeden wątek widziałby już nowy stan, a drugi, zaczynający po nim, jeszcze stary.
     fn set_visible(&self, lsn: u64, header: Header) {
-        for part in &self.read_state {
-            let mut rs = lock(part);
+        let mut parts: [_; READER_SHARDS] = std::array::from_fn(|i| lock(&self.read_state[i]));
+        for rs in &mut parts {
             if lsn > rs.visible_lsn {
                 if rs.current_readers > 0 {
                     let (old_lsn, old_n) = (rs.visible_lsn, rs.current_readers);
@@ -1015,15 +1035,13 @@ impl Pager {
 
     /// Commity do `target` są trwałe: stają się widoczne dla nowych czytelników.
     fn mark_durable(&self, target: u64) {
-        let last = {
-            let mut s = lock(&self.sync_state);
-            s.durable_lsn = s.durable_lsn.max(target);
-            let mut last = None;
-            while s.waiting.front().is_some_and(|w| w.0 <= target) {
-                last = s.waiting.pop_front();
-            }
-            last
-        };
+        // `sync_state` do końca: kto zobaczy w nim, że jego commit jest trwały, kończy commit, więc musi on być już widoczny
+        let mut s = lock(&self.sync_state);
+        s.durable_lsn = s.durable_lsn.max(target);
+        let mut last = None;
+        while s.waiting.front().is_some_and(|w| w.0 <= target) {
+            last = s.waiting.pop_front();
+        }
         if let Some((lsn, header)) = last {
             self.set_visible(lsn, header);
         }

@@ -6,8 +6,8 @@
 //! go sama (kończy się w `Drop`, gdy pisarzem może być ktoś inny), więc zostawia tylko jego nazwę ([`Graves`]), a sprząta najbliższy wolny
 //! pisarz. To, czego nikt nie posprzątał (awaria, kopia zapasowa), znika przy otwarciu bazy.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use crate::sync::{Arc, Mutex, OnceLock};
 
 use super::ast::{Name, ObjectName, OnCommit, Statement};
 use super::catalog::{self, Table};
@@ -46,7 +46,7 @@ pub(crate) struct Graves {
 }
 
 impl Graves {
-    fn names(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+    fn names(&self) -> crate::sync::MutexGuard<'_, Vec<String>> {
         self.names.lock().unwrap_or_else(|e| e.into_inner())
     }
 

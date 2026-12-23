@@ -48,8 +48,8 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::sync::{Arc, Mutex, RwLock};
 
 use super::routine::{self, Function, Header, Param};
 use super::ast::{ArgMode, Language, ObjectName, OnCommit, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
@@ -533,10 +533,6 @@ pub struct CatalogCollations<'a> {
 }
 
 impl<'a> CatalogCollations<'a> {
-    pub fn new(pager: &'a mut (dyn PageRead + 'a)) -> Self {
-        CatalogCollations { pager: RefCell::new(pager), search: vec![DEFAULT_SCHEMA.to_string()] }
-    }
-
     pub fn with_schema(pager: &'a mut (dyn PageRead + 'a), schema: &str) -> Self {
         let search = if schema == DEFAULT_SCHEMA {
             vec![DEFAULT_SCHEMA.to_string()]
@@ -544,10 +540,6 @@ impl<'a> CatalogCollations<'a> {
             vec![schema.to_string(), DEFAULT_SCHEMA.to_string()]
         };
         CatalogCollations { pager: RefCell::new(pager), search }
-    }
-
-    pub fn with_search_path(pager: &'a mut (dyn PageRead + 'a), search: &[String]) -> Self {
-        CatalogCollations { pager: RefCell::new(pager), search: search.to_vec() }
     }
 }
 

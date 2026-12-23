@@ -4,7 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::sync::{Arc, PoisonError, RwLock};
+use crate::sync::{Arc, PoisonError, RwLock};
 
 use super::datetime::{DAY, civil_from_days, days_from_civil};
 use super::types::{DataType, Value};

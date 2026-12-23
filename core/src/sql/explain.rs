@@ -103,7 +103,7 @@ pub struct Recording(());
 pub fn start(options: ExplainOptions) -> Recording {
     let new = Recorder {
         options,
-        started: Instant::now(),
+        started: crate::sync::now(),
         planned: None,
         sections: vec![(None, Vec::new())],
         current: 0,
@@ -129,7 +129,7 @@ impl Drop for Recording {
 
 impl Recording {
     pub fn finish(self) -> Vec<String> {
-        RECORDER.take().map_or_else(Vec::new, |r| r.render(Instant::now()))
+        RECORDER.take().map_or_else(Vec::new, |r| r.render(crate::sync::now()))
     }
 }
 
@@ -221,7 +221,7 @@ pub fn begin(n: &Node) {
 /// Wykonuje `f` na rachunek węzła `id`.
 fn working<T>(id: u32, f: impl FnOnce() -> T) -> (T, Duration) {
     let outer = WORKING.replace(id);
-    let start = Instant::now();
+    let start = crate::sync::now();
     let out = f();
     let time = start.elapsed();
     WORKING.set(outer);
@@ -316,7 +316,7 @@ pub struct Change<'a> {
 /// Dopisuje opis do bieżącej części.
 fn write(lines: Lines) {
     with(|r| {
-        r.planned.get_or_insert_with(Instant::now);
+        r.planned.get_or_insert_with(crate::sync::now);
         let current = r.current;
         r.sections[current].1.extend(lines);
     });
@@ -358,7 +358,7 @@ pub fn change(c: Change, cx: &Cx) -> Result<u32> {
     }
     describe_subqueries(c.exprs, 0, cx, &mut out)?;
     write(out);
-    with(|r| r.changes.push((id, Instant::now())));
+    with(|r| r.changes.push((id, crate::sync::now())));
     Ok(scan)
 }
 

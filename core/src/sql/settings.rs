@@ -3,7 +3,7 @@
 //! Nazwy, wartości domyślne, zakresy i komunikaty błędów jak w PostgreSQL z pgvector.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use crate::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::rowlock::{self, Locks};
 

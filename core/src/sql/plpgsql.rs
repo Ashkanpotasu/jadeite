@@ -7,7 +7,7 @@
 //! Jak w PostgreSQL przy tworzeniu funkcji sprawdzana jest składnia, a nazwy tabel i kolumn dopiero przy wykonaniu.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::sync::{Arc, PoisonError, RwLock};
+use crate::sync::{Arc, PoisonError, RwLock};
 
 use super::array::{Array, Dimension};
 use super::arrayfn::{self, Part};

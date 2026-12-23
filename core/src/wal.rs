@@ -108,12 +108,12 @@ pub(crate) struct WalWriter {
     pub pending: PageMap<FrameRef>,
 }
 
-fn seed(salt: u64) -> u32 {
+pub(crate) fn seed(salt: u64) -> u32 {
     crc32c::crc32c(&salt.to_le_bytes())
 }
 
 /// Suma ramki: poprzednia suma + nagłówek ramki bez pola sumy + strona.
-fn chain(prev: u32, frame: &[u8]) -> u32 {
+pub(crate) fn chain(prev: u32, frame: &[u8]) -> u32 {
     let c = crc32c::crc32c_append(prev, &frame[0..12]);
     crc32c::crc32c_append(c, &frame[16..])
 }

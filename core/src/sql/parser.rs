@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::{Arc, RwLock};
+use crate::sync::{Arc, RwLock};
 
 use super::ast::*;
 use super::catalog::Table;

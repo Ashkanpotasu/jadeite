@@ -43,6 +43,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   `COMMIT` and `ROLLBACK` work only in a `DO` block or procedure started outside a transaction, and not inside a block with `EXCEPTION` (`2D000`).
   A built-in function cannot be overloaded or replaced. Recursion depth scales with the thread stack (in Java, `-Xss`) and raises `54001` before overflowing. As in PostgreSQL, dropping a table does not
   drop the functions that read it. A new variant that would change which function an existing view, default, constraint, index or trigger calls is rejected (`0A000`).
+  `ALTER FUNCTION ... SET SCHEMA` is rejected (`0A000`) when the function is overloaded and something uses it (0.10.0).
 - **Generated columns** (0.10.0): replacing a function with `CREATE OR REPLACE FUNCTION` does not recompute stored values (as in PostgreSQL); use `ALTER COLUMN ... SET EXPRESSION` to recompute them. Changing the type of a generated column
   computes its values again from the expression, while PostgreSQL casts the stored ones.
 - **Comments** (0.10.0): there is no `obj_description` or `col_description`, so read comments through JDBC `DatabaseMetaData` (`REMARKS`). It covers tables, views, columns, functions, procedures and types; comments on indexes, constraints,

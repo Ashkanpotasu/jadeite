@@ -1,7 +1,7 @@
 //! Nazwy błędów w PL/pgSQL (`RAISE division_by_zero`) i ich kody SQLState, jak w dodatku A dokumentacji PostgreSQL.
 
 use std::collections::BTreeSet;
-use std::sync::{Mutex, PoisonError};
+use crate::sync::{Mutex, PoisonError};
 
 /// Nazwa → kod. Kilka nazw powtarza się w różnych klasach; jak w PostgreSQL wygrywa pierwsza.
 const CONDITIONS: &[(&str, &str)] = &[

@@ -15,7 +15,8 @@ use super::enum_type::{self, EnumDef, EnumLabel};
 use super::exec::{Checks, ColumnInfo, Env, add_index_entry, bind_checks, bind_generated, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
 use super::plan::output_name;
 use super::routine::{self, InUse};
-use super::expr::{Binder, Bound, ScopeTable, Session, eval, stored_path};
+use super::expr::{Binder, Bound, ScopeTable, Session, eval};
+use super::names::{self, Kind, Moves};
 use super::foreign::{key_of, missing_parent, parent_exists};
 use super::trigger::{self, Event, Transitions};
 use super::parser::{parse_expr, rename_in_expr};
@@ -218,6 +219,17 @@ pub(super) fn drop_schema_contents(w: &mut WriteView, env: Env, s: &str, pos: us
     Ok(())
 }
 
+/// Przenosi albo przemianowuje typ użytkownika razem z jego nazwą w zapisanych wyrażeniach.
+fn move_type(w: &mut WriteView, ut: &UserType, schema: &str, name: &str) -> Result<()> {
+    names::moved(w, &Moves::one(Kind::Type, [ut.schema(), ut.name()], [schema, name]))?;
+    // czytany jeszcze raz, bo `moved` mogło poprawić wyrażenia samej domeny
+    match catalog::load_type(&mut *w, ut.schema(), ut.name())? {
+        Some(UserType::Enum(def)) => catalog::move_enum(w, &def, schema, name).map(drop),
+        Some(UserType::Domain(def)) => catalog::move_domain(w, &def, schema, name).map(drop),
+        None => Err(sql_err("XX000", "type disappeared")),
+    }
+}
+
 /// `ALTER SCHEMA old RENAME TO new`.
 pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) -> Result<()> {
     check_user_schema(old)?;
@@ -233,8 +245,14 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
     }
     let old_s = &old.text;
     let new_s = &new.text;
+    // sprawdzenie czyta tabelę razem z funkcjami z jej indeksów, więc musi być przed przeniesieniem czegokolwiek
+    for t in catalog::load_all_unbound(&mut *w)?.iter().filter(|t| t.schema == *old_s) {
+        env.check_unused(w, old_s, &t.name, "ALTER SCHEMA RENAME")?;
+        rowlock::table(t.id, &t.name)?;
+    }
     // Najpierw przepisz teksty i zależności widoków (gdy obiekty wciąż leżą pod starą nazwą schematu)
     view::before_schema_rename(w, env, old_s, new_s)?;
+    names::moved(w, &Moves { schema: Some((old_s.clone(), new_s.clone())), objects: Vec::new() })?;
     let comment = catalog::schema_comment(&mut *w, old_s)?;
     catalog::create_schema(w, new_s)?;
     if comment.is_some() {
@@ -253,11 +271,9 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
     // Przenieś typy użytkownika (ENUM i DOMAIN)
     let (enums, domains) = catalog::load_types_in(&mut *w, old_s)?;
     for ty in enums {
-        rename_type_in_tables(w, old_s, &ty.name, new_s, &ty.name)?;
         catalog::move_enum(w, &ty, new_s, &ty.name)?;
     }
     for d in domains {
-        rename_type_in_tables(w, old_s, &d.name, new_s, &d.name)?;
         catalog::move_domain(w, &d, new_s, &d.name)?;
     }
     refresh_types(w, env)?;
@@ -330,8 +346,6 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
             }
         }
         if in_old {
-            env.check_unused(w, old_s, &t.name, "ALTER SCHEMA RENAME")?;
-            rowlock::table(t.id, &t.name)?;
             if !t.primary_key.is_empty() {
                 catalog::unregister_index(w, old_s, &t.pk_name)?;
                 catalog::register_index(w, new_s, &t.pk_name, &t.name)?;
@@ -386,7 +400,13 @@ fn move_table_schema(w: &mut WriteView, env: Env, t: &mut Table, new_schema: &Na
             return Err(sql_err_at("42P07", format!("relation \"{seq_name}\" already exists in schema \"{target}\""), new_schema.pos));
         }
     }
+    let mut moves = Moves::one(Kind::Relation, [&old_schema, &rel], [&target, &rel]);
+    for seq in t.columns.iter().filter_map(|c| c.sequence.as_ref()) {
+        moves.objects.push((Kind::Sequence, [old_schema.clone(), seq.clone()], [target.clone(), seq.clone()]));
+    }
+    names::moved(w, &moves)?;
     view::before_set_schema(w, env, &old_schema, &rel, &target)?;
+    *t = catalog::load(&mut *w, &old_schema, &rel)?.ok_or_else(|| sql_err("XX000", "table disappeared"))?;
     // Przenieś własne sekwencje (SERIAL/IDENTITY)
     for seq_name in t.columns.iter().filter_map(|c| c.sequence.clone()).collect::<Vec<_>>() {
         if let Some(seq) = catalog::load_sequence(&mut *w, &old_schema, &seq_name)? {
@@ -456,6 +476,7 @@ pub fn set_view_schema(w: &mut WriteView, env: Env, name: &ObjectName, if_exists
     if catalog::name_taken(&mut *w, &target, &v.name)? {
         return Err(sql_err_at("42P07", format!("relation \"{}\" already exists in schema \"{target}\"", v.name), new_schema.pos));
     }
+    names::moved(w, &Moves::one(Kind::Relation, [&v.schema, &v.name], [&target, &v.name]))?;
     view::before_set_schema(w, env, &v.schema, &v.name, &target)?;
     let mut v = catalog::load_view(&mut *w, &v.schema, &v.name)?.ok_or_else(|| sql_err("XX000", "view disappeared"))?;
     let old_schema = v.schema.clone();
@@ -481,15 +502,7 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
                 return Err(sql_err_at("42710", format!("type \"{}\" already exists in schema \"{target}\"", ut.name()), new_schema.pos));
             }
             view::before_type_set_schema(w, env, ut.schema(), ut.name(), &target)?;
-            rename_type_in_tables(w, ut.schema(), ut.name(), &target, ut.name())?;
-            match ut {
-                UserType::Enum(def) => {
-                    catalog::move_enum(w, &def, &target, &def.name)?;
-                }
-                UserType::Domain(def) => {
-                    catalog::move_domain(w, &def, &target, &def.name)?;
-                }
-            }
+            move_type(w, &ut, &target, ut.name())?;
             refresh_types(w, env)
         }
         SchemaObjKind::Domain => {
@@ -508,8 +521,7 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
                 return Err(sql_err_at("42710", format!("type \"{}\" already exists in schema \"{target}\"", def.name), new_schema.pos));
             }
             view::before_type_set_schema(w, env, &def.schema, &def.name, &target)?;
-            rename_type_in_tables(w, &def.schema, &def.name, &target, &def.name)?;
-            catalog::move_domain(w, &def, &target, &def.name)?;
+            move_type(w, &UserType::Domain(def.clone()), &target, &def.name)?;
             refresh_types(w, env)
         }
         SchemaObjKind::Sequence => {
@@ -533,6 +545,7 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
             if catalog::name_taken(&mut *w, &target, &seq.name)? {
                 return Err(sql_err_at("42P07", format!("relation \"{}\" already exists in schema \"{target}\"", seq.name), new_schema.pos));
             }
+            names::moved(w, &Moves::one(Kind::Sequence, [&seq.schema, &seq.name], [&target, &seq.name]))?;
             catalog::move_sequence(w, &seq, &target)
         }
         SchemaObjKind::Collation => {
@@ -554,6 +567,7 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
             let mut def = catalog::load_collation(&mut *w, &old_schema, &coll.name)?
                 .ok_or_else(|| collation::unknown(&name.name))?;
             view::before_collation_set_schema(w, env, &old_schema, &coll.name, &target)?;
+            names::moved(w, &Moves::one(Kind::Collation, [&old_schema, &coll.name], [&target, &coll.name]))?;
             catalog::drop_collation(w, &old_schema, &coll.name)?;
             def.schema = target.clone();
             catalog::save_collation(w, &def)?;
@@ -599,7 +613,15 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
             }
             let old_schema = f.schema.clone();
             let fname = f.name().to_string();
-            view::before_function_set_schema(w, env, &old_schema, &fname, &target)?;
+            if catalog::load_functions(&mut *w, &old_schema, &fname)?.len() == 1 {
+                view::before_function_set_schema(w, env, &old_schema, &fname, &target)?;
+                names::moved(w, &Moves::one(Kind::Function, [&old_schema, &fname], [&target, &fname]))?;
+                f = catalog::load_functions(&mut *w, &old_schema, &fname)?.remove(0);
+            } else if let Some(d) = routine::first_dependent(w, env, &f)? {
+                // w tekście jest sama nazwa, więc nie widać, który z wariantów trzeba by poprawić
+                let msg = format!("cannot move function {} because other functions have the same name and {d} depends on it", f.display_signature());
+                return Err(sql_err_at("0A000", msg, name.pos()));
+            }
             catalog::drop_function(w, &f)?;
             f.schema = target.clone();
             catalog::save_function(w, &f)?;
@@ -740,8 +762,8 @@ fn check_default(w: &mut WriteView, env: Env, e: &Expr, column: &str, ty: DataTy
 }
 
 /// Sprawdza wyrażenie kolumny generowanej `c` podane w tej instrukcji.
-fn check_generated(w: &mut WriteView, env: Env, t: &Table, c: usize) -> Result<()> {
-    let lookup = CatalogCollations::with_search_path(w, &stored_path(&t.schema, env.search_path()));
+fn check_generated(w: &mut WriteView, t: &Table, c: usize) -> Result<()> {
+    let lookup = CatalogCollations::with_schema(w, &t.schema);
     catalog::bind_generated(t, c, false, Some(&lookup)).map(drop)
 }
 
@@ -788,7 +810,8 @@ fn new_column(w: &mut WriteView, env: Env, schema: &str, table: &str, col: &Colu
     let name = &col.name.text;
     let (ty, enum_def) = resolve_type_name(w, env, &col.ty)?;
     storable(ty, col.name.pos)?;
-    if let Some((e, _)) = col.default.as_ref().filter(|_| !col.generated) {
+    let default = col.default.as_ref().map(|e| names::anchored(w, env, schema, e)).transpose()?;
+    if let Some((e, _)) = default.as_ref().filter(|_| !col.generated) {
         check_default(w, env, e, name, ty, true, schema)?;
     }
     let mut sequence = None;
@@ -815,7 +838,7 @@ fn new_column(w: &mut WriteView, env: Env, schema: &str, table: &str, col: &Colu
         name: name.clone(),
         ty,
         not_null: col.not_null,
-        default: col.default.clone(),
+        default,
         generated: col.generated,
         identity,
         sequence,
@@ -910,7 +933,7 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
     if t.on_commit != OnCommit::PreserveRows {
         temp::has_on_commit(env.settings);
     }
-    (0..t.columns.len()).filter(|&c| t.columns[c].generated).try_for_each(|c| check_generated(w, env, &t, c))?;
+    (0..t.columns.len()).filter(|&c| t.columns[c].generated).try_for_each(|c| check_generated(w, &t, c))?;
     add_constraints(w, env, &mut t, c)
 }
 
@@ -953,11 +976,12 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
     let names = c.checks.iter().map(|c| &c.0).chain(c.foreign.iter().map(|f| &f.0));
     let reserved: Vec<&str> = names.flatten().map(|n| n.text.as_str()).collect();
     for (name, expr, text) in &c.checks {
+        let (expr, text) = names::anchored(w, env, &t.schema, &(expr.clone(), text.clone()))?;
         let bound = {
             let lookup = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
             let b = Binder { tables: &[ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, Some(&lookup)) };
             let _literals = zone::literals(zone::Literals::Stored);
-            b.boolean(expr, "CHECK")?
+            b.boolean(&expr, "CHECK")?
         };
         let mut used = Vec::new();
         bound.columns(&mut used);
@@ -967,7 +991,7 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
             _ => t.name.clone(),
         };
         let name = constraint_name(t, name.as_ref(), &reserved, &base, "check")?;
-        let check = Check { name, expr: expr.clone(), text: text.clone(), comment: None };
+        let check = Check { name, expr, text, comment: None };
         let one = Checks::new(vec![bound]);
         scan_rows(w, t, |w, _, row| match one.violated(w, env, &row)? {
             Some(_) => Err(check_violated(t, &check)),
@@ -1360,10 +1384,11 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             if t.columns[c].sequence.is_some() {
                 return Err(sql_err_at("0A000", "changing the default of a SERIAL column is not supported yet", name.pos));
             }
-            if let Some((e, _)) = default {
+            let default = default.as_ref().map(|e| names::anchored(w, env, &t.schema, e)).transpose()?;
+            if let Some((e, _)) = &default {
                 check_default(w, env, e, &name.text, t.columns[c].ty, true, &t.schema)?;
             }
-            t.columns[c].default = default.clone();
+            t.columns[c].default = default;
         }
         Alter::Expression { column: name, if_exists, expr } => {
             let c = column(t, name)?;
@@ -1377,10 +1402,10 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             match expr {
                 // policzone wartości zostają, kolumna staje się zwykła
                 None => (t.columns[c].default, t.columns[c].generated) = (None, false),
-                Some(_) => {
+                Some(e) => {
                     let mut new = t.clone();
-                    new.columns[c].default = expr.clone();
-                    check_generated(w, env, &new, c)?;
+                    new.columns[c].default = Some(names::anchored(w, env, &t.schema, e)?);
+                    check_generated(w, &new, c)?;
                     recompute(w, env, t, new, c)?;
                 }
             }
@@ -1600,7 +1625,7 @@ fn add_column(w: &mut WriteView, env: Env, t: &mut Table, col: &ColumnSpec, prim
     new.columns.push(new_column(w, env, &t.schema, &t.name, col)?);
     let c = t.columns.len();
     if col.generated {
-        check_generated(w, env, &new, c)?;
+        check_generated(w, &new, c)?;
         return recompute(w, env, t, new, c);
     }
     let sequences = Session::new(w, &env.shared.objects, true, true).with_search_path(env.search_path());
@@ -1772,7 +1797,7 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
     new.columns[c].collation_name = new_coll_name;
     new.columns[c].collation = new_coll;
     if old.generated {
-        check_generated(w, env, &new, c)?;
+        check_generated(w, &new, c)?;
         return recompute(w, env, t, new, c);
     }
     if same_collation && using.is_none() && !ty.has_domain() && wider_text(old.ty, ty) {
@@ -2168,7 +2193,7 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
     let mut list = Vec::new();
     let mut opts = Vec::new();
     let mut colls = Vec::new();
-    let mut names = Vec::new(); // do nazwy wymyślanej jak w PostgreSQL
+    let mut labels = Vec::new(); // do nazwy wymyślanej jak w PostgreSQL
     let mut ops = None;
     let mut vector_ops = None;
     for (i, ((p, opclass), coll_name)) in parts.iter().zip(opclasses).zip(collations).enumerate() {
@@ -2186,13 +2211,14 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
                     list.push(Part::Column(c));
                     opts.push(opt);
                     colls.push(coll);
-                    names.push(n.text.clone());
+                    labels.push(n.text.clone());
                 }
             }
             IndexPart::Expr { expr, text, pos } => {
+                let (expr, text) = names::anchored(w, env, &t.schema, &(expr.clone(), text.clone()))?;
                 let (_, ty, deriv, _) = {
-                    let lookup = CatalogCollations::with_search_path(w, env.search_path());
-                    catalog::bind_index_expr(&t, expr, false, false, Some(&lookup)).map_err(|e| e.or_at(*pos))?
+                    let lookup = CatalogCollations::with_schema(w, &t.schema);
+                    catalog::bind_index_expr(&t, &expr, false, false, Some(&lookup)).map_err(|e| e.or_at(*pos))?
                 };
                 match is_hnsw {
                     true => vector_ops = Some(hnsw_ops(ty, opclass.as_ref(), *pos)?),
@@ -2202,27 +2228,27 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
                 if coll.is_none() && ty.is_collatable() {
                     deriv.resolve("index expression")?;
                 }
-                list.push(Part::Expr(IndexExpr::new(text.clone(), expr.clone())));
-                opts.push(opt);
-                colls.push(coll);
-                names.push(match output_name(expr) {
+                labels.push(match output_name(&expr) {
                     n if n == "?column?" => "expr".into(),
                     n => n,
                 });
+                list.push(Part::Expr(IndexExpr::new(text, expr)));
+                opts.push(opt);
+                colls.push(coll);
             }
         }
     }
     let predicate = match predicate {
-        Some((e, text)) => {
-            let lookup = CatalogCollations::with_search_path(w, env.search_path());
-            catalog::bind_index_expr(&t, e, true, false, Some(&lookup))?;
-            Some(IndexExpr::new(text.clone(), e.clone()))
+        Some(e) => {
+            let (expr, text) = names::anchored(w, env, &t.schema, e)?;
+            catalog::bind_index_expr(&t, &expr, true, false, Some(&CatalogCollations::with_schema(w, &t.schema)))?;
+            Some(IndexExpr::new(text, expr))
         }
         None => None,
     };
     let name = match name {
         Some(n) => n.text.clone(),
-        None => pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, names.join("_")), "idx")?,
+        None => pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, labels.join("_")), "idx")?,
     };
     let mut ix = Index::new(name, unique, false, list, predicate).with_options(opts).with_collations(colls);
     ix.include = include_cols;
@@ -2234,7 +2260,7 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
     }
     let mut with = t.clone();
     with.indexes.push(ix.clone());
-    with.bind_indexes(Some(&CatalogCollations::with_search_path(w, env.search_path())))?;
+    with.bind_indexes(Some(&CatalogCollations::with_schema(w, &t.schema)))?;
     ix = with.indexes.pop().expect("just pushed");
     build_index(w, env, &mut t, ix)?;
     catalog::save_table(w, &t)
@@ -3067,8 +3093,7 @@ pub fn alter_type(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alter
                 return Err(sql_err_at("42710", format!("type \"{}\" already exists", new_name.text), new_name.pos));
             }
             view::before_type_rename(w, env, &def.schema, &def.name, &new_name.text)?;
-            rename_type_in_tables(w, &def.schema, &def.name, &def.schema, &new_name.text)?;
-            catalog::move_enum(w, &def, &def.schema, &new_name.text)?;
+            move_type(w, &UserType::Enum(Arc::new(def.clone())), &def.schema, &new_name.text)?;
             refresh_enums(w, env)
         }
     }
@@ -3127,7 +3152,8 @@ pub fn create_domain(
     storable(base_type, name.name.pos)?;
     let root_type = base_type.unwrap_domain();
     let (collation_schema, collation_name, coll) = resolve_column_collation(w, env.search_path(), base_type, collation)?;
-    if let Some((e, _)) = default {
+    let default = default.map(|e| names::anchored(w, env, &schema, e)).transpose()?;
+    if let Some((e, _)) = &default {
         check_default(w, env, e, &name.name.text, root_type, true, &schema)?;
     }
     let id = catalog::alloc_type_id(w, &env.shared.objects)?;
@@ -3141,7 +3167,7 @@ pub fn create_domain(
         collation_name,
         collation: coll,
         not_null,
-        default: default.map(|(_, s)| s.clone()),
+        default: default.map(|(_, s)| s),
         checks: Vec::new(),
         comment: None,
     };
@@ -3155,7 +3181,6 @@ pub fn create_domain(
         Collation::default()
     };
     let mut used_names = HashSet::new();
-    let lookup = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path());
     for (cname, _, expr_sql) in checks {
         let cname = match cname {
             Some(n) => {
@@ -3175,8 +3200,10 @@ pub fn create_domain(
                 picked
             }
         };
-        domain::bind_check_expr(Some(&lookup), &def, eff_coll.clone(), expr_sql, zone::Literals::Stored)?;
-        def.checks.push(DomainCheck { name: cname, expr: expr_sql.clone(), validated: true, comment: None });
+        let expr_sql = names::anchor(w, env, &def.schema, expr_sql)?.unwrap_or_else(|| expr_sql.clone());
+        let lookup = Session::new(w, &env.shared.objects, true, false).with_stored_path(&def.schema);
+        domain::bind_check_expr(Some(&lookup), &def, eff_coll.clone(), &expr_sql, zone::Literals::Stored)?;
+        def.checks.push(DomainCheck { name: cname, expr: expr_sql, validated: true, comment: None });
     }
     catalog::save_domain(w, &def)?;
     refresh_types(w, env)
@@ -3190,8 +3217,7 @@ fn rename_domain(w: &mut WriteView, env: Env, def: &DomainDef, new_name: &Name) 
         return Ok(());
     }
     view::before_type_rename(w, env, &def.schema, &def.name, &new_name.text)?;
-    rename_type_in_tables(w, &def.schema, &def.name, &def.schema, &new_name.text)?;
-    catalog::move_domain(w, def, &def.schema, &new_name.text)?;
+    move_type(w, &UserType::Domain(Arc::new(def.clone())), &def.schema, &new_name.text)?;
     refresh_types(w, env)
 }
 
@@ -3274,8 +3300,9 @@ pub fn alter_domain(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alt
     let mut def = (*dom_arc).clone();
     match action {
         AlterDomainAction::SetDefault(e, txt) => {
-            check_default(w, env, e, &def.name, def.root_type, true, &def.schema)?;
-            def.default = Some(txt.clone());
+            let (e, txt) = names::anchored(w, env, &def.schema, &(e.clone(), txt.clone()))?;
+            check_default(w, env, &e, &def.name, def.root_type, true, &def.schema)?;
+            def.default = Some(txt);
             catalog::save_domain(w, &def)?;
             refresh_types(w, env)
         }
@@ -3370,9 +3397,10 @@ pub fn alter_domain(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alt
                 let eff_coll = domain::current()
                     .as_deref()
                     .map_or(Collation::default(), |dm| domain::effective_collation(dm, def.id).2);
-                let lookup = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path());
-                domain::bind_check_expr(Some(&lookup), &def, eff_coll, expr_sql, zone::Literals::Stored)?;
-                let chk = DomainCheck { name: cname, expr: expr_sql.clone(), validated: !not_valid, comment: None };
+                let expr_sql = names::anchor(w, env, &def.schema, expr_sql)?.unwrap_or_else(|| expr_sql.clone());
+                let lookup = Session::new(w, &env.shared.objects, true, false).with_stored_path(&def.schema);
+                domain::bind_check_expr(Some(&lookup), &def, eff_coll, &expr_sql, zone::Literals::Stored)?;
+                let chk = DomainCheck { name: cname, expr: expr_sql, validated: !not_valid, comment: None };
                 if !not_valid {
                     validate_domain_in_tables(w, env, &def, false, Some(&chk))?;
                 }
@@ -3567,250 +3595,6 @@ fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usize, cascade
 
 fn type_name_matches(ty: &TypeName, schema: &str, name: &str) -> bool {
     matches!(ty, TypeName::Custom { name: n, .. } if n.name.text == name && n.schema_str().is_none_or(|s| s == schema))
-}
-
-fn rewrite_type_in_sql(text: &str, e: &Expr, old_schema: &str, old_name: &str, new_schema: &str, new_name: &str) -> Result<Option<(Expr, String)>> {
-    if !expr_uses_type(e, old_schema, old_name) {
-        return Ok(None);
-    }
-    let tokens = super::lexer::tokenize(text)?;
-    let mut spans = Vec::new();
-    collect_type_spans(e, old_schema, old_name, &mut spans);
-    if spans.is_empty() {
-        return Ok(None);
-    }
-    spans.sort_unstable();
-    spans.dedup();
-    let replacement = format!("{}.{}", super::parser::quote_ident(new_schema), super::parser::quote_ident(new_name));
-    let mut out = text.to_string();
-    let mut changed = false;
-    for pos in spans.into_iter().rev() {
-        let Some(i) = tokens.iter().position(|t| t.pos == pos) else { continue };
-        let end = match (tokens.get(i + 1), tokens.get(i + 2)) {
-            (Some(dot), Some(second))
-                if matches!(dot.tok, super::lexer::Tok::Op("."))
-                    && matches!(second.tok, super::lexer::Tok::Word(_) | super::lexer::Tok::Quoted(_)) =>
-            {
-                second.end
-            }
-            _ => tokens[i].end,
-        };
-        if end <= out.len() && pos <= end {
-            out.replace_range(pos..end, &replacement);
-            changed = true;
-        }
-    }
-    if !changed {
-        return Ok(None);
-    }
-    Ok(Some((parse_expr(&out)?, out)))
-}
-
-fn rename_type_in_tables(w: &mut WriteView, old_schema: &str, old_name: &str, new_schema: &str, new_name: &str) -> Result<()> {
-    for mut t in catalog::load_all_unbound(w)? {
-        let mut changed = false;
-        for c in &mut t.columns {
-            if let Some((e, txt)) = &c.default
-                && let Some(new_def) = rewrite_type_in_sql(txt, e, old_schema, old_name, new_schema, new_name)?
-            {
-                c.default = Some(new_def);
-                changed = true;
-            }
-        }
-        for c in &mut t.checks {
-            if let Some((ne, nt)) = rewrite_type_in_sql(&c.text, &c.expr, old_schema, old_name, new_schema, new_name)? {
-                c.expr = ne;
-                c.text = nt;
-                changed = true;
-            }
-        }
-        for tr in &mut t.triggers {
-            if let Some((e, txt)) = &tr.when
-                && let Some(new_when) = rewrite_type_in_sql(txt, e, old_schema, old_name, new_schema, new_name)?
-            {
-                tr.when = Some(new_when);
-                changed = true;
-            }
-        }
-        for ix in &mut t.indexes {
-            for p in &mut ix.parts {
-                if let Part::Expr(ie) = p
-                    && let Some((ne, nt)) = rewrite_type_in_sql(&ie.text, &ie.expr, old_schema, old_name, new_schema, new_name)?
-                {
-                    ie.expr = ne;
-                    ie.text = nt;
-                    changed = true;
-                }
-            }
-            if let Some(ie) = &mut ix.predicate
-                && let Some((ne, nt)) = rewrite_type_in_sql(&ie.text, &ie.expr, old_schema, old_name, new_schema, new_name)?
-            {
-                ie.expr = ne;
-                ie.text = nt;
-                changed = true;
-            }
-        }
-        if changed {
-            catalog::save_table(w, &t)?;
-        }
-    }
-    for mut v in catalog::load_all_views(&mut *w)? {
-        let mut changed = false;
-        for tr in &mut v.triggers {
-            if let Some((e, txt)) = &tr.when
-                && let Some(new_when) = rewrite_type_in_sql(txt, e, old_schema, old_name, new_schema, new_name)?
-            {
-                tr.when = Some(new_when);
-                changed = true;
-            }
-        }
-        if changed {
-            catalog::save_view(w, &v)?;
-        }
-    }
-    let (_, all_domains) = catalog::load_all_types(&mut *w)?;
-    for mut d in all_domains {
-        let mut changed = false;
-        if let Some(txt) = &d.default
-            && let Ok(e) = parse_expr(txt)
-            && let Some((_, nt)) = rewrite_type_in_sql(txt, &e, old_schema, old_name, new_schema, new_name)?
-        {
-            d.default = Some(nt);
-            changed = true;
-        }
-        for chk in &mut d.checks {
-            if let Ok(e) = parse_expr(&chk.expr)
-                && let Some((_, nt)) = rewrite_type_in_sql(&chk.expr, &e, old_schema, old_name, new_schema, new_name)?
-            {
-                chk.expr = nt;
-                changed = true;
-            }
-        }
-        if changed {
-            catalog::save_domain(w, &d)?;
-        }
-    }
-    Ok(())
-}
-
-fn collect_type_spans(e: &Expr, schema: &str, name: &str, out: &mut Vec<usize>) {
-    match e {
-        Expr::Cast { expr, to, .. } => {
-            if let TypeName::Custom { name: n, .. } = to
-                && n.name.text == name
-                && n.schema_str().is_none_or(|s| s == schema)
-            {
-                out.push(n.pos());
-            }
-            collect_type_spans(expr, schema, name, out);
-        }
-        Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } => {}
-        Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().for_each(|x| collect_type_spans(x, schema, name, out)),
-        Expr::Not(x)
-        | Expr::Neg(x, _)
-        | Expr::Plus(x, _)
-        | Expr::IsNull { expr: x, .. }
-        | Expr::IsBool { expr: x, .. }
-        | Expr::IsUnknown { expr: x, .. }
-        | Expr::Named(_, x)
-        | Expr::Collate { expr: x, .. } => collect_type_spans(x, schema, name, out),
-        Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
-            collect_type_spans(left, schema, name, out);
-            collect_type_spans(right, schema, name, out);
-        }
-        Expr::SimilarTo { expr, pattern, escape, .. } | Expr::Like { expr, pattern, escape, .. } => {
-            collect_type_spans(expr, schema, name, out);
-            collect_type_spans(pattern, schema, name, out);
-            if let Some(x) = escape {
-                collect_type_spans(x, schema, name, out);
-            }
-        }
-        Expr::In { expr, list, .. } => {
-            collect_type_spans(expr, schema, name, out);
-            list.iter().for_each(|x| collect_type_spans(x, schema, name, out));
-        }
-        Expr::Between { expr, low, high, .. } => {
-            collect_type_spans(expr, schema, name, out);
-            collect_type_spans(low, schema, name, out);
-            collect_type_spans(high, schema, name, out);
-        }
-        Expr::Subscript { expr, subs, .. } => {
-            collect_type_spans(expr, schema, name, out);
-            for s in subs {
-                match s {
-                    Subscript::Index(x) => collect_type_spans(x, schema, name, out),
-                    Subscript::Slice(l, u) => l.iter().chain(u).for_each(|x| collect_type_spans(x, schema, name, out)),
-                }
-            }
-        }
-        Expr::Case { operand, whens, otherwise, .. } => {
-            operand.iter().chain(otherwise).for_each(|x| collect_type_spans(x, schema, name, out));
-            whens.iter().for_each(|(w, t)| {
-                collect_type_spans(w, schema, name, out);
-                collect_type_spans(t, schema, name, out);
-            });
-        }
-        Expr::Scalar(s, _) | Expr::ArraySelect(s, _) | Expr::Exists(s) => collect_type_spans_select(s, schema, name, out),
-        Expr::Quantified { expr, select, .. } => {
-            collect_type_spans(expr, schema, name, out);
-            collect_type_spans_select(select, schema, name, out);
-        }
-        Expr::QuantifiedArray { expr, array, .. } => {
-            collect_type_spans(expr, schema, name, out);
-            collect_type_spans(array, schema, name, out);
-        }
-        Expr::Window { call, over, .. } => {
-            collect_type_spans(call, schema, name, out);
-            over.partition.iter().chain(over.order.iter().map(|o| &o.expr)).for_each(|x| collect_type_spans(x, schema, name, out));
-        }
-        Expr::Call { args, agg, .. } => {
-            args.iter().for_each(|x| collect_type_spans(x, schema, name, out));
-            if let Some(a) = agg {
-                a.order.iter().for_each(|o| collect_type_spans(&o.expr, schema, name, out));
-                if let Some(x) = &a.filter {
-                    collect_type_spans(x, schema, name, out);
-                }
-            }
-        }
-    }
-}
-
-fn collect_type_spans_select(s: &Select, schema: &str, name: &str, out: &mut Vec<usize>) {
-    s.with.iter().for_each(|w| collect_type_spans_select(&w.select, schema, name, out));
-    if let Some(op) = &s.set {
-        op.inputs.iter().for_each(|i| collect_type_spans_select(i, schema, name, out));
-    }
-    for it in &s.items {
-        if let SelectItem::Expr { expr, .. } = it {
-            collect_type_spans(expr, schema, name, out);
-        }
-    }
-    if let Some(f) = &s.from {
-        collect_type_spans_from(f, schema, name, out);
-    }
-    if let Some(e) = &s.filter {
-        collect_type_spans(e, schema, name, out);
-    }
-    s.group.iter().chain(&s.order).chain(&s.distinct_on).for_each(|o| collect_type_spans(&o.expr, schema, name, out));
-    if let Some(e) = &s.having {
-        collect_type_spans(e, schema, name, out);
-    }
-    s.windows.iter().for_each(|(_, o)| o.partition.iter().chain(o.order.iter().map(|x| &x.expr)).for_each(|e| collect_type_spans(e, schema, name, out)));
-}
-
-fn collect_type_spans_from(f: &From, schema: &str, name: &str, out: &mut Vec<usize>) {
-    match f {
-        From::Table(_) => {}
-        From::Select { select, .. } => collect_type_spans_select(select, schema, name, out),
-        From::Join { left, right, on, .. } => {
-            collect_type_spans_from(left, schema, name, out);
-            collect_type_spans_from(right, schema, name, out);
-            if let JoinOn::On(e) = on {
-                collect_type_spans(e, schema, name, out);
-            }
-        }
-        From::Function(f) => f.args.iter().for_each(|e| collect_type_spans(e, schema, name, out)),
-    }
 }
 
 fn expr_uses_type(e: &Expr, schema: &str, name: &str) -> bool {

@@ -1360,3 +1360,26 @@ Próby leżą poza repozytorium, w `~/jadeite-trials/stacks`. Wspólny schemat (
   a komentarze, widoki zmaterializowane i indeksy z metadanych JDBC. Listy oddawane jOOQ muszą być modyfikowalne, a `JadeiteRoutine` dziedziczy po `PostgresRoutineDefinition`, bo tylko po niej generator poznaje procedurę.
   Klasy wygenerowane ze schematu próbnego się kompilują i działają (24 z 25 prób; zapis do `bit(n)` odpada, bo jOOQ wiąże go jako tekst).
 - **Testy:** `DriverTest.batchesReturnKeysOfEveryRow`, `severalStatementsInOneText`, `SpringDataTest`, `JooqGeneratorTest`, `small_features.rs::uuid_versions_and_regclass_names`.
+
+## 22i: fuzzing i testy deterministyczne (23 grudnia 2026)
+
+Trzy nowe rodzaje testów, bez nowych zależności, formatu i protokołu.
+
+**1. Testy deterministyczne** (`sync.rs`, `sched_tests.rs`). Zwykły test z wieloma wątkami za każdym razem przebiega inaczej, więc rzadkiego błędu nie da się powtórzyć. Tu działa zawsze jeden wątek, a o tym, który ruszy następny, decyduje generator losowy przy każdej blokadzie,
+liczniku i operacji na (symulowanym) dysku. Ziarno, które wykryło błąd, odtwarza go dokładnie. Zegar też jest udawany, więc czekanie nic nie trwa. Skuteczność sprawdzona pięcioma celowo wprowadzonymi błędami: wykryte wszystkie, najtrudniejszy po ok. 1000 przebiegów (stąd domyślnie 1500).
+
+**2. Psucie tekstu** (`tests/fuzz.rs`). Instrukcje z naszych testów i plików zgodności są losowo psute i wykonywane. Test pilnuje: braku paniki, reakcji na przerwanie, poprawnej pozycji błędu, zgodności opisu kolumn z wynikiem, tego samego wyniku przez widok i całości bazy po serii.
+Ponad milion instrukcji bez błędu po poprawkach.
+
+**3. Psucie plików** (`fuzz_tests.rs`). WAL, nagłówek, blok klucza i segmenty archiwum, zwykłe i zaszyfrowane; surowo oraz z sumą kontrolną policzoną od nowa (wtedy treść wygląda na poprawną).
+
+Znalezione i poprawione błędy silnika:
+- **Widoczność commitów** (też w wydanych wersjach): przy kilku piszących wątkach w trybie `Full` commit mógł wrócić chwilę przed tym, jak jego zmiany stały się widoczne, a dwóch czytelników mogło zobaczyć dwa commity w różnej kolejności. `set_visible` bierze teraz wszystkie części stanu naraz,
+  a `mark_durable` trzyma `sync_state` do końca publikacji.
+- **Numer strony z uszkodzonego WAL-a** (też w wydanych wersjach): strona nr 2^40 z poprawną sumą robiła z bazy rzadki plik o deklarowanej wielkości petabajtów, przy otwarciu i przy `restore`. Nowe strony są zawsze dopisywane za końcem i każda ma ramkę, więc numer ponad
+  „rozmiar pliku + liczba ramek” jest odrzucany. Liczniki ponad `i64::MAX` dają `Corruption`.
+- **Nazwy w zapisanych wyrażeniach** (tylko nowości 0.10.0): indeks z funkcją z trzeciego schematu czynił tabelę nieczytelną, a `SET SCHEMA` i zmiana nazwy schematu lub typu psuły CHECK, DEFAULT, indeksy i wyzwalacze. Teraz schemat jest dopisywany przy tworzeniu, a zmiany nazw poprawiają wszystkie
+  teksty (`names.rs`). Test `stored_expressions_survive_moving_what_they_use` sprawdza 14 miejsc × 12 zmian × 3 ścieżki.
+- `check_integrity` zgłaszał fałszywy błąd warunku `WHEN` w tabelach poza `public`.
+
+Uwaga na przyszłość: test psujący tekst potrafi ułożyć `BACKUP TO 'x'`, więc jego sesja ma katalog kopii ustawiony na nieistniejący (`confine_to`); wcześniej zostawiał pliki w `core/`.

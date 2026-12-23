@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
+use crate::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::arrayfn::{self, ArrayCall, Part};
@@ -737,14 +737,13 @@ pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType
     Ok((out, t, deriv))
 }
 
-/// Ścieżka dla wyrażeń z opisu obiektu leżącego w tym schemacie: najpierw ten schemat i `public`, dopiero potem ścieżka sesji.
-/// W pliku jest tylko tekst, więc bez tego nazwa funkcji znaczyłaby co innego (albo nic) w sesji z inną `search_path`.
-pub fn stored_path(schema: &str, search_path: &[String]) -> Vec<String> {
+/// Ścieżka dla wyrażeń z opisu obiektu leżącego w tym schemacie: ten schemat i `public`, nigdy ścieżka sesji. W pliku jest tylko tekst,
+/// więc inaczej ta sama nazwa funkcji znaczyłaby co innego (albo nic) w innej sesji. Nazwy spoza tych schematów mają w tekście
+/// dopisany schemat (`names::anchor`).
+pub fn stored_path(schema: &str) -> Vec<String> {
     let mut path = vec![schema.to_string()];
-    for s in [super::catalog::DEFAULT_SCHEMA].into_iter().chain(search_path.iter().map(String::as_str)) {
-        if !path.iter().any(|p| p == s) {
-            path.push(s.to_string());
-        }
+    if schema != super::catalog::DEFAULT_SCHEMA {
+        path.push(super::catalog::DEFAULT_SCHEMA.to_string());
     }
     path
 }
@@ -909,9 +908,8 @@ pub trait Lookup {
 impl Lookup for Session<'_> {
     fn swap_path(&self, schema: Option<&str>) -> Option<Vec<String>> {
         // zwykły przypadek (tabela w `public`, domyślna ścieżka) niczego nie kopiuje
-        let first = self.search_path.iter().find(|p| *p != "$user");
-        let plain = |s: &str| s == super::catalog::DEFAULT_SCHEMA && first.is_some_and(|f| f == s);
-        self.stored_path.replace(schema.filter(|s| !s.is_empty() && !plain(s)).map(|s| stored_path(s, self.search_path)))
+        let plain = |s: &str| s == super::catalog::DEFAULT_SCHEMA && self.search_path.iter().filter(|p| *p != "$user").eq([s]);
+        self.stored_path.replace(schema.filter(|s| !s.is_empty() && !plain(s)).map(stored_path))
     }
 
     fn restore_path(&self, path: Option<Vec<String>>) {

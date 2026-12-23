@@ -18,8 +18,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use crate::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use crate::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result, sql_err};
@@ -155,7 +155,7 @@ impl Locks {
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        Instant::now().checked_add(self.busy_timeout)
+        crate::sync::now().checked_add(self.busy_timeout)
     }
 
     /// Liczba blokad właściciela (znacznik dla savepointu i dla blokad jednej instrukcji).
@@ -204,7 +204,7 @@ impl Locks {
             Some(h) => h,
             None => {
                 self.active.fetch_add(1, Ordering::AcqRel);
-                st.owners.entry(owner).or_insert(Held { since: Instant::now(), rows: Vec::new() })
+                st.owners.entry(owner).or_insert(Held { since: crate::sync::now(), rows: Vec::new() })
             }
         };
         if held.rows.len() >= MAX_ROWS {
@@ -265,7 +265,7 @@ impl Locks {
     fn pause<'a>(&'a self, st: MutexGuard<'a, State>, deadline: Option<Instant>) -> Result<MutexGuard<'a, State>> {
         let mut wait = POLL;
         if let Some(d) = deadline {
-            let left = d.saturating_duration_since(Instant::now());
+            let left = d.saturating_duration_since(crate::sync::now());
             if left.is_zero() {
                 return Err(Error::Busy);
             }
@@ -303,10 +303,10 @@ impl Locks {
         if st.owners.contains_key(&owner) {
             return Ok(());
         }
-        let now = Instant::now();
+        let now = crate::sync::now();
         let young: Vec<u64> = st.owners.iter().filter(|(_, h)| now < h.since + GRACE).map(|(o, _)| *o).collect();
         loop {
-            let now = Instant::now();
+            let now = crate::sync::now();
             let until = young.iter().filter_map(|o| st.owners.get(o)).map(|h| h.since + GRACE).filter(|t| now < *t).max();
             let Some(until) = until else { return Ok(()) };
             st = self.pause(st, Some(until)).or_else(|e| match e {
@@ -442,8 +442,9 @@ pub(crate) fn table(table_id: u32, name: &str) -> Result<()> {
         let Some(c) = c else { return Ok(()) };
         loop {
             let st = c.locks.state();
-            let found = st.rows.iter().find_map(|((t, _), l)| (*t == table_id).then(|| l.iter().find(|(o, _)| *o != c.owner)).flatten());
-            let Some((b, _)) = found.copied() else { return Ok(()) };
+            // najstarszy właściciel, a nie pierwszy z `HashMap`: kolejność tam jest losowa, a testy mają być powtarzalne
+            let found = st.rows.iter().filter(|((t, _), _)| *t == table_id).flat_map(|(_, l)| l).map(|(o, _)| *o).filter(|o| *o != c.owner).min();
+            let Some(b) = found else { return Ok(()) };
             let row = st.owners[&b].rows.iter().find(|((t, _), _)| *t == table_id).map(|(r, _)| r.clone());
             drop(st);
             match row {
@@ -556,7 +557,7 @@ mod tests {
             let _g = enter(&l, a, true, false);
             lock_row(1, "t", vec![1], Mode::Update, LockWait::Block).unwrap();
         }
-        let start = Instant::now();
+        let start = crate::sync::now();
         let releaser = {
             let l = l.clone();
             std::thread::spawn(move || {
@@ -574,7 +575,7 @@ mod tests {
             lock_row(1, "t", vec![1], Mode::Update, LockWait::Block).unwrap();
         }
         l.state().owners.get_mut(&a).unwrap().since -= GRACE;
-        let start = Instant::now();
+        let start = crate::sync::now();
         l.grace(b).unwrap();
         assert!(start.elapsed() < Duration::from_millis(50));
         // własne blokady: bez czekania

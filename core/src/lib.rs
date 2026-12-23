@@ -47,15 +47,20 @@ mod session;
 mod sql;
 mod stack;
 mod storage;
+mod sync;
 mod wal;
 
 #[cfg(test)]
 mod crash_tests;
+#[cfg(test)]
+mod fuzz_tests;
+#[cfg(test)]
+mod sched_tests;
 
-use std::sync::Mutex;
+use crate::sync::Mutex;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use crate::sync::Arc;
 use std::time::Duration;
 
 pub use btree::{Iter, MAX_KEY_SIZE, MAX_VALUE_SIZE, TreeStats};

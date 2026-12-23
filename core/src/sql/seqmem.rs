@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak};
+use crate::sync::{Arc, Mutex, Weak};
 
 use super::catalog::{Sequence, SequenceState};
 use super::settings::Settings;

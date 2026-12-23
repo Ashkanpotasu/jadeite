@@ -184,7 +184,7 @@ impl Storage for FileStorage {
 /// wzrost nie kopiuje całości (jak `Vec` przy podwojeniu), a nowe kawałki są zerami (`calloc` – system
 /// daje strony dopiero przy pierwszym zapisie). `sync` nic nie robi: nie ma czego utrwalać.
 pub(crate) struct MemStorage {
-    inner: std::sync::RwLock<Mem>,
+    inner: crate::sync::RwLock<Mem>,
 }
 
 #[derive(Default)]
@@ -197,7 +197,7 @@ const CHUNK: usize = 1 << 20;
 
 impl MemStorage {
     pub fn new() -> MemStorage {
-        MemStorage { inner: std::sync::RwLock::new(Mem::default()) }
+        MemStorage { inner: crate::sync::RwLock::new(Mem::default()) }
     }
 }
 
@@ -290,6 +290,7 @@ pub(crate) mod sim {
     use std::sync::{Arc, Mutex};
 
     use super::Storage;
+    use crate::sync::sched::yield_point;
 
     #[derive(Clone)]
     enum Op {
@@ -322,6 +323,8 @@ pub(crate) mod sim {
         files: Vec<SimFileState>,
         ops: u64,
         crash_at: Option<u64>,
+        /// Ile jeszcze `sync` do awarii (0 = nie zaplanowano).
+        syncs_left: u64,
         crashed: bool,
     }
 
@@ -368,6 +371,22 @@ pub(crate) mod sim {
             self.0.lock().unwrap().ops
         }
 
+        /// Czy zasilanie już padło (dalej każda operacja zwraca błąd)?
+        pub fn is_down(&self) -> bool {
+            self.0.lock().unwrap().crashed
+        }
+
+        /// Odwołuje zaplanowaną awarię, która jeszcze nie zaszła.
+        pub fn cancel_crash(&self) {
+            let mut s = self.0.lock().unwrap();
+            (s.crash_at, s.syncs_left) = (None, 0);
+        }
+
+        /// Awaria w chwili `n`-tego `sync` od teraz: wszystko jest już zapisane, ale jeszcze nietrwałe.
+        pub fn crash_at_sync(&self, n: u64) {
+            self.0.lock().unwrap().syncs_left = n;
+        }
+
         /// Awaria przy `n`-tej kolejnej operacji zapisu (licząc od teraz, od 1).
         pub fn crash_after(&self, n: u64) {
             let mut s = self.0.lock().unwrap();
@@ -402,12 +421,13 @@ pub(crate) mod sim {
                 f.unsynced.clear();
             }
             s.crashed = false;
-            s.crash_at = None;
+            (s.crash_at, s.syncs_left) = (None, 0);
         }
     }
 
     impl Storage for SimFile {
         fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
+            yield_point();
             let s = self.disk.0.lock().unwrap();
             if s.crashed {
                 return Err(crashed());
@@ -422,6 +442,7 @@ pub(crate) mod sim {
         }
 
         fn write_at(&self, buf: &[u8], off: u64) -> io::Result<()> {
+            yield_point();
             let mut s = self.disk.0.lock().unwrap();
             s.tick()?;
             let f = &mut s.files[self.idx];
@@ -432,7 +453,12 @@ pub(crate) mod sim {
         }
 
         fn sync(&self) -> io::Result<()> {
+            yield_point();
             let mut s = self.disk.0.lock().unwrap();
+            if s.syncs_left > 0 {
+                s.syncs_left -= 1;
+                s.crashed |= s.syncs_left == 0;
+            }
             s.tick()?;
             let f = &mut s.files[self.idx];
             f.durable = f.current.clone();
@@ -449,6 +475,7 @@ pub(crate) mod sim {
         }
 
         fn set_len(&self, len: u64) -> io::Result<()> {
+            yield_point();
             let mut s = self.disk.0.lock().unwrap();
             s.tick()?;
             let f = &mut s.files[self.idx];

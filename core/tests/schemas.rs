@@ -498,3 +498,133 @@ fn moved_sequence_is_dropped_and_altered_where_it_is() {
     run("DROP SCHEMA z");
     db.check_integrity().unwrap();
 }
+
+/// CHECK, DEFAULT, kolumny generowane, indeksy, WHEN, domeny i parametry funkcji zapisują nazwy tekstem. Po przeniesieniu albo zmianie nazwy
+/// tego, czego używają (i ich samych), mają działać jak przedtem, w sesji z dowolną `search_path`.
+#[test]
+fn stored_expressions_survive_moving_what_they_use() {
+    let setup = [
+        "CREATE SCHEMA app",
+        "CREATE SCHEMA other",
+        "CREATE SCHEMA third",
+        "SET search_path = app, public",
+        "CREATE FUNCTION f(n int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT n * 2'",
+        "CREATE FUNCTION suffix(m text) RETURNS text IMMUTABLE LANGUAGE sql AS $$ SELECT m || 'x' $$",
+        "CREATE TYPE mood AS ENUM ('a', 'b')",
+        "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+        "CREATE SEQUENCE sq",
+        "CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'",
+    ];
+    let uses: [&[&str]; 14] = [
+        &["CREATE TABLE t (a INT, CHECK (f(a) > 0))"],
+        &["CREATE TABLE t (a INT, b INT DEFAULT f(4))"],
+        &["CREATE TABLE t (a INT, b INT GENERATED ALWAYS AS (f(a)) STORED)"],
+        &["CREATE TABLE t (a INT)", "CREATE INDEX i ON t (f(a))"],
+        &["CREATE TABLE t (a INT)", "CREATE INDEX i ON t (a) WHERE f(a) > 1"],
+        &["CREATE TABLE t (a INT)", "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW WHEN (f(NEW.a) > 1) EXECUTE FUNCTION tr()"],
+        &["CREATE TABLE b (a INT)", "CREATE VIEW t AS SELECT * FROM b", "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH STATEMENT WHEN (f(1) > 1) EXECUTE FUNCTION tr()"],
+        &["CREATE DOMAIN d AS int CHECK (f(value) > 0)", "CREATE TABLE t (a d)"],
+        &["CREATE TABLE t (a INT, m mood DEFAULT 'a'::mood)"],
+        &["CREATE TABLE t (a INT, m text DEFAULT 'a', CHECK (m::mood <> 'b'), CHECK (CAST(m AS mood) <> 'b'))"],
+        &["CREATE TABLE t (a INT, m text DEFAULT 'a', CHECK (m COLLATE ci <> 'b'))"],
+        &["CREATE TABLE t (a INT, m text)", "CREATE INDEX i ON t (suffix(m)) WHERE m COLLATE ci <> 'b'"],
+        &["CREATE TABLE t (a INT, n bigint DEFAULT nextval('sq'), s SERIAL)"],
+        &["CREATE FUNCTION g(a int DEFAULT f(3)) RETURNS int LANGUAGE sql AS 'SELECT a'", "CREATE TABLE t (a INT)"],
+    ];
+    let changes = [
+        "SELECT 1",
+        "ALTER FUNCTION f(int) SET SCHEMA other",
+        "ALTER TYPE mood SET SCHEMA other",
+        "ALTER TYPE mood RENAME TO mood2",
+        "ALTER COLLATION ci SET SCHEMA other",
+        "ALTER SEQUENCE sq SET SCHEMA other",
+        "ALTER TABLE t SET SCHEMA other",
+        "ALTER VIEW t SET SCHEMA other",
+        "ALTER DOMAIN d SET SCHEMA other",
+        "ALTER DOMAIN d RENAME TO d2",
+        "ALTER SCHEMA app RENAME TO app2",
+        "ALTER SCHEMA third RENAME TO third2",
+    ];
+    for used in uses {
+        // tabela w schemacie funkcji albo w innym, który jest na ścieżce przed nim
+        for home in ["app", "third"] {
+            for change in changes {
+                let what = format!("{used:?} in {home}, {change}");
+                let db = Db::memory().unwrap();
+                let s = db.session();
+                setup.iter().for_each(|sql| {
+                    s.execute(sql, &[]).unwrap();
+                });
+                if home == "third" {
+                    s.execute("SET search_path = third, app, public", &[]).unwrap();
+                }
+                used.iter().for_each(|sql| {
+                    s.execute(sql, &[]).unwrap_or_else(|e| panic!("{what}: {e}"));
+                });
+                let mut home = home.to_string();
+                if change.starts_with("ALTER") {
+                    match s.execute(change, &[]) {
+                        Ok(_) if change == format!("ALTER SCHEMA {home} RENAME TO {home}2") => home.push('2'),
+                        Ok(_) => {}
+                        // ten zestaw nie ma domeny albo `t` jest czymś innym
+                        Err(e) => assert!(["42704", "42809", "42P01"].contains(&e.sqlstate()), "{what}: {e}"),
+                    }
+                }
+                let moved = db.query("SELECT table_schema FROM information_schema.tables WHERE table_name = 't'", &[]).unwrap().next().unwrap().unwrap();
+                for path in ["\"$user\", public", "third, app, public", "other"] {
+                    let s = db.session();
+                    s.execute(&format!("SET search_path = {path}"), &[]).unwrap();
+                    s.execute(&format!("INSERT INTO {}.t (a) VALUES (2)", moved[0]), &[]).unwrap_or_else(|e| panic!("{what}, path {path}: {e}"));
+                    if used[0].contains("FUNCTION g(") {
+                        let row = s.query(&format!("SELECT {home}.g()"), &[]).and_then(|mut r| r.next().unwrap()).unwrap_or_else(|e| panic!("{what}, path {path}: {e}"));
+                        assert_eq!(row[0], Value::Integer(6), "{what}");
+                    }
+                }
+                db.check_integrity().unwrap_or_else(|e| panic!("{what}: {e}"));
+            }
+        }
+    }
+}
+
+/// Zapisana nazwa znaczy to samo co w chwili tworzenia, choć później pojawi się funkcja, która by ją przesłoniła.
+#[test]
+fn stored_names_are_not_taken_over() {
+    let db = Db::memory().unwrap();
+    let s = db.session();
+    let run = |sql: &str| {
+        s.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    };
+    let code = |sql: &str| s.execute(sql, &[]).unwrap_err().sqlstate().to_string();
+    let one = |sql: &str| s.query(sql, &[]).unwrap().next().unwrap().unwrap()[0].to_string();
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE SCHEMA lib",
+        "CREATE FUNCTION f(n int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION lib.g(n int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 2'",
+        "SET search_path = app, lib, public",
+        "CREATE TABLE t (a INT, b INT DEFAULT f(0), c INT DEFAULT g(0), d TEXT DEFAULT lower('X'))",
+        "CREATE INDEX i ON t (g(a))",
+        "CREATE FUNCTION f(n int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 10'",
+        "CREATE FUNCTION g(n int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 20'",
+        "INSERT INTO t (a) VALUES (1)",
+    ] {
+        run(sql);
+    }
+    assert_eq!(one("SELECT b || ',' || c || ',' || d FROM t"), "1,2,x");
+    assert_eq!(
+        one("SELECT string_agg(column_default, ' ' ORDER BY column_name) FROM information_schema.columns WHERE table_name = 't'"),
+        "public.f(0) lib.g(0) lower('X')"
+    );
+    // zależności widać mimo dopisanego schematu
+    assert_eq!(code("DROP FUNCTION lib.g(int)"), "2BP01");
+    assert_eq!(code("DROP FUNCTION public.f(int)"), "2BP01");
+    run("DROP FUNCTION app.g(int)");
+    // nazwa nie mówi, który z wariantów trzeba by poprawić; nieużywany wariant wolno przenieść
+    run("CREATE FUNCTION lib.g(a text, b text) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 3'");
+    assert_eq!(code("ALTER FUNCTION lib.g(int) SET SCHEMA app"), "0A000");
+    run("ALTER FUNCTION lib.g(text, text) SET SCHEMA app");
+    run("INSERT INTO t (a) VALUES (2)");
+    run("DROP FUNCTION lib.g(int) CASCADE");
+    db.check_integrity().unwrap();
+    assert_eq!(one("SELECT count(*) FROM t"), "2");
+}

@@ -7,8 +7,8 @@
 //! Commit i rollback działają pod [`shield`]: po zapisaniu commitu nie wolno zgłosić, że instrukcję anulowano.
 
 use std::cell::{Cell, RefCell};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::sync::Arc;
+use crate::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::error::{Result, sql_err};
@@ -58,7 +58,7 @@ impl Interrupt {
 
     /// Wykonuje `f`, którą można przerwać przez [`cancel`](Self::cancel) albo która sama przerwie się po czasie `limit`.
     pub fn run<T>(self: &Arc<Self>, limit: Option<Duration>, f: impl FnOnce() -> T) -> T {
-        let deadline = limit.and_then(|l| Instant::now().checked_add(l));
+        let deadline = limit.and_then(|l| crate::sync::now().checked_add(l));
         let _restore = enter(Some(Current {
             interrupt: self.clone(),
             deadline,
@@ -135,7 +135,7 @@ impl Current {
         if self.interrupt.0.load(Ordering::Relaxed) {
             return Err(sql_err("57014", "canceling statement due to user request"));
         }
-        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+        if self.deadline.is_some_and(|d| crate::sync::now() >= d) {
             return Err(sql_err("57014", "canceling statement due to statement timeout"));
         }
         Ok(())
@@ -414,7 +414,7 @@ mod tests {
                 true => db.execute(sql, &[]).map(drop),
                 false => db.query(sql, &[]).and_then(|r| r.collect::<Result<Vec<_>>>()).map(drop),
             };
-            let started = Instant::now();
+            let started = crate::sync::now();
             let r = Arc::new(Interrupt::default()).run(Some(Duration::from_millis(50)), run);
             assert_eq!(r.unwrap_err().to_string(), "canceling statement due to statement timeout (SQLSTATE 57014)", "{sql}");
             // z dużym zapasem: w debug jeden wiersz z regexem trwa setki milisekund
@@ -440,7 +440,7 @@ mod tests {
         let db = Db::memory().unwrap();
         db.execute("CREATE TABLE t (id INT)", &[]).unwrap();
         let tx = db.begin().unwrap();
-        let started = Instant::now();
+        let started = crate::sync::now();
         std::thread::scope(|s| {
             let waiting = s.spawn(|| db.execute("INSERT INTO t VALUES (1)", &[]));
             let stopped = s.spawn(|| Arc::new(Interrupt::default()).run(Some(Duration::from_millis(60)), || db.execute("INSERT INTO t VALUES (2)", &[])));

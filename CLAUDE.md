@@ -19,7 +19,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (22 grudnia 2026): `v0.9.0` (`34046f6`) zatwierdzone i otagowane. Wersje w repozytorium podbite na `0.10.0-SNAPSHOT` (Java) i `0.10.0` (crate-y), otwarta sekcja `## [0.10.0] – unreleased` w `CHANGELOG.md`. Kroki `22a` (wiele schematów, format 25, protokół 23), `22b1` (typy `ENUM`, format 26, protokół 24; `enums.expected` zweryfikowane na PG 19: 3 663/3 663) i `22b2` (`CREATE DOMAIN`, ten sam format 26 i protokół 24; `domains.expected` zweryfikowane na PG 19: 3 755/3 755) i `22c` (tabele tymczasowe, bez zmiany formatu i protokołu; `temp_tables.expected` zweryfikowane na PG 19: 3 807/3 807) i `22d` (kolumny generowane, bez nowego numeru formatu i protokołu; `generated.expected` zweryfikowane na PG 19: 3 902/3 902) i `22e` (`COMMENT ON`, bez nowego numeru formatu i protokołu; `comments.expected` zweryfikowane na PG 19: 4 010/4 010) i `22f` (`EXPLAIN ANALYZE`, `EXPLAIN` dla zmian danych, `MERGE` po kluczu, implikacje indeksów częściowych; bez zmiany formatu i protokołu) i `22g` (drobne braki SQL i JDBC, bez nowego numeru formatu i protokołu; `misc.expected` i `tables.expected` zweryfikowane na PG 19: 4 165/4 165) i `22h` (próby z kolejnymi stosami Java, bez zmiany formatu i protokołu) zrobione. Następny: `22i` (fuzzing i testy deterministyczne).
+Stan (23 grudnia 2026): `v0.9.0` (`34046f6`) zatwierdzone i otagowane. Wersje w repozytorium podbite na `0.10.0-SNAPSHOT` (Java) i `0.10.0` (crate-y), otwarta sekcja `## [0.10.0] – unreleased` w `CHANGELOG.md`. Kroki `22a` (wiele schematów, format 25, protokół 23), `22b1` (typy `ENUM`, format 26, protokół 24; `enums.expected` zweryfikowane na PG 19: 3 663/3 663) i `22b2` (`CREATE DOMAIN`, ten sam format 26 i protokół 24; `domains.expected` zweryfikowane na PG 19: 3 755/3 755) i `22c` (tabele tymczasowe, bez zmiany formatu i protokołu; `temp_tables.expected` zweryfikowane na PG 19: 3 807/3 807) i `22d` (kolumny generowane, bez nowego numeru formatu i protokołu; `generated.expected` zweryfikowane na PG 19: 3 902/3 902) i `22e` (`COMMENT ON`, bez nowego numeru formatu i protokołu; `comments.expected` zweryfikowane na PG 19: 4 010/4 010) i `22f` (`EXPLAIN ANALYZE`, `EXPLAIN` dla zmian danych, `MERGE` po kluczu, implikacje indeksów częściowych; bez zmiany formatu i protokołu) i `22g` (drobne braki SQL i JDBC, bez nowego numeru formatu i protokołu; `misc.expected` i `tables.expected` zweryfikowane na PG 19: 4 165/4 165) i `22h` (próby z kolejnymi stosami Java, bez zmiany formatu i protokołu) i `22i` (fuzzing i testy deterministyczne, bez zmiany formatu i protokołu) zrobione. Następny: `22j` (audyt i przygotowanie wydania).
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -158,7 +158,7 @@ Pierwszy krok podbija wersje w repozytorium na `0.10.0-SNAPSHOT` (pom-y) i `0.10
 7. ✅ **22g** Drobne braki SQL i JDBC: `CREATE TABLE ... AS`, `DISTINCT ON`, `PRIMARY KEY DEFERRABLE`, `ADD GENERATED`, `stddev`/`variance`, `md5`, `version()`, `currval`/`lastval`, `jsonb_set_lax`, `date + time`, `CREATE EXTENSION vector` (nic nie robi),
    `0A000` zamiast 42601 dla `PREPARE`/`DECLARE`/`LISTEN`/`ROWS FROM`; JDBC: nazwy parametrów w `CallableStatement` i przewijany `ResultSet`; Liquibase `createProcedure` (23 grudnia 2026).
 8. ✅ **22h** Próby z kolejnymi stosami Java: jOOQ, Spring Data JDBC, Quarkus 3 i 4, Micronaut, Jdbi i schemat Pagila; poprawione wyłapane luki (23 grudnia 2026).
-9. **22i** Fuzzing i testy deterministyczne: fuzzing parsera SQL/PL/pgSQL i dekodera stron oraz deterministyczne testy współbieżności i awarii.
+9. ✅ **22i** Fuzzing tekstu SQL i PL/pgSQL, plików (WAL, nagłówek, archiwum) oraz deterministyczne testy współbieżności i awarii; poprawione znalezione błędy (23 grudnia 2026).
 10. **22j** Audyt zmian 0.10.0, próba przejścia z 0.9.0, `cargo update`/`jiff-tzdb`/`cargo audit`, benchmarki i dokumenty do wydania.
 
 Poza planem: dialekt MariaDB, Java 8/11, kilku piszących naraz.
@@ -203,6 +203,9 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/wal.rs` | Plik WAL: ramki z sumą łańcuchową, numerem i czasem commitu (wersja 2; wersję 1 odtwarza), commit, rollback, odtwarzanie, reset po checkpoincie; segmenty archiwum (`archive`, `Segment`, `SegmentFrames`) |
 | `src/restore.rs` | PITR (8e): `restore` (kopia → `<cel>-partial`, segmenty archiwum po kolei do celu `Until`, nagłówek z numerem i nową linią, zmiana nazwy), `prune_archive` |
 | `src/crash_tests.rs` | Testy awarii przy każdej operacji zapisu (oba tryby `SyncMode`) + awaria w trakcie odtwarzania |
+| `src/sync.rs`, `src/sched_tests.rs` | Blokady, liczniki i zegar silnika (0.10.0, 22i): w zwykłej kompilacji to `std`, w testach mogą iść przez planistę, który wybiera kolejność wątków z ziarna i ma własny zegar (to samo ziarno = ten sam przebieg). `JADEITE_SCHED_ROUNDS`/`SEED`/`TRACE` |
+| `src/fuzz_tests.rs` | Psucie plików (22i): WAL, nagłówek, blok klucza, segmenty archiwum, także z poprawną sumą kontrolną. `JADEITE_FILE_ROUNDS`/`SEED` |
+| `tests/fuzz.rs` | Psucie tekstu SQL i PL/pgSQL (22i): materiałem są napisy z naszych testów; pilnuje też, że opis kolumn i widok dają to samo co zapytanie. `JADEITE_FUZZ_ROUNDS`/`SEED`/`LOG` |
 | `src/page.rs` | Stałe stron, typy stron, CRC32C, helpery odczytu/zapisu liczb (little-endian) |
 | `src/pager.rs` | Nagłówek, indeks wersji stron (MVCC), snapshoty (`Snapshot`/`View`), pisarz (`WriteView`), commit/rollback, group commit, checkpoint; traity `PageRead`/`PageWrite` |
 | `src/btree.rs` | B+drzewo, iterator zakresowy, sprawdzanie integralności |
@@ -262,6 +265,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/exec/describe.rs` | Typy parametrów i kolumny wyniku bez wykonania instrukcji (0.6.0, 18o): `describe`, `infer`, `unset`; testy w `tests/parameters.rs`. Także `Open` (0.7.0, 19i): parametry JDBC, których typ wyznacza instrukcja |
 | `src/sql/ddl.rs` | CREATE/ALTER/DROP; `rebuild` przepisuje tabelę do nowych drzew |
 | `src/sql/domain.rs` | Domeny użytkownika (0.10.0, 22b2): `DomainDef`, `DomainMap` w TLS, łańcuch dziedziczenia (`DEFAULT`/`COLLATE`/`NOT NULL`/`CHECK`), `BoundDomainLevel`, `DomainCheckExpr` (`VALUE` jako syntetyczna kolumna `0`), `bind_target`, `check_value` |
+| `src/sql/names.rs` | Nazwy w zapisanych wyrażeniach (0.10.0, 22i): `anchored` dopisuje schemat przy tworzeniu obiektu, `moved` poprawia wszystkie zapisane teksty przed zmianą nazwy albo schematu; testy w `tests/schemas.rs` |
 | `src/sql/comment.rs` | `COMMENT ON` (0.10.0, 22e): zapis (`set`) i ukryta tabela `information_schema.comments` (`rows`), widoczna tylko dla zapytań `DatabaseMetaData` (`catalog_scope`); testy `tests/comments.rs`, zgodność CI w `data/postgres/comments.sql` |
 | `src/sql/temp.rs` | Tabele, widoki i sekwencje tymczasowe (0.10.0, 22c): schemat `pg_temp_N` sesji, ścieżka (`TempPath`), `ON COMMIT` (`finish`), sprzątanie (`Graves`, `bury`, `orphans`), zakaz sięgania do cudzych (`check_foreign`); testy `tests/temp_tables.rs`, zgodność CI w `data/postgres/temp_tables.sql` |
 | `src/sql/stats.rs`, `md5.rs`, `seqmem.rs` | Drobne funkcje (0.10.0, 22g): wariancja i odchylenie standardowe (liczby całkowite i `numeric` dokładnie, zmiennoprzecinkowe metodą Youngsa–Cramera), własne MD5, pamięć `currval`/`lastval` sesji; testy `tests/small_features.rs`, zgodność CI w `data/postgres/{misc,tables}.sql` |
@@ -588,6 +592,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Group commit** (`Full`): commit zapisuje do WAL, oddaje pisarza, potem `sync_to(lsn)`:
   pierwszy czekający robi fsync za wszystkich (`sync_lock`), `mark_durable` publikuje commity
   (widoczne dla czytelników dopiero po fsync). 8 wątków: ~1000 commitów/s zamiast ~250.
+  `set_visible` bierze wszystkie części stanu naraz, a `mark_durable` trzyma `sync_state` do końca publikacji (22i) – inaczej commit wraca, zanim jego wątek widzi własne zmiany.
 - **`synchronous_commit` (0.7.0, 19g)**: czekanie na fsync zależy od commitu (`WriteView::commit_as(wait)`, `Settings::waits_for_disk`), nie tylko od `SyncMode` bazy. Commit bez
   czekania od razu publikuje siebie i wcześniejsze commity innych, które jeszcze czekają. **Nowa droga commitu instrukcji SQL musi przekazać ustawienie sesji.**
 - **Kolejność zapisów (nie zmieniać bez testów awarii!)**: checkpoint = fsync WAL → kopiowanie stron
@@ -1045,8 +1050,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **`DISTINCT ON` (22g, `plan::distinct_on`)**: klucze są początkiem `SelectPlan::order`, a z każdej grupy zostaje pierwszy wiersz (`Query::first_of_group`). `distinct` jest wtedy też prawdą, więc nowy kod dla zwykłego DISTINCT musi sprawdzić `distinct_on == 0`.
 - **`CREATE TABLE AS` (22g, `exec::create_table_as`)**: wiersze są liczone w całości, zanim tabela powstanie; po zapytaniu nazwa jest sprawdzana drugi raz, bo funkcja mogła utworzyć taką tabelę.
 - **`currval` (22g, `seqmem.rs`)**: pamięć należy do sesji i nie cofa się po rollbacku; wątek widzi ją przez `seqmem::enter`, tak jak strefę. Wynik czytany po porcjach przełącza ją w `Rows::next`.
-- **Nazwy w zapisanych wyrażeniach (0.10.0, 22d, `expr::stored_path`)**: funkcje, typy i sekwencje z CHECK, DEFAULT, WHEN, domen i kolumn generowanych są szukane najpierw w schemacie obiektu, potem w `public`, na końcu w `search_path` sesji. **Nowe miejsce wiążące wyrażenie
-  z katalogu musi użyć `Session::with_stored_path` albo `in_schema`.** Zwykły przypadek (`public` i domyślna ścieżka) nic nie kopiuje; bez tego skrótu zapis zwalniał o 10%.
+- **Nazwy w zapisanych wyrażeniach (0.10.0, 22d i 22i, `expr::stored_path`, `names.rs`)**: funkcje, typy, sortowania i sekwencje z CHECK, DEFAULT, WHEN, indeksów, domen i kolumn generowanych są szukane tylko w schemacie obiektu i w `public`, nigdy w `search_path` sesji. Nazwa z innego
+  schematu dostaje go w tekście przy tworzeniu (`names::anchored`). **Nowe miejsce zapisujące wyrażenie w katalogu musi iść przez `anchored`, być wiązane przez `Session::with_stored_path` albo `in_schema` i trafić do `names::moved`** (inaczej `RENAME` albo `SET SCHEMA` je zepsuje).
+  Zwykły przypadek (`public` i domyślna ścieżka) nic nie kopiuje; bez tego skrótu zapis zwalniał o 10%.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
   idzie jako `double precision`, `numeric` zostaje `numeric`; `extract` zwraca `numeric` (sekundy ze skalą 6), `date_part` – `double`;
   `date_trunc(date)` daje `timestamptz`. Składnia specjalna (`extract(f FROM x)`, `substring(x FROM a FOR b)`, `position(a IN b)`,
@@ -1231,6 +1237,7 @@ Pełna historia pomiarów: [`docs/benchmarks.md`](docs/benchmarks.md), aktualne 
   `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc` (i `x86_64-unknown-linux-gnu`); testy na tych systemach robi CI.
 - **Protokół Rust ↔ Java** (`ffi/src/wire.rs` i `Wire.java`) zmieniamy w obu miejscach naraz i podbijamy `PROTOCOL`
   (`ffi/src/lib.rs`) oraz `Engine.PROTOCOL` (stała przeniesiona z `Native` w 0.4.0). Nic z Javy nie może wywołać paniki ani UB: zły bufor → 08P01, zły uchwyt → 08003/24000.
+- **Blokady, `Condvar`, liczniki atomowe i zegar bierz w `core/src` z `crate::sync`, nie ze `std`** (22i) – inaczej testy deterministyczne ich nie widzą.
 - **Uszkodzone dane nigdy nie mogą wywołać paniki** – tylko `Error::Corruption`. Każdy odczyt
   z bufora strony sprawdza granice.
 - Testy modelowe: losowe operacje porównywane z `std::collections::BTreeMap`, z małym cache

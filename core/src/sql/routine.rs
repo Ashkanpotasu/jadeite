@@ -8,7 +8,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, OnceLock};
+use crate::sync::{Arc, Mutex, OnceLock};
 
 use super::ast::{ArgMode, AstReturnType, CreateFunction, Expr, FunctionRef, Language, Name, ObjectName, ReturnType, RoutineKind, Select, SelectItem, Statement, TypeName, Volatility};
 use super::enum_type;
@@ -724,6 +724,17 @@ fn choose_matching(procedures: bool, name: &str, list: &[Arc<Function>], call: &
     Ok(left.pop().ok_or_else(|| no_match(format!("{} does not exist", shown()))))
 }
 
+impl Function {
+    /// Czy da się ją zawołać z tyloma argumentami (bez patrzenia na typy)?
+    pub fn accepts(&self, args: usize) -> bool {
+        let inputs = || self.params.iter().filter(|p| p.mode.is_input());
+        let variadic = inputs().any(|p| p.mode == ArgMode::Variadic);
+        let needed = inputs().filter(|p| p.default.is_none() && p.mode != ArgMode::Variadic).count();
+        // procedura może dostać też miejsca na parametry OUT
+        args >= needed && (variadic || args <= if self.is_procedure() { self.params.len() } else { inputs().count() })
+    }
+}
+
 impl Chosen {
     /// Argumenty w kolejności parametrów wejściowych, zamienione na typy z definicji i uzupełnione wartościami domyślnymi.
     pub fn bind(self, b: &Binder, args: Vec<Typed>) -> Result<(Arc<Function>, Vec<Bound>)> {
@@ -745,7 +756,7 @@ impl Chosen {
                 _ if self.spread && p.mode == ArgMode::Variadic => {
                     super::arrayfn::build(list, p.ty.element().unwrap_or(p.ty), false).0
                 }
-                Some((value, _)) if list.is_empty() => convert(default_value(b, value)?, p.ty)?,
+                Some((value, _)) if list.is_empty() => convert(super::expr::in_schema(b.session, &self.func.schema, || default_value(b, value))?, p.ty)?,
                 _ => list.pop().ok_or_else(|| sql_err("XX000", "missing function argument"))?,
             });
         }
@@ -1527,6 +1538,13 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     if let Some(shape) = row_shape {
         new.outs = Arc::new(shape);
     }
+    for p in &mut new.params {
+        if let Some((_, text)) = &p.default
+            && let Some(text) = super::names::anchor(w, env, &schema, text)?
+        {
+            *p = Param::new(p.name.clone(), p.ty, p.mode, Some(text))?;
+        }
+    }
     let mut variants = catalog::load_functions(&mut *w, &schema, &name.name.text)?;
     let old = variants.iter().position(|f| f.types().eq(new.types())).map(|i| variants.swap_remove(i));
     if let Some(old) = &old {
@@ -1667,7 +1685,7 @@ fn check_defaults(f: &Function, env: Env, session: &Session) -> Result<()> {
         let [SelectItem::Expr { expr, .. }] = query(value).items.as_slice() else {
             return Err(sql_err("42601", "malformed default value of a parameter"));
         };
-        let bound = Binder::plain(&[], env.now, Some(session)).bind(expr).and_then(|e| coerce(e, p.ty)).map_err(|e| match e.sqlstate() {
+        let bound = super::expr::in_schema(Some(session), &f.schema, || Binder::plain(&[], env.now, Some(session)).bind(expr)).and_then(|e| coerce(e, p.ty)).map_err(|e| match e.sqlstate() {
             "42703" | "42P01" => sql_err("42P10", "cannot use column references in parameter default value"),
             _ => without_position(e),
         })?;
@@ -1870,8 +1888,8 @@ fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Vec<Dependent
         if v.triggers.is_empty() {
             continue;
         }
-        let shape = super::sets::derived_with(&v.name, &[], v.columns.clone(), &[], 0)?;
-        let session = Session::new(&mut *w, &env.shared.objects, true, true).with_search_path(env.search_path());
+        let shape = super::trigger::view_shape(&v)?;
+        let session = Session::new(&mut *w, &env.shared.objects, true, true).with_stored_path(&v.schema);
         for tr in &v.triggers {
             let in_when = match &tr.when {
                 Some((e, _)) => calls_function(&super::trigger::bind_when(&shape, tr.level, tr.events, e, env.now, &session)?, &signature),
@@ -1946,6 +1964,11 @@ fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Vec<Dependent
         }
     }
     Ok(out)
+}
+
+/// Opis pierwszego obiektu, który używa tej funkcji.
+pub fn first_dependent(w: &mut WriteView, env: Env, f: &Function) -> Result<Option<String>> {
+    Ok(dependents(w, env, f)?.first().map(|d| d.to_string()))
 }
 
 pub(crate) fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade: bool) -> Result<()> {

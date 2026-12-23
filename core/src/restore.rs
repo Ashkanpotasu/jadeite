@@ -270,7 +270,12 @@ fn replay(out: &dyn Storage, layout: &Layout, backup: &Header, segments: &[(Path
                 }
             }
             // `t.number == cur`: odświeżenie nagłówka (ten sam stan) – strony są te same, zapis niczego nie zmienia
+            // nowe strony są dopisywane za końcem, każda w tej transakcji; większy numer zrobiłby plik wielkości petabajtów
+            let end = out.size()? / s.page_len as u64 + 1 + t.pages.len() as u64;
             for (id, raw) in &t.pages {
+                if *id >= end && *id != KEY_PAGE {
+                    return Err(corrupt(path, &format!("page {id} is far beyond the end of the database")));
+                }
                 crypto::write_raw(out, *id, raw)?;
             }
             if t.number == cur + 1 {

@@ -9,6 +9,7 @@ use super::ast::{CreateTrigger, Deferral, Expr, Name, ObjectName, TRIG_DELETE, T
 use super::catalog::{self, CatalogCollations, Table, Trigger, View};
 use super::exec::Env;
 use super::expr::{Binder, Bound, Lookup, ScopeTable, Session, eval_bool};
+use super::names;
 use super::plpgsql::{Shape, TriggerMeta};
 use super::routine::{self, Function, Host, InUse};
 use super::sets::{Ctes, derived_with};
@@ -319,7 +320,7 @@ impl Owner {
     fn shape(&self) -> Result<Arc<Table>> {
         match self {
             Owner::Table(t) => Ok(Arc::new((**t).clone())),
-            Owner::View(v) => derived_with(&v.name, &[], v.columns.clone(), &[], 0),
+            Owner::View(v) => view_shape(v),
         }
     }
 
@@ -395,7 +396,8 @@ pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<
         })?;
         cols.push(idx);
     }
-    if let Some((expr, _)) = &c.when {
+    let when = c.when.as_ref().map(|e| names::anchored(w, env, &shape.schema, e)).transpose()?;
+    if let Some((expr, _)) = &when {
         let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path()).with_stored_path(&shape.schema);
         bind_when_in(&shape, c.level, c.events, expr, env.now, &lookup, zone::Literals::Stored)?;
         let mut hidden = None;
@@ -420,7 +422,7 @@ pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<
         defer: c.defer,
         old_table: c.old_table.as_ref().map(|n| n.text.clone()),
         new_table: c.new_table.as_ref().map(|n| n.text.clone()),
-        when: c.when.clone(),
+        when,
         function_schema: f.schema.clone(),
         function: f.name().to_string(),
         args: c.args.clone(),
@@ -753,13 +755,20 @@ impl Pending {
     }
 }
 
+/// Widok jako tabela z jego kolumnami i schematem (dla `WHEN`).
+pub fn view_shape(v: &View) -> Result<Arc<Table>> {
+    let mut shape = (*derived_with(&v.name, &[], v.columns.clone(), &[], 0)?).clone();
+    shape.schema = v.schema.clone();
+    Ok(Arc::new(shape))
+}
+
 /// Sprawdza zapisane wyzwalacze w katalogu (dla `check_integrity`).
 pub fn check(p: &mut dyn PageRead, tables: &[Table]) -> Result<()> {
     for t in tables {
         check_list(p, t, &t.triggers, false)?;
     }
     for v in catalog::load_all_views(p)?.iter().filter(|v| !v.triggers.is_empty()) {
-        check_list(p, &*derived_with(&v.name, &[], v.columns.clone(), &[], 0)?, &v.triggers, true)?;
+        check_list(p, &*view_shape(v)?, &v.triggers, true)?;
     }
     Ok(())
 }
@@ -790,7 +799,7 @@ fn check_list(p: &mut dyn PageRead, t: &Table, triggers: &[Trigger], view: bool)
             return Err(bad(format!("references missing trigger function \"{}.{}()\"", tr.function_schema, tr.function)));
         }
         if let Some((expr, _)) = &tr.when {
-            let lookup = CatalogCollations::new(p);
+            let lookup = CatalogCollations::with_schema(p, &t.schema);
             bind_when(t, tr.level, tr.events, expr, &now, &lookup).map_err(|_| bad("has an invalid WHEN condition".into()))?;
         }
     }

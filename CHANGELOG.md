@@ -67,7 +67,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `ALTER TABLE` / `VIEW` / `MATERIALIZED VIEW` / `SEQUENCE` / `FUNCTION` / `PROCEDURE` / `ROUTINE` / `COLLATION ... SET SCHEMA new_schema` with collision checks and dependency/view updates.
   - `SET [LOCAL] search_path`, `SHOW search_path`, `RESET search_path`, `SET SCHEMA 'x'`, `current_schema()`, and `current_schemas(include_implicit)` (returning `NULL` for `NULL`). Plan, `describe`, and PL/pgSQL caches are isolated per `search_path`.
   - Qualified `schema.object` names across tables, views, materialized views, indexes, sequences, functions, procedures, triggers (`TG_TABLE_SCHEMA`), collations, foreign keys, `REINDEX SCHEMA`, and `information_schema`. View and materialized view definitions pin resolved schemas at creation time; table and view namespaces shadow each other according to `search_path`.
-  - Functions, types and sequences named in `CHECK`, `DEFAULT`, trigger `WHEN` and domain expressions are looked up in the schema of the table or domain first, then in `public`, then in `search_path`, so writes also work from a session with another `search_path`.
+  - Stored expressions (`CHECK`, `DEFAULT`, generated columns, indexes, trigger `WHEN`, domains, function parameter defaults) do not depend on the session's `search_path`: names are resolved when the object is created, and follow later renames and `SET SCHEMA`. Moving an overloaded function that something uses gives `0A000`.
   - Row-level locks are keyed by `(table_id, key)` so identically named tables with the same primary keys in different schemas do not block each other.
   - **JDBC, Flyway & Liquibase:** `Connection.setSchema`/`getSchema`, schema-qualified `DatabaseMetaData` (`getIndexInfo` carries `TABLE_SCHEM` over protocol 23, `getPrimaryKeys`/`getImportedKeys`/`getExportedKeys`/`getCrossReference`, `getProcedures`/`getProcedureColumns`/`getFunctionColumns`), `supportsSchemasInProcedureCalls()` and `supportsSchemasInIndexDefinitions()` now return `true`, and multi-schema support in the Flyway and Liquibase plugins.
 
@@ -83,6 +83,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 ### Fixed
 
 - `PreparedStatement.executeBatch` with generated keys returned only the keys of the last row; `getGeneratedKeys` now has the keys of the whole batch. Among others, `saveAll` in Micronaut Data failed because of this.
+- With several threads writing in the default `sync=full` mode, a commit could return a moment before its changes were visible, so the next query on the same connection could miss them. Two readers could also briefly see two commits in a different order. Durability was not affected. Found by the new deterministic concurrency tests.
+- A damaged WAL file or archive segment with valid checksums and an absurd page number could make the database file grow to petabytes (as a sparse file) while opening or restoring. Such pages are now rejected or ignored, and transaction numbers and header counters out of range are reported as corruption.
 
 ## [0.9.0] – 2026-12-21
 

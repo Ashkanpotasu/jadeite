@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Index;
-use std::sync::{Arc, Mutex};
+use crate::sync::{Arc, Mutex};
 
 use super::Shared;
 use super::access;

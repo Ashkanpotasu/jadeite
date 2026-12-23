@@ -39,6 +39,7 @@ mod lexer;
 mod matview;
 mod md5;
 mod named;
+mod names;
 mod numeric;
 mod order;
 mod parser;
@@ -66,11 +67,11 @@ mod window;
 mod zone;
 
 use std::cell::OnceCell;
-use std::sync::Mutex;
+use crate::sync::Mutex;
 use std::collections::HashMap;
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, RwLock};
+use crate::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use crate::sync::{Arc, RwLock};
 
 pub(crate) use catalog::keep_sequences;
 use routine::InUse;

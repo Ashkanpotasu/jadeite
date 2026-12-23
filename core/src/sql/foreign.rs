@@ -9,7 +9,7 @@
 //! czekają wywołania wyzwalaczy `CONSTRAINT TRIGGER` ([`Pending`]).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use crate::sync::{Arc, Mutex};
 
 use super::ast::{Action, BinOp, Deferral, ObjectName, TriggerTiming};
 use super::catalog::{self, ForeignKey, Index, Table};

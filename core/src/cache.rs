@@ -13,8 +13,8 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use crate::sync::atomic::{AtomicBool, Ordering};
+use crate::sync::{Arc, Mutex, RwLock};
 
 use crate::page::*;
 
@@ -205,7 +205,8 @@ impl PageCache {
 
 /// Blokada odporna na „zatrucie” (panikę innego wątku trzymającego blokadę): dane w naszych
 /// muteksach są spójne po każdej pojedynczej operacji, więc bezpiecznie używamy ich dalej.
-pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+#[cfg_attr(test, track_caller)]
+pub(crate) fn lock<T>(m: &Mutex<T>) -> crate::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
