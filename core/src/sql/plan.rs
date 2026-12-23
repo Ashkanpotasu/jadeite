@@ -1177,7 +1177,7 @@ impl Context<'_> {
         if let Some(x) = &mut expand {
             let mut place = vec![None; srfs.len()];
             let sorted = expand::used(order.iter().map(|o| &o.expr));
-            x.before_sort = !sorted.is_empty() || first_only;
+            x.before_sort = !sorted.is_empty() || (first_only && s.order.is_empty()); // jak w PostgreSQL: z ORDER BY dopiero po wyborze wierszy
             let chosen = expand::used(&items).into_iter().chain(sorted).collect();
             x.stages[expand::LAST] = expand::place(&srfs, chosen, width + windows.len(), &mut place);
             items.iter_mut().chain(order.iter_mut().map(|o| &mut o.expr)).for_each(|e| e.over_srfs(&place));

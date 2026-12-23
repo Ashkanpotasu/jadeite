@@ -1192,13 +1192,24 @@ impl Query {
         Ok(cx.accepts(self.plan.filter.as_ref(), &[])?.then(Vec::new))
     }
 
+    /// Wiersze dla funkcji etapu: gdy liczą się po sortowaniu, `DISTINCT ON` wybiera wiersze przed nimi.
+    fn picked(&mut self, e: &expand::Expansion, stage: usize, cx: &Cx) -> Result<Option<Vec<Value>>> {
+        loop {
+            let row = self.input(cx)?;
+            match &row {
+                Some(r) if stage == expand::LAST && !e.before_sort && self.plan.distinct_on > 0 && !self.first_of_group(r, cx)? => {}
+                _ => return Ok(row),
+            }
+        }
+    }
+
     /// Jak [`Query::input`], z wierszami dołożonymi przez funkcje danego etapu (`expand`).
     fn expanded(&mut self, stage: usize, cx: &Cx) -> Result<Option<Vec<Value>>> {
         let Some(mut state) = self.expanding.take() else { return self.input(cx) };
         let plan = self.plan.clone();
         let step = if stage == expand::GROUP { explain::EXPAND_GROUP } else { explain::EXPAND_LAST };
         let row = match &plan.expand {
-            Some(e) => cx.one(plan.ids + step, || state.next(e, stage, cx, &mut || self.input(cx))),
+            Some(e) => cx.one(plan.ids + step, || state.next(e, stage, cx, &mut || self.picked(e, stage, cx))),
             None => self.input(cx),
         };
         self.expanding = Some(state);
@@ -1323,7 +1334,8 @@ impl Query {
             {
                 continue;
             }
-            if self.plan.distinct_on > 0 && !self.first_of_group(&row, cx)? {
+            let picked = self.plan.expand.as_ref().is_some_and(|e| !e.before_sort); // już w `picked`
+            if self.plan.distinct_on > 0 && !picked && !self.first_of_group(&row, cx)? {
                 continue;
             }
             let out = match self.takes {
@@ -1336,7 +1348,7 @@ impl Query {
             {
                 continue;
             }
-            if cx.traced && self.plan.distinct {
+            if cx.traced && self.plan.distinct && self.plan.distinct_on == 0 {
                 explain::unique(&self.plan);
             }
             if self.offset > 0 {
@@ -1364,6 +1376,9 @@ impl Query {
         }
         seen.clear();
         seen.insert(key);
+        if cx.traced {
+            explain::unique(&self.plan);
+        }
         Ok(true)
     }
 

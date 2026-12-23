@@ -631,8 +631,9 @@ fn interval_result(op: BinOp, a: DataType, b: DataType) -> Option<DataType> {
         (Add, a, b) if is_interval(a) && b.is_moment() => moment(b),
         (Add | Sub, a, b) if is_time(a) && is_interval(b) => a.general(),
         (Add, a, b) if is_interval(a) && is_time(b) => b.general(),
-        (Add, DataType::Date, b) if is_time(b) => DataType::Timestamp(6),
-        (Add, a, DataType::Date) if is_time(a) => DataType::Timestamp(6),
+        // `time` obok daty albo chwili to po prostu interwał (w PostgreSQL przez niejawne rzutowanie)
+        (Add | Sub, a, b) if a.is_moment() && is_time(b) => moment(a),
+        (Add, a, b) if is_time(a) && b.is_moment() => moment(b),
         (Sub, a, b) if (a.is_moment() && b.is_moment()) || (is_time(a) && is_time(b)) => INTERVAL,
         (Mul, a, b) if (is_interval(a) && b.is_number()) || (a.is_number() && is_interval(b)) => INTERVAL,
         (Div, a, b) if is_interval(a) && b.is_number() => INTERVAL,
@@ -2431,6 +2432,10 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
                 }
                 (DataType::Integer | DataType::SmallInt, DataType::Date) if op == BinOp::Add => DataType::Date,
                 (a, b) if is_interval(a) || is_interval(b) || is_time(a) || is_time(b) || (op == BinOp::Sub && a.is_moment()) => {
+                    if op == BinOp::Add && is_time(a) && is_time(b) {
+                        // time → interval pasuje z każdej strony, więc PostgreSQL nie wie, który operator wybrać
+                        return Err(sql_err("42725", format!("operator is not unique: {} + {}", a.base_name(), b.base_name())));
+                    }
                     interval_result(op, a, b).ok_or_else(missing)?
                 }
                 (a, b) if !a.is_number() || !b.is_number() => return Err(missing()),
@@ -2799,8 +2804,14 @@ pub(crate) fn exact_math(op: BinOp, t: DataType, l: &Value, r: &Value) -> Result
     if let (Value::Date(a), Value::Date(b)) = (l, r) {
         return Ok(Value::Integer(a - b));
     }
-    if let (Value::Date(d), Value::Time(t)) | (Value::Time(t), Value::Date(d)) = (l, r) {
-        return Ok(Value::Timestamp(datetime::check_timestamp(i64::from(*d) * DAY + t)?));
+    match (l, r) {
+        (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_), Value::Time(us)) => {
+            return interval_math(op, t, l, &Value::Interval(Interval::new(0, 0, *us)));
+        }
+        (Value::Time(us), Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_)) => {
+            return interval_math(op, t, &Value::Interval(Interval::new(0, 0, *us)), r);
+        }
+        _ => {}
     }
     if let (Value::Date(d), n) | (n, Value::Date(d)) = (l, r) {
         let n = n.as_i64().unwrap_or_default();

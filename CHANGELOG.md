@@ -17,7 +17,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `SELECT DISTINCT ON (...)`, with PostgreSQL's rule that `ORDER BY` must start with the same expressions (`42P10`).
   - `PRIMARY KEY ... DEFERRABLE [INITIALLY DEFERRED]`, in `CREATE TABLE` and `ALTER TABLE ... ADD`. As in PostgreSQL, a foreign key and `ON CONFLICT` cannot use such a key (`55000`).
   - `ALTER TABLE ... ALTER COLUMN ... ADD GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY [(options)]`.
-  - Aggregates `stddev`, `stddev_samp`, `stddev_pop`, `variance`, `var_samp` and `var_pop`, also as window functions; functions `md5`, `jsonb_set_lax`, `currval`, `lastval` and `version()` (returns `Jadeite 0.10.0`); and `date + time`.
+  - Aggregates `stddev`, `stddev_samp`, `stddev_pop`, `variance`, `var_samp` and `var_pop`, also as window functions; functions `md5`, `jsonb_set_lax`, `currval`, `lastval` and `version()` (returns `Jadeite 0.10.0`); and adding or subtracting a `time` from a date or timestamp (`date + time`).
   - `CREATE EXTENSION [IF NOT EXISTS] vector` (and `plpgsql`) is accepted and does nothing, because both are built in. Other extensions give `0A000`.
 - **JDBC:**
   - `CallableStatement` accepts parameter names: `setInt("amount", 5)`, `registerOutParameter("total", Types.INTEGER)` and all other setters. Names come from the routine's definition, or from the call itself (`{call p(amount => ?)}`).

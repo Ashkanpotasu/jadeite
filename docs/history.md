@@ -1334,3 +1334,5 @@ Format 26 (jeszcze niewydany) i protokół 24 bez nowego numeru.
 - **Liquibase:** `createProcedure` działał od razu, brakowało tylko testu; `createTrigger` jest tylko w płatnej wersji.
 - **Testy:** `core/tests/small_features.rs`, `DISTINCT ON` w `differential.rs`, `CREATE TABLE AS` i klucz odkładany w `statements_are_atomic_at_every_check`, `DriverTest.namedCallParameters` i `scrollableResults`, `ServerTest`, `LiquibaseTest.proceduresAndTriggers`, sondy `misc.sql` i `tables.sql`.
 - **Pomiar zwykłych zapytań (5 naprzemiennych przebiegów, mediany, czas stara → nowa):** odczyt po kluczu +3,8%, przez indeks −5,4%, `ORDER BY ... DESC LIMIT` −4,8%, skan −7,1%, `generate_series` −1,8%, `DISTINCT` +3,0%, `GROUP BY` −3,1%, JOIN −0,7%, UPDATE +0,1% (w granicach szumu).
+- **Sondy na PG 19:** 4 165/4 165 po czterech poprawkach: `date - time` i `timestamp ± time` działają (`time` staje się interwałem), `time + time` → 42725, `DISTINCT ON` z funkcją zwracającą wiersze i ORDER BY wybiera wiersze przed jej policzeniem,
+  a `ADD PRIMARY KEY ... DEFERRABLE` zgłasza powtórzenia przed NULL-ami.

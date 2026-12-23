@@ -71,7 +71,10 @@ fn small_functions() {
         ("SELECT version()", &version),
         ("SELECT md5('abc'), md5('abc'::bytea), md5(NULL)", "900150983cd24fb0d6963f7d28e17f72|900150983cd24fb0d6963f7d28e17f72|NULL"),
         ("SELECT date '2026-12-22' + time '10:30', time '24:00' + date '2026-12-22'", "2026-12-22 10:30:00|2026-12-23 00:00:00"),
-        ("SELECT date '2026-12-22' - time '10:30'", "42883 operator does not exist: date - time without time zone"),
+        ("SELECT date '2026-12-22' - time '10:30'", "2026-12-21 13:30:00"),
+        ("SELECT timestamp '2026-12-22 01:00' + time '10:30', timestamp '2026-12-22 01:00' - time '2:00', time '1:00' + timestamptz '2026-12-22 01:00+00'",
+         "2026-12-22 11:30:00|2026-12-21 23:00:00|2026-12-22 02:00:00+00"),
+        ("SELECT time '10:30' + time '1:00'", "42725 operator is not unique: time without time zone + time without time zone"),
         (r#"SELECT jsonb_set_lax('{"a": 1}', '{a}', NULL), jsonb_set_lax('{"a": 1}', '{a}', NULL, null_value_treatment => 'delete_key')"#, r#"{"a": null}|{}"#),
         (r#"SELECT jsonb_set_lax('{"a": 1}', '{a}', NULL, true, 'raise_exception')"#, "22004 JSON value must not be null"),
     ]);
@@ -187,6 +190,11 @@ fn distinct_on() {
         ("SELECT * FROM (SELECT DISTINCT ON (g) g, id FROM t ORDER BY g, id) x WHERE id > 1", "2|3;NULL|4"),
         ("SELECT DISTINCT ON (g) g, count(*) FROM t GROUP BY g, v ORDER BY g, v", "1|1;2|1;NULL|1"),
         ("SELECT DISTINCT ON (g) id, row_number() OVER (ORDER BY id) FROM t ORDER BY g, id", "1|1;3|3;4|4"),
+        // funkcja zwracająca wiersze: z ORDER BY liczona po wyborze wierszy, bez niego przed nim
+        ("SELECT DISTINCT ON (g) g, generate_series(1, 2) AS n FROM t ORDER BY g, id", "1|1;1|2;2|1;2|2;NULL|1;NULL|2"),
+        ("SELECT DISTINCT ON (g) g, generate_series(1, 2) AS n FROM t ORDER BY g, id LIMIT 2 OFFSET 1", "1|2;2|1"),
+        ("SELECT DISTINCT ON (g) g, generate_series(1, 2) AS n FROM t ORDER BY g, n DESC", "1|2;2|2;NULL|2"),
+        ("SELECT count(*) FROM (SELECT DISTINCT ON (g) g, generate_series(1, 2) AS n FROM t) x", "3"),
         ("SELECT DISTINCT ON (g) id FROM t ORDER BY id", RULE),
         ("SELECT DISTINCT ON (g) id FROM t ORDER BY id, g", RULE),
         ("SELECT DISTINCT ON (g, v) id FROM t ORDER BY g, id", RULE),
@@ -322,10 +330,10 @@ fn deferrable_primary_key() {
     // dodany do istniejącej tabeli i usunięty
     db.execute("CREATE TABLE x (id int, v text)", &[]).unwrap();
     db.execute("INSERT INTO x VALUES (1, 'a'), (1, 'b'), (NULL, 'c')", &[]).unwrap();
-    assert!(run(&db, "ALTER TABLE x ADD PRIMARY KEY (id) DEFERRABLE").unwrap_err().starts_with("23502"));
-    db.execute("DELETE FROM x WHERE id IS NULL", &[]).unwrap();
     assert!(run(&db, "ALTER TABLE x ADD PRIMARY KEY (id) DEFERRABLE").unwrap_err().starts_with("23505"));
     db.execute("DELETE FROM x WHERE v = 'b'", &[]).unwrap();
+    assert!(run(&db, "ALTER TABLE x ADD PRIMARY KEY (id) DEFERRABLE").unwrap_err().starts_with("23502"));
+    db.execute("DELETE FROM x WHERE id IS NULL", &[]).unwrap();
     db.execute("ALTER TABLE x ADD PRIMARY KEY (id) DEFERRABLE", &[]).unwrap();
     db.check_integrity().unwrap();
     db.execute("ALTER TABLE x DROP CONSTRAINT x_pkey", &[]).unwrap();

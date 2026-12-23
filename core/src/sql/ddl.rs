@@ -1293,13 +1293,14 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 }
                 if pk.2 != Deferral::Never {
                     let (columns, name) = new_primary_key(w, &t.schema, &t.name, &mut t.columns.clone(), pk)?;
+                    // powtórzenia przed NULL-ami, jak w PostgreSQL
+                    let ix = deferred_key(t, name, columns.clone(), pk.2);
+                    build_index(w, env, t, ix)?;
                     scan_rows(w, t, |_, _, row| match columns.iter().find(|&&c| row[c].is_null()) {
                         Some(&c) => Err(contains_nulls(t, c)),
                         None => Ok(()),
                     })?;
                     columns.iter().for_each(|&c| t.columns[c].not_null = true);
-                    let ix = deferred_key(t, name, columns, pk.2);
-                    build_index(w, env, t, ix)?;
                     return add_constraints(w, env, t, element);
                 }
                 let mut new = t.clone();

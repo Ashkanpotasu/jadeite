@@ -451,8 +451,9 @@ fn describe(plan: &SelectPlan, mut depth: usize, cx: &Cx, out: &mut Lines) -> Re
     let before_sort = plan.expand.as_ref().is_some_and(|e| e.before_sort);
     let steps = [
         (plan.limit.is_some() || plan.offset.is_some(), "Limit", LIMIT),
-        (plan.distinct, "Unique", UNIQUE),
+        (plan.distinct && plan.distinct_on == 0, "Unique", UNIQUE),
         (expands(expand::LAST) && !before_sort, "ProjectSet", EXPAND_LAST),
+        (plan.distinct_on > 0, "Unique", UNIQUE),
         (!plan.order.is_empty() && !sorted, "Sort", SORT),
         (expands(expand::LAST) && before_sort, "ProjectSet", EXPAND_LAST),
         (!plan.windows.is_empty(), "WindowAgg", WINDOW),
