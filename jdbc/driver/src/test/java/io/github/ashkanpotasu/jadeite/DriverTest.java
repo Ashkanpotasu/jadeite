@@ -1059,7 +1059,7 @@ class DriverTest {
                 assertEquals(s, s);
                 assertEquals("22023", assertThrows(SQLException.class, () -> s.getString(1)).getSQLState());
                 assertEquals("22023", assertThrows(SQLException.class, () -> s.registerOutParameter(1, Types.INTEGER)).getSQLState());
-                assertEquals("0A000", assertThrows(SQLException.class, () -> s.setInt("id", 1)).getSQLState());
+                assertEquals("22023", assertThrows(SQLException.class, () -> s.setInt("id", 1)).getSQLState());
             }
             CallableStatement insert = c.prepareCall("INSERT INTO t VALUES (?)", ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
             insert.setInt(1, 7);
@@ -1187,12 +1187,182 @@ class DriverTest {
                 cs.registerOutParameter(3, Types.VARCHAR);
                 cs.registerOutParameter(4, Types.VARCHAR);
                 assertEquals("22023", assertThrows(SQLException.class, cs::execute).getSQLState());
-                assertEquals("0A000", assertThrows(SQLException.class, () -> cs.setInt("a", 1)).getSQLState());
-                assertEquals("0A000", assertThrows(SQLException.class, () -> cs.registerOutParameter("total", Types.INTEGER)).getSQLState());
             }
             CallableStatement closed = c.prepareCall("{? = call greet()}");
             closed.close();
             assertEquals("HY010", assertThrows(SQLException.class, () -> closed.registerOutParameter(1, Types.VARCHAR)).getSQLState());
+        }
+    }
+
+    @Test
+    void namedCallParameters() throws SQLException {
+        try (Connection c = open()) {
+            assertTrue(c.getMetaData().supportsNamedParameters());
+            exec(c,
+                    "CREATE PROCEDURE mix(a INT, INOUT tag TEXT, OUT total INT, at DATE DEFAULT '2026-01-02') LANGUAGE plpgsql AS $$ "
+                            + "BEGIN total := a * 10; tag := tag || ' ' || at; END $$",
+                    "CREATE PROCEDURE \"Odd, (name\"(\"P 1\" INT, OUT r INT) LANGUAGE plpgsql AS $$ BEGIN r := \"P 1\" + 1; END $$",
+                    "CREATE FUNCTION minus(x INT, y INT) RETURNS INT LANGUAGE sql AS $$ SELECT x - y $$",
+                    "CREATE FUNCTION over(a INT, b INT) RETURNS INT LANGUAGE sql AS $$ SELECT a + b $$",
+                    "CREATE FUNCTION over(b INT, a TEXT) RETURNS INT LANGUAGE sql AS $$ SELECT b $$",
+                    "CREATE FUNCTION over(solo INT) RETURNS INT LANGUAGE sql AS $$ SELECT solo * 2 $$",
+                    "CREATE FUNCTION parts(n INT, OUT half INT, OUT twice INT) LANGUAGE sql AS $$ SELECT n / 2, n * 2 $$",
+                    "CREATE SCHEMA app",
+                    "CREATE FUNCTION app.minus(y INT, x INT) RETURNS INT LANGUAGE sql AS $$ SELECT 100 + x - y $$");
+            for (String sql : new String[] {"{call mix(?, ?, ?, ?)}", "CALL mix(?, /* , ) */ ?::text, ?, ?)",
+                    "{call mix(at => ?, total => ?, tag => ?, a => ?)}", "{call public.mix(?, ?, at := ?, total => ?)}"}) {
+                try (CallableStatement cs = c.prepareCall(sql)) {
+                    cs.registerOutParameter("total", Types.INTEGER);
+                    cs.registerOutParameter("tag", Types.VARCHAR);
+                    cs.setInt("a", 4);
+                    cs.setString("TAG", "day");
+                    cs.setObject("at", LocalDate.of(2026, 12, 23));
+                    if (!sql.contains("total =>")) { // przy innej kolejności argumentów czytamy tylko po nazwie
+                        cs.execute();
+                        assertEquals(40, cs.getInt(3));
+                    } else {
+                        cs.execute();
+                    }
+                    assertEquals(40, cs.getInt("total"), sql);
+                    assertEquals("day 2026-12-23", cs.getString("tag"), sql);
+                }
+            }
+            try (CallableStatement cs = c.prepareCall("{call mix(7, ?, ?)}")) {
+                cs.setString("tag", "x");
+                cs.registerOutParameter("tag", Types.VARCHAR);
+                cs.registerOutParameter("total", Types.INTEGER);
+                cs.execute();
+                assertEquals("x 2026-01-02", cs.getString("tag"));
+                assertEquals(70, cs.getInt("total"));
+                assertEquals("22023", assertThrows(SQLException.class, () -> cs.setInt("a", 1)).getSQLState()); // stała, nie ?
+                assertEquals("22023", assertThrows(SQLException.class, () -> cs.setInt("nope", 1)).getSQLState());
+                assertEquals("22023", assertThrows(SQLException.class, () -> cs.setInt((String) null, 1)).getSQLState());
+            }
+            try (CallableStatement cs = c.prepareCall("{call \"Odd, (name\"(?, ?)}")) {
+                cs.setInt("P 1", 1);
+                cs.registerOutParameter("r", Types.INTEGER);
+                cs.execute();
+                assertEquals(2, cs.getInt("r"));
+            }
+            for (String[] call : new String[][] {{"{? = call minus(?, ?)}", "7"}, {"{? = call app.minus(?, ?)}", "107"}, {"{? = call minus(y => ?, x => ?)}", "7"}}) {
+                try (CallableStatement cs = c.prepareCall(call[0])) {
+                    cs.registerOutParameter(1, Types.INTEGER);
+                    cs.setInt("x", 10);
+                    cs.setInt("y", 3);
+                    cs.execute();
+                    assertEquals(Integer.parseInt(call[1]), cs.getInt(1), call[0]);
+                }
+            }
+            try (CallableStatement cs = c.prepareCall("{? = call over(?, ?)}")) {
+                assertEquals("42725", assertThrows(SQLException.class, () -> cs.setInt("a", 1)).getSQLState());
+            }
+            try (CallableStatement cs = c.prepareCall("{? = call over(?)}")) {
+                cs.registerOutParameter(1, Types.INTEGER);
+                cs.setInt("solo", 4);
+                cs.execute();
+                assertEquals(8, cs.getInt(1));
+            }
+            try (CallableStatement cs = c.prepareCall("{? = call parts(?)}")) {
+                cs.registerOutParameter("half", Types.INTEGER);
+                cs.setInt("n", 8);
+                cs.execute();
+                assertEquals(4, cs.getInt("half"));
+                assertEquals(16, cs.getInt("twice"));
+            }
+            try (CallableStatement cs = c.prepareCall("SELECT ?")) {
+                assertEquals("22023", assertThrows(SQLException.class, () -> cs.setInt("x", 1)).getSQLState());
+            }
+        }
+    }
+
+    @Test
+    void scrollableResults() throws SQLException {
+        try (Connection c = open()) {
+            exec(c, "CREATE TABLE t (id INT PRIMARY KEY)", "INSERT INTO t SELECT generate_series(1, 1000)");
+            assertTrue(c.getMetaData().supportsResultSetType(ResultSet.TYPE_SCROLL_INSENSITIVE));
+            assertFalse(c.getMetaData().supportsResultSetType(ResultSet.TYPE_SCROLL_SENSITIVE));
+            assertEquals("0A000", assertThrows(SQLException.class, () -> c.createStatement(ResultSet.TYPE_SCROLL_SENSITIVE, ResultSet.CONCUR_READ_ONLY)).getSQLState());
+            assertEquals("0A000", assertThrows(SQLException.class, () -> c.createStatement(ResultSet.TYPE_SCROLL_INSENSITIVE, ResultSet.CONCUR_UPDATABLE)).getSQLState());
+            try (Statement s = c.createStatement(ResultSet.TYPE_SCROLL_INSENSITIVE, ResultSet.CONCUR_READ_ONLY)) {
+                s.setFetchSize(7);
+                ResultSet rs = s.executeQuery("SELECT id FROM t ORDER BY id");
+                assertEquals(ResultSet.TYPE_SCROLL_INSENSITIVE, rs.getType());
+                assertEquals(ResultSet.TYPE_SCROLL_INSENSITIVE, s.getResultSetType());
+                assertTrue(rs.isBeforeFirst());
+                assertFalse(rs.previous());
+                assertTrue(rs.last());
+                assertTrue(rs.isLast());
+                assertEquals(1000, rs.getInt(1));
+                assertEquals(1000, rs.getRow());
+                assertFalse(rs.next());
+                assertTrue(rs.isAfterLast());
+                assertEquals(0, rs.getRow());
+                assertEquals("24000", assertThrows(SQLException.class, () -> rs.getInt(1)).getSQLState());
+                assertFalse(rs.next());
+                assertTrue(rs.previous());
+                assertEquals(1000, rs.getInt(1));
+                assertTrue(rs.first());
+                assertTrue(rs.isFirst());
+                assertEquals(1, rs.getInt(1));
+                assertTrue(rs.absolute(500));
+                assertEquals(500, rs.getInt("id"));
+                assertTrue(rs.absolute(-1));
+                assertEquals(1000, rs.getInt(1));
+                assertTrue(rs.absolute(-1000));
+                assertEquals(1, rs.getInt(1));
+                assertFalse(rs.absolute(-1001));
+                assertTrue(rs.isBeforeFirst());
+                assertTrue(rs.next());
+                assertTrue(rs.relative(41));
+                assertEquals(42, rs.getInt(1));
+                assertTrue(rs.relative(-2));
+                assertTrue(rs.relative(0));
+                assertEquals(40, rs.getInt(1));
+                assertFalse(rs.relative(-100));
+                assertTrue(rs.isBeforeFirst());
+                assertFalse(rs.absolute(1001));
+                assertTrue(rs.isAfterLast());
+                rs.beforeFirst();
+                int n = 0;
+                while (rs.next()) {
+                    assertEquals(++n, rs.getInt(1));
+                }
+                assertEquals(1000, n);
+                rs.afterLast();
+                while (rs.previous()) {
+                    assertEquals(n--, rs.getInt(1));
+                }
+                assertEquals(0, n);
+                rs.setFetchDirection(ResultSet.FETCH_REVERSE);
+                assertEquals(ResultSet.FETCH_REVERSE, rs.getFetchDirection());
+                // zmiana danych nie wpływa na odczytany wynik
+                exec(c, "DELETE FROM t WHERE id > 20");
+                assertTrue(rs.absolute(900));
+                assertEquals(900, rs.getInt(1));
+
+                ResultSet empty = s.executeQuery("SELECT id FROM t WHERE false");
+                assertTrue(rs.isClosed());
+                assertFalse(empty.isBeforeFirst());
+                assertFalse(empty.first());
+                assertFalse(empty.last());
+                assertFalse(empty.next());
+                assertFalse(empty.previous());
+                assertFalse(empty.isAfterLast());
+                s.setMaxRows(5);
+                ResultSet few = s.executeQuery("SELECT id FROM t ORDER BY id");
+                assertTrue(few.last());
+                assertEquals(5, few.getInt(1));
+            }
+            try (PreparedStatement p = c.prepareStatement("SELECT id FROM t WHERE id > ? ORDER BY id", ResultSet.TYPE_SCROLL_INSENSITIVE, ResultSet.CONCUR_READ_ONLY)) {
+                p.setInt(1, 10);
+                ResultSet rs = p.executeQuery();
+                assertTrue(rs.absolute(10));
+                assertEquals(20, rs.getInt(1));
+            }
+            try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT 1")) {
+                assertEquals("24000", assertThrows(SQLException.class, rs::first).getSQLState());
+                assertEquals(ResultSet.TYPE_FORWARD_ONLY, rs.getType());
+            }
         }
     }
 

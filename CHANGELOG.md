@@ -12,6 +12,17 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Added
 
+- **Smaller SQL features (format 26 and protocol 24 unchanged):**
+  - `CREATE [TEMP] TABLE [IF NOT EXISTS] name [(columns)] [ON COMMIT ...] AS query [WITH [NO] DATA]`; the update count is the number of rows.
+  - `SELECT DISTINCT ON (...)`, with PostgreSQL's rule that `ORDER BY` must start with the same expressions (`42P10`).
+  - `PRIMARY KEY ... DEFERRABLE [INITIALLY DEFERRED]`, in `CREATE TABLE` and `ALTER TABLE ... ADD`. As in PostgreSQL, a foreign key and `ON CONFLICT` cannot use such a key (`55000`).
+  - `ALTER TABLE ... ALTER COLUMN ... ADD GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY [(options)]`.
+  - Aggregates `stddev`, `stddev_samp`, `stddev_pop`, `variance`, `var_samp` and `var_pop`, also as window functions; functions `md5`, `jsonb_set_lax`, `currval`, `lastval` and `version()` (returns `Jadeite 0.10.0`); and `date + time`.
+  - `CREATE EXTENSION [IF NOT EXISTS] vector` (and `plpgsql`) is accepted and does nothing, because both are built in. Other extensions give `0A000`.
+- **JDBC:**
+  - `CallableStatement` accepts parameter names: `setInt("amount", 5)`, `registerOutParameter("total", Types.INTEGER)` and all other setters. Names come from the routine's definition, or from the call itself (`{call p(amount => ?)}`).
+  - Scrollable results: `TYPE_SCROLL_INSENSITIVE` with `absolute`, `relative`, `previous`, `first`, `last` and the rest. All rows of such a result are kept in memory, as in pgjdbc.
+- **Liquibase** `createProcedure` and `dropProcedure` are tested with procedures and trigger functions.
 - **`EXPLAIN` for every query and data change, and `EXPLAIN ANALYZE`:**
   - `EXPLAIN` now also describes `INSERT`, `UPDATE`, `DELETE` and `MERGE`, including `WITH` lists. It only plans the statement: it changes nothing, does not wait for the writer and works in read-only transactions.
   - `EXPLAIN ANALYZE` runs the statement and shows, for each plan node, the time, the rows and the number of loops, the rows removed by filters, and the number of inserted, updated and deleted rows. Data changes really happen, as in PostgreSQL; use `ROLLBACK` to undo them.
@@ -56,6 +67,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Changed
 
+- `PREPARE`, `EXECUTE`, `DEALLOCATE`, `DECLARE`, `FETCH`, `MOVE`, `CLOSE`, `LISTEN`, `UNLISTEN`, `NOTIFY`, `DISCARD` and `ROWS FROM (...)` now give `0A000` (not supported) instead of a syntax error (`42601`).
 - **Faster `MERGE`:** when the source is small, `MERGE` finds the target rows through the primary key or an index instead of reading the whole table. Merging one row into a table of 200,000 rows went from 41 ms to 0.02 ms. A `MERGE` with `WHEN NOT MATCHED BY SOURCE` still reads the whole target.
 - **Partial indexes** are also used when the query has a stronger condition than the index: `WHERE x > 10`, `x = 7` or `x IN (6, 7)` can use an index `WHERE x > 5`.
 - **Missing WAL archive directory:** opening a database file with `walArchive` (Rust: `Options::wal_archive`) set to a path that does not exist or is not a

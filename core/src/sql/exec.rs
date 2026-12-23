@@ -30,6 +30,7 @@ use super::sets::Ctes;
 use super::trigger::{self, Event, RowRunner};
 use super::types::{DataType, Value};
 use super::view;
+use super::seqmem;
 use super::zone::{self, RowsZone, SessionZone};
 use crate::btree::{BTree, MAX_KEY_SIZE, Root, Source};
 use crate::error::{Error, Result, sql_err, sql_err_at};
@@ -92,6 +93,8 @@ pub struct Rows<'a> {
     enums: Option<Arc<EnumMap>>,
     /// Mapa domen z chwili wykonania zapytania (do leniwego czytania i protokołu).
     domains: Option<Arc<DomainMap>>,
+    /// Sesja, której numery z sekwencji widzi `currval` przy leniwym czytaniu.
+    seen: Option<Arc<super::temp::Temp>>,
 }
 
 enum State<'a> {
@@ -104,7 +107,7 @@ enum State<'a> {
 impl<'a> Rows<'a> {
     pub(crate) fn ready(columns: Arc<[ColumnInfo]>, rows: Vec<Vec<Value>>) -> Rows<'a> {
         let rows: Vec<Row> = rows.into_iter().map(|values| Row { columns: columns.clone(), values }).collect();
-        Rows { columns, state: State::Ready(rows.into_iter()), zone: None, enums: enum_type::current(), domains: domain::current() }
+        Rows { columns, state: State::Ready(rows.into_iter()), zone: None, enums: enum_type::current(), domains: domain::current(), seen: None }
     }
 
     /// Liczba wierszy gotowego wyniku.
@@ -156,7 +159,7 @@ impl<'a> Rows<'a> {
     pub(crate) fn into_ready<'b>(self) -> Result<Rows<'b>> {
         let (columns, zone, enums, domains) = (self.columns.clone(), self.zone.clone(), self.enums.clone(), self.domains.clone());
         let rows: Vec<Row> = self.collect::<Result<_>>()?;
-        Ok(Rows { columns, state: State::Ready(rows.into_iter()), zone, enums, domains })
+        Ok(Rows { columns, state: State::Ready(rows.into_iter()), zone, enums, domains, seen: None })
     }
 }
 
@@ -173,6 +176,7 @@ impl Iterator for Rows<'_> {
                 let _zone = (self.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&self.zone));
                 let _enums = self.enums.as_ref().map(|_| enum_type::enter(self.enums.clone()));
                 let _domains = self.domains.as_ref().map(|_| domain::enter(self.domains.clone()));
+                let _seen = seqmem::Swapped::new(&mut self.seen);
                 r.1.next(&r.0).transpose()
             }
         };
@@ -731,7 +735,7 @@ pub(crate) fn select<'a>(mut source: Source<'a>, shared: &'a Shared, env: Env, p
     if p.reusable && !env.private && env.ctes.is_none() && env.vars.is_none() {
         let known = shared_plan(&mut source, env, p, s)?;
         let running = (cx(source, Cow::Owned(env.params.to_vec())), Query::new(known.plan.clone()));
-        return Ok((Rows { columns: known.columns.clone(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current() }, Used::default()));
+        return Ok((Rows { columns: known.columns.clone(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::current_session() }, Used::default()));
     }
     let session = Session::new(&mut source, &env.shared.objects, env.private, writer).with_search_path(env.search_path());
     let (session, points) = if writer { let (s, p) = session.with_points(); (s, Some(p)) } else { (session, None) };
@@ -739,7 +743,7 @@ pub(crate) fn select<'a>(mut source: Source<'a>, shared: &'a Shared, env: Env, p
     let sequences = session.into_used();
     let running = (cx(source, Cow::Borrowed(&[])), Query::new(Arc::new(plan)));
     note_query(env, &running)?;
-    Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current() }, Used { sequences, points }))
+    Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::current_session() }, Used { sequences, points }))
 }
 
 /// `WITH` ze zmianami danych: na liście (18c), jako główna instrukcja (`body`, 0.7.0) albo tu i tu. Jak w PostgreSQL
@@ -773,7 +777,7 @@ fn with_changes(w: &mut WriteView, env: Env, s: &Select, body: Option<&Statement
             };
             let running = (env.cx_rw(&mut read, w), Query::new(Arc::new(plan)));
             note_query(env, &running)?;
-            let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current() }.into_ready()?;
+            let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::current_session() }.into_ready()?;
             points = local_pts;
             Outcome { rows: Some(rows), ..Outcome::default() }
         }
@@ -982,10 +986,52 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
     Ok(Outcome { rows: Some(rows), ..Outcome::default() })
 }
 
+/// `CREATE TABLE ... AS`: wiersze zapytania są liczone w całości, zanim tabela powstanie, więc widzą stan sprzed instrukcji. Zwraca
+/// liczbę wstawionych wierszy.
+#[inline(never)]
+fn create_table_as(w: &mut WriteView, env: Env, p: &Parsed, c: &CreateTableAs) -> Result<u64> {
+    let Statement::Select(s) = &c.query else { return Err(sql_err("XX000", "CREATE TABLE AS without a query")) };
+    let schema = super::temp::relation_schema(w, env, &c.name, c.temporary)?;
+    let name = &c.name.name;
+    if !ddl::free_name(w, &schema, name, c.if_not_exists)? {
+        return Ok(0);
+    }
+    if c.on_commit.is_some() && !super::temp::is_temp_schema(&schema) {
+        return Err(sql_err("42P16", "ON COMMIT can only be used on temporary tables"));
+    }
+    let env = Env { private: w.schema_changed(), ..env }; // mógł właśnie powstać schemat tymczasowy
+    let (columns, derivs) = {
+        let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
+        let (session, _points) = session.with_points();
+        let (plan, columns) = plan::select(env.context(&session), s, &[])?;
+        (columns, plan.item_derivations)
+    };
+    let columns = view::view_columns(columns, &c.columns, "too many column names were specified")?;
+    if columns.len() > ddl::MAX_COLUMNS {
+        return Err(sql_err("54011", format!("tables can have at most {} columns", ddl::MAX_COLUMNS)));
+    }
+    let rows: Vec<Vec<Value>> = match c.data {
+        true => execute_stmt(w, env, p, &c.query)?.rows.map_or(Ok(Vec::new()), |rows| rows.map(|r| r.map(Row::into_values)).collect::<Result<_>>())?,
+        false => Vec::new(),
+    };
+    let env = Env { private: w.schema_changed(), ..env };
+    ddl::free_name(w, &schema, name, false)?; // funkcja z zapytania mogła utworzyć tabelę o tej nazwie
+    let columns = super::sets::derived_with(&name.text, &[], columns, &derivs, 0)?.columns.clone();
+    let mut t = catalog::create(w, &env.shared.objects, &schema, &name.text, columns, Default::default())?;
+    t.on_commit = c.on_commit.unwrap_or_default();
+    if t.on_commit != OnCommit::PreserveRows {
+        super::temp::has_on_commit(env.settings);
+    }
+    catalog::save_table(w, &t)?;
+    let count = rows.len() as u64;
+    replace_rows(w, env, &t, rows)?;
+    Ok(count)
+}
+
 /// `stmt` = instrukcja z `p`: cała albo ta spod `EXPLAIN ANALYZE`.
 fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<Outcome> {
     match stmt {
-        Statement::Empty => {}
+        Statement::Empty | Statement::CreateExtension => {}
         Statement::CreateSchema { name, if_not_exists } => ddl::create_schema(w, env, name, *if_not_exists)?,
         Statement::DropSchema { names, if_exists, cascade } => ddl::drop_schema(w, env, names, *if_exists, *cascade)?,
         Statement::AlterSchemaRename { name, new_name } => ddl::alter_schema_rename(w, env, name, new_name)?,
@@ -1000,6 +1046,7 @@ fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Re
         Statement::AlterDomain { name, action } => ddl::alter_domain(w, env, name, action)?,
         Statement::DropDomain { names, if_exists, cascade } => ddl::drop_domain(w, env, names, *if_exists, *cascade)?,
         Statement::CreateTable(c) => ddl::create_table(w, env, c)?,
+        Statement::CreateTableAs(c) => return Ok(Outcome { count: create_table_as(w, env, p, c)?, ..Outcome::default() }),
         Statement::DropTable { names, if_exists, cascade } => {
             ddl::drop_tables(w, env, names, *if_exists, *cascade)?;
         }

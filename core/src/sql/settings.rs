@@ -198,6 +198,11 @@ impl Settings {
         self.temp.as_ref().map(|t| &*t.temp)
     }
 
+    /// To, co należy do sesji, a nie do jej ustawień: schemat tymczasowy i pamięć `currval`.
+    pub(crate) fn temp_handle(&self) -> Option<Arc<Temp>> {
+        self.temp.as_ref().map(|t| t.temp.clone())
+    }
+
     /// Wartość `search_path` ustawiona przez użytkownika.
     fn listed(&self) -> &Arc<[String]> {
         self.search_path.as_ref().unwrap_or_else(|| default_search_path())

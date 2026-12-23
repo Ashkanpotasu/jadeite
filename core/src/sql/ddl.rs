@@ -33,7 +33,7 @@ use crate::pager::{PageRead, PageWrite, WriteView, freelist_pages};
 use crate::rowlock;
 
 /// Limit PostgreSQL.
-const MAX_COLUMNS: usize = 1600;
+pub(super) const MAX_COLUMNS: usize = 1600;
 
 // ---------------------------------------------------------------- pomocnicze
 
@@ -844,7 +844,7 @@ fn resolve_column_collation(w: &mut WriteView, search: &[String], ty: DataType, 
 }
 
 /// Kolumny i nazwa klucza głównego; kolumny dostają NOT NULL.
-fn new_primary_key(w: &mut WriteView, schema: &str, table: &str, columns: &mut [Column], (name, cols): &(Option<Name>, Vec<Name>)) -> Result<(Vec<usize>, String)> {
+fn new_primary_key(w: &mut WriteView, schema: &str, table: &str, columns: &mut [Column], (name, cols, _): &(Option<Name>, Vec<Name>, Deferral)) -> Result<(Vec<usize>, String)> {
     let key = key_columns(columns, cols, "primary key constraint")?;
     key.iter().for_each(|&i| columns[i].not_null = true);
     let name = match name {
@@ -856,6 +856,22 @@ fn new_primary_key(w: &mut WriteView, schema: &str, table: &str, columns: &mut [
         None => pick_name(w, schema, table, table, "pkey")?,
     };
     Ok((key, name))
+}
+
+/// Indeks klucza głównego DEFERRABLE ([`Index::primary`]).
+fn deferred_key(t: &Table, name: String, columns: Vec<usize>, defer: Deferral) -> Index {
+    Index { primary: true, ..constraint_index(t, name, columns, defer) }
+}
+
+/// Indeks ograniczenia na samych kolumnach, z ich sortowaniami.
+fn constraint_index(t: &Table, name: String, columns: Vec<usize>, defer: Deferral) -> Index {
+    let part_collations = columns.iter().map(|&c| t.columns[c].collation.clone()).collect();
+    Index { part_collations, ..Index::plain(name, true, true, columns).with_deferral(defer) }
+}
+
+/// Czy tabela ma klucz główny (także DEFERRABLE)?
+fn has_primary_key(t: &Table) -> bool {
+    !t.primary_key.is_empty() || t.indexes.iter().any(|ix| ix.primary)
 }
 
 // ---------------------------------------------------------------- tabele
@@ -883,7 +899,13 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
         Some(pk) => new_primary_key(w, &schema, table, &mut columns, pk)?,
         None => Default::default(),
     };
+    let defer = c.primary_key.as_ref().map_or(Deferral::Never, |pk| pk.2);
+    let (key, late_key) = if defer == Deferral::Never { (key, None) } else { (Default::default(), Some(key)) };
     let mut t = catalog::create(w, &env.shared.objects, &schema, table, columns, key)?;
+    if let Some((columns, name)) = late_key {
+        let ix = deferred_key(&t, name, columns, defer);
+        build_index(w, env, &mut t, ix)?;
+    }
     t.on_commit = c.on_commit.unwrap_or_default();
     if t.on_commit != OnCommit::PreserveRows {
         temp::has_on_commit(env.settings);
@@ -925,15 +947,7 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
             }
             None => pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, join_names(&t.columns, &columns, "_")), "key")?,
         };
-        let mut ix = Index::plain(name, true, true, columns).with_deferral(*defer);
-        ix.part_collations = ix
-            .parts
-            .iter()
-            .map(|p| match p {
-                Part::Column(c) => t.columns[*c].collation.clone(),
-                Part::Expr(_) => Collation::default(),
-            })
-            .collect();
+        let ix = constraint_index(t, name, columns, *defer);
         build_index(w, env, t, ix)?;
     }
     let names = c.checks.iter().map(|c| &c.0).chain(c.foreign.iter().map(|f| &f.0));
@@ -1006,6 +1020,10 @@ fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Nam
     };
     allowed.map_err(|m| sql_err_at("42P16", m, r.table.pos()))?;
     let target = match r.target.is_empty() {
+        true if parent.primary_key.is_empty() && has_primary_key(&parent) => {
+            let msg = format!("cannot use a deferrable primary key for referenced table \"{}\"", parent.name);
+            return Err(sql_err_at("55000", msg, r.table.pos()));
+        }
         true if parent.primary_key.is_empty() => {
             return Err(sql_err_at("42704", format!("there is no primary key for referenced table \"{}\"", parent.name), r.table.pos()));
         }
@@ -1270,8 +1288,19 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 add_column(w, env, t, col, element.primary_key.is_some())?;
             }
             if let Some(pk) = &element.primary_key {
-                if !t.primary_key.is_empty() {
+                if has_primary_key(t) {
                     return Err(sql_err("42P16", format!("multiple primary keys for table \"{}\" are not allowed", t.name)));
+                }
+                if pk.2 != Deferral::Never {
+                    let (columns, name) = new_primary_key(w, &t.schema, &t.name, &mut t.columns.clone(), pk)?;
+                    scan_rows(w, t, |_, _, row| match columns.iter().find(|&&c| row[c].is_null()) {
+                        Some(&c) => Err(contains_nulls(t, c)),
+                        None => Ok(()),
+                    })?;
+                    columns.iter().for_each(|&c| t.columns[c].not_null = true);
+                    let ix = deferred_key(t, name, columns, pk.2);
+                    build_index(w, env, t, ix)?;
+                    return add_constraints(w, env, t, element);
                 }
                 let mut new = t.clone();
                 (new.primary_key, new.pk_name) = new_primary_key(w, &t.schema, &t.name, &mut new.columns, pk)?;
@@ -1360,7 +1389,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             if *set && !t.columns[c].not_null {
                 scan_rows(w, t, |_, _, row| if row[c].is_null() { Err(contains_nulls(t, c)) } else { Ok(()) })?;
             }
-            if !set && t.primary_key.contains(&c) {
+            if !set && (t.primary_key.contains(&c) || t.indexes.iter().any(|ix| ix.primary && ix.columns.contains(&c))) {
                 return Err(sql_err_at("42P16", format!("column \"{}\" is in a primary key", name.text), name.pos));
             }
             if !set && t.columns[c].identity.is_some() {
@@ -1381,6 +1410,30 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 let seq = ObjectName::qualified(Name { text: t.schema.clone(), pos: name.pos }, Name { text: sequence, pos: name.pos });
                 alter_sequence(w, env, &seq, false, *increment, *restart)?;
             }
+        }
+        Alter::AddIdentity { column: name, identity, options } => {
+            let c = column(t, name)?;
+            let col = &t.columns[c];
+            let of = |what: String| sql_err_at("55000", format!("column \"{}\" of relation \"{}\" {what}", name.text, t.name), name.pos);
+            if !col.not_null {
+                return Err(of("must be declared NOT NULL before identity can be added".into()));
+            }
+            if col.identity.is_some() {
+                return Err(of("is already an identity column".into()));
+            }
+            if col.default.is_some() || col.sequence.is_some() {
+                return Err(of("already has a default value".into()));
+            }
+            let options = match col.ty {
+                DataType::SmallInt => &options[0],
+                DataType::Integer => &options[1],
+                DataType::BigInt => &options[2],
+                _ => return Err(sql_err_at("22023", "identity column type must be smallint, integer, or bigint", name.pos)),
+            };
+            let options = options.clone().map_err(|e| sql_err_at("22023", e, name.pos))?;
+            let seq = pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, name.text), "seq")?;
+            catalog::create_sequence(w, &env.shared.objects, &t.schema, &seq, options, true)?;
+            (t.columns[c].identity, t.columns[c].sequence) = (Some(*identity), Some(seq));
         }
         Alter::DropIdentity { column: name, if_exists } => {
             let c = column(t, name)?;
@@ -2843,7 +2896,7 @@ fn select_uses_collation(s: &Select, schema: &str, name: &str) -> bool {
         || s.items.iter().any(|it| matches!(it, SelectItem::Expr { expr, .. } if expr_uses_collation(expr, schema, name)))
         || s.from.as_ref().is_some_and(|f| from_uses_collation(f, schema, name))
         || s.filter.as_ref().is_some_and(|e| expr_uses_collation(e, schema, name))
-        || s.group.iter().chain(&s.order).any(|o| expr_uses_collation(&o.expr, schema, name))
+        || s.group.iter().chain(&s.order).chain(&s.distinct_on).any(|o| expr_uses_collation(&o.expr, schema, name))
         || s.having.as_ref().is_some_and(|e| expr_uses_collation(e, schema, name))
         || s.windows.iter().any(|(_, o)| o.partition.iter().chain(o.order.iter().map(|x| &x.expr)).any(|e| expr_uses_collation(e, schema, name)))
 }
@@ -3737,7 +3790,7 @@ fn collect_type_spans_select(s: &Select, schema: &str, name: &str, out: &mut Vec
     if let Some(e) = &s.filter {
         collect_type_spans(e, schema, name, out);
     }
-    s.group.iter().chain(&s.order).for_each(|o| collect_type_spans(&o.expr, schema, name, out));
+    s.group.iter().chain(&s.order).chain(&s.distinct_on).for_each(|o| collect_type_spans(&o.expr, schema, name, out));
     if let Some(e) = &s.having {
         collect_type_spans(e, schema, name, out);
     }
@@ -3831,7 +3884,7 @@ fn select_uses_type(s: &Select, schema: &str, name: &str) -> bool {
         || s.items.iter().any(|it| matches!(it, SelectItem::Expr { expr, .. } if expr_uses_type(expr, schema, name)))
         || s.from.as_ref().is_some_and(|f| from_uses_type(f, schema, name))
         || s.filter.as_ref().is_some_and(|e| expr_uses_type(e, schema, name))
-        || s.group.iter().chain(&s.order).any(|o| expr_uses_type(&o.expr, schema, name))
+        || s.group.iter().chain(&s.order).chain(&s.distinct_on).any(|o| expr_uses_type(&o.expr, schema, name))
         || s.having.as_ref().is_some_and(|e| expr_uses_type(e, schema, name))
         || s.windows.iter().any(|(_, o)| o.partition.iter().chain(o.order.iter().map(|x| &x.expr)).any(|e| expr_uses_type(e, schema, name)))
 }

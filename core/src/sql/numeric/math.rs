@@ -253,7 +253,11 @@ impl Numeric {
             return Err(sql_err("2201F", "cannot take square root of a negative number"));
         }
         let weight = if self.is_zero() { 0 } else { self.top_exponent().div_euclid(4) };
-        let scale = clamp_scale(MIN_SIG_DIGITS - (weight * 2 + 1), self.scale());
+        self.sqrt_to(clamp_scale(MIN_SIG_DIGITS - (weight * 2 + 1), self.scale()))
+    }
+
+    /// Pierwiastek liczby nieujemnej zaokrąglony do `scale` cyfr.
+    pub(crate) fn sqrt_to(&self, scale: usize) -> Result<Numeric> {
         // jedna cyfra więcej, obcięta: wystarcza do poprawnego zaokrąglenia
         let root = isqrt(&shift10(&self.coef, 2 * (scale as i64 + 1) - self.scale() as i64));
         Numeric::build(false, div_small(&add_abs(&root, &[5]), 10).0, scale)

@@ -57,8 +57,8 @@ const FUTURE_TYPES: &[&str] = &[
 
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
 const FUTURE_STATEMENTS: &[&str] = &[
-    "analyze", "begin", "commit", "copy", "end", "grant", "lock",
-    "release", "revoke", "rollback", "savepoint", "start", "table",
+    "analyze", "begin", "checkpoint", "close", "cluster", "commit", "copy", "deallocate", "declare", "discard", "end", "execute", "fetch",
+    "grant", "listen", "lock", "move", "notify", "prepare", "release", "revoke", "rollback", "savepoint", "start", "table", "unlisten",
     "vacuum",
 ];
 
@@ -160,7 +160,7 @@ pub enum ChangeKind {
 const VIEW_KINDS: &[&str] = &["recursive", "materialized"];
 
 const NOT_REUSABLE: &[&str] = &[
-    "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "nextval", "setval", "pg_create_restore_point", "information_schema", "with",
+    "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "nextval", "setval", "currval", "lastval", "pg_create_restore_point", "information_schema", "with",
 ];
 
 pub fn parse(sql: &str) -> Result<Parsed> {
@@ -460,7 +460,7 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
         if let Some(e) = &s.filter {
             walk_expr(e, calls, tables);
         }
-        s.group.iter().chain(&s.order).for_each(|o| walk_expr(&o.expr, calls, tables));
+        s.group.iter().chain(&s.order).chain(&s.distinct_on).for_each(|o| walk_expr(&o.expr, calls, tables));
         if let Some(e) = &s.having {
             walk_expr(e, calls, tables);
         }
@@ -1222,7 +1222,7 @@ impl<'a> Parser<'a> {
             "drop" if self.is_kw_at(1, "domain") => self.drop_domain(),
             "alter" if self.is_kw_at(1, "collation") => self.alter_collation(),
             "alter" if self.is_kw_at(1, "function") || self.is_kw_at(1, "procedure") || self.is_kw_at(1, "routine") => self.alter_routine(),
-            "create" if self.is_kw_at(1 + self.temp_words(1), "table") => self.create_table().map(Statement::CreateTable),
+            "create" if self.is_kw_at(1 + self.temp_words(1), "table") => self.create_table(),
             "drop" if self.is_kw_at(1, "table") => self.drop_table(),
             "create" if self.is_kw_at(1, "materialized") && self.is_kw_at(2, "view") => self.create_matview(),
             "drop" if self.is_kw_at(1, "materialized") && self.is_kw_at(2, "view") => {
@@ -1296,6 +1296,7 @@ impl<'a> Parser<'a> {
                 let options = self.sequence_options(DataType::BigInt, true)?;
                 Ok(Statement::CreateSequence { name, if_not_exists, temporary, options })
             }
+            "create" if self.is_kw_at(1, "extension") => self.create_extension(),
             "create" if self.is_kw_at(1, "collation") => self.create_collation(),
             "drop" if self.is_kw_at(1, "collation") => {
                 self.i += 2;
@@ -1356,6 +1357,35 @@ impl<'a> Parser<'a> {
             )),
             w if FUTURE_STATEMENTS.contains(&w) => Err(self.unsupported(&word.to_uppercase())),
             _ => Err(self.unexpected()),
+        }
+    }
+
+    /// `CREATE EXTENSION [IF NOT EXISTS] nazwa [WITH] [SCHEMA s] [VERSION v] [CASCADE]`: wektory i PL/pgSQL są wbudowane, więc nie ma nic
+    /// do zrobienia, a skrypt napisany dla PostgreSQL z pgvector działa bez zmian.
+    fn create_extension(&mut self) -> Result<Statement> {
+        self.i += 2;
+        self.eat_kws(&["if", "not", "exists"]);
+        let name = self.name()?;
+        if !["vector", "plpgsql"].contains(&name.text.as_str()) {
+            return Err(sql_err_at("0A000", format!("extension \"{}\" is not available", name.text), name.pos)
+                .with_detail("Jadeite has no extensions; \"vector\" and \"plpgsql\" are built in."));
+        }
+        self.eat_kw("with");
+        loop {
+            if self.eat_kw("schema") {
+                let s = self.name()?;
+                if s.text != "public" && s.text != "pg_catalog" {
+                    return Err(sql_err_at("0A000", "the types of a built-in extension cannot be placed in another schema", s.pos));
+                }
+            } else if self.eat_kw("version") {
+                if !matches!(self.peek(), Tok::String(_)) {
+                    self.name()?;
+                } else {
+                    self.advance();
+                }
+            } else if !self.eat_kw("cascade") {
+                return Ok(Statement::CreateExtension);
+            }
         }
     }
 
@@ -2106,12 +2136,63 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn create_table(&mut self) -> Result<CreateTable> {
+    /// Same nazwy w nawiasie (`(a, b)`): lista kolumn `CREATE TABLE ... AS`, bo zwykła definicja ma za nazwą typ.
+    fn bare_names(&self) -> bool {
+        let mut n = 1;
+        while matches!(self.peek_at(n), Tok::Word(_) | Tok::Quoted(_)) {
+            match self.peek_at(n + 1) {
+                Tok::Op(",") => n += 2,
+                Tok::Op(")") => return true,
+                _ => break,
+            }
+        }
+        false
+    }
+
+    /// `ON COMMIT { PRESERVE ROWS | DELETE ROWS | DROP }`
+    fn on_commit(&mut self) -> Result<Option<OnCommit>> {
+        if !self.eat_kws(&["on", "commit"]) {
+            return Ok(None);
+        }
+        Ok(Some(if self.eat_kw("drop") {
+            OnCommit::Drop
+        } else if self.eat_kws(&["delete", "rows"]) {
+            OnCommit::DeleteRows
+        } else if self.eat_kws(&["preserve", "rows"]) {
+            OnCommit::PreserveRows
+        } else {
+            return Err(self.unexpected());
+        }))
+    }
+
+    /// Reszta `CREATE TABLE nazwa ... AS`, od listy kolumn.
+    fn create_table_as(&mut self, name: ObjectName, if_not_exists: bool, temporary: bool) -> Result<Statement> {
+        let columns = if self.is_op("(") { self.names()? } else { Vec::new() };
+        self.reject(&["with", "without", "using"])?;
+        let on_commit = self.on_commit()?;
+        self.reject(&["tablespace"])?;
+        self.expect_kw("as")?;
+        self.reject(&["execute", "table"])?;
+        if !self.starts_query() {
+            return Err(self.unexpected());
+        }
+        let query = Statement::Select(Box::new(self.select()?));
+        if matches!(&query, Statement::Select(s) if s.with.iter().any(|c| c.dml.is_some())) {
+            return Err(sql_err("0A000", "CREATE TABLE AS with a data-modifying statement in WITH is not supported yet"));
+        }
+        let data = self.with_data()?;
+        Ok(Statement::CreateTableAs(Box::new(CreateTableAs { name, if_not_exists, temporary, on_commit, columns, query, data })))
+    }
+
+    fn create_table(&mut self) -> Result<Statement> {
         let temporary = self.temp_words(1) > 0;
         self.i += 2 + self.temp_words(1);
         let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
         let name = self.object_name()?;
-        self.reject(&["as", "of", "partition"])?;
+        self.reject(&["of", "partition"])?;
+        if !self.is_op("(") || self.bare_names() {
+            return self.create_table_as(name, if_not_exists, temporary);
+        }
         let mut t = CreateTable { name, if_not_exists, temporary, on_commit: None, columns: Vec::new(), primary_key: None, unique: vec![], checks: vec![], foreign: vec![] };
         self.expect_op("(")?;
         if !self.is_op(")") {
@@ -2119,19 +2200,9 @@ impl<'a> Parser<'a> {
         }
         self.expect_op(")")?;
         self.reject(&["inherits", "partition", "with", "without", "using"])?;
-        if self.eat_kws(&["on", "commit"]) {
-            t.on_commit = Some(if self.eat_kw("drop") {
-                OnCommit::Drop
-            } else if self.eat_kws(&["delete", "rows"]) {
-                OnCommit::DeleteRows
-            } else if self.eat_kws(&["preserve", "rows"]) {
-                OnCommit::PreserveRows
-            } else {
-                return Err(self.unexpected());
-            });
-        }
+        t.on_commit = self.on_commit()?;
         self.reject(&["tablespace"])?;
-        Ok(t)
+        Ok(Statement::CreateTable(t))
     }
 
     fn table_element(&mut self, t: &mut CreateTable) -> Result<()> {
@@ -2141,9 +2212,9 @@ impl<'a> Parser<'a> {
             self.advance();
             self.expect_kw("key")?;
             let cols = self.names()?;
-            self.set_primary_key(t, constraint, cols, pos)?;
             self.reject(&["include", "using"])?;
-            return self.immediate_key();
+            let defer = self.deferral()?;
+            return self.set_primary_key(t, (constraint, cols, defer), pos);
         }
         if self.eat_kw("unique") {
             self.reject(&["nulls"])?;
@@ -2208,8 +2279,8 @@ impl<'a> Parser<'a> {
                 }
                 nullable = true;
             } else if self.eat_kws(&["primary", "key"]) {
-                self.set_primary_key(t, constraint, vec![name.clone()], pos)?;
-                self.immediate_key()?;
+                let defer = self.deferral()?;
+                self.set_primary_key(t, (constraint, vec![name.clone()], defer), pos)?;
             } else if self.eat_kw("default") {
                 let start = self.pos();
                 // NOT i porównania poza nawiasem należą już do następnych ograniczeń kolumny
@@ -2379,15 +2450,6 @@ impl<'a> Parser<'a> {
             (Some(true), _) => Deferral::Immediate,
             _ => Deferral::Never,
         })
-    }
-
-    /// Klucz główny to ułożenie samej tabeli, więc dwa wiersze nie mogą mieć go jednakowego nawet przez chwilę.
-    fn immediate_key(&mut self) -> Result<()> {
-        let pos = self.pos();
-        match self.deferral()? {
-            Deferral::Never => Ok(()),
-            _ => Err(sql_err_at("0A000", "a DEFERRABLE primary key is not supported (UNIQUE and FOREIGN KEY can be deferred)", pos)),
-        }
     }
 
     /// `SET CONSTRAINTS { ALL | nazwy } { DEFERRED | IMMEDIATE }`
@@ -3431,6 +3493,8 @@ impl<'a> Parser<'a> {
             Ok(Alter::Expression { column, if_exists: false, expr })
         } else if self.eat_kws(&["drop", "expression"]) {
             Ok(Alter::Expression { column, if_exists: self.eat_kws(&["if", "exists"]), expr: None })
+        } else if self.eat_kws(&["add", "generated"]) {
+            self.add_identity(column)
         } else if self.eat_kws(&["drop", "identity"]) {
             Ok(Alter::DropIdentity { column, if_exists: self.eat_kws(&["if", "exists"]) })
         } else {
@@ -3455,6 +3519,38 @@ impl<'a> Parser<'a> {
             self.reject(&["add", "set", "drop", "reset"])?;
             Err(self.unexpected())
         }
+    }
+
+    /// Reszta `ADD GENERATED`. Typu kolumny parser nie zna, a od niego zależą granice sekwencji, więc opcje czyta dla każdego z trzech.
+    fn add_identity(&mut self, column: Name) -> Result<Alter> {
+        let identity = if self.eat_kw("always") {
+            Identity::Always
+        } else {
+            self.expect_kw("by")?;
+            self.expect_kw("default")?;
+            Identity::ByDefault
+        };
+        self.expect_kw("as")?;
+        self.expect_kw("identity")?;
+        let types = [DataType::SmallInt, DataType::Integer, DataType::BigInt];
+        if !self.eat_op("(") {
+            let options = types.map(|t| Ok(SequenceOptions { increment: 1, min: 1, max: int_max(t), start: 1, cycle: false }));
+            return Ok(Alter::AddIdentity { column, identity, options });
+        }
+        let start = self.i;
+        // błąd granic dotyczy tylko typu, dla którego wychodzi; bigint przyjmuje wszystko, co w ogóle ma sens
+        let options = types[..2].iter().map(|&t| {
+            self.i = start;
+            self.sequence_options(t, false).map_err(|e| match e {
+                Error::Sql(e) => e.message,
+                e => e.to_string(),
+            })
+        });
+        let [small, int] = <[_; 2]>::try_from(options.collect::<Vec<_>>()).expect("two types");
+        self.i = start;
+        let big = Ok(self.sequence_options(DataType::BigInt, false)?);
+        self.expect_op(")")?;
+        Ok(Alter::AddIdentity { column, identity, options: [small, int, big] })
     }
 
     fn alter_sequence(&mut self) -> Result<Statement> {
@@ -3520,8 +3616,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn set_primary_key(&self, t: &mut CreateTable, name: Option<Name>, cols: Vec<Name>, pos: usize) -> Result<()> {
-        if t.primary_key.replace((name, cols)).is_some() {
+    fn set_primary_key(&self, t: &mut CreateTable, key: (Option<Name>, Vec<Name>, Deferral), pos: usize) -> Result<()> {
+        if t.primary_key.replace(key).is_some() {
             let msg = format!("multiple primary keys for table \"{}\" are not allowed", t.name.name.text);
             return Err(sql_err_at("42P16", msg, pos));
         }
@@ -4006,10 +4102,16 @@ impl<'a> Parser<'a> {
     fn simple_select(&mut self) -> Result<Select> {
         self.advance();
         let distinct = self.eat_kw("distinct");
-        if distinct {
-            self.reject(&["on"])?;
-        } else {
+        let mut distinct_on = Vec::new();
+        if !distinct {
             self.eat_kw("all");
+        } else if self.eat_kw("on") {
+            self.expect_op("(")?;
+            distinct_on = self.comma_list(|p| {
+                let pos = p.pos();
+                Ok(OrderItem { expr: p.expr()?, desc: false, nulls_first: false, pos })
+            })?;
+            self.expect_op(")")?;
         }
         let items = self.comma_list(Self::select_item)?;
         self.reject(&["into"])?;
@@ -4037,7 +4139,7 @@ impl<'a> Parser<'a> {
                 Ok((name, p.over()?))
             })?;
         }
-        Ok(Select { distinct, items, from, filter, group, having, windows, ..Select::default() })
+        Ok(Select { distinct, distinct_on, items, from, filter, group, having, windows, ..Select::default() })
     }
 
     /// ORDER BY, LIMIT, OFFSET, FETCH.
@@ -4186,6 +4288,9 @@ impl<'a> Parser<'a> {
             lateral = true;
         }
         self.reject(&["lateral", "only"])?;
+        if self.is_kw("rows") && self.is_kw_at(1, "from") && matches!(self.peek_at(2), Tok::Op("(")) {
+            return Err(self.unsupported("ROWS FROM"));
+        }
         if self.eat_op("(") {
             if !self.inner_query() {
                 let inner = self.joined()?;

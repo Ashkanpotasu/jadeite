@@ -170,6 +170,8 @@ mod tests {
         }
         let comments = crate::catalog_scope(|| db.query("SELECT * FROM information_schema.comments ORDER BY 1, 2, 3, 4", &[])).unwrap();
         out += &comments.map(|r| format!("{:?}\n", r.unwrap().values())).collect::<String>();
+        let tables = db.query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 1", &[]).unwrap();
+        out += &tables.map(|r| format!("{:?}\n", r.unwrap().values())).collect::<String>();
         out + &format!("{:?}", db.indexes().unwrap())
     }
 
@@ -257,6 +259,8 @@ mod tests {
             "CREATE INDEX t_low ON t (left(lower(s), 30), a DESC)",
             "ALTER TABLE t ALTER COLUMN s TYPE VARCHAR(2000) USING upper(s)",
             "ALTER TABLE c ADD COLUMN extra INT DEFAULT 5",
+            "CREATE TABLE made AS SELECT id, s, next_total(id % 5) AS n FROM t WHERE id < 200",
+            "ALTER TABLE made ADD PRIMARY KEY (id) DEFERRABLE",
             "REFRESH MATERIALIZED VIEW m",
             "REINDEX DATABASE",
             "ALTER INDEX t_s RENAME TO t_renamed",

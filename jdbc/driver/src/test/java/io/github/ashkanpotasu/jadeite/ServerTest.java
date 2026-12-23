@@ -757,6 +757,22 @@ class ServerTest {
                 assertEquals("res=22", cs.getString("tag"));
                 assertEquals(22, cs.getInt("doubled"));
             }
+            try (java.sql.CallableStatement cs = c.prepareCall("{call scale(?, ?, ?)}")) {
+                cs.registerOutParameter("doubled", java.sql.Types.INTEGER);
+                cs.registerOutParameter("tag", java.sql.Types.VARCHAR);
+                cs.setString("tag", "n");
+                cs.setInt("x", 4);
+                cs.execute();
+                assertEquals("n=8", cs.getString("tag"));
+            }
+            try (Statement scroll = c.createStatement(ResultSet.TYPE_SCROLL_INSENSITIVE, ResultSet.CONCUR_READ_ONLY)) {
+                scroll.setFetchSize(3);
+                ResultSet rs = scroll.executeQuery("SELECT generate_series(1, 100)");
+                assertTrue(rs.last());
+                assertEquals(100, rs.getInt(1));
+                assertTrue(rs.absolute(50));
+                assertEquals(50, rs.getInt(1));
+            }
             try (java.sql.CallableStatement cs = c.prepareCall("{? = call triple(?)}")) {
                 cs.registerOutParameter(1, java.sql.Types.INTEGER);
                 cs.setInt(2, 9);

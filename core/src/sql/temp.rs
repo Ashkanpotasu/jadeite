@@ -80,6 +80,8 @@ pub(crate) struct Temp {
     /// Któraś tabela ma `ON COMMIT DELETE ROWS` albo `DROP`.
     on_commit: AtomicBool,
     graves: OnceLock<Arc<Graves>>,
+    /// Numery z sekwencji wydane tej sesji (`currval`).
+    pub(crate) sequences: Mutex<super::seqmem::Seen>,
 }
 
 impl Temp {
@@ -90,6 +92,7 @@ impl Temp {
             committed: AtomicBool::new(false),
             on_commit: AtomicBool::new(false),
             graves: OnceLock::new(),
+            sequences: Mutex::default(),
         }
     }
 
@@ -229,6 +232,7 @@ pub(super) fn check_foreign(p: &mut dyn PageRead, stmt: &Parsed, settings: &Sett
         }
         let created = match &stmt.stmt {
             Statement::CreateTable(c) => Some(&c.name),
+            Statement::CreateTableAs(c) => Some(&c.name),
             Statement::CreateView { name, .. } | Statement::CreateSequence { name, .. } => Some(name),
             _ => None,
         };

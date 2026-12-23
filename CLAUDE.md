@@ -19,7 +19,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (22 grudnia 2026): `v0.9.0` (`34046f6`) zatwierdzone i otagowane. Wersje w repozytorium podbite na `0.10.0-SNAPSHOT` (Java) i `0.10.0` (crate-y), otwarta sekcja `## [0.10.0] – unreleased` w `CHANGELOG.md`. Kroki `22a` (wiele schematów, format 25, protokół 23), `22b1` (typy `ENUM`, format 26, protokół 24; `enums.expected` zweryfikowane na PG 19: 3 663/3 663) i `22b2` (`CREATE DOMAIN`, ten sam format 26 i protokół 24; `domains.expected` zweryfikowane na PG 19: 3 755/3 755) i `22c` (tabele tymczasowe, bez zmiany formatu i protokołu; `temp_tables.expected` zweryfikowane na PG 19: 3 807/3 807) i `22d` (kolumny generowane, bez nowego numeru formatu i protokołu; `generated.expected` zweryfikowane na PG 19: 3 902/3 902) i `22e` (`COMMENT ON`, bez nowego numeru formatu i protokołu; `comments.expected` zweryfikowane na PG 19: 4 010/4 010) i `22f` (`EXPLAIN ANALYZE`, `EXPLAIN` dla zmian danych, `MERGE` po kluczu, implikacje indeksów częściowych; bez zmiany formatu i protokołu) zrobione. Następny: `22g` (drobne braki SQL i JDBC).
+Stan (22 grudnia 2026): `v0.9.0` (`34046f6`) zatwierdzone i otagowane. Wersje w repozytorium podbite na `0.10.0-SNAPSHOT` (Java) i `0.10.0` (crate-y), otwarta sekcja `## [0.10.0] – unreleased` w `CHANGELOG.md`. Kroki `22a` (wiele schematów, format 25, protokół 23), `22b1` (typy `ENUM`, format 26, protokół 24; `enums.expected` zweryfikowane na PG 19: 3 663/3 663) i `22b2` (`CREATE DOMAIN`, ten sam format 26 i protokół 24; `domains.expected` zweryfikowane na PG 19: 3 755/3 755) i `22c` (tabele tymczasowe, bez zmiany formatu i protokołu; `temp_tables.expected` zweryfikowane na PG 19: 3 807/3 807) i `22d` (kolumny generowane, bez nowego numeru formatu i protokołu; `generated.expected` zweryfikowane na PG 19: 3 902/3 902) i `22e` (`COMMENT ON`, bez nowego numeru formatu i protokołu; `comments.expected` zweryfikowane na PG 19: 4 010/4 010) i `22f` (`EXPLAIN ANALYZE`, `EXPLAIN` dla zmian danych, `MERGE` po kluczu, implikacje indeksów częściowych; bez zmiany formatu i protokołu) i `22g` (drobne braki SQL i JDBC, bez nowego numeru formatu i protokołu; sondy `misc.sql` i `tables.sql` czekają na `.expected` z CI) zrobione. Następny: `22h` (próby z kolejnymi stosami Java).
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -155,9 +155,8 @@ Pierwszy krok podbija wersje w repozytorium na `0.10.0-SNAPSHOT` (pom-y) i `0.10
 4. ✅ **22d** Kolumny generowane: `GENERATED ALWAYS AS (expr) STORED` (też `ALTER TABLE` i indeksy / `CHECK` / klucze obce na kolumnach generowanych; 22 grudnia 2026).
 5. ✅ **22e** `COMMENT ON` dla wszystkich naszych rodzajów obiektów, `REMARKS` w metadanych JDBC, Hibernate `@Comment` i Liquibase `remarks` (22 grudnia 2026).
 6. ✅ **22f** Diagnostyka i planer: `EXPLAIN ANALYZE`, `EXPLAIN` dla `INSERT`/`UPDATE`/`DELETE`/`MERGE`, `MERGE` po kluczu głównym albo indeksie, implikacje dla indeksów częściowych (`x > 10` ⇒ `x > 5`; 22 grudnia 2026).
-7. **22g** Drobne braki SQL i JDBC z `limitations.md`: `PRIMARY KEY DEFERRABLE`, `ALTER TABLE ... ADD GENERATED`, `date + time`, `jsonb_set_lax`; JDBC `CallableStatement` z nazwanymi parametrami wejściowymi i `registerOutParameter(String, ...)`, przewijalny `ResultSet` (`TYPE_SCROLL_INSENSITIVE`), Liquibase `createProcedure`/`createTrigger`.
-   Dopisane 22 grudnia 2026 (decyzja właściciela, z przeglądu dokumentów): `CREATE TABLE ... AS`, `DISTINCT ON`, `md5`, `version()`, `currval`, `stddev`/`variance` (z odmianami `_pop`/`_samp`), `CREATE EXTENSION [IF NOT EXISTS] vector`
-   (wektory są wbudowane, więc instrukcja nic nie robi; inne rozszerzenia nadal dają błąd) oraz `0A000` zamiast 42601 dla `PREPARE`, `DECLARE`, `LISTEN`/`NOTIFY` i `ROWS FROM`. Do ustalenia przy kroku: co zwraca `version()` (wersji PostgreSQL nie udajemy).
+7. ✅ **22g** Drobne braki SQL i JDBC: `CREATE TABLE ... AS`, `DISTINCT ON`, `PRIMARY KEY DEFERRABLE`, `ADD GENERATED`, `stddev`/`variance`, `md5`, `version()`, `currval`/`lastval`, `jsonb_set_lax`, `date + time`, `CREATE EXTENSION vector` (nic nie robi),
+   `0A000` zamiast 42601 dla `PREPARE`/`DECLARE`/`LISTEN`/`ROWS FROM`; JDBC: nazwy parametrów w `CallableStatement` i przewijany `ResultSet`; Liquibase `createProcedure` (23 grudnia 2026).
 8. **22h** Walidacja z zewnątrz: próby z kolejnymi stosami Java (jOOQ, Spring Data JDBC, Quarkus / Micronaut oraz aplikacja z funkcjami, wyzwalaczami i schematami) i domykanie wyłapanych luk (m.in. w `pg_catalog` / metadanych JDBC).
 9. **22i** Fuzzing i testy deterministyczne: fuzzing parsera SQL/PL/pgSQL i dekodera stron oraz deterministyczne testy współbieżności i awarii.
 10. **22j** Audyt zmian 0.10.0, próba przejścia z 0.9.0, `cargo update`/`jiff-tzdb`/`cargo audit`, benchmarki i dokumenty do wydania.
@@ -265,6 +264,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/domain.rs` | Domeny użytkownika (0.10.0, 22b2): `DomainDef`, `DomainMap` w TLS, łańcuch dziedziczenia (`DEFAULT`/`COLLATE`/`NOT NULL`/`CHECK`), `BoundDomainLevel`, `DomainCheckExpr` (`VALUE` jako syntetyczna kolumna `0`), `bind_target`, `check_value` |
 | `src/sql/comment.rs` | `COMMENT ON` (0.10.0, 22e): zapis (`set`) i ukryta tabela `information_schema.comments` (`rows`), widoczna tylko dla zapytań `DatabaseMetaData` (`catalog_scope`); testy `tests/comments.rs`, zgodność CI w `data/postgres/comments.sql` |
 | `src/sql/temp.rs` | Tabele, widoki i sekwencje tymczasowe (0.10.0, 22c): schemat `pg_temp_N` sesji, ścieżka (`TempPath`), `ON COMMIT` (`finish`), sprzątanie (`Graves`, `bury`, `orphans`), zakaz sięgania do cudzych (`check_foreign`); testy `tests/temp_tables.rs`, zgodność CI w `data/postgres/temp_tables.sql` |
+| `src/sql/stats.rs`, `md5.rs`, `seqmem.rs` | Drobne funkcje (0.10.0, 22g): wariancja i odchylenie standardowe (liczby całkowite i `numeric` dokładnie, zmiennoprzecinkowe metodą Youngsa–Cramera), własne MD5, pamięć `currval`/`lastval` sesji; testy `tests/small_features.rs`, zgodność CI w `data/postgres/{misc,tables}.sql` |
 | `src/sql/view.rs` | Widoki (0.2.0): `Recorder` (relacje, kolumny i gwiazdki zebrane przy planowaniu), normalizacja tekstu, `create_view` (reguły OR REPLACE, cykle), zależności (`before_drop` → 2BP01/CASCADE, `before_type_change`, `before_rename` przepisuje teksty), `check`; zapis przez widok (`writable` → `Writable`, `CHECK OPTION`, `updatability`) |
 | `src/sql/matview.rs` | Widoki zmaterializowane (0.2.0): `create` (wiązanie jak widok + tabela z wierszami), `refresh` (reguły `CONCURRENTLY`, `exec::replace_rows`) |
 | `src/sql/foreign.rs` | Klucze obce i UNIQUE DEFERRABLE: `Effects` zbiera kaskady, wyzwalacze `AFTER` i sprawdzenia, `settle` na końcu instrukcji, `Deferred` = sprawdzenia i wyzwalacze odłożone do końca transakcji; testy `tests/deferrable.rs` |
@@ -287,7 +287,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `jdbc/…/RemoteEngine.java` | Silnik zdalny (0.4.0, 14b–c; 0.5.0, 15a): klient TCP (też TLS z weryfikacją hosta), ramki pytanie–odpowiedź szeregowane na połączenie (czytanie przyrostowe), handshake z wersją protokołu i hasłem, `socketTimeout` (0 = bez limitu), keepalive, błędy sieci → 08006/08003, `dispose()` zamyka socket bez komunikatów; `cancel` = osobne połączenie z kluczem z handshake (18n) |
 | `jdbc/…/JadeiteServer.java` | Serwer (0.4.0, 14b–c; 0.5.0, 15a–b): publiczna klasa z `main()` (`--port`, `--dir`, `--password`, `--bind`, `--tls-keystore`, `--tls-password`, `--max-connections`), poza loopback wymaga TLS i hasła, limit połączeń (53300), rate-limiting prób hasła per adres, ścieżki ograniczone do katalogu (też realpath pod symlinkami), śledzenie kursorów i sprzątanie po rozłączeniu (rollback); `ServerTest`/`ServerSecurityTest` = testy TCP |
 | `jdbc/…/Wire.java`, `SqlText.java` | Kodowanie parametrów i wartości, tekst jak w PostgreSQL (`getString`), wyjątki wg SQLState; `?` → `$n` (z pominięciem napisów i komentarzy, `??` = `?`) |
-| `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData,Array,Blob,Clob}.java`, `JadeiteCallableStatement.java` | Implementacja JDBC; publiczne tylko `JadeiteDriver` (też `restore`, `pruneArchive`), `JadeiteConnection` (kopia, hasło, checkpoint, `lastCommit`, `stopKeepAlive`) oraz `RestoreTarget` i `RestoreResult` |
+| `jdbc/…/Jadeite{Driver,Connection,Statement,PreparedStatement,ResultSet,ResultSetMetaData,Array,Blob,Clob}.java`, `JadeiteCallableStatement.java`, `CallArguments.java` | Implementacja JDBC; `CallArguments` = nazwy parametrów wywołania (z tekstu i `information_schema.parameters`); publiczne tylko `JadeiteDriver` (też `restore`, `pruneArchive`), `JadeiteConnection` (kopia, hasło, checkpoint, `lastCommit`, `stopKeepAlive`) oraz `RestoreTarget` i `RestoreResult` |
 | `jdbc/…/JadeiteDatabaseMetaData.java` | `DatabaseMetaData`: zapytania SQL do `information_schema` z kolumnami wg JDBC, nazwy typów jak `udt_name` w PostgreSQL; `getIndexInfo` z `jd_indexes` podanego jako `VALUES`; `getProcedures`/`getProcedureColumns`/`getFunctions`/`getFunctionColumns` (0.9.0, 21i) |
 | `jdbc/…/hibernate/JadeiteDialect{,Resolver}.java`, `JadeiteServiceContributor.java`, `src/main/hibernate5/…/JadeiteHibernate5Dialect.java` | Dialekt Hibernate (`PostgreSQLDialect` 16 z poprawkami) i jego wykrywanie (`META-INF/services`); osobny dialekt dla Hibernate 5.6 (0.7.0, 19i) |
 | `jdbc/…/flyway/Jadeite{DatabaseType,Database,Connection,Schema,Table,Parser}.java` | Wtyczka Flyway (`META-INF/services/org.flywaydb.core.extensibility.Plugin`), wzorowana na SQLite |
@@ -492,6 +492,7 @@ Także w wersji 26 (22d) flaga kolumny `64` w opisie tabeli = generowana: jej wy
 Także w wersji 26 (22e) komentarze: leżą na końcu opisu obiektu, którego dotyczą, a opisy dostały nowe wersje (starsze dalej się czytają): tabela 10, widok 4, funkcja 3, sekwencja, `ENUM`, domena i sortowanie 2. Tabela, widok i domena: `[liczba varint]` i na każdy
 `[rodzaj u8: 0 obiekt, 1 kolumna, 2 indeks, 3 ograniczenie UNIQUE, 4 CHECK, 5 klucz obcy, 6 wyzwalacz, 7 indeks klucza głównego, 8 klucz główny][numer varint][tekst]` (pusty tekst, powtórzone albo nieistniejące miejsce → `Corruption`). Pozostałe: jeden tekst (pusty = brak). Schemat: wartość klucza
 `[9] nazwa` = `[1][tekst]`.
+Także w wersji 26 (22g) lista ograniczeń DEFERRABLE w opisie tabeli (od wersji opisu 10) zna rodzaj `2` = indeks jest kluczem głównym DEFERRABLE (`Index::primary`): najwyżej jeden, tylko w tabeli bez zwykłego klucza głównego i na kolumnach NOT NULL, inaczej `Corruption`.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -1034,6 +1035,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   a nowa droga zmiany danych – wpis w opisie w obu miejscach (`exec.rs` i `describe.rs`)**; że drzewa są takie same, pilnuje `explained` w `differential.rs`. Bez `EXPLAIN` koszt to jedno sprawdzenie `Cx::traced`. Instrukcji z funkcji i wyzwalaczy nie opisujemy.
 - **`MERGE` po kluczu (0.10.0, 22f, `merge_lookups`, `Cx::matching_keys`)**: wiersze celu są szukane po kluczach ze źródła, gdy to tańsze niż pełny odczyt; w trakcie liczy przeczytane wiersze i w razie pomyłki wraca do pełnego odczytu. Nigdy przy `WHEN NOT MATCHED BY SOURCE`,
   bo tam potrzebne są też wiersze bez pary.
+- **`PRIMARY KEY DEFERRABLE` (0.10.0, 22g, `Index::primary`)**: zwykły klucz główny układa wiersze tabeli, więc nie może się powtórzyć nawet na chwilę. Odkładany jest dlatego indeksem jak UNIQUE DEFERRABLE, a `Table::primary_key` zostaje puste (ukryte numery wierszy).
+  **Pytanie „czy tabela ma klucz główny” zadawaj przez `ddl::has_primary_key`**, a `primary_key` czytaj tylko jako układ drzewa.
+- **`DISTINCT ON` (22g, `plan::distinct_on`)**: klucze są początkiem `SelectPlan::order`, a z każdej grupy zostaje pierwszy wiersz (`Query::first_of_group`). `distinct` jest wtedy też prawdą, więc nowy kod dla zwykłego DISTINCT musi sprawdzić `distinct_on == 0`.
+- **`CREATE TABLE AS` (22g, `exec::create_table_as`)**: wiersze są liczone w całości, zanim tabela powstanie; po zapytaniu nazwa jest sprawdzana drugi raz, bo funkcja mogła utworzyć taką tabelę.
+- **`currval` (22g, `seqmem.rs`)**: pamięć należy do sesji i nie cofa się po rollbacku; wątek widzi ją przez `seqmem::enter`, tak jak strefę. Wynik czytany po porcjach przełącza ją w `Rows::next`.
 - **Nazwy w zapisanych wyrażeniach (0.10.0, 22d, `expr::stored_path`)**: funkcje, typy i sekwencje z CHECK, DEFAULT, WHEN, domen i kolumn generowanych są szukane najpierw w schemacie obiektu, potem w `public`, na końcu w `search_path` sesji. **Nowe miejsce wiążące wyrażenie
   z katalogu musi użyć `Session::with_stored_path` albo `in_schema`.** Zwykły przypadek (`public` i domyślna ścieżka) nic nie kopiuje; bez tego skrótu zapis zwalniał o 10%.
 - **Funkcje skalarne** (9b+, `func.rs`): wybór wariantu jak w PostgreSQL – liczba całkowita w `ceil`/`floor`/`trunc`/`sign`/`sqrt`…
@@ -1109,15 +1115,14 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   ściśliwość danych (atak typu CRIME, gdy w jednej wartości są sekret i dane atakującego) – udokumentowane na stronie (`limitations.md`).
 
 ### Znane ograniczenia
-- JDBC: brak nazwanych parametrów wejściowych i rejestracji `OUT` po nazwie w `CallableStatement` (`{call ...}`, `{? = call ...}`, `OUT`/`INOUT` i `getXxx(String)` działają od 0.9.0, 21j), wyników przewijanych
-  i modyfikowalnych, sekwencji `{fn ...}`; `Blob`/`Clob` to kopie całej wartości w pamięci (`bytea`/`text`, bez dużych obiektów `oid`); `busyTimeout`
+- JDBC: brak wyników modyfikowalnych i `TYPE_SCROLL_SENSITIVE` (przewijany wynik trzyma wszystkie wiersze w pamięci), sekwencji `{fn ...}`; `Blob`/`Clob` to kopie całej wartości w pamięci (`bytea`/`text`, bez dużych obiektów `oid`); `busyTimeout`
   i inne ustawienia są wspólne dla bazy (bierze je pierwsze połączenie); `date_trunc(.., ?)` z `java.sql.Timestamp` liczy
   na czasie lokalnym JVM (świadomie: sesja jest w UTC, a pgjdbc ustawia jej strefę JVM); lokalny `./mvnw package` wkłada do JAR-a tylko bibliotekę bieżącego
   systemu (komplet składa CI); nazwy kluczy obcych łączone bez tabeli; `getIndexInfo`: `CARDINALITY`/`PAGES` = 0.
-- Liquibase: bez `createProcedure`/`createTrigger` (nietestowane); `diff` nietestowane, `generateChangelog` tylko podstawowo.
+- Liquibase: `createTrigger` i `createFunction` są tylko w płatnej wersji (wyzwalacze przez `<sql>`); `diff` nietestowane, `generateChangelog` tylko podstawowo.
 - `SET` tylko dla `search_path` (22a), `TIME ZONE` (18l), `synchronous_commit` (19g) i parametrów `hnsw.*` (8d2a).
 - `INTERVAL`: brak nieskończoności (`infinity`), wyjścia w stylu SQL-standard / ISO i `IntervalStyle`, wejścia ISO w postaci
-  `P0001-02-03T04:05:06`, zapisu `interval(p) '...'` (precyzja przed literałem), operatora `date + time`.
+  `P0001-02-03T04:05:06`, zapisu `interval(p) '...'` (precyzja przed literałem).
 - `real` i `char(n)`: brak `national character` i `char varying` pod nazwą `nchar varying`; wynik działań na `real` liczony w f64
   i zaokrąglany do f32 (dla `+ - * /` to dokładnie wynik działania na f32, jak w PostgreSQL).
 - Blokady wierszy (19f) tylko w JDBC READ COMMITTED i tylko po kluczu głównym; inaczej `FOR UPDATE` blokuje całą bazę. Pisze nadal jedna transakcja naraz,
@@ -1153,7 +1158,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   nie zależy od `LIMIT` (zawsze `ef_search` odczytów); limit pamięci `iterative_scan` przybliżony; poza testem zgodności (wynik przybliżony).
 - `COLLATE`: bez dostawcy `libc`, własnych reguł ICU (`rules`), `ALTER COLLATION` poza `SET SCHEMA`; `upper`/`lower` nie zależą od sortowania (w PostgreSQL z ICU np. turecki ma własne zasady);
   `LIKE`, `position` i `replace` przy sortowaniu niedeterministycznym są wolne (porównują wycinki) i nie używają indeksu.
-- JSON: `json_agg` i `json_object_agg` działają (20a); brak `jsonb_set_lax`; `id` z `.keyvalue()` to kolejny numer obiektu (PostgreSQL bierze go z układu swojego `jsonb`).
+- JSON: `json_agg` i `json_object_agg` działają (20a); `id` z `.keyvalue()` to kolejny numer obiektu (PostgreSQL bierze go z układu swojego `jsonb`).
 - Agregaty: `ORDER BY` wewnątrz agregatu w funkcji okna (`OVER`) daje `0A000`.
 - Indeksy: bez `CONCURRENTLY`; `DESC`/`NULLS`/`INCLUDE` tylko w B+drzewie (nie GIN/HNSW); implikacja dla indeksów częściowych tylko z porównań
   tego samego wyrażenia ze stałą.
@@ -1169,12 +1174,12 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   (`c.id = 5` przy `c.id = i.cat_id`) nie przechodzi na drugą tabelę.
 - Kolumny generowane: tylko `STORED` (`VIRTUAL` albo brak słowa → `0A000`); podmiana funkcji nie przelicza zapisanych wartości (jak w PostgreSQL); `ALTER COLUMN ... TYPE` liczy je od nowa z wyrażenia (PostgreSQL rzutuje stare).
 - Komentarze (22e): brak `obj_description`/`col_description`; JDBC oddaje komentarze tabel, widoków, kolumn, funkcji, procedur i typów, a pozostałe (indeksy, ograniczenia, sekwencje, wyzwalacze, sortowania, schematy) są zapisane, ale użytkownik ich nie odczyta. `NOT NULL` nie ma u nas nazwy, więc komentarz do niego → 42704.
-- SQL, w planie 0.10.0: `CREATE TABLE AS`, `DISTINCT ON`, `CREATE EXTENSION vector`, `currval`, `version()`, `md5`, `stddev`. Poza planem (sprawdzone 22 grudnia 2026): `CREATE TABLE (LIKE ...)`, partycje, `ROLLUP`/`CUBE`/`GROUPING SETS`,
-  `WITHIN GROUP`, `WITH TIES`, `NULLS NOT DISTINCT`, `TABLESAMPLE`, `COPY`, role i `GRANT`, inne rozszerzenia, `pg_catalog`. Pełna lista dla użytkownika: `site/docs/limitations.md`. `PREPARE`, `DECLARE`, `LISTEN` i
-  `ROWS FROM` dają dziś 42601 zamiast 0A000.
+- SQL poza planem (sprawdzone 22 grudnia 2026): `CREATE TABLE (LIKE ...)`, partycje, `ROLLUP`/`CUBE`/`GROUPING SETS`,
+  `WITHIN GROUP`, `WITH TIES`, `NULLS NOT DISTINCT`, `TABLESAMPLE`, `COPY`, role i `GRANT`, inne rozszerzenia, `pg_catalog`. Pełna lista dla użytkownika: `site/docs/limitations.md`.
 - `EXPLAIN`: tylko opcje `ANALYZE`, `COSTS`, `TIMING`, `SUMMARY` i `FORMAT TEXT`; czas wyzwalaczy i kluczy obcych jest w węźle zmiany danych; złączenie celu ze źródłem (`UPDATE FROM`, `DELETE USING`, `MERGE`) nie ma własnej linii; sam `EXPLAIN MERGE` zgaduje klucz z szacunku (`ANALYZE` pokazuje prawdziwy).
 - `UPDATE ... FROM` i `DELETE ... USING` porównują każdy wiersz celu z każdym wierszem źródła, więc przy dwóch dużych tabelach są wolne (`MERGE` nie).
-- SQL: brak `PRIMARY KEY DEFERRABLE`, `ALTER INDEX` poza `RENAME TO`, `ADD GENERATED` w ALTER; brak `EXCLUDE` w oknach, dziedziczenia okien, podzapytań w `RETURNING`;
+- `PRIMARY KEY DEFERRABLE`: brak blokad pojedynczych wierszy (`FOR UPDATE` blokuje całą bazę), wiersze nie leżą według klucza. `currval` tylko w sesji i ze stałą nazwą; po `ALTER SEQUENCE` i `RESTART IDENTITY` nieokreślony (55000). `CREATE TABLE AS` bez zmian danych w `WITH`.
+- SQL: brak `ALTER INDEX` poza `RENAME TO`; brak `EXCLUDE` w oknach, dziedziczenia okien, podzapytań w `RETURNING`;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
   klucz główny i indeksu

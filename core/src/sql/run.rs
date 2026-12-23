@@ -1323,11 +1323,15 @@ impl Query {
             {
                 continue;
             }
+            if self.plan.distinct_on > 0 && !self.first_of_group(&row, cx)? {
+                continue;
+            }
             let out = match self.takes {
                 true => take(&self.plan.items, row),
                 false => project(&self.plan.items, &row, Some(cx))?,
             };
             if let Some(seen) = &mut self.seen
+                && self.plan.distinct_on == 0
                 && !seen.insert(group_key_with(&out, &self.plan.distinct_collations))
             {
                 continue;
@@ -1344,6 +1348,23 @@ impl Query {
             }
             return Ok(Some(out));
         }
+    }
+
+    /// `DISTINCT ON`: czy to pierwszy wiersz swojej grupy? Grupy idą po kolei, więc wystarczy pamiętać klucz ostatniej.
+    #[inline(never)]
+    fn first_of_group(&mut self, row: &[Value], cx: &Cx) -> Result<bool> {
+        let keys = &self.plan.order[..self.plan.distinct_on];
+        let mut key = Vec::new();
+        for k in keys {
+            push_equal(&mut key, &*eval(&k.expr, row, Some(cx))?, &k.collation);
+        }
+        let seen = self.seen.get_or_insert_default();
+        if seen.contains(&key) {
+            return Ok(false);
+        }
+        seen.clear();
+        seen.insert(key);
+        Ok(true)
     }
 
     /// Grupuje wszystkie wiersze. Wynik: wartości kluczy, za nimi agregaty.
@@ -1495,6 +1516,7 @@ enum AggExtra {
     Json(Vec<(String, String)>),
     Text(String),
     Bytes(Vec<u8>),
+    Moments(super::stats::Moments),
     Ordered(Vec<(Vec<Value>, Value, Option<Value>)>),
 }
 
@@ -1652,6 +1674,7 @@ impl Accumulator {
                 }
             }
             AggKind::Count => {}
+            AggKind::Variance { .. } => self.moments().add(&v1)?,
             AggKind::Sum(_) | AggKind::Avg(_) => match (&*v1, v1.as_i64()) {
                 (_, Some(n)) => self.int += i128::from(n),
                 (Value::Numeric(n), _) => self.exact = self.exact.add(n)?,
@@ -1682,6 +1705,14 @@ impl Accumulator {
             }
         }
         Ok(())
+    }
+
+    fn moments(&mut self) -> &mut super::stats::Moments {
+        if !matches!(self.extra.as_deref(), Some(AggExtra::Moments(_))) {
+            self.extra = Some(Box::new(AggExtra::Moments(Default::default())));
+        }
+        let Some(AggExtra::Moments(m)) = self.extra.as_deref_mut() else { unreachable!() };
+        m
     }
 
     fn push_jsonb(&mut self, key: String, val: Tree) {
@@ -1733,6 +1764,7 @@ impl Accumulator {
                 self.best = Value::Interval(self.interval_sum().sub(i)?);
             }
             (AggKind::Sum(_) | AggKind::Avg(_), Some(n)) => self.int -= i128::from(n),
+            (AggKind::Variance { .. }, Some(n)) => self.moments().remove(n)?,
             _ => return Ok(false),
         }
         self.count -= 1;
@@ -1781,6 +1813,10 @@ impl Accumulator {
             {
                 Value::Null
             }
+            AggKind::Variance { exact, sample, root } => match self.extra.as_deref() {
+                Some(AggExtra::Moments(m)) => m.finish(self.count, exact, sample, root)?,
+                _ => Value::Null,
+            },
             AggKind::JsonbAgg => {
                 let items = match self.extra.as_deref() {
                     Some(AggExtra::Jsonb(v)) => v.iter().map(|i| i.1.clone()).collect(),

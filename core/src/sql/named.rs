@@ -11,6 +11,7 @@ fn variants(function: &str) -> &'static [(&'static [&'static str], &'static [Omi
     match function {
         "make_interval" => &[(&["years", "months", "weeks", "days", "hours", "mins", "secs"], &[Zero; 7])],
         "jsonb_set" => &[(&["jsonb_in", "path", "replacement", "create_if_missing"], &[Yes])],
+        "jsonb_set_lax" => &[(&["jsonb_in", "path", "replacement", "create_if_missing", "null_value_treatment"], &[Yes, JsonNull])],
         "jsonb_insert" => &[(&["jsonb_in", "path", "replacement", "insert_after"], &[No])],
         "jsonb_path_exists" | "jsonb_path_match" | "jsonb_path_query" | "jsonb_path_query_array" | "jsonb_path_query_first"
         | "jsonb_path_exists_tz" | "jsonb_path_match_tz" | "jsonb_path_query_tz" | "jsonb_path_query_array_tz"
@@ -54,6 +55,7 @@ enum Omitted {
     Yes,
     No,
     EmptyObject,
+    JsonNull,
 }
 
 impl Omitted {
@@ -63,6 +65,7 @@ impl Omitted {
             Omitted::Yes => Expr::Boolean(true),
             Omitted::No => Expr::Boolean(false),
             Omitted::EmptyObject => Expr::String("{}".into()),
+            Omitted::JsonNull => Expr::String("use_json_null".into()),
         }
     }
 }

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.9.xsd">
+    <changeSet id="routines-1" author="t">
+        <createTable tableName="item">
+            <column name="id" type="int"><constraints primaryKey="true"/></column>
+            <column name="name" type="text"/>
+        </createTable>
+        <createTable tableName="item_log">
+            <column name="note" type="text"/>
+        </createTable>
+        <!-- createTrigger i createFunction są tylko w płatnym Liquibase; w darmowym używa się do nich <sql> -->
+        <createProcedure procedureName="add_item"><![CDATA[
+CREATE OR REPLACE PROCEDURE add_item(p_id int, p_name text, OUT total bigint)
+LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO item VALUES (p_id, p_name);
+    SELECT count(*) INTO total FROM item;
+END;
+$$]]></createProcedure>
+        <createProcedure><![CDATA[
+CREATE FUNCTION log_item() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO item_log VALUES (TG_OP || ' ' || NEW.name);
+    RETURN NEW;
+END;
+$$]]></createProcedure>
+        <sql splitStatements="false">CREATE TRIGGER item_audit AFTER INSERT ON item FOR EACH ROW EXECUTE FUNCTION log_item()</sql>
+    </changeSet>
+    <changeSet id="routines-2" author="t">
+        <sql>CALL add_item(1, 'first', NULL)</sql>
+        <sql>DROP TRIGGER item_audit ON item</sql>
+        <dropProcedure procedureName="add_item"/>
+        <rollback/>
+    </changeSet>
+</databaseChangeLog>

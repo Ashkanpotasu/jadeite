@@ -19,6 +19,7 @@ use super::run::Results;
 use super::datetime::{self, DAY};
 use super::domain::{self, DomainCheckExpr, DomainMap};
 use super::enum_type;
+use super::seqmem;
 use super::zone;
 use super::func::{self, Call};
 use super::interval::{self, Interval, IntervalFields};
@@ -70,6 +71,8 @@ pub enum Bound {
     NextVal(SequenceRef),
     /// `setval(sekwencja, wartość, czy_już_wydana)`
     SetVal(SequenceRef, Box<Bound>, bool),
+    /// `currval(sekwencja)`; bez sekwencji `lastval()`.
+    CurrVal(Option<SequenceRef>),
     RandomUuid,
     /// `pg_create_restore_point(nazwa)` (8e). W `Box` – rzadkie.
     RestorePoint(Box<RestorePoint>),
@@ -209,6 +212,9 @@ pub enum AggKind {
     JsonAgg { array: bool },
     /// `json_object_agg`: obiekt `json` (zachowuje formatowanie i kolejność kluczy).
     JsonObjectAgg,
+    /// `variance`, `stddev` i odmiany: dokładnie na `numeric` (`exact`) albo na `double precision`; `sample` = dzielenie przez n − 1,
+    /// `root` = pierwiastek z wariancji.
+    Variance { exact: bool, sample: bool, root: bool },
     /// `string_agg(text, text)`.
     StringAggText,
     /// `string_agg(bytea, bytea)`.
@@ -228,6 +234,12 @@ pub fn is_aggregate(name: &str) -> bool {
             | "bool_and"
             | "bool_or"
             | "every"
+            | "variance"
+            | "var_samp"
+            | "var_pop"
+            | "stddev"
+            | "stddev_samp"
+            | "stddev_pop"
             | "jsonb_agg"
             | "jsonb_object_agg"
             | "json_agg"
@@ -245,6 +257,7 @@ impl Aggregate {
                 self.kind,
                 AggKind::Sum(DataType::Double | DataType::Real | DataType::Vector(_) | DataType::HalfVec(_))
                     | AggKind::Avg(DataType::Double | DataType::Vector(_) | DataType::HalfVec(_))
+                    | AggKind::Variance { exact: false, .. }
                     | AggKind::ArrayAgg { .. }
                     | AggKind::JsonbAgg
                     | AggKind::JsonbObjectAgg
@@ -290,7 +303,7 @@ impl PartialEq for RestorePoint {
 impl Bound {
     fn children_mut(&mut self) -> Vec<&mut Bound> {
         match self {
-            Bound::Const(_) | Bound::Param(_) | Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Window(_) | Bound::Srf(_) | Bound::NextVal(_) | Bound::RandomUuid => vec![],
+            Bound::Const(_) | Bound::Param(_) | Bound::Column(_) | Bound::Outer(..) | Bound::Agg(_) | Bound::Window(_) | Bound::Srf(_) | Bound::NextVal(_) | Bound::CurrVal(_) | Bound::RandomUuid => vec![],
             Bound::And(l) | Bound::Or(l) | Bound::Coalesce(l) => l.iter_mut().collect(),
             Bound::Not(e) | Bound::Neg(_, e) | Bound::SetVal(_, e, _) => vec![e],
             Bound::RestorePoint(r) => vec![&mut r.name],
@@ -353,7 +366,7 @@ impl Bound {
     /// Każde policzenie może dać inny wynik, więc nie wolno zmieniać, ile razy się liczy.
     pub fn is_volatile(&self) -> bool {
         self.any(&|e| match e {
-            Bound::NextVal(_) | Bound::SetVal(..) | Bound::RandomUuid | Bound::RestorePoint(_) => true,
+            Bound::NextVal(_) | Bound::SetVal(..) | Bound::CurrVal(_) | Bound::RandomUuid | Bound::RestorePoint(_) => true,
             Bound::Call(c) => func::is_volatile(c),
             Bound::Array(c) => arrayfn::is_volatile(c),
             Bound::User(c) => c.func.volatility == Volatility::Volatile,
@@ -618,6 +631,8 @@ fn interval_result(op: BinOp, a: DataType, b: DataType) -> Option<DataType> {
         (Add, a, b) if is_interval(a) && b.is_moment() => moment(b),
         (Add | Sub, a, b) if is_time(a) && is_interval(b) => a.general(),
         (Add, a, b) if is_interval(a) && is_time(b) => b.general(),
+        (Add, DataType::Date, b) if is_time(b) => DataType::Timestamp(6),
+        (Add, a, DataType::Date) if is_time(a) => DataType::Timestamp(6),
         (Sub, a, b) if (a.is_moment() && b.is_moment()) || (is_time(a) && is_time(b)) => INTERVAL,
         (Mul, a, b) if (is_interval(a) && b.is_number()) || (a.is_number() && is_interval(b)) => INTERVAL,
         (Div, a, b) if is_interval(a) && b.is_number() => INTERVAL,
@@ -825,6 +840,10 @@ pub trait Lookup {
     fn restore_path(&self, _path: Option<Vec<String>>) {}
 
     fn sequence(&self, schema: Option<&str>, name: &str) -> Result<SequenceRef>;
+    /// Sekwencja, której stanu instrukcja nie zmieni (`currval`), więc wolno także w transakcji tylko do odczytu.
+    fn known_sequence(&self, schema: Option<&str>, name: &str) -> Result<SequenceRef> {
+        self.sequence(schema, name)
+    }
     /// Miejsce na punkty przywracania i pozycja następnego (tylko SELECT w transakcji piszącej).
     fn restore_points(&self) -> Result<(Arc<Mutex<Vec<String>>>, u64)> {
         Err(sql_err("0A000", "pg_create_restore_point() is supported only in the select list of a plain SELECT"))
@@ -961,6 +980,15 @@ impl Lookup for Session<'_> {
         if !self.writer {
             return Err(sql_err("25006", "cannot use nextval() or setval() in a read-only transaction"));
         }
+        let s = self.known_sequence(schema, name)?;
+        let mut used = self.used.borrow_mut();
+        if !used.iter().any(|u| Arc::ptr_eq(u, &s.0)) {
+            used.push(s.0.clone());
+        }
+        Ok(s)
+    }
+
+    fn known_sequence(&self, schema: Option<&str>, name: &str) -> Result<SequenceRef> {
         let s = self.objects.resolve_sequence(&mut **self.pager.borrow_mut(), self.private, &self.path(), schema, name)?;
         let s = s.ok_or_else(|| {
             let shown = match schema {
@@ -969,10 +997,6 @@ impl Lookup for Session<'_> {
             };
             sql_err("42P01", format!("relation \"{shown}\" does not exist"))
         })?;
-        let mut used = self.used.borrow_mut();
-        if !used.iter().any(|u| Arc::ptr_eq(u, &s)) {
-            used.push(s.clone());
-        }
         Ok(SequenceRef(s))
     }
 
@@ -1472,6 +1496,21 @@ impl<'a> Binder<'a> {
                     _ => Err(missing()),
                 }
             }
+            ("currval", 1) | ("lastval", 0) => {
+                let session = self.session.ok_or_else(|| sql_err("0A000", format!("cannot use {name}() here")))?;
+                if session.recorder().is_some() {
+                    return Err(sql_err("0A000", format!("a view with {name}() is not supported yet")));
+                }
+                let seq = match bound.first() {
+                    None => None,
+                    Some((Bound::Const(Value::Text(s)), _, _)) => {
+                        let (schema, seq) = parse_regclass(s)?;
+                        Some(session.known_sequence(schema.as_deref(), &seq)?)
+                    }
+                    Some(_) => return Err(sql_err("0A000", "currval() supports only a constant sequence name")),
+                };
+                Ok(typed(Bound::CurrVal(seq), Ty::Is(DataType::BigInt)))
+            }
             ("mod", 2) => {
                 let r = bound.remove(1);
                 binary(BinOp::Mod, bound.remove(0), r).map_err(|_| missing())
@@ -1635,6 +1674,10 @@ impl<'a> Binder<'a> {
                     _ => exact,
                 };
                 (if name == "sum" { AggKind::Sum(t) } else { AggKind::Avg(t) }, t, Derivation::None)
+            }
+            "variance" | "var_samp" | "var_pop" | "stddev" | "stddev_samp" | "stddev_pop" if ty.is_number() => {
+                let kind = AggKind::Variance { exact: !ty.is_float(), sample: !name.ends_with("_pop"), root: name.starts_with("stddev") };
+                (kind, if ty.is_float() { DataType::Double } else { exact }, Derivation::None)
             }
             // BOOLEAN/JSON/JSONPATH/itd. nie mają min/max (jak w PostgreSQL – wymagany porządek)
             "min" | "max"
@@ -2387,7 +2430,7 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
                     DataType::Date
                 }
                 (DataType::Integer | DataType::SmallInt, DataType::Date) if op == BinOp::Add => DataType::Date,
-                (a, b) if is_interval(a) || is_interval(b) || (op == BinOp::Sub && (a.is_moment() || is_time(a))) => {
+                (a, b) if is_interval(a) || is_interval(b) || is_time(a) || is_time(b) || (op == BinOp::Sub && a.is_moment()) => {
                     interval_result(op, a, b).ok_or_else(missing)?
                 }
                 (a, b) if !a.is_number() || !b.is_number() => return Err(missing()),
@@ -2646,11 +2689,12 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
             Cow::Owned(func(*f, &*eval(e, row, cx)?, arg.as_deref())?)
         }
         Bound::Agg(_) | Bound::Window(_) | Bound::Srf(_) => unreachable!("aggregates are replaced before evaluation"),
-        Bound::NextVal(s) => Cow::Owned(Value::BigInt(s.0.next()?)),
+        Bound::NextVal(s) => Cow::Owned(Value::BigInt(seqmem::next(&s.0)?)),
         Bound::SetVal(s, e, called) => Cow::Owned(match eval(e, row, cx)?.as_i64() {
-            Some(n) => Value::BigInt(s.0.set(n, *called)?),
+            Some(n) => Value::BigInt(seqmem::set(&s.0, n, *called)?),
             None => Value::Null,
         }),
+        Bound::CurrVal(s) => Cow::Owned(Value::BigInt(seqmem::current(s.as_ref().map(|s| &*s.0))?)),
         Bound::Case(_) | Bound::Subquery(_) => return eval_nested(e, row, cx),
         Bound::Outer(..) => unreachable!("outer columns are replaced before evaluation"),
         Bound::RandomUuid => Cow::Owned(Value::Uuid(random_uuid()?)),
@@ -2754,6 +2798,9 @@ pub(crate) fn exact_math(op: BinOp, t: DataType, l: &Value, r: &Value) -> Result
     }
     if let (Value::Date(a), Value::Date(b)) = (l, r) {
         return Ok(Value::Integer(a - b));
+    }
+    if let (Value::Date(d), Value::Time(t)) | (Value::Time(t), Value::Date(d)) = (l, r) {
+        return Ok(Value::Timestamp(datetime::check_timestamp(i64::from(*d) * DAY + t)?));
     }
     if let (Value::Date(d), n) | (n, Value::Date(d)) = (l, r) {
         let n = n.as_i64().unwrap_or_default();

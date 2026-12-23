@@ -37,6 +37,7 @@ mod jsonfn;
 mod srf;
 mod lexer;
 mod matview;
+mod md5;
 mod named;
 mod numeric;
 mod order;
@@ -46,8 +47,10 @@ mod plpgsql;
 mod routine;
 mod rowcmp;
 mod run;
+mod seqmem;
 mod sets;
 mod settings;
+mod stats;
 mod system;
 mod temp;
 mod trigger;
@@ -232,7 +235,7 @@ pub(crate) fn indexes(p: &mut dyn PageRead, settings: &Settings) -> Result<Vec<I
                 (_, Some(spec)) => IndexMethod::Hnsw { opclass: spec.ops.name().into() },
                 _ => IndexMethod::BTree,
             };
-            out.push(IndexInfo { schema: t.schema.clone(), table: t.name.clone(), name: ix.name.clone(), unique: ix.is_unique(), primary: false, parts, options: ix.options.clone(), predicate, method });
+            out.push(IndexInfo { schema: t.schema.clone(), table: t.name.clone(), name: ix.name.clone(), unique: ix.is_unique(), primary: ix.primary, parts, options: ix.options.clone(), predicate, method });
         }
     }
     Ok(out)
@@ -478,6 +481,7 @@ impl Shared {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
+        let _seen = seqmem::enter(settings);
         let _enums = enum_type::enter(self.objects.enum_map(&mut source, false)?);
         let _domains = domain::enter(self.objects.domain_map(&mut source, false)?);
         let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
@@ -553,6 +557,7 @@ impl Shared {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
+        let _seen = seqmem::enter(settings);
         let changed = w.schema_changed();
         let _enums = enum_type::enter(self.objects.enum_map(&mut *w, changed)?);
         let _domains = domain::enter(self.objects.domain_map(&mut *w, changed)?);
@@ -605,6 +610,7 @@ impl Shared {
     fn alone<T>(&self, w: &mut WriteView, settings: &Settings, clock: OnceCell<i64>, op: impl FnOnce(&mut WriteView, exec::Env) -> Result<T>) -> Result<T> {
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
+        let _seen = seqmem::enter(settings);
         let changed = w.schema_changed();
         let _enums = enum_type::enter(self.objects.enum_map(&mut *w, changed)?);
         let _domains = domain::enter(self.objects.domain_map(&mut *w, changed)?);

@@ -64,7 +64,7 @@ final class SqlText {
         return new CallTranslation(t.sql(), t.params() + (hasReturn ? 1 : 0), hasReturn);
     }
 
-    private static int skipWsAndComments(String s, int i, int end) {
+    static int skipWsAndComments(String s, int i, int end) {
         while (i < end) {
             if (Character.isWhitespace(s.charAt(i))) {
                 i++;
@@ -179,7 +179,7 @@ final class SqlText {
     }
 
     /** Koniec napisu, identyfikatora w cudzysłowie albo komentarza zaczynającego się w {@code i}; {@code i}, gdy nic takiego. */
-    private static int skip(String s, int i) {
+    static int skip(String s, int i) {
         int len = s.length();
         char c = s.charAt(i);
         char next = i + 1 < len ? s.charAt(i + 1) : '\0';

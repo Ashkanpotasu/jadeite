@@ -283,6 +283,9 @@ pub struct Index {
     pub defer: Deferral,
     /// Powstał z ograniczenia UNIQUE (nie da się go usunąć przez DROP INDEX).
     pub constraint: bool,
+    /// To PRIMARY KEY DEFERRABLE (0.10.0). Zwykły klucz główny układa wiersze tabeli, więc nie mógłby się powtórzyć nawet przez chwilę;
+    /// odkładany jest więc indeksem jak UNIQUE DEFERRABLE, a tabela ma ukryte numery wierszy (`Table::primary_key` jest puste).
+    pub primary: bool,
     /// Części klucza: kolumny albo wyrażenia.
     pub parts: Vec<Part>,
     /// Kierunek i NULL-e każdej części (zawsze tyle, co części).
@@ -374,6 +377,7 @@ impl Index {
             root: 0,
             unique,
             defer: Deferral::Never,
+            primary: false,
             constraint,
             parts,
             options,
@@ -406,6 +410,11 @@ impl Index {
     }
 
     /// Ten sam indeks z ograniczeniem UNIQUE sprawdzanym według `defer`.
+    /// Rodzaj ograniczenia, z którego powstał indeks.
+    pub fn constraint_kind(&self) -> &'static str {
+        if self.primary { "PRIMARY KEY" } else { "UNIQUE" }
+    }
+
     pub fn with_deferral(mut self, defer: Deferral) -> Index {
         self.unique &= defer == Deferral::Never;
         self.defer = defer;
@@ -1249,8 +1258,8 @@ fn encode_table(t: &Table) -> Vec<u8> {
         put_varint(&mut out, j as u64);
         put_str(&mut out, n);
     }
-    // ograniczenia DEFERRABLE: [0 = indeks UNIQUE, 1 = klucz obcy][numer][1 = INITIALLY DEFERRED]
-    let late = t.indexes.iter().enumerate().map(|(i, ix)| (0, i, ix.defer)).chain(t.foreign.iter().enumerate().map(|(i, f)| (1, i, f.defer)));
+    // ograniczenia DEFERRABLE: [0 = indeks UNIQUE, 1 = klucz obcy, 2 = indeks PRIMARY KEY (format 26)][numer][1 = INITIALLY DEFERRED]
+    let late = t.indexes.iter().enumerate().map(|(i, ix)| (if ix.primary { 2 } else { 0 }, i, ix.defer)).chain(t.foreign.iter().enumerate().map(|(i, f)| (1, i, f.defer)));
     let late: Vec<_> = late.filter(|l| l.2 != Deferral::Never).collect();
     put_varint(&mut out, late.len() as u64);
     for (kind, i, defer) in late {
@@ -1740,8 +1749,15 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
                 1 => Deferral::Deferred,
                 _ => return Err(corrupt()),
             };
+            if kind == 2 {
+                let nullable = |ix: &Index| ix.columns.iter().any(|&c| columns.get(c).is_none_or(|c| !c.not_null));
+                if version < 10 || !primary_key.is_empty() || indexes.iter().any(|ix| ix.primary) || indexes.get(i).is_none_or(nullable) {
+                    return Err(corrupt());
+                }
+                indexes[i].primary = true;
+            }
             let slot = match kind {
-                0 => indexes.get_mut(i).filter(|ix| ix.constraint && !ix.unique && !ix.columns.is_empty()).map(|ix| &mut ix.defer),
+                0 | 2 => indexes.get_mut(i).filter(|ix| ix.constraint && !ix.unique && !ix.columns.is_empty()).map(|ix| &mut ix.defer),
                 1 => foreign.get_mut(i).map(|f| &mut f.defer),
                 _ => None,
             };
@@ -2096,11 +2112,11 @@ pub struct Sequence {
     pub owned: bool,
     pub comment: Comment,
     /// Wspólny dla wszystkich, którzy używają sekwencji o tym numerze.
-    state: Arc<Mutex<SequenceState>>,
+    pub(super) state: Arc<Mutex<SequenceState>>,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct SequenceState {
+pub(crate) struct SequenceState {
     last: i64,
     /// `false` = `last` jeszcze nie wydano.
     called: bool,

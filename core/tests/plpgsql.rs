@@ -322,9 +322,7 @@ fn sees_transaction_and_schema_changes() {
     assert_eq!(one(&db, "SELECT x FROM v"), "1.01.0");
     (0..3).for_each(|_| assert_eq!(one(&db, "SELECT moment() = now()"), "true"));
     assert_eq!(fail(&db, "SELECT later()").code, "42P01");
-    db.execute("CREATE TABLE later AS SELECT 1", &[]).ok();
-    db.execute("CREATE TABLE IF NOT EXISTS later (b int)", &[]).unwrap();
-    db.execute("INSERT INTO later VALUES (7)", &[]).unwrap();
+    db.execute("CREATE TABLE later AS SELECT 7 AS b", &[]).unwrap();
     assert_eq!(one(&db, "SELECT later()"), "7");
     assert_eq!(fail(&db, "DROP FUNCTION total").code, "2BP01");
 }

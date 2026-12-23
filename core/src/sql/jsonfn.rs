@@ -32,6 +32,8 @@ pub enum JsonOp {
     ArrayLength,
     Set,
     Insert,
+    /// `jsonb_set_lax`: co zrobić z NULL-em, mówi ostatni argument.
+    SetLax,
     StripNulls,
     Pretty,
     ExtractPath { text: bool },
@@ -158,6 +160,7 @@ pub fn is_function(name: &str) -> bool {
             | "json_array_length"
             | "jsonb_set"
             | "jsonb_insert"
+            | "jsonb_set_lax"
             | "jsonb_strip_nulls"
             | "jsonb_pretty"
             | "jsonb_extract_path"
@@ -218,6 +221,25 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
                 _ => (JsonOp::Pretty, TEXT),
             };
             Ok(call(op, vec![e], ty))
+        }
+        "jsonb_set_lax" => {
+            if !(3..=5).contains(&args.len()) {
+                return Err(missing());
+            }
+            let mut rest = args.split_off(3).into_iter();
+            let new = of_type(args.remove(2), DataType::Jsonb)?.ok_or_else(missing)?;
+            let path = text_array(args.remove(1))?.ok_or_else(missing)?;
+            let target = of_type(args.remove(0), DataType::Jsonb)?.ok_or_else(missing)?;
+            let create = match rest.next() {
+                Some(a) => of_type(a, DataType::Boolean)?.ok_or_else(missing)?,
+                None => Bound::Const(Value::Boolean(true)),
+            };
+            let on_null = match rest.next().map(|a| coerce(a, DataType::Text)).transpose()? {
+                Some((e, t, _)) if is_text(t) => e,
+                Some(_) => return Err(missing()),
+                None => Bound::Const(Value::Text("use_json_null".into())),
+            };
+            Ok(call(JsonOp::SetLax, vec![target, path, new, create, on_null], JSONB))
         }
         "jsonb_set" | "jsonb_insert" => {
             if !(3..=4).contains(&args.len()) {
@@ -358,18 +380,43 @@ fn json_at(j: &Json, steps: &[Step], text: bool) -> Result<Value> {
     })
 }
 
+fn array_path(arr: &super::array::Array) -> Vec<Option<String>> {
+    arr.elements().iter().map(|v| v.as_str().map(str::to_string)).collect()
+}
+
+/// `jsonb_set_lax(cel, ścieżka, wartość, dopisuj, co z NULL-em)`.
+#[inline(never)]
+fn set_lax(v: &[Value]) -> Result<Value> {
+    let bad = || err("22023", "null_value_treatment must be \"delete_key\", \"return_target\", \"use_json_null\", or \"raise_exception\"", None);
+    let (Value::Jsonb(target), Value::Array(path), Value::Boolean(create)) = (&v[0], &v[1], &v[3]) else { return Ok(Value::Null) };
+    let on_null = v[4].as_str().ok_or_else(bad)?;
+    let new = match (&v[2], on_null) {
+        (Value::Jsonb(new), _) => new.root().to_tree(),
+        (_, "use_json_null") => Tree::Null,
+        (_, "delete_key") => return Ok(Value::Jsonb(json::delete_path(target.root(), &array_path(path))?)),
+        (_, "return_target") => return Ok(v[0].clone()),
+        (_, "raise_exception") => {
+            return Err(err("22004", "JSON value must not be null", None)
+                .with_detail("Exception was raised because null_value_treatment is \"raise_exception\".")
+                .with_hint("To avoid, either change the null_value_treatment argument or ensure that an SQL NULL is not passed."));
+        }
+        _ => return Err(bad()),
+    };
+    Ok(Value::Jsonb(json::set(target.root(), &array_path(path), new, *create, None)?))
+}
+
 pub fn eval_json(c: &JsonCall, row: &[Value], cx: Subqueries) -> Result<Value> {
     let mut v = Vec::with_capacity(c.args.len());
     for a in &c.args {
         v.push(eval(a, row, cx)?.into_owned());
     }
+    if c.op == JsonOp::SetLax {
+        return set_lax(&v);
+    }
     let strict = !matches!(c.op, JsonOp::BuildObject { .. } | JsonOp::BuildArray { .. });
     if strict && v.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
-    let array_path = |arr: &super::array::Array| -> Vec<Option<String>> {
-        arr.elements().iter().map(|v| v.as_str().map(str::to_string)).collect()
-    };
     Ok(match (c.op, v.as_slice()) {
         (JsonOp::Get | JsonOp::GetText, [Value::Jsonb(j), key]) => {
             let n = match key.as_i64() {

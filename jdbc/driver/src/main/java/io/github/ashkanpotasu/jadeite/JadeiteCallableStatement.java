@@ -32,6 +32,7 @@ final class JadeiteCallableStatement extends JadeitePreparedStatement implements
     private final boolean[] outRegistered;
     private int[] outColumnMap;
     private JadeiteResultSet outResult;
+    private CallArguments arguments;
 
     JadeiteCallableStatement(JadeiteConnection conn, String sql) throws SQLException {
         this(conn, SqlText.translateCall(sql));
@@ -62,8 +63,13 @@ final class JadeiteCallableStatement extends JadeitePreparedStatement implements
         }
     }
 
-    private static SQLException namedUnsupported() {
-        return JadeiteConnection.unsupported("Named parameters");
+    /** Numer parametru o tej nazwie; nazwy z katalogu są czytane przy pierwszym użyciu. */
+    private int named(String parameterName) throws SQLException {
+        checkOpen();
+        if (arguments == null) {
+            arguments = new CallArguments(conn, sql, hasReturn);
+        }
+        return arguments.index(parameterName);
     }
 
     private int outColumn(int parameterIndex) throws SQLException {
@@ -571,311 +577,260 @@ final class JadeiteCallableStatement extends JadeitePreparedStatement implements
         return requireOutResult().getCharacterStream(parameterName);
     }
 
-    // ---- nazwane parametry wejściowe i rejestracja po nazwie (nieobsługiwane) ----
+    // ---- nazwane parametry wejściowe i rejestracja po nazwie ----
 
     @Override
     public void registerOutParameter(String parameterName, int sqlType) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        registerOutParameter(named(parameterName), sqlType);
     }
 
     @Override
     public void registerOutParameter(String parameterName, int sqlType, int scale) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        registerOutParameter(named(parameterName), sqlType, scale);
     }
 
     @Override
     public void registerOutParameter(String parameterName, int sqlType, String typeName) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        registerOutParameter(named(parameterName), sqlType, typeName);
     }
 
     @Override
     public void registerOutParameter(String parameterName, SQLType sqlType) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        registerOutParameter(named(parameterName), sqlType);
     }
 
     @Override
     public void registerOutParameter(String parameterName, SQLType sqlType, int scale) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        registerOutParameter(named(parameterName), sqlType, scale);
     }
 
     @Override
     public void registerOutParameter(String parameterName, SQLType sqlType, String typeName) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        registerOutParameter(named(parameterName), sqlType, typeName);
     }
 
     @Override
     public void setURL(String parameterName, URL val) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setURL(named(parameterName), val);
     }
 
     @Override
     public void setNull(String parameterName, int sqlType) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setNull(named(parameterName), sqlType);
     }
 
     @Override
     public void setBoolean(String parameterName, boolean x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setBoolean(named(parameterName), x);
     }
 
     @Override
     public void setByte(String parameterName, byte x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setByte(named(parameterName), x);
     }
 
     @Override
     public void setShort(String parameterName, short x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setShort(named(parameterName), x);
     }
 
     @Override
     public void setInt(String parameterName, int x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setInt(named(parameterName), x);
     }
 
     @Override
     public void setLong(String parameterName, long x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setLong(named(parameterName), x);
     }
 
     @Override
     public void setFloat(String parameterName, float x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setFloat(named(parameterName), x);
     }
 
     @Override
     public void setDouble(String parameterName, double x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setDouble(named(parameterName), x);
     }
 
     @Override
     public void setBigDecimal(String parameterName, BigDecimal x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setBigDecimal(named(parameterName), x);
     }
 
     @Override
     public void setString(String parameterName, String x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setString(named(parameterName), x);
     }
 
     @Override
     public void setBytes(String parameterName, byte[] x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setBytes(named(parameterName), x);
     }
 
     @Override
     public void setDate(String parameterName, Date x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setDate(named(parameterName), x);
     }
 
     @Override
     public void setTime(String parameterName, Time x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setTime(named(parameterName), x);
     }
 
     @Override
     public void setTimestamp(String parameterName, Timestamp x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setTimestamp(named(parameterName), x);
     }
 
     @Override
     public void setAsciiStream(String parameterName, InputStream x, int length) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setAsciiStream(named(parameterName), x, length);
     }
 
     @Override
     public void setBinaryStream(String parameterName, InputStream x, int length) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setBinaryStream(named(parameterName), x, length);
     }
 
     @Override
     public void setObject(String parameterName, Object x, int targetSqlType, int scale) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setObject(named(parameterName), x, targetSqlType, scale);
     }
 
     @Override
     public void setObject(String parameterName, Object x, int targetSqlType) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setObject(named(parameterName), x, targetSqlType);
     }
 
     @Override
     public void setObject(String parameterName, Object x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setObject(named(parameterName), x);
     }
 
     @Override
     public void setCharacterStream(String parameterName, Reader reader, int length) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setCharacterStream(named(parameterName), reader, length);
     }
 
     @Override
     public void setDate(String parameterName, Date x, Calendar cal) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setDate(named(parameterName), x, cal);
     }
 
     @Override
     public void setTime(String parameterName, Time x, Calendar cal) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setTime(named(parameterName), x, cal);
     }
 
     @Override
     public void setTimestamp(String parameterName, Timestamp x, Calendar cal) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setTimestamp(named(parameterName), x, cal);
     }
 
     @Override
     public void setNull(String parameterName, int sqlType, String typeName) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setNull(named(parameterName), sqlType, typeName);
     }
 
     @Override
     public void setRowId(String parameterName, RowId x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setRowId(named(parameterName), x);
     }
 
     @Override
     public void setNString(String parameterName, String value) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setNString(named(parameterName), value);
     }
 
     @Override
     public void setNCharacterStream(String parameterName, Reader value, long length) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setNCharacterStream(named(parameterName), value, length);
     }
 
     @Override
     public void setNClob(String parameterName, NClob value) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setNClob(named(parameterName), value);
     }
 
     @Override
     public void setClob(String parameterName, Reader reader, long length) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setClob(named(parameterName), reader, length);
     }
 
     @Override
     public void setBlob(String parameterName, InputStream inputStream, long length) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setBlob(named(parameterName), inputStream, length);
     }
 
     @Override
     public void setNClob(String parameterName, Reader reader, long length) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setNClob(named(parameterName), reader, length);
     }
 
     @Override
     public void setSQLXML(String parameterName, SQLXML xmlObject) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setSQLXML(named(parameterName), xmlObject);
     }
 
     @Override
     public void setBlob(String parameterName, Blob x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setBlob(named(parameterName), x);
     }
 
     @Override
     public void setClob(String parameterName, Clob x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setClob(named(parameterName), x);
     }
 
     @Override
     public void setAsciiStream(String parameterName, InputStream x, long length) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setAsciiStream(named(parameterName), x, length);
     }
 
     @Override
     public void setBinaryStream(String parameterName, InputStream x, long length) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setBinaryStream(named(parameterName), x, length);
     }
 
     @Override
     public void setCharacterStream(String parameterName, Reader reader, long length) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setCharacterStream(named(parameterName), reader, length);
     }
 
     @Override
     public void setAsciiStream(String parameterName, InputStream x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setAsciiStream(named(parameterName), x);
     }
 
     @Override
     public void setBinaryStream(String parameterName, InputStream x) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setBinaryStream(named(parameterName), x);
     }
 
     @Override
     public void setCharacterStream(String parameterName, Reader reader) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setCharacterStream(named(parameterName), reader);
     }
 
     @Override
     public void setNCharacterStream(String parameterName, Reader value) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setNCharacterStream(named(parameterName), value);
     }
 
     @Override
     public void setClob(String parameterName, Reader reader) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setClob(named(parameterName), reader);
     }
 
     @Override
     public void setBlob(String parameterName, InputStream inputStream) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setBlob(named(parameterName), inputStream);
     }
 
     @Override
     public void setNClob(String parameterName, Reader reader) throws SQLException {
-        checkOpen();
-        throw namedUnsupported();
+        setNClob(named(parameterName), reader);
     }
 }

@@ -6,22 +6,23 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 ## SQL
 
 - **Not yet supported:**
-    - Tables: unlogged tables, `VIRTUAL` generated columns (`STORED` ones work since 0.10.0; without `STORED` you get `0A000`), `CREATE TABLE ... AS`, `CREATE TABLE (LIKE ...)`, partitioning,
-      `EXCLUDE` constraints, `NULLS NOT DISTINCT`, and `ALTER COLUMN ... ADD GENERATED` (identity works in `CREATE TABLE`).
+    - Tables: unlogged tables, `VIRTUAL` generated columns (`STORED` ones work since 0.10.0; without `STORED` you get `0A000`), `CREATE TABLE (LIKE ...)`, partitioning,
+      `EXCLUDE` constraints, and `NULLS NOT DISTINCT`. `CREATE TABLE ... AS` (0.10.0) does not take a query with a data change in `WITH`.
     - Your own types and operators: composite and range `CREATE TYPE`, `CREATE AGGREGATE`, `CREATE OPERATOR` (`CREATE TYPE ... AS ENUM` and `CREATE DOMAIN` are supported since 0.10.0; arrays of domains over arrays return `0A000`, and `NOT VALID` is not supported for domain `NOT NULL` constraints).
     - Types: `money`, `xml`, `inet`, ranges.
-    - Queries: `DISTINCT ON`, `ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP` (such as `percentile_cont`), `FETCH ... WITH TIES`, `TABLESAMPLE`, `ROWS FROM (...)`,
+    - Queries: `ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP` (such as `percentile_cont`), `FETCH ... WITH TIES`, `TABLESAMPLE`, `ROWS FROM (...)`,
       `EXCLUDE` in window frames, a window based on another window, and subqueries in `RETURNING`.
     - Statements: `COPY`, `LOCK TABLE`, `PREPARE`, `DECLARE CURSOR`, `LISTEN` / `NOTIFY`, `ANALYZE` (the planner does not need it).
     - `EXPLAIN` options other than `ANALYZE`, `COSTS`, `TIMING`, `SUMMARY` and `FORMAT TEXT` (no `BUFFERS`, `VERBOSE` or JSON output). `EXPLAIN ANALYZE` counts the time of triggers and foreign keys in the data-changing node, and does not
       show the join between the target and the `FROM` / `USING` source as a separate node.
-    - Functions: `currval`, `version`, `md5`, `sha256`, `stddev`, `variance`, `bit_and`, advisory locks, `json_value` and `json_table`, and `date + time`.
+    - Functions: `sha256`, `bit_and`, advisory locks, `json_value` and `json_table`. `currval` and `lastval` (0.10.0) need a session (a JDBC connection, or `Db::session()` in Rust), and
+      `currval` a constant name; after `ALTER SEQUENCE` or `TRUNCATE ... RESTART IDENTITY` they are undefined (`55000`) until the next `nextval`.
 - **No roles or privileges:** no `CREATE ROLE`, `GRANT` or row-level security. Access is controlled by the file, its password and the server password.
 - **No `pg_catalog`:** `pg_class` and similar tables do not exist; use `information_schema` or JDBC metadata.
-- **No `CREATE EXTENSION`:** vectors are built in, so leave `CREATE EXTENSION vector` out of migrations that run on Jadeite.
+- **No extensions:** vectors are built in, so `CREATE EXTENSION vector` does nothing (0.10.0; earlier versions reject it). Other extensions, except `plpgsql`, give `0A000`.
 - **Also not supported:**
     - In `WITH RECURSIVE`, a query that refers to one listed after it.
-    - `DEFERRABLE` on a `PRIMARY KEY` (foreign keys and `UNIQUE` can be deferred).
+    - Row locks on a table whose `PRIMARY KEY` is `DEFERRABLE` (0.10.0): `SELECT ... FOR UPDATE` locks the whole database there. Rows of such a table are also not stored in key order, so prefer an ordinary key.
     - Forms of `ALTER INDEX` other than `RENAME TO`.
     - A `LATERAL` subquery referring to an outer query beyond the tables to its left (clear `0A000`).
 - **Functions:** the regex operators `~`, `~*`, `!~`, `!~*`, the `regexp_*` functions, `substring(x FROM pattern)`,
@@ -29,7 +30,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   patterns like `(a*)*b` can be slow (results still match PostgreSQL).
   Without a year in a `to_date`/`to_timestamp`
   pattern PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008`. In SQL/JSON path, the `id` values from `.keyvalue()` number
-  the objects from 0, while PostgreSQL derives them from its internal storage layout. There is no `jsonb_set_lax`. Aggregate `ORDER BY` is not implemented for window functions (`0A000`).
+  the objects from 0, while PostgreSQL derives them from its internal storage layout. Aggregate `ORDER BY` is not implemented for window functions (`0A000`).
 - **User-defined functions** (0.9.0): `LANGUAGE sql` or `LANGUAGE plpgsql`. A function returning several columns works only in `FROM`, not in the select list. All its rows are collected in memory first.
   `RETURNS record` needs `OUT` parameters (no column definition list in the query), and a set-returning function of your own cannot be used in `INSERT ... VALUES`. Renaming or dropping a column of a table
   does not update the views that read it through a function returning rows of that table; recreate such views.
@@ -109,8 +110,10 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 
 ## JDBC
 
-- **Not yet supported:** named input parameters and `registerOutParameter(String, ...)` (`{call ...}`, `{? = call ...}`, `IN`/`OUT`/`INOUT` and `getXxx(String)` are supported since 0.9.0), scrollable and updatable result sets, and `{fn ...}` escapes.
-- **Liquibase:** no `createProcedure` and `createTrigger` changes; create procedures and triggers in `<sql splitStatements="false">`. `diff` is not tested,
+- **Not yet supported:** updatable result sets, `TYPE_SCROLL_SENSITIVE`, and `{fn ...}` escapes.
+- **Scrollable result sets** (0.10.0) keep all their rows in memory; use the default forward-only type for large results.
+- **Named parameters in `CallableStatement`** (0.10.0) work for `?` placeholders in procedure and function calls. If overloaded routines put the name in different places, you get `42725`; use the index or `name => ?`.
+- **Liquibase:** `createProcedure` works; `createTrigger` and `createFunction` exist only in the paid Liquibase, so create triggers in `<sql splitStatements="false">`. `diff` is not tested,
   and `generateChangelog` only in basic use.
 - **`Blob` and `Clob`** (0.6.0) are in-memory copies of the whole value, not a stream from the file; changes reach the database only through
   `setBlob` / `setClob`.

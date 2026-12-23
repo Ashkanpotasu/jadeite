@@ -38,6 +38,8 @@ class JadeiteStatement implements Statement {
     /** Zapytanie {@link JadeiteDatabaseMetaData} (flaga {@link Engine#CATALOG}). */
     boolean catalog;
     int queryTimeout;
+    /** Wyniki {@code TYPE_SCROLL_INSENSITIVE}. */
+    boolean scrollable;
     private boolean closeOnCompletion;
     private final List<String> batch = new ArrayList<>();
 
@@ -78,6 +80,9 @@ class JadeiteStatement implements Statement {
             generatedKeys = rs;
             updateCount = rs.rowCount();
             return false;
+        }
+        if (scrollable) {
+            rs.makeScrollable();
         }
         current = rs;
         return true;
@@ -516,7 +521,7 @@ class JadeiteStatement implements Statement {
     @Override
     public int getResultSetType() throws SQLException {
         checkOpen();
-        return ResultSet.TYPE_FORWARD_ONLY;
+        return scrollable ? ResultSet.TYPE_SCROLL_INSENSITIVE : ResultSet.TYPE_FORWARD_ONLY;
     }
 
     @Override

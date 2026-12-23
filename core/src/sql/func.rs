@@ -50,6 +50,10 @@ pub enum Scalar {
     /// `encode(bytea, format)`, `decode(tekst, format)`.
     Encode,
     Decode,
+    /// `md5(text)` albo `md5(bytea)`.
+    Md5,
+    /// `version()`: nazwa i wersja Jadeite (PostgreSQL nie udajemy).
+    Version,
     Chr,
     Ascii,
     OctetLength,
@@ -159,6 +163,8 @@ pub fn is_function(name: &str) -> bool {
             | "starts_with"
             | "encode"
             | "decode"
+            | "md5"
+            | "version"
             | "chr"
             | "ascii"
             | "octet_length"
@@ -490,6 +496,12 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             }
             call_with(S::Substring, out, TEXT, Collation::default(), d)
         }
+        ("md5", 1) => {
+            let a = args.remove(0);
+            let e = if a.1 == Ty::Is(DataType::Bytea) { a.0 } else { text(a)? };
+            call(S::Md5, vec![e], TEXT)
+        }
+        ("version", 0) => stable_call(S::Version, vec![], TEXT),
         ("position" | "strpos", 2) => {
             let (out, d) = fail.keep(combine_texts(args))??;
             let coll = fail.keep(d.resolve(name))?;
@@ -972,6 +984,11 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
     let f = |i: usize| v[i].as_f64().unwrap_or_default();
     Ok(match c.f {
         Scalar::Substring => Value::Text(substring(s(0), int(1), v.get(2).map(|_| int(2)))?),
+        Scalar::Md5 => Value::Text(super::md5::hex(match &v[0] {
+            Value::Bytea(b) => b,
+            v => v.as_str().unwrap_or_default().as_bytes(),
+        })),
+        Scalar::Version => Value::Text(concat!("Jadeite ", env!("CARGO_PKG_VERSION")).into()),
         Scalar::Position => Value::Integer(c.collation.position(s(0), s(1))?),
         Scalar::Btrim | Scalar::Ltrim | Scalar::Rtrim => {
             let chars: Vec<char> = if v.len() == 2 { s(1).chars().collect() } else { vec![' '] };

@@ -252,4 +252,15 @@ class LiquibaseTest {
         runFile(url, "liquibase/domains.xml", null, "update", Map.of());
         assertEquals(List.of("10"), column(url, "SELECT amount FROM invoice WHERE id = 1"));
     }
+
+    /** Procedury i wyzwalacze: {@code createProcedure} ma treść ze średnikami, których Liquibase nie może podzielić. */
+    @Test
+    void proceduresAndTriggers() throws Exception {
+        String url = "jdbc:jadeite:" + dir.resolve("routines.jdt");
+        runFile(url, "liquibase/routines.xml", null, "update", Map.of());
+        assertEquals(List.of("first"), column(url, "SELECT name FROM item"));
+        assertEquals(List.of("INSERT first"), column(url, "SELECT note FROM item_log"));
+        assertEquals(List.of("log_item"), column(url, "SELECT routine_name FROM information_schema.routines"));
+        assertEquals(List.of(), column(url, "SELECT trigger_name FROM information_schema.triggers"));
+    }
 }

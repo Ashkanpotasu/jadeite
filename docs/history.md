@@ -1320,3 +1320,17 @@ Format 26 i protokół 24 bez zmian.
 - **Pomiar `MERGE` (tabela 200 tys. wierszy w pamięci, najlepszy z 5):** źródło 1 wiersz 41,5 → 0,02 ms, 100 wierszy 40,7 → 0,12 ms, 10 tys. wierszy 49,2 → 10,8 ms.
 - **Pomiar zwykłych zapytań (6 naprzemiennych przebiegów, mediany, czas stara → nowa):** `EXISTS` −0,2%, JOIN po kluczu −0,1%, `row_number()` +0,6%, odczyt przez indeks +1,6%, odczyt po kluczu +3,4%, `UNION` +4,0%, `ORDER BY ... DESC LIMIT` +5,2%.
   Pierwsza wersja spowalniała `generate_series` o 27%, bo kod pomiaru rozbił pętlę po wierszach na dwie funkcje. Dlatego pomiar jest w osobnych funkcjach `measured` (`#[cold]`), a `advance` ma `#[inline(always)]` – nie zmieniać bez pomiaru.
+
+## 22g: drobne braki SQL i JDBC (23 grudnia 2026)
+
+Format 26 (jeszcze niewydany) i protokół 24 bez nowego numeru.
+
+- **Funkcje:** `stddev`/`variance` z odmianami, `md5`, `jsonb_set_lax`, `date + time`, `currval`, `lastval`, `version()`. `version()` daje `Jadeite 0.10.0`: nie udajemy PostgreSQL, więc narzędzie, które szuka tam numeru wersji PostgreSQL, go nie znajdzie.
+- **`DISTINCT ON`:** klucze grupy stają się początkiem sortowania, więc wystarczy zostawić pierwszy wiersz z każdej grupy i pamiętać tylko ostatni klucz.
+- **`CREATE TABLE AS`:** typy i sortowania kolumn z planu zapytania; wiersze policzone przed utworzeniem tabeli. Stary test `sees_transaction_and_schema_changes` zakładał, że ta instrukcja nie działa.
+- **`PRIMARY KEY DEFERRABLE`:** indeks jak UNIQUE DEFERRABLE ze znacznikiem „klucz główny” w opisie tabeli, bo zwykły klucz jest ułożeniem samej tabeli.
+- **`CREATE EXTENSION`:** `vector` i `plpgsql` są wbudowane, więc instrukcja nic nie robi; pozostałe → 0A000.
+- **JDBC:** nazwy parametrów (`CallArguments`) są czytane z katalogu dopiero przy pierwszym użyciu nazwy; warianty o tej samej liczbie argumentów, w których nazwa stoi w innym miejscu → 42725. Przewijany wynik wczytuje wszystkie wiersze do pamięci.
+- **Liquibase:** `createProcedure` działał od razu, brakowało tylko testu; `createTrigger` jest tylko w płatnej wersji.
+- **Testy:** `core/tests/small_features.rs`, `DISTINCT ON` w `differential.rs`, `CREATE TABLE AS` i klucz odkładany w `statements_are_atomic_at_every_check`, `DriverTest.namedCallParameters` i `scrollableResults`, `ServerTest`, `LiquibaseTest.proceduresAndTriggers`, sondy `misc.sql` i `tables.sql`.
+- **Pomiar zwykłych zapytań (5 naprzemiennych przebiegów, mediany, czas stara → nowa):** odczyt po kluczu +3,8%, przez indeks −5,4%, `ORDER BY ... DESC LIMIT` −4,8%, skan −7,1%, `generate_series` −1,8%, `DISTINCT` +3,0%, `GROUP BY` −3,1%, JOIN −0,7%, UPDATE +0,1% (w granicach szumu).

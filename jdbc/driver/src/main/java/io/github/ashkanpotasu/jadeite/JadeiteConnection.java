@@ -165,13 +165,18 @@ public final class JadeiteConnection implements Connection {
     @Override
     public Statement createStatement(int type, int concurrency) throws SQLException {
         checkResultSet(type, concurrency, ResultSet.HOLD_CURSORS_OVER_COMMIT);
-        return createStatement();
+        return scrolling(createStatement(), type);
     }
 
     @Override
     public Statement createStatement(int type, int concurrency, int holdability) throws SQLException {
         checkResultSet(type, concurrency, holdability);
-        return createStatement();
+        return scrolling(createStatement(), type);
+    }
+
+    private static <T extends Statement> T scrolling(T statement, int type) throws SQLException {
+        statement.unwrap(JadeiteStatement.class).scrollable = type != ResultSet.TYPE_FORWARD_ONLY;
+        return statement;
     }
 
     @Override
@@ -183,13 +188,13 @@ public final class JadeiteConnection implements Connection {
     @Override
     public PreparedStatement prepareStatement(String sql, int type, int concurrency) throws SQLException {
         checkResultSet(type, concurrency, ResultSet.HOLD_CURSORS_OVER_COMMIT);
-        return prepareStatement(sql);
+        return scrolling(prepareStatement(sql), type);
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql, int type, int concurrency, int holdability) throws SQLException {
         checkResultSet(type, concurrency, holdability);
-        return prepareStatement(sql);
+        return scrolling(prepareStatement(sql), type);
     }
 
     @Override
@@ -209,11 +214,11 @@ public final class JadeiteConnection implements Connection {
         return track(new JadeitePreparedStatement(this, sql, columnNames == null ? new String[0] : columnNames.clone()));
     }
 
-    /** Wyniki są tylko do przodu i tylko do odczytu; zostają ważne po commit (jak w sterowniku PostgreSQL). */
+    /** Wyniki są tylko do odczytu, a przewijane trzymają wszystkie wiersze w pamięci; zostają ważne po commit (jak w sterowniku PostgreSQL). */
     private void checkResultSet(int type, int concurrency, int holdability) throws SQLException {
         checkOpen();
-        if (type != ResultSet.TYPE_FORWARD_ONLY) {
-            throw unsupported("Scrollable result sets");
+        if (type != ResultSet.TYPE_FORWARD_ONLY && type != ResultSet.TYPE_SCROLL_INSENSITIVE) {
+            throw unsupported("TYPE_SCROLL_SENSITIVE");
         }
         if (concurrency != ResultSet.CONCUR_READ_ONLY) {
             throw unsupported("Updatable result sets");
@@ -233,13 +238,13 @@ public final class JadeiteConnection implements Connection {
     @Override
     public CallableStatement prepareCall(String sql, int type, int concurrency) throws SQLException {
         checkResultSet(type, concurrency, ResultSet.HOLD_CURSORS_OVER_COMMIT);
-        return prepareCall(sql);
+        return scrolling(prepareCall(sql), type);
     }
 
     @Override
     public CallableStatement prepareCall(String sql, int type, int concurrency, int holdability) throws SQLException {
         checkResultSet(type, concurrency, holdability);
-        return prepareCall(sql);
+        return scrolling(prepareCall(sql), type);
     }
 
     @Override

@@ -349,6 +349,9 @@ pub enum Statement {
     DropSchema { names: Vec<Name>, if_exists: bool, cascade: bool },
     AlterSchemaRename { name: Name, new_name: Name },
     SetSchema { kind: SchemaObjKind, name: ObjectName, args: Option<Vec<TypeName>>, if_exists: bool, schema: Name },
+    /// Rozszerzenie wbudowane (`vector`, `plpgsql`): instrukcja nic nie robi.
+    CreateExtension,
+    CreateTableAs(Box<CreateTableAs>),
     /// `COMMENT ON ... IS`: `None` (także pusty tekst) usuwa komentarz.
     Comment { on: CommentOn, text: Option<String> },
     CreateType { name: ObjectName, labels: Vec<String> },
@@ -499,11 +502,25 @@ pub struct CreateTable {
     pub on_commit: Option<OnCommit>,
     pub columns: Vec<ColumnSpec>,
     /// Nazwa ograniczenia (jeśli podano) i kolumny klucza.
-    pub primary_key: Option<(Option<Name>, Vec<Name>)>,
+    pub primary_key: Option<(Option<Name>, Vec<Name>, Deferral)>,
     pub unique: Vec<(Option<Name>, Vec<Name>, Deferral)>,
     /// Nazwa (jeśli podano), warunek i jego tekst.
     pub checks: Vec<(Option<Name>, Expr, String)>,
     pub foreign: Vec<(Option<Name>, References)>,
+}
+
+/// `CREATE TABLE ... AS zapytanie [WITH [NO] DATA]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTableAs {
+    pub name: ObjectName,
+    pub if_not_exists: bool,
+    pub temporary: bool,
+    pub on_commit: Option<OnCommit>,
+    /// Nazwy kolumn podane za nazwą tabeli (może ich być mniej niż kolumn wyniku).
+    pub columns: Vec<Name>,
+    /// Zawsze [`Statement::Select`].
+    pub query: Statement,
+    pub data: bool,
 }
 
 /// Klucz obcy tak, jak zapisano w SQL.
@@ -565,6 +582,9 @@ pub enum Alter {
     /// `SET EXPRESSION AS (...)` albo `None` = `DROP EXPRESSION` kolumny generowanej.
     Expression { column: Name, if_exists: bool, expr: Option<(Expr, String)> },
     DropIdentity { column: Name, if_exists: bool },
+    /// `ADD GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY [(opcje)]`; granice sekwencji zależą od typu kolumny, więc opcje są tu dla
+    /// smallint, integer i bigint (`Err` = komunikat, dlaczego nie pasują do tego typu).
+    AddIdentity { column: Name, identity: Identity, options: [Result<SequenceOptions, String>; 3] },
     /// `SET GENERATED ALWAYS | BY DEFAULT`, `SET INCREMENT BY n`, `RESTART [WITH n]` kolumny IDENTITY.
     Identity { column: Name, generated: Option<Identity>, increment: Option<i64>, restart: Option<Option<i64>> },
     RenameTable(Name),
@@ -927,6 +947,8 @@ pub struct Select {
     /// Wtedy z pozostałych pól używane są tylko `order`, `limit` i `offset`.
     pub set: Option<Box<SetOp>>,
     pub distinct: bool,
+    /// `DISTINCT ON (...)`; wtedy `distinct` też jest prawdą.
+    pub distinct_on: Vec<OrderItem>,
     pub items: Vec<SelectItem>,
     pub from: Option<From>,
     pub filter: Option<Expr>,

@@ -340,7 +340,7 @@ fn random_query(rng: &mut Rng) -> String {
     let c2 = if rng.below(2) == 0 { c } else { &COLS[rng.below(COLS.len())] };
     let (a, b) = (c.name, c2.name);
     let limit = 1 + rng.below(20);
-    match rng.below(30) {
+    match rng.below(32) {
         0 => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY id"),
         1 => format!("SELECT id FROM {{T}} WHERE {a} = {} AND {p} ORDER BY id", rng.pick(c.consts)),
         2 => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY {a}, id LIMIT {limit}"),
@@ -399,6 +399,8 @@ fn random_query(rng: &mut Rng) -> String {
         28 => format!("SELECT generate_series(0, id % 4) AS g, count(*), min(id), count({a}) FROM {{T}} WHERE {p} GROUP BY g ORDER BY 1"),
         29 => format!("SELECT x.id, row_number() OVER (ORDER BY x.id), generate_series(1, (y.id % 3)) FROM {{T}} x JOIN {{T}} y ON x.{a} = y.{b} AND y.id = x.id WHERE {px} ORDER BY 1, 3"),
         16 => format!("WITH w AS (SELECT * FROM {{T}} WHERE {p}) SELECT id FROM w WHERE {p2} ORDER BY id"),
+        30 => format!("SELECT DISTINCT ON ({a}) id, {a} FROM {{T}} WHERE {p} ORDER BY {a}{}, id LIMIT {limit}", rng.pick(&["", " DESC", " NULLS FIRST"])),
+        31 => format!("SELECT DISTINCT ON (y.id) y.id, x.id, x.{b} FROM {{T}} y JOIN {{T}} x ON x.{a} = y.{a} WHERE {px} ORDER BY y.id DESC, x.id"),
         _ => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY id"),
     }
 }

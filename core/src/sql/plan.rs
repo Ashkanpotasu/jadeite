@@ -57,6 +57,8 @@ pub struct SelectPlan {
     pub items: Vec<Bound>,
     pub item_derivations: Vec<Derivation>,
     pub distinct: bool,
+    /// `DISTINCT ON`: tyle pierwszych kluczy z `order` wyznacza grupę, z której zostaje pierwszy wiersz (0 = zwykły DISTINCT).
+    pub distinct_on: usize,
     pub distinct_collations: Vec<Collation>,
     pub order: Vec<SortKey>,
     /// BIGINT bez kolumn; wartość znana dopiero przy wykonaniu (parametr).
@@ -245,6 +247,7 @@ impl SelectPlan {
             items: (0..width).map(Bound::Column).collect(),
             item_derivations: Vec::new(),
             distinct: false,
+            distinct_on: 0,
             distinct_collations: Vec::new(),
             order: Vec::new(),
             limit: None,
@@ -381,7 +384,7 @@ impl SelectPlan {
         e.columns(&mut columns);
         let plain = self.from.is_some() && self.group.is_none() && self.windows.is_empty() && self.limit.is_none() && self.offset.is_none();
         // DISTINCT zostawia jedną z wartości równych w sortowaniu niedeterministycznym; warunek z zewnątrz mógłby zmienić którą
-        let plain = plain && (!self.distinct || self.distinct_collations.iter().all(Collation::is_deterministic));
+        let plain = plain && self.distinct_on == 0 && (!self.distinct || self.distinct_collations.iter().all(Collation::is_deterministic));
         let width = self.from.as_ref().map_or(0, |n| n.width);
         // wyniku funkcji zwracającej wiersze nie ma jeszcze w wierszu z FROM
         let early = |e: &Bound| self.expand.is_none() || {
@@ -1052,7 +1055,8 @@ impl Context<'_> {
         b.check_named_windows()?;
         let (mut items, item_derivations, columns, untyped) = bind_items_with_derivations(&b, &s.items, targets)?;
         let mut distinct_collations = Vec::new();
-        if s.distinct {
+        let first_only = !s.distinct_on.is_empty();
+        if s.distinct && !first_only {
             for (c, d) in columns.iter().zip(&item_derivations) {
                 c.data_type.require(false)?;
                 distinct_collations.push(d.resolve("SELECT DISTINCT")?);
@@ -1064,12 +1068,16 @@ impl Context<'_> {
         let order_b = Binder { same_srf: true, ..b };
         for o in &s.order {
             let (expr, collation) = listed_expr(&order_b, o, &items, &item_derivations, &columns, "ORDER BY")?;
-            if s.distinct && !items.contains(&expr) {
+            if s.distinct && !first_only && !items.contains(&expr) {
                 let msg = "for SELECT DISTINCT, ORDER BY expressions must appear in select list";
                 return Err(sql_err_at("42P10", msg, o.pos));
             }
             order.push(SortKey { expr, desc: o.desc, nulls_first: o.nulls_first, collation });
         }
+        let distinct_on = match first_only {
+            true => distinct_on(&order_b, s, &items, &item_derivations, &columns, &mut order)?,
+            false => 0,
+        };
         let mut keys = Vec::new();
         let mut key_collations = Vec::new();
         let keys_b = Binder { srfs: Ok(&srfs), same_srf: true, ..where_b };
@@ -1169,7 +1177,7 @@ impl Context<'_> {
         if let Some(x) = &mut expand {
             let mut place = vec![None; srfs.len()];
             let sorted = expand::used(order.iter().map(|o| &o.expr));
-            x.before_sort = !sorted.is_empty();
+            x.before_sort = !sorted.is_empty() || first_only;
             let chosen = expand::used(&items).into_iter().chain(sorted).collect();
             x.stages[expand::LAST] = expand::place(&srfs, chosen, width + windows.len(), &mut place);
             items.iter_mut().chain(order.iter_mut().map(|o| &mut o.expr)).for_each(|e| e.over_srfs(&place));
@@ -1192,6 +1200,7 @@ impl Context<'_> {
                 items,
                 item_derivations,
                 distinct: s.distinct,
+                distinct_on,
                 distinct_collations,
                 order,
                 limit,
@@ -1202,6 +1211,38 @@ impl Context<'_> {
             columns,
         ))
     }
+}
+
+/// `DISTINCT ON (wyrażenia)`: ORDER BY musi się od nich zaczynać (w dowolnej kolejności), a brakujące są dopisywane na jego końcu, jak w
+/// PostgreSQL. Dzięki temu wiersze jednej grupy stoją po sortowaniu obok siebie. Zwraca liczbę kluczy grupy na początku `order`.
+fn distinct_on(b: &Binder, s: &Select, items: &[Bound], derivs: &[Derivation], columns: &[ColumnInfo], order: &mut Vec<SortKey>) -> Result<usize> {
+    let mut wanted: Vec<(SortKey, usize)> = Vec::new();
+    for o in &s.distinct_on {
+        let (expr, collation) = listed_expr(b, o, items, derivs, columns, "DISTINCT ON")?;
+        if !wanted.iter().any(|(k, _)| k.expr == expr) {
+            wanted.push((SortKey { expr, desc: false, nulls_first: false, collation }, o.pos));
+        }
+    }
+    let is_wanted = |k: &SortKey| wanted.iter().any(|(w, _)| w.expr == k.expr);
+    let mut seen: Vec<Bound> = Vec::new();
+    order.retain(|k| {
+        let repeated = seen.contains(&k.expr);
+        seen.push(k.expr.clone());
+        !repeated
+    });
+    let n = order.iter().take_while(|k| is_wanted(k)).count();
+    if n < order.len() && n < wanted.len() {
+        let missing = wanted.iter().find(|(w, _)| !order[..n].iter().any(|k| k.expr == w.expr));
+        let msg = "SELECT DISTINCT ON expressions must match initial ORDER BY expressions";
+        return Err(sql_err_at("42P10", msg, missing.map_or(0, |m| m.1)));
+    }
+    let count = wanted.len();
+    for (key, _) in wanted {
+        if !order.iter().any(|k| k.expr == key.expr) {
+            order.push(key);
+        }
+    }
+    Ok(count)
 }
 
 /// Dla każdej funkcji zwracającej wiersze użytej w wyrażeniu (także w argumentach innej): czy jej argumenty mają agregat i okno.
@@ -1222,7 +1263,7 @@ fn listed_expr(
     what: &str,
 ) -> Result<(Bound, Collation)> {
     let (e, ty, d) = listed_typed(b, o, items, derivs, columns, what)?;
-    ty.require(what == "ORDER BY").map_err(|e| e.or_at(o.pos))?;
+    ty.require(what != "GROUP BY").map_err(|e| e.or_at(o.pos))?;
     let coll = d.resolve(what).map_err(|e| e.or_at(o.pos))?;
     Ok((e, coll))
 }
@@ -1249,7 +1290,7 @@ fn listed_typed(
         }
         Expr::Column { schema: None, table: None, name }
             if columns.iter().any(|c| c.name == name.text)
-                && (what == "ORDER BY" || !b.has_column(&name.text)) =>
+                && (what != "GROUP BY" || !b.has_column(&name.text)) =>
         {
             let mut hits = columns.iter().enumerate().filter(|(_, c)| c.name == name.text);
             let (idx, column) = hits.next().expect("checked above");

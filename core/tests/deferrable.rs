@@ -248,8 +248,6 @@ fn syntax_and_limits() {
         db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     for (sql, code, text) in [
-        ("CREATE TABLE b (x INT PRIMARY KEY DEFERRABLE)", "0A000", "DEFERRABLE primary key"),
-        ("CREATE TABLE b (x INT, PRIMARY KEY (x) INITIALLY DEFERRED)", "0A000", "DEFERRABLE primary key"),
         ("CREATE TABLE b (x INT, CHECK (x > 0) DEFERRABLE)", "0A000", "CHECK constraints cannot be marked DEFERRABLE"),
         ("CREATE TABLE b (x INT CHECK (x > 0) DEFERRABLE)", "42601", "misplaced DEFERRABLE clause"),
         ("CREATE TABLE b (x INT NOT NULL NOT DEFERRABLE)", "42601", "misplaced NOT DEFERRABLE clause"),

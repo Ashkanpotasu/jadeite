@@ -45,7 +45,7 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * Wynik zapytania: tylko do przodu, tylko do odczytu. Wiersze przychodzą porcjami z biblioteki natywnej
+ * Wynik zapytania, tylko do odczytu i zwykle tylko do przodu (przewijany: {@link #makeScrollable()}). Wiersze przychodzą porcjami z biblioteki natywnej
  * (strumieniowo – duży wynik nie musi zmieścić się w pamięci); niezamknięty wynik trzyma snapshot bazy,
  * więc zgubiony bez {@code close()} zamyka {@link Cleaner}.
  */
@@ -64,6 +64,8 @@ final class JadeiteResultSet implements ResultSet {
     private Object[] row;
     private long rowNumber; // numer bieżącego wiersza od 1; 0 przed pierwszym
     private boolean afterLast;
+    private boolean scrollable;
+    private int direction = FETCH_FORWARD;
     private boolean closed;
     private boolean wasNull;
     private SQLWarning warnings;
@@ -185,6 +187,33 @@ final class JadeiteResultSet implements ResultSet {
         index = -1;
     }
 
+    /** Zamienia świeży wynik w przewijany: wszystkie wiersze (najwyżej {@code maxRows}) trafiają do pamięci, jak w pgjdbc. */
+    void makeScrollable() throws SQLException {
+        List<Object[]> all = new ArrayList<>(rows);
+        try {
+            while (cursor != 0 && (maxRows == 0 || all.size() < maxRows)) {
+                readBatch(engine.fetch(cursor, fetch));
+                all.addAll(rows);
+            }
+        } catch (SQLException e) {
+            closeQuietly();
+            throw e;
+        }
+        closeCursor();
+        rows.clear();
+        rows.addAll(maxRows > 0 && all.size() > maxRows ? all.subList(0, maxRows) : all);
+        index = -1;
+        scrollable = true;
+    }
+
+    private void closeCursor() {
+        if (cursor != 0) {
+            cleanable.clean();
+            cursor = 0;
+            cleanable = null;
+        }
+    }
+
     /** Liczba wierszy po {@link #loadAll()}. */
     int rowCount() {
         return rows.size();
@@ -209,6 +238,9 @@ final class JadeiteResultSet implements ResultSet {
     @Override
     public boolean next() throws SQLException {
         checkOpen();
+        if (scrollable) {
+            return moveTo(position() + 1);
+        }
         if (afterLast) {
             return false;
         }
@@ -233,12 +265,28 @@ final class JadeiteResultSet implements ResultSet {
         afterLast = true;
         row = null;
         rows.clear();
-        if (cursor != 0) {
-            cleanable.clean();
-            cursor = 0;
-            cleanable = null;
-        }
+        closeCursor();
         return false;
+    }
+
+    /** Miejsce w wyniku przewijanym: 0 = przed pierwszym wierszem, liczba wierszy + 1 = za ostatnim. */
+    private long position() {
+        return afterLast ? rows.size() + 1L : rowNumber;
+    }
+
+    private boolean moveTo(long position) {
+        long at = Math.max(0, Math.min(position, rows.size() + 1L));
+        afterLast = at > rows.size();
+        row = at == 0 || afterLast ? null : rows.get((int) at - 1);
+        rowNumber = Math.min(at, rows.size());
+        return row != null;
+    }
+
+    private void checkScrollable() throws SQLException {
+        checkOpen();
+        if (!scrollable) {
+            throw new SQLException("Operation requires a scrollable ResultSet, but this ResultSet is FORWARD_ONLY.", "24000");
+        }
     }
 
     @Override
@@ -284,7 +332,11 @@ final class JadeiteResultSet implements ResultSet {
 
     @Override
     public boolean isLast() throws SQLException {
-        throw JadeiteConnection.unsupported("ResultSet.isLast");
+        checkOpen();
+        if (!scrollable) {
+            throw JadeiteConnection.unsupported("ResultSet.isLast of a FORWARD_ONLY result");
+        }
+        return row != null && rowNumber == rows.size();
     }
 
     @Override
@@ -295,41 +347,44 @@ final class JadeiteResultSet implements ResultSet {
 
     @Override
     public void beforeFirst() throws SQLException {
-        throw forwardOnly();
+        checkScrollable();
+        moveTo(0);
     }
 
     @Override
     public void afterLast() throws SQLException {
-        throw forwardOnly();
+        checkScrollable();
+        moveTo(rows.size() + 1L);
     }
 
     @Override
     public boolean first() throws SQLException {
-        throw forwardOnly();
+        checkScrollable();
+        return moveTo(1);
     }
 
     @Override
     public boolean last() throws SQLException {
-        throw forwardOnly();
+        checkScrollable();
+        return moveTo(rows.size());
     }
 
     @Override
     public boolean absolute(int row) throws SQLException {
-        throw forwardOnly();
+        checkScrollable();
+        return moveTo(row < 0 ? rows.size() + 1L + row : row);
     }
 
     @Override
     public boolean relative(int rows) throws SQLException {
-        throw forwardOnly();
+        checkScrollable();
+        return moveTo(position() + rows);
     }
 
     @Override
     public boolean previous() throws SQLException {
-        throw forwardOnly();
-    }
-
-    private static SQLException forwardOnly() {
-        return new SQLException("Operation requires a scrollable ResultSet, but this ResultSet is FORWARD_ONLY.", "24000");
+        checkScrollable();
+        return moveTo(position() - 1);
     }
 
     // ---- kolumny ----
@@ -960,15 +1015,18 @@ final class JadeiteResultSet implements ResultSet {
     @Override
     public void setFetchDirection(int direction) throws SQLException {
         checkOpen();
-        if (direction != FETCH_FORWARD) {
-            throw JadeiteConnection.unsupported("Fetch directions other than FETCH_FORWARD");
+        if (direction != FETCH_FORWARD && (direction == FETCH_REVERSE || direction == FETCH_UNKNOWN)) {
+            checkScrollable();
+        } else if (direction != FETCH_FORWARD) {
+            throw new SQLException("invalid fetch direction " + direction, "HY106");
         }
+        this.direction = direction; // tylko podpowiedź: wszystkie wiersze są już w pamięci
     }
 
     @Override
     public int getFetchDirection() throws SQLException {
         checkOpen();
-        return FETCH_FORWARD;
+        return direction;
     }
 
     @Override
@@ -988,7 +1046,7 @@ final class JadeiteResultSet implements ResultSet {
     @Override
     public int getType() throws SQLException {
         checkOpen();
-        return TYPE_FORWARD_ONLY;
+        return scrollable ? TYPE_SCROLL_INSENSITIVE : TYPE_FORWARD_ONLY;
     }
 
     @Override
