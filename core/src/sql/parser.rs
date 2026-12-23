@@ -148,20 +148,7 @@ pub enum ChangeKind {
         /// Brak funkcji użytkownika i podzapytań – można liczyć przez lekkie `ParamsOnly` bez tworzenia `Cx`.
         pure: bool,
     },
-    Insert {
-        table: Arc<Table>,
-        generated: super::exec::Generated,
-        targets: Vec<usize>,
-        rows: Vec<Vec<Bound>>,
-        checks: Vec<Bound>,
-        checks_domains: Vec<(usize, bool, Vec<super::domain::BoundDomainLevel>, Vec<super::domain::BoundDomainLevel>)>,
-        checks_call: bool,
-        /// Brak funkcji użytkownika i podzapytań – można liczyć przez lekkie `ParamsOnly`.
-        pure: bool,
-        /// Pojedynczy wiersz z parametrami dokładnie na pozycjach kolumn `0..n` (opcjonalny limit `VARCHAR(max)`):
-        /// można użyć `&env.params[..n]` bez kopiowania wartości ani napisów.
-        direct_row: Option<Vec<Option<u32>>>,
-    },
+    Insert(super::exec::InsertPlan),
 }
 
 /// Plan z podzapytaniem lub WITH przechowuje jego wynik, `now()` jest w planie stałą, a tabele systemowe

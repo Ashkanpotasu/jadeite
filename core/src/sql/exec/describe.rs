@@ -340,7 +340,7 @@ fn change<P: PageRead>(
     let session = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let plain = env.binder(&session);
     let target = Target::new(relation, &plain, op)?;
-    let from = from.map(|f| from_side(env, &session, f, visible(table))).transpose()?;
+    let mut from = from.map(|f| from_side(env, &session, f, visible(table))).transpose()?;
     let (tables, merged) = match &from {
         Some(f) => combined(&target, visible(table), f, target.shape().columns.len()),
         None => (scope(visible(table), target.shape()).to_vec(), Vec::new()),
@@ -351,12 +351,20 @@ fn change<P: PageRead>(
     let user = filter.map(|f| b.boolean(f, "WHERE")).transpose()?;
     let columns = bind_items(&b, returning, &[])?.1;
     if noting(env) {
-        let (filter, rest) = if from.is_some() { split_where(&target, user, width) } else { target.filters(user) };
+        let (filter, rest) = if let Some(f) = &mut from {
+            let (filter, rest, own) = split_where(&target, user, width);
+            f.restrict(own);
+            (filter, rest)
+        } else {
+            target.filters(user)
+        };
         drop(session);
         let verb = if op == view::Op::Delete { "Delete" } else { "Update" };
         let source = from.as_ref().map(|f| &*f.plan);
         let exprs = rest.iter().chain(set.iter().map(|s| &s.1)).collect();
-        target.note(&env.cx(Source::Borrowed(p)), Noted { verb, reads: true, filter: filter.as_ref(), source, exprs, ..Noted::default() })?;
+        let cx = env.cx(Source::Borrowed(p));
+        let key = joined_index(&target, &cx, filter.as_ref(), rest.as_ref(), from.as_ref())?;
+        target.note(&cx, Noted { verb, reads: true, filter: filter.as_ref(), key, source, exprs, ..Noted::default() })?;
     }
     Ok(columns)
 }
@@ -405,8 +413,8 @@ fn merge<P: PageRead>(p: &mut P, env: Env, m: &Merge) -> Result<Vec<ColumnInfo>>
         drop(session);
         let cx = env.cx(Source::Borrowed(p));
         let by_source = m.clauses.iter().any(|c| c.kind == MergeWhen::NotMatchedBySource);
-        let equalities = if by_source || target.instead().is_some() { Vec::new() } else { merge_equalities(&on, target.extended_width()) };
-        let key = merge_key(&cx, &target.table, &equalities, &from.plan)?;
+        let equalities = if by_source || target.instead().is_some() { Vec::new() } else { pair_equalities(&on, target.extended_width()) };
+        let key = pair_index(&cx, &target.table, &equalities, filter.as_ref(), &from.plan)?;
         let exprs = rest.iter().chain([&on]).chain(&exprs).collect();
         target.note(&cx, Noted { verb: "Merge", reads: true, filter: filter.as_ref(), key, source: Some(&from.plan), exprs, ..Noted::default() })?;
     }

@@ -282,6 +282,12 @@ impl Node {
         add(&mut self.filter, e);
     }
 
+    /// Dokłada kolejne warunki do gotowego węzła (`UPDATE ... FROM`: to, co mówi tylko o źródłach).
+    pub fn restrict(&mut self, parts: Vec<Bound>) {
+        parts.into_iter().for_each(|e| self.add_filter(e));
+        self.find_keys();
+    }
+
     /// Wybiera równości, po których można szukać pasujących wierszy.
     pub fn find_keys(&mut self) {
         let NodeKind::Join(j) = &mut self.kind else { return };

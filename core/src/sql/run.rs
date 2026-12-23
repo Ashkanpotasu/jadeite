@@ -5,7 +5,6 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Bound::Unbounded;
 use std::sync::Arc;
 
 use super::access::{self, Access, Choice, Cursor, Estimates, Wanted, choose_access, conjuncts, equality_access};
@@ -264,16 +263,14 @@ impl<'a> Cx<'a> {
     }
 
     /// Wiersze tabeli dla kilku kluczy naraz (`parts` = warunki równości dla jednego klucza), rosnąco po kluczu wiersza i bez powtórzeń.
-    /// `None`, gdy nie ma czym szukać albo gdy taniej wychodzi przeczytać całą tabelę. Numer = użyty indeks, bez numeru – klucz główny.
-    pub fn matching_keys(&self, t: &Table, keys: &[Vec<Bound>], filter: Option<&Bound>) -> Result<Option<(Option<usize>, Vec<KeyedRow>)>> {
+    /// `None`, gdy nie ma czym szukać albo gdy trzeba by przeczytać więcej niż `budget` wierszy. Numer = użyty indeks, bez numeru – klucz główny.
+    pub fn matching_keys(&self, t: &Table, keys: &[Vec<Bound>], filter: Option<&Bound>, budget: f64) -> Result<Option<(Option<usize>, Vec<KeyedRow>)>> {
         let refs = |k: usize| keys[k].iter().collect::<Vec<_>>();
         if keys.is_empty() {
             return Ok(Some((None, Vec::new())));
         }
-        let (via, budget) = {
+        let via = {
             let mut source = self.source.borrow_mut();
-            let all = access::estimate(t, &Access::Range(Unbounded, Unbounded), &self.estimates, &mut *source)?;
-            let budget = all / access::LOOKUP_COST;
             if keys.len() as f64 >= budget {
                 return Ok(None);
             }
@@ -288,7 +285,7 @@ impl<'a> Cx<'a> {
             if rows * step as f64 >= budget {
                 return Ok(None);
             }
-            (via, budget)
+            via
         };
         let mut out = BTreeMap::new();
         let mut read = 0.0;
@@ -394,9 +391,11 @@ impl<'a> Cx<'a> {
         if self.traced { explain::all(id, f, |rows| rows.as_ref().map(Vec::len)) } else { f() }
     }
 
-    /// Szacowana liczba wierszy tabeli.
-    pub fn rows_in(&self, t: &Table) -> Result<f64> {
-        access::estimate(t, &Access::Range(Unbounded, Unbounded), &self.estimates, &mut *self.source.borrow_mut())
+    /// Ile wierszy wolno przeczytać po kluczach, żeby było to tańsze niż zwykły odczyt tabeli z warunkiem `filter`.
+    pub fn key_budget(&self, t: &Table, filter: Option<&Bound>) -> Result<f64> {
+        let access = self.choose(t, filter, Wanted::default())?.access;
+        let rows = access::estimate(t, &access, &self.estimates, &mut *self.source.borrow_mut())?;
+        Ok(if matches!(access, Access::Index { .. } | Access::Gin { .. }) { rows } else { rows / access::LOOKUP_COST })
     }
 
     /// Węzeł `n` będzie czytany od początku.
@@ -497,7 +496,7 @@ pub fn too_many_rows() -> Error {
 
 /// Skrót wartości: równe wartości (także różnych typów, np. 1 i 1.0) mają ten sam skrót.
 /// W drugą stronę nie musi to być prawdą, więc trafienia trzeba jeszcze porównać.
-fn bucket<'v>(values: impl IntoIterator<Item = &'v Value>, collations: &'v [Collation]) -> Vec<u8> {
+pub(super) fn bucket<'v>(values: impl IntoIterator<Item = &'v Value>, collations: &'v [Collation]) -> Vec<u8> {
     let mut out = Vec::new();
     for (v, coll) in with_collations(values, collations) {
         match (v.as_f64(), v.as_moment()) {

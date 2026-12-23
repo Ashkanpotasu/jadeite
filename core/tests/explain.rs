@@ -57,6 +57,14 @@ fn changes_are_described_without_running() {
             &["Update on item", "  ->  Index Scan using item_pkey on item  (rows=1)", "  ->  Seq Scan on cat  (rows=20)"],
         ),
         (
+            "UPDATE item SET note = c.name FROM cat c WHERE c.id = item.id",
+            &["Update on item", "  ->  Index Scan using item_pkey on item", "  ->  Seq Scan on cat  (rows=20)"],
+        ),
+        (
+            "DELETE FROM cat USING item i WHERE i.cat_id = cat.id AND i.id = 5",
+            &["Delete on cat", "  ->  Index Scan using cat_pkey on cat", "  ->  Index Scan using item_pkey on item  (rows=1)"],
+        ),
+        (
             "UPDATE item SET price = (SELECT max(id) FROM cat) WHERE id = 1",
             &["Update on item", "  ->  Index Scan using item_pkey on item  (rows=1)", "  ->  SubPlan (scalar, once)", "        ->  Aggregate", "              ->  Seq Scan on cat  (rows=20)"],
         ),

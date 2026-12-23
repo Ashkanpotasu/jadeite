@@ -806,3 +806,29 @@ Silnik (`examples/bench.rs`, 5 przebiegów na przemian, zmiana liczby operacji/s
 Pozostałe operacje różnią się najwyżej o 4%, w obie strony (dwie wypadły lepiej o 5–7%). Przynajmniej jeden przebieg nowej wersji zakłóciło coś w tle (najgorsze wyniki bywały o połowę niższe), więc spadki mogą być trochę zawyżone.
 
 JOIN + GROUP BY w poprzedniej kompilacji raz trwał 513, a raz 640 ms, zależnie od procesu Javy; w obecnej stale 510–519 ms. Przyczyny nie znaleziono: przez API Rusta obie wersje są równe (52 ms), więc to raczej ułożenie kodu w pamięci niż plan zapytania.
+
+## 23a: `UPDATE ... FROM`, `INSERT` z `IDENTITY` i LTO (23 grudnia 2026, macOS arm64)
+
+Osobny program przez API Rusta (baza w pamięci, 200 tys. wierszy, 0.9.0 i bieżący kod na przemian, 5 przebiegów, mediana). Zmiana liczby operacji/s wobec 0.9.0:
+
+| Operacja | 0.9.0 | zmiana |
+|---|---|---|
+| INSERT z `IDENTITY` i `UNIQUE` | 1 026 000/s | **+66,8%** (przed 23a −5,5%) |
+| to samo z `RETURNING id` | 877 000/s | **+64,8%** |
+| `UPDATE t SET ... FROM src WHERE t.id = src.k`, 2 tys. z 200 tys. wierszy | ok. 8 s na instrukcję | **ok. 2 ms** |
+| SELECT po kluczu, po UNIQUE, zakres z JOIN-em, UPDATE po kluczu | – | od −2,9% do +0,1% |
+| INSERT z samymi parametrami | 5 879 000/s | −3,3% |
+
+Ustawienia kompilatora, ten sam kod (bez zmian w `INSERT`), wobec 0.9.0:
+
+| Operacja | bez ustawień | `codegen-units = 1` | thin LTO | fat LTO + `codegen-units = 1` |
+|---|---|---|---|---|
+| SELECT po kluczu | −2,5% | −2,7% | −2,9% | −0,3% |
+| SELECT po UNIQUE | −1,6% | −1,7% | −1,6% | +1,5% |
+| zakres 20 wierszy z JOIN-em | +0,8% | +2,9% | +2,1% | +4,1% |
+| INSERT z samymi parametrami | −6,2% | −4,6% | −3,1% | −2,9% |
+| GROUP BY | +1,2% | +0,8% | +1,5% | +5,3% |
+| JOIN + GROUP BY | +6,5% | +6,4% | +5,8% | +9,1% |
+| odczyt wszystkich wierszy | −4,7% | +1,3% | −3,3% | +6,1% |
+
+Fat LTO wydłuża budowanie jednego programu z ok. 30 do 66 s, więc miałoby sens tylko dla bibliotek budowanych do wydania, nie dla testów.

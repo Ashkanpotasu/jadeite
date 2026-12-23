@@ -8,6 +8,17 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [0.11.0] – unreleased
 
+### Changed
+
+- **Faster `UPDATE ... FROM` and `DELETE ... USING`:** matching rows are found by value instead of comparing every target row with every source row, and through the primary key or an index when the source is small.
+  Updating a table of 200,000 rows from 2,000 rows takes about 2 ms instead of 8 seconds. Conditions on the source alone now narrow its query and can use its indexes. `EXPLAIN` shows the key that is used.
+- **Faster `INSERT`** into tables with `IDENTITY`, sequences or other defaults, and with `RETURNING` (so also with JDBC generated keys): about 65% more rows per second within one transaction.
+
+### Fixed
+
+- `MERGE` did not match equal values of different types, such as an `int` key and a `numeric` source column (`ON t.id = s.n`), and treated such rows as not matched. Present since 0.6.0.
+- `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` can now be cancelled, and stopped by `setQueryTimeout`, while they compare rows.
+
 ## [0.10.0] – 2026-12-23
 
 **Upgrading from 0.9.0:** open the database with 0.10.0; no conversion is needed. Format 25 and older files remain readable, and creating or altering schema objects upgrades the file to format 26 (0.9.0 cannot open format 26, so make a backup first). In server mode, upgrade the server and the clients together (wire protocol is now 24).

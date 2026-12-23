@@ -1433,3 +1433,13 @@ także tabeli, którą instrukcja właśnie zmienia, więc `drop_owned_sequence`
 po 5 razy, różnice w granicach szumu).
 
 **Znane drobiazgi, świadomie zostawione:** `prepareCall` nie przyjmuje kilku instrukcji w jednym tekście, hasło podane w `--password` widać na liście procesów, `LocalDateTime` w tablicy `timestamptz` jest brane jako UTC, a generator jOOQ bierze jeden z dwóch warunków CHECK o tej samej nazwie w różnych tabelach.
+
+## 23a: szybsze `UPDATE ... FROM`, `DELETE ... USING` i `INSERT` (23 grudnia 2026)
+
+- **Łączenie po wartości.** Cztery kopie podwójnej pętli (`update` i `delete`, z wyzwalaczami i bez) zastąpiło jedno `exec::Pairs`, z którego korzysta też `MERGE`. Wiersze źródła trafiają do tablicy skrótów według wartości z równości, a gdy źródło jest małe, wiersze celu są szukane po kluczu
+  (`Target::paired`). Warunek dotyczący tylko źródła idzie do jego zapytania: może użyć indeksu, a `FROM a, b WHERE a.x = b.x` nie liczy już wszystkich par.
+- **Błąd w `MERGE` od 0.6.0**, znaleziony pierwszym testem: `ON t.id = s.n` przy `int` i `numeric` nie łączyło równych liczb, bo tablica skrótów używała zapisu klucza, a ten zależy od typu. Teraz używa `bucket`, jak JOIN.
+- **Przerywanie.** Pętla po parach nie wołała `interrupt::check()`, więc `cancel` i limit czasu nie działały w jej trakcie.
+- **Plan `INSERT` z pamięci** obejmuje pominięte kolumny z `DEFAULT` i `IDENTITY`, słowo `DEFAULT` i `RETURNING`. Wcześniej taki `INSERT` był wiązany od nowa za każdym razem, a to najczęstszy zapis z Hibernate. `now()` w `DEFAULT`, funkcja użytkownika i wyzwalacz idą nadal zwykłą drogą.
+- **5% z 0.10.0:** strata jest rozłożona na dziesiątki miejsc po ułamku procenta (profile 0.9.0 i bieżący obok siebie), więc nie ma czego poprawić w jednym miejscu. Zmierzone LTO odzyskuje większość (`docs/benchmarks.md`); decyzja należy do właściciela.
+- Testy: `join_changes.rs` (losowe łączenia wobec `NOT (a <> b)`, które wymusza sprawdzenie każdej pary; wszystkie pary typów liczb, tekstów i dat), `insert_plans.rs` (ten sam ciąg instrukcji w bazie, która nie może użyć planu z pamięci; zmiany schematu między rundami).

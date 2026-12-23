@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (23 grudnia 2026): 0.10.0 gotowe (kroki `22a`–`22j` i audyt), tag `v0.10.0` wypchnięty, właściciel klika „Publish” po zielonym zadaniu `release`. Wersje w repozytorium podbite do `0.11.0-SNAPSHOT` (Java) i `0.11.0` (crate-y),
-format 26, protokół 24. Następne: uzgodnić z właścicielem plan 0.11.0 i wpisać go niżej.
+format 26, protokół 24. Krok `23a` zrobiony. Następne: `23b` (plan 0.11.0 niżej).
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -163,7 +163,24 @@ Pierwszy krok podbija wersje w repozytorium na `0.10.0-SNAPSHOT` (pom-y) i `0.10
 9. ✅ **22i** Fuzzing tekstu SQL i PL/pgSQL, plików (WAL, nagłówek, archiwum) oraz deterministyczne testy współbieżności i awarii; poprawione znalezione błędy (23 grudnia 2026).
 10. ✅ **22j** Audyt zmian 0.10.0, próba przejścia z 0.9.0, aktualizacja zależności, odzyskana szybkość prostych instrukcji i dokumenty do wydania (23 grudnia 2026).
 
-Poza planem: dialekt MariaDB, Java 8/11, kilku piszących naraz.
+### Plan 0.11.0 (decyzja właściciela, 23 grudnia 2026): brakujące funkcje PostgreSQL i szybkość
+
+**Kierunek (właściciel, 23 grudnia 2026):** docelowo Jadeite ma mieć wszystkie funkcje PostgreSQL, których może użyć aplikacja; braki z `site/docs/limitations.md` zamykamy wersja po wersji. Zasada „kopiujemy zachowanie, nie wnętrze” zostaje.
+
+1. ✅ **23a** Szybkość: `UPDATE ... FROM` i `DELETE ... USING` łączą się po wartości, zapamiętany plan `INSERT` z `DEFAULT`, `IDENTITY` i `RETURNING` (23 grudnia 2026).
+2. **23b** Brakujące funkcje: liczby (`gcd`, `lcm`, `div`, `factorial`, `scale`, `to_hex`, `to_number`, `random(min, max)`, `bit_and`..., `corr`...), tekst (`translate`, `quote_ident`, `quote_literal`, `sha256`, `^@`...), daty (`make_date`, `make_timestamp`, `date_bin`, `clock_timestamp`, `isfinite`, `OVERLAPS`), inne (`pg_typeof`, `num_nulls`, `any_value`, `pg_sleep`, blokady doradcze).
+3. **23c** Raporty: `GROUPING SETS`/`ROLLUP`/`CUBE`, `WITHIN GROUP` (`percentile_cont`...), `FETCH ... WITH TIES`, `EXCLUDE` i dziedziczenie okien.
+4. **23d** Zmiany danych i tabele: `RETURNING old.*/new.*`, `UPDATE ... SET (a, b) = (SELECT ...)`, `CREATE TABLE (LIKE ...)`, `NULLS NOT DISTINCT` (zmiana formatu), `BETWEEN SYMMETRIC`, `TABLE nazwa`, `0x1F`.
+5. **23e** Wiersz jako wartość (rekord) w zapytaniach i funkcjach, na razie bez zapisu w kolumnach: `SELECT (a, b)`, `row_to_json`, `RETURN (1, 2)`, funkcje z kilkoma kolumnami w liście SELECT, `ROWS FROM`.
+6. **23f** JSON ze standardu SQL: `IS JSON`, `json_value`, `json_query`, `json_exists`, `json_table`.
+7. **23g** `COPY` i wczytywanie plików `pg_dump`.
+8. **23h** Drobne błędy JDBC i serwera z audytu 0.10.0: `prepareCall` z kilkoma instrukcjami, `--password` widoczne na liście procesów, `LocalDateTime` w tablicach `timestamptz`, generator jOOQ przy dwóch `CHECK` o tej samej nazwie, `endImplicit` zasłaniający pierwotny wyjątek.
+9. **23i** Kilku piszących naraz: najpierw dokument z wariantami i pomiarem, kiedy to w ogóle pomaga (jak `docs/row-locks.md`), potem decyzja właściciela. Kod dopiero po niej, może w osobnej wersji.
+10. **23j** Audyt, próba przejścia z 0.10.0, zależności i dokumenty do wydania.
+
+Następne wersje (kolejność do ustalenia): zakresy (`range`) i `EXCLUDE`, typy złożone w kolumnach, `CREATE AGGREGATE`/`OPERATOR`, partycje, role i `GRANT` z RLS, `LISTEN`/`NOTIFY`, `inet`/`xml`/`money`/`timetz`, kolumny `VIRTUAL`, własne konfiguracje pełnego tekstu, część `pg_catalog`.
+
+Poza planem: dialekt MariaDB, Java 8/11.
 
 Java 8 i 11 bez decyzji: odłożone, aż ktoś o nie poprosi (koszty w [`docs/older-java.md`](docs/older-java.md)).
 
@@ -210,6 +227,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/panic_tests.rs` | Panika w środku instrukcji: transakcja musi zostać przerwana (audyt 0.10.0) |
 | `tests/schema_changes.rs` | Losowe zmiany schematu na powiązanych obiektach (audyt 0.10.0); **nowy rodzaj obiektu albo zależności dopisz też tutaj**. `JADEITE_DDL_ROUNDS`/`SEED`/`LOG` |
 | `tests/logic.rs` | Prawa logiki SQL na losowych zapytaniach (audyt 0.10.0). `JADEITE_LOGIC_ROUNDS`/`SEED` |
+| `tests/join_changes.rs`, `tests/insert_plans.rs` | Szybkie drogi z 23a wobec wolnych: łączenie po wartości i sprawdzanie każdej pary, plan `INSERT` z pamięci i zwykłe wykonanie |
 | `tests/audit.rs`, Java `AuditTest` | Błędy znalezione w audycie 0.10.0, po jednym teście na rodzaj |
 | `tests/fuzz.rs` | Psucie tekstu SQL i PL/pgSQL (22i): materiałem są napisy z naszych testów; pilnuje też, że opis kolumn i widok dają to samo co zapytanie. `JADEITE_FUZZ_ROUNDS`/`SEED`/`LOG` |
 | `src/page.rs` | Stałe stron, typy stron, CRC32C, helpery odczytu/zapisu liczb (little-endian) |
@@ -648,8 +666,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Pamięć planów** (`Parsed::plan`): jeden plan na tekst SQL, ważny dla wersji schematu, `search_path` i typów parametrów
   (`Bound::Param`). Tylko SELECT bez podzapytań, `now()`, sekwencji i `information_schema` (`NOT_REUSABLE` –
   **nowa funkcja zależna od chwili wykonania musi tam trafić**). Sposób dostępu jest wybierany przy każdym
-  wykonaniu, więc plan się nie starzeje. Prosty UPDATE i DELETE (18u) mają osobną pamięć (`Parsed::change`, `exec::change`): **zmianę w wykonaniu
-  `exec::update`/`delete` wprowadź też tam**.
+  wykonaniu, więc plan się nie starzeje. Prosty INSERT, UPDATE i DELETE (18u) mają osobną pamięć (`Parsed::change`, `exec::change`): **zmianę w wykonaniu
+  `exec::insert`/`update`/`delete` wprowadź też tam**. `InsertPlan` (od 23a) obejmuje `DEFAULT`, `IDENTITY` i `RETURNING`; sekwencje z planu zapisuje po instrukcji, a wyrażenie zależne od chwili wykrywa sonda `now` (wtedy bez pamięci). Pilnuje tego `tests/insert_plans.rs`.
 - **Bez wspólnych liczników na drodze zapytania (18v)**: blokada albo `Arc` zmieniane przy każdym zapytaniu przez wszystkie wątki dławią odczyty. Dlatego
   uchwyty w `ffi` są w 64 częściach, wynik klonuje `Arc<Link>` połączenia (nie `Arc<Db>`), a częste instrukcje mają kopię z planem w każdej z 16 części wątków
   (`Shared::hot`, po 100 użyciach wspólnej, najwyżej 64 na część). Sąsiednie blokady rozdziela `cache::Padded`. Nowy wspólny stan na tej drodze: dziel na części.
@@ -1053,7 +1071,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Liquibase 5 zna `setTableRemarks` tylko dla klasy `PostgresDatabase`, stąd `JadeiteTableRemarksGenerator`.
 - **`EXPLAIN` (0.10.0, 22f, `explain.rs`)**: zwykły opis powstaje w `exec/describe.rs` (bez pisarza), a `ANALYZE` wykonuje instrukcję zwykłą drogą z włączonym `Recorder`em. **Nowy węzeł planu musi dostać `id` z `plan::new_ids` i pomiar w `run.rs`,
   a nowa droga zmiany danych – wpis w opisie w obu miejscach (`exec.rs` i `describe.rs`)**; że drzewa są takie same, pilnuje `explained` w `differential.rs`. Bez `EXPLAIN` koszt to jedno sprawdzenie `Cx::traced`. Instrukcji z funkcji i wyzwalaczy nie opisujemy.
-- **`MERGE` po kluczu (0.10.0, 22f, `merge_lookups`, `Cx::matching_keys`)**: wiersze celu są szukane po kluczach ze źródła, gdy to tańsze niż pełny odczyt; w trakcie liczy przeczytane wiersze i w razie pomyłki wraca do pełnego odczytu. Nigdy przy `WHEN NOT MATCHED BY SOURCE`,
+- **Łączenie celu ze źródłem (0.11.0, 23a, `exec::Pairs`, `Target::paired`; wcześniej tylko `MERGE`, 22f)**: wspólne dla `UPDATE ... FROM`, `DELETE ... USING` i `MERGE`. Pary są szukane przez `run::bucket` (ten sam skrót co JOIN, bo `1` = `1.0`; nigdy przez `push_key`), a cały warunek i tak jest sprawdzany na parze.
+  Warunki tylko o źródle idą do jego zapytania (`FromSide::restrict`), także w `describe.rs`. Wiersze celu są szukane po kluczach ze źródła, gdy to tańsze niż zwykły odczyt (`Cx::key_budget`); w trakcie liczy przeczytane wiersze i w razie pomyłki wraca do zwykłego odczytu. W `MERGE` nigdy przy `WHEN NOT MATCHED BY SOURCE`,
   bo tam potrzebne są też wiersze bez pary.
 - **`PRIMARY KEY DEFERRABLE` (0.10.0, 22g, `Index::primary`)**: zwykły klucz główny układa wiersze tabeli, więc nie może się powtórzyć nawet na chwilę. Odkładany jest dlatego indeksem jak UNIQUE DEFERRABLE, a `Table::primary_key` zostaje puste (ukryte numery wierszy).
   **Pytanie „czy tabela ma klucz główny” zadawaj przez `ddl::has_primary_key`**, a `primary_key` czytaj tylko jako układ drzewa.
@@ -1205,7 +1224,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - SQL poza planem (sprawdzone 22 grudnia 2026): `CREATE TABLE (LIKE ...)`, partycje, `ROLLUP`/`CUBE`/`GROUPING SETS`,
   `WITHIN GROUP`, `WITH TIES`, `NULLS NOT DISTINCT`, `TABLESAMPLE`, `COPY`, role i `GRANT`, inne rozszerzenia, `pg_catalog`. Pełna lista dla użytkownika: `site/docs/limitations.md`.
 - `EXPLAIN`: tylko opcje `ANALYZE`, `COSTS`, `TIMING`, `SUMMARY` i `FORMAT TEXT`; czas wyzwalaczy i kluczy obcych jest w węźle zmiany danych; złączenie celu ze źródłem (`UPDATE FROM`, `DELETE USING`, `MERGE`) nie ma własnej linii; sam `EXPLAIN MERGE` zgaduje klucz z szacunku (`ANALYZE` pokazuje prawdziwy).
-- `UPDATE ... FROM` i `DELETE ... USING` porównują każdy wiersz celu z każdym wierszem źródła, więc przy dwóch dużych tabelach są wolne (`MERGE` nie).
+- `UPDATE ... FROM`, `DELETE ... USING` i `MERGE` bez równości między celem a źródłem porównują każdą parę wierszy; źródło jest w całości w pamięci.
 - `PRIMARY KEY DEFERRABLE`: brak blokad pojedynczych wierszy (`FOR UPDATE` blokuje całą bazę), wiersze nie leżą według klucza. `currval` tylko w sesji i ze stałą nazwą; po `ALTER SEQUENCE` i `RESTART IDENTITY` nieokreślony (55000). `CREATE TABLE AS` bez zmian danych w `WITH`.
 - SQL: brak `ALTER INDEX` poza `RENAME TO`; brak `EXCLUDE` w oknach, dziedziczenia okien, podzapytań w `RETURNING`;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
