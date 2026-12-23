@@ -126,7 +126,24 @@ Tried since 0.10.0 with an application that uses schemas, an enum, a domain, tri
     ```
 
 - **Micronaut Data JDBC** 5.2: set `datasources.default.dialect=POSTGRES` and `@JdbcRepository(dialect = Dialect.POSTGRES)`.
-- **jOOQ** 3.21: use `SQLDialect.POSTGRES`. For the code generator see [Limitations](limitations.md).
+- **jOOQ** 3.19 and newer: use `SQLDialect.POSTGRES` in the application, and Jadeite's own class in the code generator. Put the driver on the generator's class path:
+
+    ```xml
+    <configuration>
+      <jdbc>
+        <driver>io.github.ashkanpotasu.jadeite.JadeiteDriver</driver>
+        <url>jdbc:jadeite:./data/app.jdt</url>
+      </jdbc>
+      <generator>
+        <database>
+          <name>io.github.ashkanpotasu.jadeite.jooq.JadeiteDatabase</name>
+          <excludes>information_schema.*</excludes>
+        </database>
+      </generator>
+    </configuration>
+    ```
+
+    The database must already have its schema, so run Flyway or Liquibase first. The generator warns about the database version ("Database version is older"); ignore it.
 - **Jdbi** 3 and **MyBatis** work as with any JDBC driver.
 
 ## Time zone

@@ -38,6 +38,7 @@
         <!-- tylko dla `springboot/JadeiteDriverDefault`; użyte klasy są takie same od Spring Boot 2.7 -->
         <spring-boot.version>4.2.1</spring-boot.version>
         <spring-data-jdbc.version>4.2.1</spring-data-jdbc.version>
+        <jooq.version>3.21.10</jooq.version>
         <!-- tylko testy z -Dboot3: wersja ze Spring Boot 3.5 -->
         <liquibase4.version>4.31.1</liquibase4.version>
         <!-- tylko testy z -Dboot2: wersje ze Spring Boot 2.7 -->
@@ -91,6 +92,18 @@
             <artifactId>spring-data-jdbc</artifactId>
             <version>${spring-data-jdbc.version}</version>
             <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.jooq</groupId>
+            <artifactId>jooq-meta</artifactId>
+            <version>${jooq.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.jooq</groupId>
+            <artifactId>jooq-codegen</artifactId>
+            <version>${jooq.version}</version>
+            <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
@@ -296,10 +309,14 @@
             <activation><os><family>windows</family><arch>aarch64</arch></os></activation>
             <properties><native.platform>windows-aarch64</native.platform><native.lib>jadeite_native.dll</native.lib></properties>
         </profile>
-        <!-- ./mvnw test -Dboot3: testy wtyczki z Liquibase 4 (wersja ze Spring Boot 3.5); kompilacja nadal z 5 -->
+        <!-- ./mvnw test -Dboot3: testy wtyczki z Liquibase 4 (wersja ze Spring Boot 3.5), kompilacja nadal z 5;
+             jOOQ 3.19 (też ze Spring Boot 3.5, ostatni na Javę 17) także do kompilacji -->
         <profile>
             <id>boot3</id>
             <activation><property><name>boot3</name></property></activation>
+            <properties>
+                <jooq.version>3.19.40</jooq.version>
+            </properties>
             <build>
                 <plugins>
                     <plugin>

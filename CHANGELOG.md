@@ -15,6 +15,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **More Java stacks**, each tried with an application that uses schemas, an enum, a domain, triggers and functions:
   - **Spring Data JDBC** 3.5 and newer (Spring Boot 3.5 and 4) finds its dialect in the driver JAR. Before, the application did not start (`Cannot determine a dialect`).
   - **Quarkus** 3.40 and 4.0, the latter with Hibernate 8.0 (a release candidate), whose changed packages kept the Jadeite dialect from loading. **Micronaut Data JDBC** 5.2, **Jdbi** 3 and **jOOQ** 3.21 with `SQLDialect.POSTGRES` work too.
+  - **jOOQ code generator:** `io.github.ashkanpotasu.jadeite.jooq.JadeiteDatabase` in the driver JAR generates classes for tables, views, keys, indexes, enums, domains, arrays, sequences, functions and procedures (jOOQ 3.19 and newer).
 - **Several statements in one JDBC call**, as in pgjdbc: `execute("INSERT ...; SELECT ...")` returns each result through `getMoreResults()`, also with `?` parameters. In auto-commit mode they share one transaction, so an error undoes all of them.
 - `uuidv7()` (UUIDs ordered by time, good primary keys) and `uuidv4()`, as in PostgreSQL 18. `nextval`, `setval` and `currval` accept `'name'::regclass`, which `pg_dump` writes.
 - **Smaller SQL features (format 26 and protocol 24 unchanged):**

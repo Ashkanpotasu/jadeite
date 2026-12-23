@@ -1347,7 +1347,7 @@ Próby leżą poza repozytorium, w `~/jadeite-trials/stacks`. Wspólny schemat (
 | Quarkus 4.0 (Hibernate 8.0 CR) i 3.40 (Hibernate 7) | dialekt nie ładował się w Hibernate 8; po poprawce działa, wymaga `version-check.enabled=false` |
 | Micronaut Data 5.2 | `saveAll` padał przez klucze wsadu; po poprawce działa |
 | Jdbi 3.56 | działa; klucze z `prepareBatch` jak wyżej |
-| jOOQ 3.21, dialekt POSTGRES | działa poza `WITH TIES`, `WITHIN GROUP`, `ROLLUP`, `row(...)` w liście SELECT i `meta()` (`pg_catalog`); generator tylko przez `JDBCDatabase` |
+| jOOQ 3.21, dialekt POSTGRES | działa poza `WITH TIES`, `WITHIN GROUP`, `ROLLUP`, `row(...)` w liście SELECT i `meta()` (`pg_catalog`); generator z własną klasą `JadeiteDatabase`, patrz niżej |
 | Pagila (schemat z `pg_dump`) | nie wczytuje się w całości, patrz niżej |
 
 - **Błąd: klucze generowane z wsadu.** `executeBatch` oddawał tylko klucze ostatniego wiersza, bo każda następna instrukcja zamykała poprzedni wynik. `runBatch` zbiera je teraz w jeden wynik.
@@ -1356,4 +1356,7 @@ Próby leżą poza repozytorium, w `~/jadeite-trials/stacks`. Wspólny schemat (
 - **Hibernate 8** przeniósł `SqlAppender` do innego pakietu, a stoi on w sygnaturze `JdbcLiteralFormatter`. Dlatego `DurationJdbcType` tworzy formater przez `Proxy`. W testach repozytorium Hibernate 8 nie ma, bo nie jest jeszcze wydany.
 - **Pagila:** dodane `'s'::regclass` w funkcjach sekwencji i `uuidv7()`. Zostają: partycje, `GIST`, kolumny `VIRTUAL`, `CREATE AGGREGATE`, `OPERATOR(pg_catalog.+)`, `REVOKE`, typy i klasy operatorów pgvector z nazwą schematu
   oraz ustawienia z początku zrzutu (`SET statement_timeout`, `client_encoding`, `check_function_bodies`...).
-- **Testy:** `DriverTest.batchesReturnKeysOfEveryRow`, `severalStatementsInOneText`, `SpringDataTest`, `small_features.rs::uuid_versions_and_regclass_names`.
+- **Generator jOOQ** (`jdbc/driver`, pakiet `jooq`): `JDBCDatabase` dawał `Object` dla `bigint` i `text` i pomijał enumy, sekwencje oraz funkcje, a `PostgresDatabase` czyta `pg_catalog`. Własna klasa bierze schemat z `information_schema`,
+  a komentarze, widoki zmaterializowane i indeksy z metadanych JDBC. Listy oddawane jOOQ muszą być modyfikowalne, a `JadeiteRoutine` dziedziczy po `PostgresRoutineDefinition`, bo tylko po niej generator poznaje procedurę.
+  Klasy wygenerowane ze schematu próbnego się kompilują i działają (24 z 25 prób; zapis do `bit(n)` odpada, bo jOOQ wiąże go jako tekst).
+- **Testy:** `DriverTest.batchesReturnKeysOfEveryRow`, `severalStatementsInOneText`, `SpringDataTest`, `JooqGeneratorTest`, `small_features.rs::uuid_versions_and_regclass_names`.
