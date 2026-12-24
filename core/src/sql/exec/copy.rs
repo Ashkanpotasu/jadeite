@@ -400,13 +400,18 @@ struct Column {
     null: bool,
 }
 
-/// Kolumny z `FORCE_...` jako znaczniki przy `names`.
-fn forced(force: Option<&CopyForce>, what: &str, names: &[&str]) -> Result<Vec<bool>> {
+/// Kolumny z `FORCE_...` jako znaczniki przy `names`; `t` = tabela, z której te nazwy pochodzą.
+fn forced(force: Option<&CopyForce>, what: &str, names: &[&str], t: Option<&Table>) -> Result<Vec<bool>> {
     let mut out = vec![matches!(force, Some(CopyForce::All)); names.len()];
     if let Some(CopyForce::Columns(list)) = force {
         for n in list {
-            let i = names.iter().position(|x| *x == n.text);
-            out[i.ok_or_else(|| sql_err_at("42P10", format!("{what} column \"{}\" not referenced by COPY", n.text), n.pos))?] = true;
+            let Some(i) = names.iter().position(|x| *x == n.text) else {
+                return Err(match t.is_some_and(|t| t.columns.iter().any(|c| c.name == n.text)) {
+                    true => sql_err_at("42P10", format!("{what} column \"{}\" not referenced by COPY", n.text), n.pos),
+                    false => sql_err_at("42703", format!("column \"{}\" does not exist", n.text), n.pos),
+                });
+            };
+            out[i] = true;
         }
     }
     Ok(out)
@@ -476,8 +481,8 @@ pub(super) fn copy_from(w: &mut WriteView, env: Env, c: &Copy) -> Result<u64> {
     };
     let targets = table_columns(&t, columns.as_deref())?;
     let names: Vec<&str> = targets.iter().map(|&c| t.columns[c].name.as_str()).collect();
-    let not_null = forced(o.force_not_null.as_ref(), "FORCE_NOT_NULL", &names)?;
-    let null = forced(o.force_null.as_ref(), "FORCE_NULL", &names)?;
+    let not_null = forced(o.force_not_null.as_ref(), "FORCE_NOT_NULL", &names, Some(&t))?;
+    let null = forced(o.force_null.as_ref(), "FORCE_NULL", &names, Some(&t))?;
     let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let b = env.binder(&session);
     let has_default = |c: usize| {
@@ -764,7 +769,7 @@ impl Output {
         let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
         let shape = (o.format == CopyFormat::Json).then(|| Shape::of(&columns.iter().map(|c| (c.name.clone(), c.data_type)).collect::<Vec<_>>()));
         Ok(Output {
-            quoted: forced(o.force_quote.as_ref(), "FORCE_QUOTE", &names)?,
+            quoted: forced(o.force_quote.as_ref(), "FORCE_QUOTE", &names, None)?,
             shape,
             header: matches!(o.header, CopyHeader::Lines(1..)).then(|| names.iter().map(|n| n.to_string()).collect()),
             o: o.clone(),
@@ -893,6 +898,8 @@ fn source<P: PageRead>(p: &mut P, env: Env, c: &Copy) -> Result<Statement> {
         },
     };
     let list = table_columns(&t, columns.as_deref())?;
+    let plain: Vec<&str> = list.iter().map(|&c| t.columns[c].name.as_str()).collect();
+    forced(c.options.force_quote.as_ref(), "FORCE_QUOTE", &plain, Some(&t))?;
     let names: Vec<String> = list.iter().map(|&c| parser::quote_ident(&t.columns[c].name)).collect();
     let sql = format!("SELECT {} FROM {}.{}", names.join(", "), parser::quote_ident(&t.schema), parser::quote_ident(&t.name));
     Ok(parser::parse(&sql)?.stmt)

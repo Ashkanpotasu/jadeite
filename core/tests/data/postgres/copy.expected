@@ -1,0 +1,138 @@
+CREATE TABLE t (a int, b text, c numeric(5, 2))	
+CREATE TABLE g (id int GENERATED ALWAYS AS IDENTITY, a int DEFAULT 7, b int GENERATED ALWAYS AS (a * 2) STORED, d date)	
+CREATE TABLE u (id int PRIMARY KEY, v int CHECK (v > 0))	
+CREATE VIEW v AS SELECT a, b FROM t	
+INSERT INTO t VALUES (1, 'x', 1.5), (2, NULL, NULL), (3, '', 3), (4, E'a\tb\nc\\d,"e"', 4), (NULL, '\N', 0)	
+COPY t TO STDOUT	1\tx\t1.50\n2\t\\N\t\\N\n3\t\t3.00\n4\ta\\tb\\nc\\\\d,"e"\t4.00\n\\N\t\\\\N\t0.00
+COPY t (b, a) TO STDOUT	x\t1\n\\N\t2\n\t3\na\\tb\\nc\\\\d,"e"\t4\n\\\\N\t\\N
+COPY t TO STDOUT (FORMAT csv)	1,x,1.50\n2,,\n3,"",3.00\n4,"a\tb\nc\\d,""e""",4.00\n,\\N,0.00
+COPY t TO STDOUT CSV HEADER	a,b,c\n1,x,1.50\n2,,\n3,"",3.00\n4,"a\tb\nc\\d,""e""",4.00\n,\\N,0.00
+COPY t TO STDOUT (FORMAT csv, FORCE_QUOTE *)	"1","x","1.50"\n"2",,\n"3","","3.00"\n"4","a\tb\nc\\d,""e""","4.00"\n,"\\N","0.00"
+COPY t TO STDOUT (FORMAT csv, FORCE_QUOTE (a), DELIMITER ';', NULL 'nic')	"1";x;1.50\n"2";nic;nic\n"3";;3.00\n"4";"a\tb\nc\\d,""e""";4.00\nnic;\\N;0.00
+COPY t TO STDOUT WITH DELIMITER '|' NULL AS '-'	1|x|1.50\n2|-|-\n3||3.00\n4|a\\tb\\nc\\\\d,"e"|4.00\n-|\\\\N|0.00
+COPY t TO STDOUT (HEADER)	a\tb\tc\n1\tx\t1.50\n2\t\\N\t\\N\n3\t\t3.00\n4\ta\\tb\\nc\\\\d,"e"\t4.00\n\\N\t\\\\N\t0.00
+COPY t TO STDOUT (FORMAT csv, QUOTE '''', ESCAPE '\')	1,x,1.50\n2,,\n3,'',3.00\n4,'a\tb\nc\\\\d,"e"',4.00\n,\\N,0.00
+COPY (SELECT a, b FROM t ORDER BY a DESC NULLS LAST LIMIT 2) TO STDOUT	4\ta\\tb\\nc\\\\d,"e"\n3\t
+COPY (SELECT true AS b, ARRAY[1, NULL] AS l, '{"a": "x"}'::jsonb AS j, '\x01ff'::bytea AS y, date '2026-01-02' AS d) TO STDOUT	t\t{1,NULL}\t{"a": "x"}\t\\\\x01ff\t2026-01-02
+COPY (SELECT true AS b, ARRAY[1, NULL] AS l, '{"a": "x"}'::jsonb AS j, '\x01ff'::bytea AS y, date '2026-01-02' AS d) TO STDOUT CSV HEADER	b,l,j,y,d\nt,"{1,NULL}","{""a"": ""x""}",\\x01ff,2026-01-02
+COPY (SELECT 'ab  '::char(4), 1.5::real, 1e20::float8, interval '1 day', 'a b') TO STDOUT	ab  \t1.5\t1e+20\t1 day\ta b
+COPY (SELECT '\.') TO STDOUT CSV	"\\."
+COPY (SELECT '\.', 1) TO STDOUT CSV	\\.,1
+COPY (SELECT '\.') TO STDOUT	\\\\.
+COPY (SELECT '') TO STDOUT CSV	""
+COPY (SELECT ' x ') TO STDOUT CSV	 x 
+COPY (VALUES (1, 'a'), (2, 'b')) TO STDOUT	1\ta\n2\tb
+COPY (SELECT 1 WHERE false) TO STDOUT (HEADER)	?column?
+COPY t TO STDOUT (FORMAT json)	{"a":1,"b":"x","c":1.50}\n{"a":2,"b":null,"c":null}\n{"a":3,"b":"","c":3.00}\n{"a":4,"b":"a\\tb\\nc\\\\d,\\"e\\"","c":4.00}\n{"a":null,"b":"\\\\N","c":0.00}
+COPY t TO STDOUT (FORMAT json, FORCE_ARRAY)	[\n {"a":1,"b":"x","c":1.50}\n,{"a":2,"b":null,"c":null}\n,{"a":3,"b":"","c":3.00}\n,{"a":4,"b":"a\\tb\\nc\\\\d,\\"e\\"","c":4.00}\n,{"a":null,"b":"\\\\N","c":0.00}\n]
+COPY (SELECT 1 AS a WHERE false) TO STDOUT (FORMAT json, FORCE_ARRAY)	[\n]
+COPY (SELECT ROW(1, 'x') AS r, ARRAY[1, 2] AS l, '{"k": [1]}'::jsonb AS j) TO STDOUT (FORMAT json)	{"r":{"f1":1,"f2":"x"},"l":[1,2],"j":{"k": [1]}}
+COPY g TO STDOUT	
+COPY v TO STDOUT	ERROR 42809
+COPY (SELECT * FROM v) TO STDOUT	1\tx\n2\t\\N\n3\t\n4\ta\\tb\\nc\\\\d,"e"\n\\N\t\\\\N
+COPY (INSERT INTO u VALUES (100, 1) RETURNING id, v) TO STDOUT	100\t1
+COPY (DELETE FROM u) TO STDOUT	ERROR 0A000
+COPY (WITH x AS (DELETE FROM u RETURNING id) SELECT * FROM x) TO STDOUT	100
+COPY t TO '/tmp/jd_copy.txt'	
+CREATE TABLE t2 (LIKE t)	
+COPY t2 FROM '/tmp/jd_copy.txt'	
+SELECT * FROM t2	1|x|1.50\n2|<NULL>|<NULL>\n3||3.00\n4|a\tb\nc\\d,"e"|4.00\n<NULL>|\\N|0.00
+SELECT count(*) FROM (TABLE t EXCEPT ALL TABLE t2) x	0
+COPY t TO '/tmp/jd_copy.csv' (FORMAT csv, HEADER)	
+TRUNCATE t2	
+COPY t2 FROM '/tmp/jd_copy.csv' (FORMAT csv, HEADER match)	
+SELECT count(*) FROM (TABLE t EXCEPT ALL TABLE t2) x	0
+COPY t2 (b, a, c) FROM '/tmp/jd_copy.csv' (FORMAT csv, HEADER match)	ERROR 22P04
+COPY t2 FROM '/tmp/jd_nothing.txt'	ERROR 58P01
+TRUNCATE t2	
+COPY (SELECT * FROM (VALUES (E'1\ta\\tb\\x41\\101\\q\t1'), (E'2\t\\N\t\\N'), (E'3\t\t3'), (E'4\tx\\\\N\t4')) v(l)) TO '/tmp/jd_copy.txt' (FORMAT csv, DELIMITER E'\x01', QUOTE E'\x02')	
+COPY t2 FROM '/tmp/jd_copy.txt'	
+SELECT * FROM t2 ORDER BY a	1|a\tbAAq|1.00\n2|<NULL>|<NULL>\n3||3.00\n4|x\\N|4.00
+COPY (VALUES (E'1\ta')) TO '/tmp/jd_copy.txt' (FORMAT csv, DELIMITER E'\x01', QUOTE E'\x02')	
+COPY t2 FROM '/tmp/jd_copy.txt'	ERROR 22P04
+COPY t2 (a, b) FROM '/tmp/jd_copy.txt' WHERE a > 1	
+COPY t2 (a) FROM '/tmp/jd_copy.txt'	ERROR 22P04
+COPY t2 (b, a) FROM '/tmp/jd_copy.txt'	ERROR 22P02
+COPY (VALUES (E'\\xff')) TO '/tmp/jd_copy.txt' (FORMAT csv, DELIMITER E'\x01', QUOTE E'\x02')	
+COPY t2 (b) FROM '/tmp/jd_copy.txt'	ERROR 22021
+COPY (VALUES (E'a\\0')) TO '/tmp/jd_copy.txt' (FORMAT csv, DELIMITER E'\x01', QUOTE E'\x02')	
+COPY t2 (b) FROM '/tmp/jd_copy.txt'	ERROR 22021
+COPY (VALUES ('\', ''), ('5', '6')) TO '/tmp/jd_copy.txt' (FORMAT csv, DELIMITER '.', QUOTE E'\x02')	
+TRUNCATE t2	
+COPY t2 (b) FROM '/tmp/jd_copy.txt'	ERROR 22P04
+COPY t2 (b) FROM '/tmp/jd_copy.txt' CSV	
+SELECT b FROM t2	\\.\n5.6
+COPY (VALUES ('1,"a, ""b""",1'), ('2,"",'), ('3,,3'), ('4,x" y "z,4')) TO '/tmp/jd_copy.txt' (FORMAT csv, DELIMITER E'\x01', QUOTE E'\x02')	
+TRUNCATE t2	
+COPY t2 FROM '/tmp/jd_copy.txt' CSV	
+SELECT a, b, b IS NULL, c FROM t2 ORDER BY a	1|a, "b"|f|1.00\n2||f|<NULL>\n3|<NULL>|t|3.00\n4|x y z|f|4.00
+TRUNCATE t2	
+COPY t2 FROM '/tmp/jd_copy.txt' (FORMAT csv, FORCE_NOT_NULL (b), FORCE_NULL *)	
+SELECT a, b, b IS NULL, c FROM t2 ORDER BY a	1|a, "b"|f|1.00\n2|<NULL>|t|<NULL>\n3||f|3.00\n4|x y z|f|4.00
+COPY (VALUES ('1,"a')) TO '/tmp/jd_copy.txt' (FORMAT csv, DELIMITER E'\x01', QUOTE E'\x02')	
+COPY t2 (a, b) FROM '/tmp/jd_copy.txt' CSV	ERROR 22P04
+COPY (VALUES (''), ('""'), ('x')) TO '/tmp/jd_copy.txt' (FORMAT csv, DELIMITER E'\x01', QUOTE E'\x02')	
+TRUNCATE t2	
+COPY t2 (b) FROM '/tmp/jd_copy.txt' CSV	
+SELECT b, b IS NULL FROM t2	|f\n|f\nx|f
+COPY (VALUES (E'\\D\t2026-01-02'), (E'5\t\\N')) TO '/tmp/jd_copy.txt' (FORMAT csv, DELIMITER E'\x01', QUOTE E'\x02')	
+COPY g (a, d) FROM '/tmp/jd_copy.txt' (DEFAULT '\D')	
+COPY g (id, d) FROM '/tmp/jd_copy.txt'	ERROR 22P02
+COPY g (d, a) FROM '/tmp/jd_copy.txt' (DEFAULT '\D')	ERROR 22P04
+COPY g (a, b) FROM '/tmp/jd_copy.txt'	ERROR 42P10
+COPY g (d) FROM '/tmp/jd_copy.txt'	ERROR 22P04
+SELECT * FROM g ORDER BY id	1|7|14|2026-01-02\n2|5|10|<NULL>
+COPY g FROM '/tmp/jd_copy.txt' WHERE b > 1	ERROR 42P10
+COPY (VALUES (E'1\t1'), (E'x\t2'), (E'3\t-3'), (E'4\t4z')) TO '/tmp/jd_copy.txt' (FORMAT csv, DELIMITER E'\x01', QUOTE E'\x02')	
+COPY u FROM '/tmp/jd_copy.txt'	ERROR 22P02
+COPY u FROM '/tmp/jd_copy.txt' (ON_ERROR ignore)	ERROR 23514
+COPY u FROM '/tmp/jd_copy.txt' (ON_ERROR ignore, REJECT_LIMIT 1) WHERE v > 0	ERROR 22P02
+COPY u FROM '/tmp/jd_copy.txt' (ON_ERROR ignore, REJECT_LIMIT 2) WHERE v > 0	
+SELECT * FROM u ORDER BY id	1|1
+COPY u FROM '/tmp/jd_copy.txt' (ON_ERROR ignore) WHERE v > 0	ERROR 23505
+TRUNCATE t2	
+COPY t2 (a, c) FROM '/tmp/jd_copy.txt' (ON_ERROR set_null)	
+SELECT a, c FROM t2 ORDER BY a	1|1.00\n3|-3.00\n4|<NULL>\n<NULL>|2.00
+COPY nope TO STDOUT	ERROR 42P01
+COPY v FROM '/tmp/jd_copy.txt'	ERROR 42809
+COPY t (x) TO STDOUT	ERROR 42703
+COPY t (a, a) TO STDOUT	ERROR 42701
+COPY g (b) TO STDOUT	ERROR 42P10
+COPY t TO STDOUT WHERE a > 1	ERROR 42601
+COPY t FROM '/tmp/jd_copy.txt' WHERE a IN (SELECT 1)	ERROR 0A000
+COPY t FROM '/tmp/jd_copy.txt' WHERE count(*) > 1	ERROR 42803
+COPY (SELECT 1) FROM '/tmp/jd_copy.txt'	ERROR 42601
+COPY t TO STDOUT (FORMAT xml)	ERROR 22023
+COPY t TO STDOUT (FORMAT csv, FORMAT csv)	ERROR 42601
+COPY t TO STDOUT (nothing)	ERROR 42601
+COPY t TO STDOUT (DELIMITER 'ab')	ERROR 0A000
+COPY t TO STDOUT (DELIMITER 'a')	ERROR 22023
+COPY t TO STDOUT (DELIMITER E'\n')	ERROR 22023
+COPY t TO STDOUT (NULL E'a\n')	ERROR 22023
+COPY t TO STDOUT (DELIMITER ',', NULL 'a,b')	ERROR 22023
+COPY t TO STDOUT (FORMAT csv, QUOTE ',')	ERROR 22023
+COPY t TO STDOUT (FORMAT csv, NULL '"')	ERROR 22023
+COPY t TO STDOUT (FORMAT csv, QUOTE 'ab')	ERROR 0A000
+COPY t TO STDOUT (QUOTE 'x')	ERROR 0A000
+COPY t TO STDOUT (ESCAPE 'x')	ERROR 0A000
+COPY t TO STDOUT (FORCE_QUOTE *)	ERROR 0A000
+COPY t TO STDOUT (FORMAT csv, FORCE_QUOTE (z))	ERROR 42703
+COPY t FROM '/tmp/jd_copy.txt' (FORMAT csv, FORCE_QUOTE *)	ERROR 0A000
+COPY t TO STDOUT (FORMAT csv, FORCE_NOT_NULL *)	ERROR 22023
+COPY t TO STDOUT (FORMAT csv, FORCE_NULL (a))	ERROR 22023
+COPY t TO STDOUT (HEADER match)	ERROR 0A000
+COPY t TO STDOUT (HEADER 2)	ERROR 0A000
+COPY t TO STDOUT (HEADER maybe)	ERROR 42601
+COPY t FROM '/tmp/jd_copy.txt' (HEADER -1)	ERROR 22023
+COPY t TO STDOUT (DEFAULT 'x')	ERROR 0A000
+COPY t FROM '/tmp/jd_copy.txt' (NULL 'a', DEFAULT 'a')	ERROR 0A000
+COPY t TO STDOUT (ON_ERROR ignore)	ERROR 22023
+COPY t FROM '/tmp/jd_copy.txt' (ON_ERROR nothing)	ERROR 22023
+COPY t FROM '/tmp/jd_copy.txt' (REJECT_LIMIT 5)	ERROR 22023
+COPY t FROM '/tmp/jd_copy.txt' (ON_ERROR ignore, REJECT_LIMIT 0)	ERROR 22023
+COPY t FROM '/tmp/jd_copy.txt' (FORMAT json)	ERROR 22023
+COPY t TO STDOUT (FORMAT json, HEADER)	ERROR 0A000
+COPY t TO STDOUT (FORMAT json, DELIMITER ',')	ERROR 42601
+COPY t TO STDOUT (FORMAT csv, FORCE_ARRAY)	ERROR 22023
+COPY t TO STDOUT (ENCODING 'nothing')	ERROR 22023
+COPY t TO STDOUT (LOG_VERBOSITY loud)	ERROR 22023

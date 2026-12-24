@@ -1526,3 +1526,4 @@ Format pliku (27) i protokół (25) bez zmian.
   Plików Jadeite (baza, WAL, archiwum) `COPY` nie czyta ani nie nadpisuje.
 - **Błąd znaleziony testem losowym:** w CSV z `ESCAPE '\'` szybkie szukanie znaków specjalnych pomijało `\`, więc linia była ucinana w środku cudzysłowu.
 - Testy: `tests/copy.rs` (w tym losowe teksty w obie strony i losowe bajty), Java `CopyTest` (w procesie i przez serwer), przerwanie `COPY` przy każdym sprawdzeniu w `interrupt.rs`; sondy zgodności `copy.sql`.
+- **Porównanie z PostgreSQL 19:** wszystkie wyniki i dane takie same, 8 różnic tylko w kodach błędów opcji; poprawione, bez świadomych różnic.

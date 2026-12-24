@@ -230,7 +230,7 @@ fn check(from: bool, raw: Vec<Raw>) -> Result<CopyOptions> {
                 let f = match s.as_str() {
                     "text" => CopyFormat::Text,
                     "csv" => CopyFormat::Csv,
-                    "json" if from => return Err(sql_err("0A000", "COPY FORMAT JSON cannot be used with COPY FROM")),
+                    "json" if from => return Err(sql_err("22023", "COPY FORMAT JSON cannot be used with COPY FROM")),
                     "json" => CopyFormat::Json,
                     "binary" => return Err(sql_err_at("0A000", "COPY format \"binary\" is not supported yet", n.pos)),
                     _ => return Err(sql_err_at("22023", format!("COPY format \"{s}\" not recognized"), n.pos)),
@@ -252,6 +252,10 @@ fn check(from: bool, raw: Vec<Raw>) -> Result<CopyOptions> {
                 let s = text(&n, a)?;
                 let plain: String = s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
                 if !matches!(plain.as_str(), "utf8" | "unicode") {
+                    let known = ["latin", "iso8859", "win", "koi8", "euc", "sqlascii", "sjis", "shiftjis", "big5", "gb", "uhc", "johab", "mule"];
+                    if !known.iter().any(|k| plain.starts_with(k)) {
+                        return Err(sql_err_at("22023", "argument to option \"encoding\" must be a valid encoding name", n.pos));
+                    }
                     return Err(sql_err_at("0A000", format!("encoding \"{s}\" is not supported yet; only UTF8 is"), n.pos));
                 }
                 put(&mut encoding, &n, ())?;
@@ -259,7 +263,7 @@ fn check(from: bool, raw: Vec<Raw>) -> Result<CopyOptions> {
             "on_error" => {
                 let s = text(&n, a)?;
                 if !from {
-                    return Err(sql_err_at("0A000", "COPY ON_ERROR cannot be used with COPY TO", n.pos));
+                    return Err(sql_err_at("22023", "COPY ON_ERROR cannot be used with COPY TO", n.pos));
                 }
                 let v = match s.to_lowercase().as_str() {
                     "stop" => CopyOnError::Stop,
@@ -294,7 +298,7 @@ fn check(from: bool, raw: Vec<Raw>) -> Result<CopyOptions> {
     if format == CopyFormat::Json {
         let given = [("DELIMITER", delimiter.is_some()), ("NULL", null.is_some()), ("DEFAULT", default.is_some()), ("HEADER", head.is_some())];
         if let Some((o, _)) = given.iter().find(|(_, g)| *g) {
-            return Err(sql_err("42601", format!("cannot specify {o} in JSON mode")));
+            return Err(sql_err(if o == &"HEADER" { "0A000" } else { "42601" }, format!("cannot specify {o} in JSON mode")));
         }
     } else if force_array.is_some() {
         return Err(sql_err("22023", "COPY FORCE_ARRAY can only be used with JSON mode"));
@@ -334,7 +338,8 @@ fn check(from: bool, raw: Vec<Raw>) -> Result<CopyOptions> {
         ("FORCE_NULL", force_null.is_some() && !from),
     ];
     if let Some((o, _)) = one_way.iter().find(|(_, wrong)| *wrong) {
-        return Err(sql_err("0A000", format!("COPY {o} cannot be used with COPY {}", if from { "FROM" } else { "TO" })));
+        let code = if from { "0A000" } else { "22023" }; // tak samo niekonsekwentnie jak w PostgreSQL
+        return Err(sql_err(code, format!("COPY {o} cannot be used with COPY {}", if from { "FROM" } else { "TO" })));
     }
     let clash = |name: &str, s: &str| {
         if s.as_bytes().contains(&delimiter) {
@@ -355,7 +360,7 @@ fn check(from: bool, raw: Vec<Raw>) -> Result<CopyOptions> {
         }
         clash("DEFAULT", d)?;
         if *d == null {
-            return Err(sql_err("22023", "NULL specification and DEFAULT specification cannot be the same"));
+            return Err(sql_err("0A000", "NULL specification and DEFAULT specification cannot be the same"));
         }
     }
     let on_error = on_error.unwrap_or(CopyOnError::Stop);
