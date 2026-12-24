@@ -408,6 +408,12 @@ impl Db {
         if p.is_select() || p.is_explain() {
             return Err(sql::unexpected_rows());
         }
+        if p.copies_to_file() && !p.writes() {
+            let snap = self.pager.snapshot();
+            if !self.sql.calls_writer(&mut snap.view(), false, p)? {
+                return sql::only_count(self.sql.query(Source::Snapshot { view: snap.view(), _guard: snap }, p, sql, params, None, settings)?);
+            }
+        }
         let n = self.run_prepared(p, sql, params, settings, owner)?.0;
         if p.is_vacuum() {
             self.pager.checkpoint_quiet()?;

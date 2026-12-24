@@ -2,7 +2,7 @@
 //! jak w pgvector (8d2).
 //! Nazwy, wartości domyślne, zakresy i komunikaty błędów jak w PostgreSQL z pgvector.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use crate::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::rowlock::{self, Locks};
@@ -33,6 +33,8 @@ pub struct Settings {
     pub(crate) search_path: Option<Arc<[String]>>,
     /// Schemat tymczasowy sesji; `None` = bez sesji, więc bez tabel tymczasowych.
     temp: Option<Arc<TempPath>>,
+    /// Jedyny katalog, w którym instrukcje SQL mogą czytać i tworzyć pliki (tryb serwerowy); `None` = bez ograniczeń.
+    pub(crate) directory: Option<Arc<Path>>,
 }
 
 /// Parametry `hnsw.*`.
@@ -283,7 +285,7 @@ impl Settings {
     /// `RESET ALL`.
     pub(crate) fn reset_all(&mut self) {
         let temp = self.temp.take().map(|t| Arc::new(TempPath::new(t.temp.clone(), default_search_path())));
-        *self = Settings { temp, ..Settings::default() };
+        *self = Settings { temp, directory: self.directory.take(), ..Settings::default() };
     }
 }
 
@@ -297,8 +299,6 @@ pub(crate) fn no_session() -> Error {
 struct State {
     session: Settings,
     block: Option<Block>,
-    /// Jedyny katalog, w którym `BACKUP TO` może tworzyć pliki (tryb serwerowy); `None` = bez ograniczeń.
-    directory: Option<PathBuf>,
 }
 
 /// Ustawienia w trakcie transakcji: stan sprzed niej (do przywrócenia przy rollbacku) i `SET LOCAL`.
@@ -343,7 +343,7 @@ pub struct SessionHandle(Arc<Mutex<State>>);
 
 impl Default for SessionHandle {
     fn default() -> SessionHandle {
-        SessionHandle(Arc::new(Mutex::new(State { session: Settings::of_session(), block: None, directory: None })))
+        SessionHandle(Arc::new(Mutex::new(State { session: Settings::of_session(), block: None })))
     }
 }
 
@@ -352,14 +352,14 @@ impl SessionHandle {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Ogranicza `BACKUP TO` do katalogu; ścieżki względne liczą się od niego. Ustawia to serwer, SQL nie może tego zmienić.
+    /// Ogranicza `BACKUP TO` i `COPY` do katalogu; ścieżki względne liczą się od niego. Ustawia to serwer, SQL nie może tego zmienić.
     #[doc(hidden)]
     pub fn confine_to(&self, directory: PathBuf) {
-        self.state().directory = Some(directory);
+        self.state().session.directory = Some(directory.into());
     }
 
-    pub(crate) fn directory(&self) -> Option<PathBuf> {
-        self.state().directory.clone()
+    pub(crate) fn directory(&self) -> Option<Arc<Path>> {
+        self.state().session.directory.clone()
     }
 
     /// Wartości dla instrukcji wykonywanej teraz.

@@ -223,8 +223,12 @@ mod tests {
         ] {
             db.execute(sql, &[]).unwrap();
         }
+        let file = std::env::temp_dir().join(format!("jadeite-interrupt-{}.txt", std::process::id()));
+        std::fs::write(&file, (70001..70060).map(|i| format!("{i}\t{i}\tcopied {i}\t{{\"k\": 2}}\n")).collect::<String>()).unwrap();
+        let copy = format!("COPY t FROM '{}' WHERE id % 7 <> 0", file.display());
         let mut stops = 0;
         for sql in [
+            copy.as_str(),
             "INSERT INTO t SELECT g, g, 'new', '{\"k\": 1}' FROM generate_series(301, 400) g",
             "UPDATE t SET a = a + 1000, s = s || 'y', j = '{\"z\": [1, 2]}' WHERE id % 3 = 0",
             "INSERT INTO t VALUES (1, 5000, 'up', NULL), (900, 900, 'in', NULL) ON CONFLICT (id) DO UPDATE SET s = EXCLUDED.s",
@@ -311,6 +315,7 @@ mod tests {
             db.check_integrity().unwrap();
         }
         assert!(stops > 100, "{stops}");
+        let _ = std::fs::remove_file(file);
     }
 
     /// Tabele tymczasowe: przerwanie instrukcji razem z `ON COMMIT` na jej końcu nie zostawia połowy zmian ani złej ścieżki sesji.

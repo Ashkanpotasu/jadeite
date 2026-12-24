@@ -12,7 +12,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
     - Types: `money`, `xml`, `inet`, ranges.
     - Queries: `TABLESAMPLE`, and subqueries in `RETURNING`. (`ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP`, `FETCH ... WITH TIES`,
       `EXCLUDE` in window frames and windows based on another window work since 0.11.0.)
-    - Statements: `COPY`, `LOCK TABLE`, `PREPARE`, `DECLARE CURSOR`, `LISTEN` / `NOTIFY`, `ANALYZE` (the planner does not need it).
+    - Statements: `LOCK TABLE`, `PREPARE`, `DECLARE CURSOR`, `LISTEN` / `NOTIFY`, `ANALYZE` (the planner does not need it).
     - `EXPLAIN` options other than `ANALYZE`, `COSTS`, `TIMING`, `SUMMARY` and `FORMAT TEXT` (no `BUFFERS`, `VERBOSE` or JSON output). `EXPLAIN ANALYZE` counts the time of triggers and foreign keys in the data-changing node, and does not
       show the join between the target and the `FROM` / `USING` source as a separate node.
     - Functions:
@@ -133,6 +133,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   and `generateChangelog` only in basic use.
 - **`Blob` and `Clob`** (0.6.0) are in-memory copies of the whole value, not a stream from the file; changes reach the database only through
   `setBlob` / `setClob`.
+- **`COPY`** (0.11.0): no `FORMAT binary`, no `PROGRAM`, and only UTF-8 files. `COPY ... FROM STDIN` needs `JadeiteConnection.copyIn` (a plain `Statement` has no way to send the data), and its input is held in memory, up to 2 GiB.
+  It cannot be used inside functions.
 - **`Statement.cancel` and `setQueryTimeout`** (0.6.0) do not interrupt an in-memory sort (the statement stops right after it),
   a checkpoint, or a backup made with `backupTo` (they do stop `BACKUP TO`, 0.9.0).
 - **Settings are per database:** `busyTimeout` and the other settings are taken from the first connection to a

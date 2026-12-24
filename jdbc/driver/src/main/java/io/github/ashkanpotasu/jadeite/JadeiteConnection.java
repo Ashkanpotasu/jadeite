@@ -1,6 +1,13 @@
 package io.github.ashkanpotasu.jadeite;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.Reader;
+import java.io.StringWriter;
+import java.io.Writer;
 import java.lang.ref.Cleaner;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.Array;
 import java.sql.Blob;
@@ -152,6 +159,90 @@ public final class JadeiteConnection implements Connection {
      */
     public long lastCommit() throws SQLException {
         return engine.lastCommit(handle());
+    }
+
+    // ---- COPY ----
+
+    /**
+     * Wczytuje dane instrukcją {@code COPY tabela FROM STDIN}, np. {@code COPY osoby FROM STDIN (FORMAT csv, HEADER)}, i zwraca liczbę
+     * wstawionych wierszy. Dane w UTF-8; są czytane do końca strumienia i trzymane w pamięci, a strumienia ta metoda nie zamyka.
+     * Duży plik lepiej wczytać przez {@code COPY tabela FROM 'plik'}, bo wtedy silnik czyta go po kawałku.
+     */
+    public long copyIn(String sql, InputStream data) throws SQLException, IOException {
+        checkCopy(sql, "stdin");
+        return copyIn(sql, data.readAllBytes());
+    }
+
+    /** Jak {@link #copyIn(String, InputStream)}, z danymi jako tekst. */
+    public long copyIn(String sql, Reader data) throws SQLException, IOException {
+        checkCopy(sql, "stdin");
+        StringWriter text = new StringWriter();
+        data.transferTo(text);
+        return copyIn(sql, text.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private long copyIn(String sql, byte[] data) throws SQLException {
+        try (JadeiteStatement st = track(new JadeiteStatement(this))) {
+            long count = st.singleCount(st.run(sql, new Wire.Writer().u32(1).value(data).toArray(), null));
+            keepWarnings(st);
+            return count;
+        }
+    }
+
+    /**
+     * Zapisuje wynik {@code COPY ... TO STDOUT} do strumienia (UTF-8) i zwraca liczbę wierszy. Dane idą kawałkami, więc rozmiar wyniku
+     * nie ma znaczenia; strumienia ta metoda nie zamyka.
+     */
+    public long copyOut(String sql, OutputStream out) throws SQLException, IOException {
+        checkCopy(sql, "stdout");
+        try (JadeiteStatement st = track(new JadeiteStatement(this))) {
+            long count = 0;
+            st.setFetchSize(16); // kawałek ma ok. 64 KiB
+            try (ResultSet rs = st.singleResult(st.run(sql, JadeiteStatement.NO_PARAMS, null))) {
+                while (rs.next()) {
+                    out.write(rs.getBytes(1));
+                    count += rs.getLong(2);
+                }
+            }
+            keepWarnings(st);
+            return count;
+        }
+    }
+
+    /** Jak {@link #copyOut(String, OutputStream)}, z wynikiem jako tekst. */
+    public long copyOut(String sql, Writer out) throws SQLException, IOException {
+        checkCopy(sql, "stdout");
+        try (JadeiteStatement st = track(new JadeiteStatement(this))) {
+            long count = 0;
+            st.setFetchSize(16);
+            try (ResultSet rs = st.singleResult(st.run(sql, JadeiteStatement.NO_PARAMS, null))) {
+                while (rs.next()) {
+                    // kawałek kończy się zawsze na granicy wiersza, więc żaden znak nie jest przecięty
+                    out.write(new String(rs.getBytes(1), StandardCharsets.UTF_8));
+                    count += rs.getLong(2);
+                }
+            }
+            keepWarnings(st);
+            return count;
+        }
+    }
+
+    private void checkCopy(String sql, String side) throws SQLException {
+        checkOpen();
+        List<String> words = SqlText.words(sql);
+        if (words.isEmpty() || !words.get(0).equals("copy") || !words.contains(side)) {
+            throw new SQLException("the statement must be COPY ... " + (side.equals("stdin") ? "FROM STDIN" : "TO STDOUT"), "42809");
+        }
+    }
+
+    /** Ostrzeżenia instrukcji, której wywołujący nie widzi, trafiają do połączenia. */
+    private void keepWarnings(JadeiteStatement st) throws SQLException {
+        SQLWarning w = st.getWarnings();
+        if (w != null && warnings != null) {
+            warnings.setNextWarning(w);
+        } else if (w != null) {
+            warnings = w;
+        }
     }
 
     // ---- instrukcje ----

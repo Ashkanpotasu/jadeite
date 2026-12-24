@@ -56,6 +56,20 @@ Execution Time: 2.492 ms
 
 Time and rows are averages per loop, as in PostgreSQL; `(rows=3)` is the planner's estimate. Both forms also accept `INSERT`, `UPDATE`, `DELETE` and `MERGE`. `EXPLAIN ANALYZE` really changes the data, so run it in a transaction and roll back if you only want to measure.
 
+### COPY <small>0.11.0</small>
+
+`COPY` moves many rows between a table and a file, in the text, CSV or JSON format of PostgreSQL:
+
+```sql
+COPY customer FROM '/data/customers.csv' (FORMAT csv, HEADER);
+COPY (SELECT id, name FROM customer WHERE active) TO '/data/active.csv' (FORMAT csv, HEADER);
+```
+
+- `FROM` accepts `WHERE`, `DEFAULT`, `HEADER match`, `ON_ERROR ignore | set_null` and `REJECT_LIMIT`. Triggers, constraints and generated columns work as with `INSERT`.
+- `TO` accepts a table or a query, also one with `RETURNING`. `FORMAT json` writes one object per line, or an array with `FORCE_ARRAY`.
+- An error names the line, the column and the value: `COPY customer, line 3, column id: "x"`. Nothing is loaded then.
+- From Java you can use streams instead of files, see [Getting started](getting-started.md#loading-and-saving-data-with-copy).
+
 ### Temporary tables
 
 ```sql

@@ -459,6 +459,76 @@ pub enum Statement {
     AlterTriggerRename { name: Name, table: ObjectName, new_name: Name },
     /// `BACKUP TO 'plik'` (własne polecenie, PostgreSQL go nie ma): ścieżka to napis albo parametr.
     Backup(Expr),
+    Copy(Box<Copy>),
+}
+
+/// `COPY tabela [(kolumny)] FROM | TO ...` albo `COPY (zapytanie) TO ...` (0.11.0, 23g1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Copy {
+    pub what: CopyWhat,
+    /// `FROM`: czy dane trafiają do tabeli.
+    pub from: bool,
+    /// Plik: napis albo parametr. `None` = `STDIN` (dane są wtedy parametrem `$1`) albo `STDOUT` (dane są wynikiem).
+    pub file: Option<Expr>,
+    pub options: CopyOptions,
+    pub filter: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CopyWhat {
+    Table { name: ObjectName, columns: Option<Vec<Name>> },
+    Query(Box<Statement>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyFormat {
+    Text,
+    Csv,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyHeader {
+    /// Tyle pierwszych linii `FROM` pomija; `TO` zapisuje jedną z nazwami kolumn.
+    Lines(u64),
+    /// Nazwy w pierwszej linii muszą się zgadzać z kolumnami.
+    Match,
+}
+
+/// Co zrobić z wartością, której nie da się zamienić na typ kolumny.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyOnError {
+    Stop,
+    Ignore,
+    SetNull,
+}
+
+/// Kolumny z `FORCE_...`: wszystkie (`*`) albo wymienione.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CopyForce {
+    All,
+    Columns(Vec<Name>),
+}
+
+/// Opcje `COPY`, już sprawdzone i z wartościami domyślnymi formatu.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CopyOptions {
+    pub format: CopyFormat,
+    pub delimiter: u8,
+    pub null: String,
+    pub default: Option<String>,
+    pub header: CopyHeader,
+    pub quote: u8,
+    pub escape: u8,
+    pub force_quote: Option<CopyForce>,
+    pub force_not_null: Option<CopyForce>,
+    pub force_null: Option<CopyForce>,
+    /// JSON: wszystkie wiersze w jednej tablicy.
+    pub force_array: bool,
+    pub on_error: CopyOnError,
+    pub reject_limit: Option<u64>,
+    /// `LOG_VERBOSITY`: -1 `silent`, 0 `default`, 1 `verbose`.
+    pub verbosity: i8,
 }
 
 /// Co przebudowuje `REINDEX`.

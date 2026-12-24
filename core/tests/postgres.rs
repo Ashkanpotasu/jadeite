@@ -40,12 +40,21 @@ fn result(session: &Session, expr: &str) -> String {
 
 /// Wynik całej instrukcji SQL w trybie `-- mode: statements`.
 fn statement_result(session: &Session, stmt: &str) -> String {
+    // `COPY` z plikami: w PostgreSQL leżą w /tmp serwera, u nas w katalogu tymczasowym (na Windowsie /tmp nie ma)
+    let local = stmt.replace("'/tmp/", &format!("'{}/", std::env::temp_dir().display()));
+    let stmt = if stmt.starts_with("COPY") { local.as_str() } else { stmt };
     let info = match session.describe(stmt) {
         Ok(i) => i,
         Err(e) => return format!("ERROR {}", Error::sqlstate(&e)),
     };
     if info.returns_rows {
         let rows = session.query(stmt, &[]).and_then(|r| r.map(|row| row.map(|x| x.values().to_vec())).collect::<Result<Vec<_>, _>>());
+        if let (true, Ok(rows)) = (stmt.starts_with("COPY"), &rows) {
+            // `psql` wypisuje dane z STDOUT tak, jak przyszły
+            let data: Vec<u8> = rows.iter().flat_map(|r| r[0].as_bytes().unwrap()).copied().collect();
+            let text = String::from_utf8(data).unwrap();
+            return text.strip_suffix('\n').unwrap_or(&text).replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t");
+        }
         format_rows(rows)
     } else if info.call {
         match session.call(stmt, &[]) {

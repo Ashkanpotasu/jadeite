@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (24 grudnia 2026): 0.10.0 opublikowane w Maven Central. Wersje w repozytorium podbite do `0.11.0-SNAPSHOT` (Java) i `0.11.0` (crate-y),
-format 27, protokół 25. Kroki `23a`–`23f` zrobione. Następne: `23g` (plan 0.11.0 niżej).
+format 27, protokół 25. Kroki `23a`–`23g1` zrobione. Następne: `23g2` (plan 0.11.0 niżej).
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -173,7 +173,11 @@ Pierwszy krok podbija wersje w repozytorium na `0.10.0-SNAPSHOT` (pom-y) i `0.10
 4. ✅ **23d** Zmiany danych i tabele: `RETURNING old.*/new.*`, `UPDATE ... SET (a, b) = (SELECT ...)`, `CREATE TABLE (LIKE ...)`, `NULLS NOT DISTINCT` (format 27), `BETWEEN SYMMETRIC`, `TABLE nazwa`, `0x1F` (24 grudnia 2026).
 5. ✅ **23e** Wiersz jako wartość (rekord) w zapytaniach i funkcjach, bez zapisu w kolumnach: `SELECT (a, b)`, `SELECT t FROM t`, `row_to_json`, `RETURN (1, 2)`, funkcje z kilkoma kolumnami w liście SELECT, `ROWS FROM`, `RETURNING old, new` (24 grudnia 2026).
 6. ✅ **23f** JSON ze standardu SQL (`JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`, `JSON_TABLE`, `IS JSON`, `JSON_OBJECT`...), `jsonb_to_recordset`, `jsonb_populate_record`, rzutowanie wiersza na typ tabeli (24 grudnia 2026).
-7. **23g** `COPY` i wczytywanie plików `pg_dump`.
+7. **23g** `COPY` i wczytywanie plików `pg_dump`. Decyzje właściciela (24 grudnia 2026): plik wczytuje i metoda Javy z poleceniem w terminalu (`importDump`), i instrukcja SQL `RUNSCRIPT FROM 'plik'`; domyślnie wszystko albo nic (błąd z numerem linii), a opcja „dalej mimo błędów” zwraca listę pominiętych;
+   to, co nie zmienia danych (`OWNER TO`, `SET statement_timeout`, `fillfactor`), zwykły SQL przyjmuje z ostrzeżeniem, a `GRANT`/`REVOKE`/polityki dalej są błędem (pomija je tylko wczytywanie zrzutu, z informacją w raporcie). Kroki:
+   - ✅ **23g1** `COPY` (pliki, `STDIN`/`STDOUT`, `copyIn`/`copyOut` w JDBC; 24 grudnia 2026).
+   - **23g2** składnia z `pg_dump`: ustawienia i `OWNER TO` z ostrzeżeniem, `set_config`/`current_setting`, `ALTER SEQUENCE ... OWNED BY`, `ADD GENERATED ... (SEQUENCE NAME ...)`, `text_pattern_ops`, `USING hash`, `NOT VALID`, treść funkcji `BEGIN ATOMIC` i `RETURN`.
+   - **23g3** `RUNSCRIPT`, `importDump`, polecenie w terminalu.
 8. **23h** Drobne błędy JDBC i serwera z audytu 0.10.0: `prepareCall` z kilkoma instrukcjami, `--password` widoczne na liście procesów, `LocalDateTime` w tablicach `timestamptz`, generator jOOQ przy dwóch `CHECK` o tej samej nazwie, `endImplicit` zasłaniający pierwotny wyjątek.
 9. **23i** Kilku piszących naraz: najpierw dokument z wariantami i pomiarem, kiedy to w ogóle pomaga (jak `docs/row-locks.md`), potem decyzja właściciela. Kod dopiero po niej, może w osobnej wersji.
 10. **23j** Audyt, próba przejścia z 0.10.0, zależności i dokumenty do wydania (w README usunąć `GROUPING SETS` z listy braków).
@@ -289,6 +293,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/trigger.rs` | Wyzwalacze (0.9.0, 21e, 21f, 21h3): `CREATE`/`DROP`/`ALTER ... RENAME TO` na tabelach i widokach, `WHEN`, `RowRunner` (`BEFORE` i `INSTEAD OF`), `fire_statement`, `fire_after_row`, `Transitions` (`REFERENCING`), `Pending` (odłożone), `check`; testy `tests/{triggers,trigger_kinds}.rs` |
 | `src/sql/record.rs` | Wiersz jako wartość (0.11.0, 23e): `Shape` (pola), `Record`, budowa i czytanie pól (`row_constructor`, `bind_field`, `expand_row`, `whole_row`); testy `tests/records.rs`, zgodność CI w `data/postgres/records.sql` |
 | `src/sql/sqljson.rs`, `parser/json.rs` | SQL/JSON (0.11.0, 23f): `Bound::SqlJson`, `Target` (zamiana wartości z dokumentu na typ SQL z warunkiem domeny), `RowType` (typ wiersza tabeli), źródła w FROM (`Source::{Records, Table}`); testy `tests/sql_json.rs`, zgodność CI w `data/postgres/sql_json.sql` |
+| `src/sql/exec/copy.rs`, `parser/copy.rs` | `COPY` (0.11.0, 23g1): `Lines` (linie danych), `split` (pola), `Writer` (zapis wiersza jak w `INSERT`), `Output` (wiersze na tekst, CSV, JSON); testy `tests/copy.rs`, zgodność CI w `data/postgres/copy.sql` |
 | `src/sql/rowcmp.rs` | Krotki (0.7.0, 19d): `(a, b) op (c, d)`, `IN`, `IS NULL` zamieniane przy wiązaniu na zwykłe porównania; `(a, b) IN (SELECT ...)` = `SubqueryKind::CompareRow`; zgodność CI w `data/postgres/{rows,row_subquery}.sql` |
 | `src/sql/run.rs` | Wykonanie planu: `Cx` (źródło stron), `Query`, JOIN-y, podzapytania, grupowanie, sortowanie |
 | `src/sql/exec.rs` | INSERT/UPDATE/DELETE z indeksami i RETURNING, `Rows`, `Row` |
@@ -1033,6 +1038,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   buduje `table_row` według `ScopeTable::row`: `Nullable` = tabela po stronie NULL-i (brak wiersza to NULL), `Stored` = zapisane wyrażenie (`0A000`). Typ nie ma zapisu w pliku: **nowe miejsce zapisujące typ w katalogu musi odrzucić `DataType::Record`** (także w tablicy). Głębokość do 24 (`MAX_DEPTH`), bo tekst podwaja się z każdym poziomem.
 - **SQL/JSON (0.11.0, 23f, `sqljson.rs`)**: `ON ERROR` zastępuje tylko błędy danych (`is_soft`: kody 22 i 23), twarde zgłaszaj przez zewnętrzny `Result`. **Warunki domen ukryte w `SqlJson` i `RecordOp::Cast` widzi tylko `Bound::any_check`, nie `any`** (ich kolumna 0 to sprawdzana wartość), więc nowe pytanie o całe
   wyrażenie („czy woła funkcję”, „czy jest niezmienne”) musi sprawdzić oba. Funkcje parsera i wiązania są rozdzielone (`inline(never)`) z powodu stosu; nie łącz ich.
+- **`COPY` (0.11.0, 23g1, `exec/copy.rs`)**: `Writer` to kolejna droga zapisu wierszy obok `insert` i `InsertPlan`: **nowe sprawdzenie przy INSERT dopisz też w nim**. `COPY TO` z samego SELECT-u jest odczytem (`Prepared::is_reading_copy`) i działa na snapshocie, a z `RETURNING` albo funkcją piszącą
+  idzie przez pisarza. Wynik `TO STDOUT` to `State::Copy` w `Rows`: kawałki całych wierszy, nigdy przecięte w środku (liczy na to `copyOut` do `Writer`). Plik otwieraj tylko przez `target_path` + `open`/`create`: pilnują katalogu serwera i plików Jadeite.
 - **Indeks a typ użytkownika (23f)**: zmiana etykiet `ENUM` albo warunków domeny (także złagodzenie) zmienia wynik wyrażeń w indeksach, więc musi wołać `routine::rebuild_label_indexes` albo `rebuild_domain_indexes`. Warunek domeny wiąż przez `domain::bind_check_expr`: tylko ono mówi rejestratorowi widoku, że pozycje nie są z jego tekstu (`Recorder::check`).
 - **Krotki (0.7.0, 19d)**: same krotki zapisane wprost po obu stronach porównania (`rowcmp::involved`) są zamieniane na porównania kolumn; inaczej porównuje się wartości `record`. `<` ma postać `a <= x AND (a < x OR reszta)`, żeby pierwszy człon dał zakres
   na kluczu. `IN` z kilkoma krotkami to OR z AND-ów: `access::keys_of_any` robi z niego punkty klucza głównego (także `id = 1 OR id = 2`), a dołożone `a IN (...)`
@@ -1243,10 +1250,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Kolumny generowane: tylko `STORED` (`VIRTUAL` albo brak słowa → `0A000`); podmiana funkcji nie przelicza zapisanych wartości (jak w PostgreSQL); `ALTER COLUMN ... TYPE` liczy je od nowa z wyrażenia (PostgreSQL rzutuje stare).
 - Komentarze (22e): brak `obj_description`/`col_description`; JDBC oddaje komentarze tabel, widoków, kolumn, funkcji, procedur i typów, a pozostałe (indeksy, ograniczenia, sekwencje, wyzwalacze, sortowania, schematy) są zapisane, ale użytkownik ich nie odczyta. `NOT NULL` nie ma u nas nazwy, więc komentarz do niego → 42704.
 - Blokady doradcze: transakcja, która już pisze, czeka na nie z pisarzem w ręku; potrzebna sesja (tak jak `setseed`). `pg_typeof` daje tekst (nie `regtype`), `convert_to`/`convert_from` znają tylko UTF8, brak napisów `U&'...'`.
-- SQL poza planem (sprawdzone 22 grudnia 2026): partycje, `TABLESAMPLE`, `COPY`, role i `GRANT`, inne rozszerzenia, `pg_catalog`. Pełna lista dla użytkownika: `site/docs/limitations.md`.
+- SQL poza planem (sprawdzone 22 grudnia 2026): partycje, `TABLESAMPLE`, role i `GRANT`, inne rozszerzenia, `pg_catalog`. Pełna lista dla użytkownika: `site/docs/limitations.md`.
 - `EXPLAIN`: tylko opcje `ANALYZE`, `COSTS`, `TIMING`, `SUMMARY` i `FORMAT TEXT`; czas wyzwalaczy i kluczy obcych jest w węźle zmiany danych; złączenie celu ze źródłem (`UPDATE FROM`, `DELETE USING`, `MERGE`) nie ma własnej linii; sam `EXPLAIN MERGE` zgaduje klucz z szacunku (`ANALYZE` pokazuje prawdziwy).
 - `UPDATE ... FROM`, `DELETE ... USING` i `MERGE` bez równości między celem a źródłem porównują każdą parę wierszy; źródło jest w całości w pamięci.
 - `PRIMARY KEY DEFERRABLE`: brak blokad pojedynczych wierszy (`FOR UPDATE` blokuje całą bazę), wiersze nie leżą według klucza. `currval` tylko w sesji i ze stałą nazwą; po `ALTER SEQUENCE` i `RESTART IDENTITY` nieokreślony (55000). `CREATE TABLE AS` bez zmian danych w `WITH`.
+- `COPY`: bez `FORMAT binary`, `PROGRAM` i kodowań innych niż UTF-8, nie działa w funkcjach; dane `copyIn` są w całości w pamięci.
 - `BETWEEN SYMMETRIC` nie używa indeksu.
 - SQL: brak `ALTER INDEX` poza `RENAME TO`; brak podzapytań w `RETURNING`; agregat w oknie z `EXCLUDE` jest liczony od nowa dla każdego wiersza;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;

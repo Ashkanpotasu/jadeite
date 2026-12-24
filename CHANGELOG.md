@@ -51,6 +51,10 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `json_to_record`, `json_to_recordset`, `json_populate_record`, `json_populate_recordset`, their `jsonb_` variants, and `jsonb_populate_record_valid`. For example, `INSERT INTO t SELECT * FROM jsonb_populate_recordset(NULL::t, $1)` loads an array of objects into a table.
   - A row can be cast to the row type of a table or view: `ROW(1, 'a')::my_table`, `'(1,a)'::my_table`.
   - `json_object(text[])`, `json_strip_nulls`, the optional second argument of `jsonb_strip_nulls`, and the aggregates `json_agg_strict`, `json_object_agg_strict`, `json_object_agg_unique`, `json_object_agg_unique_strict` with their `jsonb_` variants.
+- **`COPY`** loads and saves whole tables or query results as text, CSV or JSON (JSON only for saving), with PostgreSQL 19's options, also in the older form `COPY t FROM 'file' CSV HEADER`:
+  - `COPY t TO 'file'` and `COPY t FROM 'file'` work with files. The file is read as a stream, so its size does not matter. In server mode only files in the server directory can be used, and an existing file is never replaced there.
+  - New methods in `JadeiteConnection`: `copyIn(sql, InputStream | Reader)` for `COPY ... FROM STDIN` and `copyOut(sql, OutputStream | Writer)` for `COPY ... TO STDOUT`, also over a server connection.
+  - Rows go through triggers, constraints, generated columns and foreign keys as with `INSERT`. An error names the line, the column and the value, and nothing is loaded. `ON_ERROR ignore` skips rows with invalid values, and `WHERE` loads only some rows.
 - **Smaller syntax:** `BETWEEN SYMMETRIC`, `TABLE name` as a short form of `SELECT * FROM name`, and integers written as `0x1F`, `0o17`, `0b101` or `1_000_000`.
 
 ### Changed

@@ -392,12 +392,12 @@ impl Conn {
             return Err(sql_error("25006", format!("cannot execute {verb} in a read-only transaction")));
         }
         if let Some(r) = &self.reader {
-            return r.with_dependent(|_, r| buffered(r.query(sql, params)?));
+            return r.with_dependent(|_, r| from_snapshot(r.query(sql, params)?, &info));
         }
         if !self.autocommit && self.isolation == Isolation::Serializable {
             if self.read_only {
                 let reader = Reader::new(self.db_arc(), |db| db.attach(&self.session).read());
-                let result = reader.with_dependent(|_, r| buffered(r.query(sql, params)?));
+                let result = reader.with_dependent(|_, r| from_snapshot(r.query(sql, params)?, &info));
                 self.reader = Some(reader);
                 return result;
             }
@@ -603,6 +603,15 @@ impl Conn {
         self.isolation = level;
         Ok(())
     }
+}
+
+/// Wynik instrukcji na snapshocie transakcji; `COPY ... TO 'plik'` daje tam wiersz z liczbą wierszy.
+fn from_snapshot(mut rows: Rows<'_>, info: &StatementInfo) -> Result<Outcome, Error> {
+    if info.returns_rows {
+        return buffered(rows);
+    }
+    let row = rows.next().transpose()?;
+    Ok(Outcome::Count(row.and_then(|r| r[0].as_i64()).unwrap_or(0) as u64))
 }
 
 fn buffered(rows: Rows<'_>) -> Result<Outcome, Error> {

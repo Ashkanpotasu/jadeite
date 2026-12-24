@@ -231,6 +231,13 @@ pub(super) fn statement<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> R
             let (f, _) = routine::bind_procedure(&env.binder(&session), name, args, *variadic)?;
             Ok(f.outs.iter().map(|o| ColumnInfo { name: o.0.clone(), data_type: o.1 }).collect())
         }
+        Statement::Copy(c) if c.from => {
+            if c.file.is_none() {
+                infer(0, DataType::Bytea);
+            }
+            Ok(Vec::new())
+        }
+        Statement::Copy(c) => super::copy::describe_source(p, env, c).map(|()| super::copy::columns()),
         Statement::CreateTableAs(c) => statement(p, env, &c.query).map(|_| Vec::new()),
         _ => Ok(Vec::new()), // pozostałe instrukcje nie mają wyrażeń, w których parametr dostałby typ
     }

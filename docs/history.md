@@ -1513,3 +1513,16 @@ Format pliku (27) i protokół (25) bez zmian.
 - **Błędy znalezione testami losowymi**, część w wydanej 0.10.0: indeks na wyrażeniu z `ENUM` nie był budowany od nowa po zmianie etykiety; pozycje z tekstu warunku domeny psuły tekst widoku przy przenoszeniu funkcji; niejednoznaczny wariant funkcji był zgłaszany jako uszkodzony plik; `make_timestamptz` (23b, niewydane) panikowało przy strefie z literą spoza ASCII.
 - Testy: `tests/sql_json.rs`, Java `SqlJsonTest`, nowe zapytania i indeksy w `differential.rs`, obiekty z JSON-em w `schema_changes.rs`, najgłębsze wejścia w teście stosu, dwa testy w `audit.rs`; sondy zgodności `sql_json.sql`.
 - **Porównanie z PostgreSQL 19:** 6 różnic w nowych sondach. Poprawione: `JSON_ARRAY(SELECT ...)` bez wierszy daje `[]`, a ścieżka może mieć typ `text`. Cztery są świadome (`sql_json.differences`), jedna z nich to błąd samego PostgreSQL (`JSON_SERIALIZE(jsonb RETURNING varchar)`).
+
+## 23g1: `COPY` (24 grudnia 2026)
+
+Format pliku (27) i protokół (25) bez zmian.
+
+- **Składnia (`sql/parser/copy.rs`)** ma nowy i stary zapis opcji oraz te same zakazy i kody błędów co PostgreSQL 19. Brakuje `FORMAT binary`, `PROGRAM` i kodowań innych niż UTF-8.
+- **`COPY FROM` (`sql/exec/copy.rs`)** czyta źródło linia po linii i od razu zapisuje wiersze tą samą drogą co `INSERT` (wyzwalacze, kolumny generowane, CHECK, indeksy, klucze obce). `WHERE` działa przed wyzwalaczami, a numer `IDENTITY` zużywa też wiersz odrzucony, jak w PostgreSQL.
+- **`COPY TO`** to zwykłe zapytanie, którego wiersze zamieniane są na tekst. Wynikiem `TO STDOUT` są dwie kolumny: `data bytea` (kawałki po ok. 64 KiB, zawsze całe wiersze) i `rows` (ile ich w kawałku).
+  Dzięki temu nie trzeba było nic dodawać do protokołu, a `copyOut` działa też przez serwer. `FROM STDIN` bierze dane jako jedyny parametr `$1`, więc `copyIn` trzyma je w pamięci.
+- **Pliki:** katalog serwera jest teraz w ustawieniach sesji (`Settings::directory`), bo `COPY` wykonuje się także w transakcji. Lokalnie istniejący plik jest zastępowany, jak w PostgreSQL, a na serwerze nigdy: klient z sieci mógłby zniszczyć cudzą bazę albo klucz TLS.
+  Plików Jadeite (baza, WAL, archiwum) `COPY` nie czyta ani nie nadpisuje.
+- **Błąd znaleziony testem losowym:** w CSV z `ESCAPE '\'` szybkie szukanie znaków specjalnych pomijało `\`, więc linia była ucinana w środku cudzysłowu.
+- Testy: `tests/copy.rs` (w tym losowe teksty w obie strony i losowe bajty), Java `CopyTest` (w procesie i przez serwer), przerwanie `COPY` przy każdym sprawdzeniu w `interrupt.rs`; sondy zgodności `copy.sql`.

@@ -1,5 +1,6 @@
 //! Wykonywanie instrukcji SQL na widoku stron (snapshot czytelnika albo transakcja pisarza).
 
+mod copy;
 mod describe;
 
 use std::borrow::Cow;
@@ -38,6 +39,7 @@ use crate::interrupt;
 use crate::pager::{PageRead, ReadSnapshot, WriteView};
 use crate::rowlock::{self, Mode};
 
+pub(crate) use copy::copy_to;
 pub use describe::{Description, Open, Settled};
 pub(super) use describe::{describe, infer, preferred_moment, unset};
 
@@ -100,6 +102,8 @@ pub struct Rows<'a> {
 
 enum State<'a> {
     Running(Box<(Cx<'a>, Query)>),
+    /// `COPY ... TO STDOUT`: wynikiem są kawałki tekstu z tych wierszy.
+    Copy(Box<(Cx<'a>, Query)>, Box<copy::Output>),
     /// Wiersze już policzone (zapytanie w transakcji piszącej).
     Ready(std::vec::IntoIter<Row>),
     Done,
@@ -177,14 +181,18 @@ impl Iterator for Rows<'_> {
         let result = match &mut self.state {
             State::Done => return None,
             State::Ready(rows) => return rows.next().map(Ok),
-            State::Running(r) => {
+            state => {
                 super::routine::enter();
                 // UTC jest zwykle już ustawione, a zmiana strefy kosztuje
                 let _zone = (self.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&self.zone));
                 let _enums = self.enums.as_ref().map(|_| enum_type::enter(self.enums.clone()));
                 let _domains = self.domains.as_ref().map(|_| domain::enter(self.domains.clone()));
                 let _seen = seqmem::Swapped::new(&mut self.seen.session);
-                r.1.next(&r.0).transpose()
+                match state {
+                    State::Running(r) => r.1.next(&r.0).transpose(),
+                    State::Copy(r, out) => out.chunk(|| r.1.next(&r.0)).transpose(),
+                    State::Ready(_) | State::Done => None, // są wyżej
+                }
             }
         };
         if !matches!(result, Some(Ok(_))) {
@@ -1154,6 +1162,8 @@ fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Re
         Statement::DropTrigger { name, table, if_exists, .. } => trigger::drop_trigger(w, env, name, table, *if_exists)?,
         Statement::AlterTriggerRename { name, table, new_name } => trigger::alter_trigger_rename(w, env, name, table, new_name)?,
         Statement::Backup(_) => return Err(super::backup_in_transaction()), // wykonuje je `Db`, bez pisarza
+        Statement::Copy(c) if c.from => return Ok(Outcome { count: copy::copy_from(w, env, c)?, ..Outcome::default() }),
+        Statement::Copy(c) => return copy::copy_to_ready(w, env, p, c),
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete { .. }
             if env.vars.is_none() && env.changes.is_none() && !explain::active() && let Some(c) = shared_change(w, env, p)? =>
         {

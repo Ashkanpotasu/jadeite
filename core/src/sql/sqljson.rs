@@ -250,7 +250,7 @@ fn populate_array(v: Src, elem: DataType, key: &str) -> Result<Value> {
 }
 
 /// Błąd danych, który wolno zastąpić klauzulą `ON ERROR`.
-fn is_soft(e: &Error) -> bool {
+pub(super) fn is_soft(e: &Error) -> bool {
     matches!(e, Error::Sql(_)) && matches!(e.sqlstate().get(..2), Some("22" | "23"))
 }
 

@@ -182,6 +182,25 @@ jdbcTemplate.update("BACKUP TO ?", "./backup/app.jdt");
 - An existing file is an error, so put a date in the name. Run it outside a transaction (`25001` otherwise).
 - A relative path starts from the application's working directory; in server mode, from the server directory, which the file cannot leave (`42501`).
 
+### Loading and saving data with COPY
+
+`copyIn` and `copyOut` (0.11.0) run `COPY` with a Java stream, embedded and over a server connection:
+
+```java
+JadeiteConnection jc = connection.unwrap(JadeiteConnection.class);
+try (InputStream in = Files.newInputStream(Path.of("customers.csv"))) {
+    long loaded = jc.copyIn("COPY customer FROM STDIN (FORMAT csv, HEADER)", in);
+}
+try (OutputStream out = Files.newOutputStream(Path.of("report.csv"))) {
+    jc.copyOut("COPY (SELECT * FROM sales) TO STDOUT (FORMAT csv, HEADER)", out);
+}
+```
+
+- The data is UTF-8. `copyOut` writes it in pieces; `copyIn` keeps the whole input in memory.
+- For a very large file use `COPY customer FROM '/path/file.csv'`, which the engine reads as a stream.
+- An existing file is replaced by `COPY ... TO 'file'`, as in PostgreSQL, but Jadeite's own database files are refused.
+- In server mode the path is on the server. It must stay inside the server directory (`42501`), and existing files are not replaced (`58P02`).
+
 ## Server mode <small>0.4.0</small>
 
 Like H2, Jadeite can run as a server that applications connect to over TCP. The server is a class in the driver JAR:

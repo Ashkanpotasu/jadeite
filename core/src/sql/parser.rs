@@ -67,7 +67,7 @@ const FUTURE_TYPES: &[&str] = &[
 
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
 const FUTURE_STATEMENTS: &[&str] = &[
-    "analyze", "begin", "checkpoint", "close", "cluster", "commit", "copy", "deallocate", "declare", "discard", "end", "execute", "fetch",
+    "analyze", "begin", "checkpoint", "close", "cluster", "commit", "deallocate", "declare", "discard", "end", "execute", "fetch",
     "grant", "listen", "lock", "move", "notify", "prepare", "release", "revoke", "rollback", "savepoint", "start", "unlisten",
     "vacuum",
 ];
@@ -605,6 +605,15 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
             }
             walk_items(&m.returning, calls, tables);
         }
+        Statement::Copy(c) => {
+            match &c.what {
+                CopyWhat::Table { name, .. } => push_unique(tables, &name.name.text),
+                CopyWhat::Query(q) => collect_calls(q, calls, tables),
+            }
+            if let Some(f) = &c.filter {
+                walk_expr(f, calls, tables);
+            }
+        }
         Statement::Call { name, args, .. } => {
             push_unique(calls, &name.name.text);
             args.iter().for_each(|a| walk_expr(a, calls, tables));
@@ -730,6 +739,7 @@ pub fn rename_in_expr(text: &str, old: &str, new: &str, table: bool) -> Result<S
     Ok(out)
 }
 
+mod copy;
 mod json;
 pub mod plpgsql;
 
@@ -1266,6 +1276,7 @@ impl<'a> Parser<'a> {
             "reindex" => self.reindex(),
             "vacuum" => self.vacuum(),
             "backup" => self.backup(),
+            "copy" => self.copy(),
             "create" if self.is_kw_at(1, "function") || (self.is_kw_at(1, "or") && self.is_kw_at(3, "function")) => self.create_function(false),
             "create" if self.is_kw_at(1, "procedure") || (self.is_kw_at(1, "or") && self.is_kw_at(3, "procedure")) => self.create_function(true),
             "do" => self.do_block(),

@@ -840,3 +840,6 @@ Fat LTO wydłuża budowanie jednego programu z ok. 30 do 66 s, więc od 23b maj�
 
 23f (SQL/JSON) wobec 23e: 21 pomiarów SQL, stara i nowa wersja naprzemiennie po 5 razy, różnice od −2,1% do +2,0%, a sortowanie z LIMIT +5,4% (czas; niepowtórzone). `bench.rs` nie był uruchamiany.
 Nowe funkcje na 100 tys. dokumentów po dwa obiekty (200 tys. wierszy; mediana z 9): `jsonb_array_elements` z `->>` 100 ms, `jsonb_to_recordset` 99 ms, `JSON_TABLE` 206 ms (każda kolumna to osobna ścieżka); jedna wartość z dokumentu: `->>` 45 ms, `JSON_VALUE` 66 ms.
+
+23g1 (`COPY`): 1 mln wierszy po 5 kolumn (61 MB tekstu, plik na dysku, jeden przebieg): zapis `COPY TO` 0,59 s, wczytanie `COPY FROM` 0,55 s, CSV tak samo; dla porównania `INSERT ... SELECT` tych samych wierszy 1,1 s (razem z ich policzeniem).
+Zwykłe zapytania wobec 23f: 21 pomiarów, stara i nowa wersja naprzemiennie po 5 razy, różnice czasu od −4,2% do +1,8%. `bench.rs` nie był uruchamiany.

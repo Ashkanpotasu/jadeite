@@ -273,6 +273,10 @@ pub struct Prepared(Arc<parser::Parsed>);
 impl Prepared {
     /// Sprawdza liczbę i poprawność parametrów (tak samo jak [`Shared::prepare`]).
     pub fn validate_params(&self, params: &[Value]) -> Result<()> {
+        if params.is_empty() && matches!(&self.0.stmt, ast::Statement::Copy(c) if c.from && c.file.is_none()) {
+            return Err(sql_err("0A000", "COPY FROM STDIN needs the data to load")
+                .with_hint("In Java use JadeiteConnection.copyIn; in Rust pass the data as the only parameter."));
+        }
         if params.len() != self.0.params {
             return Err(sql_err(
                 "08P01",
@@ -329,6 +333,23 @@ impl Prepared {
             ast::Statement::Update(u) => !u.returning.is_empty(),
             ast::Statement::Delete { returning, .. } => !returning.is_empty(),
             ast::Statement::Merge(m) => !m.returning.is_empty(),
+            ast::Statement::Copy(c) => !c.from && c.file.is_none(),
+            _ => false,
+        }
+    }
+
+    /// `COPY ... TO 'plik'`: wykonuje się jak zapytanie, ale wynikiem jest liczba wierszy.
+    pub fn copies_to_file(&self) -> bool {
+        matches!(&self.0.stmt, ast::Statement::Copy(c) if !c.from && c.file.is_some())
+    }
+
+    /// `COPY ... TO` z zapytania, które samo niczego nie zmienia.
+    fn is_reading_copy(&self) -> bool {
+        match &self.0.stmt {
+            ast::Statement::Copy(c) if !c.from => match &c.what {
+                ast::CopyWhat::Table { .. } => true,
+                ast::CopyWhat::Query(q) => matches!(&**q, ast::Statement::Select(s) if s.with.iter().all(|c| c.dml.is_none())),
+            },
             _ => false,
         }
     }
@@ -338,7 +359,7 @@ impl Prepared {
         if matches!(self.executed(), ast::Statement::Explain(..)) {
             return false; // sam opis niczego nie wykonuje
         }
-        !self.is_select() && !self.is_session_command() && self.savepoint().is_none() && !self.is_backup() || self.0.sequences || self.0.lock.is_some() || self.has_modifying_cte()
+        !self.is_select() && !self.is_session_command() && self.savepoint().is_none() && !self.is_backup() && !self.is_reading_copy() || self.0.sequences || self.0.lock.is_some() || self.has_modifying_cte()
     }
 
     /// Czy instrukcja zmienia coś poza wierszami tabel (sekwencje, punkty przywracania)?
@@ -422,7 +443,10 @@ impl Shared {
     }
 
     pub(crate) fn stmt_calls_writer(&self, p: &mut dyn PageRead, private: bool, stmt: &ast::Statement) -> Result<bool> {
-        let stmt = executed(stmt);
+        let stmt = match executed(stmt) {
+            ast::Statement::Copy(c) if let ast::CopyWhat::Query(q) = &c.what => q,
+            s => s,
+        };
         if !matches!(stmt, ast::Statement::Select(_)) || !self.objects.has_writing_objects(p, private)? {
             return Ok(false);
         }
@@ -508,6 +532,7 @@ impl Shared {
                 _ => exec::select(source, self, env, &p.0, s, false).map(|r| r.0),
             },
             ast::Statement::Explain(options, stmt) => exec::explain(source, env, stmt, *options),
+            ast::Statement::Copy(c) if !c.from => exec::copy_to(source, self, env, &p.0, c),
             _ => Err(sql_err("25006", "cannot change data in a read-only transaction")),
         };
         rows.map_err(|e| e.with_char_position(sql))
@@ -660,6 +685,12 @@ pub(crate) fn no_savepoint(name: &str) -> Error {
 
 pub(crate) fn no_rows() -> Error {
     sql_err("02000", "no results were returned by the query; use execute()")
+}
+
+/// Liczba wierszy z `COPY ... TO 'plik'` wykonanego na snapshocie.
+pub(crate) fn only_count(mut rows: Rows) -> Result<u64> {
+    let row = rows.next().transpose()?;
+    Ok(row.and_then(|r| r[0].as_i64()).unwrap_or(0) as u64)
 }
 
 pub(crate) fn unexpected_rows() -> Error {
