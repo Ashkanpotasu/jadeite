@@ -79,11 +79,12 @@ fn target_path(env: Env, file: &Expr) -> Result<PathBuf> {
 /// Otwiera plik do czytania. Plików samej bazy nie czytamy jako danych.
 fn open(path: &Path) -> Result<File> {
     let failed = |e: io::Error| file_error(path, "open", &e);
-    let mut f = File::open(path).map_err(failed)?;
-    let meta = f.metadata().map_err(failed)?;
-    if meta.is_dir() {
+    if path.is_dir() {
+        // przed otwarciem: Windows katalogu w ogóle nie otworzy i zgłosiłby brak uprawnień
         return Err(sql_err("42809", format!("\"{}\" is a directory", path.display())));
     }
+    let mut f = File::open(path).map_err(failed)?;
+    let meta = f.metadata().map_err(failed)?;
     if meta.is_file() {
         if is_database(&mut f).map_err(failed)? {
             return Err(sql_err("42809", format!("\"{}\" is a Jadeite database file", path.display())));
@@ -109,7 +110,7 @@ fn create(env: Env, path: &Path) -> Result<File> {
     if env.settings.directory.is_some() {
         return File::create_new(path).map_err(failed);
     }
-    if path.is_file() {
+    if path.is_file() || path.is_dir() {
         open(path)?;
     }
     File::create(path).map_err(failed)

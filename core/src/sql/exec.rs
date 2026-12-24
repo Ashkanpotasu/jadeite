@@ -3815,7 +3815,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                 let condition = cl
                     .condition
                     .as_ref()
-                    .map(|c| src_b.boolean(c, "WHEN").map_err(&refer_target))
+                    .map(|c| src_b.boolean(c, "WHEN").map_err(refer_target))
                     .transpose()?;
                 let action = match &cl.action {
                     MergeAction::DoNothing => BoundMergeAction::DoNothing,
@@ -3846,7 +3846,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                             bound_vals.push(match e {
                                 Some(e) => {
                                     check_given(col, *overriding)?;
-                                    src_b.assign(e, label, col.ty).map_err(&refer_target)?
+                                    src_b.assign(e, label, col.ty).map_err(refer_target)?
                                 }
                                 None => default_expr(&plain, &t, c)?,
                             });

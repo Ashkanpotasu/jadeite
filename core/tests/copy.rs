@@ -261,7 +261,9 @@ fn files() {
 
     let missing = dir.file("missing.csv");
     assert_eq!(failed(s.execute(&format!("COPY t FROM '{missing}'"), &[])).0, "58P01");
-    assert_eq!(failed(s.execute(&format!("COPY t FROM '{}'", dir.0.display()), &[])).0, "42809");
+    for way in ["FROM", "TO"] {
+        assert_eq!(failed(s.execute(&format!("COPY t {way} '{}'", dir.0.display()), &[])).0, "42809", "katalog zamiast pliku");
+    }
     // pliki bazy są nietykalne
     for sql in [format!("COPY t TO '{path}'"), format!("COPY t FROM '{path}'"), format!("COPY t TO '{path}-wal'")] {
         assert!(["42809", "42501"].contains(&failed(s.execute(&sql, &[])).0.as_str()), "{sql}");

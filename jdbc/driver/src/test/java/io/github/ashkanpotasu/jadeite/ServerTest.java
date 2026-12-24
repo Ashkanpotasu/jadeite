@@ -15,6 +15,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -512,18 +513,36 @@ class ServerTest {
 
     @Test
     void hugeDeclaredFrameDoesNotPreallocate() throws Exception {
-        try (Socket s = new Socket()) {
-            s.connect(new InetSocketAddress("127.0.0.1", server.port()));
-            OutputStream out = s.getOutputStream();
-            out.write(new byte[] {(byte) 0xf8, (byte) 0xff, (byte) 0xff, (byte) 0x7f}); // len = Integer.MAX_VALUE - 8
-            out.write(new byte[10]); // tylko 10 bajtów z zadeklarowanych ~2 GiB
-            out.flush();
-            s.shutdownOutput();
-            assertEquals(-1, s.getInputStream().read()); // serwer zamyka po uciętej ramce, bez alokacji 2 GiB
+        for (boolean loggedIn : new boolean[] {false, true}) {
+            try (Socket s = new Socket()) {
+                s.connect(new InetSocketAddress("127.0.0.1", server.port()));
+                s.setSoTimeout(10_000);
+                OutputStream out = s.getOutputStream();
+                if (loggedIn) { // przed powitaniem obowiązuje dużo mniejszy limit ramki
+                    sendRawFrame(out, new Wire.Writer().u8(Engine.HANDSHAKE).u32(Engine.PROTOCOL).str("").toArray());
+                    assertEquals(0, new Wire.Reader(readRawFrame(s.getInputStream())).readByte());
+                }
+                sendTruncatedHugeFrame(s, out);
+            }
         }
         try (Connection c = open("alive.jdt")) { // serwer żyje
             c.createStatement().executeUpdate("CREATE TABLE t (id INT PRIMARY KEY)");
         }
+    }
+
+    /** Serwer ma zamknąć połączenie po uciętej ramce, bez alokacji 2 GiB. */
+    private static void sendTruncatedHugeFrame(Socket s, OutputStream out) throws IOException {
+        int read;
+        try {
+            out.write(new byte[] {(byte) 0xf8, (byte) 0xff, (byte) 0xff, (byte) 0x7f}); // len = Integer.MAX_VALUE - 8
+            out.write(new byte[10]); // tylko 10 bajtów z zadeklarowanych ~2 GiB
+            out.flush();
+            s.shutdownOutput();
+            read = s.getInputStream().read();
+        } catch (SocketException e) {
+            read = -1; // zamknięcie z nieprzeczytanymi bajtami klient widzi jako „Connection reset”, zależnie od systemu i chwili
+        }
+        assertEquals(-1, read);
     }
 
     @Test
