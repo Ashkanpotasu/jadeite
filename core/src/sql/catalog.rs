@@ -186,7 +186,8 @@ const MATERIALIZED: u8 = 4;
 /// Wersja 9 (format 25): za nimi schematy sortowań, kluczy obcych i funkcji wyzwalaczy.
 /// Wersja 10 (22e) ma na końcu komentarze.
 /// Wersja 11 (format 27) ma za nimi numery indeksów z `NULLS NOT DISTINCT`.
-const TABLE_VERSION: u8 = 11;
+/// Wersja 12 (też format 27) ma za nimi ograniczenia CHECK i klucze obce, których stare wiersze nie są sprawdzone (`NOT VALID`).
+const TABLE_VERSION: u8 = 12;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
 const PARTIAL: u8 = 4;
 /// Indeks GIN (format 14): za częściami bajt klasy operatorów ([`Ops::code`]).
@@ -723,6 +724,8 @@ pub struct Check {
     pub name: String,
     pub expr: Expr,
     pub text: String,
+    /// Dodane z `NOT VALID`: wiersze sprzed ograniczenia mogą go nie spełniać.
+    pub not_valid: bool,
     pub comment: Comment,
 }
 
@@ -737,6 +740,8 @@ pub struct ForeignKey {
     pub on_delete: Action,
     pub on_update: Action,
     pub defer: Deferral,
+    /// Jak w [`Check`].
+    pub not_valid: bool,
     pub comment: Comment,
 }
 
@@ -1341,6 +1346,14 @@ fn encode_table(t: &Table) -> Vec<u8> {
     let equal: Vec<_> = t.indexes.iter().enumerate().filter(|(_, ix)| ix.nulls_equal).map(|(i, _)| i as u64).collect();
     put_varint(&mut out, equal.len() as u64);
     equal.into_iter().for_each(|i| put_varint(&mut out, i));
+    let checks = t.checks.iter().enumerate().filter(|(_, c)| c.not_valid).map(|(i, _)| (ON_CHECK, i));
+    let foreign = t.foreign.iter().enumerate().filter(|(_, f)| f.not_valid).map(|(i, _)| (ON_FOREIGN, i));
+    let not_valid: Vec<_> = checks.chain(foreign).collect();
+    put_varint(&mut out, not_valid.len() as u64);
+    for (kind, i) in not_valid {
+        out.push(kind);
+        put_varint(&mut out, i as u64);
+    }
     out
 }
 
@@ -1745,7 +1758,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
         }
         for _ in 0..r.len()? {
             let (name, text) = (r.string()?, r.string()?);
-            checks.push(Check { name, expr: parse_expr(&text).map_err(|_| corrupt())?, text, comment: None });
+            checks.push(Check { name, expr: parse_expr(&text).map_err(|_| corrupt())?, text, not_valid: false, comment: None });
         }
     }
     if version >= 3 {
@@ -1754,7 +1767,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             let target = columns.iter().map(|_| r.string()).collect::<Result<_>>()?;
             let mut action = || ACTIONS.get(usize::from(r.u8()?)).copied().ok_or_else(corrupt);
             let (on_delete, on_update) = (action()?, action()?);
-            foreign.push(ForeignKey { name, columns, schema: DEFAULT_SCHEMA.to_string(), table, target, on_delete, on_update, defer: Deferral::Never, comment: None });
+            foreign.push(ForeignKey { name, columns, schema: DEFAULT_SCHEMA.to_string(), table, target, on_delete, on_update, defer: Deferral::Never, not_valid: false, comment: None });
         }
     }
     let kind = if version < 5 { 0 } else { r.u8()? };
@@ -1854,6 +1867,19 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             let i = r.len()?;
             let ix = indexes.get_mut(i).filter(|ix| ix.is_unique() && ix.is_btree() && !ix.primary && !ix.nulls_equal).ok_or_else(corrupt)?;
             ix.nulls_equal = true;
+        }
+    }
+    if version >= 12 {
+        for _ in 0..r.len()? {
+            let (kind, i) = (r.u8()?, r.len()?);
+            let flag = match kind {
+                ON_CHECK => checks.get_mut(i).map(|c| &mut c.not_valid),
+                ON_FOREIGN => foreign.get_mut(i).map(|f| &mut f.not_valid),
+                _ => None,
+            };
+            if std::mem::replace(flag.ok_or_else(corrupt)?, true) {
+                return Err(corrupt());
+            }
         }
     }
     if materialized.is_some() && !triggers.is_empty() {

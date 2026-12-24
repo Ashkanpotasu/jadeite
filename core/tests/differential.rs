@@ -186,6 +186,9 @@ const INDEXES: &[&str] = &[
     "CREATE INDEX ON {T} (sc COLLATE \"C\", a)",
     "CREATE INDEX ON {T} (sp COLLATE ai DESC)",
     "CREATE INDEX ON {T} (lower(sp))",
+    "CREATE INDEX ON {T} (sp text_pattern_ops)",
+    "CREATE INDEX ON {T} (a, s DESC)",
+    "CREATE INDEX ON {T} USING hash (s)",
     "CREATE INDEX ON {T} (a) WHERE sc = 'A'",
     "CREATE INDEX ON {T} (a) WHERE a > 1",
     "CREATE INDEX ON {T} (b) WHERE b <= 5 AND b <> 1",
@@ -264,7 +267,8 @@ fn atom(rng: &mut Rng, q: &str) -> String {
         8 => format!("{name} BETWEEN {}{} AND {}", rng.pick(&["", "SYMMETRIC "]), k(rng), k(rng)),
         9 => format!("{name} IS {}NULL", rng.pick(&["", "NOT "])),
         10 => format!("{name} IS {}DISTINCT FROM {}", rng.pick(&["", "NOT "]), k(rng)),
-        _ if matches!(c.name, "s" | "sc" | "sp") => format!("{name} LIKE {}", rng.pick(&["'a%'", "'ab%'", "'a\\_%'", "'%'", "'ż%'", "'a'", "'_'"])),
+        _ if matches!(c.name, "s" | "sc" | "sp") && rng.below(4) == 0 => format!("({name} LIKE 'a%' AND {name} {} {})", rng.pick(&["<", ">", ">="]), k(rng)),
+        _ if matches!(c.name, "s" | "sc" | "sp") => format!("{name} LIKE {}", rng.pick(&["'a%'", "'ab%'", "'a\\_%'", "'%'", "'ż%'", "'a'", "'_'", "'A_%'", "'a|%%' ESCAPE '|'", "'ó' || '%'", "NULL::text"])),
         _ => format!("{name} = {}", k(rng)),
     }
 }

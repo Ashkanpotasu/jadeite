@@ -188,7 +188,7 @@ fn aborted() -> Error {
 impl Conn {
     /// `server_dir`: katalog serwera, poza którym `BACKUP TO` nie może pisać.
     pub fn new(db: Arc<Db>, server_dir: Option<PathBuf>) -> Conn {
-        let session = SessionHandle::default();
+        let session = db.session().handle().clone();
         if let Some(dir) = server_dir {
             session.confine_to(dir);
         }

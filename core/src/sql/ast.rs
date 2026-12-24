@@ -365,6 +365,8 @@ pub enum Statement {
     SetSchema { kind: SchemaObjKind, name: ObjectName, args: Option<Vec<TypeName>>, if_exists: bool, schema: Name },
     /// Rozszerzenie wbudowane (`vector`, `plpgsql`): instrukcja nic nie robi.
     CreateExtension,
+    /// Instrukcja, która w Jadeite nic nie zmienia (np. `OWNER TO`): sprawdza tylko, czy obiekt istnieje.
+    NoEffect { on: Option<CommentOn>, if_exists: bool },
     CreateTableAs(Box<CreateTableAs>),
     /// `COMMENT ON ... IS`: `None` (także pusty tekst) usuwa komentarz.
     Comment { on: CommentOn, text: Option<String> },
@@ -394,7 +396,7 @@ pub enum Statement {
     /// `ALTER [MATERIALIZED] VIEW ... RENAME [COLUMN] ...` lub `SET SCHEMA`.
     AlterView { name: ObjectName, if_exists: bool, action: Alter, materialized: bool },
     AlterTable { name: ObjectName, if_exists: bool, actions: Vec<Alter> },
-    AlterSequence { name: ObjectName, if_exists: bool, increment: Option<i64>, restart: Option<Option<i64>> },
+    AlterSequence { name: ObjectName, if_exists: bool, increment: Option<i64>, restart: Option<Option<i64>>, owned_by: Option<OwnedBy> },
     Insert(Insert),
     Select(Box<Select>),
     /// `EXPLAIN [ANALYZE] instrukcja`: opis wykonania; z `ANALYZE` instrukcja naprawdę się wykonuje.
@@ -406,7 +408,7 @@ pub enum Statement {
     With { list: Box<Select>, body: Box<Statement> },
     /// `TRUNCATE [TABLE] [ONLY] nazwa [*], ... [RESTART | CONTINUE IDENTITY] [CASCADE | RESTRICT]`.
     Truncate { names: Vec<ObjectName>, restart: bool, cascade: bool },
-    CreateSequence { name: ObjectName, if_not_exists: bool, temporary: bool, options: SequenceOptions },
+    CreateSequence { name: ObjectName, if_not_exists: bool, temporary: bool, options: SequenceOptions, owned_by: OwnedBy },
     DropSequence { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     CreateIndex {
         name: Option<Name>,
@@ -683,7 +685,11 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Alter {
     /// Element jak w CREATE TABLE: kolumna (z ograniczeniami) albo samo ograniczenie.
-    Add { if_not_exists: bool, element: CreateTable },
+    Add { if_not_exists: bool, element: CreateTable, not_valid: bool },
+    /// `VALIDATE CONSTRAINT`
+    Validate(Name),
+    /// Zmiana bez skutku; kolumna albo indeks muszą istnieć.
+    NoEffect { column: Option<Name>, index: Option<Name> },
     DropColumn { name: Name, if_exists: bool, cascade: bool },
     DropConstraint { name: Name, if_exists: bool, cascade: bool },
     Type { column: Name, ty: TypeName, collation: Option<ObjectName>, using: Option<Expr> },
@@ -695,7 +701,7 @@ pub enum Alter {
     DropIdentity { column: Name, if_exists: bool },
     /// `ADD GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY [(opcje)]`; granice sekwencji zależą od typu kolumny, więc opcje są tu dla
     /// smallint, integer i bigint (`Err` = komunikat, dlaczego nie pasują do tego typu).
-    AddIdentity { column: Name, identity: Identity, options: [Result<SequenceOptions, String>; 3] },
+    AddIdentity { column: Name, identity: Identity, options: [Result<SequenceOptions, String>; 3], sequence: Option<ObjectName> },
     /// `SET GENERATED ALWAYS | BY DEFAULT`, `SET INCREMENT BY n`, `RESTART [WITH n]` kolumny IDENTITY.
     Identity { column: Name, generated: Option<Identity>, increment: Option<i64>, restart: Option<Option<i64>> },
     RenameTable(Name),
@@ -707,6 +713,9 @@ pub enum Alter {
     /// `ENABLE | DISABLE TRIGGER { name | ALL | USER }`.
     Trigger { target: TriggerTarget, enable: bool },
 }
+
+/// `OWNED BY tabela.kolumna`; `None` = `NONE`.
+pub type OwnedBy = Option<(ObjectName, Name)>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TriggerTarget {
@@ -1409,6 +1418,8 @@ pub struct CreateFunction {
     pub volatility: Volatility,
     pub strict: bool,
     pub body: String,
+    /// Treść z `RETURN` albo `BEGIN ATOMIC`: sprawdzana zawsze, także przy `check_function_bodies = off`.
+    pub inline: bool,
 }
 
 /// Moment wywołania wyzwalacza.

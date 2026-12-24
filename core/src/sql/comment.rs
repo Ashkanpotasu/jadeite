@@ -159,6 +159,46 @@ pub fn set(w: &mut WriteView, env: Env, on: &CommentOn, text: Option<&str>) -> R
     }
 }
 
+/// Czy obiekt instrukcji bez skutku (`OWNER TO`) istnieje? `if_exists`: brak nie jest błędem.
+pub fn require(w: &mut WriteView, env: Env, on: &CommentOn, if_exists: bool) -> Result<()> {
+    match found(w, env, on) {
+        Err(Error::Sql(e)) if if_exists && matches!(e.code, "42P01" | "42704" | "42883" | "3F000") => Ok(()),
+        r => r,
+    }
+}
+
+fn found(w: &mut WriteView, env: Env, on: &CommentOn) -> Result<()> {
+    let is = |ok: bool, n: &ObjectName, what: &str| if ok { Ok(()) } else { Err(view::not_a(&n.name, what)) };
+    match on {
+        CommentOn::Table(n) => is(relation(w, env, n)?.table(false).is_some(), n, "table"),
+        CommentOn::MatView(n) => is(relation(w, env, n)?.table(true).is_some(), n, "materialized view"),
+        CommentOn::View(n) => is(matches!(relation(w, env, n)?, Relation::View(_)), n, "view"),
+        CommentOn::Index(n) => is(matches!(relation(w, env, n)?, Relation::Index(_)), n, "index"),
+        CommentOn::Sequence(n) => is(matches!(relation(w, env, n)?, Relation::Sequence(_)), n, "sequence"),
+        CommentOn::Schema(n) => match catalog::schema_exists(&mut *w, temp::real(Some(&n.text), env.search_path()).unwrap_or(&n.text))? {
+            true => Ok(()),
+            false => Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", n.text), n.pos)),
+        },
+        CommentOn::Type(n) => user_type(w, env, n).map(drop),
+        CommentOn::Domain(n) => domain(w, env, n).map(drop),
+        CommentOn::Collation(n) => {
+            let c = env.shared.objects.resolve_collation(&mut *w, true, env.search_path(), n)?;
+            c.map(drop).ok_or_else(|| collation::unknown(&n.name))
+        }
+        CommentOn::Routine(target, kind) => routine::resolve_target(w, env, target, *kind)?.map(drop).ok_or_else(|| routine::missing(target, *kind)),
+        // te miejsca mają tylko komentarze
+        CommentOn::Column(..) | CommentOn::Constraint(..) | CommentOn::Trigger(..) | CommentOn::DomainConstraint(..) => Ok(()),
+    }
+}
+
+/// `ALTER TABLE nazwa OWNER TO`: tak samo działa dla widoków, indeksów i sekwencji.
+pub fn require_relation(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: bool) -> Result<()> {
+    match relation(w, env, n) {
+        Err(Error::Sql(e)) if if_exists && matches!(e.code, "42P01" | "3F000") => Ok(()),
+        r => r.map(drop),
+    }
+}
+
 /// Co stoi pod nazwą relacji. Indeks niesie swoją tabelę.
 enum Relation {
     /// Także widok zmaterializowany.

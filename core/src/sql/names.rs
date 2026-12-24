@@ -274,6 +274,29 @@ pub fn sequence_literal(name: &str) -> String {
     shown(Kind::Sequence, None, name)
 }
 
+/// Wartość domyślna `nextval` z tej sekwencji.
+pub fn next_value(name: &str) -> Result<(Expr, String)> {
+    let text = format!("nextval({}::regclass)", sequence_literal(name));
+    Ok((parse_expr(&text)?, text))
+}
+
+/// Czy wyrażenie ze schematu `schema` to dokładnie `nextval('sekwencja'[::regclass])`?
+pub fn takes_from(text: &str, schema: &str, sequence: &str) -> bool {
+    let Ok(tokens) = tokenize(text) else { return false };
+    let mut toks = tokens.iter().map(|t| &t.tok).take_while(|t| **t != Tok::Eof).collect::<Vec<_>>();
+    if let [Tok::Word(p), Tok::Op("."), ..] = toks[..]
+        && p == "pg_catalog"
+    {
+        toks.drain(..2);
+    }
+    let literal = match toks[..] {
+        [Tok::Word(f), Tok::Op("("), Tok::String(s), Tok::Op(")")] if f == "nextval" => s,
+        [Tok::Word(f), Tok::Op("("), Tok::String(s), Tok::Op("::"), Tok::Word(t), Tok::Op(")")] if f == "nextval" && t == "regclass" => s,
+        _ => return false,
+    };
+    matches!(parse_regclass(literal), Ok((s, name)) if name == sequence && s.as_deref().is_none_or(|s| s == schema))
+}
+
 fn anchor_from(w: &mut WriteView, path: &[String], schema: &str, text: &str) -> Result<Option<String>> {
     let mut edits = Vec::new();
     for f in find(text)?.into_iter().filter(|f| f.schema.is_none()) {

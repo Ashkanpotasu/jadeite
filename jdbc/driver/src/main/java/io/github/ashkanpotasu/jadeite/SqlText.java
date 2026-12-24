@@ -126,15 +126,32 @@ final class SqlText {
         return new Translated(out.toString(), n);
     }
 
-    /** Instrukcje rozdzielone średnikami (poza napisami i komentarzami), bez pustych. */
+    /**
+     * Instrukcje rozdzielone średnikami (poza napisami i komentarzami), bez pustych. Średniki w treści funkcji
+     * {@code BEGIN ATOMIC ... END} niczego nie dzielą.
+     */
     static List<String> split(String sql) {
         if (sql.indexOf(';') < 0) {
             return List.of(sql);
         }
         List<String> parts = new ArrayList<>();
         int start = 0, i = 0, len = sql.length();
+        int body = 0; // ile END zamyka treść funkcji (CASE też kończy się słowem END)
+        String previous = "";
         while (i <= len) {
-            if (i == len || sql.charAt(i) == ';') {
+            if (i < len && isWordChar(sql.charAt(i)) && skip(sql, i) == i) {
+                int from = i;
+                while (i < len && (isWordChar(sql.charAt(i)) || sql.charAt(i) == '$')) {
+                    i++;
+                }
+                String word = sql.substring(from, i).toLowerCase(Locale.ROOT);
+                if (body == 0) {
+                    body = word.equals("atomic") && previous.equals("begin") ? 1 : 0;
+                } else if (from == 0 || sql.charAt(from - 1) != '.') {
+                    body += word.equals("case") ? 1 : word.equals("end") ? -1 : 0;
+                }
+                previous = word;
+            } else if (i == len || sql.charAt(i) == ';' && body == 0) {
                 String part = sql.substring(start, i);
                 if (codeEnd(part) > 0) {
                     parts.add(part);

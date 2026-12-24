@@ -843,3 +843,6 @@ Nowe funkcje na 100 tys. dokumentów po dwa obiekty (200 tys. wierszy; mediana z
 
 23g1 (`COPY`): 1 mln wierszy po 5 kolumn (61 MB tekstu, plik na dysku, jeden przebieg): zapis `COPY TO` 0,59 s, wczytanie `COPY FROM` 0,55 s, CSV tak samo; dla porównania `INSERT ... SELECT` tych samych wierszy 1,1 s (razem z ich policzeniem).
 Zwykłe zapytania wobec 23f: 21 pomiarów, stara i nowa wersja naprzemiennie po 5 razy, różnice czasu od −4,2% do +1,8%. `bench.rs` nie był uruchamiany.
+
+23g2 (składnia `pg_dump`, `LIKE 'abc%'` z indeksu): tabela 500 tys. wierszy, `LIKE 'name 1234%'` znajduje 111 wierszy: z indeksem 0,11 ms, pełny skan 66,5 ms (jeden przebieg).
+Zwykłe zapytania wobec 23g1: 21 pomiarów, stara i nowa wersja naprzemiennie po 5 razy, różnice czasu od −2,4% do +1,1%. `bench.rs` nie był uruchamiany.

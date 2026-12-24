@@ -1036,6 +1036,7 @@ pub(super) fn execute_in_fn(w: &mut WriteView, env: Env, p: &Parsed) -> Result<O
 
 /// Wykonuje dowolną instrukcję w transakcji piszącej.
 pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome> {
+    p.ignored.iter().for_each(|m| routine::warn(m.clone()));
     let Statement::Explain(options, stmt) = &p.stmt else { return execute_stmt(w, env, p, &p.stmt) };
     let rows = if options.analyze {
         let recording = explain::start(*options);
@@ -1093,6 +1094,11 @@ fn create_table_as(w: &mut WriteView, env: Env, p: &Parsed, c: &CreateTableAs) -
 fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<Outcome> {
     match stmt {
         Statement::Empty | Statement::CreateExtension => {}
+        Statement::NoEffect { on, if_exists } => {
+            if let Some(on) = on {
+                super::comment::require(w, env, on, *if_exists)?;
+            }
+        }
         Statement::CreateSchema { name, if_not_exists } => ddl::create_schema(w, env, name, *if_not_exists)?,
         Statement::DropSchema { names, if_exists, cascade } => ddl::drop_schema(w, env, names, *if_exists, *cascade)?,
         Statement::AlterSchemaRename { name, new_name } => ddl::alter_schema_rename(w, env, name, new_name)?,
@@ -1130,14 +1136,22 @@ fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Re
                 _ => return Err(sql_err("0A000", "this form of ALTER VIEW is not supported yet")),
             }
         }
-        Statement::CreateSequence { name, if_not_exists, temporary, options } => {
+        Statement::CreateSequence { name, if_not_exists, temporary, options, owned_by } => {
             let schema = super::temp::relation_schema(w, env, name, *temporary)?;
             if ddl::free_name(w, &schema, &name.name, *if_not_exists)? {
                 catalog::create_sequence(w, &env.shared.objects, &schema, &name.name.text, *options, false)?;
+                if owned_by.is_some() {
+                    let made = ObjectName::qualified(Name { text: schema, pos: name.pos() }, name.name.clone());
+                    ddl::own_by(w, env, &made, owned_by)?;
+                }
             }
         }
-        Statement::AlterSequence { name, if_exists, increment, restart } => {
-            ddl::alter_sequence(w, env, name, *if_exists, *increment, *restart)?;
+        Statement::AlterSequence { name, if_exists, increment, restart, owned_by } => {
+            if ddl::alter_sequence(w, env, name, *if_exists, *increment, *restart)?
+                && let Some(owner) = owned_by
+            {
+                ddl::own_by(w, env, name, owner)?;
+            }
         }
         Statement::DropSequence { names, if_exists, cascade } => {
             names.iter().try_for_each(|n| ddl::drop_sequence(w, env, n, *if_exists, *cascade))?;
@@ -1385,8 +1399,13 @@ impl Checks {
 
     /// Numer pierwszego warunku, którego wiersz nie spełnia (NULL przechodzi).
     pub fn violated(&self, w: &mut WriteView, env: Env, row: &[Value]) -> Result<Option<usize>> {
+        self.violated_among(w, env, row, |_| true)
+    }
+
+    /// Jak [`Checks::violated`], ale tylko warunki o numerach, które przyjmuje `wanted`.
+    pub fn violated_among(&self, w: &mut WriteView, env: Env, row: &[Value], wanted: impl Fn(usize) -> bool) -> Result<Option<usize>> {
         let cx = self.calls.then(|| env.cx_read_only(Source::Borrowed(w)));
-        for (i, e) in self.list.iter().enumerate() {
+        for (i, e) in self.list.iter().enumerate().filter(|(i, _)| wanted(*i)) {
             if eval_bool(e, row, cx.as_ref().map(|c| c as _))? == Some(false) {
                 return Ok(Some(i));
             }
@@ -1560,7 +1579,7 @@ pub(super) fn default_expr(b: &Binder, t: &Table, c: usize) -> Result<Bound> {
         return Ok(Bound::Const(Value::Null)); // policzy ją `Generated`, gdy reszta wiersza będzie gotowa
     }
     match (&col.sequence, &col.default) {
-        (Some(s), _) => b.next_value(Some(&t.schema), s, col.ty),
+        (Some(s), None) => b.next_value(Some(&t.schema), s, col.ty),
         (_, Some((e, _))) => {
             let _literals = zone::literals(zone::Literals::Utc);
             in_schema(b.session, &t.schema, || b.assign(e, &col.name, col.ty))

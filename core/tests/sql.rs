@@ -3893,8 +3893,8 @@ fn gin_indexes() {
         ("CREATE INDEX x ON doc USING gin (id)", "42704"),
         ("CREATE INDEX x ON doc USING gin (v jsonb_ops)", "42804"),
         ("CREATE INDEX x ON doc USING gin (data no_such_ops)", "42704"),
-        ("CREATE INDEX x ON doc USING btree (data jsonb_path_ops)", "0A000"),
-        ("CREATE INDEX x ON doc USING hash (id)", "0A000"),
+        ("CREATE INDEX x ON doc USING btree (data jsonb_path_ops)", "42704"),
+        ("CREATE INDEX x ON doc USING hash (id, body)", "0A000"),
         ("CREATE INDEX x ON doc USING fancy (id)", "42704"),
         ("CREATE INDEX x ON doc USING gin ((data::json))", "42704"),
         ("CREATE INDEX x ON doc USING gin (to_tsvector(body))", "42P17"),
@@ -4208,7 +4208,7 @@ fn session_settings_like_postgres() {
     assert_eq!(code_of(s.execute("SET hnsw.ef_search = 1, 2", &[])), "22023");
     let e = sql_error(s.execute("SET hnsw.nope = 1", &[]));
     assert_eq!((e.code, e.detail.as_deref()), ("42602", Some("\"hnsw\" is a reserved prefix.")));
-    assert_eq!(code_of(s.execute("SET work_mem = '4MB'", &[])), "0A000");
+    assert_eq!(code_of(s.execute("SET shared_buffers = '4MB'", &[])), "0A000");
     assert_eq!(code_of(s.execute("SHOW ALL", &[])), "0A000");
     assert_eq!(code_of(s.execute("SHOW hnsw.ef_search", &[])), "0100E"); // wiersze przez execute
     assert!(s.query("SET hnsw.ef_search = 3", &[]).is_err());
@@ -4395,7 +4395,7 @@ fn hnsw_index_errors_like_pgvector() {
         ("CREATE INDEX ON t USING hnsw (v vector_l2_ops) WITH (m = 1)", "22023", "value 1 out of bounds for option \"m\""),
         ("CREATE INDEX ON t USING hnsw (v vector_l2_ops) WITH (ef_construction = 1001)", "22023", "value 1001 out of bounds for option \"ef_construction\""),
         ("CREATE INDEX ON t USING hnsw (v vector_l2_ops) WITH (m = 40)", "22023", "ef_construction must be greater than or equal to 2 * m"),
-        ("CREATE INDEX ON t USING btree (v) WITH (m = 4)", "0A000", ""),
+        ("CREATE INDEX ON t USING btree (v) WITH (m = 4)", "22023", "unrecognized parameter \"m\""),
         ("CREATE INDEX ON t USING ivfflat (v vector_l2_ops)", "0A000", ""),
     ] {
         let e = sql_error(db.execute(sql, &[]));
@@ -5485,7 +5485,6 @@ fn view_check_option_like_postgres() {
         ("CREATE VIEW bad AS SELECT x + 1 AS y FROM n WITH LOCAL CHECK OPTION", "0A000"),
         ("CREATE VIEW bad WITH (check_option = other) AS SELECT x FROM n", "22023"),
         ("CREATE VIEW bad WITH (check_option) AS SELECT x FROM n", "22023"),
-        ("CREATE VIEW bad WITH (security_barrier) AS SELECT x FROM n", "0A000"),
         ("CREATE VIEW bad WITH (fill = 1) AS SELECT x FROM n", "22023"),
         ("CREATE VIEW bad WITH (check_option = local) AS SELECT x FROM n WITH CHECK OPTION", "22023"),
     ] {
@@ -5672,7 +5671,7 @@ fn materialized_views_like_postgres() {
     fails(&db, "CREATE MATERIALIZED VIEW m AS SELECT 1", "42P07", "relation \"m\" already exists", None);
     fails(&db, "CREATE MATERIALIZED VIEW c (a, b) AS SELECT 1", "42601", "too many column names were specified", None);
     assert_eq!(code(&db, "CREATE OR REPLACE MATERIALIZED VIEW x AS SELECT 1"), "42601");
-    assert_eq!(code(&db, "CREATE MATERIALIZED VIEW x WITH (fillfactor = 70) AS SELECT 1"), "0A000");
+    assert_eq!(code(&db, "CREATE MATERIALIZED VIEW x WITH (fill = 70) AS SELECT 1"), "22023");
     assert_eq!(code(&db, "CREATE MATERIALIZED VIEW x AS SELECT $1::int"), "0A000");
     // przez widok na widoku zmaterializowanym też nie
     run(&db, "CREATE VIEW over_m AS SELECT g, total FROM m");
@@ -9477,7 +9476,7 @@ fn alter_index_rename() {
         ("ALTER INDEX nope RENAME TO x", "42P01"),
         ("ALTER INDEX t RENAME TO x", "42809"),
         ("ALTER INDEX v RENAME TO x", "42809"),
-        ("ALTER INDEX ta3 SET (fillfactor = 70)", "0A000"),
+        ("ALTER INDEX ta3 SET (fill = 70)", "22023"),
         ("ALTER INDEX ta3 RENAME x", "42601"),
         ("DROP INDEX ta", "42704"),
     ] {

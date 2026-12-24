@@ -1,6 +1,7 @@
 package io.github.ashkanpotasu.jadeite.flyway;
 
 import java.io.IOException;
+import java.util.List;
 import org.flywaydb.core.api.configuration.Configuration;
 import org.flywaydb.core.internal.parser.Parser;
 import org.flywaydb.core.internal.parser.ParserContext;
@@ -9,10 +10,28 @@ import org.flywaydb.core.internal.parser.PeekingReader;
 import org.flywaydb.core.internal.parser.Token;
 import org.flywaydb.core.internal.parser.TokenType;
 
-/** Dzielenie skryptów na instrukcje: standardowy SQL ze średnikiem i napisy w dolarach ({@code $$...$$}), jak w PostgreSQL. */
+/**
+ * Dzielenie skryptów na instrukcje: standardowy SQL ze średnikiem, napisy w dolarach ({@code $$...$$}) i treść funkcji
+ * {@code BEGIN ATOMIC ... END}, jak w PostgreSQL.
+ */
 final class JadeiteParser extends Parser {
     JadeiteParser(Configuration configuration, ParsingContext context) {
         super(configuration, context, 3);
+    }
+
+    /** Średniki w {@code BEGIN ATOMIC ... END} nie kończą instrukcji; {@code CASE} w środku też kończy się słowem {@code END}. */
+    @Override
+    protected void adjustBlockDepth(ParserContext context, List<Token> tokens, Token keyword, PeekingReader reader) {
+        String word = keyword.getText();
+        if (context.getBlockDepth() == 0) {
+            if ("ATOMIC".equalsIgnoreCase(word) && lastTokenIs(tokens, context.getParensDepth(), "BEGIN")) {
+                context.increaseBlockDepth("ATOMIC");
+            }
+        } else if ("CASE".equalsIgnoreCase(word)) {
+            context.increaseBlockDepth("CASE");
+        } else if ("END".equalsIgnoreCase(word)) {
+            context.decreaseBlockDepth();
+        }
     }
 
     @Override

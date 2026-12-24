@@ -11,7 +11,7 @@ use super::ast::BinOp;
 use super::catalog::{Index, KeyOpt, Part, Table};
 use super::codec::{VALUES, index_target, push_key_collated, push_part};
 use super::collation::Collation;
-use super::expr::{Bound, Subqueries, cmp_with, eval};
+use super::expr::{Bound, LikeExpr, Subqueries, cmp_with, eval};
 use super::gin::{self, Ops, Plan};
 use super::hnsw;
 use super::settings;
@@ -96,6 +96,10 @@ impl Limits {
     fn of(parts: &[&Bound], is_col: &dyn Fn(&Bound) -> bool, ty: DataType, coll: &Collation, cx: Subqueries) -> Result<Option<Limits>> {
         let mut out = Limits::default();
         for p in parts {
+            if let Bound::Like(l) = p {
+                if is_col(&l.expr) && coll.is_default() && out.starts_with(l, cx)? { return Ok(None) }
+                continue;
+            }
             let bounds = match p {
                 Bound::Compare(op, c, l, r) if is_col(l) && fits(*op, c, coll) => [Some((*op, &**r)), None],
                 Bound::Compare(op, c, l, r) if is_col(r) && fits(*op, c, coll) => {
@@ -128,6 +132,51 @@ impl Limits {
             }
         }
         Ok(Some(out))
+    }
+
+    /// `kolumna LIKE 'abc%'` na kluczach ułożonych po bajtach: od `abc` do `abd`. `true` = wzorzec jest NULL-em, więc nic nie pasuje.
+    fn starts_with(&mut self, l: &LikeExpr, cx: Subqueries) -> Result<bool> {
+        let constant = l.pattern.is_const() && l.escape.as_ref().is_none_or(Bound::is_const);
+        if l.not || l.ci || !l.collation.is_deterministic() || !constant || (self.lower.is_some() && self.upper.is_some()) {
+            return Ok(false);
+        }
+        let pattern = eval(&l.pattern, &[], cx)?;
+        if pattern.is_null() {
+            return Ok(true);
+        }
+        let escape = match &l.escape {
+            None => Some('\\'),
+            Some(e) => match eval(e, &[], cx)?.as_str() {
+                Some(e) => e.chars().next(),
+                None => return Ok(true),
+            },
+        };
+        let mut start = String::new();
+        let mut chars = pattern.as_str().unwrap_or_default().chars();
+        while let Some(c) = chars.next() {
+            match c {
+                c if Some(c) == escape => match chars.next() {
+                    Some(c) => start.push(c),
+                    None => break,
+                },
+                '%' | '_' => break,
+                c => start.push(c),
+            }
+        }
+        if start.is_empty() {
+            return Ok(false);
+        }
+        // kolejność bajtów UTF-8 to kolejność numerów znaków, więc następny początek ma ostatni znak o jeden większy
+        let mut next = start.clone();
+        while let Some(last) = next.pop() {
+            if let Some(c) = (last..=char::MAX).nth(1) {
+                next.push(c);
+                self.upper.get_or_insert((false, Value::Text(next)));
+                break;
+            }
+        }
+        self.lower.get_or_insert((true, Value::Text(start)));
+        Ok(false)
     }
 
     /// Zakres kluczy `from..to` zawężony granicami. `with` daje klucz dla wartości. `None` = pusty.

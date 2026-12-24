@@ -2,13 +2,15 @@
 //! jak w pgvector (8d2).
 //! Nazwy, wartości domyślne, zakresy i komunikaty błędów jak w PostgreSQL z pgvector.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use crate::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use crate::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use crate::rowlock::{self, Locks};
 
 use super::ast::{SetArg, Statement};
 use super::exec::{ColumnInfo, Rows};
+use super::routine;
 use super::temp::{Temp, TempPath};
 use super::types::{DataType, Value};
 use super::zone::SessionZone;
@@ -35,6 +37,10 @@ pub struct Settings {
     temp: Option<Arc<TempPath>>,
     /// Jedyny katalog, w którym instrukcje SQL mogą czytać i tworzyć pliki (tryb serwerowy); `None` = bez ograniczeń.
     pub(crate) directory: Option<Arc<Path>>,
+    /// `check_function_bodies = off`: `CREATE FUNCTION` nie sprawdza treści, więc funkcja może powstać przed swoimi tabelami.
+    pub(crate) unchecked_bodies: bool,
+    /// Własne parametry aplikacji (`SET app.user = 'jan'`) i `application_name`.
+    own: Option<Arc<BTreeMap<String, String>>>,
 }
 
 /// Parametry `hnsw.*`.
@@ -66,23 +72,114 @@ impl Default for Hnsw {
 }
 
 /// Parametry, które znamy (jak w PostgreSQL wielkość liter nie ma znaczenia).
-const NAMES: [&str; 7] = ["TimeZone", "synchronous_commit", "search_path", "hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier"];
+const NAMES: [&str; 8] = ["TimeZone", "check_function_bodies", "synchronous_commit", "search_path", "hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier"];
 
-/// Nazwa znanego parametru albo błąd jak w PostgreSQL.
-pub(crate) fn lookup(name: &str) -> Result<&'static str> {
+/// Co zrobić z inną wartością parametru, który istnieje tylko w PostgreSQL.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Other {
+    /// Bez wpływu na wyniki, więc wystarczy ostrzeżenie.
+    Ignore,
+    /// Zmieniłaby wyniki albo znaczenie tekstu SQL, więc błąd.
+    Refuse,
+    /// Każda znaczy to samo.
+    Same,
+}
+
+/// Parametry PostgreSQL, których tu nie ma czym ustawiać: nazwa i wartość opisująca to, jak naprawdę działa Jadeite.
+const FIXED: &[(&str, &str, Other)] = &[
+    ("backslash_quote", "safe_encoding", Other::Ignore),
+    ("bytea_output", "hex", Other::Refuse),
+    ("client_encoding", "UTF8", Other::Refuse),
+    ("client_min_messages", "notice", Other::Ignore),
+    ("DateStyle", "ISO, MDY", Other::Refuse),
+    ("default_table_access_method", "heap", Other::Ignore),
+    ("default_tablespace", "", Other::Ignore),
+    ("default_toast_compression", "lz4", Other::Ignore),
+    ("default_with_oids", "off", Other::Refuse),
+    ("effective_cache_size", "0", Other::Ignore),
+    ("effective_io_concurrency", "0", Other::Ignore),
+    ("extra_float_digits", "1", Other::Ignore),
+    ("idle_in_transaction_session_timeout", "0", Other::Ignore),
+    ("idle_session_timeout", "0", Other::Ignore),
+    ("IntervalStyle", "postgres", Other::Refuse),
+    ("jit", "off", Other::Ignore),
+    ("lock_timeout", "0", Other::Ignore),
+    ("maintenance_work_mem", "0", Other::Ignore),
+    ("max_parallel_maintenance_workers", "0", Other::Ignore),
+    ("max_parallel_workers_per_gather", "0", Other::Ignore),
+    ("random_page_cost", "0", Other::Ignore),
+    ("row_security", "on", Other::Same),
+    ("server_encoding", "UTF8", Other::Refuse),
+    ("standard_conforming_strings", "on", Other::Refuse),
+    ("statement_timeout", "0", Other::Ignore),
+    ("temp_buffers", "0", Other::Ignore),
+    ("transaction_timeout", "0", Other::Ignore),
+    ("work_mem", "0", Other::Ignore),
+    ("xmloption", "content", Other::Ignore),
+];
+
+/// Rozpoznana nazwa parametru.
+#[derive(Debug)]
+enum Known {
+    /// Jeden z [`NAMES`].
+    Ours(&'static str),
+    Fixed(&'static (&'static str, &'static str, Other)),
+    /// Klucz w [`Settings::own`].
+    Own(String),
+}
+
+impl Known {
+    fn name(&self) -> &str {
+        match self {
+            Known::Ours(n) => n,
+            Known::Fixed(f) => f.0,
+            Known::Own(n) => n,
+        }
+    }
+}
+
+/// Znany parametr albo błąd jak w PostgreSQL.
+fn lookup(name: &str) -> Result<Known> {
     let lower = name.to_lowercase();
     if let Some(n) = NAMES.iter().find(|n| n.eq_ignore_ascii_case(&lower)) {
-        return Ok(n);
+        return Ok(Known::Ours(n));
     }
-    // pgvector rezerwuje przedrostek `hnsw` (MarkGUCPrefixReserved)
-    if lower.starts_with("hnsw.") {
-        let mut e = sql_err("42602", format!("invalid configuration parameter name \"{name}\""));
-        if let Error::Sql(s) = &mut e {
-            s.detail = Some("\"hnsw\" is a reserved prefix.".into());
+    if let Some(f) = FIXED.iter().find(|f| f.0.eq_ignore_ascii_case(&lower)) {
+        return Ok(Known::Fixed(f));
+    }
+    if lower == "application_name" {
+        return Ok(Known::Own(lower));
+    }
+    if lower.contains('.') {
+        let invalid = |detail: &str| sql_err("42602", format!("invalid configuration parameter name \"{name}\"")).with_detail(detail);
+        // pgvector rezerwuje przedrostek `hnsw` (MarkGUCPrefixReserved)
+        if lower.starts_with("hnsw.") {
+            return Err(invalid("\"hnsw\" is a reserved prefix."));
         }
-        return Err(e);
+        let word = |s: &str| {
+            s.starts_with(|c: char| c.is_alphabetic() || c == '_') && s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        };
+        return match lower.split('.').all(word) {
+            true => Ok(Known::Own(lower)),
+            false => Err(invalid("Custom parameter names must be two or more simple identifiers separated by dots.")),
+        };
     }
     Err(sql_err("0A000", format!("configuration parameter \"{name}\" is not supported")))
+}
+
+/// Czy `value` znaczy to samo, co jedyna wartość parametru?
+fn same_value(fixed: &str, value: &str) -> bool {
+    let plain = |s: &str| s.trim().to_lowercase().replace([' ', '-', '_'], "");
+    let value = plain(value);
+    let zero = |s: &str| s.trim_end_matches(char::is_alphabetic).parse::<f64>() == Ok(0.0);
+    match fixed {
+        "0" => zero(&value),
+        "on" => matches!(value.as_str(), "on" | "true" | "yes" | "1"),
+        "off" => matches!(value.as_str(), "off" | "false" | "no" | "0"),
+        "UTF8" => matches!(value.as_str(), "utf8" | "unicode"),
+        "ISO, MDY" => matches!(value.as_str(), "iso" | "iso,mdy" | "mdy" | "iso,us"),
+        f => plain(f) == value,
+    }
 }
 
 pub(super) fn invalid(name: &str, value: &str) -> Error {
@@ -231,7 +328,13 @@ impl Settings {
 
     /// Wartość parametru jako tekst (`SHOW`).
     pub(crate) fn show(&self, name: &str, sync: SyncMode) -> Result<String> {
-        Ok(match lookup(name)? {
+        let key = match lookup(name)? {
+            Known::Ours(n) => n,
+            Known::Fixed(f) => return Ok(f.1.into()),
+            Known::Own(n) => return self.show_own(&n, name),
+        };
+        Ok(match key {
+            "check_function_bodies" => if self.unchecked_bodies { "off" } else { "on" }.into(),
             "synchronous_commit" => self.sync_commit.unwrap_or(if sync == SyncMode::Full { "on" } else { "off" }).into(),
             "TimeZone" => self.zone.as_ref().map_or("UTC", |z| &z.name).into(),
             "search_path" => format_search_path(self.listed()),
@@ -247,9 +350,43 @@ impl Settings {
         })
     }
 
+    /// Własny parametr aplikacji. Jak w PostgreSQL: raz ustawiony w sesji zostaje znany i po `RESET` albo rollbacku jest pusty.
+    fn show_own(&self, key: &str, name: &str) -> Result<String> {
+        if let Some(v) = self.own.as_ref().and_then(|m| m.get(key)) {
+            return Ok(v.clone());
+        }
+        let known = key == "application_name" || self.temp().is_some_and(|t| crate::cache::lock(&t.parameters).contains(key));
+        match known {
+            true => Ok(String::new()),
+            false => Err(sql_err("42704", format!("unrecognized configuration parameter \"{name}\""))),
+        }
+    }
+
     /// `SET nazwa = wartości` (pusta lista = `DEFAULT`). Przy błędzie nic się nie zmienia.
     pub(crate) fn set(&mut self, name: &str, values: &[SetArg]) -> Result<()> {
-        let key = lookup(name)?;
+        let key = match lookup(name)? {
+            Known::Ours(n) => n,
+            Known::Fixed(&(name, fixed, other)) => {
+                let value = values.iter().map(SetArg::as_str).collect::<Vec<_>>().join(", ");
+                if other == Other::Refuse && !values.is_empty() && !same_value(fixed, &value) {
+                    return Err(sql_err("0A000", format!("parameter \"{name}\" cannot be set to \"{value}\""))
+                        .with_detail(format!("Jadeite always works as with \"{fixed}\".")));
+                }
+                return Ok(());
+            }
+            Known::Own(n) => {
+                let own = Arc::make_mut(self.own.get_or_insert_default());
+                match values {
+                    [] => drop(own.remove(&n)),
+                    [v] => drop(own.insert(n.clone(), v.as_str().into())),
+                    _ => return Err(sql_err("22023", format!("SET {n} takes only one argument"))),
+                }
+                if let Some(t) = self.temp() {
+                    crate::cache::lock(&t.parameters).insert(n);
+                }
+                return Ok(());
+            }
+        };
         if key == "search_path" {
             self.search_path = parse_search_path(values)?;
             self.temp = self.temp.take().map(|t| Arc::new(TempPath::new(t.temp.clone(), self.listed())));
@@ -262,6 +399,13 @@ impl Settings {
             _ => return Err(sql_err("22023", format!("SET {key} takes only one argument"))),
         };
         match key {
+            "check_function_bodies" => {
+                self.unchecked_bodies = match value.map(|v| (same_value("on", v), same_value("off", v))) {
+                    None | Some((true, _)) => false,
+                    Some((_, true)) => true,
+                    _ => return Err(sql_err("22023", format!("parameter \"{key}\" requires a Boolean value"))),
+                };
+            }
             "TimeZone" => self.zone = value.map_or(Ok(None), SessionZone::find)?,
             "synchronous_commit" => self.sync_commit = value.map(|v| sync_commit(key, v)).transpose()?,
             "hnsw.ef_search" => self.hnsw.ef_search = value.map_or(Ok(default.ef_search), |v| int(key, v, 1, 1000))?,
@@ -343,7 +487,13 @@ pub struct SessionHandle(Arc<Mutex<State>>);
 
 impl Default for SessionHandle {
     fn default() -> SessionHandle {
-        SessionHandle(Arc::new(Mutex::new(State { session: Settings::of_session(), block: None })))
+        let session = Settings::of_session();
+        let temp = session.temp_handle();
+        let state = Arc::new(Mutex::new(State { session, block: None }));
+        if let Some(t) = temp {
+            let _ = t.control.set(Control { state: Arc::downgrade(&state), sync: OnceLock::new() });
+        }
+        SessionHandle(state)
     }
 }
 
@@ -360,6 +510,13 @@ impl SessionHandle {
 
     pub(crate) fn directory(&self) -> Option<Arc<Path>> {
         self.state().session.directory.clone()
+    }
+
+    /// Tryb zapisu bazy, do której należy sesja (domyślne `synchronous_commit` dla `current_setting`).
+    pub(crate) fn belongs_to(&self, sync: SyncMode) {
+        if let Some(c) = self.state().session.temp().and_then(|t| t.control.get()) {
+            let _ = c.sync.set(sync);
+        }
     }
 
     /// Wartości dla instrukcji wykonywanej teraz.
@@ -469,6 +626,110 @@ impl SessionHandle {
     }
 }
 
+/// Ostrzeżenie, że wartość parametru PostgreSQL nic tu nie zmienia.
+fn warn_ignored(name: &str, values: &[SetArg]) {
+    if let Ok(Known::Fixed(&(name, fixed, Other::Ignore))) = lookup(name)
+        && !values.is_empty()
+    {
+        let value = values.iter().map(SetArg::as_str).collect::<Vec<_>>().join(", ");
+        if !same_value(fixed, &value) {
+            routine::warn(format!("parameter \"{name}\" is ignored: it has no effect in Jadeite"));
+        }
+    }
+}
+
+/// Droga od funkcji `set_config` i `current_setting` do ustawień sesji, która je woła (leży w [`Temp`]).
+#[derive(Debug)]
+pub(crate) struct Control {
+    state: Weak<Mutex<State>>,
+    sync: OnceLock<SyncMode>,
+}
+
+/// Ustawienia sesji, której instrukcja właśnie działa.
+fn calling_session(func: &str) -> Result<(SessionHandle, SyncMode)> {
+    let found = super::seqmem::current_session().and_then(|t| {
+        let c = t.control.get()?;
+        Some((SessionHandle(c.state.upgrade()?), c.sync.get().copied().unwrap_or_default()))
+    });
+    found.ok_or_else(|| sql_err("0A000", format!("{func}() requires a session: execute it through Db::session()")))
+}
+
+/// `current_setting(nazwa [, brak dozwolony])`; `None` = parametru nie ma.
+pub(crate) fn current_setting(name: &str, missing_ok: bool) -> Result<Option<String>> {
+    let (handle, sync) = calling_session("current_setting")?;
+    match handle.current().show(name, sync) {
+        Err(Error::Sql(e)) if missing_ok && matches!(e.code, "42704" | "0A000") => Ok(None),
+        r => r.map(Some),
+    }
+}
+
+/// `set_config(nazwa, wartość, tylko w tej transakcji)`; `None` = wartość domyślna. Zwraca nową wartość.
+pub(crate) fn set_config(name: &str, value: Option<&str>, local: bool) -> Result<String> {
+    let (handle, sync) = calling_session("set_config")?;
+    let known = lookup(name)?;
+    if matches!(known, Known::Ours(_)) && routine::inside() {
+        // instrukcje funkcji mają ustawienia z jej początku, więc następne nie widziałyby zmiany
+        return Err(sql_err("0A000", format!("set_config() of \"{}\" inside a function is not supported yet", known.name())));
+    }
+    let values = match value {
+        None => Vec::new(),
+        Some(v) if known.name() == "search_path" => split_names(v)?,
+        Some(v) => vec![SetArg::String(v.into())],
+    };
+    let set = Statement::Set { name: super::ast::Name { text: name.into(), pos: 0 }, values: values.clone(), local };
+    handle.command(&set, sync)?;
+    // poza transakcją zmiana lokalna już przepadła, ale wynikiem jest i tak nowa wartość
+    let mut new = handle.current();
+    if local {
+        new.set(name, &values)?;
+    }
+    new.show(name, sync)
+}
+
+/// Lista nazw z jednego napisu (`"$user", public`), jak `SplitIdentifierString` w PostgreSQL.
+fn split_names(text: &str) -> Result<Vec<SetArg>> {
+    let bad = || sql_err("22023", format!("invalid value for parameter \"search_path\": \"{text}\"")).with_detail("List syntax is invalid.");
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return Ok(vec![SetArg::String(String::new())]);
+    }
+    let mut out = Vec::new();
+    loop {
+        let name;
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let (mut value, mut tail) = (String::new(), quoted);
+            loop {
+                let (part, after) = tail.split_once('"').ok_or_else(bad)?;
+                value.push_str(part);
+                match after.strip_prefix('"') {
+                    Some(more) => {
+                        value.push('"');
+                        tail = more;
+                    }
+                    None => {
+                        rest = after;
+                        break;
+                    }
+                }
+            }
+            name = value;
+        } else {
+            let end = rest.find(|c: char| c == ',' || c.is_whitespace()).unwrap_or(rest.len());
+            name = rest[..end].to_lowercase();
+            rest = &rest[end..];
+        }
+        if name.is_empty() {
+            return Err(bad());
+        }
+        out.push(SetArg::Ident(name));
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Ok(out);
+        }
+        rest = rest.strip_prefix(',').ok_or_else(bad)?.trim_start();
+    }
+}
+
 /// Wykonuje `SET`/`RESET`/`SHOW`. `session` = `None`: bez sesji (`Db::begin`), `local` = `None`: poza transakcją.
 /// `sync` = tryb, z którym otwarto bazę (domyślne `synchronous_commit`). Przy błędzie nic się nie zmienia.
 pub(crate) fn command(
@@ -482,13 +743,14 @@ pub(crate) fn command(
         Statement::Show { name } => {
             let current = local.and_then(|l| l.clone()).unwrap_or(base);
             let value = current.show(&name.text, sync)?;
-            let columns = [ColumnInfo { name: lookup(&name.text)?.into(), data_type: DataType::Text }];
+            let columns = [ColumnInfo { name: lookup(&name.text)?.name().into(), data_type: DataType::Text }];
             Ok(Some(Rows::ready(columns.into(), vec![vec![Value::Text(value)]])))
         }
         Statement::Set { name, values, local: true } => {
             // poza transakcją `SET LOCAL` nic nie zmienia (PostgreSQL ostrzega)
             let mut new = local.as_deref().and_then(|l| l.clone()).unwrap_or(base);
             new.set(&name.text, values)?;
+            warn_ignored(&name.text, values);
             match local {
                 Some(l) => *l = Some(new),
                 None if session.is_none() => return Err(no_session()),
@@ -508,6 +770,7 @@ pub(crate) fn command(
             if let Some(l) = &mut new_local {
                 l.set(&name.text, values)?;
             }
+            warn_ignored(&name.text, values);
             *session = new;
             if let Some(l) = local {
                 *l = new_local;
@@ -556,7 +819,18 @@ mod tests {
             Err("22023 0.5 is outside the valid range for parameter \"hnsw.scan_mem_multiplier\" (1 .. 1000)".into())
         );
         assert_eq!(set("hnsw.foo", "1").unwrap_err()[..5], *"42602");
-        assert_eq!(set("work_mem", "4MB").unwrap_err()[..5], *"0A000");
+        assert_eq!(set("work_mem", "4MB"), Ok("0".into()));
+        assert_eq!(set("shared_buffers", "4MB").unwrap_err()[..5], *"0A000");
+        assert_eq!(set("statement_timeout", "0"), Ok("0".into()));
+        assert_eq!(set("client_encoding", "utf-8"), Ok("UTF8".into()));
+        assert_eq!(set("client_encoding", "LATIN1").unwrap_err()[..5], *"0A000");
+        assert_eq!(set("standard_conforming_strings", "off").unwrap_err()[..5], *"0A000");
+        assert_eq!(set("App.User", "jan"), Ok("jan".into()));
+        assert_eq!(set("app.1x", "jan").unwrap_err()[..5], *"42602");
+        let names = |s: &str| split_names(s).map(|l| l.iter().map(|a| a.as_str().to_string()).collect::<Vec<_>>());
+        assert_eq!(names(" \"$user\" , Public,\"a\"\"b\"").unwrap(), ["$user", "public", "a\"b"]);
+        assert_eq!(names("").unwrap(), [""]);
+        assert!(names("a,").is_err() && names("a b").is_err() && names("\"a").is_err());
         assert_eq!(set("search_path", "app, public"), Ok("\"app, public\"".into()));
         assert_eq!(set("search_path", ""), Ok("".into()));
         let mut multi = Settings::default();

@@ -366,7 +366,7 @@ fn errors() {
         ("COMMENT ON FUNCTION f IS 'x'", "42725 function name \"f\" is not unique"),
         ("COMMENT ON FUNCTION f(bigint) IS 'x'", "42883 function f(bigint) does not exist"),
         ("COMMENT ON FUNCTION pr(int) IS 'x'", "42809 pr(integer) is a procedure"),
-        ("COMMENT ON EXTENSION vector IS 'x'", "0A000 COMMENT ON EXTENSION is not supported"),
+        ("COMMENT ON EXTENSION postgis IS 'x'", "42704 extension \"postgis\" does not exist"),
         ("COMMENT ON COLLATION \"C\" IS 'x'", "0A000 cannot set a comment on built-in collation \"C\""),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");

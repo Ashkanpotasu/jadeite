@@ -1008,10 +1008,10 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
     (0..t.columns.len()).filter(|&c| t.columns[c].generated).try_for_each(|c| check_generated(w, &t, c))?;
     for (check, pos) in checks {
         let name = Name { text: check.name.clone(), pos };
-        add_check(w, env, &mut t, Some(&name), &[], (check.expr, check.text), zone::Literals::Utc)?;
+        add_check(w, env, &mut t, Some(&name), &[], (check.expr, check.text), zone::Literals::Utc, true)?;
         t.checks.iter_mut().filter(|c| c.name == check.name).for_each(|c| c.comment = check.comment.clone());
     }
-    add_constraints(w, env, &mut t, c)?;
+    add_constraints(w, env, &mut t, c, true)?;
     if indexes.is_empty() {
         return Ok(());
     }
@@ -1033,13 +1033,18 @@ fn bound_index(w: &mut WriteView, t: &Table, ix: Index) -> Result<Index> {
 }
 
 /// Dodaje CHECK (tekst ma już schematy przy nazwach), sprawdzając istniejące wiersze.
-fn add_check(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Name>, reserved: &[&str], (expr, text): (Expr, String), literals: zone::Literals) -> Result<()> {
-    let bound = {
-        let lookup = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
-        let b = Binder { tables: &[ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0, row: TableRow::Stored }], ..Binder::plain(&[], env.now, Some(&lookup)) };
-        let _literals = zone::literals(literals);
-        b.boolean(&expr, "CHECK")?
-    };
+#[allow(clippy::too_many_arguments)]
+fn add_check(
+    w: &mut WriteView,
+    env: Env,
+    t: &mut Table,
+    name: Option<&Name>,
+    reserved: &[&str],
+    (expr, text): (Expr, String),
+    literals: zone::Literals,
+    validate: bool,
+) -> Result<()> {
+    let bound = bind_check(w, env, t, &expr, literals)?;
     let mut used = Vec::new();
     bound.columns(&mut used);
     used.dedup();
@@ -1048,15 +1053,68 @@ fn add_check(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Name>, re
         _ => t.name.clone(),
     };
     let name = constraint_name(t, name, reserved, &base, "check")?;
-    let check = Check { name, expr, text, comment: None };
-    let one = Checks::new(vec![bound]);
-    scan_rows(w, t, |w, _, row| match one.violated(w, env, &row)? {
-        Some(_) => Err(check_violated(t, &check)),
-        None => Ok(()),
-    })?;
+    let check = Check { name, expr, text, not_valid: !validate, comment: None };
+    if validate {
+        check_rows(w, env, t, &check, bound)?;
+    }
     t.checks.push(check);
     t.checks.sort_by(|a, b| a.name.cmp(&b.name)); // PostgreSQL sprawdza warunki alfabetycznie
     Ok(())
+}
+
+fn bind_check(w: &mut WriteView, env: Env, t: &Table, expr: &Expr, literals: zone::Literals) -> Result<Bound> {
+    let lookup = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
+    let b = Binder { tables: &[ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0, row: TableRow::Stored }], ..Binder::plain(&[], env.now, Some(&lookup)) };
+    let _literals = zone::literals(literals);
+    b.boolean(expr, "CHECK")
+}
+
+/// Czy wszystkie wiersze tabeli spełniają warunek?
+fn check_rows(w: &mut WriteView, env: Env, t: &Table, check: &Check, bound: Bound) -> Result<()> {
+    let one = Checks::new(vec![bound]);
+    scan_rows(w, t, |w, _, row| match one.violated(w, env, &row)? {
+        Some(_) => Err(check_violated(t, check)),
+        None => Ok(()),
+    })
+}
+
+/// Czy każdy wiersz tabeli ma swój wiersz w `parent`?
+fn check_references(w: &mut WriteView, t: &Table, parent: &Table, f: &ForeignKey) -> Result<()> {
+    scan_rows(w, t, |w, _, row| match key_of(&row, &f.columns) {
+        Some(key) if !parent_exists(w, parent, f, &key)? => Err(missing_parent(t, f, &key)),
+        _ => Ok(()),
+    })
+}
+
+/// `VALIDATE CONSTRAINT`: sprawdza wiersze sprzed ograniczenia dodanego z `NOT VALID`. Dla sprawdzonego nic nie robi.
+fn validate_constraint(w: &mut WriteView, env: Env, t: &mut Table, name: &Name) -> Result<()> {
+    if let Some(i) = t.checks.iter().position(|c| c.name == name.text) {
+        if t.checks[i].not_valid {
+            let bound = bind_check(w, env, t, &t.checks[i].expr, zone::Literals::Utc)?;
+            check_rows(w, env, t, &t.checks[i], bound)?;
+            t.checks[i].not_valid = false;
+            catalog::save_table(w, t)?;
+        }
+        return Ok(());
+    }
+    if let Some(i) = t.foreign.iter().position(|f| f.name == name.text) {
+        let f = &t.foreign[i];
+        if f.not_valid {
+            let parent = match t.same_as(&f.schema, &f.table) {
+                true => t.clone(),
+                false => catalog::load(&mut *w, &f.schema, &f.table)?.ok_or_else(|| Error::Corruption(format!("foreign key to missing table \"{}\"", f.table)))?,
+            };
+            check_references(w, t, &parent, f)?;
+            t.foreign[i].not_valid = false;
+            catalog::save_table(w, t)?;
+        }
+        return Ok(());
+    }
+    if !has_constraint(t, &name.text) {
+        return Err(no_constraint(t, name));
+    }
+    let msg = format!("cannot validate constraint \"{}\" of relation \"{}\"", name.text, t.name);
+    Err(sql_err_at("42809", msg, name.pos).with_detail("This operation is not supported for this type of constraint."))
 }
 
 /// Czy tabela ma już ograniczenie o tej nazwie?
@@ -1081,7 +1139,8 @@ fn constraint_name(t: &Table, name: Option<&Name>, reserved: &[&str], base: &str
 }
 
 /// Dodaje UNIQUE, CHECK i klucze obce, sprawdzając istniejące wiersze. Zapisuje opis tabeli.
-fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) -> Result<()> {
+/// `validate`: czy sprawdzić wiersze, które już są w tabeli (`NOT VALID` = nie).
+fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable, validate: bool) -> Result<()> {
     // najpierw nazwy podane jawnie, żeby wymyślona nazwa ich nie zajęła
     for u in c.unique.iter().filter(|u| u.name.is_some()).chain(c.unique.iter().filter(|u| u.name.is_none())) {
         let columns = key_columns(&t.columns, &u.columns, "unique constraint")?;
@@ -1099,15 +1158,15 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) 
     let reserved: Vec<&str> = names.flatten().map(|n| n.text.as_str()).collect();
     for (name, expr, text) in &c.checks {
         let e = names::anchored(w, env, &t.schema, &(expr.clone(), text.clone()))?;
-        add_check(w, env, t, name.as_ref(), &reserved, e, zone::Literals::Stored)?;
+        add_check(w, env, t, name.as_ref(), &reserved, e, zone::Literals::Stored, validate)?;
     }
     for (name, r) in &c.foreign {
-        add_foreign_key(w, env, t, name.as_ref(), &reserved, r)?;
+        add_foreign_key(w, env, t, name.as_ref(), &reserved, r, validate)?;
     }
     catalog::save_table(w, t)
 }
 
-fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Name>, reserved: &[&str], r: &References) -> Result<()> {
+fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Name>, reserved: &[&str], r: &References, validate: bool) -> Result<()> {
     let columns = key_columns(&t.columns, &r.columns, "foreign key constraint")?;
     if columns.iter().any(|&c| t.columns[c].generated) {
         let bad = match (r.on_update, r.on_delete) {
@@ -1202,12 +1261,12 @@ fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Nam
         on_delete: r.on_delete,
         on_update: r.on_update,
         defer: r.defer,
+        not_valid: !validate,
         comment: None,
     };
-    scan_rows(w, t, |w, _, row| match key_of(&row, &f.columns) {
-        Some(key) if !parent_exists(w, &parent, &f, &key)? => Err(missing_parent(t, &f, &key)),
-        _ => Ok(()),
-    })?;
+    if validate {
+        check_references(w, t, &parent, &f)?;
+    }
     t.foreign.push(f);
     Ok(())
 }
@@ -1348,6 +1407,9 @@ pub fn truncate(w: &mut WriteView, env: Env, names: &[ObjectName], restart: bool
 // ---------------------------------------------------------------- ALTER TABLE
 
 pub fn alter_table(w: &mut WriteView, env: Env, name: &ObjectName, if_exists: bool, actions: &[Alter]) -> Result<()> {
+    if actions.iter().all(|a| matches!(a, Alter::NoEffect { column: None, index: None })) {
+        return super::comment::require_relation(w, env, name, if_exists);
+    }
     let found = match env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), name) {
         Ok(t) => t,
         Err(Error::Sql(e)) if e.code == "3F000" && if_exists => return Ok(()),
@@ -1414,7 +1476,20 @@ fn no_constraint(t: &Table, n: &Name) -> Error {
 /// Wykonuje jedną zmianę i zapisuje opis tabeli.
 fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<()> {
     match action {
-        Alter::Add { if_not_exists, element } => {
+        Alter::NoEffect { column: name, index } => {
+            if let Some(n) = name {
+                column(t, n)?;
+            }
+            if let Some(n) = index
+                && t.pk_name != n.text
+                && !t.indexes.iter().any(|ix| ix.name == n.text)
+            {
+                return Err(sql_err_at("42704", format!("index \"{}\" for table \"{}\" does not exist", n.text, t.name), n.pos));
+            }
+            return Ok(());
+        }
+        Alter::Validate(name) => return validate_constraint(w, env, t, name),
+        Alter::Add { if_not_exists, element, not_valid } => {
             if let Some(col) = element.columns.first() {
                 if t.column(&col.name.text).is_some() {
                     if *if_not_exists {
@@ -1439,14 +1514,14 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                         None => Ok(()),
                     })?;
                     columns.iter().for_each(|&c| t.columns[c].not_null = true);
-                    return add_constraints(w, env, t, element);
+                    return add_constraints(w, env, t, element, !not_valid);
                 }
                 let mut new = t.clone();
                 (new.primary_key, new.pk_name) = new_primary_key(w, &t.schema, &t.name, &mut new.columns, pk)?;
                 catalog::register_index(w, &t.schema, &new.pk_name, &t.name)?;
                 rebuild(w, env, t, new, |_, row| Ok(row.to_vec()))?;
             }
-            return add_constraints(w, env, t, element);
+            return add_constraints(w, env, t, element, !not_valid);
         }
         Alter::DropColumn { name, if_exists, cascade } => {
             if t.column(&name.text).is_none() && *if_exists {
@@ -1495,14 +1570,12 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 return Err(sql_err_at("42601", format!("column \"{}\" of relation \"{}\" is a generated column", name.text, t.name), name.pos)
                     .with_hint(format!("Use ALTER TABLE ... ALTER COLUMN ... {what} EXPRESSION instead.")));
             }
-            if t.columns[c].sequence.is_some() {
-                return Err(sql_err_at("0A000", "changing the default of a SERIAL column is not supported yet", name.pos));
-            }
             let default = default.as_ref().map(|e| names::anchored(w, env, &t.schema, e)).transpose()?;
             if let Some((e, _)) = &default {
                 check_default(w, env, e, &name.text, t.columns[c].ty, true, &t.schema)?;
             }
             t.columns[c].default = default;
+            settle_default(&t.schema, &mut t.columns[c]);
         }
         Alter::Expression { column: name, if_exists, expr } => {
             let c = column(t, name)?;
@@ -1551,7 +1624,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 alter_sequence(w, env, &seq, false, *increment, *restart)?;
             }
         }
-        Alter::AddIdentity { column: name, identity, options } => {
+        Alter::AddIdentity { column: name, identity, options, sequence } => {
             let c = column(t, name)?;
             let col = &t.columns[c];
             let of = |what: String| sql_err_at("55000", format!("column \"{}\" of relation \"{}\" {what}", name.text, t.name), name.pos);
@@ -1571,7 +1644,14 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 _ => return Err(sql_err_at("22023", "identity column type must be smallint, integer, or bigint", name.pos)),
             };
             let options = options.clone().map_err(|e| sql_err_at("22023", e, name.pos))?;
-            let seq = pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, name.text), "seq")?;
+            let seq = match sequence {
+                None => pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, name.text), "seq")?,
+                Some(n) if n.schema_str().is_some_and(|s| s != t.schema) => return Err(other_schema(n.pos())),
+                Some(n) => {
+                    free_name(w, &t.schema, &n.name, false)?;
+                    n.name.text.clone()
+                }
+            };
             catalog::create_sequence(w, &env.shared.objects, &t.schema, &seq, options, true)?;
             (t.columns[c].identity, t.columns[c].sequence) = (Some(*identity), Some(seq));
         }
@@ -1694,7 +1774,7 @@ fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: 
             return Err(contains_nulls(&new, c));
         }
         checks.check_domains(w, env, &row)?;
-        if let Some(i) = checks.violated(w, env, &row)? {
+        if let Some(i) = checks.violated_among(w, env, &row, |i| !new.checks[i].not_valid)? {
             return Err(check_violated(&new, &new.checks[i]));
         }
         number += 1;
@@ -1884,7 +1964,7 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
     if t.primary_key.contains(&c) {
         no_btree(ty, 0)?;
     }
-    if old.sequence.is_some() && !ty.is_int() {
+    if old.sequence.is_some() && old.default.is_none() && !ty.is_int() {
         return Err(sql_err("22023", "identity column type must be smallint, integer, or bigint"));
     }
     if t.triggers.iter().any(|tr| {
@@ -2243,13 +2323,60 @@ fn hnsw_ops(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<hnsw::Op
     }
 }
 
+/// Klasa operatorów B+drzewa: zwykła dla typu (nic nie zmienia) albo `*_pattern_ops`.
+fn btree_class(ty: DataType, n: &Name) -> Result<()> {
+    use DataType::*;
+    let ty = ty.storage_type();
+    let accepts = match n.text.as_str() {
+        "text_ops" | "text_pattern_ops" | "varchar_ops" | "varchar_pattern_ops" => matches!(ty, Text | Varchar(_)),
+        "bpchar_ops" | "bpchar_pattern_ops" => matches!(ty, Char(_)),
+        "int2_ops" => ty == SmallInt,
+        "int4_ops" => ty == Integer,
+        "int8_ops" => ty == BigInt,
+        "numeric_ops" => matches!(ty, Numeric(_)),
+        "float4_ops" => ty == Real,
+        "float8_ops" => ty == Double,
+        "bool_ops" => ty == Boolean,
+        "bytea_ops" => ty == Bytea,
+        "date_ops" => ty == Date,
+        "time_ops" => matches!(ty, Time(_)),
+        "timestamp_ops" => matches!(ty, Timestamp(_)),
+        "timestamptz_ops" => matches!(ty, Timestamptz(_)),
+        "interval_ops" => matches!(ty, Interval(..)),
+        "uuid_ops" => ty == Uuid,
+        "jsonb_ops" => ty == Jsonb,
+        "array_ops" => ty.is_array(),
+        "enum_ops" => matches!(ty, Enum(_)),
+        "tsvector_ops" => ty == TsVector,
+        "tsquery_ops" => ty == TsQuery,
+        "vector_ops" => matches!(ty, Vector(_)),
+        "halfvec_ops" => matches!(ty, HalfVec(_)),
+        "sparsevec_ops" => matches!(ty, SparseVec(_)),
+        "bit_ops" => matches!(ty, Bit(_)),
+        "varbit_ops" => matches!(ty, VarBit(_)),
+        _ => return Err(sql_err_at("42704", format!("operator class \"{}\" does not exist for access method \"btree\"", n.text), n.pos)),
+    };
+    match accepts {
+        true => Ok(()),
+        false => Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {}", n.text, ty.base_name()), n.pos)),
+    }
+}
+
+/// Sortowanie części indeksu z klasą `*_pattern_ops`: po bajtach, więc `LIKE 'abc%'` jest zakresem. Zwykłe teksty i tak leżą w tej kolejności.
+/// `own` = sortowanie samej kolumny albo wyrażenia, `given` = z klauzuli `COLLATE`.
+fn index_collation(btree: bool, opclass: Option<&Name>, own: &Collation, given: Option<(String, String)>) -> Option<(String, String)> {
+    let pattern = btree && opclass.is_some_and(|n| n.text.ends_with("_pattern_ops"));
+    let bytes = given.is_none() && *own == Collation::default();
+    if pattern && !bytes { Some(("pg_catalog".into(), "C".into())) } else { given }
+}
+
 /// Klasa operatorów części indeksu: dla B+drzewa żadna (typ musi mieć kolejność), dla GIN podana albo domyślna.
 fn index_ops(gin: bool, ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<Option<Ops>> {
     if !gin {
-        if let Some(n) = opclass {
-            return Err(sql_err_at("0A000", "operator classes for btree indexes are not supported yet", n.pos));
-        }
         no_btree(ty, pos)?;
+        if let Some(n) = opclass {
+            btree_class(ty, n)?;
+        }
         return Ok(None);
     }
     storable(ty, pos)?;
@@ -2353,6 +2480,7 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
                     false => ops = index_ops(gin, t.columns[c].ty, opclass.as_ref(), n.pos)?,
                 }
                 let coll = resolve_index_collation(w, env.search_path(), gin || is_hnsw, t.columns[c].ty, coll_name.as_ref())?;
+                let coll = index_collation(!gin && !is_hnsw, opclass.as_ref(), &t.columns[c].collation, coll);
                 // powtórzona kolumna w indeksie nic nie wnosi
                 if !list.iter().any(|p| matches!(p, Part::Column(x) if *x == c)) {
                     list.push(Part::Column(c));
@@ -2372,6 +2500,8 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
                     false => ops = index_ops(gin, ty, opclass.as_ref(), *pos)?,
                 }
                 let coll = resolve_index_collation(w, env.search_path(), gin || is_hnsw, ty, coll_name.as_ref())?;
+                let own = if coll.is_none() && ty.is_collatable() { deriv.resolve("index expression").unwrap_or_default() } else { Collation::default() };
+                let coll = index_collation(!gin && !is_hnsw, opclass.as_ref(), &own, coll);
                 if coll.is_none() && ty.is_collatable() {
                     deriv.resolve("index expression")?;
                 }
@@ -2513,19 +2643,107 @@ fn no_sequence(n: &ObjectName, if_exists: bool) -> Result<()> {
 }
 
 /// `restart`: `Some(None)` = od wartości START.
-pub fn alter_sequence(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: bool, increment: Option<i64>, restart: Option<Option<i64>>) -> Result<()> {
+/// `false` = nie ma takiej sekwencji (`IF EXISTS`).
+pub fn alter_sequence(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: bool, increment: Option<i64>, restart: Option<Option<i64>>) -> Result<bool> {
     let found = match env.shared.objects.resolve_sequence(w, true, env.search_path(), n.schema_str(), &n.name.text) {
         Ok(s) => s,
-        Err(Error::Sql(e)) if e.code == "3F000" && if_exists => return Ok(()),
+        Err(Error::Sql(e)) if e.code == "3F000" && if_exists => return Ok(false),
         Err(e) => return Err(e),
     };
     let Some(seq) = found else {
-        return no_sequence(n, if_exists);
+        return no_sequence(n, if_exists).map(|()| false);
     };
     let options = SequenceOptions { increment: increment.unwrap_or(seq.options.increment), ..seq.options };
     let restart = restart.map(|r| r.unwrap_or(options.start));
-    catalog::alter_sequence(w, &env.shared.objects, &seq, options, restart)
+    if increment.is_some() || restart.is_some() {
+        catalog::alter_sequence(w, &env.shared.objects, &seq, options, restart)?;
+    }
+    Ok(true)
 }
+
+fn other_schema(pos: usize) -> Error {
+    sql_err_at("55000", "sequence must be in same schema as table it is linked to", pos)
+}
+
+/// `DEFAULT` kolumny, która ma własną sekwencję. Brak wartości domyślnej znaczy w opisie kolumny „numer z własnej sekwencji” (SERIAL), więc `nextval`
+/// tej sekwencji zapisujemy jako brak, a prawdziwy brak – jako `NULL`.
+fn settle_default(schema: &str, col: &mut Column) {
+    let Some(own) = &col.sequence else { return };
+    match &col.default {
+        None => col.default = Some((Expr::Null, "NULL".into())),
+        Some((_, text)) if col.ty.is_int() && names::takes_from(text, schema, own) => col.default = None,
+        _ => {}
+    }
+}
+
+/// `OWNED BY`: sekwencja znika razem z kolumną, do której należy, i numeruje ją od nowa `TRUNCATE ... RESTART IDENTITY`.
+pub fn own_by(w: &mut WriteView, env: Env, n: &ObjectName, owner: &OwnedBy) -> Result<()> {
+    let found = env.shared.objects.resolve_sequence(w, true, env.search_path(), n.schema_str(), &n.name.text)?;
+    let Some(seq) = found else { return no_sequence(n, false) };
+    // najpierw nowy właściciel: błąd w nim nie może zależeć od starego
+    let target = match owner {
+        None => None,
+        Some((table, col)) => {
+            let Some(t) = env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), table)?.filter(|t| t.materialized.is_none()) else {
+                super::comment::require_relation(w, env, table, false)?;
+                return Err(sql_err_at("42809", format!("sequence cannot be owned by relation \"{}\"", table.name.text), table.pos()));
+            };
+            if t.schema != seq.schema {
+                return Err(other_schema(table.pos()));
+            }
+            Some((t.name.clone(), column(&t, col)?, col.pos))
+        }
+    };
+    let mut old = catalog::load_all_unbound(&mut *w)?
+        .into_iter()
+        .filter(|t| t.schema == seq.schema)
+        .find_map(|t| t.columns.iter().position(|c| c.sequence.as_ref() == Some(&seq.name)).map(|c| (t, c)));
+    if let Some((t, c)) = &old {
+        if t.columns[*c].identity.is_some() {
+            return Err(sql_err_at("0A000", "cannot change ownership of identity sequence", n.pos())
+                .with_detail(format!("Sequence \"{}\" is linked to table \"{}\".", seq.name, t.name)));
+        }
+        if target.as_ref().is_some_and(|x| (&x.0, x.1) == (&t.name, *c)) {
+            return Ok(());
+        }
+    }
+    for table in old.iter().map(|o| &o.0.name).chain(target.iter().map(|x| &x.0)) {
+        env.check_unused(w, &seq.schema, table, "ALTER SEQUENCE")?;
+    }
+    if let Some((t, c)) = &mut old {
+        let col = &mut t.columns[*c];
+        col.sequence = None;
+        match &col.default {
+            None => col.default = Some(names::next_value(&seq.name)?),
+            Some((Expr::Null, _)) => col.default = None,
+            _ => {}
+        }
+        catalog::save_table(w, t)?;
+    }
+    if let Some((table, c, pos)) = &target {
+        let mut t = catalog::load(&mut *w, &seq.schema, table)?.ok_or_else(|| sql_err("XX000", "table disappeared"))?;
+        let col = &mut t.columns[*c];
+        if col.sequence.is_some() {
+            return Err(sql_err_at("0A000", format!("column \"{}\" already owns a sequence; a second one is not supported yet", col.name), *pos));
+        }
+        if col.generated {
+            return Err(sql_err_at("0A000", format!("generated column \"{}\" cannot own a sequence", col.name), *pos));
+        }
+        if col.default.is_none()
+            && let DataType::Domain(id) = col.ty
+            && let Some((_, text)) = domain::current().and_then(|dm| domain::effective_default(&dm, id))
+        {
+            col.default = Some((super::parser::parse_expr(&text)?, text));
+        }
+        col.sequence = Some(seq.name.clone());
+        settle_default(&seq.schema, col);
+        catalog::save_table(w, &t)?;
+    }
+    let mut seq = (*seq).clone();
+    seq.owned = target.is_some();
+    catalog::save_sequence_entry(w, &seq)
+}
+
 
 /// `VACUUM`: pakuje pofragmentowane strony B+drzew i grafów HNSW, a przy `truncate = true`
 /// przenosi żywe strony z końca pliku w wolne miejsca poniżej nowej granicy i skraca plik.

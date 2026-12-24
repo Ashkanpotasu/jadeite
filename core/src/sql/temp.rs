@@ -86,6 +86,10 @@ pub(crate) struct Temp {
     pub(crate) random: Mutex<Option<super::func::Seeded>>,
     /// Blokady doradcze sesji.
     pub(crate) advisory: crate::advisory::Holder,
+    /// Własne parametry aplikacji (`app.user`), które sesja kiedyś ustawiła.
+    pub(crate) parameters: Mutex<std::collections::BTreeSet<String>>,
+    /// Ustawienia tej sesji (dla `set_config`).
+    pub(crate) control: OnceLock<super::settings::Control>,
 }
 
 impl Temp {
@@ -99,6 +103,8 @@ impl Temp {
             sequences: Mutex::default(),
             random: Mutex::default(),
             advisory: Default::default(),
+            parameters: Mutex::default(),
+            control: OnceLock::new(),
         }
     }
 

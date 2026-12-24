@@ -6,7 +6,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 ## SQL
 
 - **Not yet supported:**
-    - Tables: unlogged tables, `VIRTUAL` generated columns (`STORED` ones work since 0.10.0; without `STORED` you get `0A000`), partitioning,
+    - Tables: `VIRTUAL` generated columns (`STORED` ones work since 0.10.0; without `STORED` you get `0A000`), partitioning,
       and `EXCLUDE` constraints. `CREATE TABLE ... AS` (0.10.0) does not take a query with a data change in `WITH`.
     - Your own types and operators: composite and range `CREATE TYPE`, `CREATE AGGREGATE`, `CREATE OPERATOR` (`CREATE TYPE ... AS ENUM` and `CREATE DOMAIN` are supported since 0.10.0; arrays of domains over arrays return `0A000`, and `NOT VALID` is not supported for domain `NOT NULL` constraints).
     - Types: `money`, `xml`, `inet`, ranges.
@@ -17,7 +17,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
       show the join between the target and the `FROM` / `USING` source as a separate node.
     - Functions:
         - Numbers: `erf`, `erfc`, `gamma` and `lgamma`.
-        - System information: `current_user`, `current_setting`, `set_config`, `pg_get_serial_sequence`, `pg_size_pretty`, `pg_backend_pid`, `txid_current`, `to_regclass`, `pg_input_is_valid` and the `has_*_privilege` functions.
+        - System information: `current_user`, `pg_get_serial_sequence`, `pg_size_pretty`, `pg_backend_pid`, `txid_current`, `to_regclass`, `pg_input_is_valid` and the `has_*_privilege` functions.
         - `convert_to` and `convert_from` know only `UTF8`. `pg_typeof` returns text, not `regtype`.
     - Smaller syntax: strings such as `U&'\0041'` (use `E'\u0041'`), and a negative scale in `numeric(p, s)`.
     - `currval` and `lastval` (0.10.0) need a session (a JDBC connection, or `Db::session()` in Rust), and
@@ -25,12 +25,18 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Advisory locks** (0.11.0) and `setseed` need a session, like `currval`. The locks live in the memory of the process that opened the database. As in PostgreSQL, waiting for one has no time limit unless you set one (`setQueryTimeout`).
   A transaction that has already changed data keeps the only write slot while it waits, so take the advisory lock before the first change.
 - **No roles or privileges:** no `CREATE ROLE`, `GRANT` or row-level security. Access is controlled by the file, its password and the server password.
+- **Clauses and settings without effect** (0.11.0): `OWNER TO`, `TABLESPACE`, `UNLOGGED`, `fillfactor` and other storage parameters, `CLUSTER ON`, `REPLICA IDENTITY`, `CREATE STATISTICS`, and settings such as `statement_timeout` or `work_mem` are accepted with a warning
+  and do nothing. Set a time limit with `setQueryTimeout` in JDBC. `SHOW` and `current_setting` return the value that really applies. `GRANT`, `REVOKE`, `CREATE POLICY` and `ENABLE ROW LEVEL SECURITY` are errors (`0A000`). An unknown setting without a dot in its name is `0A000` too.
+- **`set_config`** (0.11.0): inside a function it changes only your own parameters (`app.user`); built-in ones (`search_path`, `TimeZone`) give `0A000` there. Your own parameters and `current_setting` need a session, like `currval`.
+- **`ALTER SEQUENCE ... OWNED BY`** (0.11.0): a column can own one sequence, and a generated column none (`0A000`).
+- **Function bodies without quotes** (0.11.0): `RETURN ...` and `BEGIN ATOMIC` are checked when the function is created, but stored as text, so names are looked up again at each call. PostgreSQL links them to the tables, so there dropping such a table is refused.
+- **`USING hash`** (0.11.0) creates a B-tree index.
 - **No `pg_catalog`:** `pg_class` and similar tables do not exist; use `information_schema` or JDBC metadata.
 - **No extensions:** vectors are built in, so `CREATE EXTENSION vector` does nothing (0.10.0; earlier versions reject it). Other extensions, except `plpgsql`, give `0A000`.
 - **Also not supported:**
     - In `WITH RECURSIVE`, a query that refers to one listed after it.
     - Row locks on a table whose `PRIMARY KEY` is `DEFERRABLE` (0.10.0): `SELECT ... FOR UPDATE` locks the whole database there. Rows of such a table are also not stored in key order, so prefer an ordinary key.
-    - Forms of `ALTER INDEX` other than `RENAME TO`.
+    - Forms of `ALTER INDEX` other than `RENAME TO` (and `SET (fillfactor = ...)`, which does nothing).
     - A `LATERAL` subquery referring to an outer query beyond the tables to its left (clear `0A000`).
 - **Functions:** the regex operators `~`, `~*`, `!~`, `!~*`, the `regexp_*` functions, `substring(x FROM pattern)`,
   `substring(... FOR escape)` and `SIMILAR TO` work (0.5.0). The regex matcher is backtracking, so pathological
@@ -61,14 +67,14 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Temporary tables** (0.10.0): their rows are stored in the database file and its log until the session ends, so they are not faster than permanent tables. Creating or dropping one makes all sessions plan their
   cached queries again, so prefer `ON COMMIT DELETE ROWS` over creating a table for every request. With a connection pool, a temporary table lives as long as the physical connection, not until `close()`.
   They need a session: in Rust use `Db::session()`, because `Db::execute` gives `0A000`. A read-only transaction cannot write to them. Functions, types and collations cannot be temporary, and there is no `DISCARD`.
-- **Views:** no `RECURSIVE` views, and the only `WITH (...)` option is `check_option`. `ALTER VIEW` supports
+- **Views:** no `RECURSIVE` views, and the only `WITH (...)` option with an effect is `check_option` (`security_barrier` and `security_invoker` are accepted with a warning since 0.11.0). `ALTER VIEW` supports
   only `RENAME` and `SET SCHEMA` (0.10.0). Writing works through simple views or `INSTEAD OF` triggers (0.9.0); there are no rules, and view columns
   have no defaults of their own. A column that a view uses in `JOIN ... USING` cannot be renamed yet (`0A000`).
   A view cannot use `nextval`, parameters or `FOR UPDATE`. `information_schema.views.view_definition` is the
   stored query text (with `*` expanded and columns qualified), not PostgreSQL's reformatted text. Views can be
   nested up to 32 levels.
-- **Materialized views:** no storage parameters (`WITH (...)`), `USING` or `TABLESPACE`, and `ALTER MATERIALIZED VIEW`
-  supports only `RENAME` and `SET SCHEMA` (0.10.0). `REFRESH ... CONCURRENTLY` replaces all rows like a normal `REFRESH` (with one writer at a
+- **Materialized views:** `ALTER MATERIALIZED VIEW`
+  supports only `RENAME`, `SET SCHEMA` (0.10.0) and `OWNER TO` (0.11.0, no effect). `REFRESH ... CONCURRENTLY` replaces all rows like a normal `REFRESH` (with one writer at a
   time, it would not let other writers in anyway). `REFRESH` holds the new rows in memory before writing them. Liquibase `dropAll` does not drop
   materialized views (it does not with PostgreSQL either), unless they read a table that it drops.
 - **Rows as values** (0.11.0): a row (`ROW(1, 'a')`, `SELECT t FROM t`) cannot be stored in a column, or passed as a parameter. Its type is always `record`, so `pg_typeof(t)` does not show the table name. A cast to a table's type (`ROW(...)::my_table`) works in queries,

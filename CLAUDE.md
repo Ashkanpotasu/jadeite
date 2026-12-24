@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (24 grudnia 2026): 0.10.0 opublikowane w Maven Central. Wersje w repozytorium podbite do `0.11.0-SNAPSHOT` (Java) i `0.11.0` (crate-y),
-format 27, protokół 25. Kroki `23a`–`23g1` zrobione. Następne: `23g2` (plan 0.11.0 niżej).
+format 27, protokół 25. Kroki `23a`–`23g2` zrobione. Następne: `23g3` (plan 0.11.0 niżej).
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -176,7 +176,7 @@ Pierwszy krok podbija wersje w repozytorium na `0.10.0-SNAPSHOT` (pom-y) i `0.10
 7. **23g** `COPY` i wczytywanie plików `pg_dump`. Decyzje właściciela (24 grudnia 2026): plik wczytuje i metoda Javy z poleceniem w terminalu (`importDump`), i instrukcja SQL `RUNSCRIPT FROM 'plik'`; domyślnie wszystko albo nic (błąd z numerem linii), a opcja „dalej mimo błędów” zwraca listę pominiętych;
    to, co nie zmienia danych (`OWNER TO`, `SET statement_timeout`, `fillfactor`), zwykły SQL przyjmuje z ostrzeżeniem, a `GRANT`/`REVOKE`/polityki dalej są błędem (pomija je tylko wczytywanie zrzutu, z informacją w raporcie). Kroki:
    - ✅ **23g1** `COPY` (pliki, `STDIN`/`STDOUT`, `copyIn`/`copyOut` w JDBC; 24 grudnia 2026).
-   - **23g2** składnia z `pg_dump`: ustawienia i `OWNER TO` z ostrzeżeniem, `set_config`/`current_setting`, `ALTER SEQUENCE ... OWNED BY`, `ADD GENERATED ... (SEQUENCE NAME ...)`, `text_pattern_ops`, `USING hash`, `NOT VALID`, treść funkcji `BEGIN ATOMIC` i `RETURN`.
+   - ✅ **23g2** składnia z `pg_dump`: ustawienia i `OWNER TO` z ostrzeżeniem, `set_config`/`current_setting` i własne parametry, `OWNED BY`, `SEQUENCE NAME`, `NOT VALID`, treść funkcji `RETURN` i `BEGIN ATOMIC`, `text_pattern_ops`, `USING hash`, `LIKE 'abc%'` z indeksu (24 grudnia 2026).
    - **23g3** `RUNSCRIPT`, `importDump`, polecenie w terminalu.
 8. **23h** Drobne błędy JDBC i serwera z audytu 0.10.0: `prepareCall` z kilkoma instrukcjami, `--password` widoczne na liście procesów, `LocalDateTime` w tablicach `timestamptz`, generator jOOQ przy dwóch `CHECK` o tej samej nazwie, `endImplicit` zasłaniający pierwotny wyjątek.
 9. **23i** Kilku piszących naraz: najpierw dokument z wariantami i pomiarem, kiedy to w ogóle pomaga (jak `docs/row-locks.md`), potem decyzja właściciela. Kod dopiero po niej, może w osobnej wersji.
@@ -294,6 +294,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/record.rs` | Wiersz jako wartość (0.11.0, 23e): `Shape` (pola), `Record`, budowa i czytanie pól (`row_constructor`, `bind_field`, `expand_row`, `whole_row`); testy `tests/records.rs`, zgodność CI w `data/postgres/records.sql` |
 | `src/sql/sqljson.rs`, `parser/json.rs` | SQL/JSON (0.11.0, 23f): `Bound::SqlJson`, `Target` (zamiana wartości z dokumentu na typ SQL z warunkiem domeny), `RowType` (typ wiersza tabeli), źródła w FROM (`Source::{Records, Table}`); testy `tests/sql_json.rs`, zgodność CI w `data/postgres/sql_json.sql` |
 | `src/sql/exec/copy.rs`, `parser/copy.rs` | `COPY` (0.11.0, 23g1): `Lines` (linie danych), `split` (pola), `Writer` (zapis wiersza jak w `INSERT`), `Output` (wiersze na tekst, CSV, JSON); testy `tests/copy.rs`, zgodność CI w `data/postgres/copy.sql` |
+| `tests/dump_syntax.rs` | Składnia z `pg_dump` (0.11.0, 23g2): klauzule bez skutku, ustawienia, `OWNED BY`, `NOT VALID`, treść funkcji bez napisu; zgodność CI w `data/postgres/dump.sql` |
 | `src/sql/rowcmp.rs` | Krotki (0.7.0, 19d): `(a, b) op (c, d)`, `IN`, `IS NULL` zamieniane przy wiązaniu na zwykłe porównania; `(a, b) IN (SELECT ...)` = `SubqueryKind::CompareRow`; zgodność CI w `data/postgres/{rows,row_subquery}.sql` |
 | `src/sql/run.rs` | Wykonanie planu: `Cx` (źródło stron), `Query`, JOIN-y, podzapytania, grupowanie, sortowanie |
 | `src/sql/exec.rs` | INSERT/UPDATE/DELETE z indeksami i RETURNING, `Rows`, `Row` |
@@ -538,6 +539,7 @@ Także w wersji 26 (22e) komentarze: leżą na końcu opisu obiektu, którego do
 Także w wersji 26 (22g) lista ograniczeń DEFERRABLE w opisie tabeli (od wersji opisu 10) zna rodzaj `2` = indeks jest kluczem głównym DEFERRABLE (`Index::primary`): najwyżej jeden, tylko w tabeli bez zwykłego klucza głównego i na kolumnach NOT NULL, inaczej `Corruption`.
 Wersja 27 (0.11.0, 23d) dodała `NULLS NOT DISTINCT`: opis tabeli w wersji 11 (`TABLE_VERSION = 11`) ma na końcu, za komentarzami, `[liczba varint][numery indeksów varint]`. Taki indeks musi pilnować unikalności, być B+drzewem i nie być kluczem głównym (inaczej albo przy powtórzeniu → `Corruption`). Wpis z NULL-em
 wygląda w nim jak każdy inny wpis UNIQUE: klucz wiersza jest w wartości, nie na końcu klucza. Numer 27 przy CREATE/ALTER, jak przy wersji 9.
+Także w wersji 27 (23g2, niewydana) opis tabeli w wersji 12 ma za tym `[liczba varint]` i na każde ograniczenie `NOT VALID` `[rodzaj u8: 4 CHECK, 5 klucz obcy][numer varint]`; inny rodzaj, brak takiego ograniczenia albo powtórzenie → `Corruption`.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -1106,6 +1108,10 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **`RETURNING old/new` (0.11.0, 23d, `exec::Returning`)**: wiersz do RETURNING buduje tylko `Returning::add(wiersz, stary, nowy)`. **Nowa droga zapisu wierszy musi podać oba**; plan `INSERT` z pamięci odpada, gdy zapytanie ich używa.
 - **`NULLS NOT DISTINCT` (0.11.0, 23d, `Index::nulls_equal`)**: „czy NULL-e wykluczają konflikt” pytaj przez to pole, nie zakładaj, że NULL zawsze pasuje obok NULL-a. Nowa opcja `CREATE INDEX`, `UNIQUE` albo kolumny musi trafić też do `like.rs`, inaczej `LIKE` jej nie skopiuje.
 - **Blokady doradcze (0.11.0, 23b)**: blokady `_xact_` zwalnia koniec bloku sesji, a w autocommit koniec instrukcji (`end_statement`; przy wyniku czytanym porcjami `Rows::whole_statement`). **Nowa droga wykonania instrukcji w `Session` musi wołać jedno z nich**, a nowe cofanie do savepointu – `Holder::restore`.
+- **Klauzule i ustawienia bez skutku (0.11.0, 23g2)**: klauzulę PostgreSQL, która nie zmienia danych ani wyników, przyjmuj przez `Parser::ignore` (ostrzeżenie przy wykonaniu) i sprawdzaj nazwy obiektów; uprawnienia (`GRANT`, polityki) zawsze są błędem. Parametr PostgreSQL dopisz do `settings::FIXED` z wartością, która naprawdę obowiązuje.
+- **DEFAULT a własna sekwencja (23g2, `ddl::settle_default`)**: `Column::sequence` z pustym `default` znaczy SERIAL (`nextval` tej sekwencji); kolumna z własną sekwencją, ale bez wartości domyślnej ma zapisane `Expr::Null`. Zmieniając `default` albo `sequence`, wołaj `settle_default`.
+- **`NOT VALID` (23g2, `Check::not_valid`, `ForeignKey::not_valid`)**: stare wiersze mogą łamać takie ograniczenie, więc nowe miejsce sprawdzające istniejące dane (integralność, przepisanie tabeli) musi je pominąć. Nowe wiersze są sprawdzane zawsze.
+- **`LIKE 'abc%'` (23g2, `access::Limits::starts_with`)**: zakres tylko na kluczach ułożonych po bajtach (`Collation::is_default`) i przy deterministycznym sortowaniu warunku.
 - **Nazwy w zapisanych wyrażeniach (0.10.0, 22d i 22i, `expr::stored_path`, `names.rs`)**: funkcje, typy, sortowania i sekwencje z CHECK, DEFAULT, WHEN, indeksów, domen i kolumn generowanych są szukane tylko w schemacie obiektu i w `public`, nigdy w `search_path` sesji. Nazwa z innego
   schematu dostaje go w tekście przy tworzeniu (`names::anchored`). **Nowe miejsce zapisujące wyrażenie w katalogu musi iść przez `anchored`, być wiązane przez `Session::with_stored_path` albo `in_schema` i trafić do `names::moved` oraz `labels::renamed`** (inaczej `RENAME`, `SET SCHEMA` albo `RENAME VALUE` je zepsuje, a tabeli nie da się otworzyć).
   Zwykły przypadek (`public` i domyślna ścieżka) nic nie kopiuje; bez tego skrótu zapis zwalniał o 10%.
@@ -1194,7 +1200,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   na czasie lokalnym JVM (świadomie: sesja jest w UTC, a pgjdbc ustawia jej strefę JVM); lokalny `./mvnw package` wkłada do JAR-a tylko bibliotekę bieżącego
   systemu (komplet składa CI); `getIndexInfo`: `CARDINALITY`/`PAGES` = 0.
 - Liquibase: `createTrigger` i `createFunction` są tylko w płatnej wersji (wyzwalacze przez `<sql>`); `diff` nietestowane, `generateChangelog` tylko podstawowo.
-- `SET` tylko dla `search_path` (22a), `TIME ZONE` (18l), `synchronous_commit` (19g) i parametrów `hnsw.*` (8d2a).
+- `SET` działa dla `search_path` (22a), `TIME ZONE` (18l), `synchronous_commit` (19g), parametrów `hnsw.*` (8d2a), `check_function_bodies` i własnych (`app.x`, 23g2); inne znane parametry PostgreSQL są przyjmowane bez skutku (`settings::FIXED`), nieznane → `0A000`. `set_config` w funkcji zmienia tylko własne parametry.
+- `OWNED BY` (23g2): jedna sekwencja na kolumnę, nie na kolumnie generowanej. Treść `BEGIN ATOMIC`/`RETURN` jest tekstem, więc nie tworzy zależności od tabel (w PostgreSQL tak).
 - `INTERVAL`: brak nieskończoności (`infinity`), wyjścia w stylu SQL-standard / ISO i `IntervalStyle`, wejścia ISO w postaci
   `P0001-02-03T04:05:06`, zapisu `interval(p) '...'` (precyzja przed literałem).
 - `real` i `char(n)`: brak `national character` i `char varying` pod nazwą `nchar varying`; wynik działań na `real` liczony w f64
@@ -1237,11 +1244,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Agregaty: `ORDER BY` wewnątrz agregatu w funkcji okna (`OVER`) daje `0A000`.
 - Indeksy: bez `CONCURRENTLY`; `DESC`/`NULLS`/`INCLUDE` tylko w B+drzewie (nie GIN/HNSW); implikacja dla indeksów częściowych tylko z porównań
   tego samego wyrażenia ze stałą.
-- Widoki zmaterializowane: brak `WITH (...)`, `USING`, `TABLESPACE`, `ALTER MATERIALIZED VIEW` poza `RENAME` i `SET SCHEMA`; `REFRESH` trzyma nowe wiersze
+- Widoki zmaterializowane: brak `ALTER MATERIALIZED VIEW` poza `RENAME`, `SET SCHEMA` i `OWNER TO` (bez skutku); `REFRESH` trzyma nowe wiersze
   w pamięci; `CONCURRENTLY` podmienia wszystkie wiersze (bez różnicowego scalania jak w PostgreSQL). `ALTER TABLE m ADD ...` daje `"m" is not
   a table` zamiast komunikatu PostgreSQL 15+ `ALTER action ... cannot be performed on relation` (tak samo dla widoków).
 - Tabele tymczasowe: dane idą przez plik i WAL jak zwykłe; każde `CREATE`/`DROP` unieważnia pamięć planów wszystkich sesji; potrzebna sesja (`Db::execute` → `0A000`); transakcja tylko do odczytu ich nie zmienia; brak `DISCARD`, tymczasowych funkcji i typów; kopia zapasowa zawiera cudze dane tymczasowe do pierwszego otwarcia.
-- Widoki: brak `RECURSIVE`, opcji `WITH (...)` poza `check_option`, `ALTER VIEW` poza
+- Widoki: brak `RECURSIVE`, opcji `WITH (...)` ze skutkiem poza `check_option`, `ALTER VIEW` poza
   `RENAME` i `SET SCHEMA`, reguł (zapis przez proste widoki albo wyzwalacze `INSTEAD OF`), wartości domyślnych kolumn widoku; `nextval`, parametry i `FOR UPDATE` w widoku → `0A000`; zmiana nazwy kolumny,
   której widok używa w `JOIN ... USING` → `0A000`.
 - Podpowiedzi (`hint`) są tylko w części błędów (patrz „Podpowiedzi w błędach”); pozostałe podpowiedzi PostgreSQL można dopisać później.

@@ -1527,3 +1527,17 @@ Format pliku (27) i protokół (25) bez zmian.
 - **Błąd znaleziony testem losowym:** w CSV z `ESCAPE '\'` szybkie szukanie znaków specjalnych pomijało `\`, więc linia była ucinana w środku cudzysłowu.
 - Testy: `tests/copy.rs` (w tym losowe teksty w obie strony i losowe bajty), Java `CopyTest` (w procesie i przez serwer), przerwanie `COPY` przy każdym sprawdzeniu w `interrupt.rs`; sondy zgodności `copy.sql`.
 - **Porównanie z PostgreSQL 19:** wszystkie wyniki i dane takie same, 8 różnic tylko w kodach błędów opcji; poprawione, bez świadomych różnic.
+
+## 23g2: składnia z plików `pg_dump` (24 grudnia 2026)
+
+Numer formatu (27) i protokół (25) bez zmian. Opis tabeli ma wersję 12: na końcu lista ograniczeń `NOT VALID` (format 27 nie był jeszcze wydany).
+
+- **Klauzule bez skutku** (`OWNER TO`, `TABLESPACE`, `fillfactor`, `CLUSTER ON`...) rozpoznaje parser i zapisuje przez `Parser::ignore`; ostrzeżenie wychodzi przy wykonaniu. Nazwy obiektów w nich są sprawdzane. To, co dotyczy uprawnień, zostaje błędem, bo ciche pominięcie udawałoby ochronę.
+- **Ustawienia PostgreSQL** są w tabeli `settings::FIXED`: co u nas obowiązuje i co zrobić z inną wartością (ostrzec albo odmówić). `SHOW` pokazuje prawdę, a nie to, o co ktoś prosił.
+- **Własne parametry** (`app.user`) i `set_config`/`current_setting` należą do sesji i cofają się z transakcją. Wyzwalacz może z nich odczytać, kto zmienia dane.
+- **`OWNED BY`**: własność sekwencji leżała już w opisie kolumny (tak działa SERIAL), więc doszło tylko jej przenoszenie. Kolumna z własną sekwencją i bez zapisanego DEFAULT to SERIAL; „naprawdę bez wartości domyślnej” jest zapisane jako `NULL`.
+- **`NOT VALID`**: pierwsza wersja nie zapisywała, które ograniczenia są niesprawdzone. Test losowy pokazał, że `check_integrity` uznaje wtedy stare wiersze za uszkodzenie bazy, a przepisanie tabeli by je odrzuciło, stąd zapis w pliku.
+- **Treść funkcji bez napisu** (`RETURN`, `BEGIN ATOMIC`) jest zapisywana jako tekst, jak każda inna. Skrypty z taką treścią dzielą poprawnie `SqlText.split` i wtyczka Flyway (słowa `CASE` i `END` w środku).
+- **`LIKE 'abc%'` z indeksu**: przy okazji `text_pattern_ops` wyszło, że Jadeite nigdy nie używał do tego indeksu. Teraz stały początek wzorca daje zakres kluczy.
+- **Schemat Pagila** (przykładowa baza PostgreSQL): przechodzi wszystko poza partycjami, kolumną `VIRTUAL`, `CREATE AGGREGATE` i tym, co od nich zależy.
+- Testy: `tests/dump_syntax.rs`, Java `DumpSyntaxTest`, funkcja `BEGIN ATOMIC` w migracji Flyway, `OWNED BY` i `NOT VALID` w `schema_changes.rs`, `LIKE` i nowe indeksy w `differential.rs`, plik `format27_not_valid.jdt`; sondy zgodności `dump.sql`.

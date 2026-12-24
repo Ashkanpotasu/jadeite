@@ -123,6 +123,11 @@ pub fn check_depth() -> Result<()> {
     if floor != 0 && stack_address() < floor { Err(too_deep()) } else { Ok(()) }
 }
 
+/// Czy właśnie działa treść funkcji, procedury albo wyzwalacza?
+pub(super) fn inside() -> bool {
+    FLOOR.get() != 0
+}
+
 /// Parametr funkcji, także wyjściowy.
 pub struct Param {
     pub name: String,
@@ -424,7 +429,7 @@ fn parse_sql_body(body: &str, head: &Header) -> Result<(Code, bool, Vec<String>,
     let args = head.params.iter().filter(|p| p.mode.is_input()).count();
     let mut stmts = parser::parse_many(body)?;
     let is_proc = head.returns == ReturnType::Procedure;
-    if stmts.is_empty() && (!is_proc || head.has_outputs()) {
+    if stmts.is_empty() && head.returns != ReturnType::Void && (!is_proc || head.has_outputs()) {
         let shown = declared(head.returns, head.row_of.as_ref().map(|(_, n)| n.as_str()));
         let mut e = sql_err("42P13", format!("return type mismatch in function declared to return {shown}"));
         set_detail(&mut e, "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.".into());
@@ -940,6 +945,11 @@ fn collect_notices_nested<T>(f: impl FnOnce() -> T) -> (T, Vec<Notice>) {
         NOTICES_LEN.set(restore.1);
     }
     (out, collected)
+}
+
+/// Ostrzeżenie, że część instrukcji nic nie robi.
+pub(crate) fn warn(message: String) {
+    emit_notice(Notice { code: "01000", message, detail: None, hint: None });
 }
 
 pub(crate) fn emit_notice(n: Notice) {
@@ -1631,6 +1641,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         _ => Vec::new(),
     };
     new.comment = old.as_ref().and_then(|o| o.comment.clone());
+    let checked = c.inline || !env.settings.unchecked_bodies;
     // treść może wołać tę samą funkcję, więc najpierw zapis, potem sprawdzenie; błąd i tak cofa całą instrukcję
     catalog::save_function(w, &new)?;
     let _guard = Guard::new();
@@ -1638,6 +1649,8 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     let env = Env { params: &[], ctes: None, ..env };
     check_defaults(&new, env, &session)?;
     match &new.code {
+        // jak w PostgreSQL: błąd w treści wyjdzie dopiero przy wywołaniu
+        _ if !checked => {}
         Code::Sql(parsed) => {
             let (_, columns) = plan::select(Context { vars: Some(&new.vars), ..env.context(&session) }, query(parsed), &[]).map_err(without_position)?;
             check_result(&new, &columns)?;

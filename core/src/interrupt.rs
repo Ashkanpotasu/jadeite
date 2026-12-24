@@ -239,6 +239,7 @@ mod tests {
             "DELETE FROM t WHERE id % 5 = 0",
             "INSERT INTO t (id, s) SELECT c_id + 60000, label FROM renamed(7) WHERE label <> 'gone'",
             "CALL counted(8, NULL)",
+            "ALTER TABLE t ADD COLUMN later INT DEFAULT 3 CHECK (later > 0), ADD CONSTRAINT late_check CHECK (id > 0) NOT VALID, VALIDATE CONSTRAINT late_check",
             "INSERT INTO inv (id) SELECT n FROM generate_series(1, 60) n",
             "UPDATE inv SET id = id + 5, no = DEFAULT WHERE id > 20",
             "ALTER TABLE inv ADD COLUMN extra INT DEFAULT next_no()",

@@ -55,6 +55,16 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `COPY t TO 'file'` and `COPY t FROM 'file'` work with files. The file is read as a stream, so its size does not matter. In server mode only files in the server directory can be used, and an existing file is never replaced there.
   - New methods in `JadeiteConnection`: `copyIn(sql, InputStream | Reader)` for `COPY ... FROM STDIN` and `copyOut(sql, OutputStream | Writer)` for `COPY ... TO STDOUT`, also over a server connection.
   - Rows go through triggers, constraints, generated columns and foreign keys as with `INSERT`. An error names the line, the column and the value, and nothing is loaded. `ON_ERROR ignore` skips rows with invalid values, and `WHERE` loads only some rows.
+- **Syntax written by `pg_dump`**, also useful in migrations:
+  - Session settings: `SET statement_timeout = 0`, `client_encoding`, `standard_conforming_strings`, `row_security`, `default_table_access_method`, `work_mem` and similar are accepted. A value that would change nothing is accepted silently, a value that Jadeite does not follow leaves
+    a warning (`SQLWarning` in JDBC), and a value that would change results (`client_encoding = 'LATIN1'`) is an error.
+  - `set_config(...)`, `current_setting(...)`, and your own session parameters (`SET app.user = 'anna'`). Triggers can read them, for example to record who changed a row. They follow transactions, `SET LOCAL` and savepoints.
+  - Clauses that do not change data are accepted with a warning: `OWNER TO`, `TABLESPACE`, `WITH (fillfactor = ...)`, `UNLOGGED`, `CLUSTER ON`, `REPLICA IDENTITY`, `SET STATISTICS`, `SET STORAGE`, `CREATE STATISTICS`. The names in them are still checked.
+    `GRANT`, `REVOKE` and row-level security remain errors, because ignoring them could hide a missing protection.
+  - `ALTER SEQUENCE ... OWNED BY table.column | NONE`, also in `CREATE SEQUENCE`, `ADD GENERATED ... AS IDENTITY (SEQUENCE NAME ...)`, and changing or dropping the default of a `SERIAL` column.
+  - `CHECK` and foreign keys with `NOT VALID`, and `ALTER TABLE ... VALIDATE CONSTRAINT`: a constraint can be added without checking the rows that are already there.
+  - Function bodies without quotes: `RETURN x + 1` and `BEGIN ATOMIC ...; END`, also in scripts run by JDBC and Flyway. `SET check_function_bodies = off` creates functions before the tables they use.
+  - B-tree operator classes (`text_pattern_ops`, `int4_ops`...), `USING hash` (creates a B-tree index, with a warning), `OPERATOR(pg_catalog.+)`, and pgvector types with a schema (`public.vector(3)`).
 - **Smaller syntax:** `BETWEEN SYMMETRIC`, `TABLE name` as a short form of `SELECT * FROM name`, and integers written as `0x1F`, `0o17`, `0b101` or `1_000_000`.
 
 ### Changed
@@ -62,10 +72,12 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - The native libraries in the JAR are built with link-time optimization: 2–11% faster in our measurements.
 - **Faster `UPDATE ... FROM` and `DELETE ... USING`:** matching rows are found by value instead of comparing every target row with every source row, and through the primary key or an index when the source is small.
   Updating a table of 200,000 rows from 2,000 rows takes about 2 ms instead of 8 seconds. Conditions on the source alone now narrow its query and can use its indexes. `EXPLAIN` shows the key that is used.
+- **`LIKE 'abc%'` uses an index** when the pattern starts with fixed text. Finding 111 of 500,000 rows takes about 0.1 ms instead of 67 ms. It works with the primary key and any B-tree index in byte order: a column without `COLLATE`, or an index with `text_pattern_ops` or `COLLATE "C"`.
 - **Faster `INSERT`** into tables with `IDENTITY`, sequences or other defaults, and with `RETURNING` (so also with JDBC generated keys): about 65% more rows per second within one transaction.
 
 ### Fixed
 
+- `CREATE FUNCTION ... RETURNS void LANGUAGE sql AS ''` is accepted, as in PostgreSQL.
 - After `ALTER TYPE ... RENAME VALUE`, indexes on expressions are rebuilt. An index on `(label::text)` kept the old label, so a query could miss rows. Present since 0.10.0.
 - A view that casts to a domain whose `CHECK` calls a function can now be created (it failed with a syntax error), and `ALTER FUNCTION ... SET SCHEMA` no longer fails because of such a view. Present since 0.10.0.
 - `CREATE FUNCTION` that makes a call inside an index ambiguous now reports `42725` instead of a corrupted database.

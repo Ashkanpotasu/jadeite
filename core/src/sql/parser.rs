@@ -65,6 +65,26 @@ const FUTURE_TYPES: &[&str] = &[
     "timetz", "xml", "money", "inet", "cidr", "oid", "name", "nchar", "national",
 ];
 
+/// Dlaczego klauzula nic nie robi – druga część ostrzeżenia ([`Parser::ignore`]).
+const NO_ROLES: &str = "Jadeite has no roles";
+const ONE_FILE: &str = "the whole database is one file";
+const OWN_STORAGE: &str = "Jadeite chooses how data is stored itself";
+const OWN_ESTIMATES: &str = "the planner reads estimates straight from the data";
+const ALWAYS_LOGGED: &str = "every table survives a crash";
+
+const BUILT_IN_EXTENSIONS: &[&str] = &["vector", "plpgsql"];
+
+/// Parametry `WITH (...)` tabel i indeksów PostgreSQL (`autovacuum_` = wszystkie z tym przedrostkiem).
+const TABLE_PARAMETERS: &[&str] = &[
+    "autovacuum_", "fillfactor", "log_autovacuum_min_duration", "log_autoanalyze_min_duration", "parallel_workers", "toast_tuple_target",
+    "user_catalog_table", "vacuum_index_cleanup", "vacuum_max_eager_freeze_failure_rate", "vacuum_truncate",
+];
+const INDEX_PARAMETERS: &[&str] = &["autosummarize", "buffering", "deduplicate_items", "fastupdate", "fillfactor", "gin_pending_list_limit", "pages_per_range"];
+
+fn no_effect(on: CommentOn) -> Statement {
+    Statement::NoEffect { on: Some(on), if_exists: false }
+}
+
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
 const FUTURE_STATEMENTS: &[&str] = &[
     "analyze", "begin", "checkpoint", "close", "cluster", "commit", "deallocate", "declare", "discard", "end", "execute", "fetch",
@@ -90,6 +110,8 @@ pub struct Parsed {
     pub change: RwLock<Option<Arc<SharedChange>>>,
     /// Wymienione wprost schematy tymczasowe (`pg_temp_3.t`) i ich miejsca w tekście ([`super::temp::check_foreign`]).
     pub temps: Vec<(String, usize)>,
+    /// Klauzule przyjęte bez skutku (`OWNER TO`, `fillfactor`): ostrzeżenia zgłaszane przy wykonaniu.
+    pub ignored: Vec<String>,
 }
 
 /// Warunki, w których zapamiętany plan jest ważny: jedna wersja schematu, strefa, ścieżka schematów i typy parametrów.
@@ -177,6 +199,7 @@ pub fn parse_many(sql: &str) -> Result<Vec<Parsed>> {
         let seq_before = p.sequences;
         let lock_before = p.lock;
         let stmt = p.statement()?;
+        let ignored = std::mem::take(&mut p.ignored);
         let params = p.params;
         let sequences = p.sequences;
         let lock = p.lock;
@@ -194,6 +217,7 @@ pub fn parse_many(sql: &str) -> Result<Vec<Parsed>> {
             plan: RwLock::default(),
             change: RwLock::default(),
             temps: Vec::new(),
+            ignored,
         });
         if !end {
             while p.eat_op(";") {}
@@ -629,7 +653,7 @@ fn parse_within(sql: &str, outer: usize) -> Result<Parsed> {
     p.outer = outer;
     while p.eat_op(";") {}
     if p.peek() == &Tok::Eof {
-        return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false, lock: None, reusable: false, reusable_exists: false, plan: RwLock::default(), change: RwLock::default(), temps: Vec::new() });
+        return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false, lock: None, reusable: false, reusable_exists: false, plan: RwLock::default(), change: RwLock::default(), temps: Vec::new(), ignored: Vec::new() });
     }
     let stmt = p.statement()?;
     let more = p.eat_op(";");
@@ -661,7 +685,7 @@ fn parse_within(sql: &str, outer: usize) -> Result<Parsed> {
         _ => None,
     });
     let temps = temps.collect();
-    Ok(Parsed { stmt, params: p.params, sequences: p.sequences, lock: p.lock, reusable, reusable_exists, plan: RwLock::default(), change: RwLock::default(), temps })
+    Ok(Parsed { stmt, params: p.params, sequences: p.sequences, lock: p.lock, reusable, reusable_exists, plan: RwLock::default(), change: RwLock::default(), temps, ignored: p.ignored })
 }
 
 fn is_plain_exists(s: &Select) -> bool {
@@ -761,6 +785,10 @@ struct Parser<'a> {
     no_subquery: Option<&'static str>,
     /// Nazwy tabel użyte dotąd w FROM (ile razy czytane jest zapytanie z WITH).
     tables: Vec<String>,
+    /// Klauzule bez skutku ([`Parsed::ignored`]).
+    ignored: Vec<String>,
+    /// `SEQUENCE NAME` z opcji ostatnio czytanej sekwencji kolumny IDENTITY.
+    sequence_name: Option<ObjectName>,
 }
 
 /// Siły wiązania, od najsłabszej (kolejność z dokumentacji PostgreSQL).
@@ -799,7 +827,7 @@ fn function(name: &str, args: Vec<Expr>, pos: usize) -> Expr {
 
 impl<'a> Parser<'a> {
     fn new(sql: &'a str) -> Result<Parser<'a>> {
-        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, outer: 0, params: 0, sequences: false, srfs: 0, lock: None, tallest: 0, no_subquery: None, tables: Vec::new() })
+        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, outer: 0, params: 0, sequences: false, srfs: 0, lock: None, tallest: 0, no_subquery: None, tables: Vec::new(), ignored: Vec::new(), sequence_name: None })
     }
 
     // ------------------------------------------------------------ tokeny
@@ -826,6 +854,11 @@ impl<'a> Parser<'a> {
             Tok::Eof => sql_err_at("42601", "syntax error at end of input", t.pos),
             _ => sql_err_at("42601", format!("syntax error at or near \"{}\"", &self.sql[t.pos..t.end]), t.pos),
         }
+    }
+
+    /// Klauzula, która w Jadeite nic nie znaczy, bo nie zmienia danych ani wyników: zostanie po niej ostrzeżenie.
+    fn ignore(&mut self, what: &str, why: &str) {
+        self.ignored.push(format!("{what} is ignored: {why}"));
     }
 
     fn unsupported(&self, what: &str) -> Error {
@@ -1008,7 +1041,9 @@ impl<'a> Parser<'a> {
         self.advance();
         if self.eat_op(".") {
             let schema_name = Name { text: word, pos };
-            if schema_name.text == "pg_catalog" {
+            let extension = matches!(self.peek(), Tok::Word(w) if matches!(w.as_str(), "vector" | "halfvec" | "sparsevec"));
+            // typy pgvector są u nas wbudowane, a w PostgreSQL leżą tam, gdzie rozszerzenie, więc `pg_dump` pisze `public.vector(3)`
+            if schema_name.text == "pg_catalog" || (extension && schema_name.text == "public") {
                 let bpos = self.pos();
                 let (Tok::Word(bword) | Tok::Quoted(bword)) = self.peek().clone() else { return Err(self.unexpected()) };
                 self.advance();
@@ -1249,6 +1284,20 @@ impl<'a> Parser<'a> {
             }
             "insert" | "update" | "delete" | "merge" => self.data_change(),
             "truncate" => self.truncate(),
+            "create" if self.is_kw_at(1, "unlogged") && (self.is_kw_at(2, "table") || self.is_kw_at(2, "sequence")) => {
+                self.toks.remove(self.i + 1);
+                self.ignore("UNLOGGED", ALWAYS_LOGGED);
+                self.statement()
+            }
+            "create" if self.is_kw_at(1, "statistics") => self.create_statistics(),
+            "drop" if self.is_kw_at(1, "statistics") => {
+                self.i += 2;
+                self.eat_kws(&["if", "exists"]);
+                self.comma_list(Self::object_name)?;
+                self.cascade();
+                self.ignore("DROP STATISTICS", OWN_ESTIMATES);
+                Ok(Statement::NoEffect { on: None, if_exists: false })
+            }
             "create" if self.is_kw_at(1, "schema") => self.create_schema(),
             "drop" if self.is_kw_at(1, "schema") => self.drop_schema(),
             "alter" if self.is_kw_at(1, "schema") => self.alter_schema(),
@@ -1333,7 +1382,8 @@ impl<'a> Parser<'a> {
                 let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
                 let name = self.object_name()?;
                 let options = self.sequence_options(DataType::BigInt, true)?;
-                Ok(Statement::CreateSequence { name, if_not_exists, temporary, options })
+                let owned_by = if self.eat_kws(&["owned", "by"]) { self.owned_by()? } else { None };
+                Ok(Statement::CreateSequence { name, if_not_exists, temporary, options, owned_by })
             }
             "create" if self.is_kw_at(1, "extension") => self.create_extension(),
             "create" if self.is_kw_at(1, "collation") => self.create_collation(),
@@ -1405,7 +1455,7 @@ impl<'a> Parser<'a> {
         self.i += 2;
         self.eat_kws(&["if", "not", "exists"]);
         let name = self.name()?;
-        if !["vector", "plpgsql"].contains(&name.text.as_str()) {
+        if !BUILT_IN_EXTENSIONS.contains(&name.text.as_str()) {
             return Err(sql_err_at("0A000", format!("extension \"{}\" is not available", name.text), name.pos)
                 .with_detail("Jadeite has no extensions; \"vector\" and \"plpgsql\" are built in."));
         }
@@ -1684,8 +1734,11 @@ impl<'a> Parser<'a> {
                 if self.signed_integer()? < 1 {
                     return Err(sql_err_at("22023", "CACHE must be greater than zero", pos));
                 }
+            } else if !complete && self.eat_kws(&["sequence", "name"]) {
+                self.sequence_name = Some(self.object_name()?);
+            } else if !complete && (self.eat_kw("logged") || self.eat_kw("unlogged")) {
+                // każda sekwencja przechodzi przez WAL
             } else {
-                self.reject(&["owned"])?;
                 break;
             }
         }
@@ -1718,13 +1771,17 @@ impl<'a> Parser<'a> {
     fn create_schema(&mut self) -> Result<Statement> {
         self.i += 2;
         let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
-        if self.is_kw("authorization") {
-            return Err(self.unsupported("CREATE SCHEMA ... AUTHORIZATION"));
+        // bez nazwy schemat nazywa się jak jego właściciel
+        let mut name = if self.is_kw("authorization") { None } else { Some(self.name()?) };
+        if self.eat_kw("authorization") {
+            let role = self.role()?;
+            self.ignore("AUTHORIZATION", NO_ROLES);
+            if name.is_none() && ["current_user", "current_role", "session_user"].contains(&role.text.as_str()) {
+                return Err(self.unsupported("CREATE SCHEMA without a name"));
+            }
+            name.get_or_insert(role);
         }
-        let name = self.name()?;
-        if self.is_kw("authorization") {
-            return Err(self.unsupported("CREATE SCHEMA ... AUTHORIZATION"));
-        }
+        let name = name.expect("a name or AUTHORIZATION");
         if self.peek() != &Tok::Eof && !self.is_op(";") {
             return Err(self.unsupported("CREATE SCHEMA with embedded statements"));
         }
@@ -1746,7 +1803,135 @@ impl<'a> Parser<'a> {
             let new_name = self.name()?;
             return Ok(Statement::AlterSchemaRename { name, new_name });
         }
+        if self.owner_to()? {
+            return Ok(no_effect(CommentOn::Schema(name)));
+        }
         Err(self.unsupported("this form of ALTER SCHEMA"))
+    }
+
+    /// `OWNER TO rola`: nie ma ról, więc właściciela nie ma gdzie zapisać.
+    fn owner_to(&mut self) -> Result<bool> {
+        if !self.eat_kws(&["owner", "to"]) {
+            return Ok(false);
+        }
+        self.role()?;
+        self.ignore("OWNER TO", NO_ROLES);
+        Ok(true)
+    }
+
+    /// Nazwa roli; `CURRENT_USER` i podobne są słowami zastrzeżonymi.
+    fn role(&mut self) -> Result<Name> {
+        let pos = self.pos();
+        match ["current_user", "current_role", "session_user"].into_iter().find(|k| self.eat_kw(k)) {
+            Some(k) => Ok(Name { text: k.into(), pos }),
+            None => self.name(),
+        }
+    }
+
+    /// `(nazwa [= wartość], ...)` przy tabeli, indeksie albo kolumnie: podpowiedzi dla sposobu zapisu w PostgreSQL. `known` = nazwy, które
+    /// tam istnieją; `values` = czy mogą mieć wartości (`SET`, a nie `RESET`).
+    fn storage_parameters(&mut self, known: &[&str], values: bool) -> Result<()> {
+        self.expect_op("(")?;
+        let names = self.comma_list(|p| {
+            let mut n = p.name()?;
+            if p.eat_op(".") {
+                n = Name { text: format!("{}.{}", n.text, p.name()?.text), pos: n.pos };
+            }
+            let value = if values && p.eat_op("=") { Some(p.option_value()?) } else { None };
+            let base = n.text.strip_prefix("toast.").unwrap_or(&n.text);
+            if base == "oids" {
+                return match value.as_deref() {
+                    Some("false" | "off" | "0") => Ok(n.text),
+                    _ => Err(sql_err_at("0A000", "tables declared WITH OIDS are not supported", n.pos)),
+                };
+            }
+            if !known.contains(&base) && !(base.starts_with("autovacuum_") && known.contains(&"autovacuum_")) {
+                return Err(sql_err_at("22023", format!("unrecognized parameter \"{}\"", n.text), n.pos));
+            }
+            Ok(n.text)
+        })?;
+        self.expect_op(")")?;
+        self.ignore(&format!("storage parameter {}", names.join(", ")), OWN_STORAGE);
+        Ok(())
+    }
+
+    /// `USING heap`, `WITH (...)`, `WITHOUT OIDS` za definicją tabeli.
+    fn table_storage(&mut self) -> Result<()> {
+        if self.is_kw("using") && self.is_kw_at(1, "heap") {
+            self.i += 2;
+        }
+        self.reject(&["using"])?;
+        if self.is_kw("with") && matches!(self.peek_at(1), Tok::Op("(")) {
+            self.advance();
+            self.storage_parameters(TABLE_PARAMETERS, true)?;
+        }
+        self.eat_kws(&["without", "oids"]);
+        self.reject(&["with", "without"])
+    }
+
+    fn tablespace(&mut self) -> Result<bool> {
+        if !self.eat_kw("tablespace") {
+            return Ok(false);
+        }
+        self.name()?;
+        self.ignore("TABLESPACE", ONE_FILE);
+        Ok(true)
+    }
+
+    /// `WITH (...)` i `USING INDEX TABLESPACE` za kluczem głównym albo UNIQUE.
+    fn key_storage(&mut self) -> Result<()> {
+        self.reject(&["include"])?;
+        if self.is_kw("with") && matches!(self.peek_at(1), Tok::Op("(")) {
+            self.advance();
+            self.storage_parameters(INDEX_PARAMETERS, true)?;
+        }
+        if self.is_kw_at(1, "index") && self.is_kw_at(2, "tablespace") && self.eat_kws(&["using", "index"]) {
+            self.tablespace()?;
+        }
+        self.reject(&["using"])
+    }
+
+    /// `[schemat.]tabela.kolumna`
+    fn column_path(&mut self) -> Result<(Option<ObjectName>, Name)> {
+        let mut path = vec![self.name()?];
+        while self.eat_op(".") {
+            path.push(self.name()?);
+        }
+        let column = path.pop().expect("at least one name");
+        match (path.pop(), path.pop()) {
+            (None, _) => Ok((None, column)),
+            (Some(table), None) => Ok((Some(ObjectName::unqualified(table)), column)),
+            (Some(table), Some(schema)) if path.is_empty() => Ok((Some(ObjectName::qualified(schema, table)), column)),
+            _ => Err(self.unsupported("a column name with a database name")),
+        }
+    }
+
+    /// Reszta `OWNED BY`: `NONE` albo kolumna.
+    fn owned_by(&mut self) -> Result<OwnedBy> {
+        let pos = self.pos();
+        match self.column_path()? {
+            (None, n) if n.text == "none" => Ok(None),
+            (None, _) => Err(sql_err_at("42601", "invalid OWNED BY option", pos).with_hint("Specify OWNED BY table.column or OWNED BY NONE.")),
+            (Some(table), column) => Ok(Some((table, column))),
+        }
+    }
+
+    /// `CREATE STATISTICS [IF NOT EXISTS] [nazwa] [(rodzaje)] ON wyrażenia FROM tabela`: planer liczy szacunki z drzew, bez statystyk.
+    fn create_statistics(&mut self) -> Result<Statement> {
+        self.i += 2;
+        self.eat_kws(&["if", "not", "exists"]);
+        if !self.is_op("(") && !self.is_kw("on") {
+            self.object_name()?;
+        }
+        if self.is_op("(") {
+            self.names()?;
+        }
+        self.expect_kw("on")?;
+        self.comma_list(Self::expr)?;
+        self.expect_kw("from")?;
+        let table = self.object_name()?;
+        self.ignore("CREATE STATISTICS", OWN_ESTIMATES);
+        Ok(no_effect(CommentOn::Table(table)))
     }
 
     /// `COMMENT ON obiekt IS 'tekst' | NULL`.
@@ -1766,16 +1951,9 @@ impl<'a> Parser<'a> {
             "domain" => CommentOn::Domain(self.object_name()?),
             "collation" => CommentOn::Collation(self.collation_name(false)?),
             "column" => {
-                let mut path = vec![self.name()?];
-                while self.eat_op(".") {
-                    path.push(self.name()?);
-                }
-                let column = path.pop().expect("at least one name");
-                match (path.pop(), path.pop()) {
-                    (None, _) => return Err(sql_err_at("42601", "column name must be qualified", column.pos)),
-                    (Some(table), None) => CommentOn::Column(ObjectName::unqualified(table), column),
-                    (Some(table), Some(schema)) if path.is_empty() => CommentOn::Column(ObjectName::qualified(schema, table), column),
-                    _ => return Err(self.unsupported("a column name with a database name")),
+                match self.column_path()? {
+                    (None, column) => return Err(sql_err_at("42601", "column name must be qualified", column.pos)),
+                    (Some(table), column) => CommentOn::Column(table, column),
                 }
             }
             "constraint" => {
@@ -1808,7 +1986,19 @@ impl<'a> Parser<'a> {
                 };
                 CommentOn::Routine(FunctionRef { name, args }, kind)
             }
-            "access" | "aggregate" | "cast" | "conversion" | "database" | "event" | "extension" | "foreign" | "language" | "large" | "operator" | "policy"
+            "extension" => {
+                let name = self.name()?;
+                if !BUILT_IN_EXTENSIONS.contains(&name.text.as_str()) {
+                    return Err(sql_err_at("42704", format!("extension \"{}\" does not exist", name.text), name.pos));
+                }
+                self.expect_kw("is")?;
+                if !self.eat_kw("null") {
+                    self.string_lit()?;
+                }
+                self.ignore("COMMENT ON EXTENSION", "extensions are built in and have no stored description");
+                return Ok(Statement::NoEffect { on: None, if_exists: false });
+            }
+            "access" | "aggregate" | "cast" | "conversion" | "database" | "event" | "foreign" | "language" | "large" | "operator" | "policy"
             | "procedural" | "property" | "publication" | "role" | "rule" | "server" | "statistics" | "subscription" | "tablespace" | "text" | "transform" => {
                 return Err(sql_err_at("0A000", format!("COMMENT ON {} is not supported", kind.to_uppercase()), pos));
             }
@@ -1873,6 +2063,8 @@ impl<'a> Parser<'a> {
         } else if self.eat_kws(&["set", "schema"]) {
             let schema = self.name()?;
             Ok(Statement::SetSchema { kind: SchemaObjKind::Type, name, args: None, if_exists: false, schema })
+        } else if self.owner_to()? {
+            Ok(no_effect(CommentOn::Type(name)))
         } else {
             Err(self.unsupported("this form of ALTER TYPE"))
         }
@@ -1997,6 +2189,8 @@ impl<'a> Parser<'a> {
             };
             let not_valid = self.eat_kws(&["not", "valid"]);
             AlterDomainAction::AddConstraint { constraint: DomainConstraint { name: cname, kind }, not_valid }
+        } else if self.owner_to()? {
+            return Ok(no_effect(CommentOn::Domain(name)));
         } else {
             return Err(self.unsupported("this form of ALTER DOMAIN"));
         };
@@ -2019,6 +2213,9 @@ impl<'a> Parser<'a> {
             let schema = self.name()?;
             return Ok(Statement::SetSchema { kind: SchemaObjKind::Collation, name, args: None, if_exists, schema });
         }
+        if self.owner_to()? {
+            return Ok(Statement::NoEffect { on: Some(CommentOn::Collation(name)), if_exists });
+        }
         Err(self.unsupported("this form of ALTER COLLATION"))
     }
 
@@ -2039,6 +2236,14 @@ impl<'a> Parser<'a> {
         if self.eat_kws(&["set", "schema"]) {
             let schema = self.name()?;
             return Ok(Statement::SetSchema { kind, name, args, if_exists, schema });
+        }
+        if self.owner_to()? {
+            let kind = match kind {
+                SchemaObjKind::Procedure => RoutineKind::Procedure,
+                SchemaObjKind::Routine => RoutineKind::Any,
+                _ => RoutineKind::Function,
+            };
+            return Ok(Statement::NoEffect { on: Some(CommentOn::Routine(FunctionRef { name, args }, kind)), if_exists });
         }
         Err(self.unsupported("this form of ALTER FUNCTION/PROCEDURE"))
     }
@@ -2077,13 +2282,15 @@ impl<'a> Parser<'a> {
         self.expect_kw("on")?;
         let table = self.object_name()?;
         let mut method = AccessMethod::BTree;
+        let mut hash = None;
         if self.eat_kw("using") {
             let m = self.name()?;
             match m.text.as_str() {
                 "btree" => {}
                 "gin" => method = AccessMethod::Gin,
                 "hnsw" => method = AccessMethod::Hnsw,
-                "hash" | "gist" | "spgist" | "brin" | "ivfflat" => {
+                "hash" => hash = Some(m.pos),
+                "gist" | "spgist" | "brin" | "ivfflat" => {
                     return Err(sql_err_at("0A000", format!("index method \"{}\" is not supported yet", m.text), m.pos));
                 }
                 _ => return Err(sql_err_at("42704", format!("access method \"{}\" does not exist", m.text), m.pos)),
@@ -2124,6 +2331,21 @@ impl<'a> Parser<'a> {
         self.expect_op(")")?;
         let include = if self.eat_kw("include") { self.names()? } else { Vec::new() };
         let nulls_equal = self.nulls_equal()?;
+        if let Some(pos) = hash {
+            // to samo wolno, co w PostgreSQL, a szuka tego samego B+drzewo
+            let limit = match () {
+                _ if unique => Some("unique indexes"),
+                _ if !include.is_empty() => Some("included columns"),
+                _ if parts.len() > 1 => Some("multicolumn indexes"),
+                _ if options[0].0 => Some("ASC/DESC options"),
+                _ if options[0].1 => Some("NULLS FIRST/LAST options"),
+                _ => None,
+            };
+            if let Some(limit) = limit {
+                return Err(sql_err_at("0A000", format!("access method \"hash\" does not support {limit}"), pos));
+            }
+            self.ignore("USING hash", "the index is built as a B-tree, which finds the same rows");
+        }
         let mut with = Vec::new();
         if method == AccessMethod::Hnsw && self.eat_kw("with") {
             self.expect_op("(")?;
@@ -2134,7 +2356,10 @@ impl<'a> Parser<'a> {
             })?;
             self.expect_op(")")?;
         }
-        self.reject(&["with", "tablespace"])?;
+        if method != AccessMethod::Hnsw && self.eat_kw("with") {
+            self.storage_parameters(INDEX_PARAMETERS, true)?;
+        }
+        self.tablespace()?;
         let predicate = match self.eat_kw("where") {
             true => {
                 let start = self.pos();
@@ -2231,9 +2456,9 @@ impl<'a> Parser<'a> {
     /// Reszta `CREATE TABLE nazwa ... AS`, od listy kolumn.
     fn create_table_as(&mut self, name: ObjectName, if_not_exists: bool, temporary: bool) -> Result<Statement> {
         let columns = if self.is_op("(") { self.names()? } else { Vec::new() };
-        self.reject(&["with", "without", "using"])?;
+        self.table_storage()?;
         let on_commit = self.on_commit()?;
-        self.reject(&["tablespace"])?;
+        self.tablespace()?;
         self.expect_kw("as")?;
         self.reject(&["execute"])?;
         if !self.starts_query() {
@@ -2261,13 +2486,15 @@ impl<'a> Parser<'a> {
         if !self.is_op(")") {
             self.comma_list(|p| match p.eat_kw("like") {
                 true => p.like(&mut t),
-                false => p.table_element(&mut t),
+                // tabela jest pusta, więc NOT VALID nie ma czego odkładać
+                false => p.element(&mut t).map(drop),
             })?;
         }
         self.expect_op(")")?;
-        self.reject(&["inherits", "partition", "with", "without", "using"])?;
+        self.reject(&["inherits", "partition"])?;
+        self.table_storage()?;
         t.on_commit = self.on_commit()?;
-        self.reject(&["tablespace"])?;
+        self.tablespace()?;
         Ok(Statement::CreateTable(t))
     }
 
@@ -2302,6 +2529,22 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Kolumna albo ograniczenie tabeli; `true` = `CHECK` lub klucz obcy z dopiskiem `NOT VALID`.
+    fn element(&mut self, t: &mut CreateTable) -> Result<bool> {
+        let size = |t: &CreateTable| (t.columns.len(), t.checks.len() + t.foreign.len());
+        let before = size(t);
+        self.table_element(t)?;
+        let pos = self.pos();
+        if t.columns.len() > before.0 || !self.eat_kws(&["not", "valid"]) {
+            return Ok(false);
+        }
+        if size(t).1 == before.1 {
+            let kind = if t.unique.is_empty() { "PRIMARY KEY" } else { "UNIQUE" };
+            return Err(sql_err_at("0A000", format!("{kind} constraints cannot be marked NOT VALID"), pos));
+        }
+        Ok(true)
+    }
+
     fn table_element(&mut self, t: &mut CreateTable) -> Result<()> {
         let constraint = if self.eat_kw("constraint") { Some(self.name()?) } else { None };
         if self.is_kw("primary") {
@@ -2309,14 +2552,14 @@ impl<'a> Parser<'a> {
             self.advance();
             self.expect_kw("key")?;
             let cols = self.names()?;
-            self.reject(&["include", "using"])?;
+            self.key_storage()?;
             let defer = self.deferral()?;
             return self.set_primary_key(t, (constraint, cols, defer), pos);
         }
         if self.eat_kw("unique") {
             let nulls_equal = self.nulls_equal()?;
             let columns = self.names()?;
-            self.reject(&["include", "using"])?;
+            self.key_storage()?;
             t.unique.push(Unique { name: constraint, columns, nulls_equal, defer: self.deferral()? });
             return Ok(());
         }
@@ -2376,6 +2619,7 @@ impl<'a> Parser<'a> {
                 }
                 nullable = true;
             } else if self.eat_kws(&["primary", "key"]) {
+                self.key_storage()?;
                 let defer = self.deferral()?;
                 self.set_primary_key(t, (constraint, vec![name.clone()], defer), pos)?;
             } else if self.eat_kw("default") {
@@ -2390,6 +2634,7 @@ impl<'a> Parser<'a> {
                 }
             } else if self.eat_kw("unique") {
                 let nulls_equal = self.nulls_equal()?;
+                self.key_storage()?;
                 t.unique.push(Unique { name: constraint, columns: vec![name.clone()], nulls_equal, defer: self.deferral()? });
             } else if self.is_kw("check") {
                 self.check(t, constraint)?;
@@ -2426,6 +2671,9 @@ impl<'a> Parser<'a> {
                 let max = int_max(int_ty);
                 let options = if self.eat_op("(") {
                     let o = self.sequence_options(int_ty, false)?;
+                    if let Some(n) = self.sequence_name.take() {
+                        return Err(sql_err_at("0A000", "SEQUENCE NAME in CREATE TABLE is not supported yet", n.pos()));
+                    }
                     self.expect_op(")")?;
                     o
                 } else {
@@ -2447,6 +2695,7 @@ impl<'a> Parser<'a> {
                     let msg = format!("multiple COLLATE declarations for column \"{}\" of table \"{}\"", name.text, t.name.name.text);
                     return Err(sql_err_at("42601", msg, pos));
                 }
+            } else if constraint.is_none() && self.column_storage()? {
             } else {
                 // za UNIQUE i REFERENCES czyta je już `deferral`
                 let clause = [("DEFERRABLE", &["deferrable"][..]), ("NOT DEFERRABLE", &["not", "deferrable"]), ("INITIALLY", &["initially"])]
@@ -2481,6 +2730,16 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// `STORAGE x` albo `COMPRESSION x` kolumny.
+    fn column_storage(&mut self) -> Result<bool> {
+        let Some(what) = ["storage", "compression"].into_iter().find(|w| self.eat_kw(w)) else { return Ok(false) };
+        if !self.eat_kw("default") {
+            self.name()?;
+        }
+        self.ignore(&what.to_uppercase(), OWN_STORAGE);
+        Ok(true)
+    }
+
     /// `(wyrażenie)` kolumny generowanej i jego tekst bez nawiasów.
     fn generation_expression(&mut self) -> Result<(Expr, String)> {
         self.expect_op("(")?;
@@ -2510,9 +2769,6 @@ impl<'a> Parser<'a> {
             }
         }
         let defer = self.deferral()?;
-        if self.is_kw("not") && self.is_kw_at(1, "valid") {
-            return Err(self.unsupported("NOT VALID"));
-        }
         t.foreign.push((name, References { columns, table, target, on_delete, on_update, defer }));
         Ok(())
     }
@@ -2678,6 +2934,7 @@ impl<'a> Parser<'a> {
             })
         };
         let (mut language, mut body, mut volatility, mut strict) = (None, None, None, None);
+        let mut inline = None;
         loop {
             let pos = self.pos();
             let twice = || sql_err_at("42601", "conflicting or redundant options", pos);
@@ -2772,14 +3029,28 @@ impl<'a> Parser<'a> {
                         return Err(sql_err_at("22023", "ROWS is not applicable when function does not return a set", pos));
                     }
                 }
-                "set" | "window" | "support" | "transform" | "return" | "begin" => return Err(self.unsupported(&word.to_uppercase())),
+                "return" | "begin" => {
+                    let text = self.inline_body()?;
+                    if body.replace(text).is_some() {
+                        return Err(twice());
+                    }
+                    inline = Some(pos);
+                    break; // treść jest zawsze na końcu
+                }
+                "set" | "window" | "support" | "transform" => return Err(self.unsupported(&word.to_uppercase())),
                 _ => break,
             }
         }
         let language = match language {
             Some(l) => l,
+            None if inline.is_some() => Name { text: "sql".into(), pos: 0 },
             None => return Err(sql_err("42P13", "no language specified")),
         };
+        if let Some(pos) = inline
+            && language.text != "sql"
+        {
+            return Err(sql_err_at("42P13", "inline SQL function body only valid for language SQL", pos));
+        }
         let language = match language.text.as_str() {
             "sql" => Language::Sql,
             "plpgsql" => Language::PlPgSql,
@@ -2791,7 +3062,38 @@ impl<'a> Parser<'a> {
         } else {
             (volatility.unwrap_or(Volatility::Volatile), strict.unwrap_or(false))
         };
-        Ok(Statement::CreateFunction(Box::new(CreateFunction { name, or_replace, args, returns, row_of, set, language, volatility, strict, body })))
+        Ok(Statement::CreateFunction(Box::new(CreateFunction { name, or_replace, args, returns, row_of, set, language, volatility, strict, body, inline: inline.is_some() })))
+    }
+
+    /// Treść ze standardu SQL, bez napisu: `RETURN wyrażenie` albo `BEGIN ATOMIC instrukcja; ... END`. Wynik to tekst, jaki stałby po `AS`.
+    fn inline_body(&mut self) -> Result<String> {
+        // `$1`, sekwencje i blokady z treści nie należą do CREATE FUNCTION
+        let outer = (self.params, self.sequences, self.lock);
+        let text = if self.eat_kw("return") {
+            let start = self.pos();
+            self.expr()?;
+            format!("SELECT {}", &self.sql[start..self.toks[self.i - 1].end])
+        } else {
+            self.expect_kw("begin")?;
+            self.expect_kw("atomic")?;
+            let start = self.pos();
+            while !self.is_kw("end") {
+                if !self.is_op(";") {
+                    let allowed = ["insert", "update", "delete", "merge"].iter().any(|k| self.is_kw(k)) || self.starts_query();
+                    if !allowed {
+                        let Tok::Word(w) = self.peek() else { return Err(self.unexpected()) };
+                        return Err(sql_err_at("0A000", format!("{} is not yet supported in unquoted SQL function body", w.to_uppercase()), self.pos()));
+                    }
+                    self.statement()?;
+                }
+                self.expect_op(";")?;
+            }
+            let body = self.sql[start..self.pos()].trim_end().to_string();
+            self.advance();
+            body
+        };
+        (self.params, self.sequences, self.lock) = outer;
+        Ok(text)
     }
 
     /// `DO [LANGUAGE lang] 'treść' [LANGUAGE lang]`.
@@ -3186,15 +3488,8 @@ impl<'a> Parser<'a> {
         let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
         let name = self.object_name()?;
         let columns = if self.is_op("(") { self.names()? } else { Vec::new() };
-        if self.is_kw("using") {
-            return Err(self.unsupported("USING in CREATE MATERIALIZED VIEW"));
-        }
-        if self.is_kw("with") {
-            return Err(self.unsupported("storage parameters (WITH) of a materialized view"));
-        }
-        if self.is_kw("tablespace") {
-            return Err(self.unsupported("TABLESPACE"));
-        }
+        self.table_storage()?;
+        self.tablespace()?;
         self.expect_kw("as")?;
         if !self.starts_query() {
             return Err(self.unexpected());
@@ -3364,7 +3659,6 @@ impl<'a> Parser<'a> {
         self.expect_op("(")?;
         let mut check = None;
         loop {
-            let pos = self.pos();
             let name = self.name()?;
             let value = if self.eat_op("=") {
                 let v = match self.peek().clone() {
@@ -3391,9 +3685,7 @@ impl<'a> Parser<'a> {
                         }
                     });
                 }
-                "security_barrier" | "security_invoker" => {
-                    return Err(sql_err_at("0A000", format!("view option \"{}\" is not supported yet", name.text), pos));
-                }
+                "security_barrier" | "security_invoker" => self.ignore(&name.text, NO_ROLES),
                 other => return Err(sql_err("22023", format!("unrecognized parameter \"{other}\""))),
             }
             if !self.eat_op(",") {
@@ -3411,6 +3703,10 @@ impl<'a> Parser<'a> {
         let name = self.object_name()?;
         if self.eat_kws(&["set", "schema"]) {
             return Ok(Statement::AlterView { name, if_exists, action: Alter::SetSchema(self.name()?), materialized });
+        }
+        if self.owner_to()? {
+            let on = if materialized { CommentOn::MatView(name) } else { CommentOn::View(name) };
+            return Ok(Statement::NoEffect { on: Some(on), if_exists });
         }
         if !self.eat_kw("rename") {
             let what = if materialized { "this form of ALTER MATERIALIZED VIEW" } else { "this form of ALTER VIEW" };
@@ -3431,6 +3727,14 @@ impl<'a> Parser<'a> {
         self.i += 2;
         let if_exists = self.eat_kws(&["if", "exists"]);
         let name = self.object_name()?;
+        let quiet = self.eat_kws(&["alter"]) && {
+            self.eat_kw("column");
+            self.unsigned("a column number")?;
+            self.column_hint()?
+        };
+        if quiet || self.storage_action(INDEX_PARAMETERS)? {
+            return Ok(Statement::NoEffect { on: Some(CommentOn::Index(name)), if_exists });
+        }
         if !self.eat_kw("rename") {
             return Err(self.unsupported("this form of ALTER INDEX"));
         }
@@ -3480,7 +3784,85 @@ impl<'a> Parser<'a> {
         Ok(Statement::AlterTable { name, if_exists, actions })
     }
 
+    fn unsigned(&mut self, what: &str) -> Result<()> {
+        let Tok::Number(n) = self.peek() else { return Err(self.unexpected()) };
+        if !n.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(sql_err_at("42601", format!("syntax error: expected {what}"), self.pos()));
+        }
+        self.advance();
+        Ok(())
+    }
+
+    /// `SET (...)`, `RESET (...)`, `SET TABLESPACE`: sposób zapisu tabeli albo indeksu.
+    fn storage_action(&mut self, known: &[&str]) -> Result<bool> {
+        let parens = matches!(self.peek_at(1), Tok::Op("("));
+        if parens && (self.is_kw("set") || self.is_kw("reset")) {
+            let set = self.is_kw("set");
+            self.advance();
+            self.storage_parameters(known, set)?;
+            return Ok(true);
+        }
+        if self.is_kw("set") && self.is_kw_at(1, "tablespace") {
+            self.advance();
+            return self.tablespace();
+        }
+        Ok(false)
+    }
+
+    /// Za `ALTER COLUMN k`: ustawienia, które w PostgreSQL wpływają tylko na zapis i statystyki.
+    fn column_hint(&mut self) -> Result<bool> {
+        if self.eat_kws(&["set", "statistics"]) {
+            if !self.eat_kw("default") {
+                self.eat_op("-");
+                self.unsigned("a number")?;
+            }
+            self.ignore("SET STATISTICS", OWN_ESTIMATES);
+            return Ok(true);
+        }
+        if self.is_kw("set") && (self.is_kw_at(1, "storage") || self.is_kw_at(1, "compression")) {
+            self.advance();
+            return self.column_storage();
+        }
+        if matches!(self.peek_at(1), Tok::Op("(")) && (self.is_kw("set") || self.is_kw("reset")) {
+            return self.storage_action(&["n_distinct", "n_distinct_inherited"]);
+        }
+        Ok(false)
+    }
+
+    /// Zmiany tabeli, które nie dotyczą danych ani wyników.
+    fn quiet_action(&mut self) -> Result<Option<Alter>> {
+        let mut index = None;
+        if self.owner_to()? || self.storage_action(TABLE_PARAMETERS)? || self.eat_kws(&["set", "logged"]) {
+        } else if self.eat_kws(&["set", "unlogged"]) {
+            self.ignore("SET UNLOGGED", ALWAYS_LOGGED);
+        } else if self.eat_kws(&["set", "without", "cluster"]) || self.eat_kws(&["set", "without", "oids"]) {
+        } else if self.eat_kws(&["set", "access", "method"]) {
+            if !self.eat_kw("heap") {
+                self.expect_kw("default")?;
+            }
+        } else if self.eat_kws(&["cluster", "on"]) {
+            index = Some(self.name()?);
+            self.ignore("CLUSTER ON", "rows are always stored in primary key order");
+        } else if self.eat_kws(&["replica", "identity"]) {
+            if self.eat_kws(&["using", "index"]) {
+                index = Some(self.name()?);
+            } else if !["default", "full", "nothing"].into_iter().any(|k| self.eat_kw(k)) {
+                return Err(self.unexpected());
+            }
+            self.ignore("REPLICA IDENTITY", "there is no replication");
+        } else {
+            return Ok(None);
+        }
+        Ok(Some(Alter::NoEffect { column: None, index }))
+    }
+
     fn alter_action(&mut self, table: &ObjectName) -> Result<Alter> {
+        if let Some(a) = self.quiet_action()? {
+            return Ok(a);
+        }
+        if self.eat_kws(&["validate", "constraint"]) {
+            return Ok(Alter::Validate(self.name()?));
+        }
         if self.eat_kw("add") {
             let column = self.eat_kw("column");
             let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
@@ -3497,11 +3879,11 @@ impl<'a> Parser<'a> {
                 foreign: vec![],
             };
             let pos = self.pos();
-            self.table_element(&mut element)?;
+            let not_valid = self.element(&mut element)?;
             if element.columns.is_empty() && (column || if_not_exists) {
                 return Err(sql_err_at("42601", "syntax error: expected a column definition", pos));
             }
-            return Ok(Alter::Add { if_not_exists, element });
+            return Ok(Alter::Add { if_not_exists, element, not_valid });
         }
         if self.eat_kw("drop") {
             let constraint = self.eat_kw("constraint");
@@ -3569,6 +3951,9 @@ impl<'a> Parser<'a> {
         }
         self.eat_kw("column");
         let column = self.name()?;
+        if self.column_hint()? {
+            return Ok(Alter::NoEffect { column: Some(column), index: None });
+        }
         if self.eat_kw("type") || self.eat_kws(&["set", "data", "type"]) {
             let ty = self.type_name()?;
             let collation = if self.eat_kw("collate") { Some(self.collation_name(false)?) } else { None };
@@ -3633,7 +4018,7 @@ impl<'a> Parser<'a> {
         let types = [DataType::SmallInt, DataType::Integer, DataType::BigInt];
         if !self.eat_op("(") {
             let options = types.map(|t| Ok(SequenceOptions { increment: 1, min: 1, max: int_max(t), start: 1, cycle: false }));
-            return Ok(Alter::AddIdentity { column, identity, options });
+            return Ok(Alter::AddIdentity { column, identity, options, sequence: None });
         }
         let start = self.i;
         // błąd granic dotyczy tylko typu, dla którego wychodzi; bigint przyjmuje wszystko, co w ogóle ma sens
@@ -3648,7 +4033,7 @@ impl<'a> Parser<'a> {
         self.i = start;
         let big = Ok(self.sequence_options(DataType::BigInt, false)?);
         self.expect_op(")")?;
-        Ok(Alter::AddIdentity { column, identity, options: [small, int, big] })
+        Ok(Alter::AddIdentity { column, identity, options: [small, int, big], sequence: self.sequence_name.take() })
     }
 
     fn alter_sequence(&mut self) -> Result<Statement> {
@@ -3659,21 +4044,26 @@ impl<'a> Parser<'a> {
             let schema = self.name()?;
             return Ok(Statement::SetSchema { kind: SchemaObjKind::Sequence, name, args: None, if_exists, schema });
         }
-        let (mut increment, mut restart) = (None, None);
+        if self.owner_to()? || self.eat_kws(&["set", "logged"]) || self.eat_kws(&["set", "unlogged"]) {
+            return Ok(Statement::NoEffect { on: Some(CommentOn::Sequence(name)), if_exists });
+        }
+        let (mut increment, mut restart, mut owned_by) = (None, None, None);
         loop {
             if self.eat_kw("increment") {
                 increment = Some(self.increment()?);
             } else if self.eat_kw("restart") {
                 restart = Some(self.restart()?);
+            } else if self.eat_kws(&["owned", "by"]) {
+                owned_by = Some(self.owned_by()?);
             } else {
                 break;
             }
         }
-        self.reject(&["start", "minvalue", "maxvalue", "no", "cycle", "cache", "owned", "as", "rename", "set", "owner"])?;
-        if increment.is_none() && restart.is_none() {
+        self.reject(&["start", "minvalue", "maxvalue", "no", "cycle", "cache", "as", "rename", "set"])?;
+        if increment.is_none() && restart.is_none() && owned_by.is_none() {
             return Err(self.unexpected());
         }
-        Ok(Statement::AlterSequence { name, if_exists, increment, restart })
+        Ok(Statement::AlterSequence { name, if_exists, increment, restart, owned_by })
     }
 
     /// `[BY] n` za `INCREMENT`.
@@ -4925,6 +5315,8 @@ impl<'a> Parser<'a> {
                 "not" if ["between", "in", "like", "ilike", "similar"].iter().any(|k| self.is_kw_at(1, k)) => bp::RANGE,
                 "collate" => bp::NEG,
                 "at" if self.is_kw_at(1, "time") || self.is_kw_at(1, "local") => bp::NEG,
+                // jak w PostgreSQL: każdy operator zapisany w ten sposób ma tę samą moc, nawet `+`
+                "operator" if matches!(self.peek_at(1), Tok::Op("(")) => bp::OTHER,
                 _ => return None,
             },
             _ => return None,
@@ -4999,8 +5391,26 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `OPERATOR(schemat.znak)`, jak pisze `pg_dump`: ustawia się na samym znaku. `false` = zwykły zapis.
+    fn qualified_operator(&mut self) -> Result<bool> {
+        if !self.eat_kw("operator") {
+            return Ok(false);
+        }
+        self.expect_op("(")?;
+        if !matches!(self.peek(), Tok::Op(_)) {
+            let schema = self.name()?;
+            self.expect_op(".")?;
+            if !["pg_catalog", "public"].contains(&schema.text.as_str()) {
+                let Tok::Op(op) = *self.peek() else { return Err(self.unexpected()) };
+                return Err(sql_err_at("42883", format!("operator does not exist: {}.{op}", schema.text), schema.pos));
+            }
+        }
+        Ok(true)
+    }
+
     fn infix(&mut self, (left, lh): Tall, power: u8) -> Result<Tall> {
         let pos = self.pos();
+        let qualified = power == bp::OTHER && self.qualified_operator()?;
         match power {
             bp::AND | bp::OR => {
                 let word = if power == bp::AND { "and" } else { "or" };
@@ -5046,6 +5456,9 @@ impl<'a> Parser<'a> {
                 Ok((Expr::Call { schema: None, name: "timezone".into(), args, star: false, distinct: false, variadic: false, agg: None, pos }, height + 1))
             }
             _ if self.eat_op("^@") => {
+                if qualified {
+                    self.expect_op(")")?;
+                }
                 let (right, rh) = self.expr_bp(power)?;
                 Ok((function("starts_with", vec![left, right], pos), lh.max(rh) + 1))
             }
@@ -5096,7 +5509,11 @@ impl<'a> Parser<'a> {
                     _ => return Err(self.unexpected()),
                 };
                 self.advance();
-                if power == bp::CMP && (self.is_kw("any") || self.is_kw("some") || self.is_kw("all")) {
+                if qualified {
+                    self.expect_op(")")?;
+                }
+                let compares = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+                if compares && (self.is_kw("any") || self.is_kw("some") || self.is_kw("all")) {
                     let all = self.is_kw("all");
                     self.advance();
                     self.expect_op("(")?;

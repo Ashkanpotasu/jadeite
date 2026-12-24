@@ -54,7 +54,9 @@ impl Drop for Tidy<'_> {
 impl Db {
     /// Nowa sesja z domyślnymi ustawieniami.
     pub fn session(&self) -> Session<'_> {
-        Session { handle: SessionHandle::default(), db: Tidy(self) }
+        let handle = SessionHandle::default();
+        handle.belongs_to(self.pager.sync_mode());
+        self.attach(&handle)
     }
 
     /// Sesja o istniejących ustawieniach (sterownik JDBC: uchwyt żyje w połączeniu, a `Db` w `Arc`).

@@ -88,7 +88,7 @@ pub fn copy(w: &mut WriteView, env: Env, like: &Like, schema: &str, table: &str,
                 let seq = catalog::load_sequence(&mut *w, &from.schema, name)?.ok_or_else(|| sql_err("XX000", "sequence of an identity column is missing"))?;
                 c.sequence = Some(ddl::own_sequence(w, env, schema, table, &c.name, seq.options)?);
                 c.identity = old.identity;
-            } else if old.identity.is_none() && like.defaults {
+            } else if old.identity.is_none() && old.default.is_none() && like.defaults {
                 // SERIAL: DEFAULT wzoru to `nextval` jego sekwencji, więc obie tabele biorą numery z tej samej (jak w PostgreSQL)
                 c.default = Some(to.expr(w, &format!("nextval({})", names::sequence_literal(name)))?);
             }
@@ -101,7 +101,7 @@ pub fn copy(w: &mut WriteView, env: Env, like: &Like, schema: &str, table: &str,
     let mut checks = Vec::new();
     for c in from.checks.iter().filter(|_| like.constraints) {
         let (expr, text) = to.expr(w, &c.text)?;
-        checks.push(Check { name: c.name.clone(), expr, text, comment: keep(&c.comment) });
+        checks.push(Check { name: c.name.clone(), expr, text, not_valid: false, comment: keep(&c.comment) });
     }
     let (mut key, mut indexes) = (None, Vec::new());
     if like.indexes {

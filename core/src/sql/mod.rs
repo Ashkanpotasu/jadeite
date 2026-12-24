@@ -872,7 +872,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
             });
             for (k, v) in batch {
                 let row = codec::decode_row(t, &k, &v)?;
-                foreign_keys.extend(t.foreign.iter().filter_map(|f| Some((f, foreign::key_of(&row, &f.columns)?))));
+                foreign_keys.extend(t.foreign.iter().filter(|f| !f.not_valid).filter_map(|f| Some((f, foreign::key_of(&row, &f.columns)?))));
                 for (ix, list) in t.indexes.iter().zip(&mut entries) {
                     let broken = |_| Error::Corruption(format!("index \"{}\" cannot be computed for a row of \"{}\"", ix.name, t.name));
                     list.extend(codec::index_entries(t, ix, &row, &k, cx.as_ref().map(|c| c as _)).map_err(broken)?);

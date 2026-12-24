@@ -646,6 +646,8 @@ fn type_facets(ty: DataType) -> (Option<u32>, Option<u32>, Option<u32>, Option<u
 #[allow(clippy::too_many_arguments)]
 fn column_row(schema: &str, relation: &str, i: usize, c: &Column, identity: Option<super::ast::SequenceOptions>, updatable: bool, enums: &[EnumDef], domains: &[DomainDef]) -> Vec<Value> {
     let default = match (&c.default, &c.sequence) {
+        // jak w PostgreSQL `DEFAULT NULL` to brak wartości domyślnej
+        (Some((super::ast::Expr::Null, _)), _) => Value::Null,
         (Some((_, sql)), _) if !c.generated => text(sql),
         (None, Some(s)) if c.identity.is_none() => {
             text(format!("nextval('{}'::regclass)", super::catalog::display_object(schema, s)))

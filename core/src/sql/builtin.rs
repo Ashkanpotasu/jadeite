@@ -16,6 +16,7 @@ use super::func::{Call, Scalar, random, seed};
 use super::interval::{self, IntervalFields};
 use super::numeric::Numeric;
 use super::routine;
+use super::settings;
 use super::types::{DataType, Value};
 use super::zone::{self, Dependence, Zone};
 use super::{format, parser};
@@ -51,6 +52,7 @@ pub enum F {
     CountNulls(bool),
     /// To samo z `VARIADIC tablica`.
     CountNullsIn(bool),
+    CurrentSetting, SetConfig,
 }
 
 struct Sig {
@@ -116,6 +118,8 @@ const TABLE: &[Row] = &[
     ("overlaps", &[TZ, TZ, TZ, TZ], BOO, F::Overlaps), ("overlaps", &[TZ, IV, TZ, IV], BOO, F::Overlaps),
     ("overlaps", &[TZ, TZ, TZ, IV], BOO, F::Overlaps), ("overlaps", &[TZ, IV, TZ, TZ], BOO, F::Overlaps),
     ("uuid_extract_version", &[UID], DataType::SmallInt, F::UuidVersion), ("uuid_extract_timestamp", &[UID], TZ, F::UuidTimestamp),
+    ("current_setting", &[TXT], TXT, F::CurrentSetting), ("current_setting", &[TXT, BOO], TXT, F::CurrentSetting),
+    ("set_config", &[TXT, TXT, BOO], TXT, F::SetConfig),
     // funkcje bez wyniku (`void`) dają pusty tekst, jak w PostgreSQL
     ("pg_sleep", &[F8], TXT, F::Sleep), ("pg_sleep_for", &[IV], TXT, F::SleepFor), ("pg_sleep_until", &[TZ], TXT, F::SleepUntil),
 ];
@@ -217,7 +221,7 @@ pub fn bind(name: &str, mut args: Vec<Typed>) -> Result<Option<Typed>> {
     }
     let mut r = call(sig.f, out, sig.result, deriv);
     if let Bound::Call(c) = &mut r.0 {
-        c.stable = zoned || matches!(sig.f, F::Encoding);
+        c.stable = zoned || matches!(sig.f, F::Encoding | F::CurrentSetting);
     }
     Ok(Some(r))
 }
@@ -268,7 +272,7 @@ pub fn cast_target(name: &str) -> Option<DataType> {
 }
 
 pub fn is_volatile(f: F) -> bool {
-    matches!(f, F::RandomRange | F::RandomNormal | F::SetSeed | F::ClockTimestamp | F::TimeOfDay | F::Sleep | F::SleepFor | F::SleepUntil)
+    matches!(f, F::SetConfig | F::RandomRange | F::RandomNormal | F::SetSeed | F::ClockTimestamp | F::TimeOfDay | F::Sleep | F::SleepFor | F::SleepUntil)
 }
 
 // ---------------------------------------------------------------- obliczanie
@@ -278,6 +282,10 @@ pub fn eval(f: F, v: &[Value]) -> Result<Value> {
         F::QuoteNullable if v[0].is_null() => return Ok(Value::Text("NULL".into())),
         F::CountNulls(present) => return Ok(count(v.iter().filter(|v| v.is_null() != present).count())),
         F::Overlaps => return overlaps(v),
+        F::SetConfig => {
+            let Some(name) = v[0].as_str() else { return Err(sql_err("22004", "SET requires parameter name")) };
+            return settings::set_config(name, v[1].as_str(), v[2] == Value::Boolean(true)).map(Value::Text);
+        }
         _ => {}
     }
     if v.iter().any(Value::is_null) {
@@ -290,6 +298,10 @@ pub fn eval(f: F, v: &[Value]) -> Result<Value> {
     let done = || Ok(Value::Text(String::new()));
     let text = |s: String| Ok(Value::Text(s));
     match f {
+        F::CurrentSetting => {
+            let missing_ok = matches!(v.get(1), Some(Value::Boolean(true)));
+            Ok(settings::current_setting(s(0), missing_ok)?.map_or(Value::Null, Value::Text))
+        }
         F::CountNullsIn(present) => {
             let Value::Array(a) = &v[0] else { return Ok(Value::Null) };
             Ok(count(a.elements().iter().filter(|v| v.is_null() != present).count()))
@@ -476,7 +488,7 @@ pub fn eval(f: F, v: &[Value]) -> Result<Value> {
             sleep((interval::add_in_zone(now, i, &zone::session().unwrap_or(Zone::Fixed(0)))? - now) as f64 / 1e6).and_then(|()| done())
         }
         F::SleepUntil => sleep((v[0].as_moment().unwrap_or_default() - super::now()) as f64 / 1e6).and_then(|()| done()),
-        F::CountNulls(_) | F::Overlaps => unreachable!("handled above"),
+        F::CountNulls(_) | F::Overlaps | F::SetConfig => unreachable!("handled above"),
     }
 }
 

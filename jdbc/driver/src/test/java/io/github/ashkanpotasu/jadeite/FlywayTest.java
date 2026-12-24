@@ -56,6 +56,11 @@ class FlywayTest {
                 CREATE MATERIALIZED VIEW parent_count AS SELECT count(*) AS n FROM parent;
                 CREATE UNIQUE INDEX parent_count_n ON parent_count (n);
                 CREATE VIEW over_count AS SELECT n FROM parent_count;
+                CREATE FUNCTION size_of(n bigint) RETURNS text
+                BEGIN ATOMIC
+                    SELECT 'a;b';
+                    SELECT CASE WHEN n > 1 THEN 'many' ELSE 'one' END;
+                END;
                 CREATE FUNCTION label(id bigint) RETURNS text LANGUAGE sql AS $$ SELECT ';' || name FROM parent WHERE parent.id = $1; $$;
                 CREATE FUNCTION "Label"(a varchar(5), b int[], c timestamptz) RETURNS text LANGUAGE sql AS $body$
                     -- średnik; i $$ w treści
