@@ -114,10 +114,10 @@ class JadeiteStatement implements Statement {
         boolean kept = keepWarnings;
         keepWarnings = true;
         inBatch = true;
-        boolean done = false;
         if (own) {
             conn.setAutoCommit(false);
         }
+        Throwable failure = null;
         try {
             for (int i = 0; i < size; i++) {
                 step.run(i);
@@ -134,20 +134,37 @@ class JadeiteStatement implements Statement {
             if (own) {
                 conn.commit();
             }
-            done = true;
+        } catch (SQLException | RuntimeException | Error e) {
+            failure = e;
+            throw e;
         } finally {
             inBatch = nested;
             keepWarnings = kept;
-            if (!done) {
-                closeResults();
-            }
-            if (own) {
-                conn.endImplicit(!done);
+            if (failure == null) {
+                if (own) {
+                    conn.endImplicit(false);
+                }
+            } else {
+                cleanUp(own, failure);
             }
         }
         generatedKeys = keys;
         pending.addAll(results);
         return nextResult();
+    }
+
+    /** Sprzątanie po błędzie w {@link #runAll}: gdy samo się nie uda (np. zerwane połączenie), nie zasłania pierwotnego błędu. */
+    private void cleanUp(boolean own, Throwable failure) {
+        try {
+            closeResults();
+            if (own) {
+                conn.endImplicit(true);
+            }
+        } catch (SQLException | RuntimeException e) {
+            if (e != failure) {
+                failure.addSuppressed(e);
+            }
+        }
     }
 
     private boolean nextResult() {

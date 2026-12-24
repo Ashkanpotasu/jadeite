@@ -5,9 +5,12 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.file.Path;
+import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
@@ -16,8 +19,11 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -249,5 +255,144 @@ class AuditTest {
             }
             assertEquals(List.of("[0:1]={sad,ok}|[5:6]={1,2}"), rows(s.executeQuery("SELECT m, n FROM t WHERE id = 2"), "m", "n"));
         }
+    }
+
+    // ---- drobiazgi z audytu poprawione w 0.11.0 (23h) ----
+
+    @Test
+    void prepareCallWithSeveralStatements() throws SQLException {
+        try (Connection c = memory(); Statement s = c.createStatement()) {
+            s.execute("CREATE TABLE t (id int PRIMARY KEY, v text)");
+            s.execute("CREATE PROCEDURE twice(INOUT n int) LANGUAGE plpgsql AS 'BEGIN n := n * 2; END'");
+            try (CallableStatement cs = c.prepareCall("INSERT INTO t VALUES (?, ?); /* ; */ SELECT v || ';' || ? FROM t; CALL twice(?);")) {
+                cs.setInt(1, 1);
+                cs.setString(2, "a;b");
+                cs.setString(3, "x");
+                cs.setInt(4, 21);
+                assertFalse(cs.execute());
+                assertEquals(1, cs.getUpdateCount());
+                assertTrue(cs.getMoreResults());
+                try (ResultSet rs = cs.getResultSet()) {
+                    assertTrue(rs.next());
+                    assertEquals("a;b;x", rs.getString(1));
+                }
+                assertTrue(cs.getMoreResults());
+                try (ResultSet rs = cs.getResultSet()) {
+                    assertTrue(rs.next());
+                    assertEquals(42, rs.getInt(1));
+                }
+                assertFalse(cs.getMoreResults());
+                assertEquals(-1, cs.getUpdateCount());
+                assertEquals("0A000", assertThrows(SQLException.class, () -> cs.registerOutParameter(4, Types.INTEGER)).getSQLState());
+                cs.setInt(1, 2);
+                cs.execute(); // instrukcji można użyć ponownie
+            }
+            // błąd w drugiej instrukcji cofa pierwszą
+            try (CallableStatement cs = c.prepareCall("INSERT INTO t VALUES (3, 'c'); INSERT INTO t VALUES (?, 'd')")) {
+                cs.setInt(1, 1);
+                assertEquals("23505", assertThrows(SQLException.class, cs::execute).getSQLState());
+                cs.setInt(1, 4);
+                cs.addBatch();
+                assertEquals(1, cs.executeBatch().length);
+            }
+            try (ResultSet rs = s.executeQuery("SELECT string_agg(id::text, ',' ORDER BY id) FROM t")) {
+                assertTrue(rs.next());
+                assertEquals("1,2,3,4", rs.getString(1));
+            }
+        }
+    }
+
+    /** Silnik, w którym wycofanie się nie udaje, tak jak przy zerwanym połączeniu. */
+    private static Engine withoutRollback(Engine engine) {
+        return (Engine) Proxy.newProxyInstance(Engine.class.getClassLoader(), new Class<?>[] {Engine.class}, (proxy, method, args) -> {
+            if (method.getName().equals("rollback")) {
+                throw new SQLException("the rollback failed", "08006");
+            }
+            try {
+                return method.invoke(engine, args);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+        });
+    }
+
+    @Test
+    void failedCleanUpDoesNotHideTheError() throws SQLException {
+        JadeiteConnection real = memory().unwrap(JadeiteConnection.class);
+        JadeiteConnection c = new JadeiteConnection(withoutRollback(real.engine()), real.handle(), "jdbc:jadeite:mem:");
+        try (real; Statement s = c.createStatement()) {
+            SQLException e = assertThrows(SQLException.class, () -> s.execute("SELECT 1; SELECT 1 / 0"));
+            assertEquals("22012", e.getSQLState());
+            assertEquals("the rollback failed", e.getSuppressed()[0].getMessage());
+        }
+    }
+
+    @Test
+    void localTimesInTimestamptzArraysUseTheSessionZone() throws SQLException {
+        LocalDateTime noon = LocalDateTime.of(2024, 7, 1, 12, 0);
+        OffsetDateTime exact = OffsetDateTime.parse("2024-01-01T00:00:00.5Z");
+        Object[] elements = {noon, exact, null, noon.toLocalDate(), "2024-01-01 12:00", "2024-01-01 12:00+00", noon.withYear(20240)};
+        try (JadeiteServer server = new JadeiteServer(0, dir)) {
+            server.start();
+            for (String url : List.of("jdbc:jadeite:mem:", "jdbc:jadeite:tcp://127.0.0.1:" + server.port() + "/a.jdt")) {
+                try (Connection c = DriverManager.getConnection(url); Statement s = c.createStatement()) {
+                    s.execute("CREATE TABLE t (id int, a timestamptz[])");
+                    s.execute("SET TIME ZONE 'Europe/Warsaw'");
+                    try (PreparedStatement p = c.prepareStatement("INSERT INTO t VALUES (?, ?)")) {
+                        for (int batch = 0; batch < 2; batch++) {
+                            p.setInt(1, batch);
+                            p.setArray(2, c.createArrayOf("timestamptz", elements));
+                            p.addBatch();
+                        }
+                        p.executeBatch();
+                    }
+                    s.execute("SET TIME ZONE 'UTC'");
+                    String expected = "{\"2024-07-01 10:00:00+00\",\"2024-01-01 00:00:00.5+00\",NULL,\"2024-06-30 22:00:00+00\",\"2024-01-01 11:00:00+00\","
+                            + "\"2024-01-01 12:00:00+00\",\"20240-07-01 10:00:00+00\"}";
+                    try (ResultSet rs = s.executeQuery("SELECT a::text FROM t")) {
+                        for (int row = 0; row < 2; row++) {
+                            assertTrue(rs.next());
+                            assertEquals(expected, rs.getString(1));
+                        }
+                    }
+                    // bez kolumny, z której wynikałby typ, i w kilku wymiarach
+                    s.execute("SET TIME ZONE 'Europe/Warsaw'");
+                    try (PreparedStatement p = c.prepareStatement("SELECT pg_typeof(?)::text, ?::text, timestamptz '2024-07-01 10:00+00' = ANY (?)")) {
+                        p.setArray(1, c.createArrayOf("timestamptz", new Object[] {noon}));
+                        p.setArray(2, c.createArrayOf("timestamptz", new Object[][] {{noon}, {exact}}));
+                        p.setArray(3, c.createArrayOf("timestamptz", new Object[] {noon}));
+                        try (ResultSet rs = p.executeQuery()) {
+                            assertTrue(rs.next());
+                            assertEquals("timestamp with time zone[]", rs.getString(1));
+                            assertEquals("{{\"2024-07-01 12:00:00+02\"},{\"2024-01-01 01:00:00.5+01\"}}", rs.getString(2));
+                            assertTrue(rs.getBoolean(3));
+                        }
+                    }
+                    assertEquals("22P02", assertThrows(SQLException.class, () -> c.createArrayOf("timestamptz", new Object[] {"noon"})).getSQLState());
+                }
+            }
+        }
+    }
+
+    @Test
+    void serverPasswordFromTheEnvironment() throws SQLException {
+        String[] args = {"--port", "0", "--dir", dir.toString()};
+        try (JadeiteServer server = JadeiteServer.configured(args, Map.of("JADEITE_SERVER_PASSWORD", "secret"))) {
+            server.start();
+            String url = "jdbc:jadeite:tcp://127.0.0.1:" + server.port() + "/p.jdt";
+            assertEquals("28000", assertThrows(SQLException.class, () -> DriverManager.getConnection(url)).getSQLState());
+            DriverManager.getConnection(url + ";serverPassword=secret").close();
+        }
+        // argument jest ważniejszy, a pusta zmienna znaczy tyle co jej brak
+        String[] given = {"--port", "0", "--dir", dir.toString(), "--password", "other"};
+        try (JadeiteServer server = JadeiteServer.configured(given, Map.of("JADEITE_SERVER_PASSWORD", "secret"))) {
+            server.start();
+            DriverManager.getConnection("jdbc:jadeite:tcp://127.0.0.1:" + server.port() + "/p.jdt;serverPassword=other").close();
+        }
+        try (JadeiteServer server = JadeiteServer.configured(args, Map.of("JADEITE_SERVER_PASSWORD", ""))) {
+            server.start();
+            DriverManager.getConnection("jdbc:jadeite:tcp://127.0.0.1:" + server.port() + "/p.jdt").close();
+        }
+        assertThrows(RuntimeException.class, () -> JadeiteServer.configured(new String[] {"--password"}, Map.of()));
     }
 }

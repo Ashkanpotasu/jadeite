@@ -1558,3 +1558,13 @@ Numer formatu (27) i protokół (25) bez zmian: protokół 25 nie był jeszcze w
 - **Hasło w poleceniu** idzie przez zmienną środowiskową albo pytanie, nie przez argument, bo argumenty widać na liście procesów.
 - **Pagila**: schemat i dane wczytują się w 0,3 s (121 209 wierszy). Pominięte są tylko partycje, kolumna `VIRTUAL`, `CREATE AGGREGATE` i to, co od nich zależy.
 - Testy: `tests/script.rs` (cięcie zrzutu w każdym bajcie, numery linii, losowe skrypty z błędami, uszkodzone skrypty; dłużej: `JADEITE_SCRIPT_ROUNDS`), przerwanie `RUNSCRIPT` przy każdym sprawdzeniu w `interrupt.rs`, `script_comes_in_pieces` w `ffi`, Java `ImportTest` (w procesie, przez serwer, polecenie).
+
+## 23h: drobne błędy sterownika i serwera (24 grudnia 2026)
+
+Pięć drobiazgów znalezionych w audycie 0.10.0 (lista na końcu jego opisu). Bez zmiany formatu i numeru protokołu. Testy są w `AuditTest` i `JooqGeneratorTest`.
+
+- **`prepareCall` z kilkoma instrukcjami**: podział robi teraz jedno miejsce (`SqlText.translateParts`), wspólne dla `prepareStatement` i `prepareCall`. Parametr `OUT` przy kilku instrukcjach daje `0A000`, bo nie wiadomo, której dotyczy.
+- **Hasła serwera** z `JADEITE_SERVER_PASSWORD` i `JADEITE_TLS_PASSWORD`. Argumenty zostają, bo mogą ich używać istniejące skrypty.
+- **`LocalDateTime` w tablicy `timestamptz`**: strefę sesji zna tylko silnik, więc tablica, w której choć jeden element nie ma strefy, idzie jako teksty (parametr 30, ten sam co dla enumów, z nazwą typu `timestamptz`). Zwykłe tablice chwil idą jak dotąd.
+- **Generator jOOQ**: `check_constraints` nie mówi, której tabeli dotyczy warunek (tak samo w PostgreSQL). Nie dokładamy tam własnej kolumny; generator łączy n-te ograniczenie o danej nazwie z n-tym warunkiem, bo oba widoki powstają w tej samej pętli.
+- **Pierwotny wyjątek**: nieudane sprzątanie po błędzie w `runAll` trafia do `getSuppressed()`.

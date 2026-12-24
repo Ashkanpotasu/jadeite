@@ -61,8 +61,8 @@ import javax.net.ssl.SSLContext;
  * natywnej ({@code [status][treść]}, kodowanie {@link Wire}) – ten sam format co w trybie wbudowanym.
  *
  * <p>Uruchomienie z JAR-a sterownika (Java 17+):
- * <pre>java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteServer --dir ./data --port 9137 \
- *      --password *** --tls-keystore serwer.p12 --tls-password ...</pre>
+ * <pre>java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteServer --dir ./data --port 9137 --tls-keystore serwer.p12</pre>
+ * Hasła serwera i keystore: zmienne {@code JADEITE_SERVER_PASSWORD} i {@code JADEITE_TLS_PASSWORD}.
  *
  * <p>Bezpieczeństwo: serwer domyślnie słucha tylko na pętli zwrotnej (127.0.0.1), gdzie hasło i TLS są opcjonalne
  * (wygoda lokalnych testów). Nasłuch na innym interfejsie ({@code --bind}) wymaga TLS (keystore PKCS12/JKS
@@ -148,11 +148,11 @@ public final class JadeiteServer implements AutoCloseable {
             }
             if (password == null) {
                 throw new SQLNonTransientConnectionException(
-                        "a password (--password) is required when listening on a non-loopback address", "08001");
+                        "a password (JADEITE_SERVER_PASSWORD or --password) is required when listening on a non-loopback address", "08001");
             }
         }
         if (tlsKeystore != null && tlsPassword == null) {
-            throw new SQLNonTransientConnectionException("the TLS keystore needs a password (--tls-password)", "08001");
+            throw new SQLNonTransientConnectionException("the TLS keystore needs a password (JADEITE_TLS_PASSWORD or --tls-password)", "08001");
         }
         try {
             Files.createDirectories(baseDir);
@@ -246,34 +246,22 @@ public final class JadeiteServer implements AutoCloseable {
         stop();
     }
 
+    /**
+     * Uruchamia serwer z terminala. Hasła najlepiej podać w zmiennych środowiskowych {@code JADEITE_SERVER_PASSWORD} i
+     * {@code JADEITE_TLS_PASSWORD}: argumenty {@code --password} i {@code --tls-password} widzi na liście procesów każdy użytkownik komputera.
+     */
     public static void main(String[] args) throws SQLException {
-        int port = DEFAULT_PORT;
-        Path dir = Path.of(".");
-        String password = null;
-        String bind = null;
-        Path tlsKeystore = null;
-        String tlsPassword = null;
-        int maxConnections = DEFAULT_MAX_CONNECTIONS;
+        JadeiteServer server;
         try {
-            for (int i = 0; i < args.length; i++) {
-                switch (args[i]) {
-                    case "--port" -> port = Integer.parseInt(args[++i]);
-                    case "--dir" -> dir = Path.of(args[++i]);
-                    case "--password" -> password = args[++i];
-                    case "--bind" -> bind = args[++i];
-                    case "--tls-keystore" -> tlsKeystore = Path.of(args[++i]);
-                    case "--tls-password" -> tlsPassword = args[++i];
-                    case "--max-connections" -> maxConnections = Integer.parseInt(args[++i]);
-                    default -> throw new IllegalArgumentException("unknown option " + args[i]);
-                }
-            }
+            server = configured(args, System.getenv());
         } catch (RuntimeException e) {
             System.err.println("usage: JadeiteServer [--port <n>] [--dir <directory>] [--password <secret>] [--bind <address>]"
-                    + " [--tls-keystore <file> --tls-password <secret>] [--max-connections <n>]");
+                    + " [--tls-keystore <file> --tls-password <secret>] [--max-connections <n>]\n"
+                    + "Passwords on the command line are visible to other users of this computer;"
+                    + " the variables JADEITE_SERVER_PASSWORD and JADEITE_TLS_PASSWORD are not.");
             System.exit(1);
+            return;
         }
-        JadeiteServer server = new JadeiteServer(port, dir, password, bind, tlsKeystore, tlsPassword);
-        server.setMaxConnections(maxConnections);
         server.start();
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             try {
@@ -284,6 +272,38 @@ public final class JadeiteServer implements AutoCloseable {
         }));
         System.out.println("Jadeite server listening on " + server.bind + ":" + server.port() + ", databases in " + server.baseDir);
         // wątek nasłuchu nie jest demonem, więc JVM zostaje przy życiu po powrocie z main
+    }
+
+    /** Serwer z argumentów terminala, a hasła, których w nich nie ma, ze zmiennych środowiskowych. */
+    static JadeiteServer configured(String[] args, Map<String, String> environment) {
+        int port = DEFAULT_PORT;
+        Path dir = Path.of(".");
+        String password = secret(environment, "JADEITE_SERVER_PASSWORD");
+        String bind = null;
+        Path tlsKeystore = null;
+        String tlsPassword = secret(environment, "JADEITE_TLS_PASSWORD");
+        int maxConnections = DEFAULT_MAX_CONNECTIONS;
+        for (int i = 0; i < args.length; i++) {
+            switch (args[i]) {
+                case "--port" -> port = Integer.parseInt(args[++i]);
+                case "--dir" -> dir = Path.of(args[++i]);
+                case "--password" -> password = args[++i];
+                case "--bind" -> bind = args[++i];
+                case "--tls-keystore" -> tlsKeystore = Path.of(args[++i]);
+                case "--tls-password" -> tlsPassword = args[++i];
+                case "--max-connections" -> maxConnections = Integer.parseInt(args[++i]);
+                default -> throw new IllegalArgumentException("unknown option " + args[i]);
+            }
+        }
+        JadeiteServer server = new JadeiteServer(port, dir, password, bind, tlsKeystore, tlsPassword);
+        server.setMaxConnections(maxConnections);
+        return server;
+    }
+
+    /** Pusta zmienna znaczy to samo co jej brak, a nie puste hasło. */
+    private static String secret(Map<String, String> environment, String name) {
+        String value = environment.get(name);
+        return value == null || value.isEmpty() ? null : value;
     }
 
     private void acceptLoop() {

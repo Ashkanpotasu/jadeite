@@ -75,6 +75,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Changed
 
+- **Server passwords from environment variables:** `JadeiteServer` reads `JADEITE_SERVER_PASSWORD` and `JADEITE_TLS_PASSWORD`, so the passwords are not visible in the list of processes. `--password` and `--tls-password` still work and take precedence.
 - The native libraries in the JAR are built with link-time optimization: 2–11% faster in our measurements.
 - **Faster `UPDATE ... FROM` and `DELETE ... USING`:** matching rows are found by value instead of comparing every target row with every source row, and through the primary key or an index when the source is small.
   Updating a table of 200,000 rows from 2,000 rows takes about 2 ms instead of 8 seconds. Conditions on the source alone now narrow its query and can use its indexes. `EXPLAIN` shows the key that is used.
@@ -83,6 +84,10 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Fixed
 
+- **JDBC `prepareCall`** accepts several statements in one text, like `prepareStatement`. Output parameters need a text with a single call (`0A000` otherwise).
+- **`LocalDateTime` in `createArrayOf("timestamptz", ...)`** is read in the session time zone, as in a single parameter and in pgjdbc, not in UTC. This only matters after `SET TIME ZONE`. `LocalDate` and text without a time zone are also accepted.
+- **Several statements in one JDBC call:** when the connection breaks, the exception is the original error, not the failed rollback after it (that one is in `getSuppressed()`).
+- **jOOQ code generator:** `CHECK` constraints with the same name in two tables are both generated; before, both were left out.
 - `CREATE FUNCTION ... RETURNS void LANGUAGE sql AS ''` is accepted, as in PostgreSQL.
 - After `ALTER TYPE ... RENAME VALUE`, indexes on expressions are rebuilt. An index on `(label::text)` kept the old label, so a query could miss rows. Present since 0.10.0.
 - A view that casts to a domain whose `CHECK` calls a function can now be created (it failed with a syntax error), and `ALTER FUNCTION ... SET SCHEMA` no longer fails because of such a view. Present since 0.10.0.

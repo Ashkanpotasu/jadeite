@@ -16,8 +16,11 @@ final class SqlText {
     /** Tekst z {@code $n} zamiast {@code ?} i liczba parametrów. */
     record Translated(String sql, int params) {}
 
-    /** Przetłumaczone wywołanie {@code CallableStatement} (z ewentualnym parametrem zwracanym {@code {? = call ...}}). */
-    record CallTranslation(String sql, int params, boolean hasReturn) {}
+    /**
+     * Przetłumaczone wywołanie {@code CallableStatement} (z ewentualnym parametrem zwracanym {@code {? = call ...}});
+     * {@code parts}: zwykły SQL z kilkoma instrukcjami, inaczej {@code null}.
+     */
+    record CallTranslation(Translated text, List<Translated> parts, boolean hasReturn) {}
 
     /**
      * Tłumaczy składnię ucieczki JDBC {@code {call p(?, ?)}} / {@code {? = call f(?, ?)}} na SQL Jadeite
@@ -27,8 +30,7 @@ final class SqlText {
         int end = codeEnd(sql);
         int start = skipWsAndComments(sql, 0, end);
         if (start >= end || sql.charAt(start) != '{') {
-            Translated t = translate(sql);
-            return new CallTranslation(t.sql(), t.params(), false);
+            return new CallTranslation(translate(sql), translateParts(sql), false);
         }
         if (sql.charAt(end - 1) != '}') {
             throw new SQLException("Malformed JDBC call escape syntax: missing closing '}'.", "42601");
@@ -61,7 +63,7 @@ final class SqlText {
         }
         String rewritten = (hasReturn ? "SELECT * FROM " : "CALL ") + body;
         Translated t = translate(rewritten);
-        return new CallTranslation(t.sql(), t.params() + (hasReturn ? 1 : 0), hasReturn);
+        return new CallTranslation(new Translated(t.sql(), t.params() + (hasReturn ? 1 : 0)), null, hasReturn);
     }
 
     static int skipWsAndComments(String s, int i, int end) {
@@ -96,6 +98,12 @@ final class SqlText {
             i++;
         }
         return false;
+    }
+
+    /** Instrukcje z tekstu, w którym jest ich kilka (każda liczy parametry od {@code $1}); {@code null} = najwyżej jedna. */
+    static List<Translated> translateParts(String sql) {
+        List<String> texts = split(sql);
+        return texts.size() < 2 ? null : texts.stream().map(SqlText::translate).toList();
     }
 
     static Translated translate(String sql) {

@@ -217,12 +217,15 @@ public final class JadeiteDatabase extends AbstractDatabase {
 
     @Override
     protected void loadCheckConstraints(DefaultRelations r) {
-        // nazwa CHECK może się powtórzyć w innej tabeli, a `check_constraints` nie mówi, której dotyczy
+        // Nazwa CHECK może się powtórzyć w innej tabeli, a `check_constraints` nie mówi, której dotyczy. Oba widoki podają jednak ograniczenia
+        // tabel w tej samej kolejności (warunki domen są na końcu), więc n-ty CHECK o tej nazwie to n-ty warunek (`system.rs`).
         String sql = """
-                SELECT t.table_name, t.constraint_name, min(c.check_clause)
-                FROM information_schema.table_constraints t JOIN information_schema.check_constraints c
-                  ON c.constraint_schema = t.constraint_schema AND c.constraint_name = t.constraint_name
-                WHERE t.table_schema = ? AND t.constraint_type = 'CHECK' GROUP BY 1, 2 HAVING count(*) = 1 ORDER BY 1, 2""";
+                SELECT t.table_name, t.constraint_name, c.check_clause
+                FROM (SELECT *, row_number() OVER (PARTITION BY constraint_schema, constraint_name) AS n
+                      FROM information_schema.table_constraints WHERE constraint_type = 'CHECK') t
+                JOIN (SELECT *, row_number() OVER (PARTITION BY constraint_schema, constraint_name) AS n FROM information_schema.check_constraints) c
+                  ON c.constraint_schema = t.constraint_schema AND c.constraint_name = t.constraint_name AND c.n = t.n
+                WHERE t.table_schema = ? ORDER BY 1, 2""";
         perSchema(sql).forEach((schema, rows) -> rows.forEach(c -> {
             TableDefinition table = getTable(schema, c.get(0, String.class));
             if (table != null) {

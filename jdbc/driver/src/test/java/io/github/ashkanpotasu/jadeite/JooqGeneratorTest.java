@@ -32,6 +32,8 @@ class JooqGeneratorTest {
             CREATE TABLE shop.orders (id bigint PRIMARY KEY, customer_id bigint NOT NULL REFERENCES shop.customer, status shop.status NOT NULL DEFAULT 'new',
               past shop.status[], total numeric(12, 2), at timestamptz, v vector(3), took interval, CONSTRAINT positive CHECK (total >= 0));
             CREATE TABLE shop.order_x (a int);
+            CREATE TABLE shop.refund (total int, CONSTRAINT positive CHECK (total > 5));
+            CREATE DOMAIN shop.amount AS int CONSTRAINT positive CHECK (VALUE > 7);
             CREATE TABLE shop."order%" (b int);
             CREATE INDEX orders_at ON shop.orders (at DESC, status);
             CREATE INDEX customer_lower ON shop.customer (lower(name));
@@ -80,7 +82,9 @@ class JooqGeneratorTest {
         assertTrue(customer.contains("BIGINT.nullable(false).generatedByDefaultAsIdentity()") || customer.contains("BIGINT.nullable(false).identity(true)"), customer);
         String orders = Files.readString(shop.resolve("tables/Orders.java"));
         assertHas(orders, "TableField<OrdersRecord, Status> STATUS", "Status[]> PAST", "BigDecimal> TOTAL", "NUMERIC(12, 2)", "OffsetDateTime> AT", "YearToSecond> TOOK",
-                "\\\"public\\\".\\\"vector\\\"", "\"positive\"");
+                "\\\"public\\\".\\\"vector\\\"", "\"positive\"", "total >= 0");
+        // ta sama nazwa CHECK w dwóch tabelach i domenie
+        assertHas(Files.readString(shop.resolve("tables/Refund.java")), "\"positive\"", "total > 5");
         assertHas(Files.readString(shop.resolve("tables/Stored.java")), "Long> ID", "Status> STATUS", "Status[]> PAST", "NUMERIC(12, 2)", "OffsetDateTime> AT",
                 "\\\"public\\\".\\\"vector\\\"", "TableOptions.materializedView(");
         assertHas(Files.readString(shop.resolve("tables/Names.java")), "TableOptions.view(", "Long> ID", "String> NAME");

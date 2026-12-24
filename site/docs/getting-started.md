@@ -265,9 +265,11 @@ keytool -genkeypair -alias jadeite -keyalg RSA -keysize 2048 -validity 365 \
 keytool -exportcert -alias jadeite -keystore server.p12 -storepass changeit -file server.cer
 keytool -importcert -alias jadeite -file server.cer -keystore trust.p12 -storetype PKCS12 -storepass changeit -noprompt
 
-java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteServer --dir ./data \
-    --password *** --tls-keystore server.p12 --tls-password changeit
+export JADEITE_SERVER_PASSWORD=secret JADEITE_TLS_PASSWORD=changeit
+java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteServer --dir ./data --tls-keystore server.p12
 ```
+
+The variables work since 0.11.0. The arguments `--password` and `--tls-password` do the same, but other users of the computer can see them in the list of processes.
 
 ```properties
 spring.datasource.url=jdbc:jadeite:tcp://localhost:9137/app.jdt;serverPassword=secret;tls=true;sslTrustStore=trust.p12;sslTrustStorePassword=changeit

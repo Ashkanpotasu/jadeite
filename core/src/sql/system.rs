@@ -567,6 +567,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
                     }
                 }
             }
+            // za ograniczeniami tabel: na tej kolejności polega generator jOOQ (`JadeiteDatabase.loadCheckConstraints`)
             if name == "check_constraints" {
                 for d in &domains {
                     for chk in &d.checks {

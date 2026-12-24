@@ -133,7 +133,8 @@ pub enum Open {
     Text(String),
     /// `java.sql.Timestamp` i `java.sql.Date`: dla `timestamptz` ta sama chwila, dla innych typów czas lokalny JVM.
     Moment { local: Value, instant: i64 },
-    /// Tablica enumów (`createArrayOf("mood", ...)`): nazwa typu elementów, wymiary i etykiety.
+    /// Tablica enumów (`createArrayOf("mood", ...)`): nazwa typu elementów, wymiary i etykiety. Z nazwą `timestamptz` to tablica
+    /// chwil, w której część nie ma strefy (`LocalDateTime`): czyta je strefa sesji, jak w literale.
     Array { type_name: String, dims: Vec<Dimension>, items: Vec<Option<String>> },
 }
 
@@ -148,6 +149,7 @@ impl Open {
                 let elem = match target.element() {
                     Some(DataType::Enum(id)) => DataType::Enum(id),
                     Some(DataType::Domain(id)) => DataType::Domain(id).storage_type(),
+                    _ if type_name == "timestamptz" => DataType::Timestamptz(6),
                     _ => {
                         let emap = enum_type::current();
                         let found_enum = emap.as_deref().and_then(|m| {

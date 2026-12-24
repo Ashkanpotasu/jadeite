@@ -39,9 +39,9 @@ final class JadeiteCallableStatement extends JadeitePreparedStatement implements
     }
 
     private JadeiteCallableStatement(JadeiteConnection conn, SqlText.CallTranslation t) {
-        super(conn, t.sql(), t.params(), null);
+        super(conn, t.text(), t.parts(), null);
         this.hasReturn = t.hasReturn();
-        this.outRegistered = new boolean[t.params()];
+        this.outRegistered = new boolean[t.text().params()];
     }
 
     private boolean hasOutParameters() {
@@ -202,6 +202,9 @@ final class JadeiteCallableStatement extends JadeitePreparedStatement implements
     @Override
     public void registerOutParameter(int parameterIndex, int sqlType) throws SQLException {
         checkParamIndex(parameterIndex);
+        if (parts != null) {
+            throw JadeiteConnection.unsupported("An OUT parameter in a text with several statements"); // nie wiadomo, której instrukcji dotyczy
+        }
         outRegistered[parameterIndex - 1] = true;
     }
 

@@ -46,7 +46,7 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
     final String[] returning;
     final Object[] params;
     /** Kolejne instrukcje, gdy w tekście jest ich kilka; inaczej {@code null}. */
-    private final List<SqlText.Translated> parts;
+    final List<SqlText.Translated> parts;
     /** Najwięcej bajtów parametrów w jednym wywołaniu biblioteki natywnej (tablica w Javie nie może mieć ponad 2 GiB). */
     private static final int BATCH_PART = 16 << 20;
     /** Zakodowane parametry kolejnych wierszy wsadu (kodowanie raz, przy {@code addBatch}). */
@@ -55,22 +55,16 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
     private final List<List<byte[]>> partsBatch = new ArrayList<>();
 
     JadeitePreparedStatement(JadeiteConnection conn, String sql, String[] returning) {
-        super(conn);
-        SqlText.Translated t = SqlText.translate(sql);
-        this.sql = t.sql();
-        this.returning = returning;
-        this.params = new Object[t.params()];
-        Arrays.fill(params, UNSET);
-        List<String> texts = SqlText.split(sql);
-        this.parts = texts.size() < 2 ? null : texts.stream().map(SqlText::translate).toList();
+        this(conn, SqlText.translate(sql), SqlText.translateParts(sql), returning);
     }
 
-    JadeitePreparedStatement(JadeiteConnection conn, String translatedSql, int paramCount, String[] returning) {
+    /** Tekst już zamieniony na {@code $n}; {@code parts} jak {@link SqlText#translateParts}. */
+    JadeitePreparedStatement(JadeiteConnection conn, SqlText.Translated text, List<SqlText.Translated> parts, String[] returning) {
         super(conn);
-        this.sql = translatedSql;
+        this.sql = text.sql();
         this.returning = returning;
-        this.params = new Object[paramCount];
-        this.parts = null;
+        this.params = new Object[text.params()];
+        this.parts = parts;
         Arrays.fill(params, UNSET);
     }
 

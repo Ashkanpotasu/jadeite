@@ -18,7 +18,10 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.TemporalAccessor;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -398,11 +401,15 @@ final class JadeiteArray implements Array {
                     if (el instanceof java.util.Date d) {
                         yield d.toInstant().atOffset(ZoneOffset.UTC);
                     }
+                    // bez strefy: liczy je silnik w strefie sesji (patrz `writeTo`)
                     if (el instanceof LocalDateTime t) {
-                        yield t.atOffset(ZoneOffset.UTC);
+                        yield t;
+                    }
+                    if (el instanceof LocalDate d) {
+                        yield d.atStartOfDay();
                     }
                     if (el instanceof String s) {
-                        yield parseOffsetDateTime(s);
+                        yield parseMoment(s);
                     }
                     throw new SQLDataException("cannot convert " + el.getClass().getName() + " to timestamptz", "22023");
                 }
@@ -425,7 +432,8 @@ final class JadeiteArray implements Array {
         }
     }
 
-    private static OffsetDateTime parseOffsetDateTime(String raw) {
+    /** Chwila ({@code OffsetDateTime}), a z tekstu bez strefy czas lokalny ({@code LocalDateTime}). */
+    private static Object parseMoment(String raw) {
         String s = raw.strip().replace(' ', 'T');
         // PostgreSQL zapisuje przesunięcie w postaci `+00` / `-05`, a ISO_OFFSET_DATE_TIME wymaga `+00:00`
         int n = s.length();
@@ -433,7 +441,8 @@ final class JadeiteArray implements Array {
                 && Character.isDigit(s.charAt(n - 2)) && Character.isDigit(s.charAt(n - 1))) {
             s = s + ":00";
         }
-        return OffsetDateTime.parse(s).withOffsetSameInstant(ZoneOffset.UTC);
+        TemporalAccessor t = DateTimeFormatter.ISO_DATE_TIME.parseBest(s, OffsetDateTime::from, LocalDateTime::from);
+        return t instanceof OffsetDateTime o ? o.withOffsetSameInstant(ZoneOffset.UTC) : t;
     }
 
     private static boolean parseBool(String s) throws SQLException {
@@ -473,6 +482,21 @@ final class JadeiteArray implements Array {
                     w.u8(0);
                 } else {
                     w.u8(6).str(item.toString());
+                }
+            }
+            return;
+        }
+        if (elemKind == Wire.TIMESTAMPTZ && Arrays.stream(items).anyMatch(LocalDateTime.class::isInstance)) {
+            // strefę sesji zna tylko silnik, więc dostaje teksty, jak przy enumach
+            w.u8(30).str("timestamptz").u8(dims.length);
+            for (int i = 0; i < dims.length; i++) {
+                w.u32(dims[i]).u32(lowers[i]);
+            }
+            for (Object item : items) {
+                if (item == null) {
+                    w.u8(0);
+                } else {
+                    w.u8(6).str(Wire.text(item));
                 }
             }
             return;

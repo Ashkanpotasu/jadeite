@@ -286,7 +286,7 @@ search reads the whole table.
 ## Server mode <small>0.4.0</small>
 
 Like H2: a server started from the driver JAR (`JadeiteServer` with `main()`; flags `--dir`, `--port`, `--password`,
-`--bind`, `--tls-keystore`, `--tls-password`, `--max-connections`), and the application only changes its URL to
+`--bind`, `--tls-keystore`, `--tls-password`, `--max-connections`; passwords also from `JADEITE_SERVER_PASSWORD` and `JADEITE_TLS_PASSWORD`, 0.11.0), and the application only changes its URL to
 `jdbc:jadeite:tcp://host:port/path`.
 
 - Jadeite's own protocol over TCP (the embedded FFI format framed), not PostgreSQL's.
