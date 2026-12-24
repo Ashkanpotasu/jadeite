@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::catalog;
+use super::composite;
 use super::domain::{self, DomainMap};
 use super::types::{DataType, Value};
 use crate::error::{Result, sql_err};
@@ -79,6 +80,9 @@ impl RowsEnums {
 
     pub fn wire_type_name(&self, ty: DataType) -> Option<String> {
         let storage = self.storage_type(ty);
+        if let DataType::Composite(id) = storage.element().unwrap_or(storage) {
+            return self.domains.as_ref()?.composites.get(&id).map(|c| c.def.name.clone());
+        }
         wire_type_name_in(self.enums.as_deref(), storage)
     }
 }
@@ -151,6 +155,11 @@ pub fn type_name_in(map: Option<&EnumMap>, ty: DataType) -> String {
     {
         return format!("{}[]", def.name);
     }
+    if let DataType::Composite(id) = ty.element().unwrap_or(ty)
+        && let Some(c) = composite::get(id)
+    {
+        return if ty.is_array() { format!("{}[]", c.def.name) } else { c.def.name.clone() };
+    }
     ty.base_name().to_string()
 }
 
@@ -175,6 +184,11 @@ pub fn display_type_name_in(map: Option<&EnumMap>, ty: DataType) -> String {
         && let Some(def) = domain::get(id)
     {
         return format!("{}[]", def.display_name());
+    }
+    if let DataType::Composite(id) = ty.element().unwrap_or(ty)
+        && let Some(c) = composite::get(id)
+    {
+        return if ty.is_array() { format!("{}[]", c.def.display_name()) } else { c.def.display_name() };
     }
     ty.base_name().to_string()
 }

@@ -47,9 +47,9 @@ final class Wire {
     static final int BOOLEAN = 0, SMALLINT = 1, INTEGER = 2, BIGINT = 3, DOUBLE = 4, TEXT = 5, VARCHAR = 6, BYTEA = 7,
             NUMERIC = 8, DATE = 9, TIME = 10, TIMESTAMP = 11, TIMESTAMPTZ = 12, UUID_TYPE = 13, JSON = 14, JSONB = 15, REAL = 16,
             CHAR = 17, INTERVAL = 18, TSVECTOR = 19, TSQUERY = 20, VECTOR = 21, HALFVEC = 22, SPARSEVEC = 23, BIT = 24, VARBIT = 25,
-            ARRAY = 26, JSONPATH = 27, ENUM = 28, RECORD = 29;
+            ARRAY = 26, JSONPATH = 27, ENUM = 28, RECORD = 29, COMPOSITE = 30;
 
-    /** Kolumna wyniku. {@code length} – limit VARCHAR i CHAR, wymiar wektora, długość ciągu bitów (0 = brak), {@code precision}/{@code scale} – NUMERIC (-1 = brak), czasy: cyfry ułamka; dla {@code ARRAY} {@code element} opisuje typ elementów; dla {@code ENUM} {@code typeName} przechowuje nazwę typu. */
+    /** Kolumna wyniku. {@code length} – limit VARCHAR i CHAR, wymiar wektora, długość ciągu bitów (0 = brak), {@code precision}/{@code scale} – NUMERIC (-1 = brak), czasy: cyfry ułamka; dla {@code ARRAY} {@code element} opisuje typ elementów; dla {@code ENUM} i {@code COMPOSITE} {@code typeName} przechowuje nazwę typu. */
     record Column(String name, int kind, int length, int precision, int scale, Column element, String typeName) {
         Column(String name, int kind, int length, int precision, int scale, Column element) {
             this(name, kind, length, precision, scale, element, null);
@@ -271,6 +271,8 @@ final class Wire {
                 u8(9).u32(epochDay(d));
             } else if (o instanceof Untyped t) {
                 u8(28).str(t.text());
+            } else if (o instanceof JadeiteStruct s) {
+                u8(28).str(s.toString());
             } else if (o instanceof Moment m) {
                 u8(29).value(m.local()).u64(micros(m.instant()));
             } else if (o instanceof java.sql.Date d) {
@@ -418,7 +420,7 @@ final class Wire {
                     yield new Column(name, kind, 0, -1, p == 0xff ? -1 : p);
                 }
                 case ARRAY -> new Column(name, ARRAY, 0, -1, -1, readType(""));
-                case ENUM -> new Column(name, ENUM, 0, -1, -1, null, readString());
+                case ENUM, COMPOSITE -> new Column(name, kind, 0, -1, -1, null, readString());
                 default -> new Column(name, kind, 0, -1, -1);
             };
         }
@@ -457,8 +459,23 @@ final class Wire {
                 case 17 -> readString(); // char(n): ze spacjami dopełnienia, jak w sterowniku PostgreSQL
                 case 18 -> new Interval(b.getInt(), b.getInt(), b.getLong(), readString());
                 case 25 -> readArray();
+                case 28 -> readStruct();
                 default -> throw new IllegalStateException("unknown value type from the native library");
             };
+        }
+
+        private JadeiteStruct readStruct() {
+            String typeName = readString();
+            String text = readString();
+            int n = b.getInt();
+            if (n < 0 || n > b.remaining()) {
+                throw new java.nio.BufferUnderflowException();
+            }
+            Object[] attributes = new Object[n];
+            for (int i = 0; i < n; i++) {
+                attributes[i] = readValue();
+            }
+            return new JadeiteStruct(typeName, attributes, text);
         }
 
         private JadeiteArray readArray() {

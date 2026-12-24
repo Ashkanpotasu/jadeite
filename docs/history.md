@@ -1622,3 +1622,20 @@ Wyjątkiem są miejsca, w których wiersza może nie być (`LEFT JOIN`, `old`/`n
 **Testy:** `tests/virtual_columns.rs`, w tym losowe porównanie z tą samą tabelą `STORED` (6000 rund), kolumny wirtualne dołożone do `write_paths.rs` i `schema_changes.rs`, sonda `virtual.sql`. Szybkość zwykłych instrukcji bez zmian (`bench.rs`, 6 przebiegów na przemian).
 
 Przy okazji podzapytanie może czytać wspólną kolumnę `FULL JOIN ... USING` z zapytania zewnętrznego (wcześniej 0A000).
+
+## 24b: typy złożone w kolumnach (25 grudnia 2026, praca nocna)
+
+`CREATE TYPE adres AS (ulica text, numer int)` i kolumny, tablice, domeny, argumenty i wyniki funkcji tego typu. Zachowanie jak w PostgreSQL, format 28 (nadal niewydany), protokół 26.
+
+**Pomysł:** wartość to ten sam `Value::Record` co wiersz jako wartość (23e), tylko z dopisanym numerem typu. W pliku każdy atrybut ma stały numer, więc dodanie, usunięcie i zmiana nazwy atrybutu nie przepisują tabel (tak jak pola w Protocol Buffers).
+Zmiana nazwy poprawia zapisane teksty (widoki, `CHECK`, indeksy) metodą z etykiet `ENUM` z 22j: znacznik w miejscu nazwy i sprawdzenie, czy wiązanie szuka go w tym typie.
+
+**JDBC** (decyzja właściciela): `getString`/`getObject` dają tekst jak pgjdbc, a dodatkowo działa `java.sql.Struct` w obie strony; `getUDTs`, `getAttributes`.
+
+**Znalezione w testach:**
+- `RENAME ATTRIBUTE` odmawiał, gdy podzapytanie w widoku nazywało kolumnę od atrybutu; teraz dostaje ona `AS stara`, jak przy zmianie nazwy kolumny.
+- `INSERT ... SELECT '(0,x)'` sprawdzał domenę wewnątrz typu dopiero po NOT NULL i po wyzwalaczach `BEFORE` (`write_paths`); to samo dotyczyło tablic domen.
+- Typ z trzema atrybutami typu z trzema atrybutami typu... rośnie wykładniczo i zawieszał sprawdzanie; stąd limit 24 poziomów i 10 000 atrybutów.
+- Parametr z typem złożonym (z JDBC albo z wcześniejszego wyniku) był odrzucany; teraz działa, a wartość sprzed zmiany atrybutów daje błąd zamiast złych danych.
+
+**Testy:** `tests/composite_types.rs` (w tym losowe porównanie z tabelą o osobnych kolumnach i plik `format28_composites.jdt`), typy złożone w `schema_changes.rs`, `write_paths.rs` i `corruption.rs`, Java `StructTest` (lokalnie i po TCP), sonda `composite.sql`.

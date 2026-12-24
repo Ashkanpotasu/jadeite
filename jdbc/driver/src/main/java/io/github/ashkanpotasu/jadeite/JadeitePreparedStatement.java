@@ -393,6 +393,8 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
             setTimestamp(i, t);
         } else if (x instanceof byte[] b) {
             setBytes(i, b);
+        } else if (x instanceof java.sql.Struct s) {
+            set(i, JadeiteStruct.of(s));
         } else if (x instanceof Array a) {
             setArray(i, a);
         } else if (x instanceof Blob b) {
@@ -451,6 +453,7 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
                 case Types.TIMESTAMP -> x instanceof String s ? LocalDateTime.parse(s.strip().replace(' ', 'T')) : x;
                 case Types.TIMESTAMP_WITH_TIMEZONE -> x instanceof String s ? OffsetDateTime.parse(s.strip().replace(' ', 'T')) : x;
                 // np. setObject(i, json, Types.OTHER) dla jsonb: o typie decyduje baza, jak w sterowniku PostgreSQL
+                case Types.STRUCT -> x instanceof java.sql.Struct ? x : new Wire.Untyped(x.toString());
                 case Types.OTHER -> x instanceof String || !hasSqlType(x) ? new Wire.Untyped(x.toString()) : x;
                 case Types.ARRAY -> x instanceof Array ? x : (x.getClass().isArray() ? JadeiteArray.fromJavaArray(x, true) : x);
                 default -> x;
@@ -462,7 +465,7 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
 
     /** Klasy Javy mają swoje typy SQL; obiekty bibliotek (np. {@code JsonNode}) i własne typy wyliczeniowe – tylko tekst. */
     private static boolean hasSqlType(Object x) {
-        return x instanceof Array || x instanceof Blob || x instanceof Clob || x.getClass().isArray()
+        return x instanceof Array || x instanceof java.sql.Struct || x instanceof Blob || x instanceof Clob || x.getClass().isArray()
                 || x.getClass().getName().startsWith("java.");
     }
 

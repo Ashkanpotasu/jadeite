@@ -32,6 +32,14 @@ pub fn set(w: &mut WriteView, env: Env, on: &CommentOn, text: Option<&str>) -> R
             v.comment = text;
             catalog::save_view(w, &v)
         }
+        CommentOn::Column(n, column) if let Some(UserType::Composite(def)) = composite(w, env, n)? => {
+            let mut def = (*def).clone();
+            let missing = || sql_err_at("42703", format!("column \"{}\" of relation \"{}\" does not exist", column.text, def.name), column.pos);
+            let i = def.position(&column.text).ok_or_else(missing)?;
+            def.attributes[i].comment = text;
+            catalog::save_composite(w, &def)?;
+            ddl::refresh_types(w, env)
+        }
         CommentOn::Column(n, column) => match relation(w, env, n)? {
             Relation::Table(mut t) => {
                 let c = ddl::column(&t, column)?;
@@ -123,6 +131,11 @@ pub fn set(w: &mut WriteView, env: Env, on: &CommentOn, text: Option<&str>) -> R
                     def.comment = text;
                     catalog::save_domain(w, &def)?;
                 }
+                UserType::Composite(def) => {
+                    let mut def = (*def).clone();
+                    def.comment = text;
+                    catalog::save_composite(w, &def)?;
+                }
             }
             ddl::refresh_types(w, env)
         }
@@ -191,6 +204,14 @@ fn found(w: &mut WriteView, env: Env, on: &CommentOn) -> Result<()> {
     }
 }
 
+/// Typ złożony o tej nazwie, gdy nie ma takiej relacji.
+fn composite(w: &mut WriteView, env: Env, n: &ObjectName) -> Result<Option<UserType>> {
+    match relation(w, env, n) {
+        Err(Error::Sql(e)) if e.code == "42P01" => env.shared.objects.resolve_type(&mut *w, env.private, env.search_path(), n),
+        _ => Ok(None),
+    }
+}
+
 /// `ALTER TABLE nazwa OWNER TO`: tak samo działa dla widoków, indeksów i sekwencji.
 pub fn require_relation(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: bool) -> Result<()> {
     match relation(w, env, n) {
@@ -247,7 +268,7 @@ fn user_type(w: &mut WriteView, env: Env, n: &ObjectName) -> Result<UserType> {
 fn domain(w: &mut WriteView, env: Env, n: &ObjectName) -> Result<super::domain::DomainDef> {
     match user_type(w, env, n)? {
         UserType::Domain(def) => Ok((*def).clone()),
-        UserType::Enum(_) => Err(sql_err_at("42809", format!("\"{}\" is not a domain", n.name.text), n.pos())),
+        _ => Err(sql_err_at("42809", format!("\"{}\" is not a domain", n.name.text), n.pos())),
     }
 }
 
@@ -291,7 +312,11 @@ pub fn rows(p: &mut dyn PageRead, search_path: &[String]) -> Result<Vec<Vec<Valu
     for s in catalog::load_sequences(p)? {
         add("RELATION", &s.schema, &s.name, None, &s.comment);
     }
-    let (enums, domains) = catalog::load_all_types(p)?;
+    let catalog::Types { enums, domains, composites } = catalog::load_all_types(p)?;
+    for c in &composites {
+        add("TYPE", &c.schema, &c.name, None, &c.comment);
+        c.attributes.iter().for_each(|a| add("ATTRIBUTE", &c.schema, &c.name, Some(&a.name), &a.comment));
+    }
     enums.iter().for_each(|e| add("TYPE", &e.schema, &e.name, None, &e.comment));
     for d in &domains {
         add("TYPE", &d.schema, &d.name, None, &d.comment);

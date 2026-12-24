@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use super::catalog::{self, Column, Table};
 use super::collation::{Collation, Derivation};
+use super::composite::Composite;
 use super::expr::{self, Binder, Bound, Lookup, ScopeTable, TableRow, Subqueries, eval};
 use super::parser;
 use super::types::{DataType, Value};
@@ -58,8 +59,20 @@ impl DomainDef {
     }
 }
 
-/// Mapa `type_id -> DomainDef` aktywnego stanu bazy lub transakcji.
-pub type DomainMap = HashMap<u32, Arc<DomainDef>>;
+/// Domeny (`type_id -> DomainDef`, przez [`std::ops::Deref`]) i typy złożone aktywnego stanu bazy lub transakcji.
+#[derive(Debug, Default)]
+pub struct DomainMap {
+    pub(super) domains: HashMap<u32, Arc<DomainDef>>,
+    pub(super) composites: HashMap<u32, Arc<Composite>>,
+}
+
+impl std::ops::Deref for DomainMap {
+    type Target = HashMap<u32, Arc<DomainDef>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.domains
+    }
+}
 
 thread_local! {
     static ACTIVE: RefCell<Option<Arc<DomainMap>>> = const { RefCell::new(None) };
@@ -100,6 +113,11 @@ pub fn current() -> Option<Arc<DomainMap>> {
 pub fn replace(map: Option<Arc<DomainMap>>) {
     USED.set(true);
     ACTIVE.with(|slot| *slot.borrow_mut() = map);
+}
+
+/// Czyta z aktywnej mapy; `None` także wtedy, gdy mapy nie ma.
+pub(super) fn active<T>(f: impl FnOnce(&DomainMap) -> Option<T>) -> Option<T> {
+    ACTIVE.with(|slot| slot.borrow().as_deref().and_then(f))
 }
 
 /// Definicja domeny z aktywnej mapy.
@@ -227,6 +245,45 @@ pub struct BoundDomainLevel {
     pub checks: Vec<(String, Bound)>,
 }
 
+/// Wszystko, co trzeba sprawdzić w wartości danego typu.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TypeChecks {
+    /// Ograniczenia samej domeny.
+    pub levels: Vec<BoundDomainLevel>,
+    /// Sprawdzenia każdego elementu tablicy.
+    pub element: Option<Box<TypeChecks>>,
+    /// Sprawdzenia pól typu złożonego: numer pola i co sprawdzić.
+    pub fields: Vec<(usize, TypeChecks)>,
+}
+
+impl TypeChecks {
+    pub fn is_empty(&self) -> bool {
+        self.levels.is_empty() && self.element.is_none() && self.fields.is_empty()
+    }
+
+    /// Czy któryś warunek spełnia `f`? (kolumna 0 to sprawdzana wartość).
+    pub fn any(&self, f: &dyn Fn(&Bound) -> bool) -> bool {
+        self.levels.iter().any(|l| l.checks.iter().any(|(_, b)| f(b)))
+            || self.element.as_ref().is_some_and(|e| e.any(f))
+            || self.fields.iter().any(|(_, c)| c.any(f))
+    }
+
+    /// Sprawdza wartość (bez klonowania). Najpierw części, potem całość, jak przy składaniu wartości w PostgreSQL.
+    pub fn check(&self, val: &Value, cx: Subqueries) -> Result<()> {
+        if let (Some(e), Value::Array(a)) = (&self.element, val) {
+            for item in a.elements() {
+                e.check(item, cx)?;
+            }
+        }
+        if let Value::Record(r) = val {
+            for (i, c) in &self.fields {
+                c.check(r.values().get(*i).unwrap_or(&Value::Null), cx)?;
+            }
+        }
+        check_levels(val, &self.levels, cx)
+    }
+}
+
 /// Związane sprawdzenie domeny w wyrażeniu (`CAST`, `INSERT`, `UPDATE`, argument funkcji).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DomainCheckExpr {
@@ -236,12 +293,7 @@ pub struct DomainCheckExpr {
     pub explicit: bool,
     /// Rozpakowany docelowy typ zapisu (np. `Integer`, `Enum(id)`, `Array(Integer)`).
     pub storage_type: DataType,
-    /// `true` dla tablicy domen (`posint[]`) — wtedy każdemu elementowi stosujemy `elem_levels`.
-    pub is_array: bool,
-    /// Ograniczenia typu elementów (dla `posint[]` albo domeny nad `posint[]`).
-    pub elem_levels: Vec<BoundDomainLevel>,
-    /// Ograniczenia samej domeny (puste dla `posint[]`).
-    pub levels: Vec<BoundDomainLevel>,
+    pub checks: TypeChecks,
     /// Czy któreś sprawdzenie `CHECK` wywołuje funkcję użytkownika / podzapytanie.
     pub calls: bool,
 }
@@ -301,39 +353,35 @@ pub(crate) fn bind_levels(
     Ok((levels, calls))
 }
 
-/// Wyznacza plan sprawdzania dla docelowego typu z domeną (`Domain`, `Domain` nad `Domain[]`, `Array(Domain)`).
-#[allow(clippy::type_complexity)]
-pub(crate) fn bind_target(
-    lookup: Option<&dyn Lookup>,
-    map: &DomainMap,
-    ty: DataType,
-) -> Result<(DataType, bool, Vec<BoundDomainLevel>, Vec<BoundDomainLevel>, bool)> {
-    let storage = storage_type_in(Some(map), ty);
-    match ty {
+/// Co sprawdzać w wartości typu `ty` i czy któryś warunek czyta bazę.
+pub(crate) fn bind_target(lookup: Option<&dyn Lookup>, map: &DomainMap, ty: DataType) -> Result<(TypeChecks, bool)> {
+    let mut out = TypeChecks::default();
+    let mut calls = false;
+    let inner = match ty {
         DataType::Domain(id) => {
-            let mut elem_levels = Vec::new();
-            let mut calls = false;
-            if let Some(def) = map.get(&id)
-                && let DataType::Array(a) = def.root_type
-                && let DataType::Domain(eid) = a.element()
-            {
-                let (el, ec) = bind_levels(lookup, map, eid)?;
-                elem_levels = el;
-                calls |= ec;
-            }
-            let (levels, lc) = bind_levels(lookup, map, id)?;
-            calls |= lc;
-            Ok((storage, false, elem_levels, levels, calls))
+            (out.levels, calls) = bind_levels(lookup, map, id)?;
+            map.get(&id).map_or(ty, |d| d.root_type)
         }
-        DataType::Array(a) => match a.element() {
-            DataType::Domain(eid) => {
-                let (elem_levels, calls) = bind_levels(lookup, map, eid)?;
-                Ok((storage, true, elem_levels, Vec::new(), calls))
+        t => t,
+    };
+    match inner {
+        DataType::Array(a) => {
+            let (c, used) = bind_target(lookup, map, a.element())?;
+            calls |= used;
+            out.element = (!c.is_empty()).then(|| Box::new(c));
+        }
+        DataType::Composite(id) => {
+            for (i, f) in map.composites.get(&id).iter().flat_map(|c| c.shape.fields.iter().enumerate()) {
+                let (c, used) = bind_target(lookup, map, f.ty)?;
+                calls |= used;
+                if !c.is_empty() {
+                    out.fields.push((i, c));
+                }
             }
-            _ => Ok((storage, false, Vec::new(), Vec::new(), false)),
-        },
-        _ => Ok((storage, false, Vec::new(), Vec::new(), false)),
+        }
+        _ => {}
     }
+    Ok((out, calls))
 }
 
 fn check_levels(val: &Value, levels: &[BoundDomainLevel], cx: Subqueries) -> Result<()> {
@@ -350,49 +398,11 @@ fn check_levels(val: &Value, levels: &[BoundDomainLevel], cx: Subqueries) -> Res
     Ok(())
 }
 
-/// Sprawdza wartość względem związanych poziomów domeny (bez klonowania wartości).
-pub(crate) fn check_value(
-    val: &Value,
-    is_array: bool,
-    elem_levels: &[BoundDomainLevel],
-    levels: &[BoundDomainLevel],
-    cx: Subqueries,
-) -> Result<()> {
-    if is_array {
-        if !elem_levels.is_empty()
-            && let Value::Array(arr) = val
-        {
-            for item in arr.elements() {
-                check_levels(item, elem_levels, cx)?;
-            }
-        }
-        return Ok(());
-    }
-    if !elem_levels.is_empty()
-        && let Value::Array(arr) = val
-    {
-        for item in arr.elements() {
-            check_levels(item, elem_levels, cx)?;
-        }
-    }
-    check_levels(val, levels, cx)
-}
-
 /// Pomocnicza funkcja sprawdzająca wartość dla typu z domeną w czasie wykonania (PL/pgSQL, funkcje SQL).
 pub(crate) fn check_value_for_type(lookup: Option<&dyn Lookup>, val: &Value, ty: DataType, cx: Subqueries) -> Result<()> {
     if !ty.has_domain() {
         return Ok(());
     }
     let Some(map) = current() else { return Ok(()) };
-    let (_, is_array, elem_levels, levels, _) = bind_target(lookup, &map, ty)?;
-    check_value(val, is_array, &elem_levels, &levels, cx)
-}
-
-/// Sprawdza, czy wyrażenie `sql` zawiera odwołanie do funkcji `name` / ogólnie dowolnych wywołań.
-pub(crate) fn levels_immutable(levels: &[BoundDomainLevel]) -> bool {
-    levels.iter().all(|l| l.checks.iter().all(|(_, b)| b.is_immutable()))
-}
-
-pub(crate) fn levels_volatile(levels: &[BoundDomainLevel]) -> bool {
-    levels.iter().any(|l| l.checks.iter().any(|(_, b)| b.is_volatile()))
+    bind_target(lookup, &map, ty)?.0.check(val, cx)
 }

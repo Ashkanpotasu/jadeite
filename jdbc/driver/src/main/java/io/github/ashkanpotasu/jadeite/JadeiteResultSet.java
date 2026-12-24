@@ -722,7 +722,11 @@ final class JadeiteResultSet implements ResultSet {
 
     @Override
     public Object getObject(int i) throws SQLException {
-        Object v = value(i);
+        return jdbcObject(value(i));
+    }
+
+    /** Wartość z biblioteki natywnej jako obiekt, który daje {@code getObject} (tak samo atrybut {@code Struct}). */
+    static Object jdbcObject(Object v) {
         if (v == null) {
             return null;
         }
@@ -735,14 +739,17 @@ final class JadeiteResultSet implements ResultSet {
         if (v instanceof LocalDate d) {
             return Date.valueOf(d);
         }
-        if (v instanceof LocalTime) {
-            return getTime(i);
+        if (v instanceof LocalTime t) {
+            return new Time(t.atDate(LocalDate.EPOCH).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
         }
         if (v instanceof LocalDateTime t) {
             return Timestamp.valueOf(t);
         }
         if (v instanceof OffsetDateTime t) {
             return Timestamp.from(t.toInstant());
+        }
+        if (v instanceof JadeiteStruct s) { // sterownik PostgreSQL daje PGobject; Struct jest przez getObject(i, Struct.class)
+            return s.toString();
         }
         if (v instanceof Wire.Interval iv) { // sterownik PostgreSQL daje PGInterval; my – tekst (bez własnej klasy)
             return iv.text();
@@ -873,6 +880,12 @@ final class JadeiteResultSet implements ResultSet {
                 out = iv.toPeriod();
             } else {
                 throw bad("interval", v);
+            }
+        } else if (type == java.sql.Struct.class) {
+            if (v instanceof JadeiteStruct s) {
+                out = s;
+            } else {
+                throw bad("Struct", v);
             }
         } else if (type == Array.class) {
             out = getArray(i);

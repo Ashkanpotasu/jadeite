@@ -180,7 +180,11 @@ impl Derivation {
 
     /// To, co z reguł zostaje przy typie `t`: sortowanie przy tekstach, pola przy wierszach.
     pub fn fit(self, t: DataType) -> Derivation {
-        let row = t == DataType::Record || t.element() == Some(DataType::Record);
+        let elem = t.element().unwrap_or(t);
+        if let DataType::Composite(id) = elem.unwrap_domain() {
+            return Derivation::Fields(super::composite::shape(id));
+        }
+        let row = elem == DataType::Record;
         match self {
             Derivation::Fields(_) if row => self,
             _ if row => Derivation::Fields(Shape::unknown()),

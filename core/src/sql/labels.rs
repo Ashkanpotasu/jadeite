@@ -5,81 +5,123 @@
 //! w miejsce każdego podejrzanego wstawiamy znacznik i patrzymy, czy wiązanie czyta go jako etykietę tego typu ([`enum_type::probe`]).
 //! Treści funkcji nie ruszamy, tak jak PostgreSQL.
 
-use crate::error::{Result, sql_err};
+use crate::error::{Error, Result, sql_err};
 use crate::pager::WriteView;
 
 use super::ast::Expr;
 use super::catalog::{self, CatalogCollations, Part, Table, View};
+use super::composite;
 use super::domain;
 use super::enum_type::{self, EnumDef};
 use super::exec::Env;
 use super::expr::{Binder, Lookup, ScopeTable, TableRow, Session};
 use super::lexer::{Tok, tokenize};
-use super::parser::parse_expr;
+use super::parser::{parse_expr, quote_ident};
 use super::routine::Param;
 use super::types::{DataType, Value, parse_text};
 use super::{plan, trigger, zone};
 use crate::sync::Arc;
 
-struct Rename<'a> {
-    def: &'a EnumDef,
-    old: &'a str,
-    new: &'a str,
+/// Co zrobić z każdym zapisanym tekstem.
+enum Rename<'a> {
+    Label { def: &'a EnumDef, old: &'a str, new: &'a str },
+    /// Atrybut typu złożonego o tym numerze: `(kolumna).stary` → `(kolumna).nowy` (0.12.0, 24b).
+    Attribute { id: u32, old: &'a str, new: &'a str },
+    /// Tylko sprawdza, że tekst dalej da się związać.
+    Verify,
 }
 
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+fn edited(text: &str, edits: Vec<(usize, usize, String)>) -> Option<String> {
+    if edits.is_empty() {
+        return None;
+    }
+    let mut out = text.to_string();
+    for (start, end, new) in edits.into_iter().rev() {
+        out.replace_range(start..end, &new);
+    }
+    Some(out)
+}
+
+/// Literał tablicy (`'{a,b}'`) z nową etykietą; `None`, gdy starej w nim nie ma.
+fn array(def: &EnumDef, old: &str, new: &str, s: &str) -> Option<String> {
+    let Ok(Value::Array(a)) = parse_text(s, DataType::Enum(def.id).array_of()) else { return None };
+    if !a.elements().iter().any(|v| matches!(v, Value::Enum(l) if l.label == old)) {
+        return None;
+    }
+    let renamed = |v: Value| match &v {
+        Value::Enum(l) if l.label == old => {
+            let mut l = (**l).clone();
+            l.label = new.to_string();
+            Ok(Value::Enum(Arc::new(l)))
+        }
+        _ => Ok(v),
+    };
+    Some(Value::from(a.map(DataType::Enum(def.id), renamed).ok()?).to_string())
+}
+
+/// Każde `.stary`, które przy wiązaniu okazuje się atrybutem typu `id` (tak samo znacznikiem jak przy etykietach).
+/// `items` = elementy listy SELECT nazwane od pola: (miejsce nazwy, koniec elementu); zachowują starą nazwę (`(k).nowy AS stary`).
+fn attribute(id: u32, old: &str, new: &str, text: &str, items: &[(usize, usize)], bind: &mut dyn FnMut(&str) -> Result<()>) -> Result<Option<String>> {
+    let mut edits = Vec::new();
+    let mut after_dot = false;
+    for t in tokenize(text)? {
+        let named = matches!(&t.tok, Tok::Word(s) | Tok::Quoted(s) if s == old);
+        if named && after_dot {
+            let marked = format!("{}\"{}\"{}", &text[..t.pos], composite::MARK, &text[t.end..]);
+            if composite::probe(id, || drop(bind(&marked))) {
+                edits.push((t.pos, t.end, quote_ident(new)));
+                if let Some(&(_, end)) = items.iter().find(|(name, _)| *name == t.pos) {
+                    edits.push((end, end, format!(" AS {}", quote_ident(old))));
+                }
+            }
+        }
+        after_dot = matches!(t.tok, Tok::Op("."));
+    }
+    edits.sort_by_key(|e| e.0);
+    Ok(edited(text, edits))
+}
+
 impl Rename<'_> {
+    /// Przy sprawdzaniu ([`Rename::Verify`]) błąd ma mówić, który obiekt przestałby działać.
+    fn at(&self, e: Error, kind: &str, schema: &str, name: &str) -> Error {
+        match e {
+            Error::Sql(s) if matches!(self, Rename::Verify) => sql_err("2BP01", format!("{kind} {}: {}", catalog::display_object(schema, name), s.message)),
+            e => e,
+        }
+    }
+
     /// Tekst z nową etykietą; `None` = bez zmian. `bind` wiąże podany tekst tak, jak przy zwykłym użyciu.
     fn text(&self, text: &str, bind: &mut dyn FnMut(&str) -> Result<()>) -> Result<Option<String>> {
+        let (def, old, new) = match *self {
+            Rename::Label { def, old, new } => (def, old, new),
+            Rename::Attribute { id, old, new } => return attribute(id, old, new, text, &[], bind),
+            Rename::Verify => return bind(text).map(|()| None),
+        };
         let mut edits = Vec::new();
         for t in tokenize(text)? {
             let Tok::String(s) = &t.tok else { continue };
-            if !s.contains(self.old) {
+            if !s.contains(old) {
                 continue;
             }
             let mut is_label = |marked: &str| {
                 let with = |new: &str| format!("{}{new}{}", &text[..t.pos], &text[t.end..]);
                 // błąd jest tu zwykłym wynikiem: znacznik nie jest żadną wartością
-                enum_type::probe(self.def.id, || drop(bind(&with(&quote(marked)))))
+                enum_type::probe(def.id, || drop(bind(&with(&quote(marked)))))
             };
-            if s == self.old && is_label(enum_type::MARK) {
-                edits.push((t.pos, t.end, quote(self.new)));
+            if s == old && is_label(enum_type::MARK) {
+                edits.push((t.pos, t.end, quote(new)));
             } else if s.contains('{')
-                && let Some(new) = self.array(s)
+                && let Some(new) = array(def, old, new, s)
                 && is_label(&format!("{{{}}}", enum_type::MARK))
             {
                 edits.push((t.pos, t.end, quote(&new)));
             }
         }
-        if edits.is_empty() {
-            return Ok(None);
-        }
-        let mut out = text.to_string();
-        for (start, end, new) in edits.into_iter().rev() {
-            out.replace_range(start..end, &new);
-        }
-        Ok(Some(out))
-    }
-
-    /// Literał tablicy (`'{a,b}'`) z nową etykietą; `None`, gdy starej w nim nie ma.
-    fn array(&self, s: &str) -> Option<String> {
-        let Ok(Value::Array(a)) = parse_text(s, DataType::Enum(self.def.id).array_of()) else { return None };
-        let is_old = |v: &Value| matches!(v, Value::Enum(l) if l.label == self.old);
-        if !a.elements().iter().any(is_old) {
-            return None;
-        }
-        let renamed = |v: Value| match &v {
-            Value::Enum(l) if l.label == self.old => {
-                let mut l = (**l).clone();
-                l.label = self.new.to_string();
-                Ok(Value::Enum(Arc::new(l)))
-            }
-            _ => Ok(v),
-        };
-        Some(Value::from(a.map(DataType::Enum(self.def.id), renamed).ok()?).to_string())
+        Ok(edited(text, edits))
     }
 
     fn expr(&self, (e, text): (&mut Expr, &mut String), bind: &mut dyn FnMut(&Expr) -> Result<()>) -> Result<bool> {
@@ -140,12 +182,28 @@ impl Rename<'_> {
     }
 
     fn view(&self, w: &mut WriteView, env: Env, old: &View) -> Result<Option<View>> {
-        let text = self.text(&old.text, &mut |t| {
+        let mut items = Vec::new();
+        if let Rename::Attribute { .. } = self {
+            let session = Session::new(&mut *w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
+            let _literals = zone::literals(zone::Literals::Utc);
+            plan::select(plan::Context { level: 1, ..env.context(&session) }, &old.query, &[])?;
+            items = session.into_recorder().into_items();
+        }
+        let mut bind = |t: &str| {
             let query = super::view::parse_query(t)?;
             let session = Session::new(&mut *w, &env.shared.objects, true, false).with_search_path(env.search_path());
             let _literals = zone::literals(zone::Literals::Utc);
-            plan::select(plan::Context { level: 1, ..env.context(&session) }, &query, &[]).map(drop)
-        })?;
+            let (_, columns) = plan::select(plan::Context { level: 1, ..env.context(&session) }, &query, &[])?;
+            // `(kolumna).*` po zmianie atrybutów daje inne kolumny niż zapisane w opisie widoku
+            if matches!(self, Rename::Verify) && !columns.iter().map(|c| c.data_type).eq(old.columns.iter().map(|c| c.data_type)) {
+                return Err(sql_err("0A000", "the columns of the view would change"));
+            }
+            Ok(())
+        };
+        let text = match *self {
+            Rename::Attribute { id, old: from, new } => attribute(id, from, new, &old.text, &items, &mut bind)?,
+            _ => self.text(&old.text, &mut bind)?,
+        };
         let mut v = old.clone();
         let mut changed = false;
         if let Some(text) = text {
@@ -166,17 +224,30 @@ impl Rename<'_> {
 /// Poprawia wszystkie zapisane wyrażenia i widoki **przed** zmianą etykiety w definicji typu. Nowe opisy zapisuje dopiero na końcu:
 /// do tego czasu wiązanie innych obiektów czyta stare teksty, zgodne ze starą etykietą.
 pub fn renamed(w: &mut WriteView, env: Env, def: &EnumDef, old: &str, new: &str) -> Result<()> {
+    apply(w, env, &Rename::Label { def, old, new })
+}
+
+/// To samo przed zmianą nazwy atrybutu typu złożonego.
+pub fn attribute_renamed(w: &mut WriteView, env: Env, id: u32, old: &str, new: &str) -> Result<()> {
+    apply(w, env, &Rename::Attribute { id, old, new })
+}
+
+/// Czy po zmianie definicji typu da się dalej związać wszystkie zapisane wyrażenia i widoki?
+pub fn verify(w: &mut WriteView, env: Env) -> Result<()> {
+    apply(w, env, &Rename::Verify)
+}
+
+fn apply(w: &mut WriteView, env: Env, r: &Rename) -> Result<()> {
     let env = Env { private: true, ctes: None, params: &[], ..env };
-    let r = Rename { def, old, new };
     let mut tables = Vec::new();
     for t in catalog::load_all_unbound(&mut *w)? {
-        tables.extend(r.table(w, env, &t)?);
+        tables.extend(r.table(w, env, &t).map_err(|e| r.at(e, "table", &t.schema, &t.name))?);
     }
     let mut views = Vec::new();
     for v in catalog::load_all_views(&mut *w)? {
-        views.extend(r.view(w, env, &v)?);
+        views.extend(r.view(w, env, &v).map_err(|e| r.at(e, "view", &v.schema, &v.name))?);
     }
-    let mut domains = catalog::load_all_types(&mut *w)?.1;
+    let mut domains = catalog::load_all_types(&mut *w)?.domains;
     let mut changed_domains = Vec::new();
     for d in &mut domains {
         let before = d.clone();

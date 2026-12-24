@@ -84,7 +84,7 @@ See the [Rust guide](https://ashkanpotasu.github.io/jadeite/rust/) for transacti
 ## Features
 
 - **PostgreSQL SQL:** joins, window functions, recursive and data-modifying `WITH`, `MERGE`, `ON CONFLICT`, views, foreign keys,
-  schemas, enums and domains, generated columns, temporary tables, partial and expression indexes, `EXPLAIN ANALYZE`, `information_schema`.
+  schemas, enums, domains and composite types, generated columns, temporary tables, partial and expression indexes, `EXPLAIN ANALYZE`, `information_schema`.
 - **Functions, procedures and triggers** in SQL and PL/pgSQL.
 - **PostgreSQL types:** arrays, `jsonb` with GIN indexes and SQL/JSON path, intervals, time zones, ICU collations.
 - **Full-text search** in 31 languages, and **vector search** compatible with pgvector, including HNSW indexes.
@@ -100,7 +100,7 @@ The [full list](https://ashkanpotasu.github.io/jadeite/features/) has the detail
 ## Main limitations
 
 - One transaction writes at a time; any number can read.
-- Not supported: partitioned tables, composite types in columns, range types, roles and `pg_catalog`.
+- Not supported: partitioned tables, range types, roles and `pg_catalog`.
 - The server speaks its own protocol, so psql and pgAdmin do not connect. DBeaver and DataGrip work with the driver JAR.
 - A key is at most 512 bytes. A value is at most 1 GiB and is held in memory whole.
 - A database is encrypted when it is created; an existing one can be encrypted only through a backup.

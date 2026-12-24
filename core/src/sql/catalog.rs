@@ -54,6 +54,7 @@ use crate::sync::{Arc, Mutex, RwLock};
 use super::routine::{self, Function, Header, Param};
 use super::ast::{ArgMode, Language, ObjectName, OnCommit, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
+use super::composite::{self, Attribute, CompositeDef};
 use super::domain::{self, DomainCheck, DomainDef, DomainMap, MAX_DOMAIN_DEPTH};
 use super::enum_type::{EnumDef, EnumLabel, EnumMap};
 use super::exec::ColumnInfo;
@@ -106,6 +107,9 @@ const ENUM_VERSION: u8 = 2;
 const DOMAIN_VERSION: u8 = 2;
 const TYPE_KIND_ENUM: u8 = 1;
 const TYPE_KIND_DOMAIN: u8 = 2;
+/// Typ złożony (0.12.0, 24b, format 28).
+const TYPE_KIND_COMPOSITE: u8 = 3;
+const COMPOSITE_VERSION: u8 = 1;
 /// Flagi domeny w katalogu (`TYPE_TAG`).
 const DOMAIN_NOT_NULL: u8 = 1;
 const DOMAIN_DEFAULT: u8 = 2;
@@ -118,6 +122,15 @@ const DOMAIN_CHECK_NOT_VALID: u8 = 1;
 pub enum UserType {
     Enum(Arc<EnumDef>),
     Domain(Arc<DomainDef>),
+    Composite(Arc<CompositeDef>),
+}
+
+/// Definicje typów użytkownika wczytane z katalogu.
+#[derive(Debug, Clone, Default)]
+pub struct Types {
+    pub enums: Vec<EnumDef>,
+    pub domains: Vec<DomainDef>,
+    pub composites: Vec<CompositeDef>,
 }
 
 impl UserType {
@@ -125,6 +138,7 @@ impl UserType {
         match self {
             UserType::Enum(d) => d.id,
             UserType::Domain(d) => d.id,
+            UserType::Composite(d) => d.id,
         }
     }
 
@@ -132,6 +146,7 @@ impl UserType {
         match self {
             UserType::Enum(d) => &d.schema,
             UserType::Domain(d) => &d.schema,
+            UserType::Composite(d) => &d.schema,
         }
     }
 
@@ -139,6 +154,7 @@ impl UserType {
         match self {
             UserType::Enum(d) => &d.name,
             UserType::Domain(d) => &d.name,
+            UserType::Composite(d) => &d.name,
         }
     }
 
@@ -146,6 +162,7 @@ impl UserType {
         match self {
             UserType::Enum(d) => DataType::Enum(d.id),
             UserType::Domain(d) => DataType::Domain(d.id),
+            UserType::Composite(d) => DataType::Composite(d.id),
         }
     }
 
@@ -651,12 +668,7 @@ impl Lookup for CatalogCollations<'_> {
     }
     fn domain_map(&self) -> Result<Option<Arc<DomainMap>>> {
         let mut p = self.pager.borrow_mut();
-        let (_, domains) = load_all_types(&mut **p)?;
-        if domains.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(Arc::new(domains.into_iter().map(|d| (d.id, Arc::new(d))).collect())))
-        }
+        load_all_types(&mut **p)?.domain_map()
     }
     fn current_schema(&self) -> Result<Option<String>> {
         Ok(self.search.borrow().first().cloned())
@@ -698,7 +710,7 @@ pub fn bind_index_expr(
 
 /// Typ użytkownika (`ENUM`, domena) albo tablica takich?
 fn is_user_type(ty: DataType) -> bool {
-    let user = |t| matches!(t, DataType::Enum(_) | DataType::Domain(_));
+    let user = |t| matches!(t, DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_));
     user(ty) || ty.element().is_some_and(user)
 }
 
@@ -715,7 +727,7 @@ fn check_virtual(t: &Table, col: &Column, bound: &BoundExpr) -> Result<()> {
     }
     let user_type = |e: &BoundExpr| match e {
         BoundExpr::Cast { to, .. } => is_user_type(*to),
-        BoundExpr::Const(v) => matches!(v, Value::Enum(..)),
+        BoundExpr::Const(v) => v.data_type().is_some_and(is_user_type),
         BoundExpr::Column(c) => is_user_type(t.columns[*c].ty),
         BoundExpr::DomainCheck(_) => true,
         _ => false,
@@ -1259,6 +1271,7 @@ fn put_type(out: &mut Vec<u8>, ty: DataType) {
         DataType::VarBit(n) => (26, n.unwrap_or(0)),
         DataType::Enum(id) => (29, id),
         DataType::Domain(id) => (30, id),
+        DataType::Composite(id) => (31, id),
         // tablica (format 19): kod 27, długość 0, potem typ elementów (nigdy tablica)
         DataType::Array(a) => {
             out.extend([27, 0]);
@@ -1673,6 +1686,8 @@ fn read_type(r: &mut Reader) -> Option<DataType> {
         29 => DataType::Enum(len),
         30 if len == 0 => return None,
         30 => DataType::Domain(len),
+        31 if len == 0 => return None,
+        31 => DataType::Composite(len),
         // uszkodzony łańcuch `27 0 27 0 ...` nie może zejść w głęboką rekurencję
         27 if len == 0 && r.0.first() != Some(&27) => match read_type(r)? {
             DataType::Array(_) => return None,
@@ -2876,14 +2891,20 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
     Ok(f)
 }
 
+/// Pola wiersza (nazwa, typ) i numer typu złożonego, jeśli to on.
+pub type RowShape = (Vec<(String, DataType)>, Option<u32>);
+
 /// Kolumny tabeli albo widoku (nazwa i typ); `None`, gdy nie ma takiej relacji.
-pub fn row_shape(pager: &mut dyn PageRead, schema: &str, name: &str) -> Result<Option<Vec<(String, DataType)>>> {
+pub fn row_shape(pager: &mut dyn PageRead, schema: &str, name: &str) -> Result<Option<RowShape>> {
     // bez wyrażeń indeksów: mogą wołać funkcję, dla której właśnie czytamy kolumny
     if let Some(data) = BTree::new(&mut *pager, Root::Catalog).get(&obj_key(TABLE_TAG, schema, name))? {
         let t = decode_table_in(schema, name, &data, Some(&CatalogCollations::with_schema(pager, schema)))?;
-        return Ok(Some(t.columns.into_iter().map(|c| (c.name, c.ty)).collect()));
+        return Ok(Some((t.columns.into_iter().map(|c| (c.name, c.ty)).collect(), None)));
     }
-    Ok(load_view(pager, schema, name)?.map(|v| v.columns.into_iter().map(|c| (c.name, c.data_type)).collect()))
+    if let Some(UserType::Composite(def)) = load_type(&mut *pager, schema, name)? {
+        return Ok(Some((def.columns(), Some(def.id))));
+    }
+    Ok(load_view(pager, schema, name)?.map(|v| (v.columns.into_iter().map(|c| (c.name, c.data_type)).collect(), None)))
 }
 
 fn read_functions(pager: &mut dyn PageRead, prefix: &[u8]) -> Result<Vec<Function>> {
@@ -2898,7 +2919,8 @@ fn read_functions(pager: &mut dyn PageRead, prefix: &[u8]) -> Result<Vec<Functio
     for f in &mut list {
         if let Some((rschema, relation)) = &f.row_of {
             let missing = || Error::Corruption(format!("function \"{}\" returns rows of a missing table \"{rschema}.{relation}\"", f.name()));
-            f.outs = Arc::new(row_shape(pager, rschema, relation)?.ok_or_else(missing)?);
+            let (columns, id) = row_shape(pager, rschema, relation)?.ok_or_else(missing)?;
+            f.set_row(columns, id);
         }
     }
     Ok(list)
@@ -3225,6 +3247,106 @@ pub fn move_domain<P: PageWrite>(pager: &mut P, old: &DomainDef, new_schema: &st
     Ok(moved)
 }
 
+/// Wspólny zapis definicji typu: wpis pod nazwą i odwrotny indeks po numerze.
+fn save_type<P: PageWrite>(pager: &mut P, schema: &str, name: &str, id: u32, data: &[u8]) -> Result<()> {
+    let mut cat = BTree::new(&mut *pager, Root::Catalog);
+    cat.insert(&obj_key(TYPE_TAG, schema, name), data)?;
+    cat.insert(&type_id_key(id), &[schema.as_bytes(), &[0], name.as_bytes()].concat())?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+/// `[wersja][rodzaj 3][id u32][następny numer varint][liczba atrybutów varint]`, na atrybut `[numer varint][nazwa][typ]
+/// [0 albo 1 + schemat i nazwa sortowania]`, na końcu komentarze.
+fn encode_composite(def: &CompositeDef) -> Vec<u8> {
+    let mut out = vec![COMPOSITE_VERSION, TYPE_KIND_COMPOSITE];
+    out.extend_from_slice(&def.id.to_le_bytes());
+    put_varint(&mut out, def.next_number.into());
+    put_varint(&mut out, def.attributes.len() as u64);
+    for a in &def.attributes {
+        put_varint(&mut out, a.number.into());
+        put_str(&mut out, &a.name);
+        put_type(&mut out, a.ty);
+        match (&a.collation_schema, &a.collation_name) {
+            (Some(s), Some(n)) => {
+                out.push(1);
+                put_str(&mut out, s);
+                put_str(&mut out, n);
+            }
+            _ => out.push(0),
+        }
+    }
+    let attributes = def.attributes.iter().enumerate().map(|(i, a)| (ON_COLUMN, i, &a.comment));
+    put_comments(&mut out, std::iter::once((ON_SELF, 0, &def.comment)).chain(attributes));
+    out
+}
+
+fn decode_composite(schema: &str, name: &str, data: &[u8]) -> Result<CompositeDef> {
+    let corrupt = || Error::Corruption(format!("malformed catalog entry of type \"{name}\""));
+    let mut r = Reader(data);
+    if r.u8()? != COMPOSITE_VERSION || r.u8()? != TYPE_KIND_COMPOSITE {
+        return Err(corrupt());
+    }
+    let id = u32::from_le_bytes(r.array()?);
+    let next_number = u32::try_from(r.varint()?).map_err(|_| corrupt())?;
+    let count = r.len()?;
+    if id == 0 || count > composite::MAX_ATTRIBUTES {
+        return Err(corrupt());
+    }
+    let mut attributes: Vec<Attribute> = Vec::with_capacity(count.min(r.0.len()));
+    for _ in 0..count {
+        let number = u32::try_from(r.varint()?).map_err(|_| corrupt())?;
+        let name = r.string()?;
+        let ty = read_type(&mut r).ok_or_else(corrupt)?;
+        let (collation_schema, collation_name) = if r.bool()? { (Some(r.string()?), Some(r.string()?)) } else { (None, None) };
+        if number == 0 || number >= next_number || attributes.iter().any(|a| a.number == number || a.name == name) {
+            return Err(corrupt());
+        }
+        attributes.push(Attribute { number, name, ty, collation_schema, collation_name, collation: Collation::default(), comment: None });
+    }
+    let mut comment = None;
+    read_comments(&mut r, &corrupt, |kind, i, text| {
+        let slot = match kind {
+            ON_SELF if i == 0 => &mut comment,
+            ON_COLUMN => &mut attributes.get_mut(i)?.comment,
+            _ => return None,
+        };
+        Some(std::mem::replace(slot, text))
+    })?;
+    r.finish()?;
+    Ok(CompositeDef { id, schema: schema.to_string(), name: name.to_string(), attributes, next_number, comment })
+}
+
+fn load_attribute_collations<P: PageRead + ?Sized>(pager: &mut P, def: &mut CompositeDef) -> Result<()> {
+    for a in &mut def.attributes {
+        let (Some(cs), Some(cn)) = (&a.collation_schema, &a.collation_name) else { continue };
+        let found = match cs.as_str() {
+            "pg_catalog" => collation::builtin(cn)?,
+            _ => load_collation(&mut *pager, cs, cn)?.map(|d| d.compile()).transpose()?,
+        };
+        let missing = || Error::Corruption(format!("type \"{}\" references missing collation \"{cs}.{cn}\"", def.name));
+        a.collation = found.ok_or_else(missing)?.collation;
+    }
+    Ok(())
+}
+
+pub fn save_composite<P: PageWrite>(pager: &mut P, def: &CompositeDef) -> Result<()> {
+    save_type(pager, &def.schema, &def.name, def.id, &encode_composite(def))
+}
+
+pub fn drop_composite<P: PageWrite>(pager: &mut P, def: &CompositeDef) -> Result<()> {
+    let mut cat = BTree::new(&mut *pager, Root::Catalog);
+    cat.delete(&obj_key(TYPE_TAG, &def.schema, &def.name))?;
+    cat.delete(&type_id_key(def.id))?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+pub fn move_composite<P: PageWrite>(pager: &mut P, old: &CompositeDef, schema: &str, name: &str) -> Result<()> {
+    drop_composite(pager, old)?;
+    save_composite(pager, &CompositeDef { schema: schema.to_string(), name: name.to_string(), ..old.clone() })
+}
+
 pub fn load_type<P: PageRead>(mut pager: P, schema: &str, name: &str) -> Result<Option<UserType>> {
     let Some(data) = BTree::new(&mut pager, Root::Catalog).get(&obj_key(TYPE_TAG, schema, name))? else {
         return Ok(None);
@@ -3235,6 +3357,11 @@ pub fn load_type<P: PageRead>(mut pager: P, schema: &str, name: &str) -> Result<
             let raw = decode_domain_raw(schema, name, &data)?;
             Ok(Some(UserType::Domain(Arc::new(resolve_single_domain(&mut pager, raw)?))))
         }
+        Some(&TYPE_KIND_COMPOSITE) => {
+            let mut def = decode_composite(schema, name, &data)?;
+            load_attribute_collations(&mut pager, &mut def)?;
+            Ok(Some(UserType::Composite(Arc::new(def))))
+        }
         _ => Err(Error::Corruption(format!("malformed catalog entry of type \"{name}\""))),
     }
 }
@@ -3243,7 +3370,7 @@ pub fn load_enum<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<Opti
     let data = BTree::new(pager, Root::Catalog).get(&obj_key(TYPE_TAG, schema, name))?;
     match data {
         Some(d) if d.get(1) == Some(&TYPE_KIND_ENUM) => decode_enum(schema, name, &d).map(Some),
-        Some(d) if d.get(1) == Some(&TYPE_KIND_DOMAIN) => Ok(None),
+        Some(d) if matches!(d.get(1), Some(&TYPE_KIND_DOMAIN | &TYPE_KIND_COMPOSITE)) => Ok(None),
         Some(_) => Err(Error::Corruption(format!("malformed catalog entry of type \"{name}\""))),
         None => Ok(None),
     }
@@ -3278,7 +3405,7 @@ pub fn load_all_type_ids(pager: &mut dyn PageRead) -> Result<Vec<(u32, String, S
     .collect()
 }
 
-pub fn load_types_in(pager: &mut dyn PageRead, schema: &str) -> Result<(Vec<EnumDef>, Vec<DomainDef>)> {
+pub fn load_types_in(pager: &mut dyn PageRead, schema: &str) -> Result<Types> {
     let prefix = schema_prefix(TYPE_TAG, schema);
     let entries: Vec<(Vec<u8>, Vec<u8>)> = {
         let mut it = Iter::new(Source::Borrowed(&mut *pager), Root::Catalog, Bound::Included(&prefix), Bound::Unbounded);
@@ -3287,11 +3414,13 @@ pub fn load_types_in(pager: &mut dyn PageRead, schema: &str) -> Result<(Vec<Enum
     };
     let mut enums = Vec::new();
     let mut domains = Vec::new();
+    let mut composites = Vec::new();
     for (k, v) in entries {
         let (_, name) = entry_pair(&k, TYPE_TAG)?;
         match v.get(1) {
             Some(&TYPE_KIND_ENUM) => enums.push(decode_enum(schema, name, &v)?),
             Some(&TYPE_KIND_DOMAIN) => domains.push(decode_domain_raw(schema, name, &v)?),
+            Some(&TYPE_KIND_COMPOSITE) => composites.push(decode_composite(schema, name, &v)?),
             _ => return Err(Error::Corruption(format!("malformed catalog entry of type \"{name}\""))),
         }
     }
@@ -3299,10 +3428,11 @@ pub fn load_types_in(pager: &mut dyn PageRead, schema: &str) -> Result<(Vec<Enum
     for d in domains {
         resolved.push(resolve_single_domain(&mut *pager, d)?);
     }
-    Ok((enums, resolved))
+    composites.iter_mut().try_for_each(|c| load_attribute_collations(&mut *pager, c))?;
+    Ok(Types { enums, domains: resolved, composites })
 }
 
-pub fn load_all_types(pager: &mut dyn PageRead) -> Result<(Vec<EnumDef>, Vec<DomainDef>)> {
+pub fn load_all_types(pager: &mut dyn PageRead) -> Result<Types> {
     let prefix = &[TYPE_TAG];
     let entries: Vec<(Vec<u8>, Vec<u8>)> = {
         let mut it = Iter::new(Source::Borrowed(&mut *pager), Root::Catalog, Bound::Included(prefix), Bound::Unbounded);
@@ -3311,16 +3441,19 @@ pub fn load_all_types(pager: &mut dyn PageRead) -> Result<(Vec<EnumDef>, Vec<Dom
     };
     let mut enums = Vec::new();
     let mut domains = Vec::new();
+    let mut composites = Vec::new();
     for (k, v) in entries {
         let (schema, name) = entry_pair(&k, TYPE_TAG)?;
         match v.get(1) {
             Some(&TYPE_KIND_ENUM) => enums.push(decode_enum(schema, name, &v)?),
             Some(&TYPE_KIND_DOMAIN) => domains.push(decode_domain_raw(schema, name, &v)?),
+            Some(&TYPE_KIND_COMPOSITE) => composites.push(decode_composite(schema, name, &v)?),
             _ => return Err(Error::Corruption(format!("malformed catalog entry of type \"{name}\""))),
         }
     }
     resolve_domains_in_list(&mut *pager, &mut domains)?;
-    Ok((enums, domains))
+    composites.iter_mut().try_for_each(|c| load_attribute_collations(&mut *pager, c))?;
+    Ok(Types { enums, domains, composites })
 }
 
 /// Opisy obiektów w pamięci, ważne dla jednej wersji schematu (numer w nagłówku pliku).
@@ -3833,9 +3966,10 @@ impl Objects {
         {
             return Ok((em, dm));
         }
-        let (enums, domains) = load_all_types(p)?;
+        let mut types = load_all_types(p)?;
+        let enums = std::mem::take(&mut types.enums);
         let em = (!enums.is_empty()).then(|| Arc::new(enums.into_iter().map(|d| (d.id, Arc::new(d))).collect::<EnumMap>()));
-        let dm = (!domains.is_empty()).then(|| Arc::new(domains.into_iter().map(|d| (d.id, Arc::new(d))).collect::<DomainMap>()));
+        let dm = types.domain_map()?;
         if !private {
             self.remember(version, |k| {
                 k.enum_map = Some(em.clone());

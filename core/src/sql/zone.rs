@@ -286,10 +286,17 @@ pub fn depends(how: Dependence) {
     }
 }
 
+/// `timestamptz`, tablica takich wartości albo typ złożony z takim atrybutem: ich tekst zależy od strefy.
+pub fn holds_moment(t: DataType) -> bool {
+    match t {
+        DataType::Domain(_) | DataType::Array(_) | DataType::Composite(_) => t.holds(&|t| matches!(t, DataType::Timestamptz(_))),
+        t => matches!(t, DataType::Timestamptz(_)),
+    }
+}
+
 /// Zależność, gdy wartość typu `from` zamienia się na `to` albo się z nim porównuje.
 pub fn depends_on_types(from: DataType, to: DataType) {
-    let zoned = |t: DataType| matches!(t.element().unwrap_or(t), DataType::Timestamptz(_));
-    if zoned(from) != zoned(to) {
+    if holds_moment(from) != holds_moment(to) {
         depends(Dependence::Session);
     }
 }

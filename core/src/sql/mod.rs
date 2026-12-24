@@ -11,6 +11,7 @@ mod catalog;
 mod codec;
 mod collation;
 mod comment;
+mod composite;
 mod datetime;
 pub(crate) use datetime::timestamp_text;
 mod ddl;
@@ -535,6 +536,7 @@ impl Shared {
         let _seen = seqmem::enter(settings);
         let (enums, domains) = self.objects.type_maps(&mut source, false)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
+        composite::check_params(params)?;
         let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
         if let (ast::Statement::Select(_), Some((strength, _))) = (p.executed(), &p.0.lock) {
             let msg = format!("cannot execute SELECT {} in a read-only transaction", strength.clause());
@@ -572,6 +574,7 @@ impl Shared {
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
         let (enums, domains) = self.objects.type_maps(p, private)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
+        composite::check_params(params)?;
         let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
         exec::describe(p, env, &prepared.0.stmt, prepared.returns_rows()).map_err(|e| e.with_char_position(sql))
     }
@@ -621,6 +624,7 @@ impl Shared {
         let changed = w.schema_changed();
         let (enums, domains) = self.objects.type_maps(&mut *w, changed)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
+        composite::check_params(params)?;
         let in_use = InUse::statement(p.executed(), None);
         // autocommit: instrukcja jest całą transakcją, więc odłożone sprawdzenia i wyzwalacze wykonują się po niej
         let own = Mutex::default();
@@ -752,43 +756,22 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
     BTree::new(&mut pager, Root::Catalog).check(&mut c)?;
     let schemas = catalog::load_schemas(&mut pager)?;
     let schema_set: std::collections::HashSet<&str> = schemas.iter().map(String::as_str).collect();
-    let (enums, domains) = catalog::load_all_types(&mut pager)?;
+    let types = catalog::load_all_types(&mut pager)?;
+    let catalog::Types { enums, domains, composites } = &types;
     let enum_map = (!enums.is_empty()).then(|| Arc::new(enums.iter().cloned().map(|d| (d.id, Arc::new(d))).collect::<enum_type::EnumMap>()));
-    let domain_map = (!domains.is_empty()).then(|| Arc::new(domains.iter().cloned().map(|d| (d.id, Arc::new(d))).collect::<domain::DomainMap>()));
+    let domain_map = types.clone().domain_map()?;
     let _enums = enum_type::enter(enum_map);
     let _domains = domain::enter(domain_map.clone());
-    let enum_ids: std::collections::HashSet<u32> = enums.iter().map(|e| e.id).collect();
-    let domain_ids: std::collections::HashSet<u32> = domains.iter().map(|d| d.id).collect();
-    for e in &enums {
+    for e in enums {
         if !schema_set.contains(e.schema.as_str()) {
             return Err(Error::Corruption(format!("type \"{}\" belongs to missing schema \"{}\"", e.name, e.schema)));
         }
     }
-    for d in &domains {
+    for d in domains {
         if !schema_set.contains(d.schema.as_str()) {
             return Err(Error::Corruption(format!("domain \"{}\" belongs to missing schema \"{}\"", d.name, d.schema)));
         }
-        let check_ref = |ty: DataType| -> Result<()> {
-            match ty {
-                DataType::Enum(id) if !enum_ids.contains(&id) => {
-                    Err(Error::Corruption(format!("domain \"{}\" references missing enum type id {id}", d.name)))
-                }
-                DataType::Domain(id) if !domain_ids.contains(&id) => {
-                    Err(Error::Corruption(format!("domain \"{}\" references missing domain id {id}", d.name)))
-                }
-                DataType::Array(a) => match a.element() {
-                    DataType::Enum(id) if !enum_ids.contains(&id) => {
-                        Err(Error::Corruption(format!("domain \"{}\" references missing enum type id {id}", d.name)))
-                    }
-                    DataType::Domain(id) if !domain_ids.contains(&id) => {
-                        Err(Error::Corruption(format!("domain \"{}\" references missing domain id {id}", d.name)))
-                    }
-                    _ => Ok(()),
-                },
-                _ => Ok(()),
-            }
-        };
-        check_ref(d.base_type)?;
+        types.check_reference(d.base_type, &|what| format!("domain \"{}\" references {what}", d.name))?;
         if let Some(def_sql) = &d.default {
             parser::parse_expr(def_sql).map_err(|_| Error::Corruption(format!("domain \"{}\" has invalid default expression", d.name)))?;
         }
@@ -800,17 +783,26 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
             }
         }
     }
+    for c in composites {
+        if !schema_set.contains(c.schema.as_str()) {
+            return Err(Error::Corruption(format!("type \"{}\" belongs to missing schema \"{}\"", c.name, c.schema)));
+        }
+        for a in &c.attributes {
+            types.check_reference(a.ty, &|what| format!("type \"{}\" references {what}", c.name))?;
+        }
+    }
     let type_ids = catalog::load_all_type_ids(&mut pager)?;
-    if type_ids.len() != enums.len() + domains.len() {
+    if type_ids.len() != types.len() {
         return Err(Error::Corruption(format!(
             "user type index mismatch: {} id entries vs {} type entries",
             type_ids.len(),
-            enums.len() + domains.len()
+            types.len()
         )));
     }
     for (id, s, n) in &type_ids {
         let found = enums.iter().any(|e| e.id == *id && e.schema == *s && e.name == *n)
-            || domains.iter().any(|d| d.id == *id && d.schema == *s && d.name == *n);
+            || domains.iter().any(|d| d.id == *id && d.schema == *s && d.name == *n)
+            || composites.iter().any(|d| d.id == *id && d.schema == *s && d.name == *n);
         if !found {
             return Err(Error::Corruption(format!("user type id {id} points to missing type \"{s}.{n}\"")));
         }
@@ -826,44 +818,12 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
             return Err(Error::Corruption(format!("table \"{}\" belongs to missing schema \"{}\"", t.name, t.schema)));
         }
         for col in &t.columns {
-            match col.ty {
-                DataType::Enum(id) if !enum_ids.contains(&id) => {
-                    return Err(Error::Corruption(format!("column \"{}.{}\" references missing enum type id {id}", t.name, col.name)));
-                }
-                DataType::Domain(id) if !domain_ids.contains(&id) => {
-                    return Err(Error::Corruption(format!("column \"{}.{}\" references missing domain id {id}", t.name, col.name)));
-                }
-                _ => match col.ty.element() {
-                    Some(DataType::Enum(id)) if !enum_ids.contains(&id) => {
-                        return Err(Error::Corruption(format!("column \"{}.{}\" references missing enum type id {id}", t.name, col.name)));
-                    }
-                    Some(DataType::Domain(id)) if !domain_ids.contains(&id) => {
-                        return Err(Error::Corruption(format!("column \"{}.{}\" references missing domain id {id}", t.name, col.name)));
-                    }
-                    _ => {}
-                },
-            }
+            types.check_reference(col.ty, &|what| format!("column \"{}.{}\" references {what}", t.name, col.name))?;
         }
     }
     for v in catalog::load_all_views(&mut pager)? {
         for col in &v.columns {
-            match col.data_type {
-                DataType::Enum(id) if !enum_ids.contains(&id) => {
-                    return Err(Error::Corruption(format!("view column \"{}.{}\" references missing enum type id {id}", v.name, col.name)));
-                }
-                DataType::Domain(id) if !domain_ids.contains(&id) => {
-                    return Err(Error::Corruption(format!("view column \"{}.{}\" references missing domain id {id}", v.name, col.name)));
-                }
-                _ => match col.data_type.element() {
-                    Some(DataType::Enum(id)) if !enum_ids.contains(&id) => {
-                        return Err(Error::Corruption(format!("view column \"{}.{}\" references missing enum type id {id}", v.name, col.name)));
-                    }
-                    Some(DataType::Domain(id)) if !domain_ids.contains(&id) => {
-                        return Err(Error::Corruption(format!("view column \"{}.{}\" references missing domain id {id}", v.name, col.name)));
-                    }
-                    _ => {}
-                },
-            }
+            types.check_reference(col.data_type, &|what| format!("view column \"{}.{}\" references {what}", v.name, col.name))?;
         }
     }
     for (s, ix_name, owner_table) in catalog::load_all_index_owners(&mut pager)? {

@@ -291,6 +291,7 @@ fn collect_calls_expr(e: &Expr, calls: &mut Vec<String>, tables: &mut Vec<String
                             collect_calls_expr(x, calls, tables);
                         }
                     }
+                    Subscript::Field(_) => {}
                 }
             }
         }
@@ -404,6 +405,7 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
                                 walk_expr(x, calls, tables);
                             }
                         }
+                        Subscript::Field(_) => {}
                     }
                 }
             }
@@ -2025,8 +2027,14 @@ impl<'a> Parser<'a> {
     fn create_type(&mut self) -> Result<Statement> {
         self.i += 2;
         let name = self.object_name()?;
-        if !self.eat_kw("as") || !self.eat_kw("enum") {
-            return Err(self.unsupported("this form of CREATE TYPE (only ENUM is supported)"));
+        let defined = self.eat_kw("as");
+        if defined && self.eat_op("(") {
+            let attributes = if self.is_op(")") { Vec::new() } else { self.comma_list(Self::attribute)? };
+            self.expect_op(")")?;
+            return Ok(Statement::CreateComposite { name, attributes });
+        }
+        if !defined || !self.eat_kw("enum") {
+            return Err(self.unsupported("this form of CREATE TYPE (only ENUM and composite types are supported)"));
         }
         self.expect_op("(")?;
         let labels = if self.eat_op(")") {
@@ -2039,9 +2047,53 @@ impl<'a> Parser<'a> {
         Ok(Statement::CreateType { name, labels })
     }
 
+    /// Nawias z listą kolumn, a nie z zapytaniem.
+    fn eat_insert_columns(&mut self) -> bool {
+        !self.parenthesized_query() && self.eat_op("(")
+    }
+
+    fn attribute(&mut self) -> Result<AttributeSpec> {
+        let name = self.name()?;
+        let ty = self.type_name()?;
+        let collation = if self.eat_kw("collate") { Some(self.collation_name(true)?) } else { None };
+        Ok(AttributeSpec { name, ty, collation })
+    }
+
+    fn attribute_action(&mut self) -> Result<AttributeAction> {
+        let action = if self.eat_kws(&["add", "attribute"]) {
+            AttributeAction::Add(self.attribute()?)
+        } else if self.eat_kws(&["drop", "attribute"]) {
+            let if_exists = self.eat_kws(&["if", "exists"]);
+            let name = self.name()?;
+            return Ok(AttributeAction::Drop { name, if_exists, cascade: self.cascade() });
+        } else if self.eat_kws(&["alter", "attribute"]) {
+            let name = self.name()?;
+            self.eat_kws(&["set", "data"]);
+            self.expect_kw("type")?;
+            let ty = self.type_name()?;
+            let collation = if self.eat_kw("collate") { Some(self.collation_name(true)?) } else { None };
+            AttributeAction::Alter(AttributeSpec { name, ty, collation })
+        } else {
+            return Err(self.unexpected());
+        };
+        self.cascade();
+        Ok(action)
+    }
+
     fn alter_type(&mut self) -> Result<Statement> {
         self.i += 2;
         let name = self.object_name()?;
+        if matches!(self.peek(), Tok::Word(w) if matches!(w.as_str(), "add" | "drop" | "alter")) && self.is_kw_at(1, "attribute") {
+            let actions = self.comma_list(Self::attribute_action)?;
+            return Ok(Statement::AlterType { name, action: AlterTypeAction::Attributes(actions) });
+        }
+        if self.eat_kws(&["rename", "attribute"]) {
+            let old = self.name()?;
+            self.expect_kw("to")?;
+            let new = self.name()?;
+            self.cascade();
+            return Ok(Statement::AlterType { name, action: AlterTypeAction::RenameAttribute { old, new } });
+        }
         if self.eat_kws(&["add", "value"]) {
             let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
             let label = self.string_lit()?;
@@ -4173,7 +4225,19 @@ impl<'a> Parser<'a> {
         self.advance();
         self.expect_kw("into")?;
         let table = self.table_ref()?;
-        let columns = if self.is_op("(") && !self.parenthesized_query() { Some(self.names()?) } else { None };
+        let columns = if self.eat_insert_columns() {
+            let names = self.comma_list(|p| {
+                let n = p.name()?;
+                if p.is_op(".") || p.is_op("[") {
+                    return Err(p.unsupported("INSERT into a part of a column"));
+                }
+                Ok(n)
+            })?;
+            self.expect_op(")")?;
+            Some(names)
+        } else {
+            None
+        };
         let overriding = self.eat_kws(&["overriding", "system", "value"]);
         self.reject(&["overriding"])?;
         if self.starts_query() && !self.is_kw("values") {
@@ -4294,7 +4358,7 @@ impl<'a> Parser<'a> {
 
     fn assignment(name: Name, subs: Vec<Subscript>, value: Option<Expr>) -> Result<Assignment> {
         if value.is_none() && !subs.is_empty() {
-            return Err(sql_err_at("42601", "cannot set an array element to DEFAULT", name.pos));
+            return Err(sql_err_at("0A000", if matches!(subs.last(), Some(Subscript::Field(_))) { "cannot set a subfield to DEFAULT" } else { "cannot set an array element to DEFAULT" }, name.pos));
         }
         Ok((name, subs, value))
     }
@@ -4302,12 +4366,18 @@ impl<'a> Parser<'a> {
     /// Kolumna z lewej strony `=` w SET, z indeksami tablicy.
     fn set_target(&mut self) -> Result<(Name, Vec<Subscript>)> {
         let name = self.name()?;
-        if !self.is_op("[") {
-            return Ok((name, Vec::new()));
+        let mut path = Vec::new();
+        loop {
+            if self.is_op("[") {
+                let pos = self.pos();
+                let Expr::Subscript { subs, .. } = self.subscripts((Expr::Null, 1), pos)?.0 else { return Err(self.unexpected()) };
+                path.extend(subs);
+            } else if self.eat_op(".") {
+                path.push(Subscript::Field(self.name()?));
+            } else {
+                return Ok((name, path));
+            }
         }
-        let pos = self.pos();
-        let Expr::Subscript { subs, .. } = self.subscripts((Expr::Null, 1), pos)?.0 else { return Err(self.unexpected()) };
-        Ok((name, subs))
     }
 
     /// Prawa strona `SET (a, b) = ...`: `(1, DEFAULT)`, `ROW(...)` albo podzapytanie.

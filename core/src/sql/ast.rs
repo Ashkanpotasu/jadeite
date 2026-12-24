@@ -85,6 +85,24 @@ pub enum AlterTypeAction {
     AddValue { label: String, if_not_exists: bool, position: Option<(bool, String)> },
     RenameValue { old: String, new: String },
     RenameTo(Name),
+    RenameAttribute { old: Name, new: Name },
+    Attributes(Vec<AttributeAction>),
+}
+
+/// Atrybut typu złożonego.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributeSpec {
+    pub name: Name,
+    pub ty: TypeName,
+    pub collation: Option<ObjectName>,
+}
+
+/// Jedna ze zmian w `ALTER TYPE ... ADD ATTRIBUTE ..., DROP ATTRIBUTE ...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttributeAction {
+    Add(AttributeSpec),
+    Drop { name: Name, if_exists: bool, cascade: bool },
+    Alter(AttributeSpec),
 }
 
 /// Rodzaj ograniczenia w `CREATE DOMAIN` / `ALTER DOMAIN ... ADD`.
@@ -230,6 +248,8 @@ pub struct AggSpec {
 pub enum Subscript {
     Index(Expr),
     Slice(Option<Expr>, Option<Expr>),
+    /// `.pole` typu złożonego; tylko z lewej strony `=` w SET.
+    Field(Name),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -371,6 +391,7 @@ pub enum Statement {
     /// `COMMENT ON ... IS`: `None` (także pusty tekst) usuwa komentarz.
     Comment { on: CommentOn, text: Option<String> },
     CreateType { name: ObjectName, labels: Vec<String> },
+    CreateComposite { name: ObjectName, attributes: Vec<AttributeSpec> },
     AlterType { name: ObjectName, action: AlterTypeAction },
     DropType { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     CreateDomain {
@@ -1028,6 +1049,7 @@ impl Expr {
                     match s {
                         Subscript::Index(e) => e.visit_columns(f),
                         Subscript::Slice(l, u) => l.iter().chain(u).for_each(|e| e.visit_columns(f)),
+                        Subscript::Field(_) => {}
                     }
                 }
             }

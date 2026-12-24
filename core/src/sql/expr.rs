@@ -23,6 +23,7 @@ use super::sqljson::{self, SqlJson};
 use super::rowcmp;
 use super::run::Results;
 use super::datetime::{self, DAY};
+use super::composite;
 use super::domain::{self, DomainCheckExpr, DomainMap};
 use super::enum_type;
 use super::seqmem;
@@ -493,7 +494,7 @@ impl Bound {
             Bound::User(c) => c.args.iter_mut().collect(),
             Bound::Record(r) => r.children_mut(),
             Bound::SqlJson(c) => c.args.iter_mut().collect(),
-            // Uwaga: `d.levels`/`d.elem_levels` używają syntetycznej kolumny 0 (`VALUE`), więc chodzimy tylko po `d.expr`!
+            // Uwaga: `d.checks` używa syntetycznej kolumny 0 (`VALUE`), więc chodzimy tylko po `d.expr`!
             Bound::DomainCheck(d) => vec![&mut d.expr],
         }
     }
@@ -534,7 +535,7 @@ impl Bound {
                 matches!(e, Bound::Call(c) if c.stable)
                     || matches!(e, Bound::Ts(c) if c.stable)
                     || matches!(e, Bound::User(c) if c.func.volatility != Volatility::Immutable)
-                    || matches!(e, Bound::DomainCheck(d) if !domain::levels_immutable(&d.elem_levels) || !domain::levels_immutable(&d.levels))
+                    || matches!(e, Bound::DomainCheck(d) if d.checks.any(&|b| !b.is_immutable()))
                     || e.any_check(&|c| !c.is_immutable())
             })
     }
@@ -546,7 +547,7 @@ impl Bound {
             Bound::Call(c) => func::is_volatile(c),
             Bound::Array(c) => arrayfn::is_volatile(c),
             Bound::User(c) => c.func.volatility == Volatility::Volatile,
-            Bound::DomainCheck(d) => domain::levels_volatile(&d.elem_levels) || domain::levels_volatile(&d.levels),
+            Bound::DomainCheck(d) => d.checks.any(&Bound::is_volatile),
             e => e.any_check(&Bound::is_volatile),
         })
     }
@@ -758,7 +759,7 @@ pub fn coerce((e, ty, d): Typed, t: DataType) -> Result<Typed> {
     let next_d = if d == Derivation::None { Derivation::for_ty(Ty::Is(t)) } else { d };
     match (e, ty) {
         (Bound::Const(Value::Text(s)), Ty::Unknown) => {
-            let moment = matches!(t.element().unwrap_or(t).storage_type(), DataType::Timestamptz(_));
+            let moment = zone::holds_moment(t);
             let v = if moment { zone::literal(&s, || parse_text(&s, t))? } else { parse_text(&s, t)? };
             Ok((Bound::Const(v), Ty::Is(t), next_d))
         }
@@ -851,7 +852,7 @@ pub fn comparable(op: &str, l: Typed, r: Typed) -> Result<(Typed, Typed)> {
         }
         (Ty::Is(a), Ty::Is(b)) if a.comparable(b) => {
             zone::depends_on_types(a, b);
-            if a == DataType::Record {
+            if a.is_row() && b.is_row() {
                 record::check_shapes(&l.2, &r.2)?;
             }
             Ok((l, r))
@@ -885,7 +886,7 @@ pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType
         common = match common {
             None => Some(t),
             Some(c) if c == t => Some(c),
-            Some(c) if !c.comparable(t) => {
+            Some(c) if !c.comparable(t) || (c.storage_type() == DataType::Record) != (t.storage_type() == DataType::Record) => {
                 let msg = format!("{what} types {} and {} cannot be matched", enum_type::display_type_name(c), enum_type::display_type_name(t));
                 return Err(sql_err("42804", msg));
             }
@@ -1997,7 +1998,7 @@ impl<'a> Binder<'a> {
             "jsonb_agg" | "jsonb_agg_strict" => (AggKind::JsonbAgg { strict }, DataType::Jsonb, Derivation::None),
             _ if name.starts_with("jsonb_object_agg") && args.len() == 2 => (AggKind::JsonbObjectAgg { strict, unique }, DataType::Jsonb, Derivation::None),
             "json_agg" | "json_agg_strict" => {
-                (AggKind::JsonAgg { array: ty.element().is_some() || ty == DataType::Record, strict }, DataType::Json, Derivation::None)
+                (AggKind::JsonAgg { array: ty.element().is_some() || ty.is_row(), strict }, DataType::Json, Derivation::None)
             }
             _ if name.starts_with("json_object_agg") && args.len() == 2 => (AggKind::JsonObjectAgg { strict, unique }, DataType::Json, Derivation::None),
             "string_agg" if args.len() == 2 && ty == DataType::Text => (AggKind::StringAggText, DataType::Text, in_deriv),
@@ -2233,7 +2234,12 @@ impl<'a> Binder<'a> {
                 let (l, r) = (self.bind(left)?, self.bind(right)?);
                 at(binary(*op, l, r), *pos)?
             }
-            Expr::IsNull { expr, not } => typed(Bound::IsNull { expr: Box::new(self.bind(expr)?.0), not: *not }, BOOL),
+            Expr::IsNull { expr, not } => match self.bind(expr)? {
+                (e, Ty::Is(t), _) if matches!(t.storage_type(), DataType::Composite(_)) => {
+                    typed(Bound::Record(Box::new(RecordOp::IsNull { expr: e, not: *not })), BOOL)
+                }
+                (e, ..) => typed(Bound::IsNull { expr: Box::new(e), not: *not }, BOOL),
+            },
             Expr::IsBool { expr, value, not } => {
                 let what = if *value { "IS TRUE" } else { "IS FALSE" };
                 typed(Bound::IsBool { expr: Box::new(self.boolean(expr, what)?), value: *value, not: *not }, BOOL)
@@ -2399,8 +2405,9 @@ impl<'a> Binder<'a> {
         let Some(map) = map else {
             return Ok(Bound::Cast { expr: Box::new(e), to: to.storage_type(), explicit });
         };
-        let (storage_type, is_array, elem_levels, levels, calls) = domain::bind_target(self.session, &map, to)?;
-        if elem_levels.is_empty() && levels.is_empty() {
+        let storage_type = domain::storage_type_in(Some(&map), to);
+        let (checks, calls) = domain::bind_target(self.session, &map, to)?;
+        if checks.is_empty() {
             return Ok(Bound::Cast { expr: Box::new(e), to: storage_type, explicit });
         }
         Ok(Bound::DomainCheck(Box::new(DomainCheckExpr {
@@ -2408,9 +2415,7 @@ impl<'a> Binder<'a> {
             to,
             explicit,
             storage_type,
-            is_array,
-            elem_levels,
-            levels,
+            checks,
             calls,
         })))
     }
@@ -2443,6 +2448,13 @@ impl<'a> Binder<'a> {
         };
         match ty {
             Ty::Is(from) if can_cast(from, to, true) => {
+                let (e, d) = match storage_to {
+                    DataType::Composite(id) => {
+                        let (e, _, d) = composite::bind_cast((e, ty, d), id, true)?;
+                        (e, d)
+                    }
+                    _ => (e, d),
+                };
                 zone::depends_on_types(from, to);
                 let d = if to.is_collatable() {
                     if let DataType::Domain(id) = to
@@ -2548,6 +2560,7 @@ impl<'a> Binder<'a> {
                     parts.push(Part::Index);
                     bounds.push(arrayfn::subscript_index(self.bind(e)?, assignment)?);
                 }
+                Subscript::Field(_) => return Err(sql_err("XX000", "field path inside an array subscript")),
                 Subscript::Slice(l, u) => {
                     parts.push(Part::Slice { lower: l.is_some(), upper: u.is_some() });
                     for e in l.iter().chain(u) {
@@ -2610,7 +2623,14 @@ impl<'a> Binder<'a> {
 pub fn assign(e: Typed, column: &str, ty: DataType) -> Result<Bound> {
     let storage = ty.storage_type();
     match coerce(e, storage)? {
-        (e, Ty::Is(from), _) if can_cast(from, ty, false) => {
+        (e, Ty::Is(from), d) if can_cast(from, ty, false) => {
+            let (e, from) = match (storage, from.storage_type()) {
+                (DataType::Composite(id), DataType::Record) => match composite::bind_cast((e, Ty::Is(from), d), id, false)? {
+                    (e, Ty::Is(t), _) => (e, t),
+                    (e, _, _) => (e, from),
+                },
+                _ => (e, from),
+            };
             Ok(if from == ty { e } else { Bound::Cast { expr: Box::new(e), to: ty, explicit: false } })
         }
         (_, Ty::Is(from), _) => Err(sql_err(
@@ -3064,7 +3084,7 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
         Bound::SqlJson(c) => Cow::Owned(sqljson::eval_sqljson(c, row, cx)?),
         Bound::DomainCheck(d) => {
             let v = cast(eval(&d.expr, row, cx)?.into_owned(), d.storage_type, d.explicit)?;
-            domain::check_value(&v, d.is_array, &d.elem_levels, &d.levels, cx)?;
+            d.checks.check(&v, cx)?;
             Cow::Owned(v)
         }
         _ => unreachable!("handled in eval"),

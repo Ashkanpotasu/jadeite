@@ -213,7 +213,13 @@ impl Out {
                     self.i32(d.lower);
                 }
                 for v in a.elements() {
-                    self.value_with(v, enums);
+                    match v {
+                        Value::Record(_) => {
+                            self.u8(6);
+                            self.str(&v.to_string());
+                        }
+                        v => self.value_with(v, enums),
+                    }
                 }
                 // tekst liczy rdzeń, żeby Java nie powtarzała reguł cytowania i indeksów array_out
                 self.str(&a.to_string());
@@ -221,6 +227,16 @@ impl Out {
             Value::Enum(e) => {
                 self.u8(27);
                 self.str(&e.label);
+            }
+            // typ złożony: tekst i wartości atrybutów (dla `java.sql.Struct`)
+            Value::Record(r) if let ty @ DataType::Composite(_) = r.data_type() => {
+                self.u8(28);
+                self.str(&enums.wire_type_name(ty).unwrap_or_default());
+                self.str(&v.to_string());
+                self.u32(r.values().len() as u32);
+                for v in r.values() {
+                    self.value_with(v, enums);
+                }
             }
             // typ dodany w rdzeniu później, a jeszcze nie tutaj – jako tekst
             other => {
@@ -304,6 +320,10 @@ impl Out {
                 self.str(&name);
             }
             DataType::Record => self.u8(29),
+            DataType::Composite(_) => {
+                self.u8(30);
+                self.str(&enums.wire_type_name(ty).unwrap_or_default());
+            }
             _ => self.u8(5),
         }
     }
@@ -616,7 +636,8 @@ fn elem_kind(t: DataType) -> u8 {
         DataType::Bit(_) => 24,
         DataType::VarBit(_) => 25,
         DataType::Jsonpath => 27,
-        DataType::Enum(_) => 28,
+        // elementy typu złożonego też idą jako tekst razem z nazwą typu
+        DataType::Enum(_) | DataType::Composite(_) => 28,
         DataType::Record => 29,
         _ => 5,
     }

@@ -147,7 +147,7 @@ impl Open {
             (Open::Text(s), t) => crate::sql::types::parse_text(&s, t.storage_type().general()),
             (Open::Array { type_name, dims, items }, target) => {
                 let elem = match target.element() {
-                    Some(DataType::Enum(id)) => DataType::Enum(id),
+                    Some(t @ (DataType::Enum(_) | DataType::Composite(_))) => t,
                     Some(DataType::Domain(id)) => DataType::Domain(id).storage_type(),
                     _ if type_name == "timestamptz" => DataType::Timestamptz(6),
                     _ => {
@@ -170,7 +170,15 @@ impl Open {
                                     search_path.iter().find_map(|s| m.values().find(|d| d.schema == *s && d.name == type_name))
                                 }
                             });
+                            let found_composite = dmap.as_deref().and_then(|m| {
+                                let named = |s: &str, n: &str| m.composites.values().find(|c| c.def.schema == s && c.def.name == n);
+                                match type_name.split_once('.') {
+                                    Some((schema, name)) => named(schema, name),
+                                    None => search_path.iter().find_map(|s| named(s, &type_name)),
+                                }
+                            });
                             match found_domain {
+                                None if let Some(c) = found_composite => DataType::Composite(c.def.id),
                                 Some(def) => DataType::Domain(def.id).storage_type(),
                                 None => return Err(sql_err("42704", format!("type \"{type_name}\" does not exist"))),
                             }

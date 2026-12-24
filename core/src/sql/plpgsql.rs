@@ -98,7 +98,7 @@ impl Kind {
 
     /// Zmienna, która może być rekordem (np. nazwa typu użytkownika przed rozwiązaniem w `layout()`).
     pub fn may_be_record(&self) -> bool {
-        self.is_record() || matches!(self, Kind::Type(TypeName::Custom { array: false, .. }))
+        self.is_record() || matches!(self, Kind::Type(TypeName::Custom { array: false, .. }) | Kind::Is(DataType::Composite(_)))
     }
 
     pub fn is_cursor(&self) -> bool {
@@ -421,7 +421,8 @@ struct Layout(Vec<SlotType>);
 #[derive(Clone)]
 enum SlotType {
     Is(DataType),
-    Row(Arc<Shape>),
+    /// Wiersz tabeli albo wartość typu złożonego (wtedy z jego numerem).
+    Row(Arc<Shape>, Option<u32>),
     /// Typ zna dopiero przypisana wartość.
     Free,
     Cursor,
@@ -462,10 +463,15 @@ impl Code {
             .iter()
             .map(|v| {
                 Ok(match &v.kind {
+                    Kind::Is(DataType::Composite(id)) => {
+                        let columns = record::fields_of(&super::composite::shape(*id));
+                        SlotType::Row(Arc::new(columns), Some(*id))
+                    }
                     Kind::Is(t) => SlotType::Is(*t),
                     Kind::Type(ty) => match ty {
                         TypeName::Builtin(t) => SlotType::Is(*t),
                         TypeName::Custom { name, array } => match session.resolve_type(name) {
+                            Ok(Some(catalog::UserType::Composite(c))) if !*array => SlotType::Row(Arc::new(c.columns()), Some(c.id)),
                             Ok(Some(ut)) => {
                                 if *array && let catalog::UserType::Domain(d) = &ut && d.root_type.is_array() {
                                     return Err(sql_err_at("0A000", "arrays of domains over array types are not supported", name.pos()));
@@ -480,7 +486,7 @@ impl Code {
                             Ok(None) | Err(_) => SlotType::Row(Arc::new(columns_of(session, name).map_err(|e| match e.sqlstate() {
                                 "42P01" => sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()),
                                 _ => e,
-                            })?)),
+                            })?), None),
                         },
                     },
                     Kind::Record | Kind::Computed => SlotType::Free,
@@ -488,7 +494,7 @@ impl Code {
                     Kind::Row(table, as_type) => SlotType::Row(Arc::new(columns_of(session, table).map_err(|e| match e.sqlstate() {
                         "42P01" if *as_type => sql_err_at("42704", format!("type \"{}\" does not exist", table.name.text), table.pos()),
                         _ => e,
-                    })?)),
+                    })?), None),
                     Kind::Column(table, column) => {
                         let found = columns_of(session, table)?.into_iter().find(|c| c.0 == column.text);
                         let msg = || format!("column \"{}\" of relation \"{}\" does not exist", column.text, table.name.text);
@@ -603,6 +609,11 @@ struct Frame<'a> {
 }
 
 impl Frame<'_> {
+    /// Pola zmiennej, która jest wierszem, razem z jej typem złożonym.
+    fn whole(&self, var: usize, shape: Option<&Arc<Shape>>) -> Arc<record::Shape> {
+        whole(&self.layout.0[var], shape)
+    }
+
     fn scalar(&self, var: usize) -> DataType {
         match (&self.slots[var], &self.layout.0[var]) {
             (Slot::Computed(t, _), _) => t.unwrap_or(DataType::Text),
@@ -623,8 +634,10 @@ impl Visible<'_> {
             }
             (Slot::Row(shape, _), None) => {
                 self.shapes.borrow_mut().push((p.var, shape.clone()));
-                fields = Some(row_fields(shape.as_ref()));
-                (Ref(p.var, None), DataType::Record)
+                let whole = self.run.whole(p.var, shape.as_ref());
+                let ty = whole.data_type();
+                fields = Some(Derivation::Fields(whole));
+                (Ref(p.var, None), ty)
             }
             (Slot::Computed(t, _), _) => {
                 self.computed.borrow_mut().push((p.var, *t));
@@ -654,14 +667,18 @@ fn field<'s>(name: &str, shape: Option<&'s Arc<Shape>>, field: &str) -> Result<(
 }
 
 /// Pola rekordu jako całej wartości.
-fn row_fields(shape: Option<&Arc<Shape>>) -> Derivation {
-    Derivation::Fields(shape.map_or_else(record::Shape::unknown, |s| record::Shape::of(s)))
+fn whole(ty: &SlotType, shape: Option<&Arc<Shape>>) -> Arc<record::Shape> {
+    match (ty, shape) {
+        (SlotType::Row(_, Some(id)), _) => super::composite::shape(*id),
+        (_, Some(s)) => record::Shape::of(s),
+        (_, None) => record::Shape::unknown(),
+    }
 }
 
 /// Rekord jako jedna wartość; bez przypisanego wiersza (`OLD` w INSERT) to NULL.
-fn row_value(shape: Option<&Arc<Shape>>, values: &[Value]) -> Result<Value> {
+fn row_value(ty: &SlotType, shape: Option<&Arc<Shape>>, values: &[Value]) -> Result<Value> {
     match shape {
-        Some(s) if values.len() == s.len() => record::from_row(&record::Shape::of(s), values.to_vec()),
+        Some(s) if values.len() == s.len() => record::from_row(&whole(ty, shape), values.to_vec()),
         _ => Ok(Value::Null),
     }
 }
@@ -671,8 +688,7 @@ fn composite(v: Value, message: &str) -> Result<Option<(Arc<Shape>, Vec<Value>)>
     match v {
         Value::Null => Ok(None),
         Value::Record(r) => {
-            let shape = r.shape().fields.iter().map(|f| (f.name.clone(), f.ty)).collect();
-            Ok(Some((Arc::new(shape), r.into_values())))
+            Ok(Some((Arc::new(record::fields_of(r.shape())), r.into_values())))
         }
         _ => Err(sql_err("42804", message)),
     }
@@ -710,7 +726,9 @@ impl LivePlNames<'_> {
                 (values.get(i).cloned().unwrap_or(Value::Null), shape[i].1)
             }
             (Slot::Row(shape, values), None) => {
-                return Ok((Bound::Const(row_value(shape.as_ref(), values)?), Ty::Is(DataType::Record), row_fields(shape.as_ref())));
+                let whole = self.run.whole(p.var, shape.as_ref());
+                let value = row_value(&self.run.layout.0[p.var], shape.as_ref(), values)?;
+                return Ok((Bound::Const(value), Ty::Is(whole.data_type()), Derivation::Fields(whole)));
             }
             (Slot::Computed(None, _), _) => return Ok((Bound::Const(Value::Null), Ty::Unknown, Derivation::Default)),
             (Slot::Computed(Some(t), v), _) => (v.clone(), *t),
@@ -969,6 +987,12 @@ impl<'a> Run<'a> {
     fn new(host: &'a Host<'a>, source: &'a mut dyn PageRead, settings: &Settings, code: &'a Code, mut slots: Vec<Slot>, now: i64, base: usize, owner: Box<str>) -> Result<Run<'a>> {
         let version = source.header().schema_version;
         let layout = layout(host, source, code, version, settings.search_path())?;
+        for (slot, ty) in slots.iter_mut().zip(&layout.0) {
+            if let (Slot::Value(v), SlotType::Row(shape, _)) = (&mut *slot, ty) {
+                let values = if let Value::Record(r) = std::mem::replace(v, Value::Null) { r.into_values() } else { Vec::new() };
+                *slot = Slot::Row(Some(shape.clone()), values);
+            }
+        }
         slots.extend(layout.0[slots.len()..].iter().map(default_slot));
         let private = host.private || source.has_private_schema();
         Ok(Run {
@@ -1006,7 +1030,7 @@ impl Run<'_> {
         Ok(match (&self.slots[r.0], r.1) {
             (Slot::Value(v) | Slot::Computed(_, v), _) => v.clone(),
             (Slot::Row(_, values), Some(i)) => values.get(i).cloned().unwrap_or(Value::Null),
-            (Slot::Row(shape, values), None) => row_value(shape.as_ref(), values)?,
+            (Slot::Row(shape, values), None) => row_value(&self.layout.0[r.0], shape.as_ref(), values)?,
             (Slot::Cursor(_), _) => Value::Null,
         })
     }
@@ -1044,6 +1068,10 @@ impl Run<'_> {
     /// Wartość wyrażenia do zmiennej, która jest rekordem.
     #[inline(never)]
     fn set_record(&mut self, var: usize, v: Value) -> Result<()> {
+        let v = match self.layout.0[var] {
+            SlotType::Row(_, Some(id)) if !matches!(v, Value::Record(_)) => convert(v, DataType::Composite(id))?,
+            _ => v,
+        };
         if !matches!(v, Value::Null | Value::Record(_)) {
             return Err(sql_err("0A000", "input of anonymous composite types is not implemented"));
         }
@@ -1055,7 +1083,7 @@ impl Run<'_> {
 
     /// Wiersz do rekordu; `None` albo rekord bez wartości = NULL (pola czytają się wtedy jako NULL).
     fn set_row(&mut self, var: usize, shape: &Arc<Shape>, row: Option<Vec<Value>>) -> Result<()> {
-        let own = if let SlotType::Row(own) = &self.layout.0[var] { Some(own.clone()) } else { None };
+        let own = if let SlotType::Row(own, _) = &self.layout.0[var] { Some(own.clone()) } else { None };
         let Some(mut row) = row.filter(|r| !r.is_empty() || shape.is_empty()) else {
             self.slots[var] = Slot::Row(Some(own.unwrap_or_else(|| shape.clone())), Vec::new());
             return Ok(());
@@ -1436,7 +1464,7 @@ impl Run<'_> {
     #[inline(never)]
     fn declare(&mut self, var: usize, default: Option<&Snippet>) -> Result<()> {
         self.slots[var] = match &self.layout.0[var] {
-            SlotType::Row(shape) => Slot::Row(Some(shape.clone()), Vec::new()),
+            SlotType::Row(shape, _) => Slot::Row(Some(shape.clone()), Vec::new()),
             SlotType::Free => Slot::Row(None, Vec::new()),
             SlotType::Is(_) => Slot::Value(Value::Null),
             SlotType::Cursor => Slot::Cursor(CursorVar::Null),
@@ -1480,7 +1508,8 @@ impl Run<'_> {
             if s.expression() == Some(&Expr::Null) {
                 return self.declare(p.var, None);
             }
-            let (v, _) = self.eval(s, None)?;
+            let want = if let SlotType::Row(_, Some(id)) = self.layout.0[p.var] { Some(DataType::Composite(id)) } else { None };
+            let (v, _) = self.eval(s, want)?;
             return self.set_record(p.var, v);
         }
         let want = self.type_of(p)?;

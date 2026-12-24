@@ -33,7 +33,10 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     /** Kod {@code java.sql.Types} dla kolumny z nazwą typu {@code udt} i rodzajem {@code dataType} (zgodny z {@link JadeiteResultSetMetaData}). */
     private static String jdbcType(String udt, String dataType) {
-        return "CASE WHEN " + dataType + " = 'ARRAY' THEN 2003"
+        // typ złożony (podzapytanie nie zależy od wiersza, więc jest liczone raz)
+        String struct = "(" + udt.replace("udt_name", "udt_schema") + ", " + udt + ") IN (SELECT user_defined_type_schema, user_defined_type_name"
+                + " FROM information_schema.user_defined_types WHERE user_defined_type_category = 'STRUCTURED')";
+        return "CASE WHEN " + dataType + " = 'ARRAY' THEN 2003 WHEN " + dataType + " = 'USER-DEFINED' AND " + struct + " THEN 2002"
                 + " WHEN " + udt + " = 'bool' THEN 16 WHEN " + udt + " = 'int2' THEN 5 WHEN " + udt + " = 'int4' THEN 4"
                 + " WHEN " + udt + " = 'int8' THEN -5 WHEN " + udt + " = 'float8' THEN 8 WHEN " + udt + " = 'float4' THEN 7"
                 + " WHEN " + udt + " IN ('text', 'varchar') THEN 12 WHEN " + udt + " = 'bpchar' THEN 1"
@@ -575,44 +578,38 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public ResultSet getUDTs(String catalog, String schemaPattern, String typeNamePattern, int[] types) throws SQLException {
-        boolean wantOther = types == null;
-        boolean wantDistinct = types == null;
-        if (types != null) {
-            for (int t : types) {
-                if (t == java.sql.Types.OTHER) {
-                    wantOther = true;
-                } else if (t == java.sql.Types.DISTINCT) {
-                    wantDistinct = true;
-                }
+        String[] empty = {"TYPE_CAT", "TYPE_SCHEM", "TYPE_NAME", "CLASS_NAME", "DATA_TYPE", "REMARKS", "BASE_TYPE"};
+        List<String> parts = new ArrayList<>();
+        for (int t : types == null ? new int[] {java.sql.Types.OTHER, java.sql.Types.STRUCT, java.sql.Types.DISTINCT} : types) {
+            String part = switch (t) {
+                case java.sql.Types.OTHER -> userTypes(t, "ENUM");
+                case java.sql.Types.STRUCT -> userTypes(t, "STRUCTURED");
+                case java.sql.Types.DISTINCT -> "SELECT NULL::text AS \"TYPE_CAT\", domain_schema AS \"TYPE_SCHEM\","
+                        + " domain_name AS \"TYPE_NAME\", ''::text AS \"CLASS_NAME\","
+                        + " " + t + "::integer AS \"DATA_TYPE\", k.comment AS \"REMARKS\","
+                        + " (" + jdbcType("udt_name", "data_type") + ")::smallint AS \"BASE_TYPE\""
+                        + " FROM information_schema.domains" + comments("TYPE", "domain_schema", "domain_name", null) + " WHERE true";
+                default -> null;
+            };
+            if (part != null && !parts.contains(part)) {
+                parts.add(part);
             }
         }
-        if (!wantOther && !wantDistinct) {
-            return empty("TYPE_CAT", "TYPE_SCHEM", "TYPE_NAME", "CLASS_NAME", "DATA_TYPE", "REMARKS", "BASE_TYPE");
+        if (parts.isEmpty() || !catalogMatches(catalog)) {
+            return empty(empty);
         }
-        if (!catalogMatches(catalog)) {
-            return empty("TYPE_CAT", "TYPE_SCHEM", "TYPE_NAME", "CLASS_NAME", "DATA_TYPE", "REMARKS", "BASE_TYPE");
-        }
-        String enumSql = "SELECT NULL::text AS \"TYPE_CAT\", user_defined_type_schema AS \"TYPE_SCHEM\","
-                + " user_defined_type_name AS \"TYPE_NAME\", ''::text AS \"CLASS_NAME\","
-                + " " + java.sql.Types.OTHER + "::integer AS \"DATA_TYPE\", k.comment AS \"REMARKS\","
-                + " NULL::smallint AS \"BASE_TYPE\""
-                + " FROM information_schema.user_defined_types"
-                + comments("TYPE", "user_defined_type_schema", "user_defined_type_name", null) + " WHERE user_defined_type_category = 'ENUM'";
-        String domainSql = "SELECT NULL::text AS \"TYPE_CAT\", domain_schema AS \"TYPE_SCHEM\","
-                + " domain_name AS \"TYPE_NAME\", ''::text AS \"CLASS_NAME\","
-                + " " + java.sql.Types.DISTINCT + "::integer AS \"DATA_TYPE\", k.comment AS \"REMARKS\","
-                + " (" + jdbcType("udt_name", "data_type") + ")::smallint AS \"BASE_TYPE\""
-                + " FROM information_schema.domains" + comments("TYPE", "domain_schema", "domain_name", null) + " WHERE true";
-        String base;
-        if (wantOther && wantDistinct) {
-            base = "SELECT * FROM (" + enumSql + " UNION ALL " + domainSql + ") u WHERE true";
-        } else if (wantOther) {
-            base = "SELECT * FROM (" + enumSql + ") u WHERE true";
-        } else {
-            base = "SELECT * FROM (" + domainSql + ") u WHERE true";
-        }
+        String base = "SELECT * FROM (" + String.join(" UNION ALL ", parts) + ") u WHERE true";
         Query q = new Query(base);
         return q.like("\"TYPE_SCHEM\"", schemaPattern).like("\"TYPE_NAME\"", typeNamePattern).run("5, 2, 3");
+    }
+
+    private static String userTypes(int code, String category) {
+        return "SELECT NULL::text AS \"TYPE_CAT\", user_defined_type_schema AS \"TYPE_SCHEM\","
+                + " user_defined_type_name AS \"TYPE_NAME\", ''::text AS \"CLASS_NAME\","
+                + " " + code + "::integer AS \"DATA_TYPE\", k.comment AS \"REMARKS\", NULL::smallint AS \"BASE_TYPE\""
+                + " FROM information_schema.user_defined_types"
+                + comments("TYPE", "user_defined_type_schema", "user_defined_type_name", null)
+                + " WHERE user_defined_type_category = '" + category + "'";
     }
 
     @Override
@@ -628,10 +625,21 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
     @Override
     public ResultSet getAttributes(String catalog, String schemaPattern, String typeNamePattern, String attributeNamePattern)
             throws SQLException {
-        return empty("TYPE_CAT", "TYPE_SCHEM", "TYPE_NAME", "ATTR_NAME", "DATA_TYPE", "ATTR_TYPE_NAME", "ATTR_SIZE",
-                "DECIMAL_DIGITS", "NUM_PREC_RADIX", "NULLABLE", "REMARKS", "ATTR_DEF", "SQL_DATA_TYPE", "SQL_DATETIME_SUB",
-                "CHAR_OCTET_LENGTH", "ORDINAL_POSITION", "IS_NULLABLE", "SCOPE_CATALOG", "SCOPE_SCHEMA", "SCOPE_TABLE",
-                "SOURCE_DATA_TYPE");
+        String type = "a.attribute_udt_name";
+        Query q = new Query("SELECT NULL::text AS \"TYPE_CAT\", a.udt_schema AS \"TYPE_SCHEM\", a.udt_name AS \"TYPE_NAME\","
+                + " a.attribute_name AS \"ATTR_NAME\", " + jdbcType(type, "a.data_type") + " AS \"DATA_TYPE\", " + type + " AS \"ATTR_TYPE_NAME\","
+                + " " + columnSize(type, "a.character_maximum_length", "a.numeric_precision") + " AS \"ATTR_SIZE\","
+                + " " + decimalDigits(type, "a.numeric_scale", "a.datetime_precision") + " AS \"DECIMAL_DIGITS\","
+                + " " + radix(type) + " AS \"NUM_PREC_RADIX\", " + attributeNullable + " AS \"NULLABLE\", k.comment AS \"REMARKS\","
+                + " NULL::text AS \"ATTR_DEF\", NULL::integer AS \"SQL_DATA_TYPE\", NULL::integer AS \"SQL_DATETIME_SUB\","
+                + " a.character_octet_length AS \"CHAR_OCTET_LENGTH\", a.ordinal_position AS \"ORDINAL_POSITION\", 'YES'::text AS \"IS_NULLABLE\","
+                + " NULL::text AS \"SCOPE_CATALOG\", NULL::text AS \"SCOPE_SCHEMA\", NULL::text AS \"SCOPE_TABLE\", NULL::smallint AS \"SOURCE_DATA_TYPE\""
+                + " FROM information_schema.attributes a" + comments("ATTRIBUTE", "a.udt_schema", "a.udt_name", "a.attribute_name") + " WHERE true");
+        if (!catalogMatches(catalog)) {
+            q.and("false");
+        }
+        return q.like("a.udt_schema", schemaPattern).like("a.udt_name", typeNamePattern).like("a.attribute_name", attributeNamePattern)
+                .run("2, 3, 16");
     }
 
     @Override

@@ -226,6 +226,20 @@ pub struct Vars {
     pub list: Vec<(String, DataType)>,
 }
 
+impl Vars {
+    /// `argument.pole`, gdy argument ma typ złożony.
+    fn field(&self, arg: &str, field: &str, names: &dyn Names) -> Result<Option<Typed>> {
+        let Some(i) = self.list.iter().position(|(n, ty)| n == arg && matches!(ty.storage_type(), DataType::Composite(_))) else { return Ok(None) };
+        let DataType::Composite(id) = self.list[i].1.storage_type() else { return Ok(None) };
+        let shape = super::composite::shape(id);
+        let Some(index) = shape.fields.iter().position(|f| f.name == field) else {
+            super::composite::missing_field(&shape, field);
+            return Ok(None);
+        };
+        Ok(Some(record::field_at(names.param(i)?.0, &shape, index)))
+    }
+}
+
 impl Names for Vars {
     fn param(&self, i: usize) -> Result<Typed> {
         let (_, ty) = self.list.get(i).ok_or_else(|| sql_err("42P02", format!("there is no parameter ${}", i + 1)))?;
@@ -233,8 +247,8 @@ impl Names for Vars {
     }
 
     fn find(&self, table: Option<&Name>, name: &Name) -> Result<Option<Typed>> {
-        if table.is_some_and(|t| t.text != self.owner) {
-            return Ok(None);
+        if let Some(t) = table.filter(|t| t.text != self.owner) {
+            return self.field(&t.text, &name.text, self);
         }
         self.list.iter().position(|(n, _)| !n.is_empty() && *n == name.text).map(|i| self.param(i)).transpose()
     }
@@ -258,8 +272,8 @@ impl Names for LiveVars<'_> {
     }
 
     fn find(&self, table: Option<&Name>, name: &Name) -> Result<Option<Typed>> {
-        if table.is_some_and(|t| t.text != self.vars.owner) {
-            return Ok(None);
+        if let Some(t) = table.filter(|t| t.text != self.vars.owner) {
+            return self.vars.field(&t.text, &name.text, self);
         }
         self.vars.list.iter().position(|(n, _)| !n.is_empty() && *n == name.text).map(|i| self.param(i)).transpose()
     }
@@ -276,6 +290,20 @@ impl std::fmt::Debug for Function {
 }
 
 impl Function {
+    /// Kolumny wyniku z tabeli albo typu złożonego (`id`).
+    pub fn set_row(&mut self, columns: Vec<(String, DataType)>, id: Option<u32>) {
+        self.outs = Arc::new(columns);
+        self.returns = id.map_or(DataType::Record, DataType::Composite);
+    }
+
+    /// Wiersz, który funkcja zwraca jako jedną wartość.
+    pub fn row_shape(&self) -> Arc<Shape> {
+        match self.returns {
+            DataType::Composite(id) => super::composite::shape(id),
+            _ => Shape::of(&self.outs),
+        }
+    }
+
     /// Parsuje treść.
     pub fn new(head: Header, volatility: Volatility, strict: bool, language: Language, body: String) -> Result<Function> {
         let return_type = head.returns;
@@ -548,7 +576,7 @@ fn implicit(from: DataType, to: DataType) -> bool {
         || up(&vector)
         || (from.is_string() && to.is_string())
         || (from.is_bits() && to.is_bits())
-        || matches!((from, to), (DataType::Time(_), DataType::Interval(..)))
+        || matches!((from, to), (DataType::Time(_), DataType::Interval(..)) | (DataType::Record, DataType::Composite(_)))
         || matches!((from.element(), to.element()), (Some(a), Some(b)) if implicit(a, b))
 }
 
@@ -765,7 +793,11 @@ impl Chosen {
     pub fn bind(self, b: &Binder, args: Vec<Typed>) -> Result<(Arc<Function>, Vec<Bound>)> {
         let convert = |a: Typed, to: DataType| -> Result<Bound> {
             let storage = to.storage_type();
-            let (e, ty, _) = coerce(a, storage)?;
+            let mut a = coerce(a, storage)?;
+            if let DataType::Composite(id) = storage {
+                a = super::composite::bind_cast(a, id, false)?;
+            }
+            let (e, ty, _) = a;
             if to.has_domain() {
                 return b.wrap_domain(e, to, false);
             }
@@ -814,8 +846,8 @@ pub fn bind_procedure(b: &Binder, name: &ObjectName, args: &[Expr], variadic: bo
 /// Wywołanie `func`, która zwraca jedną wartość.
 pub fn value(func: Arc<Function>, args: Vec<Bound>) -> Typed {
     if func.return_type == ReturnType::Record {
-        let fields = Derivation::Fields(Shape::of(&func.outs));
-        return (Bound::User(Box::new(UserCall { func, args })), Ty::Is(DataType::Record), fields);
+        let shape = func.row_shape();
+        return (Bound::User(Box::new(UserCall { func, args })), Ty::Is(shape.data_type()), Derivation::Fields(shape));
     }
     let returns = Ty::Is(func.returns);
     typed(Bound::User(Box::new(UserCall { func, args })), returns)
@@ -831,7 +863,7 @@ pub fn eval_call(c: &UserCall, row: &[Value], cx: super::expr::Subqueries) -> Re
     }
     if c.func.return_type == ReturnType::Record {
         let row = runner.call_rows(&c.func, args)?.into_iter().next();
-        return row.map_or(Ok(Value::Null), |row| record::from_row(&Shape::of(&c.func.outs), row));
+        return row.map_or(Ok(Value::Null), |row| record::from_row(&c.func.row_shape(), row));
     }
     runner.call(&c.func, args)
 }
@@ -1486,7 +1518,7 @@ fn convert_row(f: &Function, mut row: Vec<Value>) -> Result<Vec<Value>> {
 
 /// Czy kolumny ostatniego zapytania pasują do wyniku funkcji?
 fn check_result(f: &Function, columns: &[super::exec::ColumnInfo]) -> Result<()> {
-    if f.outs.is_empty() || f.return_type == ReturnType::Record && matches!(columns, [c] if c.data_type == DataType::Record) {
+    if f.outs.is_empty() || f.return_type == ReturnType::Record && matches!(columns, [c] if c.data_type.is_row()) {
         return Ok(());
     }
     let wrong = columns.iter().zip(f.outs.iter()).position(|(c, o)| !can_cast(c.data_type, o.1, false));
@@ -1554,11 +1586,14 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         Some(AstReturnType::Value(TypeName::Builtin(d))) => Some(ReturnType::Value(*d)),
         Some(AstReturnType::Value(TypeName::Custom { name: tname, array })) => {
             if let Some(ut) = env.shared.objects.resolve_type(&mut *w, env.private, env.search_path(), tname)? {
+                if let (catalog::UserType::Composite(_), false) = (&ut, *array) {
+                    resolved_row_of = Some(tname.clone());
+                }
                 if *array && let catalog::UserType::Domain(d) = &ut && d.root_type.is_array() {
                     return Err(sql_err_at("0A000", "arrays of domains over array types are not supported", tname.pos()));
                 }
                 let d = ut.data_type();
-                Some(ReturnType::Value(if *array { d.array_of() } else { d }))
+                Some(if resolved_row_of.is_some() { ReturnType::Record } else { ReturnType::Value(if *array { d.array_of() } else { d }) })
             } else {
                 let is_rel = env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), tname)?.is_some()
                     || env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), tname)?.is_some();
@@ -1576,10 +1611,12 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     };
     let row_of = match &resolved_row_of {
         Some(relation) => {
-            if let Some(t) = env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), relation)? {
-                Some(((t.schema.clone(), t.name.clone()), t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect::<Vec<_>>()))
+            if let Some(catalog::UserType::Composite(c)) = env.shared.objects.resolve_type(&mut *w, env.private, env.search_path(), relation)? {
+                Some(((c.schema.clone(), c.name.clone()), c.columns(), Some(c.id)))
+            } else if let Some(t) = env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), relation)? {
+                Some(((t.schema.clone(), t.name.clone()), t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect::<Vec<_>>(), None))
             } else if let Some(v) = env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), relation)? {
-                Some(((v.schema.clone(), v.name.clone()), v.columns.iter().map(|c| (c.name.clone(), c.data_type)).collect::<Vec<_>>()))
+                Some(((v.schema.clone(), v.name.clone()), v.columns.iter().map(|c| (c.name.clone(), c.data_type)).collect::<Vec<_>>(), None))
             } else {
                 return Err(sql_err_at("42704", format!("type \"{}\" does not exist", relation.name.text), relation.pos()));
             }
@@ -1587,12 +1624,12 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         None => None,
     };
     let (row_of_key, row_shape) = match row_of {
-        Some((k, s)) => (Some(k), Some(s)),
+        Some((k, s, id)) => (Some(k), Some((s, id))),
         None => (None, None),
     };
     let mut new = Function::new(header(c, &arg_types, resolved_returns, schema.clone(), row_of_key)?, c.volatility, c.strict, c.language, c.body.clone()).map_err(without_position)?;
-    if let Some(shape) = row_shape {
-        new.outs = Arc::new(shape);
+    if let Some((shape, id)) = row_shape {
+        new.set_row(shape, id);
     }
     for p in &mut new.params {
         if let Some((_, text)) = &p.default
@@ -1946,7 +1983,7 @@ impl Dependent {
 fn calls_function(e: &Bound, signature: &str) -> bool {
     e.any(&|e| {
         matches!(e, Bound::User(c) if c.func.qualified_signature() == signature)
-            || matches!(e, Bound::DomainCheck(d) if d.elem_levels.iter().chain(&d.levels).any(|l| l.checks.iter().any(|(_, b)| calls_function(b, signature))))
+            || matches!(e, Bound::DomainCheck(d) if d.checks.any(&|b| calls_function(b, signature)))
             || e.any_check(&|b| calls_function(b, signature))
     })
 }
@@ -2017,7 +2054,7 @@ pub(super) fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Ve
         let uses = |ix: &&catalog::Index| ix.exprs().any(|e| calls_function(&e.bound, &signature));
         out.extend(t.indexes.iter().filter(uses).map(|ix| Dependent::Index { schema: schema.clone(), table: table.clone(), name: ix.name.clone() }));
     }
-    let (_, all_domains) = catalog::load_all_types(&mut *w)?;
+    let all_domains = catalog::load_all_types(&mut *w)?.domains;
     for d in &all_domains {
         let path = [d.schema.clone(), "public".into()];
         let session = Session::new(&mut *w, &env.shared.objects, true, true).with_search_path(&path);
@@ -2170,7 +2207,7 @@ fn rebuild_indexes(w: &mut WriteView, env: Env, schema: &str, name: &str) -> Res
 fn calls_any(e: &Bound, names: &HashSet<String>) -> bool {
     e.any(&|e| match e {
         Bound::User(c) => names.contains(c.func.name()),
-        Bound::DomainCheck(d) => d.elem_levels.iter().chain(&d.levels).any(|l| l.checks.iter().any(|(_, b)| calls_any(b, names))),
+        Bound::DomainCheck(d) => d.checks.any(&|b| calls_any(b, names)),
         e => e.any_check(&|c| calls_any(c, names)),
     })
 }
@@ -2211,27 +2248,8 @@ pub fn is_used(e: &Bound) -> bool {
 
 /// Sprawdza opisy funkcji w katalogu (dla `check_integrity`); typy `ENUM` i `DOMAIN` muszą istnieć.
 pub fn check(p: &mut dyn PageRead) -> Result<()> {
-    let (enums, domains) = catalog::load_all_types(p)?;
-    let check_ty = |t: DataType, who: &str| -> Result<()> {
-        match t {
-            DataType::Enum(id) if !enums.iter().any(|e| e.id == id) => {
-                return Err(sql_err("XX000", format!("function {who} references missing enum type id {id}")));
-            }
-            DataType::Domain(id) if !domains.iter().any(|d| d.id == id) => {
-                return Err(sql_err("XX000", format!("function {who} references missing domain id {id}")));
-            }
-            _ => match t.element() {
-                Some(DataType::Enum(id)) if !enums.iter().any(|e| e.id == id) => {
-                    return Err(sql_err("XX000", format!("function {who} references missing enum type id {id}")));
-                }
-                Some(DataType::Domain(id)) if !domains.iter().any(|d| d.id == id) => {
-                    return Err(sql_err("XX000", format!("function {who} references missing domain id {id}")));
-                }
-                _ => {}
-            },
-        }
-        Ok(())
-    };
+    let types = catalog::load_all_types(p)?;
+    let check_ty = |t: DataType, who: &str| types.check_reference(t, &|what| format!("function {who} references {what}"));
     for f in catalog::load_all_functions(p)? {
         let who = f.qualified_signature();
         for p in &f.params {

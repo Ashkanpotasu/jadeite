@@ -96,7 +96,7 @@ impl RowType {
                     continue;
                 }
                 (None, None) => Value::Null,
-                (Some(v), _) => populate(v, t.ty, &f.name)?,
+                (Some(v), base) => populate(v, t.ty, &f.name, base.and_then(|b| b.get(i)))?,
             };
             out.push(t.finish(v, cx)?);
         }
@@ -105,7 +105,7 @@ impl RowType {
 }
 
 /// Wiersz zapisany tekstem, jak `record_in`: `(1,"a b",)`. Puste miejsce to NULL.
-fn parse_record(s: &str, n: usize) -> Result<Vec<Value>> {
+pub fn parse_record(s: &str, n: usize) -> Result<Vec<Value>> {
     let bad = |why: &str| sql_err("22P02", format!("malformed record literal: \"{s}\"")).with_detail(why);
     let mut rest = s.trim_start_matches(super::array::is_space).strip_prefix('(').ok_or_else(|| bad("Missing left parenthesis."))?.chars().peekable();
     let mut out = Vec::with_capacity(n);
@@ -203,7 +203,7 @@ impl<'a> Src<'a> {
 }
 
 /// Jak `populate_record_field` w PostgreSQL: napis JSON wchodzi bez cudzysłowów, reszta jako tekst JSON, a tablica element po elemencie.
-fn populate(v: Src, ty: DataType, key: &str) -> Result<Value> {
+fn populate(v: Src, ty: DataType, key: &str, base: Option<&Value>) -> Result<Value> {
     if v.is_null() {
         return Ok(Value::Null);
     }
@@ -215,8 +215,23 @@ fn populate(v: Src, ty: DataType, key: &str) -> Result<Value> {
         },
         (_, Some(s)) => cast(Value::Text(s.to_string()), ty, false),
         (DataType::Array(a), None) => populate_array(v, a.element(), key),
+        (DataType::Composite(id), None) => populate_composite(v, &super::composite::shape(id), base),
         _ => cast(Value::Text(v.text()), ty, false),
     }
+}
+
+/// Atrybuty, których nie ma w dokumencie, bierze z `base`, jak w PostgreSQL.
+fn populate_composite(v: Src, shape: &Arc<Shape>, base: Option<&Value>) -> Result<Value> {
+    if !v.is_object() {
+        return Err(not_object(v));
+    }
+    let base = |i: usize| if let Some(Value::Record(r)) = base { r.values().get(i) } else { None };
+    let fields = shape.fields.iter().enumerate().map(|(i, f)| match v.field(&f.name) {
+        Some(x) => populate(x, f.ty.storage_type(), &f.name, base(i)),
+        None => Ok(base(i).cloned().unwrap_or(Value::Null)),
+    });
+    let values = fields.collect::<Result<_>>()?;
+    Ok(Value::Record(Box::new(Record::new(shape.clone(), values)?)))
 }
 
 fn populate_array(v: Src, elem: DataType, key: &str) -> Result<Value> {
@@ -234,7 +249,7 @@ fn populate_array(v: Src, elem: DataType, key: &str) -> Result<Value> {
     fn walk(v: Src, dims: &[Dimension], elem: DataType, key: &str, out: &mut Vec<Value>) -> Result<()> {
         interrupt::check()?;
         let Some((d, rest)) = dims.split_first() else {
-            out.push(populate(v, elem, key)?);
+            out.push(populate(v, elem, key, None)?);
             return Ok(());
         };
         let wrong = || sql_err("22P02", "malformed JSON array").with_detail("Multidimensional arrays must have sub-arrays with matching dimensions.");
@@ -988,7 +1003,7 @@ impl Binder<'_> {
             }
             JsonSyntax::Object { absent, unique } => {
                 for a in args.iter().step_by(2) {
-                    if matches!(a.1, Ty::Is(t) if matches!(t, DataType::Json | DataType::Jsonb | DataType::Record) || t.is_array()) {
+                    if matches!(a.1, Ty::Is(t) if matches!(t, DataType::Json | DataType::Jsonb) || t.is_row() || t.is_array()) {
                         return Err(sql_err("22023", "key value must be scalar, not array, composite, or json"));
                     }
                 }
@@ -1141,7 +1156,7 @@ impl Binder<'_> {
         };
         let Some((base, ty, d)) = args.pop() else { return Ok(([Bound::Const(Value::Null), doc], None)) };
         match (ty, d) {
-            (Ty::Is(DataType::Record), Derivation::Fields(s)) => Ok(([base, doc], s.known.then_some(s))),
+            (Ty::Is(t), Derivation::Fields(s)) if t.is_row() => Ok(([base, doc], s.known.then_some(s))),
             (Ty::Unknown, _) => Err(sql_err("42804", "could not determine polymorphic type because input has type unknown")),
             _ => Err(sql_err("42804", format!("first argument of {name} must be a row type"))),
         }
@@ -1154,8 +1169,9 @@ impl Binder<'_> {
         let (args, shape) = self.record_args(name, args)?;
         let shape = shape.ok_or_else(|| self.no_shape(name))?;
         let op = Op::Record { row: RowType::new(self, shape.clone())?, valid };
-        let e = Bound::SqlJson(Box::new(SqlJson::new(op, args.into(), Target::plain(DataType::Record))));
-        Ok(if valid { (e, Ty::Is(DataType::Boolean), Derivation::None) } else { (e, Ty::Is(DataType::Record), Derivation::Fields(shape)) })
+        let ty = shape.data_type();
+        let e = Bound::SqlJson(Box::new(SqlJson::new(op, args.into(), Target::plain(ty))));
+        Ok(if valid { (e, Ty::Is(DataType::Boolean), Derivation::None) } else { (e, Ty::Is(ty), Derivation::Fields(shape)) })
     }
 
     fn no_shape(&self, name: &str) -> Error {

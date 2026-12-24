@@ -12,14 +12,14 @@ use std::sync::Arc;
 use super::array::{element_text, is_space};
 use super::ast::{Expr, Name};
 use super::collation::{Collation, Derivation};
-use super::expr::{Binder, Bound, ScopeTable, Subqueries, TableRow, Ty, Typed, eval};
+use super::expr::{Binder, Bound, ScopeTable, Subqueries, TableRow, Ty, Typed, eval, output_with_derivation};
 use super::sqljson::RowType;
 use super::types::{DataType, Value};
 use crate::error::{Result, sql_err, sql_err_at};
 
 /// Najwięcej wierszy (i tablic z wierszami) jeden w drugim. Każdy poziom podwaja cudzysłowy w tekście wartości, więc 24 to już 16 MB,
 /// a przy 40 tekst nie zmieściłby się w pamięci żadnego komputera.
-const MAX_DEPTH: u32 = 24;
+pub(super) const MAX_DEPTH: u32 = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
@@ -28,26 +28,50 @@ pub struct Field {
     pub deriv: Derivation,
 }
 
+impl Field {
+    /// Sortowanie pola, o ile jest inne niż domyślne.
+    pub fn collation(&self) -> Option<Collation> {
+        match &self.deriv {
+            Derivation::Explicit(n) | Derivation::Implicit(n) if !n.collation.is_default() => Some(n.collation.clone()),
+            _ => None,
+        }
+    }
+}
+
 /// Pola wiersza.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shape {
     pub fields: Vec<Field>,
     /// `false` = wiersze o różnych polach (UNION, CASE): znają je dopiero wartości.
     pub known: bool,
+    /// Typ złożony użytkownika; `None` = zwykły `record`.
+    pub kind: Option<Kind>,
+}
+
+/// Który to typ złożony i jakie numery mają w pliku jego atrybuty (po kolei jak [`Shape::fields`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kind {
+    pub id: u32,
+    pub numbers: Vec<u32>,
 }
 
 impl Shape {
     pub fn new(fields: Vec<Field>) -> Arc<Shape> {
-        Arc::new(Shape { fields, known: true })
+        Arc::new(Shape { fields, known: true, kind: None })
     }
 
     pub fn unknown() -> Arc<Shape> {
-        Arc::new(Shape { fields: Vec::new(), known: false })
+        Arc::new(Shape { fields: Vec::new(), known: false, kind: None })
     }
 
     /// Z listy (nazwa, typ), np. kolumn wyniku funkcji.
     pub fn of(fields: &[(String, DataType)]) -> Arc<Shape> {
         Shape::new(fields.iter().map(|(n, t)| Field { name: n.clone(), ty: *t, deriv: Derivation::for_ty(Ty::Is(*t)) }).collect())
+    }
+
+    /// `record` albo typ złożony użytkownika.
+    pub fn data_type(&self) -> DataType {
+        self.kind.as_ref().map_or(DataType::Record, |k| DataType::Composite(k.id))
     }
 
     /// Czy każde pole da się porównać? (`json` nie ma nawet równości).
@@ -96,7 +120,7 @@ pub struct Record {
 fn depth(v: &Value) -> u32 {
     match v {
         Value::Record(r) => r.depth,
-        Value::Array(a) if a.element_type() == DataType::Record => 1 + a.elements().iter().map(depth).max().unwrap_or(0),
+        Value::Array(a) if a.element_type().is_row() => 1 + a.elements().iter().map(depth).max().unwrap_or(0),
         _ => 0,
     }
 }
@@ -121,6 +145,10 @@ impl Record {
 
     pub(crate) fn shape(&self) -> &Arc<Shape> {
         &self.shape
+    }
+
+    pub fn data_type(&self) -> DataType {
+        self.shape.data_type()
     }
 
     pub(crate) fn into_values(self) -> Vec<Value> {
@@ -150,10 +178,7 @@ impl Record {
 
     /// Sortowanie pola, o ile jest inne niż domyślne.
     fn collation(&self, i: usize) -> Option<Collation> {
-        match &self.shape.fields.get(i)?.deriv {
-            Derivation::Explicit(n) | Derivation::Implicit(n) if !n.collation.is_default() => Some(n.collation.clone()),
-            _ => None,
-        }
+        self.shape.fields.get(i)?.collation()
     }
 
     /// Bajty równe dokładnie wtedy, gdy wiersze są równe.
@@ -206,10 +231,14 @@ impl fmt::Display for Record {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecordOp {
     /// `ROW(...)` albo cały wiersz tabeli. `nullable`: tabela stoi po stronie uzupełnianej NULL-ami w złączeniu zewnętrznym, więc wiersz
-    /// z samych NULL-i to brak wiersza.
-    Build { parts: Vec<Bound>, shape: Arc<Shape>, nullable: bool },
+    /// z samych NULL-i to brak wiersza. `literals`: które pola to literały bez typu (dostaną go przy rzutowaniu na typ złożony).
+    Build { parts: Vec<Bound>, shape: Arc<Shape>, nullable: bool, literals: Vec<usize> },
     /// `(wiersz).pole`
     Field { expr: Bound, index: usize },
+    /// Wiersz ze zmienionym jednym polem (`SET kolumna.pole = x`); NULL zmienia się w wiersz z samych NULL-i.
+    Set { expr: Bound, index: usize, value: Bound, shape: Arc<Shape> },
+    /// `kolumna IS [NOT] NULL` dla typu złożonego: pyta o pola, więc planer nie może tego pomylić z brakiem wartości.
+    IsNull { expr: Bound, not: bool },
     /// `wiersz::tabela`
     Cast { expr: Bound, row: Arc<RowType> },
 }
@@ -218,14 +247,19 @@ impl RecordOp {
     pub fn children_mut(&mut self) -> Vec<&mut Bound> {
         match self {
             RecordOp::Build { parts, .. } => parts.iter_mut().collect(),
-            RecordOp::Field { expr, .. } | RecordOp::Cast { expr, .. } => vec![expr],
+            RecordOp::Field { expr, .. } | RecordOp::Cast { expr, .. } | RecordOp::IsNull { expr, .. } => vec![expr],
+            RecordOp::Set { expr, value, .. } => vec![expr, value],
         }
     }
 
     pub fn columns(&self, out: &mut Vec<usize>) {
         match self {
             RecordOp::Build { parts, .. } => parts.iter().for_each(|p| p.columns(out)),
-            RecordOp::Field { expr, .. } | RecordOp::Cast { expr, .. } => expr.columns(out),
+            RecordOp::Field { expr, .. } | RecordOp::Cast { expr, .. } | RecordOp::IsNull { expr, .. } => expr.columns(out),
+            RecordOp::Set { expr, value, .. } => {
+                expr.columns(out);
+                value.columns(out);
+            }
         }
     }
 }
@@ -233,7 +267,7 @@ impl RecordOp {
 #[inline(never)]
 pub fn eval_record<'a>(op: &'a RecordOp, row: &'a [Value], cx: Subqueries<'a>) -> Result<Value> {
     match op {
-        RecordOp::Build { parts, shape, nullable } => {
+        RecordOp::Build { parts, shape, nullable, .. } => {
             let mut values = Vec::with_capacity(parts.len());
             for p in parts {
                 values.push(eval(p, row, cx)?.into_owned());
@@ -248,19 +282,37 @@ pub fn eval_record<'a>(op: &'a RecordOp, row: &'a [Value], cx: Subqueries<'a>) -
             Cow::Owned(Value::Record(mut r)) if *index < r.values.len() => r.values.swap_remove(*index),
             _ => Value::Null,
         }),
+        RecordOp::Set { expr, index, value, shape } => {
+            let mut values = match eval(expr, row, cx)?.into_owned() {
+                Value::Record(r) => r.into_values(),
+                _ => vec![Value::Null; shape.fields.len()],
+            };
+            if let Some(slot) = values.get_mut(*index) {
+                *slot = eval(value, row, cx)?.into_owned();
+            }
+            Ok(Value::Record(Box::new(Record::new(shape.clone(), values)?)))
+        }
+        RecordOp::IsNull { expr, not } => Ok(Value::Boolean(match &*eval(expr, row, cx)? {
+            Value::Record(r) => r.is_null_test(*not),
+            v => v.is_null() != *not,
+        })),
         RecordOp::Cast { expr, row: to } => to.cast(eval(expr, row, cx)?.into_owned(), cx),
     }
 }
 
 /// Wiersz z gotowych wyrażeń.
 pub fn build(parts: Vec<Bound>, fields: Vec<Field>, nullable: bool) -> Typed {
-    let shape = Shape::new(fields);
-    let e = Bound::Record(Box::new(RecordOp::Build { parts, shape: shape.clone(), nullable }));
-    (e, Ty::Is(DataType::Record), Derivation::Fields(shape))
+    build_as(parts, Shape::new(fields), nullable, Vec::new())
+}
+
+pub fn build_as(parts: Vec<Bound>, shape: Arc<Shape>, nullable: bool, literals: Vec<usize>) -> Typed {
+    let ty = Ty::Is(shape.data_type());
+    let e = Bound::Record(Box::new(RecordOp::Build { parts, shape: shape.clone(), nullable, literals }));
+    (e, ty, Derivation::Fields(shape))
 }
 
 /// Pole numer `index` związanego wiersza.
-fn field_at(e: Bound, shape: &Shape, index: usize) -> Typed {
+pub fn field_at(e: Bound, shape: &Shape, index: usize) -> Typed {
     let f = &shape.fields[index];
     let e = match e {
         // pole gotowego wiersza to po prostu to wyrażenie (indeksy i spychanie warunków działają dalej)
@@ -281,12 +333,17 @@ impl<'a> Binder<'a> {
         let items = self.expanded(items)?;
         let mut parts = Vec::with_capacity(items.len());
         let mut fields = Vec::with_capacity(items.len());
+        let mut literals = Vec::new();
         for (i, e) in items.iter().enumerate() {
-            let (b, ty, deriv) = self.output_with_derivation(e)?;
+            let e = self.bind(e)?;
+            if e.1 == Ty::Unknown {
+                literals.push(i);
+            }
+            let (b, ty, deriv) = output_with_derivation(e)?;
             parts.push(b);
             fields.push(Field { name: format!("f{}", i + 1), ty, deriv: deriv.into_implicit() });
         }
-        Ok(build(parts, fields, false))
+        Ok(build_as(parts, Shape::new(fields), false, literals))
     }
 
     /// Pole numer `index` wyrażenia (rozwinięte `(wyrażenie).*`) albo pole o tej nazwie.
@@ -314,7 +371,12 @@ impl<'a> Binder<'a> {
         let index = match (index, name) {
             (Some(i), _) if i < shape.fields.len() => i,
             (_, Some(n)) => shape.fields.iter().position(|f| f.name == n.text).ok_or_else(|| {
-                sql_err_at("42703", format!("could not identify column \"{}\" in record data type", n.text), n.pos)
+                super::composite::missing_field(&shape, &n.text);
+                let msg = match &shape.kind {
+                    Some(k) => format!("column \"{}\" not found in data type {}", n.text, super::enum_type::display_type_name(DataType::Composite(k.id))),
+                    None => format!("could not identify column \"{}\" in record data type", n.text),
+                };
+                sql_err_at("42703", msg, n.pos)
             })?,
             _ => return Err(sql_err("42809", "record type has not been registered")),
         };
@@ -325,8 +387,8 @@ impl<'a> Binder<'a> {
     fn composite(&self, e: &Expr, name: Option<&Name>) -> Result<(Bound, Arc<Shape>)> {
         let (b, ty, d) = self.bind(e)?;
         match (ty, d) {
-            (Ty::Is(DataType::Record), Derivation::Fields(s)) if s.known || name.is_some() => Ok((b, s)),
-            (Ty::Is(DataType::Record), _) => Err(match name {
+            (Ty::Is(t), Derivation::Fields(s)) if t.is_row() && (s.known || name.is_some()) => Ok((b, s)),
+            (Ty::Is(t), _) if t.is_row() => Err(match name {
                 Some(n) => sql_err_at("42703", format!("could not identify column \"{}\" in record data type", n.text), n.pos),
                 None => sql_err("42809", "record type has not been registered"),
             }),
@@ -452,6 +514,11 @@ impl<'a> Binder<'a> {
 }
 
 /// Wartość wiersza z wyniku zapytania lub funkcji, przy kolumnach o tych nazwach i typach.
+/// Nazwy i typy pól, jak kolumny.
+pub fn fields_of(shape: &Shape) -> Vec<(String, DataType)> {
+    shape.fields.iter().map(|f| (f.name.clone(), f.ty)).collect()
+}
+
 pub fn from_row(shape: &Arc<Shape>, values: Vec<Value>) -> Result<Value> {
     Ok(Value::Record(Box::new(Record::new(shape.clone(), values)?)))
 }

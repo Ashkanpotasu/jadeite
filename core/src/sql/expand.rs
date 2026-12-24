@@ -58,9 +58,9 @@ impl Binder<'_> {
         if func.return_type != ReturnType::Record {
             return Ok(add(list, self.same_srf, scan, func.returns, None));
         }
-        let shape = Shape::of(&func.outs);
+        let shape = func.row_shape();
         scan.shape = Some(shape.clone());
-        Ok(add(list, self.same_srf, scan, DataType::Record, Some(Derivation::Fields(shape))))
+        Ok(add(list, self.same_srf, scan, shape.data_type(), Some(Derivation::Fields(shape))))
     }
 
     /// CASE i COALESCE liczą tylko część argumentów, więc liczba wierszy byłaby niejasna.

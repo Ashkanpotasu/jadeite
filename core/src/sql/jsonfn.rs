@@ -206,7 +206,7 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
             if name == "row_to_json" && matches!(args.first(), Some((_, Ty::Unknown, _))) {
                 args[0] = coerce(args[0].clone(), DataType::Record)?;
             }
-            let fits = matches!(args.first(), Some((_, Ty::Is(t), _)) if if name == "row_to_json" { *t == DataType::Record } else { t.is_array() });
+            let fits = matches!(args.first(), Some((_, Ty::Is(t), _)) if if name == "row_to_json" { t.is_row() } else { t.is_array() });
             if !fits || args.len() > 2 {
                 return Err(missing());
             }
@@ -224,7 +224,7 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
                 return Err(err("22023", "argument list must have even number of elements", None));
             }
             for (i, a) in args.iter().enumerate().step_by(2) {
-                if matches!(a.1, Ty::Is(t) if matches!(t, DataType::Json | DataType::Jsonb | DataType::Record) || t.is_array()) {
+                if matches!(a.1, Ty::Is(t) if matches!(t, DataType::Json | DataType::Jsonb) || t.is_row() || t.is_array()) {
                     let msg = format!("argument {}: key must be scalar, not array, composite, or json", i + 1);
                     return Err(err("22023", msg, None));
                 }

@@ -8,7 +8,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [0.12.0] – unreleased
 
-**Upgrading from 0.11.0:** open the database with 0.12.0; no conversion is needed. Format 27 and older files remain readable, and creating or altering schema objects upgrades the file to format 28 (0.11.0 cannot open format 28, so make a backup first).
+**Upgrading from 0.11.0:** open the database with 0.12.0; no conversion is needed. Format 27 and older files remain readable, and creating or altering schema objects upgrades the file to format 28 (0.11.0 cannot open format 28, so make a backup first). In server mode, upgrade the server and the clients together (wire protocol is now 26).
 
 ### Added
 
@@ -16,6 +16,12 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - The value takes no space in the file and is computed when a query reads it, so adding such a column or changing its expression does not rewrite the table.
   - `NOT NULL`, `CHECK`, views (also when writing through them), `RETURNING`, `MERGE` and `LIKE ... INCLUDING GENERATED` work. A condition on the column can use an index created on the same expression.
   - PostgreSQL's restrictions apply (`0A000`): no user-defined types or functions in the expression, and no index, key or foreign key on the column. Triggers see `NULL` in it.
+- **Composite types in columns**: `CREATE TYPE address AS (street text, city text, number int)`.
+  - Columns, arrays, domains, function parameters and results, PL/pgSQL variables and attributes of other composite types can use them. `(home).city` reads an attribute and `UPDATE person SET home.city = 'Oslo'` changes one.
+  - `ALTER TYPE ... ADD | DROP | ALTER | RENAME ATTRIBUTE`, `RENAME TO` and `SET SCHEMA`. Adding or dropping an attribute does not rewrite the tables. Renaming one also corrects views, `CHECK` constraints and indexes that read it.
+  - They can be keys and parts of indexes, and an index on one attribute (`CREATE INDEX ON person (((home).city))`) works too. Domains inside a composite value are checked on every write.
+  - JSON: `to_jsonb`, `jsonb_populate_record(NULL::address, ...)`, `jsonb_to_record`.
+  - JDBC: `getString` and `getObject` return PostgreSQL's text, as pgjdbc does. In addition, `getObject(i, Struct.class)`, `Connection.createStruct` and `setObject` work with `java.sql.Struct`, and `DatabaseMetaData.getUDTs` and `getAttributes` describe the types.
 - A correlated subquery can read the common column of a `FULL JOIN ... USING` in the outer query.
 
 ## [0.11.0] – 2026-12-24

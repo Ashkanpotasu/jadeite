@@ -9,7 +9,7 @@
 use super::ast::{BinOp, Expr, Select};
 use super::collation::Collation;
 use super::expr::{BOOL, Binder, Bound, InExpr, Subquery, SubqueryKind, Ty, Typed, cmp_with, comparable, test, typed};
-use super::types::{DataType, Value};
+use super::types::Value;
 use super::run::too_many_rows;
 use crate::error::{Error, Result, no_match, sql_err, sql_err_at};
 
@@ -55,7 +55,7 @@ impl Binder<'_> {
                 let items = self.expanded(items)?;
                 let parts = items.iter().map(|e| self.bind(e)).collect::<Result<Vec<_>>>()?;
                 // wiersz w polu liczy się jako całość: `ROW(ROW(NULL)) IS NULL` to fałsz
-                if parts.is_empty() || parts.iter().any(|p| p.1 == Ty::Is(DataType::Record)) {
+                if parts.is_empty() || parts.iter().any(|p| matches!(p.1, Ty::Is(t) if t.is_row())) {
                     Bound::IsNull { expr: Box::new(self.row_constructor(&items)?.0), not: *not }
                 } else {
                     Bound::And(parts.into_iter().map(|p| Bound::IsNull { expr: Box::new(p.0), not: *not }).collect())

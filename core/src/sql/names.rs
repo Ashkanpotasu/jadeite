@@ -236,7 +236,7 @@ pub(super) fn dependents(w: &mut WriteView, kind: Kind, schema: &str, name: &str
             }
         }
     }
-    for d in catalog::load_all_types(&mut *w)?.1 {
+    for d in catalog::load_all_types(&mut *w)?.domains {
         if let Some(text) = &d.default
             && wanted.is_in(w, &d.schema, text)?
         {
@@ -423,7 +423,7 @@ pub fn moved(w: &mut WriteView, moves: &Moves) -> Result<()> {
             catalog::save_view(w, &v)?;
         }
     }
-    for mut d in catalog::load_all_types(&mut *w)?.1 {
+    for mut d in catalog::load_all_types(&mut *w)?.domains {
         let new_home = moves.target(Kind::Type, &d.schema, &d.name)[0].clone();
         let mut changed = false;
         for text in d.default.iter_mut().chain(d.checks.iter_mut().map(|c| &mut c.expr)) {

@@ -71,7 +71,7 @@ pub fn key_is_lossless(t: DataType) -> bool {
         && !t.is_vector()
         && !t.is_bits()
         // tablica: klucze elementów bywają stratne, a odczyt z klucza tylko przeskakuje elementy
-        && !matches!(t, DataType::Array(_))
+        && !matches!(t, DataType::Array(_) | DataType::Composite(_))
 }
 
 /// Dopisuje do klucza jedną wartość (nie NULL).
@@ -132,7 +132,18 @@ pub fn push_key_collated(out: &mut Vec<u8>, v: &Value, coll: &Collation) {
         Value::SparseVec(v) => v.push_key(out),
         Value::Bit(b) => b.push_key(out),
         Value::Array(a) => a.push_key(out),
-        Value::Record(r) => r.push_key(out),
+        // osłonięty jak `bytea`, więc da się go przeskoczyć bez definicji typu (także po zmianie atrybutów)
+        Value::Record(r) => {
+            let mut key = Vec::new();
+            r.push_key(&mut key);
+            for x in key {
+                out.push(x);
+                if x == 0 {
+                    out.push(0xFF);
+                }
+            }
+            out.extend([0, 0]);
+        }
         // `json` i `jsonpath` nie mają równości – binder nie dopuści ich do kluczy; tu tylko bez paniki
         Value::Json(j) => {
             out.extend(j.as_str().bytes().filter(|&b| b != 0));
@@ -705,11 +716,12 @@ pub(crate) fn put_value(out: &mut Vec<u8>, v: &Value) {
             put_varint(out, b.len() as u64);
             out.extend(b);
         }
-        // `ddl::storable` nie wpuszcza wierszy do kolumn; gdyby jednak, zostaje tekst, a nie panika
-        Value::Record(_) => {
-            let text = v.to_string();
-            put_varint(out, text.len() as u64);
-            out.extend(text.as_bytes());
+        // typ złożony; zwykłych wierszy `ddl::storable` nie wpuszcza do kolumn
+        Value::Record(r) => {
+            let mut b = Vec::new();
+            super::composite::encode(r, &mut b);
+            put_varint(out, b.len() as u64);
+            out.extend(b);
         }
         v => put_varint(out, zigzag(integer(v))),
     }
@@ -869,7 +881,8 @@ impl<'a> Reader<'a> {
                 self.bytes(4)?;
                 Ok(Value::Null)
             }
-            DataType::Json | DataType::Jsonpath => Err(corrupt()),
+            DataType::Composite(_) => self.key_value(DataType::Bytea).map(|_| Value::Null),
+            DataType::Json | DataType::Jsonpath | DataType::Record => Err(corrupt()),
             t if !t.is_string() && t != DataType::Bytea => {
                 from_integer((u64::from_be_bytes(self.array()?) ^ SIGN) as i64, t)
             }
@@ -972,7 +985,7 @@ impl<'a> Reader<'a> {
     /// Przeskakuje wartość typu `t` w postaci wiersza. Typy z długością na początku nie są przy tym kopiowane.
     fn skip(&mut self, t: DataType) -> Result<()> {
         let t = t.storage_type();
-        if t.is_string() || matches!(t, DataType::Bytea | DataType::Json | DataType::Jsonb | DataType::Array(_)) {
+        if t.is_string() || matches!(t, DataType::Bytea | DataType::Json | DataType::Jsonb | DataType::Array(_) | DataType::Composite(_)) {
             let n = self.len()?;
             return self.bytes(n).map(drop);
         }
@@ -1049,6 +1062,10 @@ impl<'a> Reader<'a> {
                     Some(v) if inner.0.is_empty() => Ok(Value::Array(Box::new(v))),
                     _ => Err(corrupt()),
                 }
+            }
+            DataType::Composite(id) => {
+                let n = self.len()?;
+                super::composite::decode(self.bytes(n)?, id).ok_or_else(corrupt)
             }
             DataType::Interval(..) => {
                 let months = i32::try_from(self.zigzag()?).map_err(|_| corrupt())?;

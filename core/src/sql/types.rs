@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::array::{self, Array};
 use super::datetime::{self, DAY};
+use super::composite;
 use super::domain;
 use super::enum_type::{self, EnumLabel};
 use super::zone;
@@ -79,6 +80,8 @@ pub enum DataType {
     Domain(u32),
     /// Wiersz (`ROW(1, 'a')`, cały wiersz tabeli). Tylko w wyrażeniach, nie może być typem kolumny.
     Record,
+    /// Typ złożony użytkownika (`CREATE TYPE ... AS (...)`), identyfikowany numerem z katalogu. Wartością jest [`Value::Record`].
+    Composite(u32),
     /// Tablica (`integer[]`, `varchar(10)[]`): typ elementów z parametrami. Liczba wymiarów nie należy do typu
     /// (jak w PostgreSQL `int[]` = `int[][]`). Tworzy go [`DataType::array_of`].
     Array(ArrayType),
@@ -119,6 +122,7 @@ enum ScalarType {
     Enum(u32),
     Domain(u32),
     Record,
+    Composite(u32),
 }
 
 /// Typ tablicy: typ elementów z parametrami (np. `varchar(10)`).
@@ -160,6 +164,7 @@ impl ArrayType {
             ScalarType::Enum(id) => DataType::Enum(id),
             ScalarType::Domain(id) => DataType::Domain(id),
             ScalarType::Record => DataType::Record,
+            ScalarType::Composite(id) => DataType::Composite(id),
         }
     }
 
@@ -196,6 +201,7 @@ impl ArrayType {
             ScalarType::Enum(_) => "enum[]",
             ScalarType::Domain(_) => "domain[]",
             ScalarType::Record => "record[]",
+            ScalarType::Composite(_) => "composite[]",
         }
     }
 
@@ -232,6 +238,7 @@ impl ArrayType {
             ScalarType::Enum(_) => "_enum",
             ScalarType::Domain(_) => "_domain",
             ScalarType::Record => "_record",
+            ScalarType::Composite(_) => "_composite",
         }
     }
 }
@@ -299,12 +306,38 @@ impl DataType {
             DataType::Enum(id) => ScalarType::Enum(id),
             DataType::Domain(id) => ScalarType::Domain(id),
             DataType::Record => ScalarType::Record,
+            DataType::Composite(id) => ScalarType::Composite(id),
         };
         DataType::Array(ArrayType(s))
     }
 
+    /// Czy wartość tego typu trzeba sprawdzać przy zapisie: domena, tablica domen albo typ złożony z domeną w środku?
+    #[inline]
     pub(crate) fn has_domain(self) -> bool {
-        matches!(self, DataType::Domain(_)) || matches!(self, DataType::Array(a) if matches!(a.element(), DataType::Domain(_)))
+        match self {
+            DataType::Domain(_) => true,
+            DataType::Composite(id) => composite::has_domain(id),
+            DataType::Array(a) => matches!(a.element(), DataType::Domain(_)) || matches!(a.element(), DataType::Composite(id) if composite::has_domain(id)),
+            _ => false,
+        }
+    }
+
+    /// Wiersz: `record` albo typ złożony użytkownika (także domena nad nim).
+    pub(crate) fn is_row(self) -> bool {
+        matches!(self.unwrap_domain(), DataType::Record | DataType::Composite(_))
+    }
+
+    /// Czy typ sam albo w środku (element tablicy, domena, atrybut typu złożonego) jest taki, jak pyta `f`?
+    pub(crate) fn holds(self, f: &dyn Fn(DataType) -> bool) -> bool {
+        if f(self) {
+            return true;
+        }
+        match self {
+            DataType::Domain(id) => domain::get(id).is_some_and(|d| d.base_type.holds(f)),
+            DataType::Array(a) => a.element().holds(f),
+            DataType::Composite(id) => composite::get(id).is_some_and(|c| c.def.attributes.iter().any(|a| a.ty.holds(f))),
+            _ => false,
+        }
     }
 
     /// Rozpakowuje najwyższy poziom domeny do `root_type` (bez alokacji dla innych typów).
@@ -399,6 +432,7 @@ impl DataType {
             DataType::Enum(_) => "enum",
             DataType::Domain(_) => "domain",
             DataType::Record => "record",
+            DataType::Composite(_) => "composite",
             DataType::Array(a) => a.base_name(),
         }
     }
@@ -445,6 +479,7 @@ impl DataType {
             DataType::Enum(_) => "enum",
             DataType::Domain(_) => "domain",
             DataType::Record => "record",
+            DataType::Composite(_) => "composite",
             // `'{1}'::int[]` ma w PostgreSQL kolumnę `int4` (nazwa z typu w rzutowaniu)
             DataType::Array(a) => a.element().internal_name(),
         }
@@ -519,6 +554,9 @@ impl DataType {
     /// GROUP BY, DISTINCT, UNION itd. W PostgreSQL nie ma ich tylko `json`.
     pub(crate) fn require(self, ordering: bool) -> crate::error::Result<()> {
         let s = self.storage_type();
+        if let DataType::Composite(id) = s.element().unwrap_or(s) {
+            return composite::get(id).map_or(Ok(()), |c| c.shape.check_comparable(!ordering));
+        }
         if s != DataType::Json && s != DataType::Jsonpath && s.element() != Some(DataType::Json) && s.element() != Some(DataType::Jsonpath) {
             return Ok(());
         }
@@ -540,6 +578,7 @@ impl DataType {
             || (a.is_string() && b.is_string())
             || (a.is_moment() && b.is_moment())
             || (a.is_bits() && b.is_bits())
+            || (a.is_row() && b.is_row())
             || a.general() == b.general()
     }
 }
@@ -759,6 +798,8 @@ impl Value {
             Value::Date(d) => datetime::check_date(d.into()).map(drop),
             Value::Time(t) if !(0..=DAY).contains(&t) => Err(sql_err("22008", "time out of range")),
             Value::Timestamp(t) | Value::Timestamptz(t) => datetime::check_timestamp(t).map(drop),
+            // czy definicja typu jest nadal taka sama, sprawdza `composite::check_params` już przy wykonaniu
+            Value::Record(ref r) if matches!(r.data_type(), DataType::Composite(_)) => r.values().iter().try_for_each(Value::validate),
             Value::Record(_) => Err(sql_err("0A000", "a row value cannot be used as a parameter")),
             Value::Array(ref a) => {
                 let elem = a.element_type();
@@ -822,7 +863,7 @@ impl Value {
             Value::Bit(_) => DataType::Bit(None),
             Value::Enum(e) => DataType::Enum(e.type_id),
             Value::Array(a) => a.element_type().array_of(),
-            Value::Record(_) => DataType::Record,
+            Value::Record(r) => r.data_type(),
         })
     }
 }
@@ -999,6 +1040,7 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         DataType::Bit(_) | DataType::VarBit(_) => fit_bits(BitString::parse(s)?, t, false).map(Value::Bit),
         DataType::Enum(id) => enum_type::parse_enum(id, s),
         DataType::Domain(id) => Err(sql_err("42704", format!("type with id {id} does not exist"))),
+        DataType::Composite(id) => composite::parse(id, s),
         DataType::Record => Err(sql_err("0A000", "input of anonymous composite types is not implemented")),
         DataType::Array(a) => array::parse(s, a.element()).map(Value::from),
     }
@@ -1242,8 +1284,10 @@ pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
     // vector/halfvec → real[] oraz tablica liczb → wektor (jak w pgvector: jawnie i przy przypisaniu)
     let vec_array = (matches!(from, DataType::Vector(_) | DataType::HalfVec(_)) && to.element() == Some(DataType::Real))
         || (from.element().is_some_and(DataType::is_number) && to.is_vector());
+    let rows = matches!((from, to), (DataType::Record, DataType::Composite(_)) | (DataType::Composite(_), DataType::Record));
     from.general() == to.general()
         || arrays
+        || rows
         || vec_array
         || moments
         || to.is_string()
@@ -1279,6 +1323,7 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
         }
         (Value::Text(s), t) => parse_text(&s, t),
         (Value::Char(s), t) => parse_text(s.trim_end_matches(' '), t),
+        (Value::Record(r), DataType::Composite(id)) => composite::convert(*r, id, explicit),
         (Value::Array(a), DataType::Array(t)) => {
             let to = t.element();
             Ok(Value::from(a.map(to, |v| cast(v, to, explicit))?))

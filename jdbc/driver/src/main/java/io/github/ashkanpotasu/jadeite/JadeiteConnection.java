@@ -749,7 +749,11 @@ public final class JadeiteConnection implements Connection {
 
     @Override
     public Struct createStruct(String typeName, Object[] attributes) throws SQLException {
-        throw unsupported("Structs");
+        checkOpen();
+        if (typeName == null) {
+            throw new java.sql.SQLDataException("struct type name must not be null", "22023");
+        }
+        return JadeiteStruct.create(typeName, attributes);
     }
 
     @Override

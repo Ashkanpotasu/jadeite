@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Index;
 use crate::sync::{Arc, Mutex};
 
+use super::record::RecordOp;
 use super::Shared;
 use super::access;
 use super::arrayfn::{self, Part};
@@ -17,7 +18,7 @@ use super::catalog::{self, Sequence, Table, View};
 use super::codec::{Columns, Entries, decode_columns_into, decode_row, encode_row, encode_row_into, index_entries, index_entry, index_entry_into, index_target, part_values, patch_row_into, push_key_collated, row_key, row_key_into};
 use super::collation::{Collation, Derivation};
 use super::ddl::{self, join_names};
-use super::domain::{self, BoundDomainLevel, DomainMap};
+use super::domain::{self, DomainMap, TypeChecks};
 use super::enum_type::{self, EnumMap};
 use super::matview;
 use super::explain;
@@ -1115,6 +1116,7 @@ fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Re
         Statement::SetSchema { kind, name, args, if_exists, schema } => ddl::set_schema(w, env, *kind, name, args.as_deref(), *if_exists, schema)?,
         Statement::Comment { on, text } => super::comment::set(w, env, on, text.as_deref())?,
         Statement::CreateType { name, labels } => ddl::create_type(w, env, name, labels)?,
+        Statement::CreateComposite { name, attributes } => ddl::create_composite(w, env, name, attributes)?,
         Statement::AlterType { name, action } => ddl::alter_type(w, env, name, action)?,
         Statement::DropType { names, if_exists, cascade } => ddl::drop_type(w, env, names, *if_exists, *cascade)?,
         Statement::CreateDomain { name, ty, collation, default, not_null, checks } => {
@@ -1386,7 +1388,7 @@ fn check_set(col: &catalog::Column, n: &Name) -> Result<()> {
 #[derive(Default)]
 pub(super) struct Checks {
     list: Vec<Bound>,
-    domains: Vec<(usize, bool, Vec<BoundDomainLevel>, Vec<BoundDomainLevel>)>,
+    domains: Vec<(usize, TypeChecks)>,
     /// Któryś woła funkcję użytkownika.
     calls: bool,
 }
@@ -1403,8 +1405,8 @@ impl Checks {
             return Ok(());
         }
         let cx = self.calls.then(|| env.cx_read_only(Source::Borrowed(w)));
-        for (col_i, is_array, elem_levels, levels) in &self.domains {
-            domain::check_value(&row[*col_i], *is_array, elem_levels, levels, cx.as_ref().map(|c| c as _))?;
+        for (c, checks) in &self.domains {
+            checks.check(&row[*c], cx.as_ref().map(|c| c as _))?;
         }
         Ok(())
     }
@@ -1441,8 +1443,8 @@ fn check_row(w: &mut WriteView, env: Env, t: &Table, checks: &Checks, row: &[Val
         return Ok(());
     }
     let cx = calls.then(|| env.cx_read_only(Source::Borrowed(w)));
-    for (col_i, is_array, elem_levels, levels) in domains {
-        domain::check_value(&row[*col_i], *is_array, elem_levels, levels, cx.as_ref().map(|c| c as _))?;
+    for (c, checks) in domains {
+        checks.check(&row[*c], cx.as_ref().map(|c| c as _))?;
     }
     for (i, e) in list.iter().enumerate() {
         if eval_bool(e, row, cx.as_ref().map(|c| c as _))? == Some(false) {
@@ -1469,10 +1471,10 @@ pub(super) fn bind_checks(w: &mut WriteView, t: &Table, env: Env) -> Result<Chec
             if !col.ty.has_domain() {
                 continue;
             }
-            let (_, is_array, elem_levels, levels, c_calls) = domain::bind_target(Some(&lookup), &dm, col.ty)?;
-            if !elem_levels.is_empty() || !levels.is_empty() {
-                calls |= c_calls;
-                domains.push((i, is_array, elem_levels, levels));
+            let (checks, used) = domain::bind_target(Some(&lookup), &dm, col.ty)?;
+            if !checks.is_empty() {
+                calls |= used;
+                domains.push((i, checks));
             }
         }
     }
@@ -2070,7 +2072,9 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
             always(c)?;
             let (value, ty) = (typed(Bound::Column(i), Ty::Is(from.data_type)), t.columns[c].ty);
             // domena jest sprawdzana tutaj, zanim wartość zobaczy wyzwalacz `BEFORE`; wartość tego samego typu już ją przeszła
-            casts.push(if from.data_type == ty { assign(value, label(i), ty)? } else { b.assign_bound(value, label(i), ty)? });
+            // (poza literałem bez typu, który przejął typ złożony albo tablicowy z domeną w środku)
+            let checked = from.data_type == ty && (matches!(ty, DataType::Domain(_)) || !ty.has_domain());
+            casts.push(if checked { assign(value, label(i), ty)? } else { b.assign_bound(value, label(i), ty)? });
         }
     }
     let omitted: Vec<(usize, Bound)> = (0..t.columns.len())
@@ -3569,6 +3573,50 @@ fn assign_value(b: &Binder, multi: &mut SetSource, e: &Expr, column: &str, ty: D
     b.assign_bound((Bound::Subquery(Box::new(q)), Ty::Is(from), derivation), column, ty)
 }
 
+/// To, czego [`assign_path`] potrzebuje na każdym poziomie.
+struct PathTarget<'a, 'b> {
+    b: &'a Binder<'b>,
+    multi: &'a mut SetSource,
+    remap: &'a dyn Fn(&mut Bound),
+    column: &'a Name,
+}
+
+/// Nowa wartość kolumny (albo jej części `old` typu `ty`) po `SET kolumna.pole[1] = e`. Bez ścieżki to samo wyrażenie.
+fn assign_path(at: &mut PathTarget, old: Bound, ty: DataType, path: &[Subscript], e: &Expr, name: &str) -> Result<Bound> {
+    let Some(first) = path.first() else {
+        let mut value = assign_value(at.b, at.multi, e, name, ty)?;
+        (at.remap)(&mut value);
+        return Ok(value);
+    };
+    if let Subscript::Field(f) = first {
+        let refused = |code, why: String| sql_err_at(code, format!("cannot assign to field \"{}\" of column \"{name}\" because {why}", f.text), at.column.pos);
+        let DataType::Composite(id) = ty.storage_type() else {
+            return Err(refused("42804", format!("its type {} is not a composite type", enum_type::display_type_name(ty))));
+        };
+        let shape = super::composite::shape(id);
+        let Some(index) = shape.fields.iter().position(|x| x.name == f.text) else {
+            return Err(refused("42703", format!("there is no such column in data type {}", enum_type::display_type_name(ty))));
+        };
+        let part = super::record::field_at(old.clone(), &shape, index).0;
+        let value = assign_path(at, part, shape.fields[index].ty, &path[1..], e, &f.text)?;
+        return Ok(Bound::Record(Box::new(RecordOp::Set { expr: old, index, value, shape })));
+    }
+    let Some(elem) = ty.element() else {
+        let msg = format!("cannot subscript type {} because it does not support subscripting", enum_type::display_type_name(ty));
+        return Err(sql_err_at("42804", msg, at.column.pos));
+    };
+    let (subs, rest) = path.split_at(path.iter().position(|s| matches!(s, Subscript::Field(_))).unwrap_or(path.len()));
+    let (parts, mut bounds) = at.b.subscripts(subs, true)?;
+    bounds.iter_mut().for_each(at.remap);
+    let slice = parts.iter().any(|p| matches!(p, Part::Slice { .. }));
+    let part = match rest.is_empty() {
+        true => Bound::Const(Value::Null), // stara wartość elementu jest niepotrzebna
+        false => arrayfn::subscript((old.clone(), Ty::Is(ty), Derivation::for_ty(Ty::Is(ty))), parts.clone(), bounds.clone())?.0,
+    };
+    let value = assign_path(at, part, if slice { ty } else { elem }, rest, e, name)?;
+    Ok(arrayfn::assign(old, parts, bounds, value, ty).0)
+}
+
 /// Przypisania z SET (UPDATE, MERGE, ON CONFLICT): kolumna tabeli i wyrażenie po `remap`. `plain` wiąże wartości domyślne.
 fn bind_assignments(
     b: &Binder,
@@ -3598,27 +3646,12 @@ fn bind_assignments(
             check_set(&t.columns[c], n)?;
         }
         let e = match e {
-            Some(e) if !subs.is_empty() => {
-                let name = &shape.columns[shown].name;
-                let Some(elem) = ty.element() else {
-                    let msg = format!("cannot subscript type {} because it does not support subscripting", ty.base_name());
-                    return Err(sql_err_at("42804", msg, n.pos));
-                };
-                let (parts, mut bounds) = b.subscripts(subs, true)?;
-                let slice = parts.iter().any(|p| matches!(p, Part::Slice { .. }));
-                let mut value = assign_value(b, &mut multi, e, name, if slice { ty } else { elem })?;
+            Some(e) => {
                 let old = match earlier {
                     Some(i) => set.remove(i).1,
                     None => Bound::Column(c),
                 };
-                bounds.iter_mut().for_each(remap);
-                remap(&mut value);
-                arrayfn::assign(old, parts, bounds, value, ty).0
-            }
-            Some(e) => {
-                let mut e = assign_value(b, &mut multi, e, &shape.columns[shown].name, ty)?;
-                remap(&mut e);
-                e
+                assign_path(&mut PathTarget { b, multi: &mut multi, remap, column: n }, old, ty, subs, e, &shape.columns[shown].name)?
             }
             None => default_expr(plain, t, c)?,
         };

@@ -206,6 +206,11 @@ impl Recorder {
         }
     }
 
+    /// Elementy listy SELECT zebrane przez [`Recorder::item`].
+    pub fn into_items(self) -> Vec<(usize, usize)> {
+        self.items.into_inner()
+    }
+
     /// `*` (albo `t.*`) w miejscu `pos`: kolumny `(tabela, numer kolumny)` albo scalone przez USING (`None`).
     pub fn star(&self, pos: usize, columns: &[(Option<(&ScopeTable, usize)>, &str)]) {
         if !self.active() {

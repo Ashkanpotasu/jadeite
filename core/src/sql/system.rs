@@ -4,9 +4,7 @@
 use std::cell::OnceCell;
 
 use super::ast::{Action, ArgMode, CheckOption, Deferral, Identity, Language, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility};
-use super::catalog::{self, Column, Table};
-use super::domain::DomainDef;
-use super::enum_type::EnumDef;
+use super::catalog::{self, Column, Table, Types};
 use super::expr::{Binder, Session};
 use super::interval::IntervalFields;
 use super::temp;
@@ -129,6 +127,13 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
         // nasza, tylko dla sterownika JDBC (`REMARKS`)
         "comments" if CATALOG_SCOPE.get() => "object_kind object_schema object_name part_name comment",
         "collations" => "collation_catalog collation_schema collation_name pad_attribute",
+        "attributes" => {
+            "udt_catalog udt_schema udt_name attribute_name #ordinal_position attribute_default is_nullable data_type \
+             #character_maximum_length #character_octet_length character_set_catalog character_set_schema character_set_name \
+             collation_catalog collation_schema collation_name #numeric_precision #numeric_precision_radix #numeric_scale \
+             #datetime_precision interval_type #interval_precision attribute_udt_catalog attribute_udt_schema attribute_udt_name \
+             scope_catalog scope_schema scope_name #maximum_cardinality dtd_identifier is_derived_reference_attribute"
+        }
         "user_defined_types" => {
             "user_defined_type_catalog user_defined_type_schema user_defined_type_name user_defined_type_category \
              is_instantiable is_final ordering_form ordering_category ordering_routine_catalog ordering_routine_schema \
@@ -195,7 +200,8 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
         return Ok(Some((view, super::comment::rows(p, search_path)?)));
     }
     let catalog_scope = CATALOG_SCOPE.get();
-    let (enums, domains) = catalog::load_all_types(p)?;
+    let types = catalog::load_all_types(p)?;
+    let Types { enums, domains, composites } = &types;
     let mut tables = catalog::load_all(p)?;
     let mut views = catalog::load_all_views(p)?;
     // obiekty tymczasowe widzi tylko ich sesja
@@ -253,11 +259,37 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
                 rows.push(vec![text(CATALOG), text(&c.schema), text(&c.name), text("NO PAD")]);
             }
         }
+        "attributes" => {
+            for c in composites {
+                for (i, a) in c.attributes.iter().enumerate() {
+                    let (length, octets, precision, radix, scale, time, interval_type) = type_facets(a.ty);
+                    let (data_type, udt_schema, udt_name) = type_names(a.ty, &types);
+                    let mut row = full(&c.schema, &c.name).to_vec();
+                    row.extend([text(&a.name), int(Some(i as u32 + 1)), Value::Null, text("YES"), text(data_type)]);
+                    row.extend([length, octets].map(int));
+                    row.extend([Value::Null, Value::Null, Value::Null]);
+                    match (&a.collation_schema, &a.collation_name) {
+                        (Some(cs), Some(name)) => row.extend([text(CATALOG), text(cs), text(name)]),
+                        _ => row.extend([Value::Null, Value::Null, Value::Null]),
+                    }
+                    row.extend([precision, radix, scale, time].map(int));
+                    row.extend([interval_type, Value::Null, text(CATALOG), text(udt_schema), text(udt_name)]);
+                    row.extend([Value::Null, Value::Null, Value::Null, Value::Null, text((i + 1).to_string()), text("NO")]);
+                    rows.push(row);
+                }
+            }
+        }
         "user_defined_types" => {
+            for c in composites {
+                let mut row = Vec::with_capacity(29);
+                row.extend([text(CATALOG), text(&c.schema), text(&c.name), text("STRUCTURED"), text("YES")]);
+                row.extend(std::iter::repeat_n(Value::Null, 24));
+                rows.push(row);
+            }
             // W PostgreSQL 19 `information_schema.user_defined_types` nie pokazuje typów ENUM;
             // udostępniamy je tylko w zakresie katalogowym (`CATALOG_SCOPE`) dla JDBC/Flyway.
             if catalog_scope {
-                for e in &enums {
+                for e in enums {
                     let mut row = Vec::with_capacity(29);
                     row.extend([text(CATALOG), text(&e.schema), text(&e.name), text("ENUM"), text("NO"), text("YES")]);
                     row.extend(std::iter::repeat_n(Value::Null, 23));
@@ -290,23 +322,23 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
                         Some(s) if c.identity.is_some() => catalog::load_sequence(&mut *p, &t.schema, s)?,
                         _ => None,
                     };
-                    rows.push(column_row(&t.schema, &t.name, i, c, sequence.map(|s| s.options), true, &enums, &domains));
+                    rows.push(column_row(&t.schema, &t.name, i, c, sequence.map(|s| s.options), true, &types));
                 }
             }
             for t in &matviews {
-                rows.extend(t.columns.iter().enumerate().map(|(i, c)| column_row(&t.schema, &t.name, i, c, None, false, &enums, &domains)));
+                rows.extend(t.columns.iter().enumerate().map(|(i, c)| column_row(&t.schema, &t.name, i, c, None, false, &types)));
             }
             for (n, v) in views.iter().enumerate() {
                 for (i, c) in v.columns.iter().enumerate() {
                     let c = Column::plain(c.name.clone(), c.data_type);
-                    rows.push(column_row(&v.schema, &v.name, i, &c, None, columns_of(n).is_some_and(|u| u[i]), &enums, &domains));
+                    rows.push(column_row(&v.schema, &v.name, i, &c, None, columns_of(n).is_some_and(|u| u[i]), &types));
                 }
             }
         }
         "domains" => {
-            for d in &domains {
+            for d in domains {
                 let bt = d.base_type;
-                let (mut data_type, udt_schema, udt_name) = type_names(bt, &enums, &domains);
+                let (mut data_type, udt_schema, udt_name) = type_names(bt, &types);
                 if bt.element().is_some() {
                     data_type = if udt_schema == "pg_catalog" { bt.base_name().into() } else { "USER-DEFINED".into() };
                 }
@@ -333,7 +365,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
             }
         }
         "domain_constraints" => {
-            for d in &domains {
+            for d in domains {
                 for chk in &d.checks {
                     rows.push([&full(&d.schema, &chk.name)[..], &full(&d.schema, &d.name), &[yes(false), yes(false)]].concat());
                 }
@@ -376,7 +408,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
                         None => ("FUNCTION", text("record"), text("pg_catalog"), text("record")),
                     },
                     ReturnType::Value(ty) => {
-                        let (dt, us, un) = type_names(ty, &enums, &domains);
+                        let (dt, us, un) = type_names(ty, &types);
                         ("FUNCTION", text(dt), text(us), text(un))
                     }
                 };
@@ -464,7 +496,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
         "parameters" => {
             for f in catalog::load_all_functions(p)? {
                 for (i, p) in f.params.iter().enumerate() {
-                    let (data_type, udt_schema, udt_name) = type_names(p.ty, &enums, &domains);
+                    let (data_type, udt_schema, udt_name) = type_names(p.ty, &types);
                     let name = if p.name.is_empty() { Value::Null } else { text(&p.name) };
                     let mode = match p.mode {
                         ArgMode::In | ArgMode::Variadic => "IN",
@@ -569,7 +601,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
             }
             // za ograniczeniami tabel: na tej kolejności polega generator jOOQ (`JadeiteDatabase.loadCheckConstraints`)
             if name == "check_constraints" {
-                for d in &domains {
+                for d in domains {
                     for chk in &d.checks {
                         rows.push([&full(&d.schema, &chk.name)[..], &[text(format!("({})", chk.expr))]].concat());
                     }
@@ -582,7 +614,16 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
 
 /// `data_type`, `udt_schema` i `udt_name`. Typy pgvector są w PostgreSQL typami rozszerzenia (w schemacie `public`).
 /// Same domeny są `USER-DEFINED`; widoki `domains`/`columns` rozpakowują je o jeden poziom (`d.base_type`).
-fn type_names(ty: DataType, enums: &[EnumDef], domains: &[DomainDef]) -> (String, String, String) {
+fn type_names(ty: DataType, types: &Types) -> (String, String, String) {
+    let Types { enums, domains, composites } = types;
+    if let DataType::Composite(id) = ty.element().unwrap_or(ty)
+        && let Some(c) = composites.iter().find(|c| c.id == id)
+    {
+        return match ty.element() {
+            Some(_) => ("ARRAY".into(), c.schema.clone(), format!("_{}", c.name)),
+            None => ("USER-DEFINED".into(), c.schema.clone(), c.name.clone()),
+        };
+    }
     if let DataType::Domain(id) = ty
         && let Some(d) = domains.iter().find(|d| d.id == id)
     {
@@ -645,7 +686,7 @@ fn type_facets(ty: DataType) -> (Option<u32>, Option<u32>, Option<u32>, Option<u
 
 /// `updatable` = kolumna tabeli (widoki jeszcze nie przyjmują zmian).
 #[allow(clippy::too_many_arguments)]
-fn column_row(schema: &str, relation: &str, i: usize, c: &Column, identity: Option<super::ast::SequenceOptions>, updatable: bool, enums: &[EnumDef], domains: &[DomainDef]) -> Vec<Value> {
+fn column_row(schema: &str, relation: &str, i: usize, c: &Column, identity: Option<super::ast::SequenceOptions>, updatable: bool, types: &Types) -> Vec<Value> {
     let default = match (&c.default, &c.sequence) {
         // jak w PostgreSQL `DEFAULT NULL` to brak wartości domyślnej
         (Some((super::ast::Expr::Null, _)), _) => Value::Null,
@@ -655,13 +696,14 @@ fn column_row(schema: &str, relation: &str, i: usize, c: &Column, identity: Opti
         }
         _ => Value::Null,
     };
+    let domains = &types.domains;
     let base_ty = match c.ty {
         DataType::Domain(id) => domains.iter().find(|d| d.id == id).map_or(c.ty, |d| d.base_type),
         t => t,
     };
     let (length, octets, precision, radix, scale, time, interval_type) = type_facets(base_ty);
     let mut row = full(schema, relation).to_vec();
-    let (data_type, udt_schema, udt_name) = type_names(base_ty, enums, domains);
+    let (data_type, udt_schema, udt_name) = type_names(base_ty, types);
     row.extend([text(&c.name), int(Some(i as u32 + 1)), default, yes(!c.not_null), text(data_type)]);
     row.extend([length, octets, precision, radix, scale, time].map(int));
     row.extend([interval_type, Value::Null]);

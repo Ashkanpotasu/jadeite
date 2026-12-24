@@ -10,6 +10,7 @@ use std::sync::Arc;
 use super::ast::*;
 use super::catalog::{self, CatalogCollations, Check, Column, ForeignKey, Index, IndexExpr, Part, Table, UserType, View};
 use super::collation::{self, Collation, CollationDef, Provider};
+use super::composite::{self, Attribute, CompositeDef};
 use super::domain::{self, DomainCheck, DomainDef};
 use super::enum_type::{self, EnumDef, EnumLabel};
 use super::exec::{Checks, ColumnInfo, Env, add_index_entry, bind_checks, bind_generated, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
@@ -110,14 +111,13 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
         let sequences = catalog::load_sequences_in(&mut *w, s)?;
         let functions = catalog::load_functions_in(&mut *w, s)?;
         let collations = catalog::load_collations_in(&mut *w, s)?;
-        let (enums, domains) = catalog::load_types_in(&mut *w, s)?;
+        let types = catalog::load_types_in(&mut *w, s)?;
         let empty = views.is_empty()
             && tables.is_empty()
             && sequences.is_empty()
             && functions.is_empty()
             && collations.is_empty()
-            && enums.is_empty()
-            && domains.is_empty();
+            && types.len() == 0;
         if !empty && !cascade {
             let mut details = Vec::new();
             for v in &views {
@@ -136,10 +136,10 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
             for c in &collations {
                 details.push(format!("collation {} depends on schema {s}", catalog::display_object(s, &c.name)));
             }
-            for ty in &enums {
-                details.push(format!("type {} depends on schema {s}", catalog::display_object(s, &ty.name)));
+            for name in types.enums.iter().map(|e| &e.name).chain(types.composites.iter().map(|c| &c.name)) {
+                details.push(format!("type {} depends on schema {s}", catalog::display_object(s, name)));
             }
-            for d in &domains {
+            for d in &types.domains {
                 details.push(format!("domain {} depends on schema {s}", catalog::display_object(s, &d.name)));
             }
             let mut e = sql_err_at("2BP01", format!("cannot drop schema {s} because other objects depend on it"), name.pos);
@@ -161,7 +161,7 @@ pub(super) fn drop_schema_contents(w: &mut WriteView, env: Env, s: &str, pos: us
     let sequences = catalog::load_sequences_in(&mut *w, s)?;
     let functions = catalog::load_functions_in(&mut *w, s)?;
     let collations = catalog::load_collations_in(&mut *w, s)?;
-    let (enums, domains) = catalog::load_types_in(&mut *w, s)?;
+    let catalog::Types { enums, domains, composites } = catalog::load_types_in(&mut *w, s)?;
     // Najpierw widoki (także zmaterializowane)
     for v in views {
         if catalog::load_view(&mut *w, s, &v.name)?.is_some() {
@@ -209,10 +209,12 @@ pub(super) fn drop_schema_contents(w: &mut WriteView, env: Env, s: &str, pos: us
     if !dom_names.is_empty() {
         drop_domain(w, env, &dom_names, true, true)?;
     }
-    // Typy użytkownika (ENUM)
-    let type_names: Vec<ObjectName> = enums
+    // Typy użytkownika: złożone przed enumami, które mogą mieć w atrybutach
+    let type_names: Vec<ObjectName> = composites
         .into_iter()
-        .map(|ty| ObjectName::qualified(Name { text: s.to_string(), pos }, Name { text: ty.name, pos }))
+        .map(|c| c.name)
+        .chain(enums.into_iter().map(|e| e.name))
+        .map(|name| ObjectName::qualified(Name { text: s.to_string(), pos }, Name { text: name, pos }))
         .collect();
     if !type_names.is_empty() {
         drop_type(w, env, &type_names, true, true)?;
@@ -227,6 +229,17 @@ fn move_type(w: &mut WriteView, ut: &UserType, schema: &str, name: &str) -> Resu
     match catalog::load_type(&mut *w, ut.schema(), ut.name())? {
         Some(UserType::Enum(def)) => catalog::move_enum(w, &def, schema, name).map(drop),
         Some(UserType::Domain(def)) => catalog::move_domain(w, &def, schema, name).map(drop),
+        Some(UserType::Composite(def)) => {
+            let mut functions = catalog::load_all_functions(&mut *w)?;
+            catalog::move_composite(w, &def, schema, name)?;
+            for f in &mut functions {
+                if f.row_of.as_ref().is_some_and(|(s, n)| *s == def.schema && *n == def.name) {
+                    f.row_of = Some((schema.to_string(), name.to_string()));
+                    catalog::save_function(w, f)?;
+                }
+            }
+            Ok(())
+        }
         None => Err(sql_err("XX000", "type disappeared")),
     }
 }
@@ -260,7 +273,7 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
         catalog::comment_schema(w, new_s, &comment)?;
     }
     // Opisy wskazują na siebie nawzajem (sortowania, typy, wiersze tabel), więc wszystkie trzeba przeczytać, zanim ruszy się pierwszy
-    let (enums, domains) = catalog::load_all_types(&mut *w)?;
+    let catalog::Types { enums, domains, composites } = catalog::load_all_types(&mut *w)?;
     let functions = catalog::load_all_functions(&mut *w)?;
     let views = catalog::load_all_views(&mut *w)?;
     let tables = catalog::load_all_unbound(&mut *w)?;
@@ -285,6 +298,14 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
             catalog::move_domain(w, &d, new_s, &d.name)?;
         } else if moved {
             catalog::save_domain(w, &d)?;
+        }
+    }
+    for mut c in composites {
+        let moved = move_attribute_collations(&mut c, &to_new);
+        if c.schema == *old_s {
+            catalog::move_composite(w, &c, new_s, &c.name)?;
+        } else if moved {
+            catalog::save_composite(w, &c)?;
         }
     }
     refresh_types(w, env)?;
@@ -600,7 +621,7 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
             names::moved(w, &Moves::one(Kind::Collation, [&old_schema, &coll.name], [&target, &coll.name]))?;
             // przed przeniesieniem: potem tabel i domen z tym sortowaniem nie dałoby się przeczytać
             let tables = catalog::load_all_unbound(&mut *w)?;
-            let domains = catalog::load_all_types(&mut *w)?.1;
+            let catalog::Types { domains, composites, .. } = catalog::load_all_types(&mut *w)?;
             catalog::drop_collation(w, &old_schema, &coll.name)?;
             def.schema = target.clone();
             catalog::save_collation(w, &def)?;
@@ -613,6 +634,11 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
             for mut d in domains {
                 if move_collation(&mut d.collation_schema, d.collation_name.as_deref(), &to) {
                     catalog::save_domain(w, &d)?;
+                }
+            }
+            for mut c in composites {
+                if move_attribute_collations(&mut c, &to) {
+                    catalog::save_composite(w, &c)?;
                 }
             }
             refresh_types(w, env)?;
@@ -856,6 +882,10 @@ fn resolve_type_name(w: &mut WriteView, env: Env, ty: &TypeName) -> Result<(Data
                         None => None,
                     };
                     Ok((full, enum_def))
+                }
+                UserType::Composite(def) => {
+                    let d = DataType::Composite(def.id);
+                    Ok((if *array { d.array_of() } else { d }, None))
                 }
             }
         }
@@ -3179,15 +3209,18 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[ObjectName], if_exis
             .into_iter()
             .filter(|v| select_uses_collation(&v.query, target_schema, target))
             .collect();
-        let dep_domains: Vec<DomainDef> = catalog::load_all_types(&mut *w)?
-            .1
+        let types = catalog::load_all_types(&mut *w)?;
+        let on_attribute = |a: &Attribute| a.collation_name.as_deref() == Some(target) && a.collation_schema.as_deref() == Some(target_schema);
+        let dep_composites: Vec<CompositeDef> = types.composites.into_iter().filter(|c| c.attributes.iter().any(on_attribute)).collect();
+        let dep_domains: Vec<DomainDef> = types
+            .domains
             .into_iter()
             .filter(|d| d.collation_name.as_deref() == Some(target) && d.collation_schema.as_deref() == Some(target_schema))
             .collect();
         let tables = catalog::load_all_unbound(&mut *w)?;
         let in_table = |t: &Table| t.columns.iter().any(matches_col) || t.indexes.iter().any(|ix| ix.collations.iter().any(matches_ix));
         let dependents = names::dependents(w, names::Kind::Collation, target_schema, target)?;
-        if (!dep_views.is_empty() || !dep_domains.is_empty() || !dependents.is_empty() || tables.iter().any(in_table)) && !cascade {
+        if (!dep_views.is_empty() || !dep_domains.is_empty() || !dep_composites.is_empty() || !dependents.is_empty() || tables.iter().any(in_table)) && !cascade {
             let msg = format!("cannot drop collation \"{}\" because other objects depend on it", n.name.text);
             return Err(sql_err_at("2BP01", msg, n.pos()).with_hint(CASCADE_HINT));
         }
@@ -3199,6 +3232,9 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[ObjectName], if_exis
             if let Some(still) = catalog::load_type(&mut *w, &d.schema, &d.name)? {
                 drop_user_type(w, env, still, n.pos(), true, "DROP COLLATION")?;
             }
+        }
+        for c in dep_composites {
+            drop_attributes(w, env, &c, &on_attribute)?;
         }
         drop_columns(w, env, &tables, &matches_col, &|ix| ix.collations.iter().any(matches_ix), "DROP COLLATION")?;
         catalog::drop_collation(w, target_schema, target)?;
@@ -3292,6 +3328,7 @@ fn expr_uses_collation(e: &Expr, schema: &str, name: &str) -> bool {
                 || subs.iter().any(|s| match s {
                     Subscript::Index(x) => expr_uses_collation(x, schema, name),
                     Subscript::Slice(l, u) => l.iter().chain(u).any(|x| expr_uses_collation(x, schema, name)),
+                    Subscript::Field(_) => false,
                 })
         }
         Expr::Case { operand, whens, otherwise, .. } => {
@@ -3369,22 +3406,12 @@ fn check_enum_label_len(label: &str, pos: usize) -> Result<()> {
 
 fn raw_user_type_id_of(ty: DataType) -> Option<u32> {
     match ty {
-        DataType::Enum(id) | DataType::Domain(id) => Some(id),
+        DataType::Enum(id) | DataType::Domain(id) | DataType::Composite(id) => Some(id),
         DataType::Array(a) => match a.element() {
-            DataType::Enum(id) | DataType::Domain(id) => Some(id),
+            DataType::Enum(id) | DataType::Domain(id) | DataType::Composite(id) => Some(id),
             _ => None,
         },
         _ => None,
-    }
-}
-
-fn enum_id_of(ty: DataType) -> Option<u32> {
-    match ty {
-        DataType::Enum(id) => Some(id),
-        _ => match ty.element() {
-            Some(DataType::Enum(id)) => Some(id),
-            _ => None,
-        },
     }
 }
 
@@ -3424,6 +3451,12 @@ pub fn alter_type(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alter
         .ok_or_else(|| sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()))?;
     if let AlterTypeAction::RenameTo(new_name) = action && let UserType::Domain(def) = ut {
         return rename_domain(w, env, &def, new_name);
+    }
+    if let UserType::Composite(def) = &ut {
+        return alter_composite(w, env, name, def, action);
+    }
+    if matches!(action, AlterTypeAction::RenameAttribute { .. } | AlterTypeAction::Attributes(_)) {
+        return Err(sql_err_at("42809", format!("\"{}\" is not a composite type", name.name.text), name.pos()));
     }
     let UserType::Enum(enum_arc) = ut else {
         return Err(sql_err_at("42809", format!("\"{}\" is not an enum", name.name.text), name.pos()));
@@ -3477,7 +3510,7 @@ pub fn alter_type(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alter
                 }
                 catalog::save_enum(w, &def)?;
                 refresh_enums(w, env)?;
-                rebuild_enum_indexes(w, env, def.id)?;
+                rebuild_type_indexes(w, env, &|t| t == DataType::Enum(def.id))?;
                 return Ok(());
             }
             catalog::save_enum(w, &def)?;
@@ -3514,15 +3547,18 @@ pub fn alter_type(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alter
             move_type(w, &UserType::Enum(Arc::new(def.clone())), &def.schema, &new_name.text)?;
             refresh_enums(w, env)
         }
+        AlterTypeAction::RenameAttribute { .. } | AlterTypeAction::Attributes(_) => unreachable!("handled above"),
     }
 }
 
-/// Przebudowuje klucze główne i indeksy B+drzewa odwołujące się do enuma po przeindeksowaniu `sort_order`.
-/// Indeksy GIN `array_ops` haszują `label_id`, więc nie wymagają przebudowy.
-fn rebuild_enum_indexes(w: &mut WriteView, env: Env, type_id: u32) -> Result<()> {
+/// Buduje od nowa klucze główne i indeksy na wartościach typu, o który pyta `changed` (także w środku typu złożonego): po zmianie
+/// kolejności etykiet albo atrybutów te same wartości mają inne klucze. GIN `array_ops` haszuje numer etykiety, więc zależy tylko od
+/// atrybutów.
+fn rebuild_type_indexes(w: &mut WriteView, env: Env, changed_type: &dyn Fn(DataType) -> bool) -> Result<()> {
     let tables = catalog::load_all(w)?;
     for mut t in tables {
-        let pk_uses = t.primary_key.iter().any(|&c| enum_id_of(t.columns[c].ty) == Some(type_id));
+        let uses = |c: usize| t.columns[c].ty.holds(changed_type);
+        let pk_uses = t.primary_key.iter().any(|&c| uses(c));
         if pk_uses {
             env.check_unused(w, &t.schema, &t.name, "ALTER TYPE")?;
             let new = t.clone();
@@ -3533,10 +3569,10 @@ fn rebuild_enum_indexes(w: &mut WriteView, env: Env, type_id: u32) -> Result<()>
         let mut changed = false;
         for i in 0..t.indexes.len() {
             let ix = &t.indexes[i];
-            if !ix.is_btree() {
+            if !ix.is_btree() && !ix.columns.iter().any(|&c| t.columns[c].ty.element().is_some_and(DataType::is_row)) {
                 continue;
             }
-            let col_uses = ix.columns.iter().any(|&c| enum_id_of(t.columns[c].ty) == Some(type_id));
+            let col_uses = ix.columns.iter().any(|&c| t.columns[c].ty.holds(changed_type));
             let expr_uses = !ix.exprs().next().is_none() || ix.predicate.is_some();
             if col_uses || expr_uses {
                 env.check_unused(w, &t.schema, &t.name, "ALTER TYPE")?;
@@ -3549,6 +3585,147 @@ fn rebuild_enum_indexes(w: &mut WriteView, env: Env, type_id: u32) -> Result<()>
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------- typy złożone (0.12.0, 24b)
+
+fn attribute(w: &mut WriteView, env: Env, spec: &AttributeSpec, number: u32) -> Result<Attribute> {
+    let (ty, _) = resolve_type_name(w, env, &spec.ty)?;
+    storable(ty, spec.name.pos)?;
+    let (collation_schema, collation_name, collation) = resolve_column_collation(w, env.search_path(), ty, spec.collation.as_ref())?;
+    Ok(Attribute { number, name: spec.name.text.clone(), ty, collation_schema, collation_name, collation, comment: None })
+}
+
+pub fn create_composite(w: &mut WriteView, env: Env, name: &ObjectName, specs: &[AttributeSpec]) -> Result<()> {
+    let schema = target_schema(w, env, name)?;
+    if catalog::type_name_taken(&mut *w, &schema, &name.name.text)? {
+        return Err(sql_err_at("42710", format!("type \"{}\" already exists", name.name.text), name.name.pos));
+    }
+    if specs.len() > composite::MAX_ATTRIBUTES {
+        return Err(sql_err("54011", format!("tables can have at most {} columns", composite::MAX_ATTRIBUTES)));
+    }
+    let mut attributes: Vec<Attribute> = Vec::with_capacity(specs.len());
+    for (i, s) in specs.iter().enumerate() {
+        if attributes.iter().any(|a| a.name == s.name.text) {
+            return Err(sql_err_at("42701", format!("column \"{}\" specified more than once", s.name.text), s.name.pos));
+        }
+        attributes.push(attribute(w, env, s, i as u32 + 1)?);
+    }
+    let id = catalog::alloc_type_id(w, &env.shared.objects)?;
+    let next_number = attributes.len() as u32 + 1;
+    catalog::save_composite(w, &CompositeDef { id, schema, name: name.name.text.clone(), attributes, next_number, comment: None })?;
+    refresh_types(w, env)
+}
+
+fn alter_composite(w: &mut WriteView, env: Env, name: &ObjectName, old: &CompositeDef, action: &AlterTypeAction) -> Result<()> {
+    let actions = match action {
+        AlterTypeAction::AddValue { .. } | AlterTypeAction::RenameValue { .. } => {
+            return Err(sql_err_at("42809", format!("\"{}\" is not an enum", name.name.text), name.pos()));
+        }
+        AlterTypeAction::RenameTo(to) => {
+            if catalog::type_name_taken(&mut *w, &old.schema, &to.text)? {
+                return Err(sql_err_at("42710", format!("type \"{}\" already exists", to.text), to.pos));
+            }
+            view::before_type_rename(w, env, &old.schema, &old.name, &to.text)?;
+            move_type(w, &UserType::Composite(Arc::new(old.clone())), &old.schema, &to.text)?;
+            return refresh_types(w, env);
+        }
+        AlterTypeAction::RenameAttribute { old: from, new } => {
+            let mut def = old.clone();
+            let i = def.position(&from.text).ok_or_else(|| sql_err_at("42703", format!("column \"{}\" does not exist", from.text), from.pos))?;
+            if def.position(&new.text).is_some() {
+                return Err(sql_err_at("42701", format!("column \"{}\" of relation \"{}\" already exists", new.text, def.name), new.pos));
+            }
+            super::labels::attribute_renamed(w, env, def.id, &from.text, &new.text)?;
+            def.attributes[i].name = new.text.clone();
+            catalog::save_composite(w, &def)?;
+            refresh_types(w, env)?;
+            return verify_uses(w, env, &def);
+        }
+        AlterTypeAction::Attributes(list) => list,
+    };
+    let mut def = old.clone();
+    for a in actions {
+        let missing = |n: &Name| sql_err_at("42703", format!("column \"{}\" of relation \"{}\" does not exist", n.text, old.name), n.pos);
+        match a {
+            AttributeAction::Add(spec) => {
+                if def.position(&spec.name.text).is_some() {
+                    let msg = format!("column \"{}\" of relation \"{}\" already exists", spec.name.text, def.name);
+                    return Err(sql_err_at("42701", msg, spec.name.pos));
+                }
+                if def.attributes.len() >= composite::MAX_ATTRIBUTES {
+                    return Err(sql_err("54011", format!("tables can have at most {} columns", composite::MAX_ATTRIBUTES)));
+                }
+                let added = attribute(w, env, spec, def.next_number)?;
+                not_inside_itself(&def, &added, spec.name.pos)?;
+                def.next_number = def.next_number.checked_add(1).ok_or_else(|| sql_err("54000", "attribute number limit exceeded"))?;
+                def.attributes.push(added);
+            }
+            AttributeAction::Drop { name, if_exists, .. } => match def.position(&name.text) {
+                Some(i) => drop(def.attributes.remove(i)),
+                None if *if_exists => {}
+                None => return Err(missing(name)),
+            },
+            AttributeAction::Alter(spec) => {
+                let i = def.position(&spec.name.text).ok_or_else(|| missing(&spec.name))?;
+                let users = catalog::load_all_unbound(&mut *w)?;
+                let used = |t: &Table| t.columns.iter().find(|c| c.ty.holds(&|t| t == DataType::Composite(def.id))).map(|c| c.name.clone());
+                if let Some((t, c)) = users.iter().find_map(|t| Some((t.name.as_str(), used(t)?))) {
+                    return Err(sql_err_at("0A000", format!("cannot alter type \"{}\" because column \"{t}.{c}\" uses it", def.name), spec.name.pos));
+                }
+                // nowy numer: wartość sprzed zmiany (np. w zmiennej funkcji) nie może trafić do pliku jako wartość nowego typu
+                let changed = attribute(w, env, spec, def.next_number)?;
+                not_inside_itself(&def, &changed, spec.name.pos)?;
+                def.next_number = def.next_number.checked_add(1).ok_or_else(|| sql_err("54000", "attribute number limit exceeded"))?;
+                def.attributes[i] = Attribute { comment: def.attributes[i].comment.take(), ..changed };
+            }
+        }
+    }
+    replace_composite(w, env, &def)
+}
+
+/// Zapisuje zmienioną listę atrybutów. Wierszy nie przepisuje: atrybuty mają w nich stałe numery.
+fn replace_composite(w: &mut WriteView, env: Env, def: &CompositeDef) -> Result<()> {
+    let holds = |t: DataType| t == DataType::Composite(def.id);
+    for t in catalog::load_all_unbound(&mut *w)?.iter().filter(|t| t.columns.iter().any(|c| c.ty.holds(&holds))) {
+        env.check_unused(w, &t.schema, &t.name, "ALTER TYPE")?;
+        rowlock::table(t.id, &t.name)?;
+    }
+    catalog::save_composite(w, def)?;
+    refresh_types(w, env)?;
+    verify_uses(w, env, def)?;
+    rebuild_type_indexes(w, env, &holds)
+}
+
+/// Czy widoki i zapisane wyrażenia dalej działają po zmianie atrybutów?
+fn verify_uses(w: &mut WriteView, env: Env, def: &CompositeDef) -> Result<()> {
+    super::labels::verify(w, env).map_err(|e| match e {
+        Error::Sql(s) => sql_err("2BP01", format!("cannot alter type {} because other objects depend on it", def.display_name())).with_detail(s.message),
+        e => e,
+    })
+}
+
+fn not_inside_itself(def: &CompositeDef, a: &Attribute, pos: usize) -> Result<()> {
+    if a.ty.holds(&|t| t == DataType::Composite(def.id)) {
+        return Err(sql_err_at("42P16", format!("composite type {} cannot be made a member of itself", def.display_name()), pos));
+    }
+    Ok(())
+}
+
+/// `CASCADE` przy usuwaniu typu albo sortowania: typ złożony traci atrybuty, które go używają.
+fn drop_attributes(w: &mut WriteView, env: Env, def: &CompositeDef, gone: &dyn Fn(&Attribute) -> bool) -> Result<()> {
+    let Some(UserType::Composite(now)) = catalog::load_type(&mut *w, &def.schema, &def.name)? else { return Ok(()) };
+    let mut now = (*now).clone();
+    now.attributes.retain(|a| !gone(a));
+    replace_composite(w, env, &now)
+}
+
+fn move_attribute_collations(def: &mut CompositeDef, to: NewHome) -> bool {
+    let mut moved = false;
+    for a in &mut def.attributes {
+        moved |= move_collation(&mut a.collation_schema, a.collation_name.as_deref(), to);
+    }
+    moved
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3567,7 +3744,7 @@ pub fn create_domain(
         return Err(sql_err_at("42710", format!("type \"{}\" already exists", name.name.text), name.name.pos));
     }
     let (base_type, _) = resolve_type_name(w, env, ty)?;
-    if base_type == DataType::Record || base_type.element() == Some(DataType::Record) {
+    if base_type.element().unwrap_or(base_type) == DataType::Record {
         return Err(sql_err_at("42804", format!("\"{}\" is not a valid base type for a domain", base_type.base_name()), name.name.pos));
     }
     storable(base_type, name.name.pos)?;
@@ -3652,6 +3829,10 @@ fn validate_domain_in_tables(
     let tables = catalog::load_all(w)?;
     for t in tables {
         let cols: Vec<usize> = t.columns.iter().enumerate().filter(|(_, c)| matches_ty(c.ty)).map(|(i, _)| i).collect();
+        // jak w PostgreSQL: wartości schowanych w typie złożonym nie sprawdzamy, tylko odmawiamy
+        if let Some(c) = t.columns.iter().find(|c| !matches_ty(c.ty) && c.ty.holds(&matches_ty)) {
+            return Err(sql_err("0A000", format!("cannot alter type \"{}\" because column \"{}.{}\" uses it", def.name, t.name, c.name)));
+        }
         if cols.is_empty() {
             continue;
         }
@@ -3869,8 +4050,11 @@ pub(super) fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usi
     let t_schema = ut.schema().to_string();
     let t_name = ut.name().to_string();
     let matches_col = |c: &Column| raw_user_type_id_of(c.ty) == Some(id);
+    let types = catalog::load_all_types(&mut *w)?;
     let dep_domains: Vec<DomainDef> =
-        catalog::load_all_types(&mut *w)?.1.into_iter().filter(|d| d.id != id && raw_user_type_id_of(d.base_type) == Some(id)).collect();
+        types.domains.into_iter().filter(|d| d.id != id && raw_user_type_id_of(d.base_type) == Some(id)).collect();
+    let on_attribute = |a: &Attribute| raw_user_type_id_of(a.ty) == Some(id);
+    let dep_composites: Vec<CompositeDef> = types.composites.into_iter().filter(|c| c.attributes.iter().any(on_attribute)).collect();
     let dep_views: Vec<_> = catalog::load_all_views(&mut *w)?
         .into_iter()
         .filter(|v| {
@@ -3887,11 +4071,12 @@ pub(super) fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usi
             f.params.iter().any(|p| raw_user_type_id_of(p.ty) == Some(id))
                 || matches!(f.return_type, ReturnType::Value(ty) if raw_user_type_id_of(ty) == Some(id))
                 || f.outs.iter().any(|(_, ty)| raw_user_type_id_of(*ty) == Some(id))
+                || f.row_of.as_ref().is_some_and(|(s, n)| *s == t_schema && *n == t_name)
         })
         .collect();
-    if (!dep_domains.is_empty() || !dep_views.is_empty() || table_depends || !dependents.is_empty() || !dep_funcs.is_empty()) && !cascade {
+    if (!dep_domains.is_empty() || !dep_composites.is_empty() || !dep_views.is_empty() || table_depends || !dependents.is_empty() || !dep_funcs.is_empty()) && !cascade {
         let what = match ut {
-            UserType::Enum(_) => "type",
+            UserType::Enum(_) | UserType::Composite(_) => "type",
             UserType::Domain(_) => "domain",
         };
         let msg = format!("cannot drop {what} {} because other objects depend on it", ut.display_name());
@@ -3901,6 +4086,9 @@ pub(super) fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usi
         if let Some(still) = catalog::load_type(&mut *w, &d.schema, &d.name)? {
             drop_user_type(w, env, still, pos, true, cmd)?;
         }
+    }
+    for c in dep_composites {
+        drop_attributes(w, env, &c, &on_attribute)?;
     }
     for f in dep_funcs {
         let exists = catalog::load_functions(&mut *w, &f.schema, f.name())?
@@ -3919,6 +4107,7 @@ pub(super) fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usi
     match ut {
         UserType::Enum(def) => catalog::drop_enum(w, &def)?,
         UserType::Domain(def) => catalog::drop_domain(w, &def)?,
+        UserType::Composite(def) => catalog::drop_composite(w, &def)?,
     }
     refresh_types(w, env)
 }
@@ -3963,6 +4152,7 @@ fn expr_uses_type(e: &Expr, schema: &str, name: &str) -> bool {
                 || subs.iter().any(|s| match s {
                     Subscript::Index(x) => expr_uses_type(x, schema, name),
                     Subscript::Slice(l, u) => l.iter().chain(u).any(|x| expr_uses_type(x, schema, name)),
+                    Subscript::Field(_) => false,
                 })
         }
         Expr::Case { operand, whens, otherwise, .. } => {

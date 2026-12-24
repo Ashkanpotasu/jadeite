@@ -53,6 +53,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.TIMESTAMPTZ -> Types.TIMESTAMP_WITH_TIMEZONE;
             case Wire.BIT -> Types.BIT; // jak sterownik PostgreSQL
             case Wire.ARRAY -> Types.ARRAY;
+            case Wire.COMPOSITE -> Types.STRUCT;
             default -> Types.OTHER; // uuid, json, jsonb, interval, tsvector, tsquery, wektory, bit varying
         };
     }
@@ -65,9 +66,9 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             if (elem == null) {
                 return "_unknown";
             }
-            return "_" + (elem.kind() == Wire.ENUM && elem.typeName() != null ? elem.typeName() : JadeiteArray.typeName(elem.kind()));
+            return "_" + ((elem.kind() == Wire.ENUM || elem.kind() == Wire.COMPOSITE) && elem.typeName() != null ? elem.typeName() : JadeiteArray.typeName(elem.kind()));
         }
-        if (c.kind() == Wire.ENUM && c.typeName() != null) {
+        if ((c.kind() == Wire.ENUM || c.kind() == Wire.COMPOSITE) && c.typeName() != null) {
             return c.typeName();
         }
         return JadeiteArray.typeName(c.kind());

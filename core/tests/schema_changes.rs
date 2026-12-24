@@ -31,6 +31,8 @@ const SETUP: &[&str] = &[
     "CREATE SCHEMA s2",
     "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
     "CREATE DOMAIN pos AS int CHECK (VALUE > 0)",
+    "CREATE TYPE pair AS (p pos, m mood, s text)",
+    "CREATE TYPE s1.duo AS (one pair, list pair[])",
     "CREATE SEQUENCE sq",
     "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 2'",
     "CREATE FUNCTION s1.g(x int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN x + 1; END $$",
@@ -61,6 +63,13 @@ const SETUP: &[&str] = &[
     "CREATE VIEW jr AS SELECT r.m, (jsonb_populate_record(NULL::t, '{\"m\": \"ok\"}')).b, q.id FROM jsonb_to_record('{\"m\": \"ok\"}') AS r(m mood, p pos, s text COLLATE s1.ci), jsonb_populate_recordset(NULL::s1.u, '[{\"id\": 4}]') q",
     "CREATE FUNCTION ins() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
     "CREATE TRIGGER vt INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION ins()",
+    "CREATE TABLE s1.pairs (id int PRIMARY KEY, a pair DEFAULT '(1,ok,x)', b s1.duo, m int GENERATED ALWAYS AS (length((a).s)) STORED, UNIQUE (a), CHECK ((a).p < 90))",
+    "INSERT INTO s1.pairs (id, a, b) VALUES (1, ROW(1, 'ok', 'a'), ROW(ROW(2, 'sad', NULL), ARRAY[ROW(3, 'ok', 'z')::pair])), (2, NULL, NULL)",
+    "CREATE INDEX pi ON s1.pairs (((b).one.s), ((a).m)) WHERE (a).m <> 'sad'",
+    "CREATE VIEW s2.pv AS SELECT id, (a).p AS b, (b).one, ((b).list[1]).m, a = '(1,ok,a)' AS c FROM s1.pairs ORDER BY (a).s",
+    "CREATE VIEW ps AS SELECT (p.a).*, p.id FROM s1.pairs p",
+    "CREATE DOMAIN s2.dp AS pair CHECK ((VALUE).p <> 13)",
+    "CREATE FUNCTION mk(x int) RETURNS pair LANGUAGE sql IMMUTABLE AS 'SELECT x, NULL::mood, NULL::text'",
     "CREATE FUNCTION rows_of() RETURNS SETOF t LANGUAGE sql AS 'SELECT * FROM t'",
     "CREATE TRIGGER tg BEFORE UPDATE OF a ON t FOR EACH ROW WHEN (OLD.a <> NEW.a) EXECUTE FUNCTION tr()",
 ];
@@ -117,6 +126,22 @@ const CHANGES: &[&str] = &[
     "ALTER TYPE {e} ADD VALUE '{l}' BEFORE '{l}'",
     "DROP TYPE {e}{k}",
     "CREATE TYPE {s}.{n} AS ENUM ('ok', 'sad', 'it''s')",
+    "ALTER TYPE {o} RENAME TO {n}",
+    "ALTER TYPE {o} SET SCHEMA {s}",
+    "ALTER TYPE {o} RENAME ATTRIBUTE {i} TO {i}",
+    "ALTER TYPE {o} RENAME ATTRIBUTE {i} TO {i}",
+    "ALTER TYPE {o} ADD ATTRIBUTE {i} {y}",
+    "ALTER TYPE {o} ADD ATTRIBUTE {i} {o}[]",
+    "ALTER TYPE {o} DROP ATTRIBUTE {i}{k}",
+    "ALTER TYPE {o} ALTER ATTRIBUTE {i} TYPE {y}",
+    "CREATE TYPE {s}.{n} AS ({i} {y}, list {o}[])",
+    "DROP TYPE {o}{k}",
+    "COMMENT ON COLUMN {o}.{i} IS 'i'",
+    "UPDATE s1.pairs SET a.{i} = NULL, b.one.{i} = '5'",
+    "CREATE VIEW {s}.{n} AS SELECT (a).{i}, id FROM s1.pairs WHERE (b).one.{i} IS NULL",
+    "ALTER TABLE s1.pairs ADD CHECK ((a).{i} IS NOT NULL OR id > 0)",
+    "CREATE INDEX {n} ON s1.pairs (((a).{i}))",
+    "ALTER FUNCTION mk(int) SET SCHEMA {s}",
     "ALTER DOMAIN {d} RENAME TO {n}",
     "ALTER DOMAIN {d} SET SCHEMA {s}",
     "ALTER DOMAIN {d} ADD CHECK (f(VALUE) < 1000)",
@@ -197,7 +222,7 @@ fn column(s: &Session, sql: &str) -> Vec<String> {
     s.query(sql, &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect()
 }
 
-struct Names { tables: Vec<String>, views: Vec<String>, functions: Vec<String>, enums: Vec<String>, domains: Vec<String>, sequences: Vec<String> }
+struct Names { tables: Vec<String>, views: Vec<String>, functions: Vec<String>, composites: Vec<String>, enums: Vec<String>, domains: Vec<String>, sequences: Vec<String> }
 
 fn names(s: &Session) -> Names {
     let list = |sql: &str| column(s, sql);
@@ -206,6 +231,7 @@ fn names(s: &Session) -> Names {
         tables: list(&format!("SELECT table_schema || '.' || quote FROM (SELECT table_schema, table_name AS quote FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND table_schema {user}) x ORDER BY 1")),
         views: list(&format!("SELECT table_schema || '.' || table_name FROM information_schema.views WHERE table_schema {user} ORDER BY 1")),
         functions: list(&format!("SELECT routine_schema || '.' || routine_name FROM information_schema.routines WHERE routine_schema {user} AND data_type = 'integer' ORDER BY 1")),
+        composites: list(&format!("SELECT user_defined_type_schema || '.' || user_defined_type_name FROM information_schema.user_defined_types WHERE user_defined_type_category = 'STRUCTURED' AND user_defined_type_schema {user} ORDER BY 1")),
         enums: list(&format!("SELECT DISTINCT udt_schema || '.' || udt_name FROM information_schema.columns WHERE data_type = 'USER-DEFINED' AND table_schema {user} ORDER BY 1")),
         domains: list(&format!("SELECT domain_schema || '.' || domain_name FROM information_schema.domains WHERE domain_schema {user} ORDER BY 1")),
         sequences: list(&format!("SELECT sequence_schema || '.' || sequence_name FROM information_schema.sequences WHERE sequence_schema {user} ORDER BY 1")),
@@ -251,13 +277,16 @@ fn fill(rng: &mut Rng, template: &str, n: &Names) -> String {
             "r" => if rng.next(2) == 0 { of(rng, &n.tables) } else { of(rng, &n.views) },
             "f" => of(rng, &n.functions),
             "e" => of(rng, &n.enums),
+            "o" => of(rng, &n.composites),
+            "i" => rng.pick(&["p", "m", "s", "one", "\"X y\""]).to_string(),
             "d" => of(rng, &n.domains),
             "q" => of(rng, &n.sequences),
             "c" => rng.pick(&["a", "b", "c", "m", "id", "\"order\"", "g", "\"X y\""]).to_string(),
             "n" => rng.pick(&["t", "u", "v", "w", "x", "f", "g", "sq", "mood", "pos", "\"user\"", "ti", "\"A b\"", "tg", "u_b_key", "t_a_check"]).to_string(),
             "s" => rng.pick(SCHEMAS).to_string(),
             "l" => rng.pick(&["sad", "ok", "happy", "new", "it''s"]).to_string(),
-            "y" => match rng.next(7) {
+            "y" => match rng.next(8) {
+                7 => of(rng, &n.composites),
                 0 => of(rng, &n.enums),
                 1 | 2 => of(rng, &n.domains),
                 3 => "bigint".into(),
