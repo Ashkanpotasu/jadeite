@@ -533,7 +533,7 @@ pub fn eval_sqljson<'a>(c: &'a SqlJson, row: &'a [Value], cx: Subqueries<'a>) ->
         Op::Object { absent, unique, binary } => build_object(args, *absent, *unique, *binary)?,
         Op::Array { absent, binary } => build_array(args, *absent, *binary)?,
         Op::ArrayOf { binary } => match args.pop() {
-            Some(Value::Array(a)) if !a.is_empty() => build_array(a.into_elements(), true, *binary)?,
+            Some(Value::Array(a)) => build_array(a.into_elements(), true, *binary)?,
             _ => return Ok(Value::Null),
         },
         Op::ParseUnique => match args.pop() {
@@ -850,10 +850,10 @@ impl Binder<'_> {
         let bound = self.bind(e)?;
         let b = match bound.1 {
             Ty::Is(DataType::Jsonpath) => bound.0,
-            Ty::Is(t) => {
+            Ty::Is(t) if !t.storage_type().is_string() => {
                 return Err(sql_err("42804", format!("JSON path expression must be of type jsonpath, not of type {}", shown(t))));
             }
-            Ty::Unknown => self.explicit_cast(bound, DataType::Jsonpath)?.0,
+            _ => self.explicit_cast(bound, DataType::Jsonpath)?.0,
         };
         jsonpath::watch_zone(&b);
         Ok(b)

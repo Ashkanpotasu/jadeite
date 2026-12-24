@@ -1,0 +1,13 @@
+# Świadome różnice wobec PostgreSQL: instrukcja<TAB>wynik w Jadeite. Każda z powodem.
+
+# Typ wiersza tabeli w `RETURNING` wymaga typów złożonych, a tych jeszcze nie ma (site/docs/limitations.md).
+SELECT JSON_QUERY(jsonb '{"a": 7, "b": "xyz"}', '$' RETURNING t)	ERROR 42704
+
+# Błąd PostgreSQL: `jsonb` zamieniane na `varchar` oddaje pierwsze bajty postaci binarnej (znak o kodzie 1) zamiast tekstu dokumentu.
+SELECT JSON_SERIALIZE('{ "a" : 1 }'), JSON_SERIALIZE(jsonb '{ "a" : 1 }' RETURNING varchar), JSON_SERIALIZE('1' RETURNING bytea)	{ "a" : 1 }|{"a": 1}|\\x31
+
+# Bez ORDER BY kolejność jest dowolna: PostgreSQL sortuje wiersze raz dla całego zapytania i `JSON_OBJECTAGG` dostaje je w kolejności sąsiedniego agregatu.
+SELECT JSON_ARRAYAGG(v ORDER BY k DESC), JSON_ARRAYAGG(v ORDER BY k NULL ON NULL), JSON_OBJECTAGG(k: v), JSON_OBJECTAGG(k VALUE v ABSENT ON NULL RETURNING jsonb) FROM n	[3, 1]|[1, null, 3]|{ "a" : 1, "b" : null, "c" : 3 }|{"a": 1, "c": 3}
+
+# Wynik zależy od strefy sesji, więc taki indeks w innej strefie dawałby złe wyniki. PostgreSQL tego nie zauważa, my odmawiamy.
+CREATE INDEX jz ON j (JSON_VALUE(doc, '$.a' RETURNING timestamptz))	ERROR 42P17

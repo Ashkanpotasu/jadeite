@@ -52,6 +52,7 @@ fn json_value() {
     let db = db(&[]);
     check(&db, &[
         ("SELECT JSON_VALUE('{\"a\": \"x y\"}', '$.a'), JSON_VALUE(jsonb 'true', '$'), JSON_VALUE(jsonb '1.50', '$'), JSON_VALUE(jsonb 'null', '$')", "x y|t|1.50|NULL"),
+        ("SELECT JSON_VALUE(jsonb '[4, 5]', p), JSON_VALUE(jsonb '1', '$'::varchar) FROM (VALUES ('$[0]'), ('$[1]')) v(p)", "4|1 / 5|1"),
         ("SELECT JSON_VALUE(NULL::jsonb, '$'), JSON_VALUE(jsonb '1', NULL), JSON_VALUE(json '{\"a\": 5}', '$.a' RETURNING int) + 1", "NULL|NULL|6"),
         ("SELECT JSON_VALUE(jsonb '\"2026-01-02\"', '$' RETURNING date) + 1", "2026-01-03"),
         ("SELECT JSON_VALUE(jsonb '{}', '$.a'), JSON_VALUE(jsonb '{}', '$.a' DEFAULT 'z' ON EMPTY), JSON_VALUE(jsonb '{}', 'strict $.a' DEFAULT 'z' ON EMPTY DEFAULT 'e' ON ERROR)", "NULL|z|e"),
@@ -120,7 +121,7 @@ fn constructors() {
     check(&db, &[
         ("SELECT JSON_OBJECT(), JSON_OBJECT('a': 1, 'b' VALUE NULL), JSON_OBJECT('a': 1, 'b': NULL ABSENT ON NULL), JSON_OBJECT('b': 1, 'a': 'x' RETURNING jsonb)", "{}|{\"a\" : 1, \"b\" : null}|{\"a\" : 1}|{\"a\": \"x\", \"b\": 1}"),
         ("SELECT JSON_ARRAY(), JSON_ARRAY(1, 'a', NULL), JSON_ARRAY(1, NULL NULL ON NULL), JSON_ARRAY('[1]', '[1]' FORMAT JSON RETURNING jsonb)", "[]|[1, \"a\"]|[1, null]|[\"[1]\", [1]]"),
-        ("SELECT JSON_ARRAY(SELECT v FROM n ORDER BY k DESC), JSON_ARRAY(SELECT v FROM n WHERE false)", "[3, 1]|NULL"),
+        ("SELECT JSON_ARRAY(SELECT v FROM n ORDER BY k DESC), JSON_ARRAY(SELECT v FROM n WHERE false)", "[3, 1]|[]"),
         ("SELECT JSON('{\"a\" : 1, \"a\" : 2}'), JSON_SCALAR(1.50), JSON_SCALAR('a\"b'), JSON_SCALAR(NULL), JSON_SERIALIZE('{ \"a\" : 1 }'), JSON_SERIALIZE(jsonb '{ \"a\" : 1 }' RETURNING varchar)", "{\"a\" : 1, \"a\" : 2}|1.50|\"a\\\"b\"|NULL|{ \"a\" : 1 }|{\"a\": 1}"),
         ("SELECT JSON_ARRAYAGG(v ORDER BY k DESC), JSON_ARRAYAGG(v ORDER BY k NULL ON NULL), JSON_OBJECTAGG(k: v), JSON_OBJECTAGG(k VALUE v ABSENT ON NULL RETURNING jsonb) FROM n", "[3, 1]|[1, null, 3]|{ \"a\" : 1, \"b\" : null, \"c\" : 3 }|{\"a\": 1, \"c\": 3}"),
         ("SELECT json_agg_strict(v), jsonb_agg_strict(v) FILTER (WHERE k = 'b'), json_object_agg_strict(k, v) FILTER (WHERE k = 'b'), jsonb_object_agg_unique_strict(k, v) FROM n", "[1, 3]|[]|{  }|{\"a\": 1, \"c\": 3}"),
