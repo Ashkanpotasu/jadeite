@@ -1,0 +1,130 @@
+SELECT 0x1F, 0o17, 0b101, 1_000, 1_000.5_5, 0x_FF, 1e1_0, 0XfF	31|15|5|1000|1000.55|255|10000000000|255
+SELECT 0x7FFFFFFFFFFFFFFF, 0x8000000000000000, 0xFFFFFFFFFFFFFFFFFFFFFFFF, -0x10	9223372036854775807|9223372036854775808|79228162514264337593543950335|-16
+SELECT pg_typeof(0x7FFFFFFF), pg_typeof(0x80000000), pg_typeof(0x8000000000000000)	integer|bigint|numeric
+SELECT 0x	ERROR 42601
+SELECT 0x1G	ERROR 42601
+SELECT 0b12	ERROR 42601
+SELECT 0o8	ERROR 42601
+SELECT 1_	ERROR 42601
+SELECT 1__0	ERROR 42601
+SELECT 1_.5	ERROR 42601
+SELECT 1._5	ERROR 42601
+SELECT 100_a	ERROR 42601
+SELECT 100a	ERROR 42601
+SELECT '0x1F'::int, ' -0b11 '::int, '1_000'::bigint, '0x1F'::numeric, '1_000.25'::numeric, '-0o17'::numeric	31|-3|1000|31|1000.25|-15
+SELECT '1__0'::int	ERROR 22P02
+SELECT '0xFFFFFFFF'::int	ERROR 22003
+SELECT '-0x80000000'::int	-2147483648
+SELECT '_1'::int	ERROR 22P02
+SELECT '0x'::int	ERROR 22P02
+SELECT '1_'::numeric	ERROR 22P02
+SELECT '1_.5'::numeric	ERROR 22P02
+SELECT '1_0e1_0'::numeric	100000000000
+SELECT '1_0'::float8	ERROR 22P02
+SELECT 5 BETWEEN SYMMETRIC 9 AND 1, 5 NOT BETWEEN SYMMETRIC 9 AND 1, 5 BETWEEN ASYMMETRIC 9 AND 1	t|f|f
+SELECT 5 BETWEEN SYMMETRIC NULL AND 3, 5 BETWEEN SYMMETRIC NULL AND 7, 5 NOT BETWEEN SYMMETRIC 3 AND NULL, NULL BETWEEN SYMMETRIC 1 AND 2	<NULL>|<NULL>|<NULL>|<NULL>
+SELECT (1, 2) BETWEEN SYMMETRIC (3, 1) AND (0, 0), (1, 2) NOT BETWEEN SYMMETRIC (3, 1) AND (0, 0)	t|f
+SELECT 'b' BETWEEN SYMMETRIC 'c' AND 'a' AND true	t
+CREATE TABLE t (id int PRIMARY KEY, a int, b text, c int[])	
+CREATE TABLE s (id int, x int, y text)	
+INSERT INTO t VALUES (1, 1, 'a', '{1,2}'), (2, 2, 'b', NULL), (3, 3, 'c', '{9}')	
+INSERT INTO s VALUES (1, 10, 'ten'), (2, 20, 'twenty')	
+TABLE s	1|10|ten\n2|20|twenty
+TABLE ONLY s ORDER BY id DESC LIMIT 1	2|20|twenty
+(TABLE s) UNION ALL TABLE s ORDER BY 1, 2 LIMIT 3	1|10|ten\n1|10|ten\n2|20|twenty
+SELECT * FROM (TABLE s) z WHERE id IN (SELECT id FROM (TABLE s) y) ORDER BY id	1|10|ten\n2|20|twenty
+WITH q AS (TABLE s) TABLE q	1|10|ten\n2|20|twenty
+SELECT EXISTS (TABLE s)	t
+TABLE s WHERE id = 1	ERROR 42601
+TABLE nope	ERROR 42P01
+UPDATE t SET (a, b) = (5, 'five') WHERE id = 1 RETURNING *	1|5|five|{1,2}
+UPDATE t SET (a, b) = ROW(6, DEFAULT) WHERE id = 1 RETURNING *	1|6|<NULL>|{1,2}
+WITH u AS (UPDATE t SET (a, b) = (SELECT x, y FROM s WHERE s.id = t.id) RETURNING *) SELECT * FROM u ORDER BY id	1|10|ten|{1,2}\n2|20|twenty|<NULL>\n3|<NULL>|<NULL>|{9}
+UPDATE t SET (b, a) = (SELECT y, x FROM s WHERE s.id = 2), (c[1]) = ROW(7) WHERE id = 3 RETURNING *	3|20|twenty|{7}
+UPDATE t SET (c[1], b) = (SELECT t.id * 10, 'w' || t.id), c[2] = 0 WHERE id = 2 RETURNING *	2|20|w2|{20,0}
+UPDATE t SET (a, b) = (SELECT 1)	ERROR 42601
+UPDATE t SET (a, b) = (1, 2, 3)	ERROR 42601
+UPDATE t SET (a) = (1)	ERROR 0A000
+UPDATE t SET (a) = 1	ERROR 0A000
+UPDATE t SET (a) = (SELECT 1) WHERE id = 1 RETURNING a	1
+UPDATE t SET (a) = ROW(1), a = 2	ERROR 42601
+UPDATE t SET (a, a) = (1, 2)	ERROR 42601
+UPDATE t SET (a, b) = (SELECT x, y FROM s)	ERROR 21000
+UPDATE t SET (a, b) = (SELECT y, x FROM s LIMIT 1)	ERROR 42804
+UPDATE t SET (a, nope) = (1, 2)	ERROR 42703
+UPDATE t SET (a, b) = (SELECT * FROM s)	ERROR 42601
+INSERT INTO t VALUES (1, 100, 'hundred') ON CONFLICT (id) DO UPDATE SET (a, b) = (EXCLUDED.a, EXCLUDED.b || '!') RETURNING *	1|100|hundred!|{1,2}
+INSERT INTO t VALUES (1, 100, 'hundred') ON CONFLICT (id) DO UPDATE SET (a, b) = (SELECT x + EXCLUDED.a, y FROM s WHERE s.id = t.id) RETURNING *	1|110|ten|{1,2}
+MERGE INTO t USING s ON t.id = s.id AND s.id = 1 WHEN MATCHED THEN UPDATE SET (a, b) = (SELECT s.x + 1, s.y || t.id) RETURNING t.*	1|11|ten1|{1,2}
+UPDATE t SET (a, b) = (SELECT s.x * 2, u.y FROM s WHERE s.id = t.id) FROM s u WHERE u.id = t.id AND t.id = 2 RETURNING t.*	2|40|twenty|{20,0}
+SELECT * FROM t ORDER BY id	1|11|ten1|{1,2}\n2|40|twenty|{20,0}\n3|20|twenty|{7}
+INSERT INTO t VALUES (4, 4, 'd') RETURNING old.id, new.id, id, old.a IS NULL, new.*	<NULL>|4|4|t|4|4|d|<NULL>
+UPDATE t SET a = a + 10 WHERE id = 1 RETURNING old.a, new.a, a, new.a - old.a AS diff	11|21|21|10
+UPDATE t SET a = a + 10 WHERE id = 1 RETURNING WITH (OLD AS o, NEW AS n) o.a, n.a, n.*	21|31|1|31|ten1|{1,2}
+UPDATE t SET a = a + 10 WHERE id = 1 RETURNING WITH (OLD AS o) o.a, new.a	31|41
+UPDATE t SET a = a + 10 WHERE id = 1 RETURNING WITH (OLD AS o) old.a	ERROR 42P01
+UPDATE t SET a = a + 10 WHERE id = 1 RETURNING WITH (OLD AS o, OLD AS p) o.a	ERROR 42601
+UPDATE t SET a = a + 10 WHERE id = 1 RETURNING WITH (OLD AS t) t.a	ERROR 42712
+UPDATE t SET a = a + 10 WHERE id = 1 RETURNING WITH (OLD AS z, NEW AS z) z.a	ERROR 42712
+UPDATE t AS old SET a = a + 10 WHERE id = 1 RETURNING old.a, new.a	51|51
+UPDATE t SET id = id + 100, a = 0 WHERE id = 4 RETURNING old.id, new.id, *	4|104|104|0|d|<NULL>
+UPDATE t SET a = s.x FROM s WHERE s.id = t.id AND t.id = 2 RETURNING old.a, new.a, s.x, t.id	40|20|20|2
+DELETE FROM t WHERE id = 104 RETURNING old.id, new.id, id, new.b	104|<NULL>|104|<NULL>
+DELETE FROM t USING s WHERE s.id = t.id AND t.id = 2 RETURNING old.a, new.a, s.x, t.a	20|<NULL>|20|20
+WITH i AS (INSERT INTO t VALUES (1, 77, 'conf'), (9, 9, 'nine') ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a RETURNING old.a AS o, new.a AS n, old.id IS NULL AS inserted) SELECT * FROM i ORDER BY n	<NULL>|9|t\n51|77|f
+WITH m AS (MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = s.x WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x, 'm') WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING merge_action() AS act, old.id AS o, new.id AS n, new.a, t.id, s.x) SELECT * FROM m ORDER BY id	UPDATE|1|1|10|1|10\nINSERT|<NULL>|2|20|2|20\nDELETE|3|<NULL>|<NULL>|3|<NULL>\nDELETE|9|<NULL>|<NULL>|9|<NULL>
+UPDATE t SET a = 1 RETURNING old.zz	ERROR 42703
+UPDATE t SET a = 1 WHERE old.a = 1	ERROR 42P01
+UPDATE t SET a = old.a	ERROR 42P01
+CREATE VIEW v AS SELECT id AS k, a * 2 AS dbl, a FROM t	
+UPDATE v SET a = a + 1 WHERE k = 1 RETURNING old.dbl, new.dbl, dbl, old.*, new.*	20|22|22|1|20|10|1|22|11
+INSERT INTO v (k, a) VALUES (30, 3) RETURNING old.dbl, new.dbl	<NULL>|6
+DELETE FROM v WHERE k = 30 RETURNING old.dbl, new.dbl	6|<NULL>
+CREATE TABLE src (id int GENERATED BY DEFAULT AS IDENTITY (START 5 INCREMENT 5) PRIMARY KEY, code text NOT NULL UNIQUE DEFAULT 'x', n int DEFAULT 2 + 2 CONSTRAINT n_ok CHECK (src.n > 0), g int GENERATED ALWAYS AS (n * 2) STORED)	
+CREATE UNIQUE INDEX named_ix ON src (n DESC, lower(code)) WHERE n > 100	
+CREATE TABLE plain (LIKE src)	
+INSERT INTO plain (id, code) VALUES (1, 'a'), (1, 'a') RETURNING *	1|a|<NULL>|<NULL>\n1|a|<NULL>|<NULL>
+INSERT INTO plain (code) VALUES ('a')	ERROR 23502
+INSERT INTO plain (id) VALUES (1)	ERROR 23502
+CREATE TABLE full_copy (extra int, LIKE src INCLUDING ALL, tail text)	
+INSERT INTO full_copy (extra) VALUES (1) RETURNING *	1|5|x|4|8|<NULL>
+INSERT INTO full_copy (code) VALUES ('x')	ERROR 23505
+INSERT INTO full_copy (code, n) VALUES ('b', 0)	ERROR 23514
+INSERT INTO full_copy (code, n) VALUES ('B', 101), ('b', 101)	ERROR 23505
+SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_name = 'full_copy' AND constraint_name NOT LIKE '%not_null' ORDER BY 1	full_copy_code_key|UNIQUE\nfull_copy_pkey|PRIMARY KEY\nn_ok|CHECK
+SELECT column_name, is_nullable, is_identity, is_generated FROM information_schema.columns WHERE table_name = 'full_copy' ORDER BY ordinal_position	extra|YES|NO|NEVER\nid|NO|YES|NEVER\ncode|NO|NO|NEVER\nn|YES|NO|NEVER\ng|YES|NO|ALWAYS\ntail|YES|NO|NEVER
+CREATE TABLE some_parts (LIKE src INCLUDING ALL EXCLUDING INDEXES EXCLUDING DEFAULTS)	
+INSERT INTO some_parts (id, code, n) VALUES (1, 'q', 2), (1, 'q', 3) RETURNING *	1|q|2|4\n1|q|3|6
+SELECT constraint_name FROM information_schema.table_constraints WHERE table_name = 'some_parts' AND constraint_name NOT LIKE '%not_null' ORDER BY 1	n_ok
+CREATE TABLE bad (id int, LIKE src)	ERROR 42701
+CREATE TABLE bad (k int PRIMARY KEY, LIKE src INCLUDING INDEXES)	ERROR 42P16
+CREATE TABLE bad (LIKE nope)	ERROR 42P01
+CREATE TABLE bad (LIKE src INCLUDING foo)	ERROR 42601
+CREATE TABLE bad (LIKE src INCLUDING CONSTRAINTS, CONSTRAINT n_ok CHECK (n > 1))	ERROR 42710
+CREATE TABLE fromv (LIKE v INCLUDING ALL)	
+SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_name = 'fromv' ORDER BY ordinal_position	k|integer|YES\ndbl|integer|YES\na|integer|YES
+CREATE TABLE late (a int, b int, PRIMARY KEY (b, a) DEFERRABLE, UNIQUE (a) DEFERRABLE INITIALLY DEFERRED)	
+CREATE TABLE late2 (LIKE late INCLUDING INDEXES)	
+SELECT constraint_name, is_deferrable, initially_deferred FROM information_schema.table_constraints WHERE table_name = 'late2' AND constraint_name NOT LIKE '%not_null' ORDER BY 1	late2_a_key|YES|YES\nlate2_pkey|YES|NO
+CREATE TABLE nd (id int PRIMARY KEY, a int, b text, UNIQUE NULLS NOT DISTINCT (a, b))	
+INSERT INTO nd VALUES (1, 1, NULL), (2, NULL, 'x'), (3, NULL, NULL), (4, 1, 'x')	
+INSERT INTO nd VALUES (5, 1, NULL)	ERROR 23505
+INSERT INTO nd VALUES (5, NULL, NULL)	ERROR 23505
+INSERT INTO nd VALUES (5, NULL, NULL) ON CONFLICT (a, b) DO UPDATE SET id = 30 RETURNING *, old.id	30|<NULL>|<NULL>|3
+WITH i AS (INSERT INTO nd VALUES (5, NULL, 'x') ON CONFLICT DO NOTHING RETURNING id) SELECT count(*) FROM i	0
+UPDATE nd SET b = NULL WHERE id = 4	ERROR 23505
+UPDATE nd SET b = NULL, a = 2 WHERE id = 4 RETURNING *	4|2|<NULL>
+SELECT constraint_name, nulls_distinct FROM information_schema.table_constraints WHERE table_name = 'nd' AND constraint_type <> 'CHECK' AND constraint_name NOT LIKE '%not_null' ORDER BY 1	nd_a_b_key|NO\nnd_pkey|<NULL>
+CREATE TABLE u (a int UNIQUE NULLS NOT DISTINCT, b int UNIQUE NULLS DISTINCT, c int)	
+INSERT INTO u VALUES (NULL, NULL, 1), (1, NULL, NULL)	
+INSERT INTO u VALUES (NULL, 1, 1)	ERROR 23505
+CREATE UNIQUE INDEX uc ON u (c) INCLUDE (b) NULLS NOT DISTINCT WHERE a > 0	
+INSERT INTO u VALUES (2, 5, NULL)	ERROR 23505
+CREATE UNIQUE INDEX bad ON u (b) NULLS NOT DISTINCT	ERROR 23505
+CREATE INDEX plain_ix ON u (b) NULLS NOT DISTINCT	
+ALTER TABLE u ADD CONSTRAINT ub UNIQUE NULLS NOT DISTINCT (b)	ERROR 23505
+CREATE TABLE dn (a int, UNIQUE NULLS NOT DISTINCT (a) DEFERRABLE)	
+INSERT INTO dn VALUES (NULL), (NULL)	ERROR 23505
+CREATE TABLE dn2 (LIKE dn INCLUDING ALL)	
+INSERT INTO dn2 VALUES (NULL), (NULL)	ERROR 23505
+CREATE TABLE bad (a int UNIQUE NULLS FIRST)	ERROR 42601
