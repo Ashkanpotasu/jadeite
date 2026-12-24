@@ -261,9 +261,23 @@ pub(super) fn dependents(w: &mut WriteView, kind: Kind, schema: &str, name: &str
 
 /// Tekst wyrażenia ze schematami przy nazwach spoza schematu `schema`. `None` = bez zmian.
 pub fn anchor(w: &mut WriteView, env: Env, schema: &str, text: &str) -> Result<Option<String>> {
+    anchor_from(w, env.search_path(), schema, text)
+}
+
+/// [`anchor`] dla tekstu zapisanego już w opisie obiektu ze schematu `from`.
+pub fn reanchored(w: &mut WriteView, from: &str, schema: &str, text: &str) -> Result<Option<String>> {
+    if from == schema { Ok(None) } else { anchor_from(w, &stored_path(from), schema, text) }
+}
+
+/// Nazwa sekwencji (bez schematu) jako argument `nextval`.
+pub fn sequence_literal(name: &str) -> String {
+    shown(Kind::Sequence, None, name)
+}
+
+fn anchor_from(w: &mut WriteView, path: &[String], schema: &str, text: &str) -> Result<Option<String>> {
     let mut edits = Vec::new();
     for f in find(text)?.into_iter().filter(|f| f.schema.is_none()) {
-        let Some(here) = resolve(w, env.search_path(), &f)? else { continue };
+        let Some(here) = resolve(w, path, &f)? else { continue };
         // obiekt tymczasowy zniknie z sesją, więc trwały nie może od niego zależeć
         if here != schema && !temp::is_temp_schema(&here) {
             edits.push((f.start, f.end, shown(f.kind, Some(&here), &f.name)));

@@ -176,7 +176,9 @@ pub enum Expr {
     /// `x SIMILAR TO wzorzec` (wyrażenia SQL:2003, tłumaczone na ARE).
     SimilarTo { expr: Box<Expr>, pattern: Box<Expr>, escape: Option<Box<Expr>>, not: bool, pos: usize },
     In { expr: Box<Expr>, list: Vec<Expr>, not: bool, pos: usize },
-    Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr>, not: bool, pos: usize },
+    /// Kolumna `index` podzapytania z `SET (a, b) = (SELECT ...)`; zapytanie trzyma tylko kolumna 0.
+    SetColumn { select: Option<Box<Select>>, index: usize, columns: usize, pos: usize },
+    Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr>, not: bool, symmetric: bool, pos: usize },
     Cast { expr: Box<Expr>, to: TypeName, pos: usize },
     /// `expr COLLATE [schema.]"nazwa"`
     Collate { expr: Box<Expr>, collation: ObjectName, pos: usize },
@@ -388,7 +390,7 @@ pub enum Statement {
     /// `EXPLAIN [ANALYZE] instrukcja`: opis wykonania; z `ANALYZE` instrukcja naprawdę się wykonuje.
     Explain(ExplainOptions, Box<Statement>),
     Update(Update),
-    Delete { table: TableRef, using: Option<From>, filter: Option<Expr>, returning: Vec<SelectItem> },
+    Delete { table: TableRef, using: Option<From>, filter: Option<Expr>, returning: Returning },
     Merge(Box<Merge>),
     /// `WITH ... INSERT | UPDATE | DELETE | MERGE`; z `list` używane są tylko `with` i `recursive`.
     With { list: Box<Select>, body: Box<Statement> },
@@ -408,6 +410,8 @@ pub enum Statement {
         options: Vec<(bool, bool)>,
         /// Kolumny INCLUDE (przechowywane we wpisie, nie w kluczu).
         include: Vec<Name>,
+        /// `NULLS NOT DISTINCT` (tylko UNIQUE, w innym indeksie nic nie znaczy).
+        nulls_equal: bool,
         /// Klasa operatorów podana za każdą częścią (`jsonb_path_ops`).
         opclasses: Vec<Option<Name>>,
         /// Kolacje podane jawnie za każdą częścią (`COLLATE "nazwa"`).
@@ -503,12 +507,37 @@ pub struct CreateTable {
     /// `ON COMMIT` (tylko tabela tymczasowa).
     pub on_commit: Option<OnCommit>,
     pub columns: Vec<ColumnSpec>,
+    pub like: Vec<Like>,
     /// Nazwa ograniczenia (jeśli podano) i kolumny klucza.
     pub primary_key: Option<(Option<Name>, Vec<Name>, Deferral)>,
-    pub unique: Vec<(Option<Name>, Vec<Name>, Deferral)>,
+    pub unique: Vec<Unique>,
     /// Nazwa (jeśli podano), warunek i jego tekst.
     pub checks: Vec<(Option<Name>, Expr, String)>,
     pub foreign: Vec<(Option<Name>, References)>,
+}
+
+/// Ograniczenie UNIQUE tabeli albo kolumny.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unique {
+    pub name: Option<Name>,
+    pub columns: Vec<Name>,
+    /// `NULLS NOT DISTINCT`: NULL jest równy NULL-owi.
+    pub nulls_equal: bool,
+    pub defer: Deferral,
+}
+
+/// `LIKE wzór [{ INCLUDING | EXCLUDING } co ...]` w `CREATE TABLE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Like {
+    pub source: ObjectName,
+    /// Ile kolumn podanych wprost stoi wcześniej.
+    pub at: usize,
+    pub comments: bool,
+    pub constraints: bool,
+    pub defaults: bool,
+    pub generated: bool,
+    pub identity: bool,
+    pub indexes: bool,
 }
 
 /// `CREATE TABLE ... AS zapytanie [WITH [NO] DATA]`.
@@ -697,7 +726,24 @@ pub struct Insert {
     /// `OVERRIDING SYSTEM VALUE`
     pub overriding: bool,
     pub on_conflict: Option<OnConflict>,
-    pub returning: Vec<SelectItem>,
+    pub returning: Returning,
+}
+
+/// Lista RETURNING (pusta = brak klauzuli).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Returning {
+    pub items: Vec<SelectItem>,
+    /// `RETURNING WITH (OLD AS o, NEW AS n)`; `None` = zwykłe nazwy `old` i `new`.
+    pub old: Option<Name>,
+    pub new: Option<Name>,
+}
+
+impl std::ops::Deref for Returning {
+    type Target = Vec<SelectItem>;
+
+    fn deref(&self) -> &Vec<SelectItem> {
+        &self.items
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -735,7 +781,7 @@ pub struct Update {
     /// `UPDATE ... FROM` – dodatkowe źródła złączone z celem (każdy wiersz celu zmienia się co najwyżej raz).
     pub from: Option<From>,
     pub filter: Option<Expr>,
-    pub returning: Vec<SelectItem>,
+    pub returning: Returning,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -744,7 +790,7 @@ pub struct Merge {
     pub source: From,
     pub on: Expr,
     pub clauses: Vec<MergeClause>,
-    pub returning: Vec<SelectItem>,
+    pub returning: Returning,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -840,7 +886,7 @@ impl Expr {
                     then.visit_columns(f);
                 }
             }
-            Expr::Scalar(..) | Expr::Exists(_) | Expr::ArraySelect(..) => {}
+            Expr::Scalar(..) | Expr::Exists(_) | Expr::ArraySelect(..) | Expr::SetColumn { .. } => {}
             Expr::Quantified { expr, .. } => expr.visit_columns(f),
             Expr::QuantifiedArray { expr, array, .. } => {
                 expr.visit_columns(f);

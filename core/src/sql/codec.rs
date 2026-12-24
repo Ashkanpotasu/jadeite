@@ -348,7 +348,7 @@ pub fn index_entry_into(
             push_part(key, &row[c], ix, i);
         }
     }
-    let in_key = !ix.unique || nulls;
+    let in_key = !ix.unique || nulls && !ix.nulls_equal;
     // INCLUDE: kolumny przechowywane we wpisie (nie w kluczu); klucz wiersza z przedrostkiem długości
     if !ix.include.is_empty() {
         // w krótkim zapisie klucz wiersza jest raz: tu albo na końcu klucza

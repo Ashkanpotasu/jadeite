@@ -492,6 +492,8 @@ fn describe_subqueries<'b>(exprs: impl IntoIterator<Item = &'b Bound>, depth: us
             SubqueryKind::Scalar | SubqueryKind::CompareRow { single: true, .. } => "scalar",
             SubqueryKind::Compare { .. } | SubqueryKind::CompareRow { .. } => "IN/ANY/ALL",
             SubqueryKind::Array(_) => "ARRAY",
+            SubqueryKind::Column { index: 0, .. } => "SET",
+            SubqueryKind::Column { .. } => continue,
         };
         let when = if q.outer.is_empty() { "once" } else { "for each row" };
         out.push(Line { depth: depth + 1, text: format!("SubPlan ({kind}, {when})"), rows: None, id: None, details: Vec::new() });

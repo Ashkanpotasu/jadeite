@@ -68,7 +68,7 @@ const FUTURE_TYPES: &[&str] = &[
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
 const FUTURE_STATEMENTS: &[&str] = &[
     "analyze", "begin", "checkpoint", "close", "cluster", "commit", "copy", "deallocate", "declare", "discard", "end", "execute", "fetch",
-    "grant", "listen", "lock", "move", "notify", "prepare", "release", "revoke", "rollback", "savepoint", "start", "table", "unlisten",
+    "grant", "listen", "lock", "move", "notify", "prepare", "release", "revoke", "rollback", "savepoint", "start", "unlisten",
     "vacuum",
 ];
 
@@ -281,6 +281,11 @@ fn collect_calls_expr(e: &Expr, calls: &mut Vec<String>, tables: &mut Vec<String
         Expr::Scalar(s, _) | Expr::ArraySelect(s, _) | Expr::Exists(s) => {
             collect_calls(&Statement::Select(s.clone()), calls, tables);
         }
+        Expr::SetColumn { select, .. } => {
+            if let Some(s) = select {
+                collect_calls(&Statement::Select(s.clone()), calls, tables);
+            }
+        }
         Expr::Quantified { expr, select, .. } => {
             collect_calls_expr(expr, calls, tables);
             collect_calls(&Statement::Select(select.clone()), calls, tables);
@@ -383,6 +388,7 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
                 }
             }
             Expr::Scalar(s, _) | Expr::ArraySelect(s, _) | Expr::Exists(s) => walk_select(s, calls, tables),
+            Expr::SetColumn { select, .. } => select.iter().for_each(|s| walk_select(s, calls, tables)),
             Expr::Quantified { expr, select, .. } => {
                 walk_expr(expr, calls, tables);
                 walk_select(select, calls, tables);
@@ -619,7 +625,7 @@ fn parse_within(sql: &str, outer: usize) -> Result<Parsed> {
         });
     }
     let words = || p.toks.iter().filter_map(|t| if let Tok::Word(w) | Tok::Quoted(w) = &t.tok { Some(w.as_str()) } else { None });
-    let selects = words().filter(|w| *w == "select").count();
+    let selects = words().filter(|w| matches!(*w, "select" | "table")).count();
     let values = words().filter(|w| *w == "values").count();
     let reusable = match stmt {
         Statement::Select(_) => selects == 1 && values == 0,
@@ -1206,7 +1212,7 @@ impl<'a> Parser<'a> {
         }
         let Tok::Word(word) = self.peek().clone() else { return Err(self.unexpected()) };
         match word.as_str() {
-            "select" | "values" => Ok(Statement::Select(Box::new(self.select()?))),
+            "select" | "values" | "table" => Ok(Statement::Select(Box::new(self.select()?))),
             "with" => self.with_statement(),
             "explain" => {
                 self.advance();
@@ -2091,7 +2097,7 @@ impl<'a> Parser<'a> {
         })?;
         self.expect_op(")")?;
         let include = if self.eat_kw("include") { self.names()? } else { Vec::new() };
-        self.reject(&["nulls"])?;
+        let nulls_equal = self.nulls_equal()?;
         let mut with = Vec::new();
         if method == AccessMethod::Hnsw && self.eat_kw("with") {
             self.expect_op("(")?;
@@ -2111,7 +2117,17 @@ impl<'a> Parser<'a> {
             }
             false => None,
         };
-        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, include, opclasses, collations, with, predicate })
+        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, include, nulls_equal, opclasses, collations, with, predicate })
+    }
+
+    /// `[NULLS [NOT] DISTINCT]`: czy NULL-e są równe
+    fn nulls_equal(&mut self) -> Result<bool> {
+        if !self.eat_kw("nulls") {
+            return Ok(false);
+        }
+        let equal = self.eat_kw("not");
+        self.expect_kw("distinct")?;
+        Ok(equal)
     }
 
     /// Kolumna, `(wyrażenie)` albo wywołanie funkcji (także `schemat.funkcja(...)`).
@@ -2193,7 +2209,7 @@ impl<'a> Parser<'a> {
         let on_commit = self.on_commit()?;
         self.reject(&["tablespace"])?;
         self.expect_kw("as")?;
-        self.reject(&["execute", "table"])?;
+        self.reject(&["execute"])?;
         if !self.starts_query() {
             return Err(self.unexpected());
         }
@@ -2214,16 +2230,50 @@ impl<'a> Parser<'a> {
         if !self.is_op("(") || self.bare_names() {
             return self.create_table_as(name, if_not_exists, temporary);
         }
-        let mut t = CreateTable { name, if_not_exists, temporary, on_commit: None, columns: Vec::new(), primary_key: None, unique: vec![], checks: vec![], foreign: vec![] };
+        let mut t = CreateTable { name, if_not_exists, temporary, on_commit: None, columns: Vec::new(), like: vec![], primary_key: None, unique: vec![], checks: vec![], foreign: vec![] };
         self.expect_op("(")?;
         if !self.is_op(")") {
-            self.comma_list(|p| p.table_element(&mut t))?;
+            self.comma_list(|p| match p.eat_kw("like") {
+                true => p.like(&mut t),
+                false => p.table_element(&mut t),
+            })?;
         }
         self.expect_op(")")?;
         self.reject(&["inherits", "partition", "with", "without", "using"])?;
         t.on_commit = self.on_commit()?;
         self.reject(&["tablespace"])?;
         Ok(Statement::CreateTable(t))
+    }
+
+    /// `LIKE wzór [{ INCLUDING | EXCLUDING } co ...]` (słowo LIKE już przeczytane)
+    fn like(&mut self, t: &mut CreateTable) -> Result<()> {
+        let (source, at) = (self.object_name()?, t.columns.len());
+        let mut like = Like { source, at, comments: false, constraints: false, defaults: false, generated: false, identity: false, indexes: false };
+        loop {
+            let on = self.is_kw("including");
+            if !on && !self.is_kw("excluding") {
+                break;
+            }
+            self.advance();
+            let word = match self.peek() {
+                Tok::Word(w) => w.clone(),
+                _ => return Err(self.unexpected()),
+            };
+            match word.as_str() {
+                "comments" => like.comments = on,
+                "constraints" => like.constraints = on,
+                "defaults" => like.defaults = on,
+                "generated" => like.generated = on,
+                "identity" => like.identity = on,
+                "indexes" => like.indexes = on,
+                "compression" | "statistics" | "storage" => {} // nie mamy takich ustawień, więc nie ma czego kopiować
+                "all" => (like.comments, like.constraints, like.defaults, like.generated, like.identity, like.indexes) = (on, on, on, on, on, on),
+                _ => return Err(self.unexpected()),
+            }
+            self.advance();
+        }
+        t.like.push(like);
+        Ok(())
     }
 
     fn table_element(&mut self, t: &mut CreateTable) -> Result<()> {
@@ -2238,10 +2288,10 @@ impl<'a> Parser<'a> {
             return self.set_primary_key(t, (constraint, cols, defer), pos);
         }
         if self.eat_kw("unique") {
-            self.reject(&["nulls"])?;
+            let nulls_equal = self.nulls_equal()?;
             let columns = self.names()?;
             self.reject(&["include", "using"])?;
-            t.unique.push((constraint, columns, self.deferral()?));
+            t.unique.push(Unique { name: constraint, columns, nulls_equal, defer: self.deferral()? });
             return Ok(());
         }
         if self.eat_kw("foreign") {
@@ -2257,7 +2307,7 @@ impl<'a> Parser<'a> {
                 _ => Err(sql_err_at("0A000", "CHECK constraints cannot be marked DEFERRABLE", pos)),
             };
         }
-        self.reject(&["exclude", "like"])?;
+        self.reject(&["exclude"])?;
         if constraint.is_some() {
             return Err(self.unexpected());
         }
@@ -2313,8 +2363,8 @@ impl<'a> Parser<'a> {
                     return Err(sql_err_at("42601", msg, pos));
                 }
             } else if self.eat_kw("unique") {
-                self.reject(&["nulls"])?;
-                t.unique.push((constraint, vec![name.clone()], self.deferral()?));
+                let nulls_equal = self.nulls_equal()?;
+                t.unique.push(Unique { name: constraint, columns: vec![name.clone()], nulls_equal, defer: self.deferral()? });
             } else if self.is_kw("check") {
                 self.check(t, constraint)?;
             } else if self.is_kw("references") {
@@ -3414,6 +3464,7 @@ impl<'a> Parser<'a> {
                 temporary: false,
                 on_commit: None,
                 columns: vec![],
+                like: vec![],
                 primary_key: None,
                 unique: vec![],
                 checks: vec![],
@@ -3630,11 +3681,32 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn returning(&mut self) -> Result<Vec<SelectItem>> {
-        match self.eat_kw("returning") {
-            true => self.without_subqueries("RETURNING", |p| p.comma_list(Self::select_item)),
-            false => Ok(Vec::new()),
+    fn returning(&mut self) -> Result<Returning> {
+        let mut out = Returning::default();
+        if !self.eat_kw("returning") {
+            return Ok(out);
         }
+        if self.eat_kw("with") {
+            self.expect_op("(")?;
+            self.comma_list(|p| {
+                let pos = p.pos();
+                let (slot, what) = if p.eat_kw("old") {
+                    (&mut out.old, "OLD")
+                } else if p.eat_kw("new") {
+                    (&mut out.new, "NEW")
+                } else {
+                    return Err(p.unexpected());
+                };
+                p.expect_kw("as")?;
+                if slot.replace(p.name()?).is_some() {
+                    return Err(sql_err_at("42601", format!("{what} cannot be specified multiple times"), pos));
+                }
+                Ok(())
+            })?;
+            self.expect_op(")")?;
+        }
+        out.items = self.without_subqueries("RETURNING", |p| p.comma_list(Self::select_item))?;
+        Ok(out)
     }
 
     fn set_primary_key(&self, t: &mut CreateTable, key: (Option<Name>, Vec<Name>, Deferral), pos: usize) -> Result<()> {
@@ -3750,24 +3822,71 @@ impl<'a> Parser<'a> {
     }
 
     fn assignments(&mut self) -> Result<Vec<Assignment>> {
+        let mut out = Vec::new();
         self.comma_list(|p| {
-            if p.is_op("(") {
-                return Err(p.unsupported("a multi-column assignment"));
+            if p.eat_op("(") {
+                let targets = p.comma_list(Self::set_target)?;
+                p.expect_op(")")?;
+                p.expect_op("=")?;
+                let values = p.set_row(targets.len())?;
+                for ((name, subs), value) in targets.into_iter().zip(values) {
+                    out.push(Self::assignment(name, subs, value)?);
+                }
+                return Ok(());
             }
-            let name = p.name()?;
-            let mut subs = Vec::new();
-            if p.is_op("[") {
-                let pos = p.pos();
-                let Expr::Subscript { subs: s, .. } = p.subscripts((Expr::Null, 1), pos)?.0 else { unreachable!() };
-                subs = s;
-            }
+            let (name, subs) = p.set_target()?;
             p.expect_op("=")?;
             let value = p.expr_or_default()?;
-            if value.is_none() && !subs.is_empty() {
-                return Err(sql_err_at("42601", "cannot set an array element to DEFAULT", name.pos));
-            }
-            Ok((name, subs, value))
-        })
+            out.push(Self::assignment(name, subs, value)?);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    fn assignment(name: Name, subs: Vec<Subscript>, value: Option<Expr>) -> Result<Assignment> {
+        if value.is_none() && !subs.is_empty() {
+            return Err(sql_err_at("42601", "cannot set an array element to DEFAULT", name.pos));
+        }
+        Ok((name, subs, value))
+    }
+
+    /// Kolumna z lewej strony `=` w SET, z indeksami tablicy.
+    fn set_target(&mut self) -> Result<(Name, Vec<Subscript>)> {
+        let name = self.name()?;
+        if !self.is_op("[") {
+            return Ok((name, Vec::new()));
+        }
+        let pos = self.pos();
+        let Expr::Subscript { subs, .. } = self.subscripts((Expr::Null, 1), pos)?.0 else { return Err(self.unexpected()) };
+        Ok((name, subs))
+    }
+
+    /// Prawa strona `SET (a, b) = ...`: `(1, DEFAULT)`, `ROW(...)` albo podzapytanie.
+    fn set_row(&mut self, columns: usize) -> Result<Vec<Option<Expr>>> {
+        let pos = self.pos();
+        let row = self.is_kw("row") && matches!(self.peek_at(1), Tok::Op("("));
+        if row {
+            self.advance();
+        }
+        let not_a_row = || sql_err_at("0A000", "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression", pos);
+        if !self.eat_op("(") {
+            self.expr()?;
+            return Err(not_a_row());
+        }
+        if !row && self.inner_query() {
+            let (select, _) = self.subquery()?;
+            let mut select = Some(select);
+            return Ok((0..columns).map(|index| Some(Expr::SetColumn { select: select.take(), index, columns, pos })).collect());
+        }
+        let values = if row && self.is_op(")") { Vec::new() } else { self.comma_list(Self::expr_or_default)? };
+        self.expect_op(")")?;
+        if !row && values.len() == 1 {
+            return Err(not_a_row());
+        }
+        if values.len() != columns {
+            return Err(sql_err_at("42601", "number of columns does not match number of values", pos));
+        }
+        Ok(values)
     }
 
     fn update(&mut self) -> Result<Update> {
@@ -3894,9 +4013,9 @@ impl<'a> Parser<'a> {
         if self.eat_kw("where") { self.expr().map(Some) } else { Ok(None) }
     }
 
-    /// Czy `n` tokenów dalej stoi SELECT, VALUES lub WITH?
+    /// Czy `n` tokenów dalej stoi SELECT, TABLE, VALUES lub WITH?
     fn query_word(&self, n: usize) -> bool {
-        self.is_kw_at(n, "select") || self.is_kw_at(n, "with") || (self.is_kw_at(n, "values") && matches!(self.peek_at(n + 1), Tok::Op("(")))
+        self.is_kw_at(n, "select") || self.is_kw_at(n, "table") || self.is_kw_at(n, "with") || (self.is_kw_at(n, "values") && matches!(self.peek_at(n + 1), Tok::Op("(")))
     }
 
     /// Czy tu zaczyna się zapytanie (także w nawiasie)?
@@ -4046,6 +4165,8 @@ impl<'a> Parser<'a> {
             self.values()?
         } else if self.is_kw("select") {
             self.simple_select()?
+        } else if self.is_kw("table") {
+            self.whole_table()?
         } else {
             return Err(self.unexpected());
         };
@@ -4078,6 +4199,20 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+    }
+
+    /// `TABLE nazwa` = `SELECT * FROM nazwa`.
+    fn whole_table(&mut self) -> Result<Select> {
+        let pos = self.pos();
+        self.advance();
+        self.eat_kw("only");
+        let name = self.object_name()?;
+        self.eat_op("*");
+        let table = TableRef { name, alias: None };
+        if !table.system() {
+            self.tables.push(table.name.name.text.clone());
+        }
+        Ok(Select { items: vec![SelectItem::All { schema: None, table: None, pos }], from: Some(From::Table(table)), ..Select::default() })
     }
 
     /// `VALUES (1, 'a'), (2, 'b')` = UNION ALL SELECT-ów bez FROM.
@@ -4935,12 +5070,14 @@ impl<'a> Parser<'a> {
             return Ok((Expr::SimilarTo { expr, pattern: bx(pattern), escape, not, pos }, lh.max(h1).max(h2) + 1));
         }
         if self.eat_kw("between") {
-            self.reject(&["symmetric"])?;
-            self.eat_kw("asymmetric");
+            let symmetric = self.eat_kw("symmetric");
+            if !symmetric {
+                self.eat_kw("asymmetric");
+            }
             let (low, h1) = self.expr_bp(bp::RANGE)?;
             self.expect_kw("and")?;
             let (high, h2) = self.expr_bp(bp::RANGE)?;
-            return Ok((Expr::Between { expr, low: bx(low), high: bx(high), not, pos }, lh.max(h1).max(h2) + 1));
+            return Ok((Expr::Between { expr, low: bx(low), high: bx(high), not, symmetric, pos }, lh.max(h1).max(h2) + 1));
         }
         if self.eat_kw("in") {
             self.expect_op("(")?;

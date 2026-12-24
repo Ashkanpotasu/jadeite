@@ -39,26 +39,28 @@ struct Constraint<'a> {
     kind: &'static str,
     columns: Vec<usize>,
     defer: Deferral,
+    /// Tylko UNIQUE: czy NULL-e są od siebie różne.
+    nulls_distinct: Option<bool>,
 }
 
 /// Ograniczenia tabeli oprócz NOT NULL.
 fn constraints(t: &Table) -> Vec<Constraint<'_>> {
     let mut out = Vec::new();
     if !t.primary_key.is_empty() {
-        out.push(Constraint { name: &t.pk_name, kind: "PRIMARY KEY", columns: t.primary_key.clone(), defer: Deferral::Never });
+        out.push(Constraint { name: &t.pk_name, kind: "PRIMARY KEY", columns: t.primary_key.clone(), defer: Deferral::Never, nulls_distinct: None });
     }
     for ix in t.indexes.iter().filter(|ix| ix.constraint) {
-        out.push(Constraint { name: &ix.name, kind: ix.constraint_kind(), columns: ix.columns.clone(), defer: ix.defer });
+        out.push(Constraint { name: &ix.name, kind: ix.constraint_kind(), columns: ix.columns.clone(), defer: ix.defer, nulls_distinct: (!ix.primary).then_some(!ix.nulls_equal) });
     }
     for f in &t.foreign {
-        out.push(Constraint { name: &f.name, kind: "FOREIGN KEY", columns: f.columns.clone(), defer: f.defer });
+        out.push(Constraint { name: &f.name, kind: "FOREIGN KEY", columns: f.columns.clone(), defer: f.defer, nulls_distinct: None });
     }
     for c in &t.checks {
         let mut columns = Vec::new();
         c.expr.visit_columns(&mut |_, n| columns.extend(t.column(&n.text)));
         columns.sort_unstable();
         columns.dedup();
-        out.push(Constraint { name: &c.name, kind: "CHECK", columns, defer: Deferral::Never });
+        out.push(Constraint { name: &c.name, kind: "CHECK", columns, defer: Deferral::Never, nulls_distinct: None });
     }
     out
 }
@@ -137,7 +139,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
         }
         "table_constraints" => {
             "constraint_catalog constraint_schema constraint_name table_catalog table_schema table_name constraint_type \
-             is_deferrable initially_deferred enforced"
+             is_deferrable initially_deferred enforced nulls_distinct"
         }
         "key_column_usage" => {
             "constraint_catalog constraint_schema constraint_name table_catalog table_schema table_name column_name \
@@ -530,7 +532,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
                     };
                     match name {
                         "table_constraints" => {
-                            let rest = [text(c.kind), yes(c.defer != Deferral::Never), yes(c.defer == Deferral::Deferred), yes(true)];
+                            let rest = [text(c.kind), yes(c.defer != Deferral::Never), yes(c.defer == Deferral::Deferred), yes(true), c.nulls_distinct.map_or(Value::Null, yes)];
                             rows.push([&id[..], &owner, &rest].concat());
                         }
                         "key_column_usage" if c.kind != "CHECK" => {

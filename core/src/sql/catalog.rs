@@ -184,7 +184,8 @@ const MATERIALIZED: u8 = 4;
 /// Wersja 8 (format 24): za nimi wyzwalacze tabeli.
 /// Wersja 9 (format 25): za nimi schematy sortowań, kluczy obcych i funkcji wyzwalaczy.
 /// Wersja 10 (22e) ma na końcu komentarze.
-const TABLE_VERSION: u8 = 10;
+/// Wersja 11 (format 27) ma za nimi numery indeksów z `NULLS NOT DISTINCT`.
+const TABLE_VERSION: u8 = 11;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
 const PARTIAL: u8 = 4;
 /// Indeks GIN (format 14): za częściami bajt klasy operatorów ([`Ops::code`]).
@@ -281,6 +282,9 @@ pub struct Index {
     pub unique: bool,
     /// UNIQUE DEFERRABLE: wpisy wyglądają jak w zwykłym indeksie, a powtórzenia sprawdza [`super::foreign`].
     pub defer: Deferral,
+    /// `NULLS NOT DISTINCT`: NULL jest równy NULL-owi, więc klucz z NULL-em wygląda we wpisie jak każdy inny. Jak `compact`, opisuje
+    /// drzewo, które już jest w pliku.
+    pub nulls_equal: bool,
     /// Powstał z ograniczenia UNIQUE (nie da się go usunąć przez DROP INDEX).
     pub constraint: bool,
     /// To PRIMARY KEY DEFERRABLE (0.10.0). Zwykły klucz główny układa wiersze tabeli, więc nie mógłby się powtórzyć nawet przez chwilę;
@@ -377,6 +381,7 @@ impl Index {
             root: 0,
             unique,
             defer: Deferral::Never,
+            nulls_equal: false,
             primary: false,
             constraint,
             parts,
@@ -395,6 +400,12 @@ impl Index {
         };
         ix.refresh();
         ix
+    }
+
+    /// Ten sam indeks z `NULLS NOT DISTINCT` (poza UNIQUE nic nie znaczy).
+    pub fn with_nulls_equal(mut self, on: bool) -> Index {
+        self.nulls_equal = on && self.is_unique();
+        self
     }
 
     /// Kierunek i NULL-e części (DESC/NULLS FIRST/LAST).
@@ -1314,6 +1325,9 @@ fn encode_table(t: &Table) -> Vec<u8> {
     let foreign = t.foreign.iter().enumerate().map(|(i, f)| (ON_FOREIGN, i, &f.comment));
     let triggers = t.triggers.iter().enumerate().map(|(i, tr)| (ON_TRIGGER, i, &tr.comment));
     put_comments(&mut out, own.into_iter().chain(columns).chain(indexes).chain(checks).chain(foreign).chain(triggers));
+    let equal: Vec<_> = t.indexes.iter().enumerate().filter(|(_, ix)| ix.nulls_equal).map(|(i, _)| i as u64).collect();
+    put_varint(&mut out, equal.len() as u64);
+    equal.into_iter().for_each(|i| put_varint(&mut out, i));
     out
 }
 
@@ -1820,6 +1834,13 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             };
             Some(std::mem::replace(slot, text))
         })?;
+    }
+    if version >= 11 {
+        for _ in 0..r.len()? {
+            let i = r.len()?;
+            let ix = indexes.get_mut(i).filter(|ix| ix.is_unique() && ix.is_btree() && !ix.primary && !ix.nulls_equal).ok_or_else(corrupt)?;
+            ix.nulls_equal = true;
+        }
     }
     if materialized.is_some() && !triggers.is_empty() {
         return Err(corrupt());

@@ -130,6 +130,8 @@ pub struct BetweenExpr {
     pub low: Bound,
     pub high: Bound,
     pub not: bool,
+    /// `BETWEEN SYMMETRIC`: granice w dowolnej kolejności.
+    pub symmetric: bool,
     pub collation: Collation,
 }
 
@@ -162,6 +164,19 @@ pub enum SubqueryKind {
     CompareRow { exprs: Vec<Bound>, op: BinOp, all: bool, single: bool, collations: Vec<Collation> },
     /// `ARRAY(SELECT ...)` z typem elementów (bez parametrów typu).
     Array(DataType),
+    /// Kolumna `index` wiersza z `SET (a, b) = (SELECT ...)`; wiersz jest wspólny dla wszystkich kolumn.
+    Column { index: usize, row: SharedRow },
+}
+
+/// Wiersz podzapytania liczony raz dla wszystkich kolumn z `SET (a, b) = (SELECT ...)`. Każda kolumna zabiera swoją wartość; gdy
+/// sięga po nią drugi raz, zaczął się następny wiersz celu i podzapytanie trzeba policzyć od nowa.
+#[derive(Debug, Clone, Default)]
+pub struct SharedRow(pub Arc<Mutex<Vec<Option<Value>>>>);
+
+impl PartialEq for SharedRow {
+    fn eq(&self, o: &SharedRow) -> bool {
+        Arc::ptr_eq(&self.0, &o.0)
+    }
 }
 
 impl PartialEq for Subquery {
@@ -1255,6 +1270,8 @@ pub struct Merged {
 #[derive(Clone, Copy)]
 pub struct Binder<'a> {
     pub tables: &'a [ScopeTable<'a>],
+    /// `old` i `new` w RETURNING: widoczne tylko z nazwą, nie przez `*` ani samą nazwę kolumny.
+    pub versions: &'a [ScopeTable<'a>],
     pub merged: &'a [Merged],
     /// Zapytanie, w którym jest to podzapytanie.
     pub outer: Option<&'a Binder<'a>>,
@@ -1300,7 +1317,7 @@ fn ambiguous(vars: &dyn Names, table: Option<&Name>, name: &Name) -> Result<()> 
 impl<'a> Binder<'a> {
     /// Analiza bez tabeli (wartości INSERT, DEFAULT, LIMIT).
     pub fn plain(params: &'a [Value], now: &'a OnceCell<i64>, session: Option<&'a (dyn Lookup + 'a)>) -> Binder<'a> {
-        Binder { tables: &[], merged: &[], outer: None, params, reusable: false, now, session, ctes: None, level: 0, deepest: None, aggregates: None, windows: Err("42P20"), srfs: Err(expand::NOT_HERE), named_windows: &[], merge_action: None, same_srf: false, vars: None }
+        Binder { tables: &[], versions: &[], merged: &[], outer: None, params, reusable: false, now, session, ctes: None, level: 0, deepest: None, aggregates: None, windows: Err("42P20"), srfs: Err(expand::NOT_HERE), named_windows: &[], merge_action: None, same_srf: false, vars: None }
     }
 
     fn sequence(&self, schema: Option<&str>, name: &str, func: &str) -> Result<SequenceRef> {
@@ -1957,7 +1974,7 @@ impl<'a> Binder<'a> {
 
     /// Tabela o tej nazwie lub aliasie w FROM tego zapytania.
     pub fn qualified(&self, schema: Option<&Name>, q: &Name) -> Option<&'a ScopeTable<'a>> {
-        self.tables.iter().find(|t| match schema {
+        self.tables.iter().chain(self.versions).find(|t| match schema {
             Some(s) => t.schema == Some(s.text.as_str()) && t.visible == q.text,
             None => t.visible == q.text,
         })
@@ -2153,6 +2170,7 @@ impl<'a> Binder<'a> {
             Expr::IsUnknown { expr, not } => {
                 typed(Bound::IsNull { expr: Box::new(self.boolean(expr, "IS UNKNOWN")?), not: *not }, BOOL)
             }
+            Expr::SetColumn { pos, .. } => return Err(sql_err_at("0A000", "a multiple-column assignment is not supported here", *pos)),
             Expr::Case { .. } | Expr::Window { .. } | Expr::Scalar(..) | Expr::Exists(_) | Expr::Quantified { .. } => self.bind_nested(e)?,
             Expr::Distinct { .. } | Expr::Like { .. } | Expr::SimilarTo { .. } | Expr::In { .. } | Expr::Between { .. } => self.bind_test(e)?,
             Expr::Collate { expr, collation, pos } => self.collate(expr, collation, *pos)?,
@@ -2246,11 +2264,11 @@ impl<'a> Binder<'a> {
                 let collation = at(deriv.resolve("IN"), *pos)?;
                 typed(Bound::In(Box::new(InExpr { expr: e.0, list: items, not: *not, collation })), BOOL)
             }
-            Expr::Between { expr, low, high, not, pos } => {
+            Expr::Between { expr, low, high, not, symmetric, pos } => {
                 let (e, low) = at(comparable(">=", self.bind(expr)?, self.bind(low)?), *pos)?;
                 let (e, high) = at(comparable("<=", e, self.bind(high)?), *pos)?;
                 let collation = at(e.2.combine(&low.2)?.combine(&high.2)?.resolve("BETWEEN"), *pos)?;
-                typed(Bound::Between(Box::new(BetweenExpr { expr: e.0, low: low.0, high: high.0, not: *not, collation })), BOOL)
+                typed(Bound::Between(Box::new(BetweenExpr { expr: e.0, low: low.0, high: high.0, not: *not, symmetric: *symmetric, collation })), BOOL)
             }
             _ => unreachable!("called only for conditions"),
         })
@@ -2499,7 +2517,10 @@ impl<'a> Binder<'a> {
 
     /// Wyrażenie przypisywane do kolumny (INSERT, UPDATE, DEFAULT).
     pub fn assign(&self, e: &Expr, column: &str, ty: DataType) -> Result<Bound> {
-        let bound = self.bind(e)?;
+        self.assign_bound(self.bind(e)?, column, ty)
+    }
+
+    pub fn assign_bound(&self, bound: Typed, column: &str, ty: DataType) -> Result<Bound> {
         if ty.has_domain() {
             let b = assign(bound, column, ty)?;
             return match b {
@@ -2849,9 +2870,14 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<Va
         }
         Bound::Between(b) => {
             let v = eval(&b.expr, row, cx)?;
-            let above = cmp_with(&b.collation, &v, &*eval(&b.low, row, cx)?).map(Ordering::is_ge);
-            let below = cmp_with(&b.collation, &v, &*eval(&b.high, row, cx)?).map(Ordering::is_le);
-            boolean(and(above, below).map(|hit| hit != b.not))
+            let low = cmp_with(&b.collation, &v, &*eval(&b.low, row, cx)?);
+            let high = cmp_with(&b.collation, &v, &*eval(&b.high, row, cx)?);
+            let mut hit = and(low.map(Ordering::is_ge), high.map(Ordering::is_le));
+            if b.symmetric && hit != Some(true) {
+                let swapped = and(high.map(Ordering::is_ge), low.map(Ordering::is_le));
+                hit = if swapped == Some(true) { swapped } else { hit.and(swapped) };
+            }
+            boolean(hit.map(|hit| hit != b.not))
         }
         Bound::Like(l) => {
             let (s, p) = (eval(&l.expr, row, cx)?, eval(&l.pattern, row, cx)?);

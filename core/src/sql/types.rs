@@ -937,7 +937,10 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
             let body = trim(s);
             let digits = body.strip_prefix(['+', '-']).unwrap_or(body);
             if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(invalid_input(t, s));
+                // `0x1F`, `1_000`
+                let plain = super::lexer::plain_number(digits).ok_or_else(|| invalid_input(t, s))?;
+                let sign = if body.starts_with('-') { "-" } else { "" };
+                return parse_text(&format!("{sign}{plain}"), t).map_err(|_| sql_err("22003", format!("value \"{s}\" is out of range for type {}", t.base_name())));
             }
             body.parse::<i64>().ok().and_then(|n| int_value(n, t).ok()).ok_or_else(|| {
                 sql_err("22003", format!("value \"{s}\" is out of range for type {}", t.base_name()))

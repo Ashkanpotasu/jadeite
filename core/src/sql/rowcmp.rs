@@ -42,10 +42,9 @@ impl Binder<'_> {
                 if *not { Bound::And(parts) } else { Bound::Or(parts) }
             }
             Expr::In { expr, list, not, pos } => self.row_in(expr, list, *not, *pos)?,
-            Expr::Between { expr, low, high, not, pos } => {
-                let low = self.row_compare(BinOp::Ge, expr, low, *pos)?;
-                let high = self.row_compare(BinOp::Le, expr, high, *pos)?;
-                let between = Bound::And(vec![low, high]);
+            Expr::Between { expr, low, high, not, symmetric, pos } => {
+                let within = |low, high| Ok::<_, Error>(Bound::And(vec![self.row_compare(BinOp::Ge, expr, low, *pos)?, self.row_compare(BinOp::Le, expr, high, *pos)?]));
+                let between = if *symmetric { Bound::Or(vec![within(low, high)?, within(high, low)?]) } else { within(low, high)? };
                 if *not { Bound::Not(Box::new(between)) } else { between }
             }
             // `IS NOT NULL` = każda kolumna różna od NULL, więc to nie jest zaprzeczenie `IS NULL`

@@ -267,6 +267,9 @@ mod tests {
             "DROP INDEX t_j",
             "EXPLAIN ANALYZE MERGE INTO t USING (SELECT id FROM c WHERE id % 40 = 1) x ON t.id = x.id WHEN MATCHED THEN UPDATE SET s = 'explained'",
             "EXPLAIN ANALYZE WITH d AS (DELETE FROM c WHERE id % 40 = 2 RETURNING t) UPDATE t SET s = 'gone' FROM d WHERE d.t = t.id",
+            "UPDATE t SET (a, s) = (SELECT max(id) + 3000000 + t.id, 'row' FROM c WHERE c.t < 9) WHERE id % 40 = 6 RETURNING old.a, new.a",
+            "CREATE TABLE alike (LIKE t INCLUDING ALL, extra INT)",
+            "ALTER TABLE alike ADD UNIQUE NULLS NOT DISTINCT (extra, id)",
             "DELETE FROM c",
         ] {
             let explain = sql.starts_with("EXPLAIN");

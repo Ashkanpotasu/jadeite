@@ -1470,3 +1470,16 @@ po 5 razy, różnice w granicach szumu).
 - **`EXCLUDE`**: ramka ma dziurę w środku, więc agregat jest liczony dla każdego wiersza od nowa, jak w PostgreSQL (duża partycja z ramką na całość = koszt kwadratowy).
 - **Okna oparte na innych** są składane przed wiązaniem (`window::inherited`), a reszta kodu widzi zwykłe okno.
 - Testy: `tests/reports.rs` porównuje losowe zestawy z osobnymi `GROUP BY`, `EXCLUDE` z modelem w Ruście, `WITH TIES` z `rank()`, percentyle z `cume_dist()`; nowe rodzaje zapytań w `differential.rs`; `reportsInHql` w teście Spring Boot; sondy zgodności `reports.sql`.
+
+## 23d: zmiany danych i tabele (24 grudnia 2026)
+
+Format pliku 27 (zgoda właściciela), protokół 24 bez zmian.
+
+- **`RETURNING old.*/new.*`.** `old` i `new` to dwie dodatkowe kopie wiersza celu za zwykłymi kolumnami. Widać je tylko pod nazwą (`Binder::versions`), więc `RETURNING *` i sama nazwa kolumny działają jak dotąd. Przy INSERT `old` ma same NULL-e, przy DELETE `new`. Gdy tabela w instrukcji sama nazywa się `old` albo `new`,
+  wygrywa ona, jak w PostgreSQL. W funkcji wyzwalacza `old.x` jest dwuznaczne (42702, tak samo w PostgreSQL): trzeba `RETURNING WITH (OLD AS o)`. Instrukcje bez `old`/`new` nie kopiują nic więcej.
+- **`SET (a, b) = ...`.** Lista wartości jest w parserze rozkładana na zwykłe przypisania. Podzapytanie jest liczone raz na zmieniany wiersz (niezależne od wiersza: raz na instrukcję), a przypisania biorą z niego kolumny (`SubqueryKind::Column`). UPDATE, `ON CONFLICT` i MERGE mają wspólne wiązanie (`bind_assignments`).
+- **`CREATE TABLE (LIKE ...)` (`sql/like.rs`)** zamienia źródło na zwykły opis kolumn, ograniczeń i indeksów. Teksty wyrażeń dostają na nowo nazwy schematów (`names::reanchored`), bo kopia może leżeć w innym schemacie. `serial` w kopii używa sekwencji źródła, a IDENTITY dostaje własną.
+- **`NULLS NOT DISTINCT` (`Index::nulls_equal`).** Wpis z NULL-em nie ma wtedy klucza wiersza na końcu, więc drugi taki sam jest powtórzeniem. Działa też z `DEFERRABLE` i `ON CONFLICT`.
+- **Drobna składnia:** `BETWEEN SYMMETRIC` (bez indeksu), `TABLE nazwa`, liczby `0x1F`, `0o17`, `0b101`, `1_000`.
+- **Znalezione testami:** nieskończona rekurencja przy zamianie na `numeric` tekstu z literą `x`, `o` albo `b` (`Numeric::from_str`), poprawiona, zanim trafiła do repozytorium.
+- Testy: `tests/data_changes.rs` (model dla `NULLS NOT DISTINCT`, `old`/`new` wobec stanu tabeli, pliki w formacie 26 i 27), nowe rodzaje instrukcji w `differential.rs`, `schema_changes.rs` i teście przerwań; sondy zgodności `changes.sql`.

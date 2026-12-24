@@ -22,7 +22,7 @@ use super::jsonfn;
 use super::vecfn;
 use super::expand::{self, Expanding};
 use super::explain;
-use super::expr::{AggKind, Aggregate, Bound, RunSubquery, Subqueries, Subquery, SubqueryKind, InExpr, eval, eval_bool, quantified_with};
+use super::expr::{AggKind, Aggregate, Bound, RunSubquery, SharedRow, Subqueries, Subquery, SubqueryKind, InExpr, eval, eval_bool, quantified_with};
 use super::numeric::Numeric;
 use super::orderedset::{self, OrderedSet};
 use super::plan::{GroupPlan, GroupingSets, Join, Node, NodeKind, SelectPlan, SortKey};
@@ -153,7 +153,7 @@ impl<'a> Cx<'a> {
 
     /// Wiersze podzapytania; dla `krotka op (SELECT ...)` najwyżej dwa, bo drugi to już błąd.
     fn rows(&self, plan: Arc<SelectPlan>, kind: &SubqueryKind) -> Result<Vec<Vec<Value>>> {
-        let limit = if matches!(kind, SubqueryKind::CompareRow { single: true, .. }) { 2 } else { usize::MAX };
+        let limit = if matches!(kind, SubqueryKind::CompareRow { single: true, .. } | SubqueryKind::Column { .. }) { 2 } else { usize::MAX };
         let mut query = Query::new(plan);
         let mut out = Vec::new();
         while out.len() < limit
@@ -178,6 +178,24 @@ impl<'a> Cx<'a> {
         Ok(q.cache.get_or_init(|| Results { values: Vec::new(), rows, index, has_null: false }))
     }
 
+    fn shared_column(&self, q: &Subquery, index: usize, shared: &SharedRow, row: &[Value]) -> Result<Value> {
+        let taken = |known: &mut Vec<Option<Value>>| match q.outer.is_empty() {
+            true => known.get(index).cloned().flatten(), // jeden wynik dla wszystkich wierszy
+            false => known.get_mut(index).and_then(Option::take),
+        };
+        if let Some(v) = taken(&mut shared.0.lock().unwrap()) {
+            return Ok(v);
+        }
+        let mut rows = self.rows(q.plan_for(row), &q.kind)?;
+        if rows.len() > 1 {
+            return Err(too_many_rows());
+        }
+        let found = rows.pop().unwrap_or_else(|| vec![Value::Null; q.plan.items.len()]);
+        let mut known = shared.0.lock().unwrap();
+        *known = found.into_iter().map(Some).collect();
+        Ok(taken(&mut known).unwrap_or(Value::Null))
+    }
+
     /// Wynik podzapytania niezależnego od wiersza – liczony raz.
     fn cached<'q>(&self, q: &'q Subquery) -> Result<&'q Results> {
         if let Some(r) = q.cache.get() {
@@ -185,7 +203,7 @@ impl<'a> Cx<'a> {
         }
         let limit = match q.kind {
             SubqueryKind::Exists => 1,
-            SubqueryKind::Scalar => 2,
+            SubqueryKind::Scalar | SubqueryKind::Column { .. } => 2,
             SubqueryKind::Compare { .. } | SubqueryKind::CompareRow { .. } | SubqueryKind::Array(_) => usize::MAX,
         };
         let values = self.values(q.plan.clone(), limit)?;
@@ -450,6 +468,9 @@ impl RunSubquery for Cx<'_> {
     }
 
     fn run(&self, q: &Subquery, left: Option<&Value>, row: &[Value]) -> Result<Value> {
+        if let SubqueryKind::Column { index, row: shared } = &q.kind {
+            return self.shared_column(q, *index, shared, row);
+        }
         let fresh;
         let values = if q.outer.is_empty() {
             let r = self.cached(q)?;
@@ -465,7 +486,7 @@ impl RunSubquery for Cx<'_> {
         } else {
             let limit = match q.kind {
                 SubqueryKind::Exists => 1,
-                SubqueryKind::Scalar => 2,
+                SubqueryKind::Scalar | SubqueryKind::Column { .. } => 2,
                 SubqueryKind::Compare { .. } | SubqueryKind::CompareRow { .. } | SubqueryKind::Array(_) => usize::MAX,
             };
             fresh = self.values(q.plan_for(row), limit)?;

@@ -88,6 +88,11 @@ pub fn key_of(row: &[Value], columns: &[usize]) -> Option<Vec<Value>> {
     (!key.iter().any(Value::is_null)).then_some(key)
 }
 
+/// Klucz ograniczenia UNIQUE, który może się powtórzyć: z NULL-em tylko przy `NULLS NOT DISTINCT`.
+pub fn unique_key_of(row: &[Value], ix: &Index) -> Option<Vec<Value>> {
+    if ix.nulls_equal { Some(ix.columns.iter().map(|&c| row[c].clone()).collect()) } else { key_of(row, &ix.columns) }
+}
+
 /// Czy w tabeli docelowej jest wiersz o tym kluczu?
 pub fn parent_exists<P: PageRead>(p: P, parent: &Table, f: &ForeignKey, key: &[Value]) -> Result<bool> {
     Ok(parent_row(p, parent, f, key)?.is_some())
@@ -233,8 +238,8 @@ impl Effects {
         }
         for (i, ix) in t.indexes.iter().enumerate().filter(|(_, ix)| ix.defer != Deferral::Never) {
             let key = |(old, new): (Option<&[Value]>, &[Value])| {
-                let new = key_of(new, &ix.columns)?; // NULL nigdy się nie powtarza
-                (old.and_then(|o| key_of(o, &ix.columns)).as_ref() != Some(&new)).then_some(new)
+                let new = unique_key_of(new, ix)?;
+                (old.and_then(|o| unique_key_of(o, ix)).as_ref() != Some(&new)).then_some(new)
             };
             let keys: Vec<_> = rows.clone().filter_map(key).collect();
             if !keys.is_empty() {

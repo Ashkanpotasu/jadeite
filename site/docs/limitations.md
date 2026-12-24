@@ -6,8 +6,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 ## SQL
 
 - **Not yet supported:**
-    - Tables: unlogged tables, `VIRTUAL` generated columns (`STORED` ones work since 0.10.0; without `STORED` you get `0A000`), `CREATE TABLE (LIKE ...)`, partitioning,
-      `EXCLUDE` constraints, and `NULLS NOT DISTINCT`. `CREATE TABLE ... AS` (0.10.0) does not take a query with a data change in `WITH`.
+    - Tables: unlogged tables, `VIRTUAL` generated columns (`STORED` ones work since 0.10.0; without `STORED` you get `0A000`), partitioning,
+      and `EXCLUDE` constraints. `CREATE TABLE ... AS` (0.10.0) does not take a query with a data change in `WITH`.
     - Your own types and operators: composite and range `CREATE TYPE`, `CREATE AGGREGATE`, `CREATE OPERATOR` (`CREATE TYPE ... AS ENUM` and `CREATE DOMAIN` are supported since 0.10.0; arrays of domains over arrays return `0A000`, and `NOT VALID` is not supported for domain `NOT NULL` constraints).
     - Types: `money`, `xml`, `inet`, ranges.
     - Queries: `TABLESAMPLE`, `ROWS FROM (...)`, and subqueries in `RETURNING`. (`ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP`, `FETCH ... WITH TIES`,
@@ -20,7 +20,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
         - JSON: `row_to_json`, `array_to_json` (use `to_json`), `json_object`, `json_strip_nulls` (`jsonb_strip_nulls` works), `jsonb_to_recordset`, `IS JSON`, `json_value` and `json_table`.
         - System information: `current_user`, `current_setting`, `set_config`, `pg_get_serial_sequence`, `pg_size_pretty`, `pg_backend_pid`, `txid_current`, `to_regclass`, `pg_input_is_valid` and the `has_*_privilege` functions.
         - `convert_to` and `convert_from` know only `UTF8`. `pg_typeof` returns text, not `regtype`.
-    - Smaller syntax: `BETWEEN SYMMETRIC`, `TABLE name`, `UPDATE ... SET (a, b) = (SELECT ...)`, `RETURNING old.*` / `new.*`, integers such as `0x1F` and `0b101`, strings such as `U&'\0041'` (use `E'\u0041'`), and a negative scale in `numeric(p, s)`.
+    - Smaller syntax: `old` or `new` as one value in `RETURNING` (`old.*` and `old.column` work since 0.11.0), strings such as `U&'\0041'` (use `E'\u0041'`), and a negative scale in `numeric(p, s)`.
     - `currval` and `lastval` (0.10.0) need a session (a JDBC connection, or `Db::session()` in Rust), and
       `currval` a constant name; after `ALTER SEQUENCE` or `TRUNCATE ... RESTART IDENTITY` they are undefined (`55000`) until the next `nextval`.
 - **Advisory locks** (0.11.0) and `setseed` need a session, like `currval`. The locks live in the memory of the process that opened the database. As in PostgreSQL, waiting for one has no time limit unless you set one (`setQueryTimeout`).
@@ -53,6 +53,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   drop the functions that read it. A new variant that would change which function an existing view, default, constraint, index or trigger calls is rejected (`0A000`).
   `ALTER FUNCTION ... SET SCHEMA` is rejected (`0A000`) when it would change which variant an existing object calls (0.10.0).
 - **Domains in index expressions** (0.10.0): `ALTER DOMAIN ... SET NOT NULL` or `ADD CHECK` (also `NOT VALID`) fails when an index casts to the domain and an existing row does not pass. PostgreSQL accepts it and keeps the old index entries.
+- **`CREATE TABLE (LIKE ...)`** (0.11.0): `INCLUDING COMPRESSION`, `STATISTICS` and `STORAGE` are accepted and do nothing. As in PostgreSQL, a copied `nextval(...)` default uses the sequence of the source table, while an `IDENTITY` column gets its own.
+- **`BETWEEN SYMMETRIC`** (0.11.0) does not use an index.
 - **Generated columns** (0.10.0): replacing a function with `CREATE OR REPLACE FUNCTION` does not recompute stored values (as in PostgreSQL); use `ALTER COLUMN ... SET EXPRESSION` to recompute them. Changing the type of a generated column
   computes its values again from the expression, while PostgreSQL casts the stored ones.
 - **Comments** (0.10.0): there is no `obj_description` or `col_description`, so read comments through JDBC `DatabaseMetaData` (`REMARKS`). It covers tables, views, columns, functions, procedures and types; comments on indexes, constraints,

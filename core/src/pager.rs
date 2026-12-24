@@ -57,7 +57,7 @@ pub const MAGIC: &[u8; 8] = b"JADEITE\0";
 /// 23 = reguły sortowania tekstów (`COLLATE`, katalog `[7]`, opcje kolumn i części indeksów).
 /// 24 = funkcje użytkownika (katalog `[8]`).
 /// 25 = wiele schematów (katalog `[9]`, schematy w odwołaniach między obiektami).
-pub const FORMAT_VERSION: u32 = 26;
+pub const FORMAT_VERSION: u32 = 27;
 /// Najstarsza wersja, którą umiemy otworzyć. Wersja 3 nie miała katalogu SQL, a jego pola
 /// w nagłówku były zerami (= „brak tabel”), więc plik nie wymaga przebudowy: pierwszy
 /// zapis nagłówka podbija numer wersji. Wersja 4 miała prostsze opisy tabel w katalogu

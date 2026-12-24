@@ -38,6 +38,7 @@ mod jsonfn;
 mod srf;
 mod labels;
 mod lexer;
+mod like;
 mod matview;
 mod md5;
 mod named;

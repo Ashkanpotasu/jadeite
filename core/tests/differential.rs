@@ -258,7 +258,7 @@ fn atom(rng: &mut Rng, q: &str) -> String {
         0..=5 => format!("{name} {} {}", rng.pick(&["=", "<>", "<", "<=", ">", ">="]), k(rng)),
         6 => format!("{name} IN ({}, {}, {})", k(rng), k(rng), k(rng)),
         7 => format!("{name} NOT IN ({}, {})", k(rng), k(rng)),
-        8 => format!("{name} BETWEEN {} AND {}", k(rng), k(rng)),
+        8 => format!("{name} BETWEEN {}{} AND {}", rng.pick(&["", "SYMMETRIC "]), k(rng), k(rng)),
         9 => format!("{name} IS {}NULL", rng.pick(&["", "NOT "])),
         10 => format!("{name} IS {}DISTINCT FROM {}", rng.pick(&["", "NOT "]), k(rng)),
         _ if matches!(c.name, "s" | "sc" | "sp") => format!("{name} LIKE {}", rng.pick(&["'a%'", "'ab%'", "'a\\_%'", "'%'", "'ż%'", "'a'", "'_'"])),
@@ -648,7 +648,7 @@ fn change_filter(rng: &mut Rng, q: &str) -> String {
 /// Instrukcja i jej parametry. Wynik nie może zależeć od kolejności czytania wierszy, bo każda baza czyta je inaczej.
 fn random_change(rng: &mut Rng) -> (String, Vec<Value>) {
     let int = |n: usize| Value::Integer(n as i32);
-    let returning = if rng.below(3) == 0 { " RETURNING *" } else { "" };
+    let returning = if rng.below(3) == 0 { rng.pick(&[" RETURNING *", " RETURNING old.*, new.*", " RETURNING WITH (OLD AS was, NEW AS now) was.id, now.id, coalesce(now.a, was.a), was.a"]) } else { "" };
     let (id, n) = (rng.below(400), rng.below(60));
     let from = rng.below(380);
     let source = format!(
@@ -672,16 +672,17 @@ fn random_change(rng: &mut Rng) -> (String, Vec<Value>) {
             "MERGE INTO t USING {source} x ON t.id = x.id WHEN MATCHED AND {} THEN DELETE WHEN MATCHED THEN UPDATE SET a = {}, pad = repeat('m', x.a * 6) WHEN NOT MATCHED THEN INSERT (id, k, a) VALUES (x.id, 'm' || x.id, x.a){}",
             change_filter(rng, "t."),
             number(rng, "x."),
-            if returning.is_empty() { "" } else { " RETURNING merge_action(), t.*" }
+            if returning.is_empty() { "" } else { " RETURNING merge_action(), t.*, old.*, new.a" }
         ),
         8 => format!("MERGE INTO t USING {source} x ON t.k = x.k WHEN NOT MATCHED BY SOURCE AND {} THEN UPDATE SET b = t.b + 1 WHEN MATCHED THEN DO NOTHING", change_filter(rng, "t.")),
         9 => format!("UPDATE t SET a = x.a, tags = ARRAY[x.b::int % 8] FROM {source} x WHERE t.id = x.id AND {}{returning}", change_filter(rng, "t.")),
-        10 => format!("DELETE FROM t USING c WHERE c.pid = t.id AND c.n = {}{}", rng.below(30), if returning.is_empty() { "" } else { " RETURNING t.*" }),
+        10 => format!("DELETE FROM t USING c WHERE c.pid = t.id AND c.n = {}{}", rng.below(30), if returning.is_empty() { "" } else { " RETURNING t.*, old.a, new.a" }),
         11 => format!(
             "WITH gone AS (DELETE FROM t WHERE {} RETURNING id, a), more AS (UPDATE t SET b = {n} WHERE id = {id} AND NOT ({}) RETURNING id) SELECT (SELECT count(*) FROM gone), (SELECT sum(a) FROM gone), count(*), sum(a), (SELECT count(*) FROM more) FROM t",
             format_args!("a = {}", n % 50),
             format_args!("coalesce(a, -1) = {}", n % 50)
         ),
+        12 if rng.below(2) == 0 => format!("UPDATE t SET (b, a) = (SELECT max(n), count(*)::int % 50 FROM c WHERE c.pid = t.id AND c.n > {}) WHERE {}{returning}", rng.below(30), change_filter(rng, "")),
         12 => format!("UPDATE t SET id = id + {} WHERE {}{returning}", 1 + rng.below(3), change_filter(rng, "")),
         13 => format!("UPDATE t SET {} = {}, s = 's{}' WHERE {}{returning}", rng.pick(&["a", "b"]), number(rng, ""), rng.below(10), change_filter(rng, "")),
         14 => format!("INSERT INTO c SELECT {} + row_number() OVER (ORDER BY id), id, id % 30 FROM t WHERE {} ON CONFLICT (id) DO UPDATE SET n = c.n + 1", rng.below(300), change_filter(rng, "")),

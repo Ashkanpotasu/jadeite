@@ -8,6 +8,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [0.11.0] – unreleased
 
+**Upgrading from 0.10.0:** open the database with 0.11.0; no conversion is needed. Format 26 and older files remain readable, and creating or altering schema objects upgrades the file to format 27 (0.10.0 cannot open format 27, so make a backup first).
+
 ### Added
 
 - **About 90 PostgreSQL functions** that were missing, with PostgreSQL's result types, errors and argument names (`make_date(year => 2026, ...)`):
@@ -25,6 +27,14 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `FETCH FIRST n ROWS WITH TIES`.
   - Window frames with `EXCLUDE CURRENT ROW`, `EXCLUDE GROUP`, `EXCLUDE TIES` and `EXCLUDE NO OTHERS`, and windows based on another window (`OVER (w ORDER BY id)`, `WINDOW b AS (a ...)`).
   - These also work through Hibernate (`group by rollup(...)`, `percentile_cont(0.5) within group (order by ...)`, `fetch first 3 rows with ties`).
+- **Data changes:**
+  - `RETURNING old.*, new.*` in `INSERT`, `UPDATE`, `DELETE` and `MERGE`, also `old.price` or `new.price - old.price`, and other names for them with `RETURNING WITH (OLD AS o, NEW AS n)`. `old` is `NULL` for an inserted row and `new` for a deleted one,
+    so `INSERT ... ON CONFLICT DO UPDATE ... RETURNING old.id IS NULL` tells whether the row is new.
+  - `UPDATE ... SET (a, b) = (SELECT ...)`, `= ROW(...)` and `= (1, DEFAULT)`, also in `ON CONFLICT DO UPDATE` and `MERGE`.
+- **Tables:**
+  - `CREATE TABLE copy (LIKE source INCLUDING ALL)`, with every `INCLUDING` / `EXCLUDING` option of PostgreSQL. The source can also be a view. Foreign keys and triggers are not copied, as in PostgreSQL.
+  - `NULLS NOT DISTINCT` for `UNIQUE` constraints and unique indexes: at most one row may have `NULL` there. `information_schema.table_constraints` has the column `nulls_distinct`.
+- **Smaller syntax:** `BETWEEN SYMMETRIC`, `TABLE name` as a short form of `SELECT * FROM name`, and integers written as `0x1F`, `0o17`, `0b101` or `1_000_000`.
 
 ### Changed
 

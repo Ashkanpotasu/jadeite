@@ -57,6 +57,51 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>> {
     }
 }
 
+/// Podstawa liczby zapisanej jako `0x...`, `0o...` albo `0b...`.
+fn radix(c: u8) -> Option<u32> {
+    match c | 0x20 {
+        b'x' => Some(16),
+        b'o' => Some(8),
+        b'b' => Some(2),
+        _ => None,
+    }
+}
+
+/// `0x1F`, `0o17`, `0b101` (też z `_` między cyframi) i `1_000` jako zwykłe cyfry dziesiętne; `None` = to nie jest taki zapis.
+pub fn plain_number(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let base = if b.first() == Some(&b'0') { b.get(1).and_then(|c| radix(*c)) } else { None };
+    let digits = if base.is_some() { &b[2..] } else { b };
+    // `_` musi stać przed cyfrą, a w zapisie dziesiętnym także za cyfrą
+    let digit = |c: u8| (c as char).to_digit(base.unwrap_or(10));
+    let valid = digits.iter().enumerate().all(|(i, &c)| match c {
+        b'_' => digits.get(i + 1).is_some_and(|n| digit(*n).is_some()) && (i > 0 || base.is_some()),
+        c => digit(c).is_some(),
+    });
+    // więcej cyfr nie zmieści się w `numeric`, a przeliczanie trwa kwadratowo
+    if digits.is_empty() || digits.len() > 1 << 19 || !valid {
+        return None;
+    }
+    let Some(base) = base else { return Some(s.replace('_', "")) };
+    // liczba dowolnej długości: grupy po 9 cyfr dziesiętnych, od najmłodszej
+    let mut groups = vec![0u32];
+    let digits: Vec<u32> = digits.iter().filter_map(|c| digit(*c)).collect();
+    // po 7 cyfr naraz: mnożnik i reszta mieszczą się w 28 bitach
+    for part in digits.chunks(7) {
+        let (mut carry, power) = part.iter().fold((0, 1), |(n, p), d| (n * u64::from(base) + u64::from(*d), p * u64::from(base)));
+        for g in &mut groups {
+            let n = u64::from(*g) * power + carry;
+            (*g, carry) = ((n % 1_000_000_000) as u32, n / 1_000_000_000);
+        }
+        if carry > 0 {
+            groups.push(carry as u32);
+        }
+    }
+    let mut out = groups.pop().unwrap_or(0).to_string();
+    groups.iter().rev().for_each(|g| out.push_str(&format!("{g:09}")));
+    Some(out)
+}
+
 struct Lexer<'a> {
     sql: &'a str,
     b: &'a [u8],
@@ -214,16 +259,33 @@ impl Lexer<'_> {
     }
 
     fn number(&mut self, pos: usize) -> Result<Tok> {
-        self.take_while(|c| c.is_ascii_digit());
+        if self.peek(0) == b'0' && radix(self.peek(1)).is_some() {
+            self.take_while(is_word);
+            let text = &self.sql[pos..self.i];
+            let what = match self.b[pos + 1] | 0x20 {
+                b'x' => "hexadecimal",
+                b'o' => "octal",
+                _ => "binary",
+            };
+            return plain_number(text).map(Tok::Number).ok_or_else(|| {
+                let bare = !text[2..].bytes().any(|c| c.is_ascii_digit() || c.is_ascii_hexdigit());
+                let msg = match bare {
+                    true => format!("invalid {what} integer at or near \"{text}\""),
+                    false => format!("trailing junk after numeric literal at or near \"{text}\""),
+                };
+                sql_err_at("42601", msg, pos)
+            });
+        }
+        self.decimal_digits();
         if self.peek(0) == b'.' && self.peek(1) != b'.' {
             self.i += 1;
-            self.take_while(|c| c.is_ascii_digit());
+            self.decimal_digits();
         }
         if matches!(self.peek(0), b'e' | b'E') {
             let sign = usize::from(matches!(self.peek(1), b'+' | b'-'));
             if self.peek(1 + sign).is_ascii_digit() {
                 self.i += 1 + sign;
-                self.take_while(|c| c.is_ascii_digit());
+                self.decimal_digits();
             }
         }
         if is_word(self.peek(0)) {
@@ -231,7 +293,14 @@ impl Lexer<'_> {
             let text = &self.sql[pos..self.i];
             return Err(sql_err_at("42601", format!("trailing junk after numeric literal at or near \"{text}\""), pos));
         }
-        Ok(Tok::Number(self.sql[pos..self.i].to_string()))
+        Ok(Tok::Number(self.sql[pos..self.i].replace('_', "")))
+    }
+
+    /// Cyfry, między którymi może stać pojedyncze `_` (`1_000`).
+    fn decimal_digits(&mut self) {
+        while self.peek(0).is_ascii_digit() || self.peek(0) == b'_' && self.b[self.i - 1].is_ascii_digit() && self.peek(1).is_ascii_digit() {
+            self.i += 1;
+        }
     }
 
     /// Koniec znacznika `$$` albo `$nazwa$` zaczynającego się w tym miejscu.

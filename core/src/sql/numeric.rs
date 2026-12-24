@@ -453,6 +453,24 @@ impl FromStr for Numeric {
         if ["nan", "inf", "infinity"].iter().any(|w| body.eq_ignore_ascii_case(w)) {
             return Err(sql_err("0A000", "NaN and infinity are not supported in type numeric"));
         }
+        let prefixed = body.starts_with('0') && body[1..].starts_with(['x', 'X', 'o', 'O', 'b', 'B']);
+        // po zamianie nie ma już ani przedrostka, ani `_`, więc drugi raz tu nie wejdzie
+        if prefixed || body.contains('_') {
+            // `0x1F` i `1_000.5`: każda grupa cyfr osobno
+            let sign = &s[..s.len() - body.len()];
+            let plain = match prefixed {
+                true => super::lexer::plain_number(body).ok_or_else(invalid)?,
+                false => {
+                    let b = body.as_bytes();
+                    let digit = |i: Option<usize>| i.and_then(|i| b.get(i)).is_some_and(u8::is_ascii_digit);
+                    if !b.iter().enumerate().all(|(i, c)| *c != b'_' || digit(i.checked_sub(1)) && digit(Some(i + 1))) {
+                        return Err(invalid());
+                    }
+                    body.replace('_', "")
+                }
+            };
+            return format!("{sign}{plain}").parse().map_err(|_| invalid());
+        }
         let (mantissa, exp) = match body.split_once(['e', 'E']) {
             None => (body, 0),
             Some((m, e)) => {

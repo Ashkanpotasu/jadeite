@@ -101,7 +101,7 @@ impl Limits {
                 Bound::Compare(op, c, l, r) if is_col(r) && fits(*op, c, coll) => {
                     [Some((flip(*op), &**l)), None]
                 }
-                Bound::Between(b) if !b.not && is_col(&b.expr) && b.collation == *coll => {
+                Bound::Between(b) if !b.not && !b.symmetric && is_col(&b.expr) && b.collation == *coll => {
                     [Some((BinOp::Ge, &b.low)), Some((BinOp::Le, &b.high))]
                 }
                 _ => continue,
@@ -423,7 +423,7 @@ fn implied(parts: &[&Bound], n: &Bound, cx: Subqueries) -> bool {
         Bound::And(list) => list.iter().all(|n| implied(parts, n, cx)),
         Bound::Or(list) => list.iter().any(|n| implied(parts, n, cx)),
         // każda granica może wynikać z innego członu
-        Bound::Between(b) if !b.not => {
+        Bound::Between(b) if !b.not && !b.symmetric => {
             let bound = |op, v: &Bound| Bound::Compare(op, b.collation.clone(), Box::new(b.expr.clone()), Box::new(v.clone()));
             implied(parts, &bound(BinOp::Ge, &b.low), cx) && implied(parts, &bound(BinOp::Le, &b.high), cx)
         }
@@ -479,7 +479,7 @@ fn forces(q: &Bound, expr: &Bound, coll: &Collation, cx: Subqueries, enough: &dy
     let holds = |op, e: &Bound| constant(e, cx).is_some_and(|v| enough(op, &v));
     match q {
         Bound::Compare(op, c, l, r) if c == coll => (**l == *expr && holds(*op, r)) || (**r == *expr && holds(flip(*op), l)),
-        Bound::Between(b) if !b.not && b.collation == *coll && b.expr == *expr => holds(BinOp::Ge, &b.low) || holds(BinOp::Le, &b.high),
+        Bound::Between(b) if !b.not && !b.symmetric && b.collation == *coll && b.expr == *expr => holds(BinOp::Ge, &b.low) || holds(BinOp::Le, &b.high),
         Bound::In(i) if !i.not && i.collation == *coll && i.expr == *expr => i.list.iter().all(|e| holds(BinOp::Eq, e)),
         _ => false,
     }

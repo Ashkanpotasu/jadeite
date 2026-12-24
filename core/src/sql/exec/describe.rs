@@ -325,7 +325,7 @@ fn change<P: PageRead>(
     from: Option<&From>,
     set: &[Assignment],
     filter: Option<&Expr>,
-    returning: &[SelectItem],
+    returning: &crate::sql::ast::Returning,
 ) -> Result<Vec<ColumnInfo>> {
     let relation = env.relation(p, &table.name)?;
     if noting(env)
@@ -347,9 +347,9 @@ fn change<P: PageRead>(
     };
     let b = Binder { tables: &tables, merged: &merged, ..plain };
     let width = target.shape().columns.len();
-    let set = bind_merge_set(&b, &plain, &target, set, &|e| remap_target(&target, e, width))?;
+    let set = bind_assignments(&b, &plain, &target, set, &|e| remap_target(&target, e, width))?;
     let user = filter.map(|f| b.boolean(f, "WHERE")).transpose()?;
-    let columns = bind_items(&b, returning, &[])?.1;
+    let columns = Returning::beside(&b, &target, returning, from.as_ref().map_or(0, FromSide::width))?.columns;
     if noting(env) {
         let (filter, rest) = if let Some(f) = &mut from {
             let (filter, rest, own) = split_where(&target, user, width);
@@ -397,17 +397,17 @@ fn merge<P: PageRead>(p: &mut P, env: Env, m: &Merge) -> Result<Vec<ColumnInfo>>
         match &c.action {
             MergeAction::DoNothing | MergeAction::Delete => {}
             MergeAction::Update(set) => {
-                exprs.extend(bind_merge_set(b, &plain, &target, set, &|_| {})?.into_iter().map(|s| s.1));
+                exprs.extend(bind_assignments(b, &plain, &target, set, &|_| {})?.into_iter().map(|s| s.1));
             }
             MergeAction::Insert { columns, values: row, .. } => {
                 exprs.extend(values(b, shape, &insert_targets(shape, columns.as_deref())?, row.as_deref().unwrap_or(&[]))?);
             }
         }
     }
-    let source_width: usize = from.leaves.iter().map(|l| l.table.columns.len()).sum();
+    let source_width = from.width();
     let mut shown = tables.clone();
     shown.rotate_left(1);
-    let columns = bind_items(&Binder { tables: &shown, merge_action: Some(width + source_width), ..both }, &m.returning, &[])?.1;
+    let columns = Returning::beside(&Binder { tables: &shown, merge_action: Some(width + source_width), ..both }, &target, &m.returning, source_width + 1)?.columns;
     if noting(env) {
         let (filter, rest) = target.filters(None);
         drop(session);

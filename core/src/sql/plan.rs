@@ -905,14 +905,8 @@ fn column_named(e: &Expr) -> Option<&Name> {
     }
 }
 
-/// Lista wyników (SELECT, RETURNING): wyrażenia i opisy kolumn. `targets` = typy kolumn, do
+/// Lista wyników (SELECT, RETURNING): wyrażenia, ich sortowania i opisy kolumn. `targets` = typy kolumn, do
 /// których trafi wynik (INSERT ... SELECT) – przejmuje je literał bez typu.
-pub fn bind_items(b: &Binder, list: &[SelectItem], targets: &[DataType]) -> Result<(Vec<Bound>, Vec<ColumnInfo>, Vec<usize>)> {
-    let (items, _, columns, untyped) = bind_items_with_derivations(b, list, targets)?;
-    Ok((items, columns, untyped))
-}
-
-/// Jak [`bind_items`], razem z sortowaniami kolumn.
 #[allow(clippy::type_complexity)]
 pub fn bind_items_with_derivations(
     b: &Binder,

@@ -17,13 +17,14 @@ use super::plan::output_name;
 use super::routine::{self, Dependent, InUse};
 use super::expr::{Binder, Bound, ScopeTable, Session, eval};
 use super::names::{self, Kind, Moves};
-use super::foreign::{key_of, missing_parent, parent_exists};
+use super::foreign::{key_of, unique_key_of, missing_parent, parent_exists};
 use super::trigger::{self, Event, Transitions};
 use super::parser::{parse_expr, rename_in_expr};
 use super::types::{DataType, Value};
 use super::codec::{decode_row, encode_row, index_prefix};
 use super::gin::Ops;
 use super::hnsw;
+use super::like;
 use super::temp;
 use super::view;
 use super::zone::{self, Dependence};
@@ -784,7 +785,7 @@ fn check_violated(t: &Table, c: &Check) -> Error {
 
 /// Sprawdza wartość domyślną od razu, a nie dopiero przy pierwszym INSERT.
 /// `new` = wyrażenie z tej instrukcji (inaczej: z katalogu).
-fn check_default(w: &mut WriteView, env: Env, e: &Expr, column: &str, ty: DataType, new: bool, schema: &str) -> Result<()> {
+pub(super) fn check_default(w: &mut WriteView, env: Env, e: &Expr, column: &str, ty: DataType, new: bool, schema: &str) -> Result<()> {
     let sequences = Session::new(w, &env.shared.objects, true, true).with_search_path(env.search_path()).with_stored_path(schema);
     let _literals = zone::literals(if new { zone::Literals::Stored } else { zone::Literals::Utc });
     Binder::plain(&[], env.now, Some(&sequences)).assign(e, column, ty).map(drop).map_err(|err| match err {
@@ -840,6 +841,13 @@ fn resolve_type_name(w: &mut WriteView, env: Env, ty: &TypeName) -> Result<(Data
     }
 }
 
+/// Nowa sekwencja należąca do kolumny (IDENTITY, SERIAL).
+pub(super) fn own_sequence(w: &mut WriteView, env: Env, schema: &str, table: &str, column: &str, options: SequenceOptions) -> Result<String> {
+    let seq = pick_name(w, schema, table, &format!("{table}_{column}"), "seq")?;
+    catalog::create_sequence(w, &env.shared.objects, schema, &seq, options, true)?;
+    Ok(seq)
+}
+
 fn new_column(w: &mut WriteView, env: Env, schema: &str, table: &str, col: &ColumnSpec) -> Result<Column> {
     let name = &col.name.text;
     let (ty, enum_def) = resolve_type_name(w, env, &col.ty)?;
@@ -850,9 +858,7 @@ fn new_column(w: &mut WriteView, env: Env, schema: &str, table: &str, col: &Colu
     }
     let mut sequence = None;
     if let Some((_, options)) = &col.sequence {
-        let seq = pick_name(w, schema, table, &format!("{table}_{name}"), "seq")?;
-        catalog::create_sequence(w, &env.shared.objects, schema, &seq, *options, true)?;
-        sequence = Some(seq);
+        sequence = Some(own_sequence(w, env, schema, table, name, *options)?);
     }
     let identity = col.sequence.and_then(|s| s.0);
     let (mut collation_schema, mut collation_name, mut collation) = resolve_column_collation(w, env.search_path(), ty, col.collation.as_ref())?;
@@ -946,29 +952,107 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
         return Err(sql_err("54011", format!("tables can have at most {MAX_COLUMNS} columns")));
     }
     let mut columns: Vec<Column> = Vec::with_capacity(c.columns.len());
-    for col in &c.columns {
-        if columns.iter().any(|x| x.name == col.name.text) {
-            return Err(sql_err_at("42701", format!("column \"{}\" specified more than once", col.name.text), col.name.pos));
+    let twice = |columns: &[Column], name: &str, pos: usize| match columns.iter().any(|x| x.name == name) {
+        true => Err(sql_err_at("42701", format!("column \"{name}\" specified more than once"), pos)),
+        false => Ok(()),
+    };
+    let mut primary_key = c.primary_key.clone();
+    let (mut checks, mut indexes, mut key_comments) = (Vec::new(), Vec::new(), [None, None]);
+    for i in 0..=c.columns.len() {
+        for l in c.like.iter().filter(|l| l.at == i) {
+            let pos = l.source.pos();
+            let copied = like::copy(w, env, l, &schema, table, columns.len())?;
+            for col in copied.columns {
+                twice(&columns, &col.name, pos)?;
+                columns.push(col);
+            }
+            checks.extend(copied.checks.into_iter().map(|check| (check, pos)));
+            indexes.extend(copied.indexes);
+            if let Some(k) = copied.key {
+                let names = k.columns.into_iter().map(|text| Name { text, pos }).collect();
+                if primary_key.replace((None, names, k.defer)).is_some() {
+                    return Err(sql_err_at("42P16", format!("multiple primary keys for table \"{table}\" are not allowed"), pos));
+                }
+                key_comments = k.comments;
+            }
         }
-        columns.push(new_column(w, env, &schema, table, col)?);
+        if let Some(col) = c.columns.get(i) {
+            twice(&columns, &col.name.text, col.name.pos)?;
+            columns.push(new_column(w, env, &schema, table, col)?);
+        }
     }
-    let key = match &c.primary_key {
+    if columns.len() > MAX_COLUMNS {
+        return Err(sql_err("54011", format!("tables can have at most {MAX_COLUMNS} columns")));
+    }
+    let key = match &primary_key {
         Some(pk) => new_primary_key(w, &schema, table, &mut columns, pk)?,
         None => Default::default(),
     };
-    let defer = c.primary_key.as_ref().map_or(Deferral::Never, |pk| pk.2);
+    let defer = primary_key.as_ref().map_or(Deferral::Never, |pk| pk.2);
     let (key, late_key) = if defer == Deferral::Never { (key, None) } else { (Default::default(), Some(key)) };
     let mut t = catalog::create(w, &env.shared.objects, &schema, table, columns, key)?;
     if let Some((columns, name)) = late_key {
-        let ix = deferred_key(&t, name, columns, defer);
+        let mut ix = deferred_key(&t, name, columns, defer);
+        [ix.comment, ix.constraint_comment] = std::mem::take(&mut key_comments);
         build_index(w, env, &mut t, ix)?;
     }
+    t.pk_comments = key_comments;
     t.on_commit = c.on_commit.unwrap_or_default();
     if t.on_commit != OnCommit::PreserveRows {
         temp::has_on_commit(env.settings);
     }
     (0..t.columns.len()).filter(|&c| t.columns[c].generated).try_for_each(|c| check_generated(w, &t, c))?;
-    add_constraints(w, env, &mut t, c)
+    for (check, pos) in checks {
+        let name = Name { text: check.name.clone(), pos };
+        add_check(w, env, &mut t, Some(&name), &[], (check.expr, check.text), zone::Literals::Utc)?;
+        t.checks.iter_mut().filter(|c| c.name == check.name).for_each(|c| c.comment = check.comment.clone());
+    }
+    add_constraints(w, env, &mut t, c)?;
+    if indexes.is_empty() {
+        return Ok(());
+    }
+    for mut ix in indexes {
+        let label = if ix.constraint { "key" } else { "idx" };
+        ix.name = pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, like::labels(&t, &ix)), label)?;
+        let ix = bound_index(w, &t, ix)?;
+        build_index(w, env, &mut t, ix)?;
+    }
+    catalog::save_table(w, &t)
+}
+
+/// Indeks ze związanymi wyrażeniami.
+fn bound_index(w: &mut WriteView, t: &Table, ix: Index) -> Result<Index> {
+    let mut with = t.clone();
+    with.indexes.push(ix);
+    with.bind_indexes(Some(&CatalogCollations::with_schema(w, &t.schema)))?;
+    Ok(with.indexes.pop().expect("just pushed"))
+}
+
+/// Dodaje CHECK (tekst ma już schematy przy nazwach), sprawdzając istniejące wiersze.
+fn add_check(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Name>, reserved: &[&str], (expr, text): (Expr, String), literals: zone::Literals) -> Result<()> {
+    let bound = {
+        let lookup = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
+        let b = Binder { tables: &[ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, Some(&lookup)) };
+        let _literals = zone::literals(literals);
+        b.boolean(&expr, "CHECK")?
+    };
+    let mut used = Vec::new();
+    bound.columns(&mut used);
+    used.dedup();
+    let base = match used[..] {
+        [c] => format!("{}_{}", t.name, t.columns[c].name),
+        _ => t.name.clone(),
+    };
+    let name = constraint_name(t, name, reserved, &base, "check")?;
+    let check = Check { name, expr, text, comment: None };
+    let one = Checks::new(vec![bound]);
+    scan_rows(w, t, |w, _, row| match one.violated(w, env, &row)? {
+        Some(_) => Err(check_violated(t, &check)),
+        None => Ok(()),
+    })?;
+    t.checks.push(check);
+    t.checks.sort_by(|a, b| a.name.cmp(&b.name)); // PostgreSQL sprawdza warunki alfabetycznie
+    Ok(())
 }
 
 /// Czy tabela ma już ograniczenie o tej nazwie?
@@ -995,44 +1079,23 @@ fn constraint_name(t: &Table, name: Option<&Name>, reserved: &[&str], base: &str
 /// Dodaje UNIQUE, CHECK i klucze obce, sprawdzając istniejące wiersze. Zapisuje opis tabeli.
 fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable) -> Result<()> {
     // najpierw nazwy podane jawnie, żeby wymyślona nazwa ich nie zajęła
-    for (name, cols, defer) in c.unique.iter().filter(|u| u.0.is_some()).chain(c.unique.iter().filter(|u| u.0.is_none())) {
-        let columns = key_columns(&t.columns, cols, "unique constraint")?;
-        let name = match name {
+    for u in c.unique.iter().filter(|u| u.name.is_some()).chain(c.unique.iter().filter(|u| u.name.is_none())) {
+        let columns = key_columns(&t.columns, &u.columns, "unique constraint")?;
+        let name = match &u.name {
             Some(n) => {
                 free_name(w, &t.schema, n, false)?;
                 n.text.clone()
             }
             None => pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, join_names(&t.columns, &columns, "_")), "key")?,
         };
-        let ix = constraint_index(t, name, columns, *defer);
+        let ix = constraint_index(t, name, columns, u.defer).with_nulls_equal(u.nulls_equal);
         build_index(w, env, t, ix)?;
     }
     let names = c.checks.iter().map(|c| &c.0).chain(c.foreign.iter().map(|f| &f.0));
     let reserved: Vec<&str> = names.flatten().map(|n| n.text.as_str()).collect();
     for (name, expr, text) in &c.checks {
-        let (expr, text) = names::anchored(w, env, &t.schema, &(expr.clone(), text.clone()))?;
-        let bound = {
-            let lookup = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
-            let b = Binder { tables: &[ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, Some(&lookup)) };
-            let _literals = zone::literals(zone::Literals::Stored);
-            b.boolean(&expr, "CHECK")?
-        };
-        let mut used = Vec::new();
-        bound.columns(&mut used);
-        used.dedup();
-        let base = match used[..] {
-            [c] => format!("{}_{}", t.name, t.columns[c].name),
-            _ => t.name.clone(),
-        };
-        let name = constraint_name(t, name.as_ref(), &reserved, &base, "check")?;
-        let check = Check { name, expr, text, comment: None };
-        let one = Checks::new(vec![bound]);
-        scan_rows(w, t, |w, _, row| match one.violated(w, env, &row)? {
-            Some(_) => Err(check_violated(t, &check)),
-            None => Ok(()),
-        })?;
-        t.checks.push(check);
-        t.checks.sort_by(|a, b| a.name.cmp(&b.name)); // PostgreSQL sprawdza warunki alfabetycznie
+        let e = names::anchored(w, env, &t.schema, &(expr.clone(), text.clone()))?;
+        add_check(w, env, t, name.as_ref(), &reserved, e, zone::Literals::Stored)?;
     }
     for (name, r) in &c.foreign {
         add_foreign_key(w, env, t, name.as_ref(), &reserved, r)?;
@@ -2134,7 +2197,7 @@ fn check_duplicates(w: &mut WriteView, t: &Table, ix: &Index) -> Result<()> {
         return Ok(());
     }
     let mut seen = std::collections::HashSet::new();
-    scan_rows(w, t, |_, _, row| match key_of(&row, &ix.columns) {
+    scan_rows(w, t, |_, _, row| match unique_key_of(&row, ix) {
         Some(key) if !seen.insert(index_prefix(ix, &key)) => Err(duplicated(t, &ix.name, &ix.columns, &row)),
         _ => Ok(()),
     })
@@ -2154,6 +2217,7 @@ pub struct IndexDef<'a> {
     pub options: &'a [(bool, bool)],
     /// Kolumny INCLUDE (tylko B+drzewo).
     pub include: &'a [Name],
+    pub nulls_equal: bool,
     pub opclasses: &'a [Option<Name>],
     pub collations: &'a [Option<ObjectName>],
     pub with: &'a [(Name, Option<String>)],
@@ -2222,7 +2286,7 @@ fn resolve_index_collation(w: &mut WriteView, search: &[String], non_btree: bool
 }
 
 pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exists: bool, table: &ObjectName, def: IndexDef) -> Result<()> {
-    let IndexDef { unique, method, parts, options, include, opclasses, collations, with, predicate } = def;
+    let IndexDef { unique, method, parts, options, include, nulls_equal, opclasses, collations, with, predicate } = def;
     let (gin, is_hnsw) = (method == AccessMethod::Gin, method == AccessMethod::Hnsw);
     let Some(t_arc) = env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), table)? else {
         if env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), table)?.is_some() {
@@ -2329,7 +2393,7 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
         Some(n) => n.text.clone(),
         None => pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, labels.join("_")), "idx")?,
     };
-    let mut ix = Index::new(name, unique, false, list, predicate).with_options(opts).with_collations(colls);
+    let mut ix = Index::new(name, unique, false, list, predicate).with_options(opts).with_collations(colls).with_nulls_equal(nulls_equal);
     ix.include = include_cols;
     if let Some(ops) = ops {
         ix = ix.with_gin(ops);
@@ -2337,10 +2401,7 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
     if let Some(ops) = vector_ops {
         ix = ix.with_hnsw(hnsw::options(ops, with)?);
     }
-    let mut with = t.clone();
-    with.indexes.push(ix.clone());
-    with.bind_indexes(Some(&CatalogCollations::with_schema(w, &t.schema)))?;
-    ix = with.indexes.pop().expect("just pushed");
+    let ix = bound_index(w, &t, ix)?;
     build_index(w, env, &mut t, ix)?;
     catalog::save_table(w, &t)
 }
@@ -2935,6 +2996,7 @@ fn expr_uses_collation(e: &Expr, schema: &str, name: &str) -> bool {
                 || whens.iter().any(|(w, t)| expr_uses_collation(w, schema, name) || expr_uses_collation(t, schema, name))
         }
         Expr::Scalar(s, _) | Expr::ArraySelect(s, _) | Expr::Exists(s) => select_uses_collation(s, schema, name),
+        Expr::SetColumn { select, .. } => select.as_ref().is_some_and(|s| select_uses_collation(s, schema, name)),
         Expr::Quantified { expr, select, .. } => expr_uses_collation(expr, schema, name) || select_uses_collation(select, schema, name),
         Expr::QuantifiedArray { expr, array, .. } => expr_uses_collation(expr, schema, name) || expr_uses_collation(array, schema, name),
         Expr::Window { call, over, .. } => {
@@ -3589,6 +3651,7 @@ fn expr_uses_type(e: &Expr, schema: &str, name: &str) -> bool {
                 || whens.iter().any(|(w, t)| expr_uses_type(w, schema, name) || expr_uses_type(t, schema, name))
         }
         Expr::Scalar(s, _) | Expr::ArraySelect(s, _) | Expr::Exists(s) => select_uses_type(s, schema, name),
+        Expr::SetColumn { select, .. } => select.as_ref().is_some_and(|s| select_uses_type(s, schema, name)),
         Expr::Quantified { expr, select, .. } => expr_uses_type(expr, schema, name) || select_uses_type(select, schema, name),
         Expr::QuantifiedArray { expr, array, .. } => expr_uses_type(expr, schema, name) || expr_uses_type(array, schema, name),
         Expr::Window { call, over, .. } => {

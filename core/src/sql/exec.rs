@@ -20,11 +20,11 @@ use super::domain::{self, BoundDomainLevel, DomainMap};
 use super::enum_type::{self, EnumMap};
 use super::matview;
 use super::explain;
-use super::expr::{Binder, Bound, Lookup, Merged, RunSubquery, ScopeTable, Session, Subqueries, Subquery, Ty, assign, eval, eval_bool, in_schema, typed};
+use super::expr::{Binder, Bound, Lookup, Merged, RunSubquery, ScopeTable, Session, SharedRow, Subqueries, Subquery, SubqueryKind, Ty, assign, eval, eval_bool, in_schema, typed};
 use super::foreign::{self, Deferred, Effects};
 use super::parser::{ChangeKind, Parsed, PlanKey, SharedChange, SharedPlan};
 use super::routine::{self, Host, InUse};
-use super::plan::{self, Context, bind_items, bind_items_with_derivations};
+use super::plan::{self, Context, bind_items_with_derivations};
 use super::run::{Cx, KeyedRow, Query, bucket, column_set, mark, project};
 use super::sets::Ctes;
 use super::trigger::{self, Event, RowRunner};
@@ -652,6 +652,11 @@ fn from_side<'s>(env: Env, session: &Session, from: &'s From, target: &str) -> R
 }
 
 impl FromSide<'_> {
+    /// Liczba kolumn wszystkich źródeł.
+    fn width(&self) -> usize {
+        self.leaves.iter().map(|l| l.table.columns.len()).sum()
+    }
+
     /// Dokłada do zapytania o źródła warunki, które mówią tylko o nich (kolumny liczone od początku źródeł).
     fn restrict(&mut self, parts: Vec<Bound>) {
         if !parts.is_empty()
@@ -1129,8 +1134,8 @@ fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Re
         Statement::DropSequence { names, if_exists, cascade } => {
             names.iter().try_for_each(|n| ddl::drop_sequence(w, env, n, *if_exists, *cascade))?;
         }
-        Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, include, opclasses, collations, with, predicate } => {
-            let def = ddl::IndexDef { unique: *unique, method: *method, parts, options, include, opclasses, collations, with, predicate: predicate.as_ref() };
+        Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, include, nulls_equal, opclasses, collations, with, predicate } => {
+            let def = ddl::IndexDef { unique: *unique, method: *method, parts, options, include, nulls_equal: *nulls_equal, opclasses, collations, with, predicate: predicate.as_ref() };
             ddl::create_index(w, env, name.as_ref(), *if_not_exists, table, def)?;
         }
         Statement::RenameIndex { name, if_exists, new } => ddl::rename_index(w, env, name, *if_exists, new)?,
@@ -1249,8 +1254,13 @@ pub(super) fn set_detail(e: &mut Error, detail: String) {
 }
 
 /// `Key (a, b)=(1, x)`
+/// Wartość klucza w opisie błędu (NULL małymi literami, jak w PostgreSQL).
+fn shown(v: &Value) -> String {
+    if v.is_null() { "null".into() } else { v.to_string() }
+}
+
 pub(super) fn key_text(t: &Table, columns: &[usize], row: &[Value]) -> String {
-    let vals: Vec<String> = columns.iter().map(|&c| row[c].to_string()).collect();
+    let vals: Vec<String> = columns.iter().map(|&c| shown(&row[c])).collect();
     format!("Key ({})=({})", join_names(&t.columns, columns, ", "), vals.join(", "))
 }
 
@@ -1461,7 +1471,7 @@ pub(super) fn index_key_text(w: &mut WriteView, env: Env, t: &Table, ix: &catalo
         catalog::Part::Expr(e) => e.text.as_str(),
     }).collect();
     let values: Vec<String> = match part_values(ix, row, Some(&env.cx_read_only(Source::Borrowed(w)))) {
-        Ok(v) => v.iter().map(|v| v.to_string()).collect(),
+        Ok(v) => v.iter().map(|v| shown(v)).collect(),
         Err(_) => vec!["?".into(); names.len()],
     };
     format!("Key ({})=({})", names.join(", "), values.join(", "))
@@ -1569,14 +1579,57 @@ struct Returning {
     /// Są tu funkcje użytkownika: `rows` to wiersze celu, a wyrażenia liczy dopiero [`finish`](Self::finish), bo wcześniej
     /// baza jest zajęta zapisem. Tylko `IMMUTABLE`: inne mogłyby zauważyć, kiedy są liczone.
     late: bool,
+    /// Lista czyta `old` albo `new`: szerokość każdego z tych wierszy (stoją za wierszem podanym do [`add`](Self::add)).
+    versions: Option<usize>,
+}
+
+/// Wiersze `old` i `new` dla RETURNING, z kolumnami od `base`. Zwykłej nazwy nie ma, gdy nosi ją już tabela instrukcji (jak w PostgreSQL).
+fn row_versions<'a>(list: &'a super::ast::Returning, tables: &[ScopeTable], shape: &'a Table, base: usize) -> Result<Vec<ScopeTable<'a>>> {
+    let mut out: Vec<ScopeTable> = Vec::with_capacity(2);
+    for (i, (given, usual)) in [(&list.old, "old"), (&list.new, "new")].into_iter().enumerate() {
+        let visible = given.as_ref().map_or(usual, |n| &n.text);
+        if tables.iter().chain(&out).any(|t| t.visible == visible) {
+            match given {
+                Some(n) => return Err(sql_err_at("42712", format!("table name \"{visible}\" specified more than once"), n.pos)),
+                None => continue,
+            }
+        }
+        out.push(ScopeTable { schema: None, visible, table: shape, offset: base + i * shape.columns.len() });
+    }
+    Ok(out)
 }
 
 impl Returning {
     /// Wiązanie z kolumnami celu; wiersze podaje się rozszerzone ([`Target::extend`]).
-    fn new(b: &Binder, target: &Target, visible: &str, list: &[SelectItem]) -> Result<Returning> {
-        let (mut items, derivs, columns, _) = bind_items_with_derivations(&Binder { tables: &scope(visible, target.shape()), ..*b }, list, &[])?;
-        items.iter_mut().for_each(|e| target.remap(e));
-        Returning::of(items, columns, derivs)
+    fn new(b: &Binder, target: &Target, visible: &str, list: &super::ast::Returning) -> Result<Returning> {
+        Returning::beside(&Binder { tables: &scope(visible, target.shape()), ..*b }, target, list, 0)
+    }
+
+    /// Jak [`new`](Self::new), gdy za wierszem celu stoi jeszcze `side` kolumn (źródła FROM, akcja MERGE); `b` ma już ich tabele.
+    fn beside(b: &Binder, target: &Target, list: &super::ast::Returning, side: usize) -> Result<Returning> {
+        let (width, ext) = (target.shape().columns.len(), target.extended_width());
+        let base = width + side;
+        let versions = row_versions(list, b.tables, target.shape(), base)?;
+        let (mut items, derivs, columns, _) = bind_items_with_derivations(&Binder { versions: &versions, ..*b }, &list.items, &[])?;
+        let mut used = Vec::new();
+        items.iter().for_each(|e| e.columns(&mut used));
+        for e in &mut items {
+            e.map_columns(0, &mut |c| {
+                let (c, shift) = match c.checked_sub(base) {
+                    Some(k) => (k % width, ext + side + k / width * ext),
+                    None if c >= width => return Bound::Column(c - width + ext),
+                    None => (c, 0),
+                };
+                let mut one = Bound::Column(c);
+                target.remap(&mut one);
+                if shift > 0 {
+                    one.map_columns(0, &mut |c| Bound::Column(c + shift));
+                }
+                one
+            });
+        }
+        let versions = used.iter().any(|c| *c >= base).then_some(ext);
+        Ok(Returning { versions, ..Returning::of(items, columns, derivs)? })
     }
 
     fn of(items: Vec<Bound>, columns: Vec<ColumnInfo>, derivs: Vec<Derivation>) -> Result<Returning> {
@@ -1584,10 +1637,26 @@ impl Returning {
         if late && items.iter().any(|e| e.any(&|e| matches!(e, Bound::User(c) if c.func.volatility != Volatility::Immutable))) {
             return Err(sql_err("0A000", "only IMMUTABLE user-defined functions are supported in RETURNING yet"));
         }
-        Ok(Returning { items, columns, derivs, rows: Vec::new(), late })
+        Ok(Returning { items, columns, derivs, rows: Vec::new(), late, versions: None })
     }
 
-    fn add(&mut self, row: &[Value]) -> Result<()> {
+    /// `row` to wiersz widoczny pod nazwą tabeli (ze źródłami FROM), `old` i `new` – wersje wiersza celu przed zmianą i po niej.
+    fn add(&mut self, row: &[Value], old: Option<&[Value]>, new: Option<&[Value]>) -> Result<()> {
+        let mut all;
+        let row = match self.versions {
+            None => row,
+            Some(width) => {
+                all = Vec::with_capacity(row.len() + 2 * width);
+                all.extend_from_slice(row);
+                for version in [old, new] {
+                    match version {
+                        Some(v) => all.extend_from_slice(&v[..width]),
+                        None => all.resize(all.len() + width, Value::Null),
+                    }
+                }
+                &all[..]
+            }
+        };
         if self.late {
             self.rows.push(row.to_vec());
         } else if !self.items.is_empty() {
@@ -1758,52 +1827,7 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
                 ScopeTable { schema: None, visible: "excluded", table: shape, offset: width },
             ];
             let ub = Binder { tables: &tables, ..*b };
-            let mut set: Vec<(usize, Bound, bool)> = Vec::with_capacity(raw_set.len());
-            for (n, subs, e) in raw_set {
-                let shown = target_column(shape, n)?;
-                let c = target.column(shown, view::Op::Update)?;
-                let ty = t.columns[c].ty;
-                let earlier = set.iter().position(|s| s.0 == c);
-                if let Some(i) = earlier
-                    && (subs.is_empty() || !set[i].2)
-                {
-                    return Err(sql_err_at(
-                        "42601",
-                        format!("multiple assignments to same column \"{}\"", t.columns[c].name),
-                        n.pos,
-                    ));
-                }
-                if e.is_some() {
-                    check_set(&t.columns[c], n)?;
-                }
-                let e = match e {
-                    Some(e) if !subs.is_empty() => {
-                        let name = &shape.columns[shown].name;
-                        let Some(elem) = ty.element() else {
-                            let msg = format!("cannot subscript type {} because it does not support subscripting", ty.base_name());
-                            return Err(sql_err_at("42804", msg, n.pos));
-                        };
-                        let (parts, mut bounds) = ub.subscripts(subs, true)?;
-                        let slice = parts.iter().any(|p| matches!(p, Part::Slice { .. }));
-                        let mut value = ub.assign(e, name, if slice { ty } else { elem })?;
-                        let old = match earlier {
-                            Some(i) => set.remove(i).1,
-                            None => Bound::Column(c),
-                        };
-                        bounds.iter_mut().for_each(|e| remap_conflict(target, e, width));
-                        remap_conflict(target, &mut value, width);
-                        arrayfn::assign(old, parts, bounds, value, ty).0
-                    }
-                    Some(e) => {
-                        let mut e = ub.assign(e, &shape.columns[shown].name, ty)?;
-                        remap_conflict(target, &mut e, width);
-                        e
-                    }
-                    None => default_expr(b, t, c)?,
-                };
-                set.push((c, e, !subs.is_empty()));
-            }
-            let set: Vec<(usize, Bound)> = set.into_iter().map(|(c, e, _)| (c, e)).collect();
+            let set = bind_assignments(&ub, b, target, raw_set, &|e| remap_conflict(target, e, width))?;
             let filter = raw_filter
                 .as_ref()
                 .map(|f| {
@@ -1840,8 +1864,10 @@ fn find_conflict(
                 let (entry, has_null) = {
                     let cx = ix.calls.then(|| env.cx_read_only(Source::Borrowed(w)));
                     let cx = cx.as_ref().map(|c| c as _);
-                    // klucz indeksu UNIQUE z jakimkolwiek NULL-em zawiera row_key i nigdy nie koliduje
-                    let has_null = if ix.columns.is_empty() {
+                    // klucz indeksu UNIQUE z jakimkolwiek NULL-em zawiera row_key i nigdy nie koliduje (poza NULLS NOT DISTINCT)
+                    let has_null = if ix.nulls_equal {
+                        false
+                    } else if ix.columns.is_empty() {
                         part_values(ix, row, cx)?.iter().any(|v| v.is_null())
                     } else {
                         ix.columns.iter().any(|&c| row[c].is_null())
@@ -2079,7 +2105,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
             let cx = env.cx_rw(read, w);
             let extended = v.extend(&row, Some(&cx))?;
             v.check(&extended, &row, Some(&cx))?;
-            returning.add(&extended)?;
+            returning.add(&extended, None, Some(&extended))?;
             count += 1;
             continue;
         }
@@ -2159,12 +2185,12 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
                     affected.remove(&existing_key);
                     affected.insert(new_key);
                     match &target.view {
-                        None => returning.add(&new_row)?,
+                        None => returning.add(&new_row, Some(&existing_row), Some(&new_row))?,
                         Some(v) => {
                             let cx = env.cx_rw(read, w);
                             let extended = v.extend(&new_row, Some(&cx))?;
                             v.check(&extended, &new_row, Some(&cx))?;
-                            returning.add(&extended)?;
+                            returning.add(&extended, Some(&v.extend(&existing_row, Some(&cx))?), Some(&extended))?;
                         }
                     }
                     count += 1;
@@ -2187,13 +2213,13 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
             affected.insert(key);
         }
         match &target.view {
-            None => returning.add(&row)?,
+            None => returning.add(&row, None, Some(&row))?,
             Some(v) => {
                 // jak w PostgreSQL: CHECK OPTION po zapisie wiersza (po ograniczeniach tabeli)
                 let cx = env.cx_rw(read, w);
                 let extended = v.extend(&row, Some(&cx))?;
                 v.check(&extended, &row, Some(&cx))?;
-                returning.add(&extended)?;
+                returning.add(&extended, None, Some(&extended))?;
             }
         }
         count += 1;
@@ -2363,56 +2389,10 @@ pub(super) fn update_rows(
 /// Lista SET: zmieniane kolumny tabeli i wyrażenia z ich nowymi wartościami. Na końcu kolumn, już bez wyrażeń, stoją zależne kolumny
 /// generowane, więc łącz obie listy przez `zip`.
 fn bind_set(b: &Binder, target: &Target, u: &Update) -> Result<(Vec<usize>, Vec<Bound>)> {
-    let t = &target.table;
-    let shape = target.shape();
-    let width = shape.columns.len();
-    // (kolumna, wyrażenie, czy przypisanie do elementu tablicy)
-    let mut set: Vec<(usize, Bound, bool)> = Vec::with_capacity(u.set.len());
-    for (n, subs, e) in &u.set {
-        let shown = target_column(shape, n)?;
-        let c = target.column(shown, view::Op::Update)?;
-        let ty = t.columns[c].ty;
-        // `SET a[1] = x, a[2] = y` – kolejne przypisania do elementów tej samej kolumny działają po kolei (jak w PostgreSQL)
-        let earlier = set.iter().position(|s| s.0 == c);
-        if let Some(i) = earlier
-            && (subs.is_empty() || !set[i].2)
-        {
-            return Err(sql_err_at("42601", format!("multiple assignments to same column \"{}\"", t.columns[c].name), n.pos));
-        }
-        if e.is_some() {
-            check_set(&t.columns[c], n)?;
-        }
-        let e = match e {
-            Some(e) if !subs.is_empty() => {
-                let name = &shape.columns[shown].name;
-                let Some(elem) = ty.element() else {
-                    let msg = format!("cannot subscript type {} because it does not support subscripting", ty.base_name());
-                    return Err(sql_err_at("42804", msg, n.pos));
-                };
-                let (parts, bounds) = b.subscripts(subs, true)?;
-                let slice = parts.iter().any(|p| matches!(p, Part::Slice { .. }));
-                let value = b.assign(e, name, if slice { ty } else { elem })?;
-                let old = match earlier {
-                    Some(i) => set.remove(i).1,
-                    None => Bound::Column(c),
-                };
-                let mut bounds = bounds;
-                let mut value = value;
-                bounds.iter_mut().for_each(|e| remap_target(target, e, width));
-                remap_target(target, &mut value, width);
-                arrayfn::assign(old, parts, bounds, value, ty).0
-            }
-            Some(e) => {
-                let mut e = b.assign(e, &shape.columns[shown].name, ty)?;
-                remap_target(target, &mut e, width);
-                e
-            }
-            None => default_expr(b, t, c)?,
-        };
-        set.push((c, e, !subs.is_empty()));
-    }
-    let (mut columns, values): (Vec<usize>, Vec<Bound>) = set.into_iter().map(|(c, e, _)| (c, e)).unzip();
-    t.add_generated(&mut columns);
+    let width = target.shape().columns.len();
+    let set = bind_assignments(b, b, target, &u.set, &|e| remap_target(target, e, width))?;
+    let (mut columns, values): (Vec<usize>, Vec<Bound>) = set.into_iter().unzip();
+    target.table.add_generated(&mut columns);
     Ok((columns, values))
 }
 
@@ -2648,8 +2628,9 @@ fn shared_insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Option<Ins
         return Ok(None);
     }
     targets.extend(omitted.iter().map(|o| o.0));
-    let (returning, _, returned, _) = bind_items_with_derivations(&Binder { tables: &scope(visible(&ins.table), &t), ..b }, &ins.returning, &[])?;
-    if returning.iter().any(|e| e.has_subquery() || !is_pure_expr(e)) || session.volatile() {
+    let target = Target { table: t.clone(), view: None, scan: Cell::new(0), query: OnceCell::new() };
+    let Returning { items: returning, columns: returned, versions, .. } = Returning::new(&b, &target, visible(&ins.table), &ins.returning)?;
+    if versions.is_some() || returning.iter().any(|e| e.has_subquery() || !is_pure_expr(e)) || session.volatile() {
         return Ok(None);
     }
     let used = session.into_used();
@@ -3040,11 +3021,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
         }
     };
     let mut returning = match &from {
-        Some(_) => {
-            let (mut items, derivs, columns, _) = bind_items_with_derivations(&b, &u.returning, &[])?;
-            items.iter_mut().for_each(|e| remap_target(&target, e, width));
-            Returning::of(items, columns, derivs)?
-        }
+        Some(f) => Returning::beside(&b, &target, &u.returning, f.width())?,
         None => Returning::new(&b, &target, visible(&u.table), &u.returning)?,
     };
     if let Some(f) = &mut from {
@@ -3133,24 +3110,13 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
                     let extended = v.extend(&new, Some(&cx))?;
                     v.check(&extended, &new, Some(&cx))?;
                     if !returning.items.is_empty() {
-                        if from.is_some() {
-                            let mut ret = extended.into_owned();
-                            ret.extend_from_slice(&side);
-                            returning.add(&ret)?;
-                        } else {
-                            returning.add(&extended)?;
-                        }
+                        let before = v.extend(&old, Some(&cx))?;
+                        returning.add(&[&extended[..], &side].concat(), Some(&before), Some(&extended))?;
                     }
                 }
                 None => {
                     if !returning.items.is_empty() {
-                        if from.is_some() {
-                            let mut ret = new.clone();
-                            ret.extend_from_slice(&side);
-                            returning.add(&ret)?;
-                        } else {
-                            returning.add(&new)?;
-                        }
+                        returning.add(&[&new[..], &side].concat(), Some(&old), Some(&new))?;
                     }
                 }
             }
@@ -3198,8 +3164,11 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
                         new[*c] = eval(e, &extended, Some(&cx))?.into_owned();
                     }
                     generated.compute(&mut new, Some(&columns), Some(&cx))?;
+                    if !returning.items.is_empty() {
+                        let after = target.extend(&new, Some(&cx))?;
+                        returning.add(&after, Some(&extended), Some(&after))?;
+                    }
                     drop(extended);
-                    returning.add(&target.extend(&new, Some(&cx))?)?;
                     rows.push((key, old, new));
                 }
             }
@@ -3217,9 +3186,8 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
                         }
                         generated.compute(row, Some(&columns), Some(&cx))?;
                         if !returning.items.is_empty() {
-                            let mut ret = target.extend(row, Some(&cx))?.into_owned();
-                            ret.extend_from_slice(side);
-                            returning.add(&ret)?;
+                            let after = target.extend(row, Some(&cx))?;
+                            returning.add(&[&after[..], side].concat(), Some(&extended), Some(&after))?;
                         }
                         Ok(false) // wiersz celu zmienia się co najwyżej raz; PostgreSQL wybiera dowolny pasujący wiersz
                     })?;
@@ -3279,7 +3247,7 @@ fn note_clear(cx: &Cx, t: &Table) -> Result<()> {
     explain::change(c, cx).map(|_| ())
 }
 
-fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, filter: Option<&Expr>, returning: &[SelectItem], read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
+fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, filter: Option<&Expr>, returning: &super::ast::Returning, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
     let relation = env.relation(w, &table.name)?;
     if using.is_none()
         && filter.is_none()
@@ -3318,11 +3286,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
         }
     };
     let mut returning = match &from {
-        Some(_) => {
-            let (mut items, derivs, columns, _) = bind_items_with_derivations(&b, returning, &[])?;
-            items.iter_mut().for_each(|e| remap_target(&target, e, width));
-            Returning::of(items, columns, derivs)?
-        }
+        Some(f) => Returning::beside(&b, &target, returning, f.width())?,
         None => Returning::new(&b, &target, visible(table), returning)?,
     };
     if let Some(f) = &mut from {
@@ -3399,7 +3363,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
                 continue;
             }
             if !returning.items.is_empty() {
-                returning.add(&ret)?;
+                returning.add(&ret, Some(&ret), None)?;
             }
             count += 1;
             if !instead {
@@ -3438,7 +3402,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
                     let mut found = false;
                     pairs.each(&target.extend(&row, Some(&cx))?, rest.as_ref(), &cx, |joined, _| {
                         found = true;
-                        returning.add(joined)?;
+                        returning.add(joined, Some(joined), None)?;
                         Ok(false) // wiersz celu usuwa się co najwyżej raz
                     })?;
                     if found {
@@ -3460,13 +3424,13 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
                         {
                             continue;
                         }
-                        returning.add(&extended)?;
+                        returning.add(&extended, Some(&extended), None)?;
                         drop(extended);
                         kept.push((key, row));
                     }
                     rows = kept;
                 } else {
-                    rows.iter().try_for_each(|(_, row)| returning.add(row))?;
+                    rows.iter().try_for_each(|(_, row)| returning.add(row, Some(row), None))?;
                 }
                 rows
             }
@@ -3522,8 +3486,27 @@ impl BoundMergeClause {
     }
 }
 
-/// Wiąże listę `SET ...` w klauzuli `MERGE ... WHEN ... THEN UPDATE SET ...`.
-fn bind_merge_set(
+/// Podzapytanie z `SET (a, b) = (SELECT ...)` w trakcie wiązania kolejnych kolumn.
+type SetSource = Option<(plan::SelectPlan, Vec<(DataType, Derivation)>, SharedRow)>;
+
+/// Wartość przypisania; kolumny jednego `(a, b) = (SELECT ...)` dostają ten sam plan i wspólny wiersz.
+fn assign_value(b: &Binder, multi: &mut SetSource, e: &Expr, column: &str, ty: DataType) -> Result<Bound> {
+    let Expr::SetColumn { select, index, columns, pos } = e else { return b.assign(e, column, ty) };
+    if let Some(s) = select {
+        let (plan, types) = b.subquery_columns(s).map_err(|e| e.or_at(*pos))?;
+        if types.len() != *columns {
+            return Err(sql_err_at("42601", "number of columns does not match number of values", *pos));
+        }
+        *multi = Some((plan, types, SharedRow::default()));
+    }
+    let Some((plan, types, row)) = multi else { return Err(sql_err_at("XX000", "multiple-column assignment without its subquery", *pos)) };
+    let (from, derivation) = types[*index].clone();
+    let q = Subquery::new(SubqueryKind::Column { index: *index, row: row.clone() }, plan.clone());
+    b.assign_bound((Bound::Subquery(Box::new(q)), Ty::Is(from), derivation), column, ty)
+}
+
+/// Przypisania z SET (UPDATE, MERGE, ON CONFLICT): kolumna tabeli i wyrażenie po `remap`. `plain` wiąże wartości domyślne.
+fn bind_assignments(
     b: &Binder,
     plain: &Binder,
     target: &Target,
@@ -3532,11 +3515,15 @@ fn bind_merge_set(
 ) -> Result<Vec<(usize, Bound)>> {
     let t = &target.table;
     let shape = target.shape();
+    // podzapytanie z `(a, b) = (SELECT ...)`: plan, typy kolumn i wspólny wiersz
+    let mut multi = None;
+    // (kolumna, wyrażenie, czy przypisanie do elementu tablicy)
     let mut set: Vec<(usize, Bound, bool)> = Vec::with_capacity(raw_set.len());
     for (n, subs, e) in raw_set {
         let shown = target_column(shape, n)?;
         let c = target.column(shown, view::Op::Update)?;
         let ty = t.columns[c].ty;
+        // `SET a[1] = x, a[2] = y` – kolejne przypisania do elementów tej samej kolumny działają po kolei (jak w PostgreSQL)
         let earlier = set.iter().position(|s| s.0 == c);
         if let Some(i) = earlier
             && (subs.is_empty() || !set[i].2)
@@ -3555,7 +3542,7 @@ fn bind_merge_set(
                 };
                 let (parts, mut bounds) = b.subscripts(subs, true)?;
                 let slice = parts.iter().any(|p| matches!(p, Part::Slice { .. }));
-                let mut value = b.assign(e, name, if slice { ty } else { elem })?;
+                let mut value = assign_value(b, &mut multi, e, name, if slice { ty } else { elem })?;
                 let old = match earlier {
                     Some(i) => set.remove(i).1,
                     None => Bound::Column(c),
@@ -3565,7 +3552,7 @@ fn bind_merge_set(
                 arrayfn::assign(old, parts, bounds, value, ty).0
             }
             Some(e) => {
-                let mut e = b.assign(e, &shape.columns[shown].name, ty)?;
+                let mut e = assign_value(b, &mut multi, e, &shape.columns[shown].name, ty)?;
                 remap(&mut e);
                 e
             }
@@ -3744,7 +3731,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
     let vis = visible(&m.table);
 
     let from = from_side(env, &session, &m.source, vis)?;
-    let source_width: usize = from.leaves.iter().map(|l| l.table.columns.len()).sum();
+    let source_width = from.width();
     let (comb_tables, comb_merged) = combined(&target, vis, &from, width);
     let comb_b = Binder { tables: &comb_tables, merged: &comb_merged, ..plain };
 
@@ -3788,7 +3775,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     MergeAction::DoNothing => BoundMergeAction::DoNothing,
                     MergeAction::Delete => BoundMergeAction::Delete,
                     MergeAction::Update(raw) => {
-                        BoundMergeAction::Update(bind_merge_set(&comb_b, &plain, &target, raw, &|e| remap_target(&target, e, width))?)
+                        BoundMergeAction::Update(bind_assignments(&comb_b, &plain, &target, raw, &|e| remap_target(&target, e, width))?)
                     }
                     MergeAction::Insert { .. } => unreachable!(),
                 };
@@ -3808,7 +3795,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     MergeAction::DoNothing => BoundMergeAction::DoNothing,
                     MergeAction::Delete => BoundMergeAction::Delete,
                     MergeAction::Update(raw) => {
-                        BoundMergeAction::Update(bind_merge_set(&tgt_b, &plain, &target, raw, &|e| target.remap(e))?)
+                        BoundMergeAction::Update(bind_assignments(&tgt_b, &plain, &target, raw, &|e| target.remap(e))?)
                     }
                     MergeAction::Insert { .. } => unreachable!(),
                 };
@@ -3872,9 +3859,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
     let mut shown = comb_tables.clone();
     shown.rotate_left(1);
     let rb = Binder { tables: &shown, merge_action: Some(action_col), ..comb_b };
-    let (mut ret_items, derivs, ret_cols, _) = bind_items_with_derivations(&rb, &m.returning, &[])?;
-    ret_items.iter_mut().for_each(|e| remap_target(&target, e, width));
-    let mut returning = Returning::of(ret_items, ret_cols, derivs)?;
+    let mut returning = Returning::beside(&rb, &target, &m.returning, source_width + 1)?;
     let (view_base, view_rest) = target.filters(None);
     let used = session.into_used();
     let equalities = pair_equalities(&on, ext);
@@ -4038,7 +4023,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         ret.extend_from_slice(&target_exts[ti]);
                         ret.extend_from_slice(src);
                         ret.push(Value::Text("DELETE".into()));
-                        returning.add(&ret)?;
+                        returning.add(&ret, Some(&target_exts[ti]), None)?;
                     }
                     if !instead {
                         written.push((Some(old.clone()), None));
@@ -4087,7 +4072,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         ret.extend_from_slice(&new_ext);
                         ret.extend_from_slice(src);
                         ret.push(Value::Text("UPDATE".into()));
-                        returning.add(&ret)?;
+                        returning.add(&ret, Some(&target_exts[ti]), Some(&new_ext))?;
                     }
                     if !instead {
                         written.push((Some(old.clone()), Some(new)));
@@ -4166,7 +4151,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     ret.extend_from_slice(&new_ext);
                     ret.extend_from_slice(src);
                     ret.push(Value::Text("INSERT".into()));
-                    returning.add(&ret)?;
+                    returning.add(&ret, None, Some(&new_ext))?;
                 }
                 if !instead {
                     written.push((None, Some(new)));
@@ -4220,7 +4205,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         ret.extend_from_slice(&target_exts[ti]);
                         ret.extend_from_slice(&null_src);
                         ret.push(Value::Text("DELETE".into()));
-                        returning.add(&ret)?;
+                        returning.add(&ret, Some(&target_exts[ti]), None)?;
                     }
                     if !instead {
                         written.push((Some(old.clone()), None));
@@ -4264,7 +4249,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         ret.extend_from_slice(&new_ext);
                         ret.extend_from_slice(&null_src);
                         ret.push(Value::Text("UPDATE".into()));
-                        returning.add(&ret)?;
+                        returning.add(&ret, Some(&target_exts[ti]), Some(&new_ext))?;
                     }
                     if !instead {
                         written.push((Some(old.clone()), Some(new)));

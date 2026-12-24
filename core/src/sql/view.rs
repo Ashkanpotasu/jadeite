@@ -259,6 +259,12 @@ pub(super) fn normalize(text: &str, rec: &Recorder) -> Result<String> {
         let Some(i) = tokens.iter().position(|t| t.pos == *pos) else { continue };
         let end = match (tok(i), tok(i + 1), tok(i + 2), tok(i + 3), tok(i + 4)) {
             (Some(Tok::Op("*")), ..) => tokens[i].end,
+            // `TABLE t` → `SELECT t.a, t.b FROM t`
+            (Some(Tok::Word(w)), next, ..) if w == "table" => {
+                let only = matches!(next, Some(Tok::Word(w)) if w == "only");
+                edits.push((*pos, tokens[i + usize::from(only)].end, format!("SELECT {items} FROM")));
+                continue;
+            }
             (_, Some(Tok::Op(".")), _, Some(Tok::Op(".")), Some(Tok::Op("*"))) if is_name(i) && is_name(i + 2) => tokens[i + 4].end,
             (_, Some(Tok::Op(".")), Some(Tok::Op("*")), ..) if is_name(i) => tokens[i + 2].end,
             _ => continue,
