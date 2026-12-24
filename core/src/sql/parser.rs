@@ -3032,7 +3032,7 @@ impl<'a> Parser<'a> {
                 "return" | "begin" => {
                     let text = self.inline_body()?;
                     if body.replace(text).is_some() {
-                        return Err(twice());
+                        return Err(sql_err_at("42P13", "duplicate function body specified", pos));
                     }
                     inline = Some(pos);
                     break; // treść jest zawsze na końcu

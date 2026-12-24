@@ -388,7 +388,7 @@ fn function_bodies_without_quotes() {
     ok(&s, "CREATE FUNCTION nothing() RETURNS void BEGIN ATOMIC END");
     for (sql, want) in [
         ("CREATE FUNCTION b() RETURNS int LANGUAGE plpgsql RETURN 1", "42P13"),
-        ("CREATE FUNCTION b() RETURNS int LANGUAGE sql AS 'SELECT 1' RETURN 1", "42601"),
+        ("CREATE FUNCTION b() RETURNS int LANGUAGE sql AS 'SELECT 1' RETURN 1", "42P13"),
         ("CREATE FUNCTION b() RETURNS int BEGIN ATOMIC SELECT 1 END", "42601"),
         ("CREATE FUNCTION b() RETURNS int BEGIN ATOMIC CREATE TABLE x (a int); END", "0A000"),
         ("CREATE FUNCTION b() RETURNS int RETURN nope", "42703"),

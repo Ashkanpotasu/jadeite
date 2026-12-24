@@ -1,0 +1,8 @@
+# Świadome różnice wobec PostgreSQL: instrukcja<TAB>wynik w Jadeite. Każda z powodem.
+
+# Wzorzec zakończony znakiem ucieczki jest błędny. PostgreSQL zgłasza to (22025) tylko bez indeksu: z indeksem zamienia wzorzec
+# na `name = 'ab'` i nie dochodzi do końca wzorca. U nas błąd nie zależy od wybranego planu.
+SELECT id FROM t WHERE name LIKE 'ab\' ORDER BY id	ERROR 22025
+
+# Własnych operatorów nie ma, więc parser odrzuca każdy schemat poza `pg_catalog` i `public` bez sprawdzania, czy istnieje.
+SELECT 1 OPERATOR(app.+) 2	ERROR 42883

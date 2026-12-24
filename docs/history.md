@@ -1541,3 +1541,4 @@ Numer formatu (27) i protokół (25) bez zmian. Opis tabeli ma wersję 12: na ko
 - **`LIKE 'abc%'` z indeksu**: przy okazji `text_pattern_ops` wyszło, że Jadeite nigdy nie używał do tego indeksu. Teraz stały początek wzorca daje zakres kluczy.
 - **Schemat Pagila** (przykładowa baza PostgreSQL): przechodzi wszystko poza partycjami, kolumną `VIRTUAL`, `CREATE AGGREGATE` i tym, co od nich zależy.
 - Testy: `tests/dump_syntax.rs`, Java `DumpSyntaxTest`, funkcja `BEGIN ATOMIC` w migracji Flyway, `OWNED BY` i `NOT VALID` w `schema_changes.rs`, `LIKE` i nowe indeksy w `differential.rs`, plik `format27_not_valid.jdt`; sondy zgodności `dump.sql`.
+- **Porównanie z PostgreSQL 19:** 3 różnice w nowych sondach. Poprawiony kod błędu podwójnej treści funkcji (42P13); dwie są świadome (`dump.differences`): błędny wzorzec `LIKE 'ab\'` i operator z nieistniejącego schematu.
