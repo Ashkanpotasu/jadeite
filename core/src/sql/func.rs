@@ -1349,9 +1349,13 @@ fn exact(f: Scalar, x: &Numeric, digits: Option<i64>) -> Result<Numeric> {
         let sign: i64 = if x.is_zero() { 0 } else if x.is_negative() { -1 } else { 1 };
         return Ok(Numeric::from(sign));
     }
-    let digits = digits.unwrap_or(0);
+    // tyle cyfr mieści `numeric`: 131 072 przed przecinkiem i 16 383 po nim
+    let digits = digits.unwrap_or(0).min(16_383);
+    if digits <= -131_072 {
+        return Ok(Numeric::default());
+    }
     // jednostka obcięcia: 10^-digits
-    let unit: Numeric = format!("1e{}", -digits.clamp(-131_072, 16_383)).parse()?;
+    let unit: Numeric = format!("1e{}", -digits).parse()?;
     let rest = x.rem(&unit).unwrap_or_else(|| Ok(Numeric::default()))?;
     let mut r = x.sub(&rest)?; // obcięte w stronę zera
     if !rest.is_zero() {

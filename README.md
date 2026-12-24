@@ -32,7 +32,7 @@ Java 17 or newer, on Linux, macOS or Windows (x64 and arm64):
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.10.0</version>
+    <version>0.11.0</version>
 </dependency>
 ```
 
@@ -67,7 +67,7 @@ The crate is not on crates.io yet:
 
 ```toml
 [dependencies]
-jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.10.0" }
+jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.11.0" }
 ```
 
 ```rust
@@ -100,7 +100,7 @@ The [full list](https://ashkanpotasu.github.io/jadeite/features/) has the detail
 ## Main limitations
 
 - One transaction writes at a time; any number can read.
-- Not supported: partitioned tables, `GROUPING SETS`, composite types, roles and `pg_catalog`.
+- Not supported: partitioned tables, composite types in columns, range types, roles and `pg_catalog`.
 - The server speaks its own protocol, so psql and pgAdmin do not connect. DBeaver and DataGrip work with the driver JAR.
 - A key is at most 512 bytes. A value is at most 1 GiB and is held in memory whole.
 - A database is encrypted when it is created; an existing one can be encrypted only through a backup.
@@ -109,15 +109,15 @@ See [all limitations](https://ashkanpotasu.github.io/jadeite/limitations/).
 
 ## Performance
 
-The same JDBC code on 1 million rows, Jadeite 0.10.0 on a MacBook Air (Apple M5), operations per second:
+The same JDBC code on 1 million rows, Jadeite 0.11.0 on a MacBook Air (Apple M5), operations per second:
 
 | Operation | Jadeite | H2 | SQLite |
 |---|---|---|---|
-| Bulk insert, 2 indexes | **828,000** | 124,000 | 606,000 |
-| Select by primary key | **790,000** | 464,000 | 514,000 |
-| Update by primary key | **1,030,000** | 155,000 | 976,000 |
-| Join and group by, rows | **5,860,000** | 5,010,000 | 2,760,000 |
-| Insert, commit per row, not waiting for the disk | 96,500 | **117,000** | 24,100 |
+| Bulk insert, 2 indexes | **762,000** | 129,000 | 564,000 |
+| Select by primary key | **727,000** | 395,000 | 484,000 |
+| Update by primary key | **992,000** | 156,000 | 899,000 |
+| Join and group by, rows | **5,880,000** | 4,410,000 | 2,380,000 |
+| Insert, commit per row, not waiting for the disk | 91,900 | **115,000** | 22,800 |
 
 This is one machine and a synthetic workload written by the author of Jadeite. The
 [full comparison](https://ashkanpotasu.github.io/jadeite/comparison/#benchmark) has all results, the settings and how to run it.

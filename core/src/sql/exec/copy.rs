@@ -437,7 +437,7 @@ fn csv_field(b: &[u8], at: &mut usize, o: &CopyOptions) -> Result<(Option<Vec<u8
 struct Column {
     at: usize,
     ty: DataType,
-    /// Domena sprawdzana od razu (`ON_ERROR`); poza tym sprawdza ją zapis wiersza.
+    /// Domena sprawdzana od razu, zanim wartość zobaczy wyzwalacz `BEFORE`.
     domain: Option<Domain>,
     default: Option<Bound>,
     not_null: bool,
@@ -550,7 +550,7 @@ fn load(w: &mut WriteView, env: Env, c: &Copy, reading: &mut u64) -> Result<u64>
         list.push(Column {
             at: c,
             ty: ty.storage_type(),
-            domain: (o.on_error != CopyOnError::Stop && ty.has_domain()).then(|| Domain::new(&b, ty)).transpose()?,
+            domain: ty.has_domain().then(|| Domain::new(&b, ty)).transpose()?,
             default: (o.default.is_some() && has_default(c)).then(|| default_expr(&b, &t, c)).transpose()?,
             not_null: not_null[i],
             null: null[i],
@@ -624,9 +624,9 @@ fn load(w: &mut WriteView, env: Env, c: &Copy, reading: &mut u64) -> Result<u64>
                 return Err(here(bad(format!("missing data for column \"{}\"", names[i]))));
             };
             let text = match std::mem::replace(field, Field::Null) {
-                Field::Null if col.not_null => o.null.clone(),
-                Field::Text(s) if col.null && *quoted && s == o.null => continue,
-                Field::Null => continue,
+                Field::Null if col.not_null => Some(o.null.clone()),
+                Field::Text(s) if col.null && *quoted && s == o.null => None,
+                Field::Null => None,
                 Field::Default => {
                     let Some(d) = &col.default else {
                         let e = bad("unexpected default marker in COPY data").with_detail(format!("Column \"{}\" has no default value.", names[i]));
@@ -636,28 +636,30 @@ fn load(w: &mut WriteView, env: Env, c: &Copy, reading: &mut u64) -> Result<u64>
                     row[col.at] = eval(d, &[], cx.as_ref().map(|c| c as _)).map_err(here)?.into_owned();
                     continue;
                 }
-                Field::Text(s) => s,
+                Field::Text(s) => Some(s),
             };
-            if o.on_error == CopyOnError::Stop {
-                row[col.at] = match col.ty {
-                    DataType::Text => Value::Text(text),
-                    ty => cast(Value::Text(text.clone()), ty, false).map_err(|e| e.add_context(at.column(names[i], Some(&text))))?,
-                };
-                continue;
-            }
-            let value = cast(Value::Text(text.clone()), col.ty, false).and_then(|v| match &col.domain {
+            let text = match text {
+                // domena może nie przyjmować NULL-a
+                None if col.domain.is_none() => continue,
+                Some(s) if col.ty == DataType::Text && col.domain.is_none() => {
+                    row[col.at] = Value::Text(s);
+                    continue;
+                }
+                text => text,
+            };
+            let value = text.as_ref().map_or(Ok(Value::Null), |s| cast(Value::Text(s.clone()), col.ty, false)).and_then(|v| match &col.domain {
                 Some(d) => d.finish(v, Some(&env.cx_read_only(Source::Borrowed(w)))),
                 None => Ok(v),
             });
             match value {
                 Ok(v) => row[col.at] = v,
-                Err(e) if !sqljson::is_soft(&e) => return Err(e.add_context(at.column(names[i], Some(&text)))),
+                Err(e) if o.on_error == CopyOnError::Stop || !sqljson::is_soft(&e) => return Err(e.add_context(at.column(names[i], text.as_deref()))),
                 Err(_) => {
                     let ignore = o.on_error == CopyOnError::Ignore;
                     if o.verbosity > 0 {
                         let what = if ignore { "skipping row" } else { "setting to null" };
-                        let shown = shorten(&text);
-                        notice(format!("{what} due to data type incompatibility at line {} for column \"{}\": \"{shown}\"", at.line, names[i]));
+                        let shown = text.as_ref().map_or("null input".into(), |s| format!("\"{}\"", shorten(s)));
+                        notice(format!("{what} due to data type incompatibility at line {} for column \"{}\": {shown}", at.line, names[i]));
                     }
                     if ignore {
                         wrong = true;

@@ -4,7 +4,7 @@ The crate is not on crates.io yet; use it from Git:
 
 ```toml
 [dependencies]
-jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.10.0" }
+jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.11.0" }
 ```
 
 `Db` is `Send + Sync` and all its methods take `&self`, so threads can share one database through `Arc<Db>`.

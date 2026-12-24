@@ -49,7 +49,7 @@ Tabela przeniesiona z `README.md` 22 grudnia 2026. Liczby pochodzą z różnych 
 | SQL: INSERT / DELETE `vector(128)` z indeksem HNSW | ~1 200 / ~500 |
 | SQL autocommit INSERT: baza w pamięci / plik `Normal` / plik `Full` | ~580 000 / ~139 000 / ~260 |
 
-Liczby przez JDBC: tabela z ostatniego wydania niżej (22j) i `site/docs/comparison.md`.
+Liczby przez JDBC: tabela z ostatniego wydania niżej (23j) i `site/docs/comparison.md`.
 
 ## Historia pomiarów
 
@@ -895,3 +895,58 @@ Stary kod (`5834465`) i nowy na zmianę, po dwa przebiegi (3 rundy po 0,8 s), JD
 | `UPDATE` 1000 wierszy | 8 | 250 / 255 | 956 / 959 | 3 778 / 3 850 | 3 610 / 3 713 |
 
 `UPDATE` 1000 wierszy w trybie normal wyszedł o 4% wolniej (cena przekazywania pisarza co 1 ms), a jeden wątek w autocommit o 4–5% wolniej, w granicach rozrzutu rund (95–135 tys.).
+
+## 23j: pomiar przed wydaniem 0.11.0 (24 grudnia 2026)
+
+**Silnik wobec 0.10.0** (`examples/bench.rs`, macOS arm64, 5 przebiegów na przemian, mediany; obie wersje zbudowane jak wydane biblioteki, czyli 0.10.0 bez LTO, a 0.11.0 z LTO):
+
+| Operacja | 0.10.0 | 0.11.0 | zmiana |
+|---|---:|---:|---:|
+| SQL INSERT z `IDENTITY` i `UNIQUE` | 911 935 | 1 623 285 | +78% |
+| odczyt skompresowanych wartości 64 KiB spoza cache | 50 782 | 69 835 | +38% (skacze między kompilacjami) |
+| trwały zapis klucz–wartość, 8 wątków | 1 023 | 1 336 | +31% |
+| `ORDER BY` bez indeksu (wiersze/s) | 7 048 713 | 8 254 435 | +17% |
+| UNION 2 × 1 mln | 4 051 023 | 4 419 249 | +9% |
+| GROUP BY, 100 grup | 9 448 797 | 10 125 728 | +7% |
+| SELECT po indeksie | 1 000 952 | 1 068 887 | +7% |
+| SELECT po kluczu głównym | 1 166 414 | 1 202 316 | +3% |
+| UPDATE po kluczu głównym | 1 106 045 | 1 063 663 | −4% |
+| okno przesuwne 1000 wierszy | 1 517 507 | 1 431 983 | −6% |
+
+Pozostałe ok. 45 operacji mieści się między −3,4% a +6,6%, poza odczytem skompresowanych wartości 2000 B (+14%).
+
+**Commity na maszynach GitHuba** (workflow `commits`, 0.10.0 / 0.11.0, po dwa przebiegi, commity/s, w nawiasie p99 w ms). „Trzymane” = transakcja trzyma pisarza 1 ms:
+
+| System | Tryb, obciążenie | Wątki | 0.10.0 | 0.11.0 |
+|---|---|---:|---:|---:|
+| Linux | trwałe, krótkie | 8 | 11 716 (3,0) / 12 350 (2,9) | 12 578 (2,9) / 12 747 (2,8) |
+| | trwałe, krótkie | 32 | 12 087 (12) / 12 049 (12) | 12 977 (11) / 12 541 (12) |
+| | normal, krótkie | 2 | 69 340 (0,04) / 72 081 (0,04) | 62 389 (0,28) / 65 813 (0,26) |
+| | normal, krótkie | 8 | 56 063 (3,3) / 57 983 (3,2) | 64 001 (4,1) / 64 106 (4,0) |
+| | normal, trzymane | 32 | 924 (2 010) / 926 (2 015) | 913 (35) / 912 (35) |
+| Windows | trwałe, krótkie | 8 | 5 678 (1,7) / 5 587 (1,9) | 5 596 (1,9) / 5 613 (1,8) |
+| | normal, krótkie | 8 | 29 907 (4,5) / 29 977 (4,7) | 26 810 (3,4) / 32 453 (0,8) |
+| | normal, trzymane | 8 | 640 (454) / 639 (330) | 639 (13) / 642 (13) |
+| | normal, trzymane | 32 | 639 (2 023) / 640 (2 024) | 640 (56) / 638 (58) |
+
+Wyniki macOS z GitHuba różnią się między przebiegami nawet 3-krotnie, więc liczą się tylko te z Maca właściciela (sekcja 23i). Jedyne wolniejsze miejsce to dwa wątki w trybie normal na Linuksie (−10%).
+
+**Przez JDBC wobec 0.10.0** (JAR z Maven Central i nowy, po 5 przebiegów na przemian, mediany): 0.11.0 jest szybsze o 1,5–3,8% we wszystkich operacjach poza JOIN + GROUP BY i trwałym commitem, które są bez zmian. Główna podejrzana przyczyna to LTO (JAR 0.10.0 go nie miał), ale osobno tego nie mierzyliśmy.
+
+`jdbc/benchmark` (Java 25.0.5.1+2-LTS, 1 mln wierszy, 5 rund na przemian, mediany, w nawiasie rozrzut). Wszystkie trzy bazy, także niezmieniony SQLite, wyszły w większości operacji o kilka procent wolniej niż w 22j (inny dzień), więc nie porównuj tych tabel ze sobą.
+
+| Operacja | Jadeite 0.11.0 | H2 2.6.260 | SQLite 3.55.0.0 |
+|---|---|---|---|
+| zapis masowy, 2 indeksy | **762 121/s (1%)** | 128 738/s (7%) | 563 656/s (1%) |
+| rozmiar pliku | 151 MiB | 1876 MiB | **136 MiB** |
+| select po kluczu | **726 796/s (7%)** | 394 572/s (44%) | 483 779/s (3%) |
+| select po indeksie UNIQUE (tekst) | **467 238/s (1%)** | 257 987/s (22%) | 349 248/s (1%) |
+| zakres indeksu, 20 wierszy + JOIN | **82 741/s (4%)** | 1 168/s (7%) | 74 873/s (1%) |
+| odczyt wszystkich wierszy | **5 211 422/s (2%)** | 2 008 478/s (39%) | 2 375 618/s (2%) |
+| GROUP BY, 1000 grup | **8 181 544/s (2%)** | 3 760 315/s (51%) | 2 415 166/s (1%) |
+| JOIN + GROUP BY | **5 881 307/s (1%)** | 4 409 586/s (7%) | 2 378 038/s (1%) |
+| select po kluczu, 8 wątków | **3 165 016/s (1%)** | 1 482 497/s (7%) | 887 558/s (2%) |
+| update po kluczu, 1 transakcja | **991 721/s (2%)** | 156 204/s (6%) | 898 819/s (3%) |
+| delete po kluczu, 1 transakcja | **257 575/s (7%)** | 54 850/s (8%) | 219 950/s (3%) |
+| insert, commit co wiersz | 91 906/s (1%) | **114 581/s (17%)** | 22 822/s (3%) |
+| insert, trwały commit co wiersz | 249/s (1%) | – | 254/s (1%) |

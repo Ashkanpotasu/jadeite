@@ -1580,3 +1580,28 @@ i czekają; przy samym zapisie H2 z ośmiu wątków zyskuje 18%.
 - Wynik: 1,6–3,8 razy więcej trwałych commitów z wielu wątków przy krótkich transakcjach (przy trzymaniu pisarza 10 ms bez zmian), p99 czekania przy 16 wątkach z ok. 550 na 25–45 ms (pomiary w `benchmarks.md`).
 - Testy: istniejące testy awarii i deterministyczne przechodzą nową drogą (12 000 ziaren na test), nowe w `pager::tests` (kolejka) i sprawdzenie zapasu w `tests/db.rs`.
 - Pomiar dla Linuksa i Windowsa: `core/examples/commits.rs` i ręczny workflow `commits`.
+
+## 23j: audyt, próba przejścia z 0.10.0 i przygotowanie wydania 0.11.0 (24 grudnia 2026)
+
+**Nowe testy**, które zostają na stałe (to one znalazły większość błędów):
+- `core/tests/write_paths.rs`: te same wiersze zapisane każdą drogą (INSERT zwykły i z pamięci planów, `COPY`, skrypt, `MERGE`, `ON CONFLICT`, `WITH`, widok, PL/pgSQL, `UPDATE ... FROM`...) muszą dać tę samą tabelę, dziennik wyzwalaczy i kod błędu.
+- `core/tests/extreme_arguments.rs`: każda funkcja, operator i rzutowanie ze skrajnymi argumentami. Listę funkcji bierze z kodu silnika, więc nowa trafia tam sama.
+- `core/tests/logic.rs`: nowe prawa dla funkcji z 0.11.0, np. wiersz zamieniony na tekst albo JSON i z powrotem, `CUBE` wobec czterech zwykłych zapytań, `WITH TIES` wobec `rank()`.
+
+**Znalezione i poprawione błędy:**
+- *Indeks niepasujący do tabeli* (od 0.10.0, najpoważniejszy). Dwie przyczyny. `CatalogCollations::functions` brało warianty funkcji tylko z pierwszego schematu na ścieżce, a zwykłe zapytanie ze wszystkich, więc nowy `s2.f(bigint)` zasłaniał `public.f(int)` w zapisanym indeksie. Poza tym `names::anchored`
+  nie dopisywało schematu, gdy ścieżka sesji nie zawierała `public`: nazwa zostawała goła i przejmowała ją funkcja utworzona później w schemacie tabeli. Dla plików sprzed poprawki `CREATE FUNCTION` i `ALTER FUNCTION ... SET SCHEMA` odmawiają (`0A000`), gdy przejęłyby takie wywołanie.
+  Znalazło to 3000 rund `schema_changes` (ziarno 700587); domyślne 200 rund za rzadko trafia na taki układ.
+- *`SET SCHEMA` tabeli i widoku* nie sprawdzało, czy w nowym schemacie jest typ o tej nazwie, a widok z `NULL::s1.u` czytał potem nie ten typ (ziarno 700238). Teraz 42710, jak w PostgreSQL.
+- *Domena sprawdzana za późno* w `INSERT ... SELECT` i `COPY`: dopiero przy zapisie wiersza, czyli po wyzwalaczu `BEFORE`, który mógł złą wartość podmienić.
+- *`trunc(x, 2147483647)`* wypisywało dwa miliardy zer, a potem kończyło się paniką.
+- *`7 @? 2`* było liczone jak reszta z dzielenia, bo ostatnia gałąź `binary` przyjmowała każdy nieznany operator, a `int_math` ostatnią gałąź bierze za `%`.
+- Przegląd kodu `ffi`, sterownika, serwera, `script.rs`, `copy.rs`, `like.rs`, `orderedset.rs` i `advisory.rs` nie znalazł innych.
+
+**Długie przebiegi losowe:** po poprawkach 6600 rund `schema_changes` i ok. 92 mln wywołań ze skrajnymi argumentami; w trakcie audytu, na kodzie sprzed ostatnich poprawek, 6000 `logic`, 20 000 `write_paths`, 150 000 `fuzz`, 3000 `corruption`, 3000 `script`, 150 `differential`, 20 000 psucia WAL i archiwum
+oraz 30 000 `sched`. Wszystkie bez błędów.
+
+**Próba przejścia z 0.10.0** (JAR z Maven Central → nowy; baza zwykła i zaszyfrowana, po zwykłym zamknięciu i skopiowana w trakcie pracy, czyli z WAL-em bez checkpointu): wszystkie 7272 linie wyników takie same. Na starym pliku działają nowe funkcje, `REINDEX`, `VACUUM` i odtwarzanie starej kopii ze starym
+archiwum do punktu i do końca. 0.10.0 odrzuca format 27 błędem `XX001 unsupported format version 27`, a serwer i sterownik z różnych wersji dają `08001` w obie strony.
+
+**Zależności:** Rust i Java bez nowszych wersji, poza H2 w benchmarku (2.6.260); `cargo audit` bez uwag. Szybkość: `benchmarks.md`, sekcja 23j.

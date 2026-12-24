@@ -395,6 +395,14 @@ fn not_temporary(schema: &str) -> Result<()> {
     }
 }
 
+/// Tabela i widok mają też typ wiersza o swojej nazwie, więc w nowym schemacie nie może być typu, który tak się nazywa.
+fn no_such_type(w: &mut WriteView, target: &str, name: &str, at: &Name) -> Result<()> {
+    match catalog::type_exists(&mut *w, target, name)? {
+        true => Err(sql_err_at("42710", format!("type \"{name}\" already exists in schema \"{target}\""), at.pos)),
+        false => Ok(()),
+    }
+}
+
 /// Przenosi tabelę lub widok zmaterializowany do innego schematu.
 fn move_table_schema(w: &mut WriteView, env: Env, t: &mut Table, new_schema: &Name) -> Result<()> {
     let target = require_existing_schema(w, env, new_schema)?;
@@ -407,6 +415,7 @@ fn move_table_schema(w: &mut WriteView, env: Env, t: &mut Table, new_schema: &Na
     if catalog::name_taken(&mut *w, &target, &rel)? {
         return Err(sql_err_at("42P07", format!("relation \"{rel}\" already exists in schema \"{target}\""), new_schema.pos));
     }
+    no_such_type(w, &target, &rel, new_schema)?;
     if !t.primary_key.is_empty() && catalog::name_taken(&mut *w, &target, &t.pk_name)? {
         return Err(sql_err_at("42P07", format!("relation \"{}\" already exists in schema \"{target}\"", t.pk_name), new_schema.pos));
     }
@@ -496,6 +505,7 @@ pub fn set_view_schema(w: &mut WriteView, env: Env, name: &ObjectName, if_exists
     if catalog::name_taken(&mut *w, &target, &v.name)? {
         return Err(sql_err_at("42P07", format!("relation \"{}\" already exists in schema \"{target}\"", v.name), new_schema.pos));
     }
+    no_such_type(w, &target, &v.name, new_schema)?;
     names::moved(w, &Moves::one(Kind::Relation, [&v.schema, &v.name], [&target, &v.name]))?;
     view::before_set_schema(w, env, &v.schema, &v.name, &target)?;
     let mut v = catalog::load_view(&mut *w, &v.schema, &v.name)?.ok_or_else(|| sql_err("XX000", "view disappeared"))?;
@@ -628,6 +638,11 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
             }
             let old_schema = f.schema.clone();
             let fname = f.name().to_string();
+            // w plikach sprzed 0.11.0 wywołanie funkcji z `public` bywa zapisane bez schematu, więc mogłaby je przejąć
+            let mut existing = existing;
+            if ![&target, &old_schema].iter().any(|s| *s == catalog::DEFAULT_SCHEMA) {
+                existing.extend(catalog::load_functions(&mut *w, catalog::DEFAULT_SCHEMA, &fname)?);
+            }
             // kto woła którą z funkcji, które za chwilę będą wariantami tej samej nazwy
             let mut users = Vec::new();
             for g in existing.iter().chain((!existing.is_empty()).then_some(&f)) {

@@ -2,7 +2,8 @@
 //! widzi błędu wspólnego dla obu. Tutaj wzorcem są prawa, które muszą zachodzić zawsze:
 //! - wiersze z `p`, `NOT p` i `p IS NULL` to razem dokładnie wszystkie wiersze (także dla agregatów, grup i DISTINCT),
 //! - warunek w WHERE wybiera to samo, co policzony w liście SELECT,
-//! - złączenia, `IN`, `EXISTS`, `ANY`, UNION i okna można zapisać na dwa sposoby.
+//! - złączenia, `IN`, `EXISTS`, `ANY`, UNION i okna można zapisać na dwa sposoby,
+//! - wiersz zamieniony na wartość, tekst albo JSON i z powrotem jest tym samym wierszem.
 //!
 //! `JADEITE_LOGIC_ROUNDS` i `JADEITE_LOGIC_SEED` jak w innych testach losowych.
 
@@ -233,6 +234,33 @@ fn round(seed: u64) {
         let limit = 1 + rng.next(5);
         same(&db, seed, "ORDER BY LIMIT against row_number", &[format!("SELECT x.id FROM x WHERE {p} ORDER BY {v} DESC NULLS LAST, x.id LIMIT {limit}")],
             &[format!("SELECT id FROM (SELECT x.id, row_number() OVER (ORDER BY {v} DESC NULLS LAST, x.id) AS nr FROM x WHERE {p}) t WHERE nr <= {limit}")]);
+
+        // 0.11.0: wiersz jako wartość, JSON i zestawy grupowania
+        let all = "SELECT x.* FROM x".to_string();
+        let text = "id::text, a::text, b::text, n::text, f::text, s, c, d::text, o::text, r::text";
+        let as_text = format!("SELECT {text} FROM x WHERE {p}");
+        same(&db, seed, "row as a value", std::slice::from_ref(&all), &[format!("SELECT (q.v).* FROM (SELECT x AS v FROM x ORDER BY {v}) q")]);
+        same(&db, seed, "row through text", std::slice::from_ref(&as_text), &[format!("SELECT {} FROM (SELECT (x::text)::x AS v FROM x WHERE {p}) q", text.split(", ").map(|c| {
+            let (name, cast) = c.split_once("::").map_or((c, ""), |(n, _)| (n, "::text"));
+            format!("(q.v).{name}{cast}")
+        }).collect::<Vec<_>>().join(", "))]);
+        same(&db, seed, "row through jsonb", std::slice::from_ref(&as_text), &[format!("SELECT {text} FROM jsonb_populate_recordset(NULL::x, (SELECT jsonb_agg(x) FROM x WHERE {p}))")]);
+        same(&db, seed, "JSON_TABLE", &[format!("SELECT id, a, s, d, o FROM x WHERE {p}")],
+            &[format!("SELECT j.* FROM (SELECT jsonb_agg(x) AS doc FROM x WHERE {p}) q, JSON_TABLE(q.doc, '$[*]' COLUMNS (id int, a int, s text, d date, o boolean)) j")]);
+        same(&db, seed, "DISTINCT rows", &[format!("SELECT count(DISTINCT (x.a, x.s, x.r)) FROM x WHERE {p}")], &[format!("SELECT count(*) FROM (SELECT DISTINCT x.a, x.s, x.r FROM x WHERE {p}) q")]);
+        same(&db, seed, "rows compared by columns", &["SELECT x.id, y.id FROM x JOIN y ON (x.a, x.s) IS NOT DISTINCT FROM (y.a, y.s)".to_string()],
+            &["SELECT x.id, y.id FROM x JOIN y ON x.a IS NOT DISTINCT FROM y.a AND x.s IS NOT DISTINCT FROM y.s".to_string()]);
+        let agg = "count(*), sum(x.a), min(x.s)";
+        same(&db, seed, "CUBE", &[q(&format!("{key}, x.b, {agg}, grouping({key}, x.b)"), &format!("GROUP BY CUBE ({key}, x.b)"))], &[
+            q(&format!("{key}, x.b, {agg}, 0"), &format!("GROUP BY {key}, x.b")), q(&format!("{key}, NULL::int, {agg}, 1"), &format!("GROUP BY {key}")),
+            q(&format!("NULL, x.b, {agg}, 2"), "GROUP BY x.b"), q(&format!("NULL, NULL::int, {agg}, 3"), ""),
+        ]);
+        same(&db, seed, "WITH TIES against rank", &[format!("SELECT x.id FROM x WHERE {p} ORDER BY {v} DESC NULLS LAST FETCH FIRST {limit} ROWS WITH TIES")],
+            &[format!("SELECT id FROM (SELECT x.id, rank() OVER (ORDER BY {v} DESC NULLS LAST) AS nr FROM x WHERE {p}) t WHERE nr <= {limit}")]);
+        same(&db, seed, "EXCLUDE CURRENT ROW", &[format!("SELECT x.id, count(*) OVER w, coalesce(sum(x.b) OVER w, 0) FROM x WINDOW w AS (ORDER BY {v} ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW)")],
+            &[format!("SELECT x.id, count(*) OVER w - 1, coalesce(sum(x.b) OVER w, 0) - coalesce(x.b, 0) FROM x WINDOW w AS (ORDER BY {v} ROWS UNBOUNDED PRECEDING)")]);
+        same(&db, seed, "percentile_disc against row_number", &[format!("SELECT x.b, percentile_disc(0.5) WITHIN GROUP (ORDER BY x.a) FROM x WHERE {p} GROUP BY x.b HAVING count(x.a) > 0")],
+            &[format!("SELECT b, a FROM (SELECT x.b, x.a, row_number() OVER (PARTITION BY x.b ORDER BY x.a) AS nr, count(*) OVER (PARTITION BY x.b) AS n FROM x WHERE ({p}) AND x.a IS NOT NULL) t WHERE nr = (n + 1) / 2")]);
     }
 }
 

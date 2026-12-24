@@ -1635,7 +1635,9 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     let defaults = |f: &Function| f.params.iter().map(|p| p.default.as_ref().map(|d| d.1.clone())).collect::<Vec<_>>();
     let same_defaults = old.as_ref().is_some_and(|o| defaults(o) == defaults(&new));
     // nowa wartość domyślna parametru też może sprawić, że do zapisanego wywołania zacznie pasować ten wariant
-    let captures = !variants.is_empty() && !same_defaults;
+    // (w plikach sprzed 0.11.0 nazwa z `public` bywa zapisana bez schematu, więc liczą się i tamte warianty)
+    let shadows = schema != catalog::DEFAULT_SCHEMA && !catalog::load_functions(&mut *w, catalog::DEFAULT_SCHEMA, &name.name.text)?.is_empty();
+    let captures = (!variants.is_empty() || shadows) && !same_defaults;
     let before = match &old {
         Some(old) if captures => dependents(w, env, old)?,
         _ => Vec::new(),

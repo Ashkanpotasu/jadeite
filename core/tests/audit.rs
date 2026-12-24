@@ -413,3 +413,110 @@ fn ambiguous_overload_is_not_corruption() {
         ("SELECT count(*) FROM v", "0"),
     ]);
 }
+
+/// Audyt 0.11.0: `INSERT ... SELECT` i `COPY` sprawdzały domenę dopiero przy zapisie, więc wyzwalacz `BEFORE` dostawał wartość, której
+/// domena nie przyjmuje, i mógł ją podmienić.
+#[test]
+fn domains_are_checked_before_triggers_run() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE DOMAIN pos AS int CHECK (VALUE > 0)", "ok"),
+        ("CREATE DOMAIN code AS text NOT NULL CHECK (VALUE <> '')", "ok"),
+        ("CREATE TABLE t (id int PRIMARY KEY, q pos, c code DEFAULT 'x')", "ok"),
+        ("CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.q := 5; NEW.c := 'y'; RETURN NEW; END $$", "ok"),
+        ("CREATE TRIGGER b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION bt()", "ok"),
+        ("INSERT INTO t (id, q) VALUES (1, 0)", "23514"),
+        ("INSERT INTO t (id, q) SELECT 1, 0", "23514"),
+        ("INSERT INTO t (id, q) SELECT i, i - 1 FROM generate_series(1, 2) i", "23514"),
+        ("INSERT INTO t (id, c) SELECT 1, ''", "23514"),
+        ("INSERT INTO t (id, c) SELECT 1, NULL", "23502"),
+        ("INSERT INTO t (id, q) SELECT i, i FROM generate_series(1, 2) i", "ok"),
+        ("SELECT id * 10 + q FROM t ORDER BY id", "15;25"),
+    ]);
+    for (data, code) in [("3\t0\ta\n", "23514"), ("3\t1\t\n", "23514"), ("3\t1\t\\N\n", "23502")] {
+        let e = db.execute("COPY t FROM STDIN", &[Value::Text(data.into())]).unwrap_err();
+        assert_eq!(e.sqlstate(), code, "{e}");
+        let Error::Sql(e) = e else { panic!("{e}") };
+        assert!(e.context.as_ref().is_some_and(|c| c.to_string().starts_with("COPY t, line 1, column ")), "{:?}", e.context);
+    }
+    assert_eq!(db.execute("COPY t FROM STDIN", &[Value::Text("3\t1\ta\n4\t\\N\ta\n".into())]).unwrap(), 2);
+}
+
+/// Audyt 0.11.0: przy ścieżce bez `public` wywołanie funkcji z `public` było zapisywane bez schematu, więc funkcja utworzona później
+/// w schemacie tabeli przejmowała je po cichu i indeks przestawał pasować do wierszy.
+#[test]
+fn new_function_does_not_take_over_stored_calls() {
+    let db = Db::memory().unwrap();
+    let s = db.session();
+    for sql in [
+        "CREATE SCHEMA s2",
+        "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 2'",
+        "CREATE TABLE s2.k (id int, a bigint)",
+        "INSERT INTO s2.k SELECT i, i FROM generate_series(1, 5) i",
+        "CREATE INDEX ON s2.k (a) WHERE f(id) > 3", // `f` z `public`, choć w `s2` będzie zaraz inny wariant
+        "SET search_path = s2",
+        "CREATE INDEX ON s2.k (f(id))",
+        "CREATE INDEX ON s2.k (a) WHERE f(id) > 5",
+        "ALTER TABLE k ADD CHECK (f(id) < 100)",
+        "CREATE FUNCTION s2.f(x bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT x - 7'",
+        "CREATE FUNCTION s2.f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x - 7'",
+        "INSERT INTO s2.k VALUES (6, 6)",
+    ] {
+        s.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        db.check_integrity().unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    check(&db, &[
+        ("SELECT check_clause FROM information_schema.check_constraints", "(public.f(id) < 100)"),
+        ("SELECT count(*) FROM s2.k WHERE public.f(id) > 3", "5"),
+        ("INSERT INTO s2.k VALUES (50, 1)", "23514"),
+    ]);
+}
+
+/// Audyt 0.11.0: tabela i widok mają typ wiersza o swojej nazwie, więc nie mogą przejść do schematu, w którym jest taki typ. Widok
+/// z `NULL::s1.u` nie dawał się potem odczytać.
+#[test]
+fn table_does_not_move_next_to_a_type_with_its_name() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE SCHEMA s1", "ok"),
+        ("CREATE TABLE s1.u (id int)", "ok"),
+        ("CREATE VIEW s1.w AS SELECT id FROM s1.u", "ok"),
+        ("CREATE MATERIALIZED VIEW s1.m AS SELECT id FROM s1.u", "ok"),
+        ("CREATE VIEW v AS SELECT id FROM jsonb_populate_recordset(NULL::s1.u, '[{\"id\": 4}]')", "ok"),
+        ("CREATE TYPE u AS ENUM ('a')", "ok"),
+        ("CREATE DOMAIN w AS int", "ok"),
+        ("CREATE DOMAIN m AS int", "ok"),
+        ("ALTER TABLE s1.u SET SCHEMA public", "42710"),
+        ("ALTER VIEW s1.w SET SCHEMA public", "42710"),
+        ("ALTER MATERIALIZED VIEW s1.m SET SCHEMA public", "42710"),
+        ("ALTER TYPE u SET SCHEMA s1", "42710"),
+        ("DROP TYPE u", "ok"),
+        ("ALTER TABLE s1.u SET SCHEMA public", "ok"),
+        ("SELECT * FROM v", "4"),
+    ]);
+}
+
+/// Audyt 0.11.0: `trunc` z ogromną liczbą cyfr próbowało je wszystkie wypisać (gigabajty pamięci, a potem panika).
+#[test]
+fn trunc_accepts_any_number_of_digits() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("SELECT trunc(1.5, 2147483647) = 1.5", "true"),
+        ("SELECT scale(trunc(1.5, 2147483647))", "16383"),
+        ("SELECT trunc(1.5, -2147483647)", "0"),
+        ("SELECT trunc(-9223372036854775807, 2147483647) < 0", "true"),
+    ]);
+}
+
+/// Audyt 0.11.0: `@?` na liczbach był liczony jak `%` (`7 @? 2` = 1), a z zerem kończył się paniką.
+#[test]
+fn jsonpath_exists_operator_needs_jsonb() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("SELECT 7 @? 2", "42883"),
+        ("SELECT 7 @? 0", "42883"),
+        ("SELECT 1.5 @? 1.0", "42883"),
+        ("SELECT '[1]'::jsonb @? '$[0]'", "true"),
+        ("SELECT '[1]' @? '$[1]'", "false"),
+    ]);
+}

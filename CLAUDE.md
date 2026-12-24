@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (24 grudnia 2026): 0.10.0 opublikowane w Maven Central. Wersje w repozytorium podbite do `0.11.0-SNAPSHOT` (Java) i `0.11.0` (crate-y),
-format 27, protokół 25. Kroki `23a`–`23i` zrobione. Następne: `23j` (plan 0.11.0 niżej). Do sprawdzenia: wynik ręcznego workflow `commits` (Linux, Windows).
+format 27, protokół 25. Kroki `23a`–`23j` zrobione, 0.11.0 czeka na wydanie (tag stawia właściciel; w `CHANGELOG.md` popraw datę, jeśli wyjdzie innego dnia).
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -110,6 +110,7 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 | 0.8.0 (19 grudnia 2026) | `COLLATE`, `VACUUM`, `DEFERRABLE`, agregaty (`string_agg`, `json_agg`, `FILTER`), funkcje zwracające wiersze w liście SELECT, argumenty z nazwą, Flyway 8.0, poprawiony HNSW, wydajność (format 23) |
 | 0.9.0 (21 grudnia 2026) | `BACKUP TO`, Spring Boot bez `driver-class-name`, funkcje SQL i PL/pgSQL, procedury i `DO`, JDBC `CallableStatement`, wyzwalacze (`BEFORE`/`AFTER`/`INSTEAD OF`/`CONSTRAINT`/`TRUNCATE`/`ENABLE`/`DISABLE`), `SIMILAR TO ... ESCAPE`, pełne `regexp_instr`, szybszy zapis masowy i UPDATE po kluczu (format 24, protokół 22) |
 | 0.10.0 (23 grudnia 2026) | wiele schematów, `ENUM` i domeny, tabele tymczasowe, kolumny generowane, `COMMENT ON`, `EXPLAIN ANALYZE`, `CREATE TABLE AS`, `DISTINCT ON`, `PRIMARY KEY DEFERRABLE`, kilka instrukcji w wywołaniu JDBC, przewijany wynik, Spring Data JDBC, Quarkus, Micronaut, jOOQ z generatorem, fuzzing i testy deterministyczne (format 26, protokół 24) |
+| 0.11.0 (24 grudnia 2026, do wydania) | ok. 90 funkcji, blokady doradcze, zestawy grupowania i `WITHIN GROUP`, `RETURNING old/new`, `CREATE TABLE (LIKE)`, `NULLS NOT DISTINCT`, wiersz jako wartość, SQL/JSON, `COPY`, wczytywanie `pg_dump`, szybsze trwałe commity i sprawiedliwsza kolejka przy zapisie z wielu wątków (format 27, protokół 25) |
 
 ### Kroki wersji 0.6.0 i 0.7.0
 
@@ -119,7 +120,7 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 
 Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`), ✅ 19g `SET synchronous_commit`, krotka równa podzapytaniu, `prepareCall` dla zwykłego SQL, ✅ 19h Java 17 i 21 (JNI), ✅ 19i Spring Boot 2.7 (Hibernate 5.6, Flyway 8.5 i 9, Liquibase 4.9), ✅ 19j szybsze commity, wyszukiwanie klucza i planowanie JOIN-ów, ✅ 19k krótkie klucze w nowych indeksach (format 22), ✅ 19l `REINDEX` i `ALTER COLUMN ... RESTART` (z próby aplikacji właściciela), ✅ 19m próba przejścia z 0.6.0 i dokumenty do wydania.
 
-Przed każdym wydaniem: próba przejścia z poprzedniej wersji (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w nowej; przebieg w `docs/history.md`, 19m, 20l, 21k i 22j), `cargo update`,
+Przed każdym wydaniem: próba przejścia z poprzedniej wersji (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w nowej; przebieg w `docs/history.md`, 19m, 20l, 21k, 22j i 23j), `cargo update`,
 nowe dane stref (`jiff-tzdb`), `cargo audit`.
 
 ### Plan 0.8.0 (decyzja właściciela, 18 grudnia 2026): codzienny SQL i porządek w pliku
@@ -180,7 +181,7 @@ Pierwszy krok podbija wersje w repozytorium na `0.10.0-SNAPSHOT` (pom-y) i `0.10
    - ✅ **23g3** wczytywanie całych plików: `RUNSCRIPT`, `importDump`, polecenie `JadeiteImport` w terminalu (24 grudnia 2026).
 8. ✅ **23h** Drobne błędy JDBC i serwera z audytu 0.10.0: `prepareCall` z kilkoma instrukcjami, hasła serwera ze zmiennych środowiskowych, `LocalDateTime` w tablicach `timestamptz`, generator jOOQ przy dwóch `CHECK` o tej samej nazwie, `endImplicit` zasłaniający pierwotny wyjątek (24 grudnia 2026).
 9. ✅ **23i** Kilku piszących naraz: pomiary i warianty w [`docs/writers.md`](docs/writers.md); decyzja właściciela: na razie A (jeden piszący bez strat przy fsync, sprawiedliwsza kolejka), a B (prywatny brudnopis) i C (wnętrze jak w PostgreSQL) bez decyzji (24 grudnia 2026).
-10. **23j** Audyt, próba przejścia z 0.10.0, zależności i dokumenty do wydania (w README usunąć `GROUPING SETS` z listy braków).
+10. ✅ **23j** Audyt (poprawiony m.in. indeks niepasujący do tabeli po dodaniu funkcji o tej samej nazwie), próba przejścia z 0.10.0, zależności i dokumenty do wydania (24 grudnia 2026).
 
 Następne wersje (kolejność do ustalenia): zakresy (`range`) i `EXCLUDE`, typy złożone w kolumnach, `CREATE AGGREGATE`/`OPERATOR`, partycje, role i `GRANT` z RLS, `LISTEN`/`NOTIFY`, `inet`/`xml`/`money`/`timetz`, kolumny `VIRTUAL`, własne konfiguracje pełnego tekstu, część `pg_catalog`.
 
@@ -232,7 +233,9 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `tests/schema_changes.rs` | Losowe zmiany schematu na powiązanych obiektach (audyt 0.10.0); **nowy rodzaj obiektu albo zależności dopisz też tutaj**. `JADEITE_DDL_ROUNDS`/`SEED`/`LOG` |
 | `tests/logic.rs` | Prawa logiki SQL na losowych zapytaniach (audyt 0.10.0). `JADEITE_LOGIC_ROUNDS`/`SEED` |
 | `tests/join_changes.rs`, `tests/insert_plans.rs` | Szybkie drogi z 23a wobec wolnych: łączenie po wartości i sprawdzanie każdej pary, plan `INSERT` z pamięci i zwykłe wykonanie |
-| `tests/audit.rs`, Java `AuditTest` | Błędy znalezione w audycie 0.10.0, po jednym teście na rodzaj |
+| `tests/audit.rs`, Java `AuditTest` | Błędy znalezione w audytach 0.10.0 i 0.11.0, po jednym teście na rodzaj |
+| `tests/write_paths.rs` | Te same wiersze zapisane każdą drogą dają tę samą tabelę, dziennik wyzwalaczy i kod błędu (23j); **nową drogę zapisu wierszy dopisz też tutaj**. `JADEITE_PATHS_ROUNDS`/`SEED` |
+| `tests/extreme_arguments.rs` | Każda funkcja, operator i rzutowanie ze skrajnymi argumentami: nigdy panika ani długie liczenie (23j). `JADEITE_CALLS_ROUNDS`/`SEED` |
 | `tests/fuzz.rs` | Psucie tekstu SQL i PL/pgSQL (22i): materiałem są napisy z naszych testów; pilnuje też, że opis kolumn i widok dają to samo co zapytanie. `JADEITE_FUZZ_ROUNDS`/`SEED`/`LOG` |
 | `src/page.rs` | Stałe stron, typy stron, CRC32C, helpery odczytu/zapisu liczb (little-endian) |
 | `src/pager.rs` | Nagłówek, indeks wersji stron (MVCC), snapshoty (`Snapshot`/`View`), pisarz (`WriteView`), commit/rollback, group commit, checkpoint; traity `PageRead`/`PageWrite` |
@@ -1121,7 +1124,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **`NOT VALID` (23g2, `Check::not_valid`, `ForeignKey::not_valid`)**: stare wiersze mogą łamać takie ograniczenie, więc nowe miejsce sprawdzające istniejące dane (integralność, przepisanie tabeli) musi je pominąć. Nowe wiersze są sprawdzane zawsze.
 - **`LIKE 'abc%'` (23g2, `access::Limits::starts_with`)**: zakres tylko na kluczach ułożonych po bajtach (`Collation::is_default`) i przy deterministycznym sortowaniu warunku.
 - **Nazwy w zapisanych wyrażeniach (0.10.0, 22d i 22i, `expr::stored_path`, `names.rs`)**: funkcje, typy, sortowania i sekwencje z CHECK, DEFAULT, WHEN, indeksów, domen i kolumn generowanych są szukane tylko w schemacie obiektu i w `public`, nigdy w `search_path` sesji. Nazwa z innego
-  schematu dostaje go w tekście przy tworzeniu (`names::anchored`). **Nowe miejsce zapisujące wyrażenie w katalogu musi iść przez `anchored`, być wiązane przez `Session::with_stored_path` albo `in_schema` i trafić do `names::moved` oraz `labels::renamed`** (inaczej `RENAME`, `SET SCHEMA` albo `RENAME VALUE` je zepsuje, a tabeli nie da się otworzyć).
+  schematu dostaje go w tekście przy tworzeniu (`names::anchored`), także gdy ścieżka sesji jej nie widzi (23j). Obie implementacje `Lookup::functions` muszą zbierać warianty ze wszystkich schematów ścieżki, bo inaczej indeks liczy co innego niż zapytanie. **Nowe miejsce zapisujące wyrażenie w katalogu musi iść przez `anchored`, być wiązane przez `Session::with_stored_path` albo `in_schema` i trafić do `names::moved` oraz `labels::renamed`** (inaczej `RENAME`, `SET SCHEMA` albo `RENAME VALUE` je zepsuje, a tabeli nie da się otworzyć).
   Zwykły przypadek (`public` i domyślna ścieżka) nic nie kopiuje; bez tego skrótu zapis zwalniał o 10%.
 - **Zależności w zapisanych tekstach (audyt 0.10.0)**: co używa typu, sortowania albo sekwencji, mówi `names::dependents`, a funkcji – `routine::dependents`; `DROP` i `CASCADE` korzystają tylko z nich. Opisy odwołują się do siebie nawzajem, więc **przed przeniesieniem albo zmianą nazwy
   przeczytaj wszystkie opisy, a dopiero potem zapisuj**. Każda implementacja `Lookup`, która wiąże zapisany tekst, musi mieć `swap_path`/`restore_path`, a kod czytający opis tabeli – ustawione mapy typów (`ENUM`, domeny). Zmiana, przez którą wyrażenie z indeksu może dać błąd dla istniejącego wiersza

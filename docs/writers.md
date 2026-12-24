@@ -139,4 +139,5 @@ Wynik (transakcje/s; p99 = na tyle czeka najwolniejszy 1%):
 | `UPDATE`, bez czekania na dysk | 8 | 102 343 | 105 003 |
 | pisze, czeka 1 ms, pisze; bez czekania na dysk | 16 | 716 (p99 606 ms) | 704 (p99 45 ms) |
 
-Linux i Windows: pomiar uruchamia się ręcznie na GitHubie (workflow `commits`, `core/examples/commits.rs`), wyników jeszcze nie ma.
+Linux i Windows (maszyny GitHuba, workflow `commits`, wobec 0.10.0): liczba trwałych commitów bez zmian w granicach szumu (8 wątków: Linux ok. 12 000 → 12 700/s, Windows ok. 5 600/s), bo ich dyski robią fsync w ułamku milisekundy i nie wstrzymują wydłużania pliku.
+Zyskuje za to kolejka: gdy 32 wątki trzymają pisarza po 1 ms, p99 czekania spada z ok. 2 s do 35 ms (Linux) i 57 ms (Windows). Pełne liczby: `benchmarks.md`, sekcja 23j.

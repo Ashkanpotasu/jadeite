@@ -1989,7 +1989,8 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     let mut targets = insert_targets(shape, ins.columns.as_deref())?;
     let query = match &ins.select {
         Some(s) => {
-            let types: Vec<DataType> = targets.iter().map(|&c| shape.columns[c].ty).collect();
+            // literały bez typu dostają typ bazowy domeny, a jej warunki sprawdza niżej dopasowanie kolumn
+            let types: Vec<DataType> = targets.iter().map(|&c| shape.columns[c].ty.storage_type()).collect();
             Some(plan::select(env.context(&session), s, &types)?)
         }
         None => None,
@@ -2036,7 +2037,9 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     if let Some((_, columns)) = &query {
         for ((i, from), &c) in columns.iter().enumerate().zip(&targets) {
             always(c)?;
-            casts.push(assign(typed(Bound::Column(i), Ty::Is(from.data_type)), label(i), t.columns[c].ty)?);
+            let (value, ty) = (typed(Bound::Column(i), Ty::Is(from.data_type)), t.columns[c].ty);
+            // domena jest sprawdzana tutaj, zanim wartość zobaczy wyzwalacz `BEFORE`; wartość tego samego typu już ją przeszła
+            casts.push(if from.data_type == ty { assign(value, label(i), ty)? } else { b.assign_bound(value, label(i), ty)? });
         }
     }
     let omitted: Vec<(usize, Bound)> = (0..t.columns.len())
@@ -2091,7 +2094,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         let cx = env.cx_rw(read, w);
         let mut q = Query::new(Arc::new(plan));
         while let Some(row) = q.next(&cx)? {
-            rows.push(project(&casts, &row, None)?.into_iter().map(Bound::Const).collect());
+            rows.push(project(&casts, &row, Some(&cx))?.into_iter().map(Bound::Const).collect());
         }
     } else if rows.iter().flatten().any(|e| !matches!(e, Bound::Param(_) | Bound::Const(_)) && e.has_subquery()) {
         let cx = env.cx_rw(read, w);

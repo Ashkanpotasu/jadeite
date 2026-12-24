@@ -599,13 +599,16 @@ impl Lookup for CatalogCollations<'_> {
         match schema {
             Some(s) => Ok(load_functions(&mut **p, s, name)?.into_iter().map(Arc::new).collect()),
             None => {
+                // warianty ze wszystkich schematów, jak w `Objects::resolve_functions`; przy tych samych typach wygrywa wcześniejszy
+                let mut out: Vec<Arc<Function>> = Vec::new();
                 for s in self.search.borrow().iter() {
-                    let list = load_functions(&mut **p, s, name)?;
-                    if !list.is_empty() {
-                        return Ok(list.into_iter().map(Arc::new).collect());
+                    for f in load_functions(&mut **p, s, name)? {
+                        if !out.iter().any(|o| o.types().eq(f.types())) {
+                            out.push(Arc::new(f));
+                        }
                     }
                 }
-                Ok(Arc::from([]))
+                Ok(out.into())
             }
         }
     }

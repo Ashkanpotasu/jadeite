@@ -300,7 +300,13 @@ pub fn takes_from(text: &str, schema: &str, sequence: &str) -> bool {
 fn anchor_from(w: &mut WriteView, path: &[String], schema: &str, text: &str) -> Result<Option<String>> {
     let mut edits = Vec::new();
     for f in find(text)?.into_iter().filter(|f| f.schema.is_none()) {
-        let Some(here) = resolve(w, path, &f)? else { continue };
+        // Nazwę, której ścieżka sesji nie widzi, znajdzie później ścieżka zapisanych wyrażeń, więc ona też musi dostać schemat:
+        // inaczej przejąłby ją obiekt o tej nazwie utworzony kiedyś w `schema`.
+        let found = match resolve(w, path, &f)? {
+            None => resolve(w, &stored_path(schema), &f)?,
+            found => found,
+        };
+        let Some(here) = found else { continue };
         // obiekt tymczasowy zniknie z sesją, więc trwały nie może od niego zależeć
         if here != schema && !temp::is_temp_schema(&here) {
             edits.push((f.start, f.end, shown(f.kind, Some(&here), &f.name)));

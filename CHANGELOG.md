@@ -6,7 +6,7 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
-## [0.11.0] – unreleased
+## [0.11.0] – 2026-12-24
 
 **Upgrading from 0.10.0:** open the database with 0.11.0; no conversion is needed. Format 26 and older files remain readable, and creating or altering schema objects upgrades the file to format 27 (0.10.0 cannot open format 27, so make a backup first). In server mode, upgrade the server and the clients together (wire protocol is now 25).
 
@@ -75,9 +75,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Changed
 
-- **More durable commits from several threads** (`sync=full`): 1.6 to 3.8 times as many in our tests with short transactions on macOS; one thread is unchanged. The write-ahead log now keeps reserved space, so a commit no longer waits for
+- **More durable commits from several threads** (`sync=full`): 1.6 to 3.8 times as many in our tests with short transactions on macOS; one thread is unchanged, and so are Linux and Windows, where the test machines flush to disk much faster. The write-ahead log now keeps reserved space, so a commit no longer waits for
   the fsync of the previous one, and an fsync waits up to 0.4 ms for commits of other threads. While the database is open, the `.jdt-wal` file can be 4 to 32 MiB larger than its content.
-- **Fairer waiting for the writer:** a transaction that has waited for more than 2 ms gets its turn before newer ones. With 16 threads and 1 ms of work in each transaction, the slowest 1% waited about 25–45 ms instead of 500–600 ms.
+- **Fairer waiting for the writer:** a transaction that has waited for more than 2 ms gets its turn before newer ones. With 16 threads and 1 ms of work in each transaction, the slowest 1% waited about 25–45 ms instead of 500–600 ms on macOS, and with 32 threads 35–60 ms instead of 2 seconds on Linux and Windows.
 - **Server passwords from environment variables:** `JadeiteServer` reads `JADEITE_SERVER_PASSWORD` and `JADEITE_TLS_PASSWORD`, so the passwords are not visible in the list of processes. `--password` and `--tls-password` still work and take precedence.
 - The native libraries in the JAR are built with link-time optimization: 2–11% faster in our measurements.
 - **Faster `UPDATE ... FROM` and `DELETE ... USING`:** matching rows are found by value instead of comparing every target row with every source row, and through the primary key or an index when the source is small.
@@ -87,6 +87,12 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Fixed
 
+- **An index could stop matching its table** when a function with the same name was created later. It happened if the index was created while `search_path` did not contain `public` and called a function from `public` by its bare name, or if the new function was another
+  variant in the table's schema. Queries could then miss rows. Function, type and sequence names now get their schema when the expression is stored. Present since 0.10.0. If this may apply to you, run `REINDEX` on the table after upgrading.
+- `ALTER TABLE` and `ALTER VIEW ... SET SCHEMA` into a schema that has a type with the same name is now an error (`42710`), as in PostgreSQL. Before, views that used the row type of the table could not be read afterwards.
+- `INSERT ... SELECT` checked the constraints of a domain only after `BEFORE` triggers had run, so a trigger could replace a value that PostgreSQL rejects. Now it is checked first, as in `INSERT ... VALUES`.
+- `trunc(x, n)` with a very large `n` used gigabytes of memory and then failed. The number of digits is now limited to what `numeric` can hold.
+- `number @? number` was calculated as a remainder. It is now an error (`42883`), and `'[1]' @? '$[0]'` works without casts.
 - **JDBC `prepareCall`** accepts several statements in one text, like `prepareStatement`. Output parameters need a text with a single call (`0A000` otherwise).
 - **`LocalDateTime` in `createArrayOf("timestamptz", ...)`** is read in the session time zone, as in a single parameter and in pgjdbc, not in UTC. This only matters after `SET TIME ZONE`. `LocalDate` and text without a time zone are also accepted.
 - **Several statements in one JDBC call:** when the connection breaks, the exception is the original error, not the failed rollback after it (that one is in `getSuppressed()`).

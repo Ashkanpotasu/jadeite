@@ -2672,7 +2672,7 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
         | BinOp::ExistsAll
         | BinOp::DeletePath => jsonfn::bind_op(op, l, r),
         BinOp::Concat if jsonfn::is_concat(l.1, r.1) => jsonfn::bind_op(op, l, r),
-        BinOp::JsonpathExists | BinOp::Match if matches!((l.1, r.1), (Ty::Is(DataType::Jsonb) | Ty::Unknown, Ty::Is(DataType::Jsonpath) | Ty::Unknown)) && (l.1 != Ty::Unknown || r.1 != Ty::Unknown) => {
+        BinOp::JsonpathExists | BinOp::Match if matches!((l.1, r.1), (Ty::Is(DataType::Jsonb) | Ty::Unknown, Ty::Is(DataType::Jsonpath) | Ty::Unknown)) && (op == BinOp::JsonpathExists || l.1 != Ty::Unknown || r.1 != Ty::Unknown) => {
             let (lj, _, _) = coerce(l, DataType::Jsonb)?;
             let (rj, _, _) = coerce(r, DataType::Jsonpath)?;
             super::jsonpath::watch_zone(&rj);
@@ -2680,6 +2680,7 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
             let call = func::Call { f, args: vec![lj, rj], collation: Collation::default(), stable: false };
             Ok(typed(Bound::Call(Box::new(call)), Ty::Is(DataType::Boolean)))
         }
+        BinOp::JsonpathExists => Err(missing()),
         BinOp::Match | BinOp::TsAnd | BinOp::Phrase => tsfn::bind_op(op, l, r),
         BinOp::Regex | BinOp::RegexIc | BinOp::NotRegex | BinOp::NotRegexIc => {
             let is_text = |t: Ty| t == Ty::Unknown || matches!(t, Ty::Is(t) if t.is_string());
@@ -2739,6 +2740,7 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
             let deriv = ld.combine(&rd)?;
             Ok((Bound::Concat(lb, rb), Ty::Is(DataType::Text), deriv))
         }
+        // tylko działania na liczbach, datach i interwałach; każdy inny operator musi mieć gałąź wyżej, bo `int_math` wziąłby go za `%`
         _ => {
             if types == (Ty::Unknown, Ty::Unknown) {
                 let msg = format!("operator is not unique: unknown {} unknown", op.symbol());
