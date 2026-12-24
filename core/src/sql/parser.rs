@@ -647,7 +647,7 @@ fn is_plain_exists(s: &Select) -> bool {
         && !s.distinct
         && s.from.is_none()
         && s.filter.is_none()
-        && s.group.is_empty()
+        && !s.is_grouped()
         && s.having.is_none()
         && s.order.is_empty()
         && s.limit.is_none()
@@ -4141,15 +4141,7 @@ impl<'a> Parser<'a> {
             from = Some(self.parse_from()?);
         }
         let filter = self.where_clause()?;
-        let mut group = Vec::new();
-        if self.eat_kw("group") {
-            self.expect_kw("by")?;
-            self.reject(&["rollup", "cube", "grouping", "distinct"])?;
-            group = self.comma_list(|p| {
-                let pos = p.pos();
-                Ok(OrderItem { expr: p.expr()?, desc: false, nulls_first: false, pos })
-            })?;
-        }
+        let (group, grouping) = if self.eat_kw("group") { self.group_by()? } else { Default::default() };
         let having = if self.eat_kw("having") { Some(self.expr()?) } else { None };
         let mut windows = Vec::new();
         if self.eat_kw("window") {
@@ -4160,7 +4152,61 @@ impl<'a> Parser<'a> {
                 Ok((name, p.over()?))
             })?;
         }
-        Ok(Select { distinct, distinct_on, items, from, filter, group, having, windows, ..Select::default() })
+        Ok(Select { distinct, distinct_on, items, from, filter, group, grouping, having, windows, ..Select::default() })
+    }
+
+    /// Lista za GROUP (0.11.0: także `ROLLUP`, `CUBE`, `GROUPING SETS`, `DISTINCT` i samo `ALL`).
+    #[inline(never)]
+    fn group_by(&mut self) -> Result<(Vec<OrderItem>, Option<Box<Grouping>>)> {
+        self.expect_kw("by")?;
+        let mut group = Vec::new();
+        let distinct = self.eat_kw("distinct");
+        if !distinct && self.eat_kw("all") {
+            let ends = matches!(self.peek(), Tok::Eof | Tok::Op(")" | ";"));
+            let next = ["having", "window", "order", "limit", "offset", "fetch", "for", "union", "intersect", "except", "returning", "on"];
+            if ends || next.iter().any(|kw| self.is_kw(kw)) {
+                return Ok((group, Some(Box::new(Grouping { all: true, ..Grouping::default() }))));
+            }
+        }
+        let items = self.comma_list(|p| p.group_item(&mut group))?;
+        let plain = items.iter().all(|i| matches!(i, GroupItem::One(_))) && !group.is_empty();
+        Ok((group, (!plain).then(|| Box::new(Grouping { distinct, all: false, items }))))
+    }
+
+    fn group_item(&mut self, group: &mut Vec<OrderItem>) -> Result<GroupItem> {
+        let list = matches!(self.peek_at(1), Tok::Op("("));
+        if self.is_kw("grouping") && self.is_kw_at(1, "sets") && matches!(self.peek_at(2), Tok::Op("(")) {
+            self.i += 3;
+            self.depth += 1;
+            self.check_height(self.depth)?;
+            let items = self.comma_list(|p| p.group_item(group))?;
+            self.depth -= 1;
+            self.expect_op(")")?;
+            return Ok(GroupItem::Sets(items));
+        }
+        let rollup = self.is_kw("rollup");
+        if list && (rollup || self.is_kw("cube")) {
+            self.i += 2;
+            let units = self.comma_list(|p| p.group_unit(group))?;
+            self.expect_op(")")?;
+            return Ok(if rollup { GroupItem::Rollup(units) } else { GroupItem::Cube(units) });
+        }
+        if self.is_op("(") && matches!(self.peek_at(1), Tok::Op(")")) {
+            self.i += 2;
+            return Ok(GroupItem::One(Vec::new()));
+        }
+        Ok(GroupItem::One(self.group_unit(group)?))
+    }
+
+    /// Wyrażenie albo krotka `(a, b)`, której kolumny idą zawsze razem.
+    fn group_unit(&mut self, group: &mut Vec<OrderItem>) -> Result<Vec<usize>> {
+        let (pos, first) = (self.pos(), group.len());
+        let bracket = self.is_op("(");
+        match self.expr()? {
+            Expr::Row(items, _) if bracket => group.extend(items.into_iter().map(|expr| OrderItem { expr, desc: false, nulls_first: false, pos })),
+            expr => group.push(OrderItem { expr, desc: false, nulls_first: false, pos }),
+        }
+        Ok((first..group.len()).collect())
     }
 
     /// ORDER BY, LIMIT, OFFSET, FETCH.
@@ -4186,7 +4232,7 @@ impl<'a> Parser<'a> {
             } else if !has_limit && self.eat_kw("fetch") {
                 has_limit = true;
                 repeated(s.limit.is_some(), "LIMIT")?;
-                s.limit = Some(self.fetch()?);
+                (s.limit, s.ties) = self.fetch().map(|(n, ties)| (Some(n), ties))?;
             } else if !has_offset && self.eat_kw("offset") {
                 has_offset = true;
                 repeated(s.offset.is_some(), "OFFSET")?;
@@ -4196,7 +4242,14 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.locks(s)
+        self.locks(s)?;
+        if s.ties && s.order.is_empty() {
+            return Err(sql_err("42601", "WITH TIES cannot be specified without ORDER BY clause"));
+        }
+        if s.ties && s.locks.iter().any(|l| l.wait == LockWait::SkipLocked) {
+            return Err(sql_err("42601", "SKIP LOCKED and WITH TIES options cannot be used together"));
+        }
+        Ok(())
     }
 
     /// `FOR {UPDATE | NO KEY UPDATE | SHARE | KEY SHARE} [OF t, ...] [NOWAIT | SKIP LOCKED]`, powtarzane.
@@ -4450,7 +4503,8 @@ impl<'a> Parser<'a> {
     }
 
     /// `FETCH {FIRST|NEXT} [n] {ROW|ROWS} ONLY` – tak stronicuje Hibernate.
-    fn fetch(&mut self) -> Result<Expr> {
+    /// Liczba wierszy i czy z `WITH TIES`.
+    fn fetch(&mut self) -> Result<(Expr, bool)> {
         if !(self.eat_kw("first") || self.eat_kw("next")) {
             return Err(self.unexpected());
         }
@@ -4461,9 +4515,14 @@ impl<'a> Parser<'a> {
         if !(self.eat_kw("row") || self.eat_kw("rows")) {
             return Err(self.unexpected());
         }
-        self.reject(&["with"])?;
+        if self.eat_kws(&["with", "ties"]) {
+            if n == Expr::Null {
+                return Err(sql_err("2201W", "row count cannot be null in FETCH FIRST ... WITH TIES clause"));
+            }
+            return Ok((n, true));
+        }
         self.expect_kw("only")?;
-        Ok(n)
+        Ok((n, false))
     }
 
     fn select_item(&mut self) -> Result<SelectItem> {
@@ -5076,6 +5135,11 @@ impl<'a> Parser<'a> {
     /// Wnętrze `OVER (...)` po otwartym nawiasie.
     fn over(&mut self) -> Result<Over> {
         let mut over = Over::default();
+        // nazwa innego okna na początku; słowa zaczynające zwykłe klauzule mają pierwszeństwo, jak w PostgreSQL
+        let clause = matches!(self.peek(), Tok::Word(w) if ["partition", "order", "rows", "range", "groups"].contains(&w.as_str()));
+        if !clause && matches!(self.peek(), Tok::Word(_) | Tok::Quoted(_)) {
+            over.base = Some(self.name()?);
+        }
         if self.eat_kw("partition") {
             self.expect_kw("by")?;
             over.partition = self.comma_list(Self::expr)?;
@@ -5102,10 +5166,18 @@ impl<'a> Parser<'a> {
                 }
                 false => (self.frame_edge()?, FrameEdge::Current),
             };
-            self.reject(&["exclude"])?;
-            over.frame = Some(OverFrame { mode, start, end });
-        } else if over == Over::default() && matches!(self.peek(), Tok::Word(_) | Tok::Quoted(_)) {
-            return Err(self.unsupported("a window based on another window"));
+            let exclude = if !self.eat_kw("exclude") || self.eat_kws(&["no", "others"]) {
+                Exclude::Nothing
+            } else if self.eat_kws(&["current", "row"]) {
+                Exclude::CurrentRow
+            } else if self.eat_kw("group") {
+                Exclude::Group
+            } else if self.eat_kw("ties") {
+                Exclude::Ties
+            } else {
+                return Err(self.unexpected());
+            };
+            over.frame = Some(OverFrame { mode, start, end, exclude });
         }
         self.expect_op(")")?;
         Ok(over)
@@ -5282,7 +5354,10 @@ impl<'a> Parser<'a> {
             self.tallest = outer;
         }
         self.expect_op(")")?;
-        self.reject(&["within"])?;
+        let within = self.eat_kws(&["within", "group"]);
+        if within {
+            height = height.max(self.within_group(&mut order, distinct, variadic)?);
+        }
         let filter = if self.is_kw("filter") && matches!(self.peek_at(1), Tok::Op("(")) {
             self.advance();
             self.expect_op("(")?;
@@ -5297,7 +5372,7 @@ impl<'a> Parser<'a> {
         let builtin = schema.as_ref().is_none_or(|s| s.text == "pg_catalog");
         self.sequences |= builtin && matches!(name.text.as_str(), "nextval" | "setval" | "pg_create_restore_point");
         let pos = schema.as_ref().unwrap_or(&name).pos;
-        let agg = (!order.is_empty() || filter.is_some()).then(|| Box::new(AggSpec { order, filter }));
+        let agg = (!order.is_empty() || filter.is_some()).then(|| Box::new(AggSpec { order, within, filter }));
         let call = Expr::Call { schema, name: name.text, args, star, distinct, variadic, agg, pos };
         if !self.eat_kw("over") {
             return Ok((call, height + 1));
@@ -5310,6 +5385,30 @@ impl<'a> Parser<'a> {
         let height = self.check_height(height.max(self.tallest) + 2)?;
         self.tallest = outer.max(height);
         Ok((Expr::Window { call: bx(call), over: Box::new(over), pos }, height))
+    }
+}
+
+impl Parser<'_> {
+    /// `(ORDER BY ...)` za `WITHIN GROUP`. Zwraca wysokość.
+    #[inline(never)]
+    fn within_group(&mut self, order: &mut Vec<OrderItem>, distinct: bool, variadic: bool) -> Result<usize> {
+        let wrong = [
+            (!order.is_empty(), "cannot use multiple ORDER BY clauses with WITHIN GROUP"),
+            (distinct, "cannot use DISTINCT with WITHIN GROUP"),
+            (variadic, "cannot use VARIADIC with WITHIN GROUP"),
+        ];
+        if let Some((_, msg)) = wrong.iter().find(|w| w.0) {
+            return Err(sql_err_at("42601", *msg, self.pos()));
+        }
+        self.expect_op("(")?;
+        self.expect_kw("order")?;
+        self.expect_kw("by")?;
+        let outer = std::mem::take(&mut self.tallest);
+        *order = self.comma_list(Self::order_item)?;
+        self.expect_op(")")?;
+        let height = self.check_height(self.tallest + 1)?;
+        self.tallest = outer;
+        Ok(height)
     }
 }
 

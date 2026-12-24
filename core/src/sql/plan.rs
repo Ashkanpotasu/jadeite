@@ -2,6 +2,7 @@
 //! drzewie (im wcześniej odpadnie wiersz, tym mniej pracy wyżej). Kolejność JOIN-ów
 //! wybiera dopiero `order`, przy wykonaniu.
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use super::collation::{Collation, Derivation};
 use super::exec::ColumnInfo;
 use super::expand::{self, Expansion};
 use super::explain;
-use super::expr::{self, Aggregate, Binder, Bound, Lookup, Merged, ScopeTable, Typed, coerce, common_type, comparable};
+use super::expr::{self, AggKind, Aggregate, Binder, Bound, Lookup, Merged, ScopeTable, Typed, coerce, common_type, comparable};
 use super::sets::{Cte, Ctes, Recursive, SetPlan, derived_with, set_query, with_query};
 use super::srf::{self, FuncScan};
 use super::types::{DataType, Value, parse_text};
@@ -39,6 +40,68 @@ pub struct GroupPlan {
     pub distinct_keys: usize,
     pub aggregates: Vec<Aggregate>,
     pub having: Option<Bound>,
+    /// Kilka zestawów kluczy naraz (`ROLLUP`, `CUBE`, `GROUPING SETS`); `None` = zwykłe grupowanie po wszystkich.
+    pub sets: Option<Box<GroupingSets>>,
+}
+
+/// Każdy wiersz trafia do jednej grupy w każdym zestawie. Klucze spoza zestawu są w jego grupach NULL-ami.
+#[derive(Debug, Clone)]
+pub struct GroupingSets {
+    /// Zestaw = znacznik na każdy klucz z `GroupPlan::keys`.
+    pub sets: Vec<Vec<bool>>,
+    /// Wywołania `GROUPING(...)`: numer agregatu i numery kluczy z argumentów.
+    pub calls: Vec<(usize, Vec<usize>)>,
+}
+
+/// Najwięcej zestawów w jednym GROUP BY, jak w PostgreSQL.
+const MAX_GROUPING_SETS: usize = 4096;
+
+/// Rozwija GROUP BY do listy zestawów. `key_of` = numer klucza dla każdego wyrażenia z listy (równe wyrażenia mają wspólny klucz).
+fn grouping_sets(g: &Grouping, key_of: &[usize]) -> Result<Vec<Vec<usize>>> {
+    let limit = |n: usize| match n > MAX_GROUPING_SETS {
+        true => Err(sql_err("54001", format!("too many grouping sets present (maximum {MAX_GROUPING_SETS})"))),
+        false => Ok(()),
+    };
+    fn item(g: &GroupItem, limit: &dyn Fn(usize) -> Result<()>) -> Result<Vec<Vec<usize>>> {
+        Ok(match g {
+            GroupItem::One(e) => vec![e.clone()],
+            GroupItem::Rollup(units) => {
+                limit(units.len() + 1)?;
+                (0..=units.len()).rev().map(|n| units[..n].concat()).collect()
+            }
+            GroupItem::Cube(units) => {
+                if units.len() > 12 {
+                    return Err(sql_err("54001", "CUBE is limited to 12 elements"));
+                }
+                let chosen = |bits: usize| units.iter().enumerate().filter(move |(i, _)| bits & (1 << (units.len() - 1 - i)) != 0);
+                (0..1 << units.len()).rev().map(|bits| chosen(bits).flat_map(|(_, u)| u).copied().collect()).collect()
+            }
+            GroupItem::Sets(items) => {
+                let mut out = Vec::new();
+                for i in items {
+                    out.append(&mut item(i, limit)?);
+                    limit(out.len())?;
+                }
+                out
+            }
+        })
+    }
+    let mut sets = vec![Vec::new()];
+    for i in &g.items {
+        let more = item(i, &limit)?;
+        limit(sets.len().saturating_mul(more.len()))?;
+        sets = sets.iter().flat_map(|s| more.iter().map(move |m| [&s[..], m].concat())).collect();
+    }
+    for s in &mut sets {
+        s.iter_mut().for_each(|e| *e = key_of[*e]);
+        s.sort_unstable();
+        s.dedup();
+    }
+    if g.distinct {
+        let mut seen = std::collections::HashSet::new();
+        sets.retain(|s| seen.insert(s.clone()));
+    }
+    Ok(sets)
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +126,8 @@ pub struct SelectPlan {
     pub order: Vec<SortKey>,
     /// BIGINT bez kolumn; wartość znana dopiero przy wykonaniu (parametr).
     pub limit: Option<Bound>,
+    /// `FETCH FIRST ... WITH TIES`.
+    pub ties: bool,
     pub offset: Option<Bound>,
     /// Kolumny, które są literałami bez typu (UNION nada im typ z innych zapytań).
     pub untyped: Vec<usize>,
@@ -251,6 +316,7 @@ impl SelectPlan {
             distinct_collations: Vec::new(),
             order: Vec::new(),
             limit: None,
+            ties: false,
             offset: None,
             untyped: Vec::new(),
             locking: None,
@@ -420,6 +486,7 @@ impl SelectPlan {
         self.expand.iter_mut().flat_map(|e| e.exprs_mut()).for_each(&mut *f);
         if let Some(g) = &mut self.group {
             g.keys.iter_mut().chain(&mut g.having).for_each(&mut *f);
+            g.aggregates.iter_mut().flat_map(|a| &mut a.direct).for_each(&mut *f);
             g.aggregates.iter_mut().flat_map(Aggregate::exprs_mut).for_each(&mut *f);
         }
         if let Some(n) = &mut self.from {
@@ -434,6 +501,7 @@ impl SelectPlan {
         self.expand.iter().flat_map(|e| e.exprs()).for_each(&mut *f);
         if let Some(g) = &self.group {
             g.keys.iter().chain(&g.having).for_each(&mut *f);
+            g.aggregates.iter().flat_map(|a| &a.direct).for_each(&mut *f);
             g.aggregates.iter().flat_map(Aggregate::exprs).for_each(&mut *f);
         }
         if let Some(n) = &self.from {
@@ -1087,7 +1155,15 @@ impl Context<'_> {
         let mut keys = Vec::new();
         let mut key_collations = Vec::new();
         let keys_b = Binder { srfs: Ok(&srfs), same_srf: true, ..where_b };
-        for g in &s.group {
+        let mut listed = Cow::Borrowed(&s.group);
+        if s.grouping.as_ref().is_some_and(|g| g.all) {
+            let srfs = srfs.borrow();
+            let single = |e: &Bound| !e.has_aggregate() && !e.has_window() && (srfs.is_empty() || argument_kinds(&srfs, e).iter().all(|k| !k.0 && !k.1));
+            let number = |i: usize| OrderItem { expr: Expr::Number((i + 1).to_string()), desc: false, nulls_first: false, pos: 0 };
+            listed = Cow::Owned(items.iter().enumerate().filter(|(_, e)| single(e)).map(|(i, _)| number(i)).collect());
+        }
+        let mut key_of = Vec::with_capacity(listed.len());
+        for g in listed.iter() {
             let (e, coll) = listed_expr(&keys_b, g, &items, &item_derivations, &columns, "GROUP BY")?;
             let inside = match srfs.borrow().is_empty() {
                 true => Vec::new(),
@@ -1099,20 +1175,25 @@ impl Context<'_> {
             if e.has_window() || inside.iter().any(|k| k.1) {
                 return Err(sql_err_at("42P20", "window functions are not allowed in GROUP BY", g.pos));
             }
-            let seen = keys.iter().zip(&key_collations).any(|(k, kc)| *k == e && *kc == coll);
-            if !seen {
+            let seen = keys.iter().zip(&key_collations).position(|(k, kc)| *k == e && *kc == coll);
+            key_of.push(seen.unwrap_or(keys.len()));
+            if seen.is_none() {
                 keys.push(e);
                 key_collations.push(coll);
             }
         }
-        let aggregates = aggregates.take();
+        let sets = match &s.grouping {
+            Some(g) if !g.all => grouping_sets(g, &key_of)?,
+            _ => Vec::new(),
+        };
+        let mut aggregates = aggregates.take();
         let mut windows = windows.take();
         let mut srfs = srfs.take();
         if let Some(l) = s.locks.first() {
             // kolejność sprawdzeń jak w PostgreSQL (`CheckSelectLocking`)
             let reason = [
                 (s.distinct, "DISTINCT clause"),
-                (!s.group.is_empty(), "GROUP BY clause"),
+                (s.is_grouped(), "GROUP BY clause"),
                 (s.having.is_some(), "HAVING clause"),
                 (!aggregates.is_empty(), "aggregate functions"),
                 (!windows.is_empty(), "window functions"),
@@ -1129,15 +1210,16 @@ impl Context<'_> {
 
         let mut expand = (!srfs.is_empty()).then(Box::<Expansion>::default);
         let mut group = None;
-        if !s.group.is_empty() || !aggregates.is_empty() || having.is_some() {
+        if !keys.is_empty() || !sets.is_empty() || !aggregates.is_empty() || having.is_some() {
             let distinct_keys = keys.len();
+            let calls = grouping_calls(&mut aggregates, &keys)?;
             for t in tables {
                 let key = &t.table.primary_key;
                 if !key.is_empty()
                     && key.iter().all(|c| {
-                        keys.iter()
-                            .zip(&key_collations)
-                            .any(|(k, kc)| *k == Bound::Column(t.offset + c) && *kc == t.table.columns[*c].collation)
+                        let found = keys.iter().zip(&key_collations).position(|(k, kc)| *k == Bound::Column(t.offset + c) && *kc == t.table.columns[*c].collation);
+                        // klucz główny musi być w każdym zestawie, inaczej grupa miałaby wiele wartości pozostałych kolumn
+                        found.is_some_and(|i| i >= distinct_keys || sets.iter().all(|s| s.contains(&i)))
                     })
                 {
                     for c in 0..t.table.columns.len() {
@@ -1172,9 +1254,25 @@ impl Context<'_> {
                     later.append(&mut expand::used(&srfs[i].args));
                 }
             }
+            for a in aggregates.iter_mut().flat_map(|a| &mut a.direct) {
+                a.over_groups(&keys).map_err(|c| {
+                    ungrouped(c).with_detail("Direct arguments of an ordered-set aggregate must use only grouped columns.")
+                })?;
+            }
             keys.iter_mut().for_each(|k| k.over_srfs(&place));
             width = keys.len() + aggregates.len();
-            group = Some(Box::new(GroupPlan { keys, key_collations, distinct_keys, aggregates, having }));
+            group = Some(Box::new(GroupPlan {
+                // jeden zestaw to zwykłe grupowanie; klucze dopisane przez klucz główny należą do każdego
+                sets: (sets.len() > 1).then(|| {
+                    let mark = |s: Vec<usize>| (0..keys.len()).map(|i| i >= distinct_keys || s.contains(&i)).collect();
+                    Box::new(GroupingSets { sets: sets.into_iter().map(mark).collect(), calls })
+                }),
+                keys,
+                key_collations,
+                distinct_keys,
+                aggregates,
+                having,
+            }));
         }
         if !windows.is_empty() {
             srfs.iter_mut().flat_map(|f| &mut f.args).for_each(|e| e.over_windows(width));
@@ -1210,6 +1308,7 @@ impl Context<'_> {
                 distinct_collations,
                 order,
                 limit,
+                ties: s.ties,
                 offset,
                 untyped,
                 locking: None,
@@ -1217,6 +1316,20 @@ impl Context<'_> {
             columns,
         ))
     }
+}
+
+/// Zamienia argumenty `GROUPING(...)` na numery kluczy grupowania.
+fn grouping_calls(aggregates: &mut [Aggregate], keys: &[Bound]) -> Result<Vec<(usize, Vec<usize>)>> {
+    let mut out = Vec::new();
+    for (i, a) in aggregates.iter_mut().enumerate().filter(|(_, a)| a.kind == AggKind::Grouping) {
+        let find = |k: SortKey| {
+            keys.iter()
+                .position(|x| *x == k.expr)
+                .ok_or_else(|| sql_err("42803", "arguments to GROUPING must be grouping expressions of the associated query level"))
+        };
+        out.push((i, std::mem::take(&mut a.order).into_iter().map(find).collect::<Result<_>>()?));
+    }
+    Ok(out)
 }
 
 /// `DISTINCT ON (wyrażenia)`: ORDER BY musi się od nich zaczynać (w dowolnej kolejności), a brakujące są dopisywane na jego końcu, jak w

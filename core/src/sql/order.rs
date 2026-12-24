@@ -155,7 +155,7 @@ pub fn size(node: &Node, cx: &Cx) -> Result<(f64, f64, f64)> {
                 Some(n) => size(n, cx)?,
                 None => (1.0, 1.0, 1.0),
             };
-            let rows = if p.group.as_ref().is_some_and(|g| g.keys.is_empty()) { 1.0 } else { rows };
+            let rows = if p.group.as_ref().is_some_and(|g| g.keys.is_empty() && g.sets.is_none()) { 1.0 } else { rows };
             (read, rows * part, rows)
         }
         NodeKind::Set(s) => {

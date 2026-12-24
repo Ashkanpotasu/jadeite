@@ -3,12 +3,15 @@
 //! Zwykły agregat skleja grupę w jeden wiersz. Funkcja okna zostawia wszystkie wiersze i do
 //! każdego dopisuje kolumnę policzoną z jego sąsiadów (numer w grupie, suma narastająca...).
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::iter::Chain;
 use std::ops::Range;
 
-use super::ast::{BinOp, Expr, FrameEdge, FrameMode, Over};
+use super::ast::{BinOp, Exclude, Expr, FrameEdge, FrameMode, Name, Over};
 use super::collation::Derivation;
 use super::expand;
+use super::orderedset;
 use super::expr::{Aggregate, Binder, Bound, Subqueries, Ty, Typed, coerce, common_type, output};
 use super::plan::{SortKey, row_count};
 use super::run::{self, Accumulator, Cx, compare_keys};
@@ -50,7 +53,11 @@ struct Frame {
     mode: FrameMode,
     start: Edge,
     end: Edge,
+    exclude: Exclude,
 }
+
+/// Wiersze ramki po `EXCLUDE`: to, co zostaje przed wyciętym miejscem, bieżący wiersz (`TIES`) i reszta.
+type Left = Chain<Chain<Range<usize>, Range<usize>>, Range<usize>>;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Edge {
@@ -108,6 +115,12 @@ impl Binder<'_> {
             let msg = format!("OVER specified, but {}.{} is not a window function nor an aggregate function", s.text, name);
             return Err(sql_err("42809", msg));
         }
+        if agg.as_ref().is_some_and(|s| s.within) {
+            return Err(sql_err("0A000", format!("OVER is not supported for ordered-set aggregate {name}")));
+        }
+        if orderedset::needs_within(name, args.len()) {
+            return Err(orderedset::within_required(name));
+        }
         if *variadic {
             return Err(crate::error::no_match(format!("window function {name} does not support VARIADIC")));
         }
@@ -136,14 +149,8 @@ impl Binder<'_> {
                 return Err(sql_err("42809", msg));
             }
         };
-        let over = match &over.name {
-            None => over,
-            Some(n) => match self.named_windows.iter().find(|w| w.0.text == n.text) {
-                Some((_, o)) => o,
-                None => return Err(sql_err_at("42704", format!("window \"{}\" does not exist", n.text), n.pos)),
-            },
-        };
-        let (sort, partition, frame) = inner.over(over, pos)?;
+        let over = inherited(over, self.named_windows)?;
+        let (sort, partition, frame) = inner.over(&over, pos)?;
         let window = Window { func, args, sort, partition, frame };
         let mut list = list.borrow_mut();
         let i = list.iter().position(|w| *w == window).unwrap_or_else(|| {
@@ -160,7 +167,8 @@ impl Binder<'_> {
             if self.named_windows[..i].iter().any(|w| w.0.text == name.text) {
                 return Err(sql_err_at("42P20", format!("window \"{}\" is already defined", name.text), name.pos));
             }
-            inner.over(over, name.pos)?;
+            // widać tylko okna zdefiniowane wcześniej
+            inner.over(&*inherited(over, &self.named_windows[..i])?, name.pos)?;
         }
         Ok(())
     }
@@ -218,7 +226,7 @@ impl Binder<'_> {
             sort.push(SortKey { expr, desc: i.desc, nulls_first: i.nulls_first, collation });
         }
         let Some(f) = &o.frame else {
-            return Ok((sort, o.partition.len(), Frame { mode: FrameMode::Range, start: Edge::First, end: Edge::Current }));
+            return Ok((sort, o.partition.len(), Frame { mode: FrameMode::Range, start: Edge::First, end: Edge::Current, exclude: Exclude::Nothing }));
         };
         let wrong = match (&f.start, &f.end) {
             (FrameEdge::Last, _) => Some("frame start cannot be UNBOUNDED FOLLOWING"),
@@ -260,8 +268,40 @@ impl Binder<'_> {
                 FrameEdge::Last => Edge::Last,
             })
         };
-        Ok((sort, o.partition.len(), Frame { mode: f.mode, start: edge(&f.start)?, end: edge(&f.end)? }))
+        Ok((sort, o.partition.len(), Frame { mode: f.mode, start: edge(&f.start)?, end: edge(&f.end)?, exclude: f.exclude }))
     }
+}
+
+/// Okno z podziałem i porządkiem przejętymi z okna o podanej nazwie (`OVER w`, `OVER (w ORDER BY ...)`, `WINDOW b AS (a ...)`).
+/// `known` = okna, do których wolno się odwołać; zasady i komunikaty jak w PostgreSQL.
+fn inherited<'o>(over: &'o Over, known: &'o [(Name, Over)]) -> Result<Cow<'o, Over>> {
+    let find = |n: &Name| {
+        let i = known.iter().position(|w| w.0.text == n.text);
+        let i = i.ok_or_else(|| sql_err_at("42704", format!("window \"{}\" does not exist", n.text), n.pos))?;
+        inherited(&known[i].1, &known[..i])
+    };
+    if let Some(n) = &over.name {
+        return find(n);
+    }
+    let Some(n) = &over.base else { return Ok(Cow::Borrowed(over)) };
+    let base = find(n)?;
+    let wrong = |what: &str| Err(sql_err_at("42P20", format!("cannot override {what} clause of window \"{}\"", n.text), n.pos));
+    if !over.partition.is_empty() {
+        return wrong("PARTITION BY");
+    }
+    if !over.order.is_empty() && !base.order.is_empty() {
+        return wrong("ORDER BY");
+    }
+    if base.frame.is_some() {
+        let e = sql_err_at("42P20", format!("cannot copy window \"{}\" because it has a frame clause", n.text), n.pos);
+        return Err(match over.order.is_empty() && over.frame.is_none() {
+            true => e.with_hint("Omit the parentheses in this OVER clause."),
+            false => e,
+        });
+    }
+    let base = base.into_owned();
+    let order = if over.order.is_empty() { base.order } else { over.order.clone() };
+    Ok(Cow::Owned(Over { name: None, base: None, partition: base.partition, order, frame: over.frame.clone() }))
 }
 
 fn null_offset(which: &str) -> crate::error::Error {
@@ -519,6 +559,18 @@ impl Partition<'_, '_> {
         }
     }
 
+    /// Wiersze ramki `f` wiersza `i` bez tych, które wyłącza `EXCLUDE`.
+    fn left(&self, exclude: Exclude, i: usize, f: Range<usize>) -> Left {
+        let peers = self.peers[i].clone();
+        let (gone, own) = match exclude {
+            Exclude::Nothing => return f.chain(0..0).chain(0..0),
+            Exclude::CurrentRow => (i..i + 1, 0..0),
+            Exclude::Group => (peers, 0..0),
+            Exclude::Ties => (peers, if f.contains(&i) { i..i + 1 } else { 0..0 }),
+        };
+        (f.start..gone.start.min(f.end)).chain(own).chain(gone.end.max(f.start)..f.end)
+    }
+
     /// Przesunięcie całkowite (ROWS/GROUPS): nieujemna liczba wierszy/grup.
     fn count_offset(&self, e: &Edge, which: &str) -> Result<usize> {
         match e {
@@ -615,10 +667,14 @@ impl Partition<'_, '_> {
         let (start, end) = (edge(&w.frame.start), edge(&w.frame.end));
         let frame = self.frame_fn(w, start, end)?;
         if let WindowFunc::Aggregate(a) = &w.func {
+            if w.frame.exclude != Exclude::Nothing {
+                return self.aggregate_left(a, w.frame.exclude, frame);
+            }
             return self.aggregate(a, start, end, frame);
         }
         let mut dense = 0;
         let mut tiles = None;
+        let frame = |i| self.left(w.frame.exclude, i, frame(i));
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
             interrupt::check()?;
@@ -670,6 +726,20 @@ impl Partition<'_, '_> {
                 },
                 WindowFunc::Aggregate(_) => unreachable!("handled above"),
             });
+        }
+        Ok(out)
+    }
+
+    /// Agregat przy `EXCLUDE`: ramki sąsiednich wierszy różnią się w środku, więc każda jest liczona od nowa (jak w PostgreSQL).
+    fn aggregate_left(&self, a: &Aggregate, exclude: Exclude, frame: impl Fn(usize) -> Range<usize>) -> Result<Vec<Value>> {
+        let mut out = Vec::with_capacity(self.rows.len());
+        for i in 0..self.rows.len() {
+            let mut acc = Accumulator::new(a);
+            for r in self.left(exclude, i, frame(i)) {
+                interrupt::check()?;
+                acc.add(a, &self.rows[r], Some(self.cx))?;
+            }
+            out.push(acc.finish(a)?);
         }
         Ok(out)
     }

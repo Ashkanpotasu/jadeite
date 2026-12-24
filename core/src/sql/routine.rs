@@ -495,7 +495,7 @@ const DIRECT: &[&str] = &[
     "merge_action", "now", "transaction_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "age", "current_schema",
     "current_catalog", "current_database", "gen_random_uuid", "uuidv4", "uuidv7", "pg_create_restore_point", "coalesce", "nullif", "lower", "upper", "length",
     "char_length", "character_length", "abs", "round", "nextval", "setval", "currval", "lastval", "mod", "width_bucket", "bit_length", "octet_length",
-    "bit_count", "get_bit", "set_bit", "pg_typeof", "statement_timestamp", "enum_first", "enum_last", "enum_range",
+    "bit_count", "get_bit", "set_bit", "pg_typeof", "statement_timestamp", "enum_first", "enum_last", "enum_range", "grouping",
 ];
 
 pub fn is_builtin(name: &str) -> bool {

@@ -2802,7 +2802,7 @@ fn window_functions() {
         ("SELECT sum(n) OVER (ROWS -1 PRECEDING) FROM s", "22013"), ("SELECT sum(n) OVER (ROWS NULL PRECEDING) FROM s", "22004"),
         ("SELECT sum(n) OVER (ROWS n PRECEDING) FROM s", "42P10"), ("SELECT sum(n) OVER (ROWS 1 FOLLOWING) FROM s", "42P20"),
         ("SELECT sum(n) OVER (ROWS UNBOUNDED FOLLOWING) FROM s", "42P20"), ("SELECT sum(n) OVER (ORDER BY n RANGE 1 PRECEDING) FROM s", "ok"),
-        ("SELECT sum(n) OVER (ORDER BY n GROUPS CURRENT ROW) FROM s", "ok"), ("SELECT sum(n) OVER (w ORDER BY n) FROM s WINDOW w AS ()", "0A000"),
+        ("SELECT sum(n) OVER (ORDER BY n GROUPS CURRENT ROW) FROM s", "ok"), ("SELECT sum(n) OVER (w ORDER BY n) FROM s WINDOW w AS ()", "ok"),
         ("SELECT lag(n, 1, 'x'::text) OVER () FROM s", "42804"), ("SELECT sum(n) OVER (ROWS 9223372036854775807 PRECEDING) FROM s", "ok"),
         ("SELECT lag(n, -2147483648) OVER () FROM s", "ok"), ("SELECT lead(n, 2147483647) OVER () FROM s", "ok"),
     ] {
@@ -8903,7 +8903,7 @@ fn row_comparisons() {
 
     for (sql, expected) in [
         ("SELECT (1, 2)", "0A000"),
-        ("SELECT a FROM t GROUP BY (a, b)", "0A000"),
+        ("SELECT a FROM t GROUP BY (a, b)", "ok"),
         ("SELECT (1, 2) = (SELECT 1)", "42601"),
         ("SELECT (1, 2) = (SELECT 1, 2, 3)", "42601"),
         ("SELECT (SELECT 1, 2) = (1, 2)", "42601"),

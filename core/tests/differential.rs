@@ -340,7 +340,7 @@ fn random_query(rng: &mut Rng) -> String {
     let c2 = if rng.below(2) == 0 { c } else { &COLS[rng.below(COLS.len())] };
     let (a, b) = (c.name, c2.name);
     let limit = 1 + rng.below(20);
-    match rng.below(33) {
+    match rng.below(37) {
         0 => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY id"),
         1 => format!("SELECT id FROM {{T}} WHERE {a} = {} AND {p} ORDER BY id", rng.pick(c.consts)),
         2 => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY {a}, id LIMIT {limit}"),
@@ -402,6 +402,13 @@ fn random_query(rng: &mut Rng) -> String {
         30 => format!("SELECT DISTINCT ON ({a}) id, {a} FROM {{T}} WHERE {p} ORDER BY {a}{}, id LIMIT {limit}", rng.pick(&["", " DESC", " NULLS FIRST"])),
         32 => format!("SELECT DISTINCT ON ({a}) id, generate_series(1, id % 3) AS g FROM {{T}} WHERE {p} ORDER BY {a}, id LIMIT {limit}"),
         31 => format!("SELECT DISTINCT ON (y.id) y.id, x.id, x.{b} FROM {{T}} y JOIN {{T}} x ON x.{a} = y.{a} WHERE {px} ORDER BY y.id DESC, x.id"),
+        // raporty (0.11.0): kilka zestawów kluczy, ostatni wiersz z równymi mu, wartości posortowane w grupie
+        33 => format!("SELECT count({a}), min(id), count(*), grouping({a}, {b}) AS g FROM {{T}} WHERE {p} GROUP BY {} ORDER BY 4, 2, 3, 1", {
+            rng.pick(&["ROLLUP ({A}, {B})", "CUBE ({A}, {B})", "GROUPING SETS ({A}, {B}, ())", "{B}, ROLLUP ({A})"]).replace("{A}", a).replace("{B}", b)
+        }),
+        34 if !inexact(c) => format!("SELECT {a} FROM {{T}} WHERE {p} ORDER BY {a}{} FETCH FIRST {limit} ROWS WITH TIES", rng.pick(&["", " DESC", " NULLS FIRST"])),
+        35 => format!("SELECT x.id FROM {{T}} x JOIN {{T}} y ON x.{a} = y.{b} WHERE {px} ORDER BY x.id DESC OFFSET {} FETCH FIRST {limit} ROWS WITH TIES", rng.below(5)),
+        36 => format!("SELECT percentile_disc(0.3) WITHIN GROUP (ORDER BY id DESC), rank(20) WITHIN GROUP (ORDER BY id), mode() WITHIN GROUP (ORDER BY id) FROM {{T}} WHERE {p}"),
         _ => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY id"),
     }
 }

@@ -1015,7 +1015,7 @@ fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Resu
         Some("Views containing UNION, INTERSECT, or EXCEPT are not automatically updatable.")
     } else if q.distinct {
         Some("Views containing DISTINCT are not automatically updatable.")
-    } else if !q.group.is_empty() {
+    } else if q.is_grouped() {
         Some("Views containing GROUP BY are not automatically updatable.")
     } else if q.having.is_some() {
         Some("Views containing HAVING are not automatically updatable.")

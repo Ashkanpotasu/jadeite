@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (23 grudnia 2026): 0.10.0 gotowe (kroki `22a`–`22j` i audyt), tag `v0.10.0` wypchnięty, właściciel klika „Publish” po zielonym zadaniu `release`. Wersje w repozytorium podbite do `0.11.0-SNAPSHOT` (Java) i `0.11.0` (crate-y),
-format 26, protokół 24. Kroki `23a` i `23b` zrobione. Następne: `23c` (plan 0.11.0 niżej).
+format 26, protokół 24. Kroki `23a`–`23c` zrobione. Następne: `23d` (plan 0.11.0 niżej).
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -169,14 +169,14 @@ Pierwszy krok podbija wersje w repozytorium na `0.10.0-SNAPSHOT` (pom-y) i `0.10
 
 1. ✅ **23a** Szybkość: `UPDATE ... FROM` i `DELETE ... USING` łączą się po wartości, zapamiętany plan `INSERT` z `DEFAULT`, `IDENTITY` i `RETURNING` (23 grudnia 2026).
 2. ✅ **23b** Ok. 90 brakujących funkcji (liczby, tekst, `bytea`, daty, agregaty `bit_*`, `any_value`, `corr`, `regr_*`), `OVERLAPS`, `IS NORMALIZED`, blokady doradcze; LTO dla bibliotek w CI (23 grudnia 2026).
-3. **23c** Raporty: `GROUPING SETS`/`ROLLUP`/`CUBE`, `WITHIN GROUP` (`percentile_cont`...), `FETCH ... WITH TIES`, `EXCLUDE` i dziedziczenie okien.
+3. ✅ **23c** Raporty: `GROUPING SETS`/`ROLLUP`/`CUBE`, `GROUP BY ALL`, `WITHIN GROUP` (`percentile_cont`...), `FETCH ... WITH TIES`, `EXCLUDE` i dziedziczenie okien (24 grudnia 2026).
 4. **23d** Zmiany danych i tabele: `RETURNING old.*/new.*`, `UPDATE ... SET (a, b) = (SELECT ...)`, `CREATE TABLE (LIKE ...)`, `NULLS NOT DISTINCT` (zmiana formatu), `BETWEEN SYMMETRIC`, `TABLE nazwa`, `0x1F`.
 5. **23e** Wiersz jako wartość (rekord) w zapytaniach i funkcjach, na razie bez zapisu w kolumnach: `SELECT (a, b)`, `row_to_json`, `RETURN (1, 2)`, funkcje z kilkoma kolumnami w liście SELECT, `ROWS FROM`.
 6. **23f** JSON ze standardu SQL: `IS JSON`, `json_value`, `json_query`, `json_exists`, `json_table`.
 7. **23g** `COPY` i wczytywanie plików `pg_dump`.
 8. **23h** Drobne błędy JDBC i serwera z audytu 0.10.0: `prepareCall` z kilkoma instrukcjami, `--password` widoczne na liście procesów, `LocalDateTime` w tablicach `timestamptz`, generator jOOQ przy dwóch `CHECK` o tej samej nazwie, `endImplicit` zasłaniający pierwotny wyjątek.
 9. **23i** Kilku piszących naraz: najpierw dokument z wariantami i pomiarem, kiedy to w ogóle pomaga (jak `docs/row-locks.md`), potem decyzja właściciela. Kod dopiero po niej, może w osobnej wersji.
-10. **23j** Audyt, próba przejścia z 0.10.0, zależności i dokumenty do wydania.
+10. **23j** Audyt, próba przejścia z 0.10.0, zależności i dokumenty do wydania (w README usunąć `GROUPING SETS` z listy braków).
 
 Następne wersje (kolejność do ustalenia): zakresy (`range`) i `EXCLUDE`, typy złożone w kolumnach, `CREATE AGGREGATE`/`OPERATOR`, partycje, role i `GRANT` z RLS, `LISTEN`/`NOTIFY`, `inet`/`xml`/`money`/`timetz`, kolumny `VIRTUAL`, własne konfiguracje pełnego tekstu, część `pg_catalog`.
 
@@ -279,7 +279,8 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/access.rs` | Wybór klucza, zakresu lub indeksu (`choose_access`), `Cursor` czytający wiersze |
 | `src/sql/plan.rs` | SELECT → `SelectPlan`: drzewo `Node` z FROM, spychanie warunków w dół, klucze złączeń, USING |
 | `src/sql/sets.rs` | UNION/INTERSECT/EXCEPT, VALUES, WITH: zasięg nazw (`Ctes`), wspólne typy kolumn, reguły rekurencji |
-| `src/sql/window.rs` | Funkcje okna: analiza OVER i liczenie po partycjach |
+| `src/sql/window.rs` | Funkcje okna: analiza OVER i liczenie po partycjach; `inherited` = okno oparte na innym, `left` = ramka bez wierszy z `EXCLUDE` (0.11.0) |
+| `src/sql/orderedset.rs` | Agregaty z `WITHIN GROUP` i `GROUPING(...)` (0.11.0, 23c); testy `tests/reports.rs`, zgodność CI w `data/postgres/reports.sql` |
 | `src/sql/order.rs` | Kolejność INNER JOIN-ów (`reorder`, przy każdym wykonaniu) |
 | `src/sql/explain.rs` | `EXPLAIN [ANALYZE]` (0.10.0, 22f): `Recorder` w zmiennej wątku (linie opisu i pomiary według numeru węzła); testy `tests/explain.rs`, a na losowych instrukcjach `differential.rs` |
 | `src/sql/routine.rs` | Funkcje użytkownika (0.9.0, 21c): `Function`, `Vars` (argumenty widoczne w treści), parametry (`Param`, `Header`), wybór wariantu (`choose`), `CREATE`/`DROP`, wykonanie (`Host::call`: plan treści z pamięci, osobny `Cx`, limit stosu z `stack.rs`), komunikaty `Notice`/`collect_notices` (szybka ścieżka bez `RefCell` przy braku komunikatów); testy `tests/{functions,function_rows}.rs` |
@@ -1081,6 +1082,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **`DISTINCT ON` (22g, `plan::distinct_on`)**: klucze są początkiem `SelectPlan::order`, a z każdej grupy zostaje pierwszy wiersz (`Query::first_of_group`). `distinct` jest wtedy też prawdą, więc nowy kod dla zwykłego DISTINCT musi sprawdzić `distinct_on == 0`.
 - **`CREATE TABLE AS` (22g, `exec::create_table_as`)**: wiersze są liczone w całości, zanim tabela powstanie; po zapytaniu nazwa jest sprawdzana drugi raz, bo funkcja mogła utworzyć taką tabelę.
 - **`currval` (22g, `seqmem.rs`)**: pamięć należy do sesji i nie cofa się po rollbacku; wątek widzi ją przez `seqmem::enter`, tak jak strefę. Wynik czytany po porcjach przełącza ją w `Rows::next`.
+- **Zestawy grupowania (0.11.0, 23c, `GroupPlan::sets`, `run::group_by_sets`)**: osobna droga obok `Query::group`, tylko gdy zestawów jest co najmniej dwa; **zmianę w grupowaniu wprowadź w obu** (wspólny koniec: `finish_row`). „Czy zapytanie ma GROUP BY” pytaj przez `Select::is_grouped`, bo `GROUP BY ()` i `GROUP BY ALL` mają
+  pustą listę wyrażeń. `Aggregate::direct` (argumenty przy `WITHIN GROUP`) czyta wiersz grupy, nie wiersz z FROM, więc nie ma go w `Aggregate::exprs`.
+- **`WITH TIES` (23c, `SelectPlan::ties`)**: LIMIT nie jest wtedy górną granicą liczby wierszy; nowe miejsce, które obcina wiersze do LIMIT-u, musi to sprawdzić.
 - **Funkcje z tabeli (0.11.0, 23b, `builtin.rs`)**: nie zajmują nazwy, więc nie dopisuj ich do `routine::DIRECT`; o pierwszeństwie własnej funkcji użytkownika decyduje `yields_to`. Funkcję zmienną dopisz do `builtin::is_volatile`, a zależną od strefy sesji zgłoś w `bind` (`zone::depends`).
 - **Blokady doradcze (0.11.0, 23b)**: blokady `_xact_` zwalnia koniec bloku sesji, a w autocommit koniec instrukcji (`end_statement`; przy wyniku czytanym porcjami `Rows::whole_statement`). **Nowa droga wykonania instrukcji w `Session` musi wołać jedno z nich**, a nowe cofanie do savepointu – `Holder::restore`.
 - **Nazwy w zapisanych wyrażeniach (0.10.0, 22d i 22i, `expr::stored_path`, `names.rs`)**: funkcje, typy, sortowania i sekwencje z CHECK, DEFAULT, WHEN, indeksów, domen i kolumn generowanych są szukane tylko w schemacie obiektu i w `public`, nigdy w `search_path` sesji. Nazwa z innego
@@ -1226,12 +1230,11 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Kolumny generowane: tylko `STORED` (`VIRTUAL` albo brak słowa → `0A000`); podmiana funkcji nie przelicza zapisanych wartości (jak w PostgreSQL); `ALTER COLUMN ... TYPE` liczy je od nowa z wyrażenia (PostgreSQL rzutuje stare).
 - Komentarze (22e): brak `obj_description`/`col_description`; JDBC oddaje komentarze tabel, widoków, kolumn, funkcji, procedur i typów, a pozostałe (indeksy, ograniczenia, sekwencje, wyzwalacze, sortowania, schematy) są zapisane, ale użytkownik ich nie odczyta. `NOT NULL` nie ma u nas nazwy, więc komentarz do niego → 42704.
 - Blokady doradcze: transakcja, która już pisze, czeka na nie z pisarzem w ręku; potrzebna sesja (tak jak `setseed`). `pg_typeof` daje tekst (nie `regtype`), `convert_to`/`convert_from` znają tylko UTF8, brak napisów `U&'...'`.
-- SQL poza planem (sprawdzone 22 grudnia 2026): `CREATE TABLE (LIKE ...)`, partycje, `ROLLUP`/`CUBE`/`GROUPING SETS`,
-  `WITHIN GROUP`, `WITH TIES`, `NULLS NOT DISTINCT`, `TABLESAMPLE`, `COPY`, role i `GRANT`, inne rozszerzenia, `pg_catalog`. Pełna lista dla użytkownika: `site/docs/limitations.md`.
+- SQL poza planem (sprawdzone 22 grudnia 2026): `CREATE TABLE (LIKE ...)`, partycje, `NULLS NOT DISTINCT`, `TABLESAMPLE`, `COPY`, role i `GRANT`, inne rozszerzenia, `pg_catalog`. Pełna lista dla użytkownika: `site/docs/limitations.md`.
 - `EXPLAIN`: tylko opcje `ANALYZE`, `COSTS`, `TIMING`, `SUMMARY` i `FORMAT TEXT`; czas wyzwalaczy i kluczy obcych jest w węźle zmiany danych; złączenie celu ze źródłem (`UPDATE FROM`, `DELETE USING`, `MERGE`) nie ma własnej linii; sam `EXPLAIN MERGE` zgaduje klucz z szacunku (`ANALYZE` pokazuje prawdziwy).
 - `UPDATE ... FROM`, `DELETE ... USING` i `MERGE` bez równości między celem a źródłem porównują każdą parę wierszy; źródło jest w całości w pamięci.
 - `PRIMARY KEY DEFERRABLE`: brak blokad pojedynczych wierszy (`FOR UPDATE` blokuje całą bazę), wiersze nie leżą według klucza. `currval` tylko w sesji i ze stałą nazwą; po `ALTER SEQUENCE` i `RESTART IDENTITY` nieokreślony (55000). `CREATE TABLE AS` bez zmian danych w `WITH`.
-- SQL: brak `ALTER INDEX` poza `RENAME TO`; brak `EXCLUDE` w oknach, dziedziczenia okien, podzapytań w `RETURNING`;
+- SQL: brak `ALTER INDEX` poza `RENAME TO`; brak podzapytań w `RETURNING`; agregat w oknie z `EXCLUDE` jest liczony od nowa dla każdego wiersza;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
   klucz główny i indeksu

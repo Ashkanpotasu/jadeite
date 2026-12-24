@@ -44,6 +44,7 @@ mod named;
 mod names;
 mod numeric;
 mod order;
+mod orderedset;
 mod parser;
 mod plan;
 mod plpgsql;

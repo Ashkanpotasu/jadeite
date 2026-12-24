@@ -269,7 +269,7 @@ impl Snippet {
             && !s.distinct
             && s.from.is_none()
             && s.filter.is_none()
-            && s.group.is_empty()
+            && !s.is_grouped()
             && s.having.is_none()
             && s.order.is_empty()
             && s.limit.is_none()

@@ -270,6 +270,7 @@ fn read_all(cx: Context, s: &Select, what: &str, t: &Table, kind: NodeKind, unty
         items: vec![SelectItem::All { schema: None, table: None, pos: 0 }],
         order: s.order.clone(),
         limit: s.limit.clone(),
+        ties: s.ties,
         offset: s.offset.clone(),
         ..Select::default()
     };

@@ -17,6 +17,7 @@ use super::numeric::Numeric;
 use super::builtin;
 use super::stats::Regression;
 use super::plan::{self, Context, SelectPlan, SortKey};
+use super::orderedset::{self, OrderedSet};
 use super::rowcmp;
 use super::run::Results;
 use super::datetime::{self, DAY};
@@ -197,6 +198,9 @@ pub struct Aggregate {
     pub distinct: bool,
     pub filter: Option<Bound>,
     pub order: Vec<SortKey>,
+    /// Argumenty w nawiasie agregatu z `WITHIN GROUP`. Liczone raz na grupę, na wierszu z wartościami kluczy (jak HAVING), dlatego nie ma
+    /// ich w [`Aggregate::exprs`].
+    pub direct: Vec<Bound>,
     pub collation: Collation,
     pub deriv: Derivation,
 }
@@ -234,6 +238,10 @@ pub enum AggKind {
     AnyValue,
     /// `corr`, `covar_*`, `regr_*` na parach `(y, x)`.
     Regression(Regression),
+    /// Agregat z `WITHIN GROUP`; sortowane wartości są w `order`.
+    OrderedSet(OrderedSet),
+    /// `GROUPING(...)`: liczba zależna tylko od zestawu grupowania. Argumenty stoją w `order`, dopóki planer nie zamieni ich na numery kluczy.
+    Grouping,
 }
 
 pub fn is_aggregate(name: &str) -> bool {
@@ -314,6 +322,17 @@ impl Aggregate {
             .chain(self.filter.iter_mut())
             .chain(self.order.iter_mut().map(|s| &mut s.expr))
     }
+}
+
+/// Zapamiętuje agregat (taki sam liczony jest raz) i zwraca odwołanie do jego wyniku.
+pub fn keep_aggregate(list: &RefCell<Vec<Aggregate>>, agg: Aggregate, result: DataType) -> Typed {
+    let deriv = agg.deriv.clone();
+    let mut list = list.borrow_mut();
+    let i = list.iter().position(|a| *a == agg).unwrap_or_else(|| {
+        list.push(agg);
+        list.len() - 1
+    });
+    (Bound::Agg(i), Ty::Is(result), deriv)
 }
 
 /// Funkcja blokad doradczych (opis w `advisory.rs`).
@@ -1365,8 +1384,17 @@ impl<'a> Binder<'a> {
     #[allow(clippy::too_many_arguments)]
     fn call(&self, schema: Option<&Name>, name: &str, args: &[Expr], star: bool, distinct: bool, variadic: bool, agg: Option<&AggSpec>, pos: usize) -> Result<Typed> {
         let user_only = schema.is_some_and(|s| s.text != "pg_catalog");
+        if schema.is_none() && name == "grouping" {
+            return self.grouping(args);
+        }
+        if let Some(s) = agg.filter(|s| s.within) {
+            return self.ordered_set(schema.filter(|_| user_only), name, args, s);
+        }
         if !user_only && is_aggregate(name) && !variadic {
             return self.aggregate(name, args, star, distinct, agg);
+        }
+        if !user_only && orderedset::needs_within(name, args.len()) {
+            return Err(orderedset::within_required(name));
         }
         if !user_only && super::window::is_window_function(name) {
             return Err(sql_err("42809", format!("window function {name} requires an OVER clause")));
@@ -1727,6 +1755,9 @@ impl<'a> Binder<'a> {
         let Some(session) = self.session else { return Err(missing(&call)) };
         let list = session.functions(schema.map(|s| s.text.as_str()), name)?;
         if list.is_empty() {
+            if orderedset::has_arity(name, call.args.len()) && schema.is_none_or(|s| s.text == "pg_catalog") {
+                return Err(orderedset::within_required(name));
+            }
             return Err(missing(&call));
         }
         let chosen = routine::choose(&shown, &list, &call)?;
@@ -1748,13 +1779,7 @@ impl<'a> Binder<'a> {
         })?;
         let inner = Binder { aggregates: None, windows: Err("42803"), srfs: Err(expand::IN_AGGREGATE), ..*self };
         let (agg, result) = inner.aggregate_of(name, args, star, distinct, spec)?;
-        let out_deriv = agg.deriv.clone();
-        let mut list = list.borrow_mut();
-        let i = list.iter().position(|a| *a == agg).unwrap_or_else(|| {
-            list.push(agg);
-            list.len() - 1
-        });
-        Ok((Bound::Agg(i), Ty::Is(result), out_deriv))
+        Ok(keep_aggregate(list, agg, result))
     }
 
     /// Agregat (zwykły albo w oknie) i typ jego wyniku.
@@ -1812,8 +1837,7 @@ impl<'a> Binder<'a> {
             }
             _ => return Err(no_match(format!("function {name} with these arguments does not exist"))),
         };
-        let filter_binder = Binder { windows: Err("42P20"), ..*self };
-        let filter = spec.and_then(|s| s.filter.as_ref()).map(|f| filter_binder.boolean(f, "FILTER")).transpose()?;
+        let filter = self.aggregate_filter(spec)?;
         let mut order = Vec::new();
         if let Some(spec) = spec {
             for o in &spec.order {
@@ -1823,13 +1847,7 @@ impl<'a> Binder<'a> {
                 order.push(SortKey { expr, desc: o.desc, nulls_first: o.nulls_first, collation });
             }
         }
-        let exprs = arg.iter().chain(arg2.iter()).chain(filter.iter()).chain(order.iter().map(|s| &s.expr));
-        if self.windows.err() == Some("42803")
-            && exprs.clone().any(|e| e.any(&|e| matches!(e, Bound::Outer(..))))
-            && !exprs.clone().any(|e| e.any(&|e| matches!(e, Bound::Column(_))))
-        {
-            return Err(sql_err("0A000", "an aggregate over columns of the outer query is not supported yet"));
-        }
+        self.check_level(arg.iter().chain(arg2.iter()).chain(filter.iter()).chain(order.iter().map(|s| &s.expr)))?;
         let mut collation = Collation::default();
         if distinct {
             ty.require(false)?;
@@ -1914,7 +1932,23 @@ impl<'a> Binder<'a> {
             }
             _ => return Err(missing()),
         };
-        Ok((Aggregate { kind, arg, arg2, distinct, filter, order, collation, deriv }, result))
+        Ok((Aggregate { kind, arg, arg2, distinct, filter, order, direct: Vec::new(), collation, deriv }, result))
+    }
+
+    pub fn aggregate_filter(&self, spec: Option<&AggSpec>) -> Result<Option<Bound>> {
+        let b = Binder { windows: Err("42P20"), ..*self };
+        spec.and_then(|s| s.filter.as_ref()).map(|f| b.boolean(f, "FILTER")).transpose()
+    }
+
+    /// Agregat, który czyta tylko kolumny zapytania zewnętrznego, należy do tamtego zapytania. Tego nie umiemy.
+    pub fn check_level<'b>(&self, exprs: impl Iterator<Item = &'b Bound> + Clone) -> Result<()> {
+        if self.windows.err() == Some("42803")
+            && exprs.clone().any(|e| e.any(&|e| matches!(e, Bound::Outer(..))))
+            && !exprs.clone().any(|e| e.any(&|e| matches!(e, Bound::Column(_))))
+        {
+            return Err(sql_err("0A000", "an aggregate over columns of the outer query is not supported yet"));
+        }
+        Ok(())
     }
 
     /// Tabela o tej nazwie lub aliasie w FROM tego zapytania.

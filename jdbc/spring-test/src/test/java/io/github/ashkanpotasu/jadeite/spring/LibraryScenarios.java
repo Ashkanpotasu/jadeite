@@ -198,6 +198,38 @@ abstract class LibraryScenarios {
         assertFalse(authors.findByName("Ktoś nowy").isPresent());
     }
 
+    /** Raporty w HQL (0.11.0): rollup, percentyl, ramka z EXCLUDE i „with ties”. */
+    @Test
+    void reportsInHql() {
+        tx.executeWithoutResult(s -> {
+            Author a = authors.save(new Author("Raport"));
+            for (String price : List.of("10", "20", "20", "40")) {
+                books.save(new Book("Raport " + price, a, new BigDecimal(price), null));
+            }
+        });
+        tx.executeWithoutResult(s -> {
+            String from = " from Book b where b.author.name = 'Raport'";
+            List<Object[]> rolled = em.createQuery("select b.title, sum(b.price)" + from
+                    + " group by rollup(b.title) order by b.title nulls last", Object[].class).getResultList();
+            assertEquals(4, rolled.size());
+            assertNull(rolled.get(3)[0]);
+            assertEquals(0, new BigDecimal("90").compareTo((BigDecimal) rolled.get(3)[1]));
+            Object[] row = em.createQuery("select percentile_cont(0.5) within group (order by b.price),"
+                    + " percentile_disc(0.9) within group (order by b.price), mode() within group (order by b.price)" + from, Object[].class).getSingleResult();
+            assertEquals(20.0, ((Number) row[0]).doubleValue());
+            assertEquals(40.0, ((Number) row[1]).doubleValue());
+            assertEquals(20.0, ((Number) row[2]).doubleValue());
+            assertEquals(3, em.createQuery("select b.price" + from + " order by b.price fetch first 2 rows with ties", BigDecimal.class).getResultList().size());
+            List<Long> others = em.createQuery("select count(*) over (order by b.price rows between unbounded preceding and unbounded following"
+                    + " exclude current row)" + from, Long.class).getResultList();
+            assertEquals(List.of(3L, 3L, 3L, 3L), others);
+        });
+        tx.executeWithoutResult(s -> {
+            em.createQuery("delete from Book b where b.title like 'Raport%'").executeUpdate();
+            em.createQuery("delete from Author a where a.name = 'Raport'").executeUpdate();
+        });
+    }
+
     @Test
     void manyTypesAndHqlFunctions() throws SQLException {
         Event e = new Event();

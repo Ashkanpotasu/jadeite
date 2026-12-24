@@ -19,6 +19,12 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - Other: `pg_typeof`, `num_nulls`, `num_nonnulls`, `pg_sleep`, `pg_sleep_for`, `pg_sleep_until`, `uuid_extract_version`, `uuid_extract_timestamp`, `pg_client_encoding`, and casts written as calls (`date(x)`, `int4(x)`, `text(x)`).
   - Your own functions with these names keep working: the variant that fits the arguments better is called, as in PostgreSQL. The new aggregate names are reserved.
 - **Advisory locks:** `pg_advisory_lock`, `pg_try_advisory_lock`, `pg_advisory_unlock`, `pg_advisory_unlock_all` and the `_shared` and `_xact_` variants, with deadlock detection (`40P01`).
+- **Reports:**
+  - `GROUP BY` with `ROLLUP`, `CUBE`, `GROUPING SETS`, `()`, `DISTINCT` and `ALL` (groups by every output column that is not an aggregate), and `GROUPING(...)`. All grouping sets are computed in one pass over the rows.
+  - `WITHIN GROUP (ORDER BY ...)`: `percentile_cont` and `percentile_disc` (also with an array of fractions), `mode`, and the hypothetical `rank`, `dense_rank`, `percent_rank` and `cume_dist`.
+  - `FETCH FIRST n ROWS WITH TIES`.
+  - Window frames with `EXCLUDE CURRENT ROW`, `EXCLUDE GROUP`, `EXCLUDE TIES` and `EXCLUDE NO OTHERS`, and windows based on another window (`OVER (w ORDER BY id)`, `WINDOW b AS (a ...)`).
+  - These also work through Hibernate (`group by rollup(...)`, `percentile_cont(0.5) within group (order by ...)`, `fetch first 3 rows with ties`).
 
 ### Changed
 

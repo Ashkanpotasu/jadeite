@@ -24,7 +24,8 @@ use super::expand::{self, Expanding};
 use super::explain;
 use super::expr::{AggKind, Aggregate, Bound, RunSubquery, Subqueries, Subquery, SubqueryKind, InExpr, eval, eval_bool, quantified_with};
 use super::numeric::Numeric;
-use super::plan::{GroupPlan, Join, Node, NodeKind, SelectPlan, SortKey};
+use super::orderedset::{self, OrderedSet};
+use super::plan::{GroupPlan, GroupingSets, Join, Node, NodeKind, SelectPlan, SortKey};
 use super::rowcmp;
 use super::sets::{Recursive, SetPlan};
 use super::srf::Scan;
@@ -1157,6 +1158,8 @@ pub struct Query {
     /// DISTINCT: wiersze już zwrócone.
     seen: Option<HashSet<Vec<u8>>>,
     limit: Option<u64>,
+    /// `WITH TIES` po ostatnim wierszu z limitu: jego wartości z ORDER BY.
+    ties: Option<Box<[Value]>>,
     offset: u64,
     expanding: Option<Box<Expanding>>,
 }
@@ -1171,7 +1174,7 @@ impl Query {
         let takes = plan.items.is_sorted_by(|a, b| matches!((a, b), (Bound::Column(a), Bound::Column(b)) if a < b))
             && matches!(plan.items.first(), Some(Bound::Column(_)));
         let expanding = plan.expand.as_ref().map(|e| Box::new(Expanding::new(e)));
-        Query { from: plan.from.as_ref().map(State::new), expanding, plan, started: false, takes, collected: None, seen, limit: None, offset: 0 }
+        Query { from: plan.from.as_ref().map(State::new), expanding, plan, started: false, takes, collected: None, seen, limit: None, ties: None, offset: 0 }
     }
 
     /// Następny wiersz z FROM spełniający WHERE (albo już zebrany).
@@ -1319,7 +1322,7 @@ impl Query {
             }
             self.start(cx)?;
         }
-        if self.limit == Some(0) {
+        if self.limit == Some(0) && self.ties.is_none() {
             return Ok(None);
         }
         loop {
@@ -1336,6 +1339,17 @@ impl Query {
             let picked = self.plan.expand.as_ref().is_some_and(|e| !e.before_sort); // już w `picked`
             if self.plan.distinct_on > 0 && !picked && !self.first_of_group(&row, cx)? {
                 continue;
+            }
+            // przed `take`, które zabiera wartości z wiersza
+            let place = match self.plan.ties && self.limit.is_some_and(|n| n <= 1) {
+                true => Some(project(self.plan.order.iter().map(|o| &o.expr), &row, Some(cx))?),
+                false => None,
+            };
+            if let (Some(last), Some(place)) = (&self.ties, &place)
+                && compare_keys(&self.plan.order, last, place) != Ordering::Equal
+            {
+                self.ties = None;
+                return Ok(None);
             }
             let out = match self.takes {
                 true => take(&self.plan.items, row),
@@ -1354,8 +1368,13 @@ impl Query {
                 self.offset -= 1;
                 continue;
             }
-            if let Some(n) = &mut self.limit {
+            if let Some(n) = &mut self.limit
+                && *n > 0
+            {
                 *n -= 1;
+                if *n == 0 {
+                    self.ties = place.map(Vec::into_boxed_slice);
+                }
             }
             return Ok(Some(out));
         }
@@ -1383,6 +1402,9 @@ impl Query {
 
     /// Grupuje wszystkie wiersze. Wynik: wartości kluczy, za nimi agregaty.
     fn group(&mut self, g: &GroupPlan, cx: &Cx) -> Result<Vec<Vec<Value>>> {
+        if let Some(s) = &g.sets {
+            return self.group_by_sets(g, s, cx);
+        }
         let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut groups: Vec<(Vec<Value>, Vec<Accumulator>)> = Vec::new();
         let start = || g.aggregates.iter().map(Accumulator::new).collect::<Vec<_>>();
@@ -1412,12 +1434,60 @@ impl Query {
             }
         }
         let mut out = Vec::with_capacity(groups.len());
-        for (mut row, accs) in groups {
-            for (acc, a) in accs.into_iter().zip(&g.aggregates) {
-                row.push(acc.finish_group(a)?);
+        for (row, accs) in groups {
+            out.extend(finish_row(g, row, accs, &[], cx)?);
+        }
+        Ok(out)
+    }
+
+    /// Grupowanie po kilku zestawach kluczy naraz: każdy wiersz jest dodawany do jednej grupy w każdym zestawie, w jednym przejściu.
+    #[inline(never)]
+    fn group_by_sets(&mut self, g: &GroupPlan, s: &GroupingSets, cx: &Cx) -> Result<Vec<Vec<Value>>> {
+        type Groups = Vec<(Vec<Value>, Vec<Accumulator>)>;
+        let start = || g.aggregates.iter().map(Accumulator::new).collect::<Vec<_>>();
+        let mut found: Vec<(HashMap<Vec<u8>, usize>, Groups)> = s.sets.iter().map(|_| Default::default()).collect();
+        for ((index, groups), set) in found.iter_mut().zip(&s.sets) {
+            // pusty zestaw `()` ma zawsze jedną grupę, nawet bez wierszy
+            if !set.contains(&true) {
+                index.insert(Vec::new(), 0);
+                groups.push((vec![Value::Null; g.keys.len()], start()));
             }
-            if g.having.as_ref().map(|h| eval_bool(h, &row, Some(cx))).transpose()?.is_none_or(|h| h == Some(true)) {
-                out.push(row);
+        }
+        let (mut parts, mut ends, mut key) = (Vec::new(), Vec::new(), Vec::new());
+        while let Some(row) = self.expanded(expand::GROUP, cx)? {
+            let keys = g.keys.iter().map(|e| eval(e, &row, Some(cx))).collect::<Result<Vec<_>>>()?;
+            parts.clear();
+            ends.clear();
+            for (v, c) in keys[..g.distinct_keys].iter().zip(&g.key_collations) {
+                push_equal(&mut parts, v, c);
+                ends.push(parts.len());
+            }
+            for ((index, groups), set) in found.iter_mut().zip(&s.sets) {
+                key.clear();
+                for (i, end) in ends.iter().enumerate().filter(|(i, _)| set[*i]) {
+                    key.extend_from_slice(&parts[i.checked_sub(1).map_or(0, |b| ends[b])..*end]);
+                }
+                let i = match index.get(&key) {
+                    Some(&i) => i,
+                    None => {
+                        index.insert(key.clone(), groups.len());
+                        let own = keys.iter().zip(set).map(|(v, used)| if *used { (**v).clone() } else { Value::Null });
+                        groups.push((own.collect(), start()));
+                        groups.len() - 1
+                    }
+                };
+                for (acc, a) in groups[i].1.iter_mut().zip(&g.aggregates) {
+                    acc.add(a, &row, Some(cx))?;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for ((_, groups), set) in found.into_iter().zip(&s.sets) {
+            let bits = |keys: &[usize]| keys.iter().fold(0, |n, k| n << 1 | i32::from(!set[*k]));
+            let calls: Vec<(usize, i32)> = s.calls.iter().map(|(i, keys)| (*i, bits(keys))).collect();
+            for (row, accs) in groups {
+                interrupt::check()?;
+                out.extend(finish_row(g, row, accs, &calls, cx)?);
             }
         }
         Ok(out)
@@ -1429,7 +1499,7 @@ impl Query {
         let compare_rows = |a: &(Vec<Value>, Vec<Value>), b: &(Vec<Value>, Vec<Value>)| compare_keys(&plan.order, &a.0, &b.0);
         // funkcje zwracające wiersze liczone po sortowaniu mogą z wiersza nie dać nic, więc LIMIT nie ogranicza wtedy sortowania
         let (before_sort, after_sort) = plan.expand.as_ref().map_or((false, false), |e| (e.before_sort, !e.before_sort));
-        let needed = self.limit.filter(|_| !plan.distinct && !after_sort).and_then(|n| usize::try_from(n.checked_add(self.offset)?).ok());
+        let needed = self.limit.filter(|_| !plan.distinct && !after_sort && !plan.ties).and_then(|n| usize::try_from(n.checked_add(self.offset)?).ok());
         let most = needed.and_then(|n| n.checked_mul(2)).map_or(usize::MAX, |n| n.max(1000));
         let mut rows = Vec::new();
         while let Some(row) = if before_sort { self.expanded(expand::LAST, cx)? } else { self.input(cx)? } {
@@ -1442,6 +1512,21 @@ impl Query {
         rows.sort_by(compare_rows);
         Ok(rows.into_iter().map(|(_, row)| row).collect())
     }
+}
+
+/// Gotowy wiersz grupy: wartości kluczy, za nimi agregaty. `None`, gdy odrzuca go HAVING. `calls` = wyniki `GROUPING(...)`.
+fn finish_row(g: &GroupPlan, mut row: Vec<Value>, accs: Vec<Accumulator>, calls: &[(usize, i32)], cx: &Cx) -> Result<Option<Vec<Value>>> {
+    row.reserve_exact(accs.len());
+    for (acc, a) in accs.into_iter().zip(&g.aggregates) {
+        let v = match a.kind {
+            AggKind::OrderedSet(kind) => acc.finish_ordered(kind, a, &project(&a.direct, &row, Some(cx))?)?,
+            _ => acc.finish_group(a)?,
+        };
+        row.push(v);
+    }
+    calls.iter().for_each(|(i, bits)| row[g.keys.len() + i] = Value::Integer(*bits));
+    let kept = g.having.as_ref().map(|h| eval_bool(h, &row, Some(cx))).transpose()?.is_none_or(|h| h == Some(true));
+    Ok(kept.then_some(row))
 }
 
 /// `FOR UPDATE`: blokuje wiersze tabel, z których powstał wiersz wyniku (przed OFFSET i LIMIT, jak w PostgreSQL).
@@ -1570,6 +1655,9 @@ impl Accumulator {
             let mut keys = Vec::with_capacity(a.order.len());
             for k in &a.order {
                 keys.push(eval(&k.expr, row, cx)?.into_owned());
+            }
+            if matches!(a.kind, AggKind::OrderedSet(k) if !k.is_hypothetical()) && keys[0].is_null() {
+                return Ok(());
             }
             let list = match self.extra.as_deref_mut() {
                 Some(AggExtra::Ordered(v)) => v,
@@ -1830,10 +1918,20 @@ impl Accumulator {
         self.finish(a)
     }
 
+    /// Kończy agregat z `WITHIN GROUP`; `direct` = jego argumenty z nawiasu, policzone dla tej grupy.
+    fn finish_ordered(mut self, kind: OrderedSet, a: &Aggregate, direct: &[Value]) -> Result<Value> {
+        let rows = match self.extra.take().map(|b| *b) {
+            Some(AggExtra::Ordered(rows)) => rows.into_iter().map(|r| r.0).collect(),
+            _ => Vec::new(),
+        };
+        orderedset::finish(kind, &a.order, rows, direct)
+    }
+
     pub fn finish(&self, a: &Aggregate) -> Result<Value> {
         let count = Numeric::from(self.count);
         Ok(match a.kind {
             AggKind::Count => Value::BigInt(self.count),
+            AggKind::Grouping => Value::Integer(0), // zwykłe GROUP BY; przy zestawach wpisuje go `finish_row`
             AggKind::Sum(_)
             | AggKind::Avg(_)
             | AggKind::JsonbAgg

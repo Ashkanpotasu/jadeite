@@ -208,6 +208,8 @@ pub enum Expr {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AggSpec {
     pub order: Vec<OrderItem>,
+    /// `WITHIN GROUP (ORDER BY ...)`: `order` stoi wtedy za nawiasem argumentów (0.11.0).
+    pub within: bool,
     pub filter: Option<Expr>,
 }
 
@@ -871,6 +873,8 @@ pub struct OrderItem {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Over {
     pub name: Option<Name>,
+    /// `OVER (nazwa ORDER BY ...)`: okno, z którego brany jest podział i porządek.
+    pub base: Option<Name>,
     pub partition: Vec<Expr>,
     pub order: Vec<OrderItem>,
     pub frame: Option<OverFrame>,
@@ -881,6 +885,19 @@ pub struct OverFrame {
     pub mode: FrameMode,
     pub start: FrameEdge,
     pub end: FrameEdge,
+    pub exclude: Exclude,
+}
+
+/// Wiersze ramki, które mimo wszystko się nie liczą.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Exclude {
+    #[default]
+    Nothing,
+    CurrentRow,
+    /// Bieżący wiersz i wszystkie równe mu według ORDER BY.
+    Group,
+    /// Tylko te równe, bez bieżącego.
+    Ties,
 }
 
 /// Jednostka ramki okna: ROWS (wiersze), RANGE (wartości ORDER BY), GROUPS (grupy równe).
@@ -952,15 +969,46 @@ pub struct Select {
     pub items: Vec<SelectItem>,
     pub from: Option<From>,
     pub filter: Option<Expr>,
+    /// Wszystkie wyrażenia z GROUP BY, także te z `ROLLUP`, `CUBE` i `GROUPING SETS`.
     pub group: Vec<OrderItem>,
+    /// `None` = zwykła lista wyrażeń (albo brak GROUP BY).
+    pub grouping: Option<Box<Grouping>>,
     pub having: Option<Expr>,
     /// Klauzula WINDOW.
     pub windows: Vec<(Name, Over)>,
     pub order: Vec<OrderItem>,
     pub limit: Option<Expr>,
+    /// `FETCH FIRST n ROWS WITH TIES`: także wiersze równe ostatniemu według ORDER BY.
+    pub ties: bool,
     pub offset: Option<Expr>,
     /// `FOR UPDATE` i pokrewne (może być kilka klauzul).
     pub locks: Vec<Lock>,
+}
+
+impl Select {
+    pub fn is_grouped(&self) -> bool {
+        !self.group.is_empty() || self.grouping.is_some()
+    }
+}
+
+/// GROUP BY inne niż zwykła lista wyrażeń (0.11.0).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Grouping {
+    /// `GROUP BY DISTINCT`: bez powtórzonych zestawów.
+    pub distinct: bool,
+    /// Samo `GROUP BY ALL`: wszystkie kolumny wyniku bez agregatów i okien.
+    pub all: bool,
+    pub items: Vec<GroupItem>,
+}
+
+/// Element GROUP BY; liczby to numery wyrażeń w `Select::group`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GroupItem {
+    /// Wyrażenie, krotka `(a, b)` albo puste `()`.
+    One(Vec<usize>),
+    Rollup(Vec<Vec<usize>>),
+    Cube(Vec<Vec<usize>>),
+    Sets(Vec<GroupItem>),
 }
 
 /// Klauzula blokady wierszy: `FOR UPDATE [OF t, ...] [NOWAIT | SKIP LOCKED]`.

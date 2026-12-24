@@ -1457,3 +1457,15 @@ po 5 razy, różnice w granicach szumu).
 - **Znalezione testami:** przepełnienie w `date_bin` przy skrajnych datach (test skrajnych wartości dla każdego wiersza tabeli) i `statement_timestamp()`, które dawało się włożyć do indeksu.
 - **Zależności:** `sha2` (ta sama rodzina co `argon2` i `aes-gcm`) i `icu_normalizer` (był już pośrednio przez `icu_collator`). Biblioteka: 11,35 → 11,69 MB, a z LTO 8,4 MB.
 - **LTO w CI** tylko dla bibliotek w zadaniu `native`. Sprawdzone lokalnie: trzy zestawy Mavena przeszły na bibliotece zbudowanej z tymi ustawieniami.
+
+## 23c: raporty (24 grudnia 2026)
+
+- **`ROLLUP`, `CUBE`, `GROUPING SETS`.** Parser zapisuje wszystkie wyrażenia w zwykłej liście `Select::group`, a układ zestawów osobno (`Grouping`), więc kod przeglądający zapytania (typy, sortowania, zależności) nie wymagał zmian. Planer rozwija układ do listy zestawów (`grouping_sets`, najwyżej 4096, `CUBE` do 12 elementów,
+  jak w PostgreSQL), a `Query::group_by_sets` liczy wszystkie w jednym przejściu po wierszach. Klucz spoza zestawu jest NULL-em. Jeden zestaw idzie starą drogą, więc zwykłe grupowanie nie zwolniło.
+- **`GROUPING(...)`** jest kolumną obok agregatów, bo jej wartość zależy tylko od zestawu. `GROUP BY ALL` (nowość PostgreSQL 19) grupuje po wszystkich kolumnach wyniku bez agregatów i okien.
+- **Kolumny zależne od klucza głównego** wolno pominąć w GROUP BY tylko, gdy klucz jest w każdym zestawie.
+- **`WITHIN GROUP` (`orderedset.rs`).** Argument w nawiasie (np. `0.5`) jest liczony raz na grupę, na wierszu z kluczami, tak jak HAVING. Dlatego może użyć kolumny z GROUP BY i przy zestawach widzi NULL. Nazwy `mode`, `percentile_cont` i `percentile_disc` nie są zajęte: własna funkcja `mode(int)` sprzed 0.11.0 działa dalej.
+- **`WITH TIES`**: po ostatnim wierszu z limitu zapytanie czyta dalej, dopóki wartości z ORDER BY są takie same. Sortowanie nie może wtedy obciąć wierszy do LIMIT-u.
+- **`EXCLUDE`**: ramka ma dziurę w środku, więc agregat jest liczony dla każdego wiersza od nowa, jak w PostgreSQL (duża partycja z ramką na całość = koszt kwadratowy).
+- **Okna oparte na innych** są składane przed wiązaniem (`window::inherited`), a reszta kodu widzi zwykłe okno.
+- Testy: `tests/reports.rs` porównuje losowe zestawy z osobnymi `GROUP BY`, `EXCLUDE` z modelem w Ruście, `WITH TIES` z `rank()`, percentyle z `cume_dist()`; nowe rodzaje zapytań w `differential.rs`; `reportsInHql` w teście Spring Boot; sondy zgodności `reports.sql`.

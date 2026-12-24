@@ -457,8 +457,9 @@ fn describe(plan: &SelectPlan, mut depth: usize, cx: &Cx, out: &mut Lines) -> Re
         (!plan.order.is_empty() && !sorted, "Sort", SORT),
         (expands(expand::LAST) && before_sort, "ProjectSet", EXPAND_LAST),
         (!plan.windows.is_empty(), "WindowAgg", WINDOW),
-        (plan.group.as_ref().is_some_and(|g| !g.keys.is_empty()), "HashAggregate", GROUP),
-        (plan.group.as_ref().is_some_and(|g| g.keys.is_empty()), "Aggregate", GROUP),
+        (plan.group.as_ref().is_some_and(|g| g.sets.is_some()), "MixedAggregate", GROUP),
+        (plan.group.as_ref().is_some_and(|g| !g.keys.is_empty() && g.sets.is_none()), "HashAggregate", GROUP),
+        (plan.group.as_ref().is_some_and(|g| g.keys.is_empty() && g.sets.is_none()), "Aggregate", GROUP),
         (expands(expand::GROUP), "ProjectSet", EXPAND_GROUP),
     ];
     for (_, name, step) in steps.iter().filter(|s| s.0) {
