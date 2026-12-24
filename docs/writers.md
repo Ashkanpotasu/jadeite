@@ -1,0 +1,118 @@
+# Projekt: kilku piszących naraz
+
+Stan: **czeka na decyzję właściciela** (krok 23i, 24 grudnia 2026). Zrobione są tylko pomiary i próby na kopii kodu; w silniku nic się nie zmieniło.
+Zalecenie: wariant **A teraz** (0.11.0), **B jako osobny, większy krok** (własna wersja), **C nie**.
+
+## Dziś
+
+W bazie pisze jedna transakcja naraz, jakby był jeden długopis. Czytać może dowolnie wielu, bez czekania.
+
+- Transakcja JDBC bierze długopis przy pierwszej zmianie danych i oddaje go przy `commit`. Samo czytanie go nie potrzebuje.
+- Czekanie na dysk (fsync, na Macu ok. 4 ms) odbywa się już po oddaniu długopisu, więc kilka commitów może skorzystać z jednego fsync.
+- Kto nie doczeka się długopisu przez `busyTimeout` (domyślnie 10 s), dostaje błąd 55P03.
+
+## Kiedy jeden długopis naprawdę ogranicza
+
+Pomiar: JDBC, 100 tys. wierszy, MacBook z M5, mediana z 3 rund (pełne liczby w [`benchmarks.md`](benchmarks.md), sekcja 23i). H2 ma prawdziwych kilku piszących, więc pokazuje,
+ile to może dać. H2 nie czeka na dysk, dlatego porównujemy ją z Jadeite bez czekania na dysk (`sync=normal`). Liczby to transakcje na sekundę.
+
+| Co robi transakcja | Wątki | Jadeite | H2 | Wniosek |
+|---|---:|---:|---:|---|
+| jeden `UPDATE`, od razu commit | 1 → 8 | 128 tys. → 101 tys. | 414 tys. → 487 tys. | H2 z ośmiu wątków zyskuje tylko 18% |
+| `UPDATE` 1000 wierszy | 1 → 8 | 3 740 → 3 820 | 1 680 → 1 480 | kilku piszących nic nie daje |
+| czyta, **czeka 1 ms**, potem pisze | 16 | 8 800 | 10 500 | prawie bez różnicy |
+| pisze, **czeka 1 ms**, pisze jeszcze raz | 1 → 16 | 620 → 620 | 640 → 10 700 | **tu jeden długopis ogranicza: 17×** |
+| pisze, **czeka 10 ms**, pisze jeszcze raz | 16 | 73 | 1 180 | jak wyżej: 16× |
+| wszyscy zmieniają ten sam wiersz, 1 ms czekania | 1 → 16 | 750 → 750 | 770 → 790 | nic nie pomoże, w żadnej bazie |
+
+Czyli problemem nie jest samo pisanie, bo ono trwa mikrosekundy. Problemem jest **trzymanie długopisu, gdy transakcja robi coś innego**: liczy w Javie, woła inną usługę,
+czeka na sieć (tryb serwerowy). Wtedy cała baza robi najwyżej `1 / czas trzymania` transakcji na sekundę.
+
+Jak często tak jest w Springu z Hibernate? Hibernate zwykle wysyła zmiany dopiero przy commicie, więc trzyma długopis krótko (wiersz „czyta, czeka, pisze”).
+Wyjątki: `GenerationType.IDENTITY` (`INSERT` idzie od razu przy `persist()`), `flush()` albo zapytanie w środku metody, `JdbcTemplate` i MyBatis (każda zmiana idzie od razu).
+
+## Co wyszło przy okazji: dziś tracimy też w trybie trwałym
+
+To nie wymaga kilku piszących.
+
+1. **Wydłużanie dziennika (WAL) czeka na dysk.** Na Macu dopisanie na końcu pliku stoi, dopóki trwa fsync tego pliku (2,7 ms), a zapis w miejscu już zarezerwowanym trwa 0,02 ms.
+   Nasz WAL zawsze rośnie na końcu, więc następny commit czeka z długopisem w ręku.
+2. **Autobus odjeżdża w połowie pusty.** Commit, który przyjdzie w trakcie fsync, czeka na następny. Zanim ten ruszy, warto poczekać chwilę (najwyżej 0,4 ms) na resztę pasażerów.
+3. **Kolejka nie jest sprawiedliwa.** Wątek, który właśnie oddał długopis, zwykle bierze go znowu. Przy 16 wątkach i trzymaniu przez 1,6 ms co setna transakcja czeka ponad 0,3–0,8 s.
+
+Próba z poprawkami 1 i 2 (tryb trwały, transakcje na sekundę):
+
+| Co robi transakcja | Wątki | dziś | po 1 i 2 |
+|---|---:|---:|---:|
+| jeden `UPDATE` | 1 | 251 | 250 |
+| | 2 | 253 | 494 |
+| | 8 | 967 | 1 614 |
+| | 32 | 1 060 | 2 784 |
+| pisze, czeka 1 ms, pisze | 16 | 250 | 559 |
+| czyta, czeka 1 ms, pisze | 16 | 775 | 1 897 |
+| `UPDATE` 1000 wierszy | 8 | 282 | 953 |
+
+Sprawiedliwa kolejka (poprawka 3) nie jest jeszcze rozwiązana. W próbie skróciła najgorsze czekanie z 510 do ok. 30 ms, ale przy krótkich zapisach bez czekania na dysk zbiła wynik ze
+100 tys. do 44 tys. na sekundę. Wersja z progiem 2 ms działa dobrze przy 8 wątkach, a przy 32 spada do 3 tys. Potrzebne jest przekazanie długopisu do ręki jednemu czekającemu i nowy pomiar.
+Jeśli nadal będzie szkodzić, zostawiamy kolejkę, jaka jest.
+
+## Warianty
+
+### A. Jeden długopis, bez strat (zalecane teraz)
+
+Poprawki 1 i 2, a 3 tylko wtedy, gdy pomiar pokaże, że nie szkodzi.
+
+- **Zysk:** 2–3 razy więcej trwałych commitów przy wielu wątkach. Jeden wątek bez zmian.
+- **Czego nie da:** transakcja, która pisze i czeka, nadal zatrzymuje innych.
+- **Koszt i ryzyko:** małe. Format i API bez zmian. Plik `-wal` będzie na dysku trochę większy (zapas 4–32 MiB, znika po checkpoincie). Odtwarzanie po awarii i tak kończy na pierwszej złej ramce,
+  a testy awarii sprawdzą to przy każdym zapisie. Do sprawdzenia: w trybie bez czekania na dysk próba wyszła 3–30% wolniejsza przy bardzo rozrzuconych wynikach; ma nie być wolniejsza.
+
+### B. Prywatny brudnopis (zalecane później, w osobnej wersji)
+
+Działa jak gałąź w Gicie z `git rebase` na końcu.
+
+1. Transakcja pisze we własnym brudnopisie i zapisuje listę swoich zmian wierszy. Długopisu nie bierze.
+2. Zmieniane wiersze trafiają na listę zajętych, tę samą, której używa `FOR UPDATE`. Kto chce zmienić ten sam wiersz, czeka na koniec tamtej transakcji, jak w PostgreSQL.
+3. Gdy ktoś inny zdążył zatwierdzić zmiany, brudnopis jest przenoszony na najnowszy stan przed następną instrukcją i przed commitem.
+4. Długopis jest potrzebny tylko na czas commitu. Gdy nikt inny nic nie zatwierdził, strony z brudnopisu są brane wprost, więc jeden użytkownik nie powinien stracić.
+
+- **Zysk:** do kilkunastu razy więcej transakcji, które piszą i czekają. Górną granicę pokazuje dziś „czyta, czeka, pisze”: 8 800 zamiast 620. Znika też sekunda osłony przy blokadach wierszy
+  i fałszywe zakleszczenia z [`row-locks.md`](row-locks.md).
+- **Czego nie da:** szybszego zapisu, który nie czeka, ani zmian jednego gorącego wiersza.
+- **Koszt i ryzyko:** duże, ale format pliku, WAL i odporność na awarie zostają. Najtrudniejsze miejsca:
+  - `UNIQUE`: drugi `INSERT` z tą samą wartością musi poczekać na pierwszy, więc blokowane są też wartości, nie tylko wiersze;
+  - klucze obce, odłożone ograniczenia i savepointy muszą przeżyć przeniesienie brudnopisu;
+  - tabele bez klucza głównego (ukryte numery wierszy trzeba nadać od nowa) i indeksy wektorowe;
+  - duże transakcje, zmiany schematu, `TRUNCATE` i `VACUUM` biorą długopis od razu, jak dziś.
+- **Zmieni się zachowanie aplikacji** (na takie jak w PostgreSQL):
+  - dwie transakcje zmieniające te same wiersze w odwrotnej kolejności mogą dostać 40P01 (zakleszczenie), czego dziś nie ma;
+  - po własnym zapisie transakcja zobaczy w następnej instrukcji zmiany zatwierdzone w tym czasie przez innych. Dziś od pierwszego zapisu do commitu świat dla niej stoi.
+
+  Dlatego warto dać przełącznik, a o domyślnym ustawieniu zdecydować po próbach z prawdziwymi aplikacjami.
+
+### C. Prawdziwi piszący naraz, jak w środku PostgreSQL (niezalecane)
+
+Każdy wiersz ma wersje, a każda strona własną blokadę. To nowy format pliku, nowy WAL, sprzątanie starych wersji w tle i wszystkie testy awarii od początku.
+Ponad B daje tylko równoległe użycie procesora przy samym pisaniu, a pomiar H2 pokazuje, że to mało: 18% albo strata. Byłoby to też kopiowanie wnętrza PostgreSQL, czego nie robimy.
+
+### Porównanie
+
+| | Trwałe commity z wielu wątków | Transakcje, które piszą i czekają | Format pliku | Ryzyko |
+|---|---|---|---|---|
+| Zostawić | jak dziś | jak dziś | bez zmian | żadne |
+| **A** | **2–3× więcej** | 2× więcej tylko w trybie trwałym i przy krótkim czekaniu (1 ms; przy 10 ms bez zmian) | bez zmian | małe |
+| **A + B** | 2–3× więcej | **do kilkunastu razy więcej** | bez zmian | duże |
+| C | jak A | jak B | nowy | bardzo duże |
+
+## Czego nie zmierzono
+
+- **Linux i Windows.** Lokalnie jest tylko Mac. Punkt 1 (wydłużanie pliku) zależy od systemu plików i może tam dać mniej albo nic. Trzeba to zmierzyć w CI przy wariancie A.
+- **Sam wariant B.** Jego zysk to szacunek z podobnego obciążenia, a nie pomiar gotowego kodu.
+- **Dyski serwerowe**, na których fsync trwa dużo krócej niż 4 ms. Tam zysk z A będzie mniejszy.
+
+## Kolejność prac
+
+**A:** 1. Rezerwowanie miejsca w WAL i testy awarii. 2. Krótkie czekanie na innych przed fsync. 3. Próba sprawiedliwej kolejki. 4. Pomiar na Macu i w CI na Linuksie i Windowsie.
+
+**B:** 1. Lista zmian wierszy i jej przenoszenie na nowy stan, z testem losowym wobec prostego modelu. 2. Blokady wierszy i wartości `UNIQUE`. 3. Klucze obce, odłożone ograniczenia, savepointy.
+4. Powrót do długopisu tam, gdzie brudnopis nie działa. 5. Testy deterministyczne z wielu wątków i porównanie zachowania z prawdziwym PostgreSQL. 6. Próby z prawdziwymi aplikacjami i pomiar.

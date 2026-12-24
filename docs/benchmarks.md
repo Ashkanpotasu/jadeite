@@ -850,3 +850,29 @@ Zwykłe zapytania wobec 23g1: 21 pomiarów, stara i nowa wersja naprzemiennie po
 23g3 (skrypty): plik z 2 mln wierszy w `COPY`, kluczem głównym i indeksem wczytuje się w 2,3 s (ok. 330 MB pamięci w szczycie); 500 tys. osobnych `INSERT` w 1,3–1,4 s, z pomijaniem błędów tak samo szybko (po jednym przebiegu, plik na dysku).
 Zwykłe zapytania wobec 23g2: 21 pomiarów, stara i nowa wersja naprzemiennie po 5 razy, różnice czasu od −1,5% do +3,8%. Najwięcej straciły `INSERT ... SELECT` (+3,8%) i `ON CONFLICT DO UPDATE` (+3,6%); w powtórkach było to od +1,7% do +3,8%, więc drobna strata może być prawdziwa.
 Po drodze wyszło, że drugi rzadki warunek w `Transaction::execute` zwalnia `UPDATE` po kluczu o 9% (0,280 → 0,306 µs), choć sam nic nie kosztuje: kompilator inaczej układa resztę funkcji. Dlatego `SAVEPOINT` i `RUNSCRIPT` mają jeden wspólny warunek (`Prepared::drives_transaction`). `bench.rs` nie był uruchamiany.
+
+## 23i: kilku piszących naraz (24 grudnia 2026, macOS arm64)
+
+Wnioski i warianty: [`writers.md`](writers.md). MacBook z M5 (10 rdzeni), JDBC, 100 tys. wierszy, 3 rundy po 1,5 s, mediana, transakcje/s. „Trwały” = `sync=full`, „normal” = bez czekania na dysk
+(H2 2.6.260 też na niego nie czeka). „Próba” = kopia kodu z WAL-em wydłużanym z góry i czekaniem do 0,4 ms na innych przed fsync; nie ma jej w repozytorium.
+
+| Transakcja | Wątki | trwały | próba, trwały | normal | próba, normal | H2 |
+|---|---:|---:|---:|---:|---:|---:|
+| `UPDATE` w autocommit | 1 | 251 | 250 | 127 501 | 123 513 | 413 925 |
+| | 2 | 253 | 494 | 109 825 | 100 638 | 459 223 |
+| | 8 | 967 | 1 614 | 101 372 | 87 925 | 486 821 |
+| | 32 | 1 060 | 2 784 | 101 109 | 71 807 | 403 161 |
+| `UPDATE`, 1 ms, `INSERT` | 1 | 199 | 195 | 621 | 618 | 638 |
+| | 4 | 258 | 486 | 619 | 621 | 2 593 |
+| | 16 | 250 | 559 | 617 | 617 | 10 661 |
+| `UPDATE`, 10 ms, `INSERT` | 16 | 72 | 71 | 73 | 74 | 1 183 |
+| `SELECT`, 1 ms, `UPDATE`, `INSERT` | 16 | 775 | 1 897 | 8 795 | 8 617 | 10 534 |
+| `SELECT`, 10 ms, `UPDATE`, `INSERT` | 16 | 666 | 840 | 1 165 | 1 170 | 1 181 |
+| `UPDATE` 1000 wierszy | 1 | 208 | 199 | 3 738 | 3 725 | 1 684 |
+| | 8 | 282 | 953 | 3 818 | 3 814 | 1 481 |
+
+- Kolumna „próba, normal” jest bardzo rozrzucona (np. 52 855–94 702 przy 32 wątkach), więc nie wiadomo, czy próba tam naprawdę zwalnia.
+- Czekanie na pisarza (p99, normal, `UPDATE`, 1 ms, `INSERT`, 16 wątków): 310–780 ms, w H2 1,7 ms.
+- Jeden gorący wiersz (`UPDATE`, 1 ms, `INSERT`; wcześniejsza seria), 1/4/16 wątków: 749/745/749, H2 774/774/786.
+- Sprawiedliwa kolejka w próbie: p99 z 510 na 28–37 ms, ale autocommit normal z 8 wątków 100 tys. → 42–44 tys. Z progiem 2 ms: 8 wątków 94 tys., 32 wątki 3,4 tys. (z 100 tys.).
+- APFS: zapis wydłużający plik w trakcie fsync tego pliku trwa 2,7 ms, zapis w zarezerwowane miejsce 0,015–0,019 ms. Linuksa i Windowsa nie mierzono.

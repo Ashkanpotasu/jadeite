@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (24 grudnia 2026): 0.10.0 opublikowane w Maven Central. Wersje w repozytorium podbite do `0.11.0-SNAPSHOT` (Java) i `0.11.0` (crate-y),
-format 27, protokół 25. Kroki `23a`–`23h` zrobione. Następne: `23i` (plan 0.11.0 niżej).
+format 27, protokół 25. Kroki `23a`–`23h` zrobione. `23i`: pomiary i dokument [`docs/writers.md`](docs/writers.md) gotowe, **czeka na decyzję właściciela** (wariant A, B, C albo bez zmian); kodu przed nią nie piszemy.
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -179,7 +179,7 @@ Pierwszy krok podbija wersje w repozytorium na `0.10.0-SNAPSHOT` (pom-y) i `0.10
    - ✅ **23g2** składnia z `pg_dump`: ustawienia i `OWNER TO` z ostrzeżeniem, `set_config`/`current_setting` i własne parametry, `OWNED BY`, `SEQUENCE NAME`, `NOT VALID`, treść funkcji `RETURN` i `BEGIN ATOMIC`, `text_pattern_ops`, `USING hash`, `LIKE 'abc%'` z indeksu (24 grudnia 2026).
    - ✅ **23g3** wczytywanie całych plików: `RUNSCRIPT`, `importDump`, polecenie `JadeiteImport` w terminalu (24 grudnia 2026).
 8. ✅ **23h** Drobne błędy JDBC i serwera z audytu 0.10.0: `prepareCall` z kilkoma instrukcjami, hasła serwera ze zmiennych środowiskowych, `LocalDateTime` w tablicach `timestamptz`, generator jOOQ przy dwóch `CHECK` o tej samej nazwie, `endImplicit` zasłaniający pierwotny wyjątek (24 grudnia 2026).
-9. **23i** Kilku piszących naraz: najpierw dokument z wariantami i pomiarem, kiedy to w ogóle pomaga (jak `docs/row-locks.md`), potem decyzja właściciela. Kod dopiero po niej, może w osobnej wersji.
+9. **23i** Kilku piszących naraz: dokument z pomiarami i wariantami gotowy ([`docs/writers.md`](docs/writers.md), 24 grudnia 2026). Zalecenie: A (jeden piszący bez strat przy fsync) w 0.11.0, B (prywatny brudnopis) w osobnej wersji, C (wnętrze jak w PostgreSQL) nie. Czeka na decyzję właściciela.
 10. **23j** Audyt, próba przejścia z 0.10.0, zależności i dokumenty do wydania (w README usunąć `GROUPING SETS` z listy braków).
 
 Następne wersje (kolejność do ustalenia): zakresy (`range`) i `EXCLUDE`, typy złożone w kolumnach, `CREATE AGGREGATE`/`OPERATOR`, partycje, role i `GRANT` z RLS, `LISTEN`/`NOTIFY`, `inet`/`xml`/`money`/`timetz`, kolumny `VIRTUAL`, własne konfiguracje pełnego tekstu, część `pg_catalog`.
