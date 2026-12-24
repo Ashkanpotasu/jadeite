@@ -720,11 +720,12 @@ impl Pl<'_> {
         } else if place.field.is_none() && self.vars[place.var].kind.is_record() {
             return match value.expression() {
                 Some(Expr::Null) => Ok(Stmt::CopyRecord(place.var, None)),
-                Some(Expr::Column { schema: None, table: None, name }) => match self.find(None, &name.text) {
-                    Some(from) if self.vars[from.var].kind.is_record() => Ok(Stmt::CopyRecord(place.var, Some(from.var))),
-                    _ => Err(sql_err_at("42804", "cannot assign non-composite value to a record variable", pos)),
-                },
-                Some(e) if is_constant(e) => Err(sql_err_at("42804", "cannot assign non-composite value to a record variable", pos)),
+                Some(Expr::Column { schema: None, table: None, name })
+                    if let Some(from) = self.find(None, &name.text).filter(|p| self.vars[p.var].kind.is_record()) =>
+                {
+                    Ok(Stmt::CopyRecord(place.var, Some(from.var)))
+                }
+                // coś, co wierszem nie jest, PostgreSQL zgłasza dopiero przy wykonaniu
                 _ => Ok(Stmt::Assign(place, value)),
             };
         }
@@ -991,12 +992,11 @@ impl Pl<'_> {
             });
         }
         if self.return_type == ReturnType::Record {
-            let pos = self.p.pos();
             let e = self.expr(&[";"])?;
             if e.expression() == Some(&Expr::Null) {
                 return Ok(Stmt::ReturnRecord(None));
             }
-            return Ok(match self.whole_row(&e, pos)? {
+            return Ok(match self.whole_row(&e) {
                 Some(var) => Stmt::ReturnRecord(Some(var)),
                 None => Stmt::Return(Some(e)),
             });
@@ -1008,20 +1008,14 @@ impl Pl<'_> {
         }
     }
 
-    /// Zmienna z całym wierszem; `None` = wyrażenie, które trzeba policzyć.
-    fn whole_row(&self, e: &Snippet, pos: usize) -> Result<Option<usize>> {
+    /// Zmienna z całym wierszem; `None` = wyrażenie, które trzeba policzyć (czy daje wiersz, okaże się przy wykonaniu).
+    fn whole_row(&self, e: &Snippet) -> Option<usize> {
         if let Some(Expr::Column { schema: None, table, name }) = e.expression()
             && let Some(p) = self.find(table.as_ref().map(|t| t.text.as_str()), &name.text)
         {
-            return match p.field.is_none() && self.vars[p.var].kind.may_be_record() {
-                true => Ok(Some(p.var)),
-                false => Err(sql_err_at("42804", "cannot return non-composite value from function returning composite type", pos)),
-            };
+            return (p.field.is_none() && self.vars[p.var].kind.may_be_record()).then_some(p.var);
         }
-        if e.expression().is_some_and(is_constant) {
-            return Err(sql_err_at("42804", "cannot return non-composite value from function returning composite type", pos));
-        }
-        Ok(None)
+        None
     }
 
     /// `RETURN NEXT` i `RETURN QUERY`: dopisują wiersze do wyniku, a funkcja działa dalej.
@@ -1049,11 +1043,10 @@ impl Pl<'_> {
                 false => Err(sql_err_at("42804", "RETURN NEXT cannot have a parameter in function with OUT parameters", self.p.pos())),
             };
         }
-        let pos = self.p.pos();
         let e = self.expr(&[";"])?;
         Ok(Stmt::ReturnNext(match self.return_type {
             ReturnType::Record if e.expression() == Some(&Expr::Null) => NextRow::Record(None),
-            ReturnType::Record => match self.whole_row(&e, pos)? {
+            ReturnType::Record => match self.whole_row(&e) {
                 Some(var) => NextRow::Record(Some(var)),
                 None => NextRow::Row(e),
             },

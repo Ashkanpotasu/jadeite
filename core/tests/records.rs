@@ -72,6 +72,7 @@ fn text_and_fields() {
         // wiersz tabeli, której nie ma po stronie uzupełnianej NULL-ami, to brak wiersza
         ("SELECT a.id, b, b IS NULL, count(b) OVER () FROM t a LEFT JOIN t b ON b.id = a.id + 1 ORDER BY 1", "1|(2,)|false|2 / 2|(3,\"\")|false|2 / 3|NULL|true|2"),
     ]);
+    assert_eq!(names(&db, "SELECT (t).* AS x FROM t"), ["id", "name"]);
     assert_eq!(names(&db, "SELECT t, ROW(1), (t).*, (t).name FROM t"), ["t", "row", "id", "name", "name"]);
     let rows = db.query("SELECT t, ARRAY[t] FROM t", &[]).unwrap();
     assert_eq!(rows.columns()[0].data_type, DataType::Record);
@@ -84,7 +85,6 @@ fn text_and_fields() {
         ("SELECT (ROW(1)).f2", "42703", "could not identify column \"f2\""),
         ("SELECT (id).x FROM t", "42809", "not a composite type"),
         ("SELECT (id).* FROM t", "42809", "not a composite type"),
-        ("SELECT (ROW(1)).* AS x", "42601", "alias"),
         ("SELECT '(1)'::record", "0A000", "anonymous composite"),
         ("SELECT ROW(1)::int", "42846", "cannot cast"),
         ("SELECT sum(t) FROM t", "42883", "sum(record)"),
@@ -240,7 +240,10 @@ fn plpgsql_and_triggers() {
     };
     assert_eq!(error("t", "BEGIN RETURN (1, 2, 3); END"), "42804");
     assert_eq!(error("t", "DECLARE n int = 5; BEGIN RETURN (n + 1); END"), "42804");
-    assert_eq!(error("text", "DECLARE r record; BEGIN r := 5; RETURN r::text; END"), "42804");
+    assert_eq!(error("text", "DECLARE r record; BEGIN r := 5; RETURN r::text; END"), "0A000");
+    assert_eq!(error("t", "BEGIN RETURN 5; END"), "42804");
+    assert_eq!(error("SETOF t", "DECLARE i int = 1; BEGIN RETURN NEXT i; END"), "42804");
+    assert_eq!(error("SETOF t", "BEGIN RETURN NEXT 1; END"), "42804");
     assert_eq!(error("text", "DECLARE r record; BEGIN r := ROW(1, 2); RETURN r.f3; END"), "42703");
     // pętla, która zagnieżdża wiersz w wierszu, kończy się błędem, a nie brakiem pamięci
     assert_eq!(error("text", "DECLARE r record; BEGIN r := ROW(1); FOR i IN 1..150 LOOP r := ROW(r); END LOOP; RETURN 'x'; END"), "54001");

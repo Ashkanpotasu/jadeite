@@ -1,0 +1,15 @@
+# Świadome różnice wobec PostgreSQL: instrukcja<TAB>wynik w Jadeite. Każda z powodem.
+
+# Napis bez typu wewnątrz wiersza: PostgreSQL zostawia mu typ `unknown` i nie umie potem rozłożyć ani porównać takiego wiersza
+# (błąd wewnętrzny XX000 albo 42883). U nas to zwykły `text`, więc zapytanie działa.
+SELECT (ROW(1, 'x')).*	1|x
+SELECT DISTINCT (id % 2, 'x') FROM t ORDER BY 1	(0,x)\n(1,x)
+SELECT p7()	(1,x)(1,2){"f1":1,"f2":"x"}x
+
+# `json` nie ma równości ani kolejności. PostgreSQL zauważa to dopiero przy porównaniu dwóch wierszy (przy jednym nie ma czego porównać),
+# my przy sprawdzaniu zapytania, więc błąd nie zależy od liczby wierszy.
+SELECT DISTINCT ROW('1'::json)	ERROR 42883
+SELECT ROW('1'::json) ORDER BY 1	ERROR 42883
+
+# Kolumna z całym wierszem tabeli wymaga typów złożonych w kolumnach, a tych jeszcze nie ma (site/docs/limitations.md).
+CREATE TABLE bad AS SELECT t FROM t	ERROR 42P16

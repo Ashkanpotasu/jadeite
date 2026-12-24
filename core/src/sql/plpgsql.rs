@@ -1044,6 +1044,9 @@ impl Run<'_> {
     /// Wartość wyrażenia do zmiennej, która jest rekordem.
     #[inline(never)]
     fn set_record(&mut self, var: usize, v: Value) -> Result<()> {
+        if !matches!(v, Value::Null | Value::Record(_)) {
+            return Err(sql_err("0A000", "input of anonymous composite types is not implemented"));
+        }
         match composite(v, "cannot assign non-composite value to a record variable")? {
             Some((shape, row)) => self.set_row(var, &shape, Some(row)),
             None => self.declare(var, None),

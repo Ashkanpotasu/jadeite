@@ -4729,11 +4729,8 @@ impl<'a> Parser<'a> {
         }
         let expr = self.expr()?;
         let end = self.toks[self.i - 1].end;
-        let pos = self.pos();
-        let alias = self.alias(NOT_BARE_ALIAS)?;
-        if alias.is_some() && matches!(expr, Expr::Expand(_)) {
-            return Err(sql_err_at("42601", "row expansion via \"*\" cannot have an alias", pos));
-        }
+        // przy `(wiersz).* AS x` PostgreSQL pomija alias: kolumny mają swoje nazwy
+        let alias = self.alias(NOT_BARE_ALIAS)?.filter(|_| !matches!(expr, Expr::Expand(_)));
         Ok(SelectItem::Expr { expr, alias, end })
     }
 

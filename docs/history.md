@@ -1499,3 +1499,4 @@ Format pliku bez zmian (wiersza nie można zapisać w kolumnie), protokół 25 (
 - **Limit 24 poziomów** zagnieżdżenia: każdy poziom podwaja cudzysłowy w tekście, więc przy 100 poziomach samo wypisanie wartości zabrałoby całą pamięć. Znalezione przy pisaniu testu stosu.
 - **Stary błąd znaleziony testem:** dwie kolumny o tej samej nazwie w podzapytaniu nie były zgłaszane jako niejednoznaczne, brana była pierwsza.
 - Testy: `tests/records.rs`, Java `RecordTest`, nowe rodzaje zapytań w `differential.rs`, widoki i wyzwalacze z całym wierszem w `schema_changes.rs`, najgłębszy wiersz w teście stosu; sondy zgodności `records.sql`.
+- **Porównanie z PostgreSQL 19:** 11 różnic w nowych sondach. Poprawione: alias po `(wiersz).*` jest pomijany (u nas był błąd), a `RETURN 5` i `r := 5` przy wierszu są błędem dopiero przy wykonaniu. Pozostałe sześć jest świadomych (`records.differences`): głównie napisy bez typu w wierszu, z którymi PostgreSQL sobie nie radzi.

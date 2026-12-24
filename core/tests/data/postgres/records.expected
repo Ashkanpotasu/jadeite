@@ -1,0 +1,204 @@
+CREATE TABLE t (id int PRIMARY KEY, name text, j jsonb)	
+CREATE TABLE u (id int PRIMARY KEY, tid int)	
+INSERT INTO t VALUES (1, 'a b', '{"x": 1}'), (2, NULL, NULL), (3, '', '[]')	
+INSERT INTO u VALUES (10, 1), (20, 2)	
+SELECT ROW(1, 'a'), (1, 'a'), ROW(1), ROW()	(1,a)|(1,a)|(1)|()
+SELECT ROW(1, NULL, '', 'x,y', 'q"b', 'b\s', '(p)', ' s ', E'n\nl', true, 1.50, '{1,2}'::int[], DATE '2026-01-02')	(1,,"","x,y","q""b","b\\\\s","(p)"," s ","n\nl",t,1.50,"{1,2}",2026-01-02)
+SELECT ROW(1, ROW(2, 'a b')), ROW(ROW(ROW(NULL)))	(1,"(2,""a b"")")|("(""()"")")
+SELECT ARRAY[ROW(1, 'a'), ROW(2, 'b c')]	{"(1,a)","(2,\\"b c\\")"}
+SELECT ROW(1, 2)::text, length(ROW(1, 2)::text), ROW(1, 2) || 'x'	(1,2)|5|(1,2)x
+SELECT ROW(1)::int	ERROR 42846
+SELECT '(1,2)'::record	ERROR 0A000
+SELECT NULL::record	<NULL>
+SELECT pg_typeof(ROW(1, 2)), pg_typeof(ARRAY[ROW(1)])	record|record[]
+SELECT t FROM t ORDER BY id	(1,"a b","{""x"": 1}")\n(2,,)\n(3,"",[])
+SELECT x FROM t x ORDER BY x.id	(1,"a b","{""x"": 1}")\n(2,,)\n(3,"",[])
+SELECT t.* FROM t ORDER BY id	1|a b|{"x": 1}\n2|<NULL>|<NULL>\n3||[]
+SELECT ROW(t.*, 5), ROW(5, t.*) FROM t ORDER BY id	(1,"a b","{""x"": 1}",5)|(5,1,"a b","{""x"": 1}")\n(2,,,5)|(5,2,,)\n(3,"",[],5)|(5,3,"",[])
+SELECT ROW(t, 5) FROM t ORDER BY id	("(1,""a b"",""{""""x"""": 1}"")",5)\n("(2,,)",5)\n("(3,"""",[])",5)
+SELECT t::text, t.*::text FROM t ORDER BY id	(1,"a b","{""x"": 1}")|(1,"a b","{""x"": 1}")\n(2,,)|(2,,)\n(3,"",[])|(3,"",[])
+SELECT id, (SELECT x) FROM t x ORDER BY id	1|(1,"a b","{""x"": 1}")\n2|(2,,)\n3|(3,"",[])
+SELECT id, (SELECT x.name FROM (SELECT x.*) y) FROM t x ORDER BY id	1|a b\n2|<NULL>\n3|
+SELECT s FROM (SELECT 1 AS a, 'b' AS b) s	(1,b)
+WITH c AS (SELECT 1 AS a, 2 AS b) SELECT c, (c).b FROM c	(1,2)|2
+SELECT nope FROM t	ERROR 42703
+SELECT public.t FROM t	ERROR 42P01
+SELECT t FROM t x	ERROR 42703
+SELECT id FROM (SELECT 7 AS t, 1 AS id) t	1
+SELECT t FROM (SELECT 7 AS t, 1 AS id) t	7
+SELECT u, t FROM u RIGHT JOIN t ON t.id = u.tid ORDER BY t.id	(10,1)|(1,"a b","{""x"": 1}")\n(20,2)|(2,,)\n<NULL>|(3,"",[])
+SELECT u IS NULL, u IS NOT NULL, u.id FROM u RIGHT JOIN t ON t.id = u.tid ORDER BY t.id	f|t|10\nf|t|20\nt|f|<NULL>
+SELECT count(u), count(u.*), count(*) FROM u RIGHT JOIN t ON t.id = u.tid	2|2|3
+SELECT coalesce(u::text, 'none') FROM t LEFT JOIN u ON t.id = u.tid ORDER BY t.id	(10,1)\n(20,2)\nnone
+SELECT (ROW(1, 2)).f2	2
+SELECT (ROW(1, 2)).f3	ERROR 42703
+SELECT (ROW(1, 'x')).*	ERROR XX000
+SELECT (t).name, (t).id FROM t ORDER BY id	a b|1\n<NULL>|2\n|3
+SELECT (t).* FROM t ORDER BY id	1|a b|{"x": 1}\n2|<NULL>|<NULL>\n3||[]
+SELECT (t).nope FROM t	ERROR 42703
+SELECT (id).x FROM t	ERROR 42809
+SELECT (id).* FROM t	ERROR 42809
+SELECT (q.v).name FROM (SELECT t AS v FROM t) q ORDER BY 1	\na b\n<NULL>
+SELECT (q.v).* FROM (SELECT t AS v FROM t) q ORDER BY 1	1|a b|{"x": 1}\n2|<NULL>|<NULL>\n3||[]
+SELECT (array_agg(t ORDER BY id))[1] FROM t	(1,"a b","{""x"": 1}")
+SELECT ((array_agg(t ORDER BY id))[1]).name FROM t	a b
+SELECT (array_agg(t ORDER BY id))[1].name FROM t	a b
+SELECT (CASE WHEN id = 1 THEN t END).name FROM t ORDER BY id	a b\n<NULL>\n<NULL>
+SELECT (SELECT t FROM t WHERE id = 1).name	a b
+SELECT ((SELECT t FROM t WHERE id = 1)).name	a b
+VALUES (1, (ROW(2, 3)).*), (4, 5, 6)	1|2|3\n4|5|6
+VALUES (0, (ROW(2, 3)).*)	0|2|3
+SELECT (ROW(1, 2)).* AS x	1|2
+SELECT ROW(NULL, NULL) IS NULL, ROW(NULL, 1) IS NULL, ROW(NULL, 1) IS NOT NULL, ROW(1, 1) IS NOT NULL	t|f|f|t
+SELECT ROW(ROW(NULL)) IS NULL, ROW() IS NULL, ROW() IS NOT NULL	f|t|t
+SELECT t IS NULL, t IS NOT NULL, t.* IS NOT NULL FROM t ORDER BY id	f|t|t\nf|f|f\nf|t|t
+SELECT ROW(NULL) IS DISTINCT FROM NULL, ROW(1, 2) IS DISTINCT FROM ROW(1, 2), ROW(1, NULL) IS NOT DISTINCT FROM ROW(1, NULL)	t|f|t
+SELECT coalesce(NULL, ROW(1)), nullif(ROW(1), ROW(1)), nullif(ROW(1), ROW(2))	(1)|<NULL>|(1)
+SELECT ROW(1, 2) = ROW(1, 2), ROW(1, NULL) = ROW(1, 2), ROW(1, NULL) = ROW(2, NULL)	t|<NULL>|f
+SELECT t.id FROM t WHERE t = ROW(2, NULL::text, NULL::jsonb)	2
+SELECT t.id FROM t WHERE t = ROW(1, 'a b'::text, '{"x": 1}'::jsonb)	1
+SELECT t.id FROM t WHERE t = ROW(1, 'a b'::text)	ERROR 42804
+SELECT t.id FROM t WHERE t = u	ERROR 42703
+SELECT a.id, b.id FROM t a JOIN t b ON a = b ORDER BY 1	1|1\n2|2\n3|3
+SELECT a.id, b.id FROM t a JOIN t b ON a.* = b.* ORDER BY 1	1|1\n2|2\n3|3
+SELECT a.id, b.id FROM t a, t b WHERE a < b ORDER BY 1, 2	1|2\n1|3\n2|3
+SELECT t FROM t ORDER BY t DESC	(3,"",[])\n(2,,)\n(1,"a b","{""x"": 1}")
+SELECT id FROM t ORDER BY (name, id)	3\n1\n2
+SELECT id FROM t ORDER BY ROW(id % 2, id) DESC	3\n1\n2
+SELECT ROW(1, 'b') < ROW(1, 'a'), ROW(1, 2) < ROW(1, 3), ROW(1, 2) >= ROW(1, 2)	f|t|t
+SELECT ROW(1, 2) = ROW(1, 2, 3)	ERROR 42601
+SELECT (SELECT ROW(1, 2)) = ROW(1, 2)	t
+SELECT (SELECT ROW(1, 2)) = (SELECT ROW(1, 2, 3))	ERROR 42804
+SELECT (SELECT ROW(1, 2)) < (SELECT ROW(1, NULL))	ERROR 42804
+SELECT ROW(1, 2) = 5	ERROR 42883
+SELECT ROW('1'::json) = ROW('1'::json)	ERROR 42883
+SELECT DISTINCT ROW('1'::json)	(1)
+SELECT ROW('1'::json) ORDER BY 1	(1)
+SELECT t IN (SELECT x FROM t x) FROM t ORDER BY id	t\nt\nt
+SELECT ROW(1, 2) IN (ROW(1, 2), ROW(3, 4)), ROW(1, 2) IN (SELECT 1, 2)	t|t
+SELECT greatest(ROW(1, 2), ROW(1, 3)), least(ROW(1, 2), ROW(1, 3))	(1,3)|(1,2)
+SELECT t, count(*) FROM t JOIN generate_series(1, 2) g ON true GROUP BY t ORDER BY t	(1,"a b","{""x"": 1}")|2\n(2,,)|2\n(3,"",[])|2
+SELECT name, t FROM t GROUP BY t.id ORDER BY t.id	a b|(1,"a b","{""x"": 1}")\n<NULL>|(2,,)\n|(3,"",[])
+SELECT DISTINCT (id % 2, 'x') FROM t ORDER BY 1	ERROR 42883
+SELECT count(DISTINCT t), count(DISTINCT (id % 2, 1)) FROM t	3|2
+SELECT array_agg(t ORDER BY id) FROM t	{"(1,\\"a b\\",\\"{\\"\\"x\\"\\": 1}\\")","(2,,)","(3,\\"\\",[])"}
+SELECT ROW(1, 2) UNION SELECT ROW(1, 2) UNION SELECT ROW(1, 3) ORDER BY 1	(1,2)\n(1,3)
+SELECT ROW(1, 2) UNION ALL SELECT 1	ERROR 42804
+SELECT CASE WHEN true THEN ROW(1) ELSE ROW(1, 2) END	(1)
+SELECT id, lag(t) OVER (ORDER BY id), first_value(t) OVER (ORDER BY id) FROM t ORDER BY id	1|<NULL>|(1,"a b","{""x"": 1}")\n2|(1,"a b","{""x"": 1}")|(1,"a b","{""x"": 1}")\n3|(2,,)|(1,"a b","{""x"": 1}")
+SELECT sum(t) FROM t	ERROR 42883
+SELECT row_to_json(t) FROM t ORDER BY id	{"id":1,"name":"a b","j":{"x": 1}}\n{"id":2,"name":null,"j":null}\n{"id":3,"name":"","j":[]}
+SELECT row_to_json(t, true) FROM t ORDER BY id	{"id":1,\n "name":"a b",\n "j":{"x": 1}}\n{"id":2,\n "name":null,\n "j":null}\n{"id":3,\n "name":"",\n "j":[]}
+SELECT row_to_json(ROW(1, 'a', NULL, ROW(2, 3), ARRAY[1, 2], DATE '2026-01-02', 1.50))	{"f1":1,"f2":"a","f3":null,"f4":{"f1":2,"f2":3},"f5":[1,2],"f6":"2026-01-02","f7":1.50}
+SELECT row_to_json(s) FROM (SELECT 1 AS a, 2 AS a, 'x' AS "b c") s	{"a":1,"a":2,"b c":"x"}
+SELECT to_jsonb(s) FROM (SELECT 1 AS a, 2 AS a, 'x' AS "b c") s	{"a": 2, "b c": "x"}
+SELECT to_json(t), to_jsonb(t) FROM t ORDER BY id	{"id":1,"name":"a b","j":{"x": 1}}|{"j": {"x": 1}, "id": 1, "name": "a b"}\n{"id":2,"name":null,"j":null}|{"j": null, "id": 2, "name": null}\n{"id":3,"name":"","j":[]}|{"j": [], "id": 3, "name": ""}
+SELECT row_to_json(NULL)	<NULL>
+SELECT row_to_json(1)	ERROR 42883
+SELECT row_to_json(NULL::record)	<NULL>
+SELECT json_agg(t ORDER BY id), jsonb_agg(t ORDER BY id) FROM t	[{"id":1,"name":"a b","j":{"x": 1}}, \n {"id":2,"name":null,"j":null}, \n {"id":3,"name":"","j":[]}]|[{"j": {"x": 1}, "id": 1, "name": "a b"}, {"j": null, "id": 2, "name": null}, {"j": [], "id": 3, "name": ""}]
+SELECT json_agg(ROW(id, name) ORDER BY id) FROM t	[{"f1":1,"f2":"a b"}, \n {"f1":2,"f2":null}, \n {"f1":3,"f2":""}]
+SELECT json_agg(s) FROM (SELECT id, name FROM t ORDER BY id) s	[{"id":1,"name":"a b"}, \n {"id":2,"name":null}, \n {"id":3,"name":""}]
+SELECT json_build_object('t', t), jsonb_build_object('t', t), json_build_array(t, 1), jsonb_build_array(t) FROM t WHERE id = 1	{"t" : {"id":1,"name":"a b","j":{"x": 1}}}|{"t": {"j": {"x": 1}, "id": 1, "name": "a b"}}|[{"id":1,"name":"a b","j":{"x": 1}}, 1]|[{"j": {"x": 1}, "id": 1, "name": "a b"}]
+SELECT json_build_object(t, 1) FROM t	ERROR 22023
+SELECT jsonb_build_object(t, 1) FROM t	ERROR 22023
+SELECT json_object_agg(id, t), jsonb_object_agg(id, t) FROM t	{ "1" : {"id":1,"name":"a b","j":{"x": 1}}, "2" : {"id":2,"name":null,"j":null}, "3" : {"id":3,"name":"","j":[]} }|{"1": {"j": {"x": 1}, "id": 1, "name": "a b"}, "2": {"j": null, "id": 2, "name": null}, "3": {"j": [], "id": 3, "name": ""}}
+SELECT to_jsonb(ARRAY[ROW(1, 2), ROW(3, 4)]), to_json(ARRAY[ROW(1, 2), ROW(3, 4)])	[{"f1": 1, "f2": 2}, {"f1": 3, "f2": 4}]|[{"f1":1,"f2":2},{"f1":3,"f2":4}]
+SELECT array_to_json('{1,2}'::int[]), array_to_json('{{1,2},{3,4}}'::int[]), array_to_json('{}'::int[])	[1,2]|[[1,2],[3,4]]|[]
+SELECT array_to_json('{1,2}'::int[], true), array_to_json('{{1,2},{3,4}}'::int[], true), array_to_json(ARRAY[ROW(1, 2), ROW(3, 4)], true)	[1,\n 2]|[[1,2],\n [3,4]]|[{"f1":1,"f2":2},\n {"f1":3,"f2":4}]
+SELECT array_to_json(1)	ERROR 42883
+SELECT row_to_json(ROW())	{}
+SELECT jsonb_each('{"a": 1, "b": 2}')	(a,1)\n(b,2)
+SELECT (jsonb_each('{"a": 1, "b": 2}')).*	a|1\nb|2
+SELECT (jsonb_each_text('{"a": 1, "b": null}')).value	1\n<NULL>
+SELECT id, jsonb_each(j) FROM t WHERE id = 1	1|(x,1)
+SELECT v FROM jsonb_array_elements('[1, 2]') v	1\n2
+SELECT e FROM jsonb_each('{"a": 1}') e	(a,1)
+SELECT g FROM generate_series(1, 2) g	1\n2
+SELECT g.* FROM generate_series(1, 2) g	1\n2
+SELECT o FROM generate_series(5, 6) WITH ORDINALITY o	5\n6
+SELECT o FROM generate_series(5, 6) WITH ORDINALITY o(a, b)	(5,1)\n(6,2)
+CREATE FUNCTION two(a int, OUT b int, OUT c text) LANGUAGE sql AS 'SELECT $1 + 1, ''x'' || $1'	
+SELECT two(1), (two(1)).*, (two(1)).c	(2,x1)|2|x1|x1
+SELECT * FROM two(1)	2|x1
+SELECT id, two(id) FROM t ORDER BY id	1|(2,x1)\n2|(3,x2)\n3|(4,x3)
+SELECT id, (two(id)).b FROM t ORDER BY id	1|2\n2|3\n3|4
+SELECT row_to_json(two(5))	{"b":6,"c":"x5"}
+CREATE FUNCTION many(n int) RETURNS TABLE (b int, c text) LANGUAGE sql AS 'SELECT g, ''x'' || g FROM generate_series(1, $1) g'	
+SELECT many(2)	(1,x1)\n(2,x2)
+SELECT (many(2)).*	1|x1\n2|x2
+SELECT id, many(id) FROM t WHERE id < 3 ORDER BY id	1|(1,x1)\n2|(1,x1)\n2|(2,x2)
+SELECT many(2), generate_series(1, 3)	(1,x1)|1\n(2,x2)|2\n<NULL>|3
+CREATE FUNCTION by_id(int) RETURNS t LANGUAGE sql AS 'SELECT t FROM t WHERE id = $1'	
+CREATE FUNCTION by_id2(int) RETURNS SETOF t LANGUAGE sql AS 'SELECT * FROM t WHERE id >= $1 ORDER BY id'	
+SELECT by_id(1), (by_id(1)).name, by_id(9), by_id(9) IS NULL	(1,"a b","{""x"": 1}")|a b|<NULL>|t
+SELECT * FROM by_id(1)	1|a b|{"x": 1}
+SELECT * FROM by_id(9)	<NULL>|<NULL>|<NULL>
+SELECT by_id2(2)	(2,,)\n(3,"",[])
+SELECT x FROM by_id2(2) x	(2,,)\n(3,"",[])
+SELECT * FROM ROWS FROM (generate_series(1, 2), generate_series(1, 3)) AS x(a, b)	1|1\n2|2\n<NULL>|3
+SELECT * FROM ROWS FROM (generate_series(1, 2), jsonb_each('{"a": 1}')) WITH ORDINALITY	1|a|1|1\n2|<NULL>|<NULL>|2
+SELECT x FROM ROWS FROM (generate_series(1, 2), generate_series(1, 3)) x	(1,1)\n(2,2)\n(,3)
+SELECT id, a, b, o FROM t, ROWS FROM (generate_series(1, t.id), unnest(ARRAY[t.name])) WITH ORDINALITY AS z(a, b, o) ORDER BY id, o	1|1|a b|1\n2|1|<NULL>|1\n2|2|<NULL>|2\n3|1||1\n3|2|<NULL>|2\n3|3|<NULL>|3
+SELECT * FROM ROWS FROM (generate_series(1, 2))	1\n2
+SELECT * FROM ROWS FROM (generate_series(1, 0), unnest('{}'::int[])) AS x(a, b)	
+SELECT * FROM ROWS FROM (upper('a'), many(2)) AS x(a, b, c)	A|1|x1\n<NULL>|2|x2
+SELECT a FROM ROWS FROM (generate_series(1, 2), generate_series(1, 2)) AS x(a, a)	ERROR 42702
+INSERT INTO u VALUES (30, 3) RETURNING u, old, new, old IS NULL	(30,3)|<NULL>|(30,3)|t
+UPDATE u SET tid = tid + 1 WHERE id = 30 RETURNING old, new, row_to_json(new), old = new	(30,3)|(30,4)|{"id":30,"tid":4}|f
+DELETE FROM u WHERE u = ROW(30, 4) RETURNING u.*, old, new	30|4|(30,4)|<NULL>
+INSERT INTO u VALUES ((ROW(30, 3)).*)	
+INSERT INTO u SELECT (ROW(40, 4)).*	
+SELECT * FROM u ORDER BY id	10|1\n20|2\n30|3\n40|4
+CREATE TABLE bad AS SELECT t FROM t	
+CREATE VIEW bad AS SELECT ROW(1, 2) AS r	ERROR 42P16
+CREATE TABLE bad (r record)	ERROR 42P16
+CREATE VIEW good AS SELECT id, row_to_json(t) AS r, (t).name AS n FROM t	
+SELECT * FROM good ORDER BY id	1|{"id":1,"name":"a b","j":{"x": 1}}|a b\n2|{"id":2,"name":null,"j":null}|<NULL>\n3|{"id":3,"name":"","j":[]}|
+ALTER TABLE t RENAME COLUMN name TO title	
+SELECT * FROM good ORDER BY id	1|{"id":1,"title":"a b","j":{"x": 1}}|a b\n2|{"id":2,"title":null,"j":null}|<NULL>\n3|{"id":3,"title":"","j":[]}|
+ALTER TABLE t RENAME TO t2	
+SELECT * FROM good ORDER BY id	1|{"id":1,"title":"a b","j":{"x": 1}}|a b\n2|{"id":2,"title":null,"j":null}|<NULL>\n3|{"id":3,"title":"","j":[]}|
+ALTER TABLE t2 RENAME COLUMN title TO name	
+ALTER TABLE t2 RENAME TO t	
+ALTER TABLE t DROP COLUMN name	ERROR 2BP01
+CREATE FUNCTION p1() RETURNS t LANGUAGE plpgsql AS 'BEGIN RETURN (1, ''q''::text, NULL::jsonb); END'	
+SELECT p1(), (p1()).id	(1,q,)|1
+SELECT * FROM p1()	1|q|<NULL>
+CREATE FUNCTION p2() RETURNS t LANGUAGE plpgsql AS 'BEGIN RETURN (1, 2); END'	
+SELECT p2()	ERROR 42804
+CREATE FUNCTION p3() RETURNS t LANGUAGE plpgsql AS 'BEGIN RETURN 5; END'	
+SELECT p3()	ERROR 42804
+CREATE FUNCTION p4() RETURNS t LANGUAGE plpgsql AS 'DECLARE n int = 5; BEGIN RETURN (n + 1); END'	
+SELECT p4()	ERROR 42804
+CREATE FUNCTION p5() RETURNS t LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'	
+SELECT p5(), p5() IS NULL	<NULL>|t
+SELECT * FROM p5()	<NULL>|<NULL>|<NULL>
+CREATE FUNCTION p6() RETURNS SETOF t LANGUAGE plpgsql AS 'DECLARE r t; q record; BEGIN RETURN NEXT (1, ''q''::text, NULL::jsonb); r := (5, ''z'', NULL); RETURN NEXT r; SELECT * INTO q FROM t WHERE id = 1; RETURN NEXT q; r := q; r.id := 77; RETURN NEXT r; RETURN NEXT (SELECT t FROM t WHERE id = 2); END'	
+SELECT * FROM p6()	1|q|<NULL>\n5|z|<NULL>\n1|a b|{"x": 1}\n77|a b|{"x": 1}\n2|<NULL>|<NULL>
+CREATE FUNCTION p7() RETURNS text LANGUAGE plpgsql AS 'DECLARE r record; s record := ROW(1, 2); BEGIN IF r IS NULL THEN r := ROW(1, ''x''); END IF; RETURN r::text || s::text || row_to_json(r)::text || r.f2; END'	
+SELECT p7()	ERROR XX000
+CREATE FUNCTION p8() RETURNS text LANGUAGE plpgsql AS 'DECLARE r t; BEGIN r.id := 3; RETURN r::text; END'	
+SELECT p8()	(3,,)
+CREATE FUNCTION p9() RETURNS text LANGUAGE plpgsql AS 'DECLARE r t; s t; BEGIN r := s; RETURN coalesce(r::text, ''null'') || (r IS NULL); END'	
+SELECT p9()	nulltrue
+CREATE FUNCTION p10() RETURNS text LANGUAGE plpgsql AS 'DECLARE r record; BEGIN r := 5; RETURN r::text; END'	
+SELECT p10()	ERROR 0A000
+CREATE FUNCTION p11() RETURNS text LANGUAGE plpgsql AS 'DECLARE r record; BEGIN r := ROW(1, 2); RETURN r.f3; END'	
+SELECT p11()	ERROR 42703
+CREATE FUNCTION p12(OUT a int, OUT r text) LANGUAGE plpgsql AS 'DECLARE x record; BEGIN SELECT t INTO x FROM t WHERE id = 1; a := 1; r := x::text; END'	
+SELECT p12()	(1,"(""(1,""""a b"""",""""{""""""""x"""""""": 1}"""")"")")
+CREATE TABLE log (n int GENERATED ALWAYS AS IDENTITY, what jsonb, r text)	
+CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF TG_OP = ''UPDATE'' AND NEW.* IS NOT DISTINCT FROM OLD.* THEN RETURN NULL; END IF; INSERT INTO log (what, r) VALUES (to_jsonb(NEW), OLD::text); RETURN COALESCE(NEW, OLD); END'	
+CREATE TRIGGER tr BEFORE INSERT OR UPDATE OR DELETE ON u FOR EACH ROW EXECUTE FUNCTION tg()	
+INSERT INTO u VALUES (50, 5)	
+UPDATE u SET tid = 6 WHERE id >= 40	
+UPDATE u SET tid = 6 WHERE id >= 40	
+DELETE FROM u WHERE id = 50	
+SELECT * FROM log ORDER BY n	1|{"id": 50, "tid": 5}|<NULL>\n2|{"id": 40, "tid": 6}|(40,4)\n3|{"id": 50, "tid": 6}|(50,5)\n4|<NULL>|(50,6)
+CREATE TABLE copy (id int, tid int)	
+CREATE FUNCTION tg2() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO copy VALUES (NEW.*); INSERT INTO copy SELECT OLD.*; RETURN ROW(NEW.id, 99); END'	
+CREATE TRIGGER tr2 BEFORE UPDATE ON u FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION tg2()	
+UPDATE u SET tid = 7 WHERE id = 40	
+SELECT * FROM copy	40|7\n40|6
+SELECT * FROM u ORDER BY id	10|1\n20|2\n30|3\n40|99

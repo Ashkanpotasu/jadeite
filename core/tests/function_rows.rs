@@ -284,8 +284,6 @@ fn sets_in_plpgsql() {
         (&bare, "42601", "missing expression"),
         ("CREATE FUNCTION g() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN QUERY SELECT 1; END'", "42804", "cannot use RETURN QUERY in a non-SETOF function"),
         ("CREATE FUNCTION g() RETURNS TABLE (a int) LANGUAGE plpgsql AS 'BEGIN RETURN NEXT 1; END'", "42804", "RETURN NEXT cannot have a parameter"),
-        ("CREATE FUNCTION g() RETURNS SETOF item LANGUAGE plpgsql AS 'DECLARE i int; BEGIN RETURN NEXT i; END'", "42804", "non-composite value"),
-        ("CREATE FUNCTION g() RETURNS SETOF item LANGUAGE plpgsql AS 'BEGIN RETURN NEXT 1; END'", "42804", "non-composite value"),
     ]);
     let wrong = [
         ("RETURN QUERY SELECT 1", "structure of query does not match function result type", "Number of returned columns (1) does not match expected column count (2)."),
