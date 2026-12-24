@@ -25,7 +25,7 @@ SELECT region, sum(amount) FROM sales GROUP BY ROLLUP (region) HAVING grouping(r
 SELECT region, sum(amount), rank() OVER (PARTITION BY grouping(region) ORDER BY sum(amount) DESC) FROM sales GROUP BY ROLLUP (region) ORDER BY 1, 2
 SELECT 'x', count(*) FROM sales GROUP BY ROLLUP (1) ORDER BY 1
 SELECT amount / 20, count(*) FROM sales GROUP BY ROLLUP (amount / 20) ORDER BY 1
-SELECT (SELECT max(s.id) FROM sales s WHERE s.region = x.region), count(*) FROM sales x GROUP BY ROLLUP (x.region) ORDER BY 1
+SELECT (SELECT max(s.id) FROM sales s WHERE s.region = x.region), count(*) FROM sales x GROUP BY ROLLUP (x.region) ORDER BY 1, 2
 SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amount), percentile_disc(0.5) WITHIN GROUP (ORDER BY amount), mode() WITHIN GROUP (ORDER BY amount) FROM sales
 SELECT percentile_cont(ARRAY[0, 0.25, NULL, 1]) WITHIN GROUP (ORDER BY price), percentile_disc(ARRAY[[0.1, 0.9], [0.5, 1]]) WITHIN GROUP (ORDER BY region DESC) FROM sales
 SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY at - timestamp '2026-01-01') FROM sales
@@ -74,7 +74,7 @@ SELECT region, product FROM sales GROUP BY (region, product) ORDER BY 1, 2
 SELECT region, count(*) FROM sales GROUP BY region, region, ROLLUP (region) ORDER BY 1, 2
 SELECT region, count(*) FROM sales GROUP BY DISTINCT ROLLUP (region), ROLLUP (region) ORDER BY 1, 2
 SELECT region, count(*) FROM sales GROUP BY ROLLUP (region), ROLLUP (region) ORDER BY 1, 2
-SELECT region AS r, count(*) FROM sales GROUP BY CUBE (r) ORDER BY 1
+SELECT region AS r, count(*) FROM sales GROUP BY CUBE (r) ORDER BY 1, 2
 SELECT region, grouping(1) FROM sales GROUP BY region
 SELECT sum(grouping(region)) FROM sales GROUP BY region
 SELECT region FROM sales WHERE grouping(region) = 0 GROUP BY region

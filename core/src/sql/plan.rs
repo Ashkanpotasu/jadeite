@@ -2,7 +2,6 @@
 //! drzewie (im wcześniej odpadnie wiersz, tym mniej pracy wyżej). Kolejność JOIN-ów
 //! wybiera dopiero `order`, przy wykonaniu.
 
-use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
 
@@ -71,7 +70,7 @@ fn grouping_sets(g: &Grouping, key_of: &[usize]) -> Result<Vec<Vec<usize>>> {
             }
             GroupItem::Cube(units) => {
                 if units.len() > 12 {
-                    return Err(sql_err("54001", "CUBE is limited to 12 elements"));
+                    return Err(sql_err("54011", "CUBE is limited to 12 elements"));
                 }
                 let chosen = |bits: usize| units.iter().enumerate().filter(move |(i, _)| bits & (1 << (units.len() - 1 - i)) != 0);
                 (0..1 << units.len()).rev().map(|bits| chosen(bits).flat_map(|(_, u)| u).copied().collect()).collect()
@@ -1155,15 +1154,8 @@ impl Context<'_> {
         let mut keys = Vec::new();
         let mut key_collations = Vec::new();
         let keys_b = Binder { srfs: Ok(&srfs), same_srf: true, ..where_b };
-        let mut listed = Cow::Borrowed(&s.group);
-        if s.grouping.as_ref().is_some_and(|g| g.all) {
-            let srfs = srfs.borrow();
-            let single = |e: &Bound| !e.has_aggregate() && !e.has_window() && (srfs.is_empty() || argument_kinds(&srfs, e).iter().all(|k| !k.0 && !k.1));
-            let number = |i: usize| OrderItem { expr: Expr::Number((i + 1).to_string()), desc: false, nulls_first: false, pos: 0 };
-            listed = Cow::Owned(items.iter().enumerate().filter(|(_, e)| single(e)).map(|(i, _)| number(i)).collect());
-        }
-        let mut key_of = Vec::with_capacity(listed.len());
-        for g in listed.iter() {
+        let mut key_of = Vec::with_capacity(s.group.len());
+        for g in &s.group {
             let (e, coll) = listed_expr(&keys_b, g, &items, &item_derivations, &columns, "GROUP BY")?;
             let inside = match srfs.borrow().is_empty() {
                 true => Vec::new(),
@@ -1183,8 +1175,8 @@ impl Context<'_> {
             }
         }
         let sets = match &s.grouping {
-            Some(g) if !g.all => grouping_sets(g, &key_of)?,
-            _ => Vec::new(),
+            Some(g) => grouping_sets(g, &key_of)?,
+            None => Vec::new(),
         };
         let mut aggregates = aggregates.take();
         let mut windows = windows.take();
@@ -1241,8 +1233,13 @@ impl Context<'_> {
                 sql_err("42803", format!("column \"{name}\" must appear in the GROUP BY clause or be used in an aggregate function"))
             };
             let mut later = Vec::new();
-            for e in items.iter_mut().chain(&mut having).chain(order.iter_mut().map(|o| &mut o.expr)).chain(windows.iter_mut().flat_map(Window::exprs)) {
-                e.over_groups(&keys).map_err(ungrouped)?;
+            // stała z GROUP BY (`SELECT 5 ... GROUP BY ROLLUP (1)`) jest kluczem tylko jako cała kolumna wyniku; wewnątrz wyrażenia zostaje sobą, jak w PostgreSQL
+            let whole = items.iter_mut().chain(order.iter_mut().map(|o| &mut o.expr)).map(|e| (e, true));
+            for (e, whole) in whole.chain(having.iter_mut().chain(windows.iter_mut().flat_map(Window::exprs)).map(|e| (e, false))) {
+                match keys.iter().position(|k| whole && k == e) {
+                    Some(i) => *e = Bound::Column(i),
+                    None => e.over_groups(&keys).map_err(ungrouped)?,
+                }
                 if expand.is_some() {
                     later.append(&mut expand::used([&*e]));
                 }

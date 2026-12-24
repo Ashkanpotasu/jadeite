@@ -4155,22 +4155,18 @@ impl<'a> Parser<'a> {
         Ok(Select { distinct, distinct_on, items, from, filter, group, grouping, having, windows, ..Select::default() })
     }
 
-    /// Lista za GROUP (0.11.0: także `ROLLUP`, `CUBE`, `GROUPING SETS`, `DISTINCT` i samo `ALL`).
+    /// Lista za GROUP (0.11.0: także `ROLLUP`, `CUBE`, `GROUPING SETS`, `DISTINCT` i `ALL` przed listą).
     #[inline(never)]
     fn group_by(&mut self) -> Result<(Vec<OrderItem>, Option<Box<Grouping>>)> {
         self.expect_kw("by")?;
         let mut group = Vec::new();
         let distinct = self.eat_kw("distinct");
-        if !distinct && self.eat_kw("all") {
-            let ends = matches!(self.peek(), Tok::Eof | Tok::Op(")" | ";"));
-            let next = ["having", "window", "order", "limit", "offset", "fetch", "for", "union", "intersect", "except", "returning", "on"];
-            if ends || next.iter().any(|kw| self.is_kw(kw)) {
-                return Ok((group, Some(Box::new(Grouping { all: true, ..Grouping::default() }))));
-            }
+        if !distinct {
+            self.eat_kw("all");
         }
         let items = self.comma_list(|p| p.group_item(&mut group))?;
         let plain = items.iter().all(|i| matches!(i, GroupItem::One(_))) && !group.is_empty();
-        Ok((group, (!plain).then(|| Box::new(Grouping { distinct, all: false, items }))))
+        Ok((group, (!plain).then(|| Box::new(Grouping { distinct, items }))))
     }
 
     fn group_item(&mut self, group: &mut Vec<OrderItem>) -> Result<GroupItem> {

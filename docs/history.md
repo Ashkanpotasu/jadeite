@@ -1462,9 +1462,10 @@ po 5 razy, różnice w granicach szumu).
 
 - **`ROLLUP`, `CUBE`, `GROUPING SETS`.** Parser zapisuje wszystkie wyrażenia w zwykłej liście `Select::group`, a układ zestawów osobno (`Grouping`), więc kod przeglądający zapytania (typy, sortowania, zależności) nie wymagał zmian. Planer rozwija układ do listy zestawów (`grouping_sets`, najwyżej 4096, `CUBE` do 12 elementów,
   jak w PostgreSQL), a `Query::group_by_sets` liczy wszystkie w jednym przejściu po wierszach. Klucz spoza zestawu jest NULL-em. Jeden zestaw idzie starą drogą, więc zwykłe grupowanie nie zwolniło.
-- **`GROUPING(...)`** jest kolumną obok agregatów, bo jej wartość zależy tylko od zestawu. `GROUP BY ALL` (nowość PostgreSQL 19) grupuje po wszystkich kolumnach wyniku bez agregatów i okien.
+- **`GROUPING(...)`** jest kolumną obok agregatów, bo jej wartość zależy tylko od zestawu. Samego `GROUP BY ALL` (bez listy) PostgreSQL 19 nie ma: było u nas przez pomyłkę, sonda w CI to wykryła i forma została usunięta.
 - **Kolumny zależne od klucza głównego** wolno pominąć w GROUP BY tylko, gdy klucz jest w każdym zestawie.
 - **`WITHIN GROUP` (`orderedset.rs`).** Argument w nawiasie (np. `0.5`) jest liczony raz na grupę, na wierszu z kluczami, tak jak HAVING. Dlatego może użyć kolumny z GROUP BY i przy zestawach widzi NULL. Nazwy `mode`, `percentile_cont` i `percentile_disc` nie są zajęte: własna funkcja `mode(int)` sprzed 0.11.0 działa dalej.
+- **Stała jako klucz** (`SELECT 5, count(*) + 5 ... GROUP BY ROLLUP (1)`): NULL-em w podsumowaniu jest tylko cała kolumna, a `5` wewnątrz wyrażenia zostaje sobą (wykryte w CI).
 - **`WITH TIES`**: po ostatnim wierszu z limitu zapytanie czyta dalej, dopóki wartości z ORDER BY są takie same. Sortowanie nie może wtedy obciąć wierszy do LIMIT-u.
 - **`EXCLUDE`**: ramka ma dziurę w środku, więc agregat jest liczony dla każdego wiersza od nowa, jak w PostgreSQL (duża partycja z ramką na całość = koszt kwadratowy).
 - **Okna oparte na innych** są składane przed wiązaniem (`window::inherited`), a reszta kodu widzi zwykłe okno.

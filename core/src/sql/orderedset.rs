@@ -68,6 +68,12 @@ impl Binder<'_> {
     pub fn ordered_set(&self, schema: Option<&Name>, name: &str, args: &[Expr], spec: &AggSpec) -> Result<Typed> {
         let known = schema.is_none() && (hypothetical(name).is_some() || matches!(name, "percentile_cont" | "percentile_disc" | "mode"));
         if !known {
+            // jak w PostgreSQL: wariant jest szukany z wszystkimi argumentami, także tymi z ORDER BY
+            let all: Vec<Expr> = args.iter().cloned().chain(spec.order.iter().map(|o| o.expr.clone())).collect();
+            let plain = Expr::Call { schema: schema.cloned(), name: name.to_string(), args: all, star: false, distinct: false, variadic: false, agg: None, pos: 0 };
+            if let Some(e) = self.bind(&plain).err().filter(|e| e.sqlstate() == "42883") {
+                return Err(e);
+            }
             let msg = match schema.is_none() && expr::is_aggregate(name) {
                 true => format!("{name} is not an ordered-set aggregate, so it cannot have WITHIN GROUP"),
                 false => format!("WITHIN GROUP specified, but {name} is not an aggregate function"),

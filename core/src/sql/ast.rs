@@ -996,8 +996,6 @@ impl Select {
 pub struct Grouping {
     /// `GROUP BY DISTINCT`: bez powtórzonych zestawów.
     pub distinct: bool,
-    /// Samo `GROUP BY ALL`: wszystkie kolumny wyniku bez agregatów i okien.
-    pub all: bool,
     pub items: Vec<GroupItem>,
 }
 

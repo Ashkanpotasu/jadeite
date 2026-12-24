@@ -1,0 +1,126 @@
+CREATE TABLE sales (id int PRIMARY KEY, region text, product text, amount int, price numeric, at timestamp)	
+INSERT INTO sales VALUES (1, 'N', 'a', 10, 1.5, '2026-01-01'), (2, 'N', 'b', 20, 2.5, '2026-01-02'), (3, 'S', 'a', 30, 3.5, '2026-01-03'), (4, 'S', 'a', 40, NULL, NULL), (5, NULL, 'b', 50, 5.0, '2026-02-01'), (6, 'S', 'c', 40, 6.0, '2026-02-02')	
+SELECT region, product, sum(amount), grouping(region, product) FROM sales GROUP BY ROLLUP (region, product) ORDER BY 4, 1, 2	N|a|10|0\nN|b|20|0\nS|a|70|0\nS|c|40|0\n<NULL>|b|50|0\nN|<NULL>|30|1\nS|<NULL>|110|1\n<NULL>|<NULL>|50|1\n<NULL>|<NULL>|190|3
+SELECT region, product, count(*), grouping(region), grouping(product) FROM sales GROUP BY CUBE (region, product) ORDER BY 4, 5, 1, 2	N|a|1|0|0\nN|b|1|0|0\nS|a|2|0|0\nS|c|1|0|0\n<NULL>|b|1|0|0\nN|<NULL>|2|0|1\nS|<NULL>|3|0|1\n<NULL>|<NULL>|1|0|1\n<NULL>|a|3|1|0\n<NULL>|b|2|1|0\n<NULL>|c|1|1|0\n<NULL>|<NULL>|6|1|1
+SELECT region, product, sum(amount) FROM sales GROUP BY GROUPING SETS ((region), (product), ()) ORDER BY 1, 2, 3	N|<NULL>|30\nS|<NULL>|110\n<NULL>|a|80\n<NULL>|b|70\n<NULL>|c|40\n<NULL>|<NULL>|50\n<NULL>|<NULL>|190
+SELECT region, product, sum(amount) FROM sales GROUP BY region, ROLLUP (product) ORDER BY 1, 2, 3	N|a|10\nN|b|20\nN|<NULL>|30\nS|a|70\nS|c|40\nS|<NULL>|110\n<NULL>|b|50\n<NULL>|<NULL>|50
+SELECT region, product, sum(amount) FROM sales GROUP BY GROUPING SETS (ROLLUP (region, product), CUBE (region)) ORDER BY 1, 2, 3	N|a|10\nN|b|20\nN|<NULL>|30\nN|<NULL>|30\nS|a|70\nS|c|40\nS|<NULL>|110\nS|<NULL>|110\n<NULL>|b|50\n<NULL>|<NULL>|50\n<NULL>|<NULL>|50\n<NULL>|<NULL>|190\n<NULL>|<NULL>|190
+SELECT region, product, sum(amount) FROM sales GROUP BY DISTINCT GROUPING SETS (ROLLUP (region, product), CUBE (region)) ORDER BY 1, 2, 3	N|a|10\nN|b|20\nN|<NULL>|30\nS|a|70\nS|c|40\nS|<NULL>|110\n<NULL>|b|50\n<NULL>|<NULL>|50\n<NULL>|<NULL>|190
+SELECT region, sum(amount) FROM sales GROUP BY ALL ORDER BY 1	ERROR 42601
+SELECT upper(region), product, sum(amount) + 1 FROM sales GROUP BY ALL ORDER BY 1, 2	ERROR 42601
+SELECT count(*) FROM sales GROUP BY ALL	ERROR 42601
+SELECT region FROM sales GROUP BY ALL region ORDER BY 1	N\nS\n<NULL>
+SELECT count(*) FROM sales WHERE false GROUP BY ROLLUP (region)	0
+SELECT count(*) FROM sales WHERE false GROUP BY GROUPING SETS ((), (), (region))	0\n0
+SELECT 1 FROM sales GROUP BY ()	1
+SELECT region FROM sales GROUP BY ()	ERROR 42803
+SELECT grouping(amount) FROM sales GROUP BY region	ERROR 42803
+SELECT grouping(region) FROM sales	ERROR 42803
+SELECT region, id FROM sales GROUP BY ROLLUP (id)	ERROR 42803
+SELECT region, id FROM sales GROUP BY id, ROLLUP (product) ORDER BY 2, 1 LIMIT 3	N|1\nN|1\nN|2
+SELECT region, sum(amount) FROM sales GROUP BY ROLLUP (region) HAVING grouping(region) = 1	<NULL>|190
+SELECT region, sum(amount), rank() OVER (PARTITION BY grouping(region) ORDER BY sum(amount) DESC) FROM sales GROUP BY ROLLUP (region) ORDER BY 1, 2	N|30|3\nS|110|1\n<NULL>|50|2\n<NULL>|190|1
+SELECT 'x', count(*) FROM sales GROUP BY ROLLUP (1) ORDER BY 1	x|6\n<NULL>|6
+SELECT amount / 20, count(*) FROM sales GROUP BY ROLLUP (amount / 20) ORDER BY 1	0|1\n1|2\n2|3\n<NULL>|6
+SELECT (SELECT max(s.id) FROM sales s WHERE s.region = x.region), count(*) FROM sales x GROUP BY ROLLUP (x.region) ORDER BY 1, 2	2|2\n6|3\n<NULL>|1\n<NULL>|6
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amount), percentile_disc(0.5) WITHIN GROUP (ORDER BY amount), mode() WITHIN GROUP (ORDER BY amount) FROM sales	35|30|40
+SELECT percentile_cont(ARRAY[0, 0.25, NULL, 1]) WITHIN GROUP (ORDER BY price), percentile_disc(ARRAY[[0.1, 0.9], [0.5, 1]]) WITHIN GROUP (ORDER BY region DESC) FROM sales	{1.5,2.5,NULL,6}|{{S,N},{S,N}}
+SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY at - timestamp '2026-01-01') FROM sales	1 day 04:48:00
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY region) FROM sales	ERROR 42883
+SELECT percentile_cont(1.5) WITHIN GROUP (ORDER BY amount) FROM sales	ERROR 22003
+SELECT percentile_cont(1.5) WITHIN GROUP (ORDER BY amount) FROM sales WHERE false	ERROR 22003
+SELECT rank(30) WITHIN GROUP (ORDER BY amount), dense_rank(45) WITHIN GROUP (ORDER BY amount), percent_rank(40) WITHIN GROUP (ORDER BY amount), cume_dist(40) WITHIN GROUP (ORDER BY amount) FROM sales	3|5|0.5|0.8571428571428571
+SELECT rank('N', 15) WITHIN GROUP (ORDER BY region NULLS FIRST, amount DESC) FROM sales	3
+SELECT rank(1, 2) WITHIN GROUP (ORDER BY amount) FROM sales	ERROR 42883
+SELECT rank('x') WITHIN GROUP (ORDER BY amount) FROM sales	ERROR 22P02
+SELECT rank(1) FROM sales	ERROR 42809
+SELECT rank(1) OVER () FROM sales	ERROR 42809
+SELECT mode(1) FROM sales	ERROR 42809
+SELECT percentile_cont(0.5) FROM sales	ERROR 42883
+SELECT percentile_cont(0.5, 1) FROM sales	ERROR 42809
+SELECT sum(amount) WITHIN GROUP (ORDER BY amount) FROM sales	ERROR 42883
+SELECT lower('a') WITHIN GROUP (ORDER BY amount) FROM sales	ERROR 42883
+SELECT mode() WITHIN GROUP (ORDER BY amount) OVER () FROM sales	ERROR 0A000
+SELECT region, percentile_disc(0.5) WITHIN GROUP (ORDER BY amount) FILTER (WHERE amount > 10) FROM sales GROUP BY region ORDER BY 1	N|20\nS|40\n<NULL>|50
+SELECT product, percentile_disc(length(product) / 2.0) WITHIN GROUP (ORDER BY amount) FROM sales GROUP BY product ORDER BY 1	a|30\nb|20\nc|40
+SELECT percentile_disc(amount / 100.0) WITHIN GROUP (ORDER BY amount) FROM sales	ERROR 42803
+SELECT percentile_disc(max(amount)) WITHIN GROUP (ORDER BY amount) FROM sales	ERROR 42803
+SELECT rank(id) WITHIN GROUP (ORDER BY amount) FROM sales GROUP BY ROLLUP (id) ORDER BY 1	1\n1\n1\n1\n1\n1\n7
+SELECT amount FROM sales ORDER BY amount DESC FETCH FIRST 2 ROWS WITH TIES	50\n40\n40
+SELECT amount FROM sales ORDER BY amount DESC FETCH FIRST 1 ROW WITH TIES	50
+SELECT id, amount FROM sales ORDER BY amount DESC OFFSET 1 FETCH NEXT ROW WITH TIES	4|40\n6|40
+SELECT amount FROM sales ORDER BY amount FETCH FIRST 0 ROWS WITH TIES	
+SELECT amount FROM sales FETCH FIRST 2 ROWS WITH TIES	ERROR 42601
+SELECT DISTINCT amount FROM sales ORDER BY amount DESC FETCH FIRST 2 ROWS WITH TIES	50\n40
+SELECT region FROM sales UNION ALL SELECT product FROM sales ORDER BY 1 FETCH FIRST 1 ROW WITH TIES	N\nN
+SELECT id FROM sales ORDER BY amount FETCH FIRST (NULL) ROWS WITH TIES	ERROR 2201W
+SELECT id, generate_series(1, 2) FROM sales ORDER BY amount DESC, 2 FETCH FIRST 3 ROWS WITH TIES	5|1\n5|2\n4|1\n6|1
+SELECT id FROM sales ORDER BY amount FETCH FIRST 1 ROW WITH TIES FOR UPDATE SKIP LOCKED	ERROR 42601
+SELECT id, sum(amount) OVER (ORDER BY amount ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM sales ORDER BY 1	1|180\n2|170\n3|160\n4|150\n5|140\n6|150
+SELECT id, array_agg(id) OVER (ORDER BY amount RANGE UNBOUNDED PRECEDING EXCLUDE GROUP), array_agg(id) OVER (ORDER BY amount RANGE UNBOUNDED PRECEDING EXCLUDE TIES), array_agg(id) OVER (ORDER BY amount RANGE UNBOUNDED PRECEDING EXCLUDE NO OTHERS) FROM sales ORDER BY 1	1|<NULL>|{1}|{1}\n2|{1}|{1,2}|{1,2}\n3|{1,2}|{1,2,3}|{1,2,3}\n4|{1,2,3}|{1,2,3,4}|{1,2,3,4,6}\n5|{1,2,3,4,6}|{1,2,3,4,6,5}|{1,2,3,4,6,5}\n6|{1,2,3}|{1,2,3,6}|{1,2,3,4,6}
+SELECT id, first_value(id) OVER w, last_value(id) OVER w, nth_value(id, 2) OVER w, count(*) OVER w FROM sales WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) ORDER BY 1	1|2|2|<NULL>|1\n2|1|3|3|2\n3|2|4|4|2\n4|3|5|5|2\n5|4|6|6|2\n6|5|5|<NULL>|1
+SELECT id, sum(amount) OVER (w ORDER BY id), sum(amount) OVER (w), rank() OVER (w2 ROWS 1 PRECEDING) FROM sales WINDOW w AS (PARTITION BY product), w2 AS (w ORDER BY amount) ORDER BY 1	1|10|80|1\n2|20|70|1\n3|40|80|2\n4|80|80|3\n5|70|70|2\n6|40|40|1
+SELECT sum(amount) OVER (w PARTITION BY id) FROM sales WINDOW w AS ()	ERROR 42P20
+SELECT sum(amount) OVER (w ORDER BY id) FROM sales WINDOW w AS (ORDER BY id)	ERROR 42P20
+SELECT sum(amount) OVER (w) FROM sales WINDOW w AS (ROWS 1 PRECEDING)	ERROR 42P20
+SELECT sum(amount) OVER (w2) FROM sales WINDOW w AS (w2), w2 AS ()	ERROR 42704
+SELECT 5, count(*) + 5 FROM sales GROUP BY ROLLUP (1) ORDER BY 1	5|11\n<NULL>|11
+SELECT amount + 1, amount, count(*) FROM sales GROUP BY ROLLUP (amount, amount + 1) ORDER BY 1, 2, 3	11|10|1\n21|20|1\n31|30|1\n41|40|2\n51|50|1\n<NULL>|10|1\n<NULL>|20|1\n<NULL>|30|1\n<NULL>|40|2\n<NULL>|50|1\n<NULL>|<NULL>|6
+SELECT region, product FROM sales GROUP BY ROLLUP ((region, product)) ORDER BY 1, 2	N|a\nN|b\nS|a\nS|c\n<NULL>|b\n<NULL>|<NULL>
+SELECT region, product FROM sales GROUP BY (region, product) ORDER BY 1, 2	N|a\nN|b\nS|a\nS|c\n<NULL>|b
+SELECT region, count(*) FROM sales GROUP BY region, region, ROLLUP (region) ORDER BY 1, 2	N|2\nN|2\nS|3\nS|3\n<NULL>|1\n<NULL>|1
+SELECT region, count(*) FROM sales GROUP BY DISTINCT ROLLUP (region), ROLLUP (region) ORDER BY 1, 2	N|2\nS|3\n<NULL>|1\n<NULL>|6
+SELECT region, count(*) FROM sales GROUP BY ROLLUP (region), ROLLUP (region) ORDER BY 1, 2	N|2\nN|2\nN|2\nS|3\nS|3\nS|3\n<NULL>|1\n<NULL>|1\n<NULL>|1\n<NULL>|6
+SELECT region AS r, count(*) FROM sales GROUP BY CUBE (r) ORDER BY 1, 2	N|2\nS|3\n<NULL>|1\n<NULL>|6
+SELECT region, grouping(1) FROM sales GROUP BY region	ERROR 42803
+SELECT sum(grouping(region)) FROM sales GROUP BY region	ERROR 42803
+SELECT region FROM sales WHERE grouping(region) = 0 GROUP BY region	ERROR 42803
+SELECT DISTINCT grouping(region, product) FROM sales GROUP BY CUBE (region, product) ORDER BY 1	0\n1\n2\n3
+SELECT region, grouping(region) FROM sales GROUP BY region ORDER BY grouping(region), region	N|0\nS|0\n<NULL>|0
+SELECT id, region, amount FROM sales GROUP BY GROUPING SETS ((id, product), (id)) ORDER BY 1, 2, 3 LIMIT 4	1|N|10\n1|N|10\n2|N|20\n2|N|20
+SELECT id, region FROM sales GROUP BY GROUPING SETS ((id), ())	ERROR 42803
+SELECT row_number() OVER (ORDER BY region), region FROM sales GROUP BY ALL ORDER BY 1	ERROR 42601
+SELECT generate_series(1, 2) AS g, count(*) FROM sales GROUP BY ALL ORDER BY 1	ERROR 42601
+SELECT * FROM (SELECT region, product FROM sales) x GROUP BY ALL ORDER BY 1, 2	ERROR 42601
+SELECT generate_series(1, 2) AS g, region, count(*) FROM sales GROUP BY ROLLUP (g, region) ORDER BY 1, 2, 3	1|N|2\n1|S|3\n1|<NULL>|1\n1|<NULL>|6\n2|N|2\n2|S|3\n2|<NULL>|1\n2|<NULL>|6\n<NULL>|<NULL>|12
+SELECT s.region, sum(s.amount) FROM sales s JOIN sales t ON s.id = t.id GROUP BY ROLLUP (s.region) HAVING sum(s.amount) > 40 ORDER BY 1, 2	S|110\n<NULL>|50\n<NULL>|190
+SELECT count(*) FROM sales GROUP BY CUBE (id, region, product, amount, price, at, id + 1, id + 2, id + 3, id + 4, id + 5, id + 6, id + 7)	ERROR 54011
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY price), percentile_cont(0.33) WITHIN GROUP (ORDER BY amount::float8 / 3) FROM sales	3.5|8.833333333333334
+SELECT percentile_cont(ARRAY[0.2, 2]) WITHIN GROUP (ORDER BY amount) FROM sales	ERROR 22003
+SELECT percentile_cont(ARRAY[0.2, 2]) WITHIN GROUP (ORDER BY amount) FROM sales WHERE false	<NULL>
+SELECT percentile_cont(ARRAY[]::float8[]) WITHIN GROUP (ORDER BY amount), percentile_disc(ARRAY[]::float8[]) WITHIN GROUP (ORDER BY region) FROM sales	{}|{}
+SELECT percentile_cont(ARRAY[0.1, 0.5]) WITHIN GROUP (ORDER BY at - timestamp '2026-01-01') FROM sales	{09:36:00,"2 days"}
+SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY at), percentile_disc(NULL::float8) WITHIN GROUP (ORDER BY at) FROM sales	2026-01-03 00:00:00|<NULL>
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY at) FROM sales	ERROR 42883
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amount, id) FROM sales	ERROR 42883
+SELECT percentile_cont(1) WITHIN GROUP (ORDER BY amount DESC), percentile_cont(0.1) WITHIN GROUP (ORDER BY amount DESC) FROM sales	10|45
+SELECT pg_typeof(percentile_cont(0.5) WITHIN GROUP (ORDER BY amount)), pg_typeof(percentile_disc(0.5) WITHIN GROUP (ORDER BY region::varchar(3))), pg_typeof(mode() WITHIN GROUP (ORDER BY price)), pg_typeof(rank(1) WITHIN GROUP (ORDER BY id)), pg_typeof(grouping(product)) FROM sales GROUP BY ROLLUP (product) LIMIT 1	double precision|character varying|numeric|bigint|integer
+SELECT mode() WITHIN GROUP (ORDER BY region), mode() WITHIN GROUP (ORDER BY product DESC), mode() WITHIN GROUP (ORDER BY id) FROM sales	S|a|1
+SELECT mode() WITHIN GROUP (ORDER BY amount), rank(1) WITHIN GROUP (ORDER BY amount), percent_rank(1) WITHIN GROUP (ORDER BY amount), cume_dist(1) WITHIN GROUP (ORDER BY amount) FROM sales WHERE false	<NULL>|1|0|1
+SELECT rank(NULL::int) WITHIN GROUP (ORDER BY price), rank(NULL::int) WITHIN GROUP (ORDER BY price NULLS FIRST), rank(3) WITHIN GROUP (ORDER BY price DESC) FROM sales	6|1|5
+SELECT dense_rank('S', 35) WITHIN GROUP (ORDER BY region, amount), rank(35.5) WITHIN GROUP (ORDER BY amount) FROM sales	4|4
+SELECT rank(35.5::float8) WITHIN GROUP (ORDER BY price) FROM sales	6
+SELECT rank(true) WITHIN GROUP (ORDER BY amount) FROM sales	ERROR 42804
+SELECT rank() WITHIN GROUP (ORDER BY amount) FROM sales	ERROR 42883
+SELECT mode(1) WITHIN GROUP (ORDER BY amount) FROM sales	ERROR 42883
+SELECT percentile_cont(DISTINCT 0.5) WITHIN GROUP (ORDER BY amount) FROM sales	ERROR 42601
+SELECT percentile_cont(0.5 ORDER BY amount) WITHIN GROUP (ORDER BY amount) FROM sales	ERROR 42601
+SELECT count(*) WITHIN GROUP (ORDER BY amount) FROM sales	ERROR 42809
+SELECT amount FROM sales WHERE mode() WITHIN GROUP (ORDER BY amount) = 40	ERROR 42803
+SELECT id FROM sales ORDER BY product FETCH FIRST ROW WITH TIES	1\n3\n4
+SELECT region FROM sales ORDER BY region DESC NULLS LAST FETCH FIRST 2 ROWS WITH TIES	S\nS\nS
+SELECT product, count(*) FROM sales GROUP BY product ORDER BY count(*) FETCH FIRST 1 ROW WITH TIES	c|1
+SELECT count(*) FROM (SELECT id FROM sales ORDER BY amount OFFSET 3 ROWS FETCH FIRST 1 ROW WITH TIES) x	2
+SELECT id, count(*) OVER (EXCLUDE CURRENT ROW) FROM sales	ERROR 42601
+SELECT id, count(*) OVER (ROWS UNBOUNDED PRECEDING EXCLUDE GROUP), count(*) OVER (ROWS UNBOUNDED PRECEDING EXCLUDE TIES) FROM sales ORDER BY id	1|0|1\n2|0|1\n3|0|1\n4|0|1\n5|0|1\n6|0|1
+SELECT id, sum(id) OVER (ORDER BY amount GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES), max(id) OVER (ORDER BY amount RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING EXCLUDE GROUP) FROM sales ORDER BY id	1|3|2\n2|6|3\n3|15|6\n4|12|5\n5|15|6\n6|14|5
+SELECT id, count(*) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING EXCLUDE CURRENT ROW), count(*) OVER (ORDER BY amount ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING EXCLUDE TIES) FROM sales ORDER BY id	1|0|2\n2|1|2\n3|2|2\n4|2|1\n5|2|0\n6|2|1
+SELECT id, rank() OVER (w), first_value(id) OVER (w ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM sales WINDOW w AS (PARTITION BY product ORDER BY id) ORDER BY id	1|1|1\n2|1|2\n3|2|3\n4|3|4\n5|2|5\n6|1|6
+SELECT id, sum(id) OVER c FROM sales WINDOW a AS (PARTITION BY product), b AS (a ORDER BY id), c AS (b ROWS 1 PRECEDING) ORDER BY id	1|1\n2|2\n3|4\n4|7\n5|7\n6|6
+SELECT sum(id) OVER (a) FROM sales WINDOW a AS (PARTITION BY product), a AS ()	ERROR 42P20
+SELECT sum(id) OVER (x) FROM sales	ERROR 42704
+SELECT id, sum(id) OVER w FROM sales WINDOW w AS (ROWS 1 PRECEDING) ORDER BY id	1|1\n2|3\n3|5\n4|7\n5|9\n6|11
+CREATE VIEW rolled AS SELECT region, sum(amount) AS total, grouping(region) AS g FROM sales GROUP BY ROLLUP (region)	
+ALTER TABLE sales RENAME COLUMN region TO area	
+SELECT * FROM rolled ORDER BY g, region	N|30|0\nS|110|0\n<NULL>|50|0\n<NULL>|190|1
+DELETE FROM rolled	ERROR 55000

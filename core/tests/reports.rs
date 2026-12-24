@@ -262,7 +262,7 @@ fn reports_live_in_views() {
     exec(&db, "CREATE TABLE s (id int PRIMARY KEY, region text, product text, amount int)");
     exec(&db, "INSERT INTO s VALUES (1, 'N', 'a', 10), (2, 'N', 'b', 20), (3, 'S', 'a', 30), (4, 'S', 'a', 30)");
     exec(&db, "CREATE VIEW v AS SELECT region, sum(amount) AS total, grouping(region) AS g FROM s GROUP BY ROLLUP (region, (product, region))");
-    exec(&db, "CREATE VIEW m AS SELECT region, percentile_cont(0.5) WITHIN GROUP (ORDER BY amount) AS med FROM s GROUP BY ALL");
+    exec(&db, "CREATE VIEW m AS SELECT region, percentile_cont(0.5) WITHIN GROUP (ORDER BY amount) AS med FROM s GROUP BY ALL region");
     exec(&db, "CREATE VIEW f AS SELECT id, amount FROM s ORDER BY amount DESC FETCH FIRST 1 ROW WITH TIES");
     exec(&db, "CREATE VIEW o AS SELECT id, sum(amount) OVER (w ORDER BY id ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW) AS before FROM s WINDOW w AS (PARTITION BY region)");
     exec(&db, "CREATE MATERIALIZED VIEW c AS SELECT region, count(*) FROM s GROUP BY CUBE (region)");
@@ -314,7 +314,7 @@ fn limits() {
     let db = Db::memory().unwrap();
     exec(&db, "CREATE TABLE t (a int, b int)");
     let list = |n: usize| (0..n).map(|i| format!("a + {i}")).collect::<Vec<_>>().join(", ");
-    assert_eq!(code(&db, &format!("SELECT 1 FROM t GROUP BY CUBE ({})", list(13))), "54001");
+    assert_eq!(code(&db, &format!("SELECT 1 FROM t GROUP BY CUBE ({})", list(13))), "54011");
     assert_eq!(code(&db, &format!("SELECT 1 FROM t GROUP BY CUBE ({}), CUBE (a)", list(12))), "54001");
     assert_eq!(rows(&db, &format!("SELECT count(*) FROM (SELECT 1 FROM t GROUP BY CUBE ({})) x", list(12))), ["1"]);
     let nested = format!("{}a{}", "GROUPING SETS (".repeat(200), ")".repeat(200));

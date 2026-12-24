@@ -169,7 +169,7 @@ Pierwszy krok podbija wersje w repozytorium na `0.10.0-SNAPSHOT` (pom-y) i `0.10
 
 1. ✅ **23a** Szybkość: `UPDATE ... FROM` i `DELETE ... USING` łączą się po wartości, zapamiętany plan `INSERT` z `DEFAULT`, `IDENTITY` i `RETURNING` (23 grudnia 2026).
 2. ✅ **23b** Ok. 90 brakujących funkcji (liczby, tekst, `bytea`, daty, agregaty `bit_*`, `any_value`, `corr`, `regr_*`), `OVERLAPS`, `IS NORMALIZED`, blokady doradcze; LTO dla bibliotek w CI (23 grudnia 2026).
-3. ✅ **23c** Raporty: `GROUPING SETS`/`ROLLUP`/`CUBE`, `GROUP BY ALL`, `WITHIN GROUP` (`percentile_cont`...), `FETCH ... WITH TIES`, `EXCLUDE` i dziedziczenie okien (24 grudnia 2026).
+3. ✅ **23c** Raporty: `GROUPING SETS`/`ROLLUP`/`CUBE`, `WITHIN GROUP` (`percentile_cont`...), `FETCH ... WITH TIES`, `EXCLUDE` i dziedziczenie okien (24 grudnia 2026).
 4. **23d** Zmiany danych i tabele: `RETURNING old.*/new.*`, `UPDATE ... SET (a, b) = (SELECT ...)`, `CREATE TABLE (LIKE ...)`, `NULLS NOT DISTINCT` (zmiana formatu), `BETWEEN SYMMETRIC`, `TABLE nazwa`, `0x1F`.
 5. **23e** Wiersz jako wartość (rekord) w zapytaniach i funkcjach, na razie bez zapisu w kolumnach: `SELECT (a, b)`, `row_to_json`, `RETURN (1, 2)`, funkcje z kilkoma kolumnami w liście SELECT, `ROWS FROM`.
 6. **23f** JSON ze standardu SQL: `IS JSON`, `json_value`, `json_query`, `json_exists`, `json_table`.
@@ -1082,7 +1082,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **`DISTINCT ON` (22g, `plan::distinct_on`)**: klucze są początkiem `SelectPlan::order`, a z każdej grupy zostaje pierwszy wiersz (`Query::first_of_group`). `distinct` jest wtedy też prawdą, więc nowy kod dla zwykłego DISTINCT musi sprawdzić `distinct_on == 0`.
 - **`CREATE TABLE AS` (22g, `exec::create_table_as`)**: wiersze są liczone w całości, zanim tabela powstanie; po zapytaniu nazwa jest sprawdzana drugi raz, bo funkcja mogła utworzyć taką tabelę.
 - **`currval` (22g, `seqmem.rs`)**: pamięć należy do sesji i nie cofa się po rollbacku; wątek widzi ją przez `seqmem::enter`, tak jak strefę. Wynik czytany po porcjach przełącza ją w `Rows::next`.
-- **Zestawy grupowania (0.11.0, 23c, `GroupPlan::sets`, `run::group_by_sets`)**: osobna droga obok `Query::group`, tylko gdy zestawów jest co najmniej dwa; **zmianę w grupowaniu wprowadź w obu** (wspólny koniec: `finish_row`). „Czy zapytanie ma GROUP BY” pytaj przez `Select::is_grouped`, bo `GROUP BY ()` i `GROUP BY ALL` mają
+- **Zestawy grupowania (0.11.0, 23c, `GroupPlan::sets`, `run::group_by_sets`)**: osobna droga obok `Query::group`, tylko gdy zestawów jest co najmniej dwa; **zmianę w grupowaniu wprowadź w obu** (wspólny koniec: `finish_row`). „Czy zapytanie ma GROUP BY” pytaj przez `Select::is_grouped`, bo `GROUP BY ()` ma
   pustą listę wyrażeń. `Aggregate::direct` (argumenty przy `WITHIN GROUP`) czyta wiersz grupy, nie wiersz z FROM, więc nie ma go w `Aggregate::exprs`.
 - **`WITH TIES` (23c, `SelectPlan::ties`)**: LIMIT nie jest wtedy górną granicą liczby wierszy; nowe miejsce, które obcina wiersze do LIMIT-u, musi to sprawdzić.
 - **Funkcje z tabeli (0.11.0, 23b, `builtin.rs`)**: nie zajmują nazwy, więc nie dopisuj ich do `routine::DIRECT`; o pierwszeństwie własnej funkcji użytkownika decyduje `yields_to`. Funkcję zmienną dopisz do `builtin::is_volatile`, a zależną od strefy sesji zgłoś w `bind` (`zone::depends`).

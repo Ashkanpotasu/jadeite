@@ -537,6 +537,10 @@ impl Bound {
     /// Zamienia wyrażenie nad wierszami tabeli na wyrażenie nad wynikiem grupowania:
     /// `keys` to kolumny 0.., agregaty są zaraz za nimi. `Err(c)` = kolumna `c` spoza GROUP BY.
     pub fn over_groups(&mut self, keys: &[Bound]) -> std::result::Result<(), usize> {
+        // stała nigdy nie jest kluczem wewnątrz wyrażenia (całe kolumny wyniku sprawdza `plan::select`)
+        if matches!(self, Bound::Const(_) | Bound::Param(_)) {
+            return Ok(());
+        }
         if let Some(i) = keys.iter().position(|k| k == self) {
             *self = Bound::Column(i);
             return Ok(());
