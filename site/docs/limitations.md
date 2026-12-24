@@ -17,7 +17,6 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
       show the join between the target and the `FROM` / `USING` source as a separate node.
     - Functions:
         - Numbers: `erf`, `erfc`, `gamma` and `lgamma`.
-        - JSON: `json_object`, `json_strip_nulls` (`jsonb_strip_nulls` works), `jsonb_to_recordset`, `IS JSON`, `json_value` and `json_table`.
         - System information: `current_user`, `current_setting`, `set_config`, `pg_get_serial_sequence`, `pg_size_pretty`, `pg_backend_pid`, `txid_current`, `to_regclass`, `pg_input_is_valid` and the `has_*_privilege` functions.
         - `convert_to` and `convert_from` know only `UTF8`. `pg_typeof` returns text, not `regtype`.
     - Smaller syntax: strings such as `U&'\0041'` (use `E'\u0041'`), and a negative scale in `numeric(p, s)`.
@@ -72,7 +71,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   supports only `RENAME` and `SET SCHEMA` (0.10.0). `REFRESH ... CONCURRENTLY` replaces all rows like a normal `REFRESH` (with one writer at a
   time, it would not let other writers in anyway). `REFRESH` holds the new rows in memory before writing them. Liquibase `dropAll` does not drop
   materialized views (it does not with PostgreSQL either), unless they read a table that it drops.
-- **Rows as values** (0.11.0): a row (`ROW(1, 'a')`, `SELECT t FROM t`) cannot be stored in a column, passed as a parameter or cast to a table's type (`ROW(...)::my_table`). Its type is always `record`, so `pg_typeof(t)` does not show the table name.
+- **Rows as values** (0.11.0): a row (`ROW(1, 'a')`, `SELECT t FROM t`) cannot be stored in a column, or passed as a parameter. Its type is always `record`, so `pg_typeof(t)` does not show the table name. A cast to a table's type (`ROW(...)::my_table`) works in queries,
+  but not in `CHECK`, `DEFAULT`, indexes and generated columns, and a view can only use it on `NULL` and text (`0A000`).
   Rows can be nested up to 24 levels. `CHECK` constraints and indexes cannot use the whole row of their table. When a view reads a column through a row value (`(q.r).name`), that column cannot be renamed (`0A000`).
 - **Time:** dates use ISO format only (no `'January 8, 1999'`, `'today'` or `'epoch'`), and zone offsets are limited to 18 hours. Outside UTC, a view, `CHECK`, `DEFAULT` or index expression
   cannot contain a `timestamptz` literal without an offset (`0A000`). In Rust, a `Value` printed outside a query is always in UTC. There is no `time with time zone` type and no `pg_timezone_names` view. Time zone rules are part of the library: if a new
@@ -84,7 +84,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Collations** (0.8.0): no `libc` provider, no custom ICU `rules` and `ALTER COLLATION` supports only `SET SCHEMA` (0.10.0). `LIKE`, `position` and `replace` with a
   nondeterministic (case-insensitive) collation compare piece by piece, so they are slow on long text and do not use an index. Regular
   expressions and `ILIKE` reject such collations, as in PostgreSQL.
-- **Rows as values** are not supported: `(a, b)` works only in comparisons, not in a `SELECT` list, `GROUP BY` or `ORDER BY`.
+- **SQL/JSON** (0.11.0): `RETURNING` and the columns of `JSON_TABLE` do not accept the row type of a table. A column of a table whose row type a view uses (`jsonb_populate_record(NULL::my_table, ...)`) cannot be renamed while the view exists (`0A000`).
 - **`SET`** supports `search_path` (0.10.0), `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0) and the `hnsw.*` parameters. `SHOW ALL` is not supported.
 - **Size limits:** a primary key or index key is at most 512 bytes; a value is at most 1 GiB and is held in memory
   whole (no BLOB streaming).

@@ -2525,7 +2525,7 @@ impl RunSubquery for ParamsOnly<'_> {
 }
 
 fn is_pure_expr(e: &Bound) -> bool {
-    !e.any(&|b| matches!(b, Bound::User(_) | Bound::Subquery(_)))
+    !e.has_subquery()
 }
 
 fn direct_insert_row(t: &Table, targets: &[usize], rows: &[Vec<Bound>], params: &[Value]) -> Option<Vec<Option<u32>>> {

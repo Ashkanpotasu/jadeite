@@ -1500,3 +1500,15 @@ Format pliku bez zmian (wiersza nie można zapisać w kolumnie), protokół 25 (
 - **Stary błąd znaleziony testem:** dwie kolumny o tej samej nazwie w podzapytaniu nie były zgłaszane jako niejednoznaczne, brana była pierwsza.
 - Testy: `tests/records.rs`, Java `RecordTest`, nowe rodzaje zapytań w `differential.rs`, widoki i wyzwalacze z całym wierszem w `schema_changes.rs`, najgłębszy wiersz w teście stosu; sondy zgodności `records.sql`.
 - **Porównanie z PostgreSQL 19:** 11 różnic w nowych sondach. Poprawione: alias po `(wiersz).*` jest pomijany (u nas był błąd), a `RETURN 5` i `r := 5` przy wierszu są błędem dopiero przy wykonaniu. Pozostałe sześć jest świadomych (`records.differences`): głównie napisy bez typu w wierszu, z którymi PostgreSQL sobie nie radzi.
+
+## 23f: JSON ze standardu SQL (24 grudnia 2026)
+
+Format pliku (27) i protokół (25) bez zmian.
+
+- **Składnia (`sql/parser/json.rs`)** jest osobno, bo w nawiasach tych funkcji stoją słowa, a nie zwykłe argumenty. Każdy rodzaj funkcji ma własną funkcję parsera: razem zajmowały ponad 2 KB stosu na poziom i 98 zagnieżdżonych wywołań wywracało proces (znalazł to test stosu).
+- **Wykonanie (`sql/sqljson.rs`)**: jeden węzeł `Bound::SqlJson` dla wszystkich funkcji. Wartość z dokumentu zamienia na typ SQL `Target` (typ i ewentualny warunek domeny), wspólny dla `RETURNING`, kolumn `JSON_TABLE`, `jsonb_to_record` i `jsonb_populate_record`.
+- **Błędy dwojakie:** błąd danych (kody 22 i 23) wolno zastąpić przez `ON ERROR`, a twardy (brak zmiennej, przerwanie, uszkodzony plik) nigdy. `DEFAULT` jest liczony dopiero, gdy jest potrzebny.
+- **`JSON_TABLE`** to jeden skan ze stosem poziomów: ścieżki obok siebie dają wiersze jedna po drugiej, a zagnieżdżone jak LEFT JOIN.
+- **Rzutowanie na typ wiersza tabeli** (`ROW(...)::t`, `NULL::t`) daje zwykły `record`. Widok, który go używa, zależy od wszystkich kolumn tabeli.
+- **Błędy znalezione testami losowymi**, część w wydanej 0.10.0: indeks na wyrażeniu z `ENUM` nie był budowany od nowa po zmianie etykiety; pozycje z tekstu warunku domeny psuły tekst widoku przy przenoszeniu funkcji; niejednoznaczny wariant funkcji był zgłaszany jako uszkodzony plik; `make_timestamptz` (23b, niewydane) panikowało przy strefie z literą spoza ASCII.
+- Testy: `tests/sql_json.rs`, Java `SqlJsonTest`, nowe zapytania i indeksy w `differential.rs`, obiekty z JSON-em w `schema_changes.rs`, najgłębsze wejścia w teście stosu, dwa testy w `audit.rs`; sondy zgodności `sql_json.sql`.

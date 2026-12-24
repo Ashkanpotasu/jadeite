@@ -15,6 +15,7 @@ use super::json::{self, Json, Jsonb, Kind, PNode, Spanned};
 use super::numeric::Numeric;
 use super::record::Shape;
 use super::routine::{self, Function, UserCall};
+use super::sqljson::{self, Source};
 use super::types::{DataType, Value};
 use super::zone::{self, Zone};
 use crate::error::{Result, sql_err, sql_err_at, no_match};
@@ -41,7 +42,7 @@ pub fn is_srf(name: &str) -> bool {
             | "string_to_table"
             | "jsonb_path_query"
             | "jsonb_path_query_tz"
-    )
+    ) || sqljson::is_set(name)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -67,6 +68,8 @@ pub enum Func {
     User,
     /// `ROWS FROM (f(...), g(...))`: funkcje z [`FuncScan::parts`], wiersz obok wiersza.
     Several,
+    /// `JSON_TABLE`, `json(b)_to_record(set)`, `json(b)_populate_record(set)`: wiersze daje [`FuncScan::source`].
+    Json,
 }
 
 /// Jedna z funkcji `ROWS FROM`: bierze kolejne `args` argumentów, a daje `width` kolumn.
@@ -76,6 +79,7 @@ pub struct Part {
     name: String,
     args: usize,
     width: usize,
+    source: Option<Arc<Source>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,18 +94,23 @@ pub struct FuncScan {
     pub parts: Vec<Part>,
     /// Poza FROM funkcja z kilkoma kolumnami daje jedną wartość: wiersz o tych polach.
     pub shape: Option<Arc<Shape>>,
+    pub source: Option<Arc<Source>>,
 }
 
 impl FuncScan {
     fn new(func: Func, name: &str, args: Vec<Bound>, ordinality: bool) -> FuncScan {
-        FuncScan { func, name: name.into(), args, ordinality, lateral: false, parts: Vec::new(), shape: None }
+        FuncScan { func, name: name.into(), args, ordinality, lateral: false, parts: Vec::new(), shape: None, source: None }
+    }
+
+    pub fn json(name: &str, args: Vec<Bound>, ordinality: bool, source: Source) -> FuncScan {
+        FuncScan { source: Some(Arc::new(source)), ..FuncScan::new(Func::Json, name, args, ordinality) }
     }
 
     /// Czy nazwa funkcji w FROM znaczy samą wartość, a nie wiersz? Tak jest, gdy wynikiem jest jedna wartość (także `value`
     /// z `jsonb_array_elements`). `columns` = liczba kolumn wyniku.
     pub fn is_value(&self, columns: usize) -> bool {
         let row = matches!(self.args.as_slice(), [Bound::User(c)] if c.func.return_type == ReturnType::Record);
-        columns == 1 && !self.ordinality && !row
+        columns == 1 && !self.ordinality && !row && self.func != Func::Json
     }
 
     /// Czy wynik ma jedną kolumnę nazwaną jak funkcja (alias zmienia wtedy też nazwę kolumny).
@@ -126,7 +135,7 @@ pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<D
         let (s, c, mut d) = bind_one(b, one)?;
         // brak listy = domyślne sortowania
         c.iter().skip(d.len()).map(|c| c.data_type).collect::<Vec<_>>().into_iter().for_each(|t| d.push(Derivation::None.fit(t)));
-        scan.parts.push(Part { func: s.func, name: s.name, args: s.args.len(), width: c.len() });
+        scan.parts.push(Part { func: s.func, name: s.name, args: s.args.len(), width: c.len(), source: s.source });
         scan.args.extend(s.args);
         columns.extend(c);
         derivs.extend(d);
@@ -135,10 +144,23 @@ pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<D
 }
 
 fn bind_one(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Derivation>)> {
-    if f.name.schema_str().is_some_and(|s| s != "pg_catalog") || !is_srf(&f.name.name.text) {
+    let name = f.name.name.text.as_str();
+    let builtin = f.name.schema_str().is_none_or(|s| s == "pg_catalog");
+    let from_json = match &f.json_table {
+        Some(t) => Some(b.json_table(&f.args, t)?),
+        None if builtin && !f.variadic && (sqljson::is_set(name) || sqljson::is_function(name) && !name.ends_with("_valid")) => Some(b.record_source(f)?),
+        None => None,
+    };
+    if let Some((args, source, columns, derivs)) = from_json {
+        return Ok((FuncScan::json(name, args, f.ordinality, source), columns, derivs));
+    }
+    if let Some(d) = f.fields.first() {
+        return Err(sql_err_at("42601", "a column definition list is only allowed for functions returning \"record\"", d.name.pos));
+    }
+    if !builtin || !is_srf(name) {
         return scalar(b, f);
     }
-    bind_with(&f.name.name.text, b.bind_all(&f.args)?, f.ordinality)
+    bind_with(name, b.bind_all(&f.args)?, f.ordinality)
 }
 
 /// Funkcja zwracająca wiersze ze związanymi już argumentami (wiązanie w środku kładłoby dużą ramkę stosu na każdym poziomie zagnieżdżenia).
@@ -409,6 +431,9 @@ impl Scan {
         if f.func == Func::Several {
             return Scan::several(f, row, cx);
         }
+        if let Some(source) = &f.source {
+            return Ok(Scan { rows: Rows::Buffered { rows: source.rows(&f.args, row, cx)?, i: 0 }, n: 0 });
+        }
         let mut args = Vec::with_capacity(f.args.len());
         for a in &f.args {
             args.push(eval(a, row, cx)?.into_owned());
@@ -557,7 +582,8 @@ impl Scan {
         let mut args = f.args.iter();
         let mut out = Vec::with_capacity(f.parts.len());
         for p in &f.parts {
-            let one = FuncScan::new(p.func, &p.name, args.by_ref().take(p.args).cloned().collect(), false);
+            let mut one = FuncScan::new(p.func, &p.name, args.by_ref().take(p.args).cloned().collect(), false);
+            one.source = p.source.clone();
             let scan = Scan::start(&one, row, cx)?;
             out.push((one, Some(scan), p.width));
         }

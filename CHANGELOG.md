@@ -42,6 +42,15 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `RETURNING old, new` returns whole rows, for example `row_to_json(new)`.
   - PL/pgSQL: `RETURN (1, 'x')`, `RETURN NEXT row`, `r := ROW(...)`, `row_to_json(r)`, `NEW.* IS DISTINCT FROM OLD.*`, `INSERT INTO log VALUES (OLD.*)`, `to_jsonb(NEW)`, and a default value for a record variable.
   - A row cannot be stored in a column or passed as a parameter. In JDBC it has type `record` (`Types.OTHER`) and is read as text.
+- **SQL/JSON from the SQL standard:**
+  - `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` with `PASSING`, `RETURNING`, `WITH WRAPPER`, `OMIT QUOTES` and `DEFAULT ... ON EMPTY` / `ON ERROR`. They can be used in indexes, `CHECK` constraints and generated columns.
+  - `JSON_TABLE` turns a document into rows and columns, also with `NESTED PATH`, `FOR ORDINALITY` and `EXISTS` columns.
+  - `IS JSON [OBJECT | ARRAY | SCALAR] [WITH UNIQUE KEYS]`.
+  - `JSON_OBJECT('a': 1)`, `JSON_ARRAY(...)`, `JSON_OBJECTAGG`, `JSON_ARRAYAGG`, `JSON(...)`, `JSON_SCALAR` and `JSON_SERIALIZE`.
+- **JSON documents as rows:**
+  - `json_to_record`, `json_to_recordset`, `json_populate_record`, `json_populate_recordset`, their `jsonb_` variants, and `jsonb_populate_record_valid`. For example, `INSERT INTO t SELECT * FROM jsonb_populate_recordset(NULL::t, $1)` loads an array of objects into a table.
+  - A row can be cast to the row type of a table or view: `ROW(1, 'a')::my_table`, `'(1,a)'::my_table`.
+  - `json_object(text[])`, `json_strip_nulls`, the optional second argument of `jsonb_strip_nulls`, and the aggregates `json_agg_strict`, `json_object_agg_strict`, `json_object_agg_unique`, `json_object_agg_unique_strict` with their `jsonb_` variants.
 - **Smaller syntax:** `BETWEEN SYMMETRIC`, `TABLE name` as a short form of `SELECT * FROM name`, and integers written as `0x1F`, `0o17`, `0b101` or `1_000_000`.
 
 ### Changed
@@ -53,6 +62,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Fixed
 
+- After `ALTER TYPE ... RENAME VALUE`, indexes on expressions are rebuilt. An index on `(label::text)` kept the old label, so a query could miss rows. Present since 0.10.0.
+- A view that casts to a domain whose `CHECK` calls a function can now be created (it failed with a syntax error), and `ALTER FUNCTION ... SET SCHEMA` no longer fails because of such a view. Present since 0.10.0.
+- `CREATE FUNCTION` that makes a call inside an index ambiguous now reports `42725` instead of a corrupted database.
 - A column name that occurs twice in a subquery or function result (`SELECT a FROM (SELECT 1 AS a, 2 AS a) x`) is now reported as ambiguous (`42702`), as in PostgreSQL. Before, the first column was used silently.
 - `MERGE` did not match equal values of different types, such as an `int` key and a `numeric` source column (`ON t.id = s.n`), and treated such rows as not matched. Present since 0.6.0.
 - `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` can now be cancelled, and stopped by `setQueryTimeout`, while they compare rows.

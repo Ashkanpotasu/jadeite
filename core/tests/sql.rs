@@ -5991,6 +5991,13 @@ fn deepest_inputs_fit_on_a_small_stack() {
         format!("SELECT {}", nest(99, "generate_series(1, ", "1", ")")),
         format!("SELECT 1 FROM j t0{}", (1..99).map(|i| format!(" JOIN j t{i} ON true")).collect::<String>()),
         format!("SELECT {0}, {0} = {0}, row_to_json({0}), to_jsonb({0})", nest(20, "ROW(", "1", ")")),
+        "SELECT JSON_VALUE(v, '$[*]' DEFAULT 1 ON ERROR), JSON_QUERY(v, '$' RETURNING int[] NULL ON ERROR), w IS JSON WITH UNIQUE KEYS, JSON_QUERY(v, '$[*]' WITH WRAPPER), json_strip_nulls(w), JSON_ARRAY(v, w RETURNING jsonb) FROM j".to_string(),
+        format!("SELECT * FROM jsonb_to_recordset('[{{\"a\": {}}}]') AS x(a jsonb)", &deep[2..deep.len() - 2]),
+        format!("SELECT {}", nest(99, "JSON_ARRAY(", "1", ")")),
+        format!("SELECT {}", nest(49, "JSON_VALUE(JSON_SCALAR(", "1", "), '$')")),
+        format!("SELECT {}", nest(49, "JSON_VALUE(jsonb '1', '$' DEFAULT ", "'1'", " ON ERROR)")),
+        format!("SELECT * FROM JSON_TABLE(jsonb '[]', '$' COLUMNS ({}a int{})) t", "NESTED PATH '$' COLUMNS (".repeat(90), ")".repeat(90)),
+        format!("SELECT * FROM jsonb_to_record('{{\"a\": {}}}') AS x(a text)", &deep[2..deep.len() - 2]),
         format!("SELECT q, 'a'::tsvector @@ q FROM (SELECT '{}'::tsquery AS q) s", nest(199, "a & (", "a", ")")),
     ];
     // jsonpath: limit 64 poziomów, każdy filtr kosztuje jeden, a kroki liczą się do tego samego limitu

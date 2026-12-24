@@ -1700,18 +1700,32 @@ impl Accumulator {
         self.add_values(a, v1, v2)
     }
 
+    /// `*_unique` i `*_strict`: czy ta para wchodzi do obiektu? Klucz pominiętej pary też nie może się powtórzyć, jak w PostgreSQL.
+    #[inline(never)]
+    fn takes_pair(&mut self, kind: AggKind, key: &Value, null: bool) -> Result<bool> {
+        let (AggKind::JsonbObjectAgg { strict, unique } | AggKind::JsonObjectAgg { strict, unique }) = kind else { return Ok(true) };
+        if unique {
+            let key = jsonfn::key_text(key);
+            // przedrostek oddziela te klucze od wartości zapamiętanych dla DISTINCT
+            if !self.seen.insert([b"\xFFkey", key.as_bytes()].concat()) {
+                return Err(super::sqljson::duplicate(matches!(kind, AggKind::JsonObjectAgg { .. }).then_some(&key)));
+            }
+        }
+        Ok(!(strict && null))
+    }
+
     fn add_values(&mut self, a: &Aggregate, v1: Cow<'_, Value>, v2: Option<Cow<'_, Value>>) -> Result<()> {
         let kind = a.kind;
-        let is_object = matches!(kind, AggKind::JsonbObjectAgg | AggKind::JsonObjectAgg);
+        let is_object = matches!(kind, AggKind::JsonbObjectAgg { .. } | AggKind::JsonObjectAgg { .. });
         if is_object && v1.is_null() {
-            let (code, msg) = if kind == AggKind::JsonbObjectAgg {
+            let (code, msg) = if matches!(kind, AggKind::JsonbObjectAgg { .. }) {
                 ("22023", "key value must not be null")
             } else {
                 ("22004", "field name must not be null")
             };
             return Err(crate::error::sql_err(code, msg));
         }
-        let keeps_null = matches!(kind, AggKind::JsonbAgg | AggKind::JsonAgg { .. } | AggKind::ArrayAgg { .. }) || is_object;
+        let keeps_null = matches!(kind, AggKind::JsonbAgg { .. } | AggKind::JsonAgg { .. } | AggKind::ArrayAgg { .. }) || is_object;
         if v1.is_null() && !keeps_null {
             return Ok(());
         }
@@ -1730,8 +1744,12 @@ impl Accumulator {
         }
         self.count += 1;
         match kind {
-            AggKind::JsonbAgg => self.push_jsonb(String::new(), json::from_value(&v1)?),
-            AggKind::JsonbObjectAgg => {
+            // pominięty NULL też się liczy: wynikiem jest wtedy pusta tablica albo obiekt, nie NULL
+            AggKind::JsonbAgg { strict: true } | AggKind::JsonAgg { strict: true, .. } if v1.is_null() => {}
+            AggKind::JsonbObjectAgg { strict, unique } | AggKind::JsonObjectAgg { strict, unique }
+                if (strict || unique) && !self.takes_pair(kind, &v1, v2.as_deref().is_none_or(Value::is_null))? => {}
+            AggKind::JsonbAgg { .. } => self.push_jsonb(String::new(), json::from_value(&v1)?),
+            AggKind::JsonbObjectAgg { .. } => {
                 let k = jsonfn::key_text(&v1);
                 let v = json::from_value(v2.as_deref().unwrap_or(&Value::Null))?;
                 self.push_jsonb(k, v);
@@ -1741,7 +1759,7 @@ impl Accumulator {
                 json::write_value(&v1, &mut s)?;
                 self.push_json(String::new(), s);
             }
-            AggKind::JsonObjectAgg => {
+            AggKind::JsonObjectAgg { .. } => {
                 let k = jsonfn::key_text(&v1);
                 let mut s = String::new();
                 json::write_value(v2.as_deref().unwrap_or(&Value::Null), &mut s)?;
@@ -1955,10 +1973,10 @@ impl Accumulator {
             AggKind::Grouping => Value::Integer(0), // zwykłe GROUP BY; przy zestawach wpisuje go `finish_row`
             AggKind::Sum(_)
             | AggKind::Avg(_)
-            | AggKind::JsonbAgg
-            | AggKind::JsonbObjectAgg
+            | AggKind::JsonbAgg { .. }
+            | AggKind::JsonbObjectAgg { .. }
             | AggKind::JsonAgg { .. }
-            | AggKind::JsonObjectAgg
+            | AggKind::JsonObjectAgg { .. }
             | AggKind::StringAggText
             | AggKind::StringAggBytes
             | AggKind::ArrayAgg { .. }
@@ -1974,28 +1992,28 @@ impl Accumulator {
                 Some(AggExtra::Moments(m)) => m.finish(self.count, exact, sample, root)?,
                 _ => Value::Null,
             },
-            AggKind::JsonbAgg => {
+            AggKind::JsonbAgg { .. } => {
                 let items = match self.extra.as_deref() {
                     Some(AggExtra::Jsonb(v)) => v.iter().map(|i| i.1.clone()).collect(),
                     _ => Vec::new(),
                 };
                 jsonfn::agg_array(items)
             }
-            AggKind::JsonbObjectAgg => {
+            AggKind::JsonbObjectAgg { .. } => {
                 let pairs = match self.extra.as_deref() {
                     Some(AggExtra::Jsonb(v)) => v.clone(),
                     _ => Vec::new(),
                 };
                 jsonfn::agg_object(pairs)
             }
-            AggKind::JsonAgg { array } => {
+            AggKind::JsonAgg { array, .. } => {
                 let items = match self.extra.as_deref() {
                     Some(AggExtra::Json(v)) => v.iter().map(|i| i.1.clone()).collect(),
                     _ => Vec::new(),
                 };
                 jsonfn::agg_json_array(items, array)
             }
-            AggKind::JsonObjectAgg => {
+            AggKind::JsonObjectAgg { .. } => {
                 let pairs = match self.extra.as_deref() {
                     Some(AggExtra::Json(v)) => v.clone(),
                     _ => Vec::new(),

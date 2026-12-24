@@ -66,6 +66,8 @@ struct ColumnRef {
 pub struct Recorder {
     /// Głębokość rozwijania innych widoków – zbieramy tylko z samego zapytania (poziom 0).
     nested: Cell<usize>,
+    /// Ile warunków domen jest właśnie wiązanych: ich tekst nie należy do widoku, więc pozycje z niego nic tu nie znaczą.
+    checks: Cell<usize>,
     /// Kolumny w `JOIN ... USING (...)`: zależność, ale bez dopisywania nazwy tabeli.
     in_using: Cell<bool>,
     relations: RefCell<Vec<Relation>>,
@@ -74,6 +76,8 @@ pub struct Recorder {
     stars: RefCell<Vec<(usize, String)>>,
     /// Nazwa tabeli użyta jako cały wiersz (`row_to_json(t)`): (relacja, miejsce).
     wholes: RefCell<Vec<(usize, usize)>>,
+    /// Tabele, na których typ wiersza rzutuje zapytanie (`NULL::t`).
+    row_types: RefCell<Vec<(String, String)>>,
     /// Elementy listy SELECT bez aliasu nazwane od kolumny: (miejsce nazwy kolumny, koniec elementu).
     items: RefCell<Vec<(usize, usize)>>,
     /// Funkcje użytkownika, jak `schemat.nazwa(typy)`.
@@ -88,7 +92,7 @@ pub struct Recorder {
 
 impl Recorder {
     fn active(&self) -> bool {
-        self.nested.get() == 0
+        self.nested.get() == 0 && self.checks.get() == 0
     }
 
     /// Tabela albo widok w FROM (`schema` i `rel_name` = rzeczywisty obiekt w katalogu, nie alias).
@@ -124,6 +128,21 @@ impl Recorder {
         self.refs.borrow_mut().push(r);
     }
 
+    /// Typ wiersza tabeli (`NULL::t`): widok zależy od wszystkich jej kolumn.
+    pub fn row_type(&self, table: &Arc<Table>, pos: usize) {
+        if !self.active() {
+            return;
+        }
+        // z aliasem, bo nazwa typu nie jest nazwą tabeli w FROM; pusta nie zasłoni żadnej prawdziwej
+        self.relation(&table.schema, &table.name, table, pos, "", true);
+        let relation = self.relations.borrow().len() - 1;
+        for c in &table.columns {
+            let r = ColumnRef { relation, column: c.name.clone(), pos: None, qualifier: None, qualify: None, in_using: false };
+            self.refs.borrow_mut().push(r);
+        }
+        self.row_types.borrow_mut().push((table.schema.clone(), table.name.clone()));
+    }
+
     /// Cały wiersz tabeli `t` wskazany nazwą w miejscu `pos`.
     pub fn whole(&self, t: &ScopeTable, pos: usize) {
         if self.active()
@@ -153,8 +172,10 @@ impl Recorder {
 
     /// Wywołanie funkcji użytkownika.
     pub fn function(&self, f: &super::routine::Function, pos: usize) {
-        if self.active() {
+        if self.nested.get() == 0 {
             self.functions.borrow_mut().insert(f.qualified_signature());
+        }
+        if self.active() {
             self.func_calls.borrow_mut().push((pos, f.schema.clone(), f.name().to_string()));
         }
     }
@@ -211,6 +232,14 @@ impl Recorder {
         let was = self.in_using.replace(true);
         let out = f();
         self.in_using.set(was);
+        out
+    }
+
+    /// Wykonuje `f` (wiązanie warunku domeny), zbierając same funkcje, bez miejsc w tekście.
+    pub fn check<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.checks.set(self.checks.get() + 1);
+        let out = f();
+        self.checks.set(self.checks.get() - 1);
         out
     }
 
@@ -603,6 +632,10 @@ pub fn before_rename(w: &mut WriteView, env: Env, schema: &str, relation: &str, 
                 let whole = rec.wholes.borrow().iter().any(|&(r, _)| relations[r].schema == schema && relations[r].name == relation);
                 if whole && field_by_name(&tokens, old, &rec) {
                     let msg = format!("renaming column \"{old}\" is not supported yet: view \"{}\" reads it from a whole-row value", v.name);
+                    return Err(sql_err("0A000", msg));
+                }
+                if rec.row_types.borrow().iter().any(|(s, n)| s == schema && n == relation) {
+                    let msg = format!("renaming column \"{old}\" is not supported yet: view \"{}\" uses the row type of \"{relation}\"", v.name);
                     return Err(sql_err("0A000", msg));
                 }
                 for c in rec.refs.borrow().iter() {

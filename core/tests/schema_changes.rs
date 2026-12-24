@@ -54,6 +54,11 @@ const SETUP: &[&str] = &[
     "CREATE INDEX ki ON s2.k (name, lower(name COLLATE s1.ci)) INCLUDE (moods)",
     "CREATE INDEX kg ON s2.k USING gin (moods)",
     "CREATE VIEW s2.kv AS SELECT k.id, name, moods[1] AS first, 'ok'::mood = ANY (moods) AS has FROM s2.k WHERE name = 'AB' COLLATE s1.ci OR id > 1",
+    "CREATE TABLE s1.docs (id int PRIMARY KEY, a jsonb DEFAULT '{\"n\": 3, \"m\": \"ok\"}', b int DEFAULT JSON_VALUE('5', '$' RETURNING pos), m mood GENERATED ALWAYS AS (JSON_VALUE(a, '$.m' RETURNING mood DEFAULT 'sad' ON EMPTY)) STORED, CHECK (a IS JSON OBJECT))",
+    "INSERT INTO s1.docs (id) VALUES (1), (2)",
+    "CREATE INDEX di ON s1.docs (JSON_VALUE(a, '$.n' RETURNING pos), JSON_QUERY(a, '$.m' RETURNING mood OMIT QUOTES))",
+    "CREATE VIEW s2.jt AS SELECT d.id, x.n, x.m, x.p FROM s1.docs d, JSON_TABLE(d.a, '$' COLUMNS (n FOR ORDINALITY, m mood PATH '$.m' DEFAULT 'sad' ON ERROR, p pos PATH '$.n')) x",
+    "CREATE VIEW jr AS SELECT r.m, (jsonb_populate_record(NULL::t, '{\"m\": \"ok\"}')).b, q.id FROM jsonb_to_record('{\"m\": \"ok\"}') AS r(m mood, p pos, s text COLLATE s1.ci), jsonb_populate_recordset(NULL::s1.u, '[{\"id\": 4}]') q",
     "CREATE FUNCTION ins() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
     "CREATE TRIGGER vt INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION ins()",
     "CREATE FUNCTION rows_of() RETURNS SETOF t LANGUAGE sql AS 'SELECT * FROM t'",
@@ -194,7 +199,7 @@ fn names(s: &Session) -> Names {
 
 fn expression(rng: &mut Rng, depth: usize, constant: bool) -> String {
     let c = if constant { rng.pick(&["1", "2", "5"]) } else { rng.pick(&["a", "b", "id", "c", "m"]) };
-    match rng.next(if depth == 0 { 3 } else { 9 }) {
+    match rng.next(if depth == 0 { 3 } else { 11 }) {
         0 | 1 => c.to_string(),
         2 => rng.pick(&["1", "'ok'", "NULL", "nextval('sq')", "'sad'"]).to_string(),
         3 => format!("f({})", expression(rng, depth - 1, constant)),
@@ -202,6 +207,8 @@ fn expression(rng: &mut Rng, depth: usize, constant: bool) -> String {
         5 => format!("{} + 1", expression(rng, depth - 1, constant)),
         6 => format!("length({}::text)", expression(rng, depth - 1, constant)),
         7 => format!("({})::public.pos", expression(rng, depth - 1, constant)),
+        8 => format!("JSON_VALUE(to_jsonb({}), '$' RETURNING {} DEFAULT 1 ON ERROR)", expression(rng, depth - 1, constant), rng.pick(&["int", "public.pos"])),
+        9 => format!("length(JSON_VALUE(JSON_OBJECT('a': {c} RETURNING jsonb), '$.a' RETURNING public.mood DEFAULT 'ok' ON ERROR)::text)"),
         _ => format!("CASE WHEN {c} IS NULL THEN 1 ELSE {} END", expression(rng, depth - 1, constant)),
     }
 }

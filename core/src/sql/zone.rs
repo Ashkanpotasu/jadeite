@@ -247,6 +247,11 @@ pub fn literals(mode: Literals) -> ReadingLiterals {
     ReadingLiterals(LITERALS.replace(mode))
 }
 
+/// Czy wiązane wyrażenie trafi do katalogu?
+pub fn is_storing() -> bool {
+    LITERALS.get() == Literals::Stored
+}
+
 /// Zamienia literał na wartość zgodnie z [`Literals`].
 pub fn literal(text: &str, read: impl Fn() -> Result<Value>) -> Result<Value> {
     let mode = LITERALS.get();

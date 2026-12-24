@@ -149,6 +149,8 @@ pub enum CommentOn {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
+    /// Składnia SQL/JSON.
+    Json(Box<JsonExpr>),
     /// `nazwa => wartość` w wywołaniu funkcji użytkownika (wbudowanym układa argumenty od razu parser, `named.rs`).
     Named(Name, Box<Expr>),
     /// Literał `'...'` – typ wynika z kontekstu (jak w PostgreSQL).
@@ -705,12 +707,30 @@ pub struct FuncRef {
     pub columns: Vec<Name>,
     /// Kolejne funkcje z `ROWS FROM (f(...), g(...))`; ich wiersze stoją obok siebie.
     pub others: Vec<FuncRef>,
+    /// Lista kolumn z typami za aliasem (0.11.0, 23f); pusta = nie podano.
+    pub fields: Vec<FieldDef>,
+    pub json_table: Option<Box<JsonTable>>,
 }
 
 impl FuncRef {
     /// Argumenty wszystkich funkcji.
     pub fn all_args(&self) -> impl Iterator<Item = &Expr> {
-        self.args.iter().chain(self.others.iter().flat_map(|f| &f.args))
+        let defaults = self.json_columns().into_iter().filter_map(|c| c.value.as_ref()).flat_map(JsonExpr::exprs);
+        self.args.iter().chain(self.others.iter().flat_map(|f| &f.args)).chain(defaults)
+    }
+
+    fn json_columns(&self) -> Vec<&JsonColumn> {
+        self.json_table.as_ref().map_or_else(Vec::new, |t| t.root.all_columns())
+    }
+
+    /// Typy wymienione wprost: lista kolumn za aliasem i kolumny `JSON_TABLE`.
+    pub fn types(&self) -> impl Iterator<Item = &TypeName> {
+        let columns = self.json_columns().into_iter().filter_map(|c| c.value.as_ref()?.returning.as_ref());
+        self.all_fields().map(|d| &d.ty).chain(columns)
+    }
+
+    pub fn all_fields(&self) -> impl Iterator<Item = &FieldDef> {
+        self.fields.iter().chain(self.others.iter().flat_map(|f| &f.fields))
     }
 }
 
@@ -922,8 +942,142 @@ impl Expr {
                 }
             }
             Expr::Between { expr, low, high, .. } => [expr, low, high].iter().for_each(|e| e.visit_columns(f)),
+            Expr::Json(j) => j.exprs().for_each(|e| e.visit_columns(f)),
         }
     }
+}
+
+/// Wyrażenie ze składnią SQL/JSON (0.11.0, 23f): `JSON_VALUE(...)`, `x IS JSON`, `JSON_OBJECT(...)`...
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonExpr {
+    pub op: JsonSyntax,
+    /// Odpytywanie: dokument, ścieżka i wartości `PASSING`. Budowanie: argumenty po kolei.
+    pub args: Vec<Expr>,
+    /// Nazwy wartości `PASSING`.
+    pub names: Vec<Name>,
+    pub returning: Option<TypeName>,
+    pub on_empty: Option<OnJson>,
+    pub on_error: Option<OnJson>,
+    pub pos: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum JsonSyntax {
+    Is { what: JsonWhat, unique: bool },
+    Exists,
+    Value,
+    Query { wrapper: Wrapper, omit_quotes: bool },
+    /// `absent` = `ABSENT ON NULL`, `unique` = `WITH UNIQUE KEYS`.
+    Object { absent: bool, unique: bool },
+    Array { absent: bool },
+    /// `JSON_ARRAY(SELECT ...)`; argumentem jest tablica z wyników.
+    ArrayOf,
+    /// `JSON(tekst)`
+    Parse { unique: bool },
+    Scalar,
+    Serialize,
+    /// `JSON_ARRAYAGG` i `JSON_OBJECTAGG`; argumentem jest zwykły agregat, a tu zostaje nazwa.
+    Aggregate(&'static str),
+}
+
+impl JsonSyntax {
+    /// Nazwa kolumny wyniku.
+    pub fn name(self) -> &'static str {
+        match self {
+            JsonSyntax::Is { .. } => "?column?",
+            JsonSyntax::Exists => "json_exists",
+            JsonSyntax::Value => "json_value",
+            JsonSyntax::Query { .. } => "json_query",
+            JsonSyntax::Object { .. } => "json_object",
+            JsonSyntax::Array { .. } | JsonSyntax::ArrayOf => "json_array",
+            JsonSyntax::Parse { .. } => "json",
+            JsonSyntax::Scalar => "json_scalar",
+            JsonSyntax::Serialize => "json_serialize",
+            JsonSyntax::Aggregate(name) => name,
+        }
+    }
+}
+
+/// Czego wymaga `IS JSON`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum JsonWhat {
+    Any,
+    Scalar,
+    Array,
+    Object,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Wrapper {
+    Without,
+    Conditional,
+    Unconditional,
+}
+
+/// `... ON EMPTY`, `... ON ERROR`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OnJson {
+    Error,
+    Null,
+    True,
+    False,
+    Unknown,
+    EmptyArray,
+    EmptyObject,
+    Default(Box<Expr>),
+}
+
+impl JsonExpr {
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.args.iter().chain([&self.on_empty, &self.on_error].into_iter().flatten().filter_map(OnJson::default))
+    }
+}
+
+impl OnJson {
+    pub fn default(&self) -> Option<&Expr> {
+        if let OnJson::Default(e) = self { Some(e) } else { None }
+    }
+}
+
+/// `JSON_TABLE(...)`; dokument i wartości `PASSING` są w [`FuncRef::args`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonTable {
+    pub names: Vec<Name>,
+    pub root: JsonLevel,
+    pub on_error: Option<OnJson>,
+    pub pos: usize,
+}
+
+/// Ścieżka i kolumny, które daje każdy znaleziony przez nią element.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonLevel {
+    pub path: String,
+    pub name: Option<Name>,
+    pub columns: Vec<JsonColumn>,
+    pub nested: Vec<JsonLevel>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonColumn {
+    pub name: Name,
+    /// `None` = `FOR ORDINALITY`; w środku typ kolumny, `args` są puste.
+    pub value: Option<JsonExpr>,
+    pub path: Option<String>,
+}
+
+impl JsonLevel {
+    /// Wszystkie kolumny razem z zagnieżdżonymi.
+    pub fn all_columns(&self) -> Vec<&JsonColumn> {
+        self.columns.iter().chain(self.nested.iter().flat_map(JsonLevel::all_columns)).collect()
+    }
+}
+
+/// Pole z listy `AS x(a int, b text)` za funkcją zwracającą `record`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldDef {
+    pub name: Name,
+    pub ty: TypeName,
+    pub collation: Option<ObjectName>,
 }
 
 /// Pozycja ORDER BY (w GROUP BY kierunek jest bez znaczenia).

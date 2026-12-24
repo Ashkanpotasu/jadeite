@@ -1343,14 +1343,45 @@ fn set_at(t: &mut Tree, path: &[Option<String>], pos: usize, new: Tree, create: 
     Ok(())
 }
 
-/// `jsonb_strip_nulls`: usuwa pola obiektów o wartości `null` (w tablicach `null` zostaje).
-pub(crate) fn strip_nulls(t: Tree) -> Tree {
+/// `jsonb_strip_nulls`: usuwa pola obiektów o wartości `null`, a z `arrays` także takie elementy tablic.
+pub(crate) fn strip_nulls(t: Tree, arrays: bool) -> Tree {
     match t {
         Tree::Object(pairs) => {
-            Tree::Object(pairs.into_iter().filter(|(_, v)| *v != Tree::Null).map(|(k, v)| (k, strip_nulls(v))).collect())
+            Tree::Object(pairs.into_iter().filter(|(_, v)| *v != Tree::Null).map(|(k, v)| (k, strip_nulls(v, arrays))).collect())
         }
-        Tree::Array(items) => Tree::Array(items.into_iter().map(strip_nulls).collect()),
+        Tree::Array(items) => Tree::Array(items.into_iter().filter(|v| !arrays || *v != Tree::Null).map(|v| strip_nulls(v, arrays)).collect()),
         t => t,
+    }
+}
+
+/// To samo dla `json`: bez odstępów, ale z kolejnością i powtórzeniami kluczy oraz zapisem liczb z wejścia.
+pub(crate) fn write_without_nulls(text: &str, s: &Spanned, arrays: bool, out: &mut String) {
+    let is_null = |s: &Spanned| matches!(s.node, PNode::Null);
+    match &s.node {
+        PNode::Object(pairs) => {
+            out.push('{');
+            for (i, (k, v)) in pairs.iter().filter(|p| !is_null(&p.1)).enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                escape(k, out);
+                out.push(':');
+                write_without_nulls(text, v, arrays, out);
+            }
+            out.push('}');
+        }
+        PNode::Array(items) => {
+            out.push('[');
+            for (i, v) in items.iter().filter(|v| !arrays || !is_null(v)).enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_without_nulls(text, v, arrays, out);
+            }
+            out.push(']');
+        }
+        PNode::String(v) => escape(v, out),
+        _ => out.push_str(&text[s.start..s.end]),
     }
 }
 
@@ -1607,7 +1638,7 @@ mod tests {
         assert_eq!(set(j("[1,2]").root(), &p(&["5"]), new.clone(), true, None).unwrap().to_string(), "[1, 2, true]");
         assert_eq!(set(j("[1,2]").root(), &p(&["-9"]), new.clone(), true, None).unwrap().to_string(), "[true, 1, 2]");
         assert_eq!(set(j("[1,2]").root(), &p(&["0"]), new.clone(), true, Some(true)).unwrap().to_string(), "[1, true, 2]");
-        assert_eq!(strip_nulls(r.to_tree()).encode().to_string(), r#"{"a": {"b": [1, 2, {"c": "x"}]}}"#);
+        assert_eq!(strip_nulls(r.to_tree(), false).encode().to_string(), r#"{"a": {"b": [1, 2, {"c": "x"}]}}"#);
         let mut p = String::new();
         j(r#"{"a":[],"b":[1]}"#).root().pretty(&mut p, 0);
         assert_eq!(p, "{\n    \"a\": [\n    ],\n    \"b\": [\n        1\n    ]\n}");

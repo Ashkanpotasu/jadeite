@@ -19,6 +19,7 @@ use super::stats::Regression;
 use super::plan::{self, Context, SelectPlan, SortKey};
 use super::orderedset::{self, OrderedSet};
 use super::record::{self, RecordOp, eval_record};
+use super::sqljson::{self, SqlJson};
 use super::rowcmp;
 use super::run::Results;
 use super::datetime::{self, DAY};
@@ -103,6 +104,7 @@ pub enum Bound {
     User(Box<UserCall>),
     /// Wiersz jako wartość i jego pola.
     Record(Box<RecordOp>),
+    SqlJson(Box<SqlJson>),
     /// Sprawdzenie ograniczeń domeny (`CAST`, `INSERT`, `UPDATE`, argument funkcji).
     DomainCheck(Box<DomainCheckExpr>),
 }
@@ -234,13 +236,14 @@ pub enum AggKind {
     BoolAnd,
     BoolOr,
     /// `jsonb_agg`: tablica wszystkich wartości (także NULL jako `null`).
-    JsonbAgg,
-    /// `jsonb_object_agg`: pary (klucz, wartość).
-    JsonbObjectAgg,
+    /// `strict` (`*_strict`, `ABSENT ON NULL`) pomija NULL-e.
+    JsonbAgg { strict: bool },
+    /// `jsonb_object_agg`: pary (klucz, wartość); `unique` = powtórzony klucz jest błędem.
+    JsonbObjectAgg { strict: bool, unique: bool },
     /// `json_agg`: tablica `json` (zachowuje oryginalny tekst `json` i kolejność).
-    JsonAgg { array: bool },
+    JsonAgg { array: bool, strict: bool },
     /// `json_object_agg`: obiekt `json` (zachowuje formatowanie i kolejność kluczy).
-    JsonObjectAgg,
+    JsonObjectAgg { strict: bool, unique: bool },
     /// `variance`, `stddev` i odmiany: dokładnie na `numeric` (`exact`) albo na `double precision`; `sample` = dzielenie przez n − 1,
     /// `root` = pierwiastek z wariancji.
     Variance { exact: bool, sample: bool, root: bool },
@@ -296,9 +299,17 @@ pub fn is_aggregate(name: &str) -> bool {
             | "regr_sxy"
             | "regr_syy"
             | "jsonb_agg"
+            | "jsonb_agg_strict"
             | "jsonb_object_agg"
+            | "jsonb_object_agg_strict"
+            | "jsonb_object_agg_unique"
+            | "jsonb_object_agg_unique_strict"
             | "json_agg"
+            | "json_agg_strict"
             | "json_object_agg"
+            | "json_object_agg_strict"
+            | "json_object_agg_unique"
+            | "json_object_agg_unique_strict"
             | "string_agg"
             | "array_agg"
     )
@@ -316,10 +327,10 @@ impl Aggregate {
                     | AggKind::Regression(_)
                     | AggKind::AnyValue
                     | AggKind::ArrayAgg { .. }
-                    | AggKind::JsonbAgg
-                    | AggKind::JsonbObjectAgg
+                    | AggKind::JsonbAgg { .. }
+                    | AggKind::JsonbObjectAgg { .. }
                     | AggKind::JsonAgg { .. }
-                    | AggKind::JsonObjectAgg
+                    | AggKind::JsonObjectAgg { .. }
                     | AggKind::StringAggText
                     | AggKind::StringAggBytes
             )
@@ -481,6 +492,7 @@ impl Bound {
             Bound::Array(c) => c.args.iter_mut().collect(),
             Bound::User(c) => c.args.iter_mut().collect(),
             Bound::Record(r) => r.children_mut(),
+            Bound::SqlJson(c) => c.args.iter_mut().collect(),
             // Uwaga: `d.levels`/`d.elem_levels` używają syntetycznej kolumny 0 (`VALUE`), więc chodzimy tylko po `d.expr`!
             Bound::DomainCheck(d) => vec![&mut d.expr],
         }
@@ -495,6 +507,15 @@ impl Bound {
             Bound::And(l) | Bound::Or(l) => l.iter().any(|e| e.any(test)),
             Bound::Compare(_, _, l, r) | Bound::Math(_, _, l, r) => l.any(test) || r.any(test),
             e => e.clone().children_mut().iter().any(|c| c.any(test)),
+        }
+    }
+
+    /// Sprawdzenia domen ukryte w tym węźle. Ich kolumna 0 to sprawdzana wartość, więc [`any`](Bound::any) do nich nie wchodzi.
+    pub fn any_check(&self, test: &dyn Fn(&Bound) -> bool) -> bool {
+        match self {
+            Bound::SqlJson(c) => c.checks().any(test),
+            Bound::Record(r) if let RecordOp::Cast { row, .. } = &**r => row.checks().any(test),
+            _ => false,
         }
     }
 
@@ -514,6 +535,7 @@ impl Bound {
                     || matches!(e, Bound::Ts(c) if c.stable)
                     || matches!(e, Bound::User(c) if c.func.volatility != Volatility::Immutable)
                     || matches!(e, Bound::DomainCheck(d) if !domain::levels_immutable(&d.elem_levels) || !domain::levels_immutable(&d.levels))
+                    || e.any_check(&|c| !c.is_immutable())
             })
     }
 
@@ -525,13 +547,13 @@ impl Bound {
             Bound::Array(c) => arrayfn::is_volatile(c),
             Bound::User(c) => c.func.volatility == Volatility::Volatile,
             Bound::DomainCheck(d) => domain::levels_volatile(&d.elem_levels) || domain::levels_volatile(&d.levels),
-            _ => false,
+            e => e.any_check(&Bound::is_volatile),
         })
     }
 
     /// Czy policzenie czyta bazę: podzapytanie albo funkcja użytkownika? Takie wyrażenie wymaga [`Subqueries`].
     pub fn has_subquery(&self) -> bool {
-        self.any(&|e| matches!(e, Bound::Subquery(_) | Bound::User(_)) || matches!(e, Bound::DomainCheck(d) if d.calls))
+        self.any(&|e| matches!(e, Bound::Subquery(_) | Bound::User(_)) || matches!(e, Bound::DomainCheck(d) if d.calls) || e.any_check(&Bound::has_subquery))
     }
 
     /// Podmienia odwołania do kolumn wiersza, także te z wnętrza podzapytań. `level` mówi, gdzie
@@ -634,6 +656,7 @@ impl Bound {
             Bound::Json(c) => c.args.iter().for_each(|e| e.columns(out)),
             Bound::Call(c) => c.args.iter().for_each(|e| e.columns(out)),
             Bound::Record(r) => r.columns(out),
+            Bound::SqlJson(c) => c.args.iter().for_each(|e| e.columns(out)),
             e => {
                 if let Bound::Subquery(q) = e {
                     out.extend(q.outer.iter().filter(|o| o.0 == 1).map(|o| o.1));
@@ -1713,6 +1736,7 @@ impl<'a> Binder<'a> {
             }
             ("width_bucket", 2) => arrayfn::bind_call(name, decay_args(bound)), // wersja z tablicą progów
             _ if func::is_function(name) => func::bind(name, decay_args(bound)).unwrap_or_else(|| Err(missing())),
+            _ if sqljson::is_function(name) => self.record_call(name, bound),
             _ if jsonfn::is_function(name) => jsonfn::bind_call(name, decay_args(bound)),
             _ if arrayfn::is_function(name) => arrayfn::bind_call(name, decay_args(bound)),
             _ if builtin::is_function(name) => self.table_call(schema, name, decay_args(bound), pos),
@@ -1819,7 +1843,7 @@ impl<'a> Binder<'a> {
     pub fn aggregate_of(&self, name: &str, args: &[Expr], star: bool, distinct: bool, spec: Option<&AggSpec>) -> Result<(Aggregate, DataType)> {
         let (arg, arg2, ty, ty2, in_deriv) = match args {
             [] if star && name == "count" => (None, None, DataType::BigInt, None, Derivation::None),
-            [k, v] if matches!(name, "jsonb_object_agg" | "json_object_agg") => {
+            [k, v] if name.starts_with("jsonb_object_agg") || name.starts_with("json_object_agg") => {
                 let (k, kt, _) = self.output_with_derivation(k)?;
                 let (v, vt, _) = self.output_with_derivation(v)?;
                 super::zone::depends_on_types(kt, DataType::Text);
@@ -1863,7 +1887,7 @@ impl<'a> Binder<'a> {
             }
             [a] => {
                 let (e, t, d) = self.output_with_derivation(a)?;
-                if matches!(name, "json_agg" | "jsonb_agg") {
+                if name.starts_with("json_agg") || name.starts_with("jsonb_agg") {
                     super::zone::depends_on_types(t, DataType::Text);
                 }
                 (Some(e), None, t, None, d)
@@ -1896,6 +1920,7 @@ impl<'a> Binder<'a> {
         }
         let missing = || no_match(format!("function {name}({}) does not exist", ty.base_name()));
         let exact = DataType::Numeric(None);
+        let (strict, unique) = (name.ends_with("_strict"), name.contains("_unique"));
         let (kind, result, deriv) = match name {
             "count" => (AggKind::Count, DataType::BigInt, Derivation::None),
             // jak w pgvector: sum i avg dla vector i halfvec (wynik tego samego typu, bez wymiaru)
@@ -1950,10 +1975,12 @@ impl<'a> Binder<'a> {
             }
             "bool_and" | "every" if ty == DataType::Boolean => (AggKind::BoolAnd, ty, Derivation::None),
             "bool_or" if ty == DataType::Boolean => (AggKind::BoolOr, ty, Derivation::None),
-            "jsonb_agg" => (AggKind::JsonbAgg, DataType::Jsonb, Derivation::None),
-            "jsonb_object_agg" if args.len() == 2 => (AggKind::JsonbObjectAgg, DataType::Jsonb, Derivation::None),
-            "json_agg" => (AggKind::JsonAgg { array: ty.element().is_some() || ty == DataType::Record }, DataType::Json, Derivation::None),
-            "json_object_agg" if args.len() == 2 => (AggKind::JsonObjectAgg, DataType::Json, Derivation::None),
+            "jsonb_agg" | "jsonb_agg_strict" => (AggKind::JsonbAgg { strict }, DataType::Jsonb, Derivation::None),
+            _ if name.starts_with("jsonb_object_agg") && args.len() == 2 => (AggKind::JsonbObjectAgg { strict, unique }, DataType::Jsonb, Derivation::None),
+            "json_agg" | "json_agg_strict" => {
+                (AggKind::JsonAgg { array: ty.element().is_some() || ty == DataType::Record, strict }, DataType::Json, Derivation::None)
+            }
+            _ if name.starts_with("json_object_agg") && args.len() == 2 => (AggKind::JsonObjectAgg { strict, unique }, DataType::Json, Derivation::None),
             "string_agg" if args.len() == 2 && ty == DataType::Text => (AggKind::StringAggText, DataType::Text, in_deriv),
             "string_agg" if args.len() == 2 && ty == DataType::Bytea => (AggKind::StringAggBytes, DataType::Bytea, Derivation::None),
             "array_agg" => {
@@ -2207,6 +2234,7 @@ impl<'a> Binder<'a> {
                 at(self.call(schema.as_ref(), name, args, *star, *distinct, *variadic, agg.as_deref(), *pos), *pos)?
             }
             Expr::Cast { expr, to, pos } => at(self.cast(expr, to), *pos)?,
+            Expr::Json(j) => self.bind_json(j)?,
         })
     }
 
@@ -2375,7 +2403,13 @@ impl<'a> Binder<'a> {
     /// `x::typ`, `CAST(x AS typ)`. `ARRAY[...]::typ[]` przekazuje typ elementów do literałów w środku (jak w PostgreSQL).
     #[inline(never)]
     fn cast(&self, expr: &Expr, to: &TypeName) -> Result<Typed> {
-        let to = self.resolve_type_name(to)?;
+        let to = match (self.resolve_type_name(to), to) {
+            (Err(e), TypeName::Custom { name, array: false }) if e.sqlstate() == "42704" => match self.row_type(name)? {
+                Some(row) => return self.cast_row(expr, row, name),
+                None => return Err(e),
+            },
+            (to, _) => to?,
+        };
         let e = match expr {
             Expr::Array(list, pos) if to.element().is_some() => at(self.array(list, to.element().map(|e| e.storage_type().general())), *pos)?,
             e => self.bind(e)?,
@@ -2383,7 +2417,7 @@ impl<'a> Binder<'a> {
         self.explicit_cast(e, to)
     }
 
-    fn explicit_cast(&self, e: Typed, to: DataType) -> Result<Typed> {
+    pub(super) fn explicit_cast(&self, e: Typed, to: DataType) -> Result<Typed> {
         let storage_to = to.storage_type();
         let string = |t: DataType| t.is_string() || t.is_bits();
         let (e, ty, d) = match e.1 {
@@ -3010,6 +3044,7 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
         Bound::Array(c) => Cow::Owned(arrayfn::eval_array(c, row, cx)?),
         Bound::User(c) => Cow::Owned(routine::eval_call(c, row, cx)?),
         Bound::Record(r) => Cow::Owned(eval_record(r, row, cx)?),
+        Bound::SqlJson(c) => Cow::Owned(sqljson::eval_sqljson(c, row, cx)?),
         Bound::DomainCheck(d) => {
             let v = cast(eval(&d.expr, row, cx)?.into_owned(), d.storage_type, d.explicit)?;
             domain::check_value(&v, d.is_array, &d.elem_levels, &d.levels, cx)?;

@@ -52,6 +52,7 @@ fn random_ranges_stay_in_bounds() {
     ] {
         assert_eq!(one(&s, sql), expected, "{sql}");
     }
+    assert_eq!(code(&s, "SELECT make_timestamptz(2026, 1, 1, 0, 0, 0, '+ß')"), "22023");
     assert_eq!(code(&s, "SELECT random(2, 1)"), "22023");
     assert_eq!(code(&s, "SELECT random(2.5, 1.5)"), "22023");
 }

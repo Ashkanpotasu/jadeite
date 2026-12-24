@@ -13,9 +13,33 @@ use super::{Bin, Expr, LEAVES, Lit, Method, Path, Step, Un, bin_name, datetime};
 use crate::error::{Error, Result, sql_err};
 use crate::interrupt;
 
+/// Zmienne `$nazwa`: dokument (`jsonb_path_*`) albo lista z `PASSING`.
+#[derive(Clone, Copy)]
+pub enum Vars<'a> {
+    None,
+    Json(&'a Jsonb),
+    Named(&'a [(String, Item)]),
+}
+
+impl<'a> From<Option<&'a Jsonb>> for Vars<'a> {
+    fn from(v: Option<&'a Jsonb>) -> Vars<'a> {
+        v.map_or(Vars::None, Vars::Json)
+    }
+}
+
+impl Vars<'_> {
+    fn get(self, name: &str) -> Option<Item> {
+        match self {
+            Vars::None => None,
+            Vars::Json(v) => v.root().field(name).map(|n| Item::Jsonb(n.to_jsonb())),
+            Vars::Named(list) => list.iter().find(|v| v.0 == name).map(|v| v.1.clone()),
+        }
+    }
+}
+
 pub(super) struct Ctx<'a> {
     root: Jsonb,
-    vars: Option<&'a Jsonb>,
+    vars: Vars<'a>,
     strict: bool,
     /// Funkcje `jsonb_path_*_tz`: wolno zamieniać i porównywać daty z użyciem strefy sesji.
     pub(super) tz: bool,
@@ -144,7 +168,7 @@ struct Found {
 
 // ---------------------------------------------------------------- wejścia
 
-fn context<'a>(path: &Path, root: Jsonb, vars: Option<&'a Jsonb>, tz: bool) -> Ctx<'a> {
+fn context<'a>(path: &Path, root: Jsonb, vars: Vars<'a>, tz: bool) -> Ctx<'a> {
     Ctx {
         root,
         vars,
@@ -159,7 +183,7 @@ fn context<'a>(path: &Path, root: Jsonb, vars: Option<&'a Jsonb>, tz: bool) -> C
 
 /// Elementy wyniku. Z `silent` błąd kończy pracę, ale zostawia to, co znaleziono przed nim.
 pub fn eval(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool, tz: bool) -> Result<Seq> {
-    let ctx = context(path, root, vars, tz);
+    let ctx = context(path, root, vars.into(), tz);
     let mut found = Found { items: Vec::new(), first: false };
     match item(&path.expr, &Item::Jsonb(ctx.root.clone()), &ctx, &mut found) {
         Err(e) if !silent || ctx.is_hard(&e) => Err(e),
@@ -169,10 +193,29 @@ pub fn eval(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool, tz: bo
 
 /// `@?` i `jsonb_path_exists`: czy ścieżka coś zwraca; `None` (NULL), gdy `silent` stłumił błąd.
 pub fn path_exists(path: &Path, root: Jsonb, vars: Option<&Jsonb>, silent: bool, tz: bool) -> Result<Option<bool>> {
-    let ctx = context(path, root, vars, tz);
+    let ctx = context(path, root, vars.into(), tz);
     match exists(&path.expr, &Item::Jsonb(ctx.root.clone()), &ctx) {
         Err(e) if !silent || ctx.is_hard(&e) => Err(e),
         r => Ok(r.ok()),
+    }
+}
+
+/// Dla funkcji SQL/JSON: wewnętrzny błąd wolno zastąpić klauzulą `ON ERROR`, zewnętrzny jest twardy.
+pub fn try_eval(path: &Path, root: Jsonb, vars: Vars) -> Result<Result<Seq>> {
+    let ctx = context(path, root, vars, true);
+    let mut found = Found { items: Vec::new(), first: false };
+    match item(&path.expr, &Item::Jsonb(ctx.root.clone()), &ctx, &mut found) {
+        Err(e) if ctx.is_hard(&e) => Err(e),
+        Err(e) => Ok(Err(e)),
+        Ok(_) => Ok(Ok(found.items)),
+    }
+}
+
+pub fn try_exists(path: &Path, root: Jsonb, vars: Vars) -> Result<Result<bool>> {
+    let ctx = context(path, root, vars, true);
+    match exists(&path.expr, &Item::Jsonb(ctx.root.clone()), &ctx) {
+        Err(e) if ctx.is_hard(&e) => Err(e),
+        r => Ok(r),
     }
 }
 
@@ -196,8 +239,7 @@ fn item(e: &Expr, cur: &Item, ctx: &Ctx, found: &mut Found) -> Result<bool> {
         Expr::Current => cur.clone(),
         Expr::Last => Item::number(Numeric::from(ctx.last.get())),
         Expr::Var(name) => {
-            let value = ctx.vars.and_then(|v| v.root().field(name));
-            Item::Jsonb(value.ok_or_else(|| sql_err("42704", format!("could not find jsonpath variable \"{name}\"")))?.to_jsonb())
+            ctx.vars.get(name).ok_or_else(|| sql_err("42704", format!("could not find jsonpath variable \"{name}\"")))?
         }
         Expr::Lit(l) => match l {
             Lit::Num(n) => Item::number(n.clone()),

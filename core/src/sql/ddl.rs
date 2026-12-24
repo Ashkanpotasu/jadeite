@@ -2962,6 +2962,7 @@ fn drop_columns(
 
 fn expr_uses_collation(e: &Expr, schema: &str, name: &str) -> bool {
     match e {
+        Expr::Json(j) => j.exprs().any(|x| expr_uses_collation(x, schema, name)),
         Expr::Collate { expr, collation, .. } => {
             (collation.name.text == name && collation.schema_str().is_none_or(|s| s == schema))
                 || expr_uses_collation(expr, schema, name)
@@ -3029,7 +3030,10 @@ fn from_uses_collation(f: &From, schema: &str, name: &str) -> bool {
                 || from_uses_collation(right, schema, name)
                 || matches!(on, JoinOn::On(e) if expr_uses_collation(e, schema, name))
         }
-        From::Function(f) => f.all_args().any(|e| expr_uses_collation(e, schema, name)),
+        From::Function(f) => {
+            let named = |c: &ObjectName| c.name.text == name && c.schema_str().is_none_or(|s| s == schema);
+            f.all_args().any(|e| expr_uses_collation(e, schema, name)) || f.all_fields().any(|d| d.collation.as_ref().is_some_and(named))
+        }
     }
 }
 
@@ -3182,7 +3186,8 @@ pub fn alter_type(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alter
                 return Ok(());
             }
             catalog::save_enum(w, &def)?;
-            refresh_enums(w, env)
+            refresh_enums(w, env)?;
+            routine::rebuild_label_indexes(w, env)
         }
         AlterTypeAction::RenameValue { old, new } => {
             check_enum_label_len(new, name.pos())?;
@@ -3200,7 +3205,8 @@ pub fn alter_type(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alter
             l.label = new.clone();
             def.labels[idx] = Arc::new(l);
             catalog::save_enum(w, &def)?;
-            refresh_enums(w, env)
+            refresh_enums(w, env)?;
+            routine::rebuild_label_indexes(w, env)
         }
         AlterTypeAction::RenameTo(new_name) => {
             if def.name == new_name.text {
@@ -3434,7 +3440,8 @@ pub fn alter_domain(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alt
         AlterDomainAction::DropNotNull => {
             def.not_null = false;
             catalog::save_domain(w, &def)?;
-            refresh_types(w, env)
+            refresh_types(w, env)?;
+            routine::rebuild_domain_indexes(w, env)
         }
         AlterDomainAction::RenameTo(new_name) => rename_domain(w, env, &def, new_name),
         AlterDomainAction::RenameConstraint { old, new } => {
@@ -3457,7 +3464,8 @@ pub fn alter_domain(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alt
             };
             def.checks.remove(pos);
             catalog::save_domain(w, &def)?;
-            refresh_types(w, env)
+            refresh_types(w, env)?;
+            routine::rebuild_domain_indexes(w, env)
         }
         AlterDomainAction::ValidateConstraint(cname) => {
             let Some(pos) = def.checks.iter().position(|c| c.name == cname.text) else {
@@ -3626,6 +3634,9 @@ fn type_name_matches(ty: &TypeName, schema: &str, name: &str) -> bool {
 
 fn expr_uses_type(e: &Expr, schema: &str, name: &str) -> bool {
     match e {
+        Expr::Json(j) => {
+            j.returning.as_ref().is_some_and(|t| type_name_matches(t, schema, name)) || j.exprs().any(|x| expr_uses_type(x, schema, name))
+        }
         Expr::Cast { expr, to, .. } => type_name_matches(to, schema, name) || expr_uses_type(expr, schema, name),
         Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } | Expr::WholeRow { .. } => false,
         Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().any(|x| expr_uses_type(x, schema, name)),
@@ -3690,7 +3701,9 @@ fn from_uses_type(f: &From, schema: &str, name: &str) -> bool {
                 || from_uses_type(right, schema, name)
                 || matches!(on, JoinOn::On(e) if expr_uses_type(e, schema, name))
         }
-        From::Function(f) => f.all_args().any(|e| expr_uses_type(e, schema, name)),
+        From::Function(f) => {
+            f.types().any(|t| type_name_matches(t, schema, name)) || f.all_args().any(|e| expr_uses_type(e, schema, name))
+        }
     }
 }
 

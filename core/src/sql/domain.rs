@@ -267,7 +267,11 @@ pub(crate) fn bind_check_expr(
     let scope = [ScopeTable { schema: None, visible: "", table: &table, offset: 0, row: TableRow::Stored }];
     let now = OnceCell::new();
     let b = Binder { tables: &scope, ..Binder::plain(&[], &now, lookup) };
-    let (bound, ty, _) = expr::in_schema(lookup, &def.schema, || b.bind(&e))?;
+    let bind = || expr::in_schema(lookup, &def.schema, || b.bind(&e));
+    let (bound, ty, _) = match lookup.and_then(|l| l.recorder()) {
+        Some(r) => r.check(bind)?,
+        None => bind()?,
+    };
     match expr::coerce((bound, ty, Derivation::None), DataType::Boolean)? {
         (bound, expr::Ty::Is(DataType::Boolean), _) => Ok(bound),
         (_, ty, _) => Err(sql_err("42804", format!("argument of CHECK must be type boolean, not type {}", ty.name()))),

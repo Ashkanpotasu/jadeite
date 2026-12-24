@@ -159,7 +159,19 @@ functions:
 
 - **Operators:** `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-`, `#-`.
 - **Functions:** `jsonb_set`, `jsonb_insert`, `jsonb_build_object`, `jsonb_strip_nulls`, `jsonb_pretty`, and more.
-- **Aggregates:** `json_agg`, `json_object_agg`, `jsonb_agg`, `jsonb_object_agg`.
+- **Aggregates:** `json_agg`, `json_object_agg`, `jsonb_agg`, `jsonb_object_agg`, and their `_strict` and `_unique` variants (0.11.0).
+- **SQL/JSON standard** (0.11.0): `JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`, `JSON_TABLE`, `IS JSON`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_OBJECTAGG`, `JSON_ARRAYAGG`, `JSON_SCALAR`, `JSON_SERIALIZE`:
+
+    ```sql
+    SELECT o.id, i.*
+    FROM orders o, JSON_TABLE(o.body, '$.items[*]' COLUMNS (
+      line FOR ORDINALITY,
+      sku text,
+      price numeric(10, 2) DEFAULT 0 ON EMPTY
+    )) i;
+    ```
+
+- **Documents as rows** (0.11.0): `jsonb_to_recordset(j) AS x(id int, name text)`, `jsonb_populate_recordset(NULL::my_table, j)` and their `json_` and single-row variants.
 - **Indexes:** GIN with `jsonb_ops` (`@>`, `?`, `?|`, `?&`) or the smaller `jsonb_path_ops` (`@>` only).
 - **SQL/JSON path:** the `jsonpath` type, operators `@?` and `@@`, and functions `jsonb_path_exists`,
   `jsonb_path_match`, `jsonb_path_query_first`, `jsonb_path_query_array`, `jsonb_path_query` (in `FROM`).

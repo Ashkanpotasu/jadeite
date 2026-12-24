@@ -18,6 +18,9 @@ fn variants(function: &str) -> &'static [(&'static [&'static str], &'static [Omi
         | "jsonb_path_query_first_tz" => &[(&["target", "path", "vars", "silent"], &[EmptyObject, No])],
         "jsonb_array_elements" | "jsonb_array_elements_text" | "json_array_elements" | "json_array_elements_text" | "jsonb_each"
         | "jsonb_each_text" | "json_each" | "json_each_text" => &[(&["from_json"], &[])],
+        "jsonb_strip_nulls" | "json_strip_nulls" => &[(&["target", "strip_in_arrays"], &[No])],
+        "json_populate_record" | "json_populate_recordset" => &[(&["base", "from_json", "use_json_as_text"], &[No])],
+        "jsonb_populate_record" | "jsonb_populate_recordset" | "jsonb_populate_record_valid" => &[(&["base", "from_json"], &[])],
         "regexp_match" | "regexp_matches" | "regexp_like" | "regexp_split_to_array" | "regexp_split_to_table" => {
             &[(&["string", "pattern"], &[]), (&["string", "pattern", "flags"], &[])]
         }

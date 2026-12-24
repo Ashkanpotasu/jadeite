@@ -221,6 +221,7 @@ fn collect_calls_expr(e: &Expr, calls: &mut Vec<String>, tables: &mut Vec<String
     match e {
         Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } | Expr::WholeRow { .. } => {}
         Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().for_each(|x| collect_calls_expr(x, calls, tables)),
+        Expr::Json(j) => j.exprs().for_each(|x| collect_calls_expr(x, calls, tables)),
         Expr::Not(x)
         | Expr::Neg(x, _)
         | Expr::Plus(x, _)
@@ -333,6 +334,7 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
         match e {
             Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } | Expr::WholeRow { .. } => {}
             Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().for_each(|x| walk_expr(x, calls, tables)),
+            Expr::Json(j) => j.exprs().for_each(|x| walk_expr(x, calls, tables)),
             Expr::Not(x)
             | Expr::Neg(x, _)
             | Expr::Plus(x, _)
@@ -728,6 +730,7 @@ pub fn rename_in_expr(text: &str, old: &str, new: &str, table: bool) -> Result<S
     Ok(out)
 }
 
+mod json;
 pub mod plpgsql;
 
 struct Parser<'a> {
@@ -4569,22 +4572,34 @@ impl<'a> Parser<'a> {
             args = named::arrange(name.schema_str(), &name.name, args, names)?;
         }
         self.expect_op(")")?;
-        Ok((FuncRef { name, args, variadic, ordinality: false, alias: None, columns: Vec::new(), others: Vec::new() }, height))
+        let f = FuncRef {
+            name,
+            args,
+            variadic,
+            ordinality: false,
+            alias: None,
+            columns: Vec::new(),
+            others: Vec::new(),
+            fields: Vec::new(),
+            json_table: None,
+        };
+        Ok((f, height))
     }
 
     /// `f(...) [WITH ORDINALITY] [AS] alias [(kolumny)]` albo `ROWS FROM (f(...), g(...)) ...` (`first` = już przeczytana funkcja).
     fn function_item(&mut self, first: Option<ObjectName>) -> Result<(From, usize)> {
         let (mut f, height) = match first {
+            Some(name) if name.schema.is_none() && name.name.text == "json_table" => self.json_table(name)?,
             Some(name) => self.function_call(name)?,
             None => {
                 self.expect_op("(")?;
                 let mut height = 0;
                 let mut list = self.comma_list(|p| {
                     let name = p.object_name()?;
-                    let (f, h) = p.function_call(name)?;
+                    let (mut f, h) = p.function_call(name)?;
                     height = height.max(h);
-                    if p.is_kw("as") {
-                        return Err(p.unsupported("a column definition list"));
+                    if p.eat_kw("as") {
+                        f.fields = p.field_defs()?;
                     }
                     Ok(f)
                 })?;
@@ -4597,27 +4612,44 @@ impl<'a> Parser<'a> {
         f.ordinality = self.eat_kws(&["with", "ordinality"]);
         let pos = self.pos();
         let alias = match self.eat_kw("as") {
+            true if self.is_op("(") => None,
             true => Some(self.name()?),
             false => self.alias(&[])?.map(|text| Name { text, pos }),
         };
-        f.columns = if alias.is_some() && self.is_op("(") { self.names()? } else { Vec::new() };
+        // `AS x(a, b)` to same nazwy, a `AS x(a int, b text)` i `AS (a int)` – kolumny z typami
+        let typed = alias.is_none() || !matches!(self.peek_at(2), Tok::Op("," | ")"));
+        if self.is_op("(") && typed {
+            let pos = self.pos();
+            f.fields = self.field_defs()?;
+            if f.ordinality {
+                return Err(sql_err_at("42601", "WITH ORDINALITY cannot be used with a column definition list", pos));
+            }
+        } else if self.is_op("(") {
+            f.columns = self.names()?;
+        }
         f.alias = alias;
         Ok((From::Function(Box::new(f)), self.check_height(height + 1)?))
     }
 
     /// `SELECT ... )` po otwartym nawiasie. Zwraca też wysokość (do limitu zagnieżdżenia).
     fn subquery(&mut self) -> Result<(Box<Select>, usize)> {
-        if let Some(place) = self.no_subquery {
-            return Err(sql_err_at("0A000", format!("cannot use subquery in {place}"), self.pos()));
-        }
         if !self.starts_query() {
             return Err(self.unexpected());
+        }
+        let out = self.open_subquery()?;
+        self.expect_op(")")?;
+        Ok(out)
+    }
+
+    /// Podzapytanie bez nawiasu zamykającego.
+    fn open_subquery(&mut self) -> Result<(Box<Select>, usize)> {
+        if let Some(place) = self.no_subquery {
+            return Err(sql_err_at("0A000", format!("cannot use subquery in {place}"), self.pos()));
         }
         self.depth += SUBQUERY_HEIGHT;
         self.check_height(self.depth)?;
         let outer = std::mem::take(&mut self.tallest);
         let select = self.select()?;
-        self.expect_op(")")?;
         let height = self.check_height(self.tallest + SUBQUERY_HEIGHT)?;
         self.tallest = outer.max(height);
         self.depth -= SUBQUERY_HEIGHT;
@@ -5103,8 +5135,11 @@ impl<'a> Parser<'a> {
             self.advance();
             let call = function("is_normalized", vec![*expr, Expr::String(form.into())], pos);
             return Ok((if not { Expr::Not(bx(call)) } else { call }, self.check_height(lh + 2)?));
+        } else if self.eat_kw("json") {
+            let test = self.is_json(*expr, pos)?;
+            return Ok((if not { Expr::Not(bx(test)) } else { test }, self.check_height(lh + 2)?));
         } else {
-            self.reject(&["json", "document"])?;
+            self.reject(&["document"])?;
             return Err(self.unexpected());
         };
         Ok((e, lh + 1))
@@ -5266,6 +5301,7 @@ impl<'a> Parser<'a> {
                     self.i += 2;
                     return self.special_call(&w, pos);
                 }
+                w if matches!(self.peek_at(1), Tok::Op("(")) && json::is_syntax(w) => return self.json_call(w, pos),
                 // słowa zastrzeżone, które mogą być nazwą funkcji
                 "left" | "right" if matches!(self.peek_at(1), Tok::Op("(")) => {
                     self.i += 2;
@@ -5552,6 +5588,20 @@ impl<'a> Parser<'a> {
             height = self.check_height(height.max(self.tallest))?;
             self.tallest = outer;
         }
+        self.call_end(schema, name, args, height, [star, distinct, variadic], order)
+    }
+
+    /// Koniec wywołania od nawiasu zamykającego.
+    #[inline(never)]
+    fn call_end(
+        &mut self,
+        schema: Option<Name>,
+        name: Name,
+        args: Vec<Expr>,
+        mut height: usize,
+        [star, distinct, variadic]: [bool; 3],
+        mut order: Vec<OrderItem>,
+    ) -> Result<Tall> {
         self.expect_op(")")?;
         let within = self.eat_kws(&["within", "group"]);
         if within {

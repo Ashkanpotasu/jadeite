@@ -34,7 +34,10 @@ pub enum JsonOp {
     Insert,
     /// `jsonb_set_lax`: co zrobić z NULL-em, mówi ostatni argument.
     SetLax,
+    /// Drugi argument: usuwaj też `null` z tablic.
     StripNulls,
+    /// `json(b)_object(text[] [, text[]])`
+    FromPairs { json: bool },
     Pretty,
     ExtractPath { text: bool },
     ExtractPathVariadic { text: bool },
@@ -164,6 +167,9 @@ pub fn is_function(name: &str) -> bool {
             | "jsonb_insert"
             | "jsonb_set_lax"
             | "jsonb_strip_nulls"
+            | "json_strip_nulls"
+            | "json_object"
+            | "jsonb_object"
             | "jsonb_pretty"
             | "jsonb_extract_path"
             | "jsonb_extract_path_text"
@@ -230,16 +236,32 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
             let json = name == "json_build_array";
             Ok(call(JsonOp::BuildArray { json }, any(args)?, if json { Ty::Is(DataType::Json) } else { JSONB }))
         }
-        "jsonb_typeof" | "json_typeof" | "jsonb_array_length" | "json_array_length" | "jsonb_strip_nulls" | "jsonb_pretty" => {
+        "jsonb_typeof" | "json_typeof" | "jsonb_array_length" | "json_array_length" | "jsonb_pretty" => {
             let [a] = <[Typed; 1]>::try_from(args).map_err(|_| missing())?;
             let e = of_type(a, doc_type)?.ok_or_else(missing)?;
             let (op, ty) = match name {
                 "jsonb_typeof" | "json_typeof" => (JsonOp::Typeof, TEXT),
                 "jsonb_array_length" | "json_array_length" => (JsonOp::ArrayLength, Ty::Is(DataType::Integer)),
-                "jsonb_strip_nulls" => (JsonOp::StripNulls, JSONB),
                 _ => (JsonOp::Pretty, TEXT),
             };
             Ok(call(op, vec![e], ty))
+        }
+        "jsonb_strip_nulls" | "json_strip_nulls" => {
+            let mut args = args.into_iter();
+            let (Some(doc), arrays, None) = (args.next(), args.next(), args.next()) else { return Err(missing()) };
+            let mut out = vec![of_type(doc, doc_type)?.ok_or_else(missing)?];
+            if let Some(a) = arrays {
+                out.push(of_type(a, DataType::Boolean)?.ok_or_else(missing)?);
+            }
+            Ok(call(JsonOp::StripNulls, out, Ty::Is(doc_type)))
+        }
+        // `json_object(text[] [, text[]])`; składnia ze standardu idzie przez `sqljson.rs`
+        "json_object" | "jsonb_object" => {
+            if !(1..=2).contains(&args.len()) {
+                return Err(missing());
+            }
+            let args = args.into_iter().map(|a| text_array(a)?.ok_or_else(missing)).collect::<Result<_>>()?;
+            Ok(call(JsonOp::FromPairs { json: name == "json_object" }, args, Ty::Is(doc_type)))
         }
         "jsonb_set_lax" => {
             if !(3..=5).contains(&args.len()) {
@@ -403,8 +425,42 @@ fn array_path(arr: &super::array::Array) -> Vec<Option<String>> {
     arr.elements().iter().map(|v| v.as_str().map(str::to_string)).collect()
 }
 
+/// Obiekt z tablicy `{klucz, wartość, ...}` (albo `{{klucz, wartość}, ...}`) lub z dwóch tablic: kluczy i wartości.
+fn from_pairs(a: &super::array::Array, values: Option<&super::array::Array>, json: bool) -> Result<Value> {
+    let wrong = |msg: &str| Err(err("2202E", msg, None));
+    let (na, nb) = (a.dims().len(), values.map_or(0, |b| b.dims().len()));
+    let all = a.elements();
+    let pairs: Vec<(&Value, &Value)> = match values {
+        Some(_) if na > 1 || na != nb => return wrong("wrong number of array subscripts"),
+        Some(b) if b.elements().len() != all.len() => return wrong("mismatched array dimensions"),
+        Some(b) => all.iter().zip(b.elements()).collect(),
+        None if na > 2 => return wrong("wrong number of array subscripts"),
+        None if na == 2 && a.dims()[1].len != 2 => return wrong("array must have two columns"),
+        None if all.len() % 2 == 1 => return wrong("array must have even number of elements"),
+        None => all.as_chunks().0.iter().map(|[k, v]| (k, v)).collect(),
+    };
+    if pairs.iter().any(|p| p.0.is_null()) {
+        return Err(null_key(true, 0));
+    }
+    if !json {
+        let tree = |v: &Value| v.as_str().map_or(Tree::Null, |s| Tree::String(s.into()));
+        return Ok(jsonb(Tree::object(pairs.into_iter().map(|(k, v)| (key_text(k), tree(v))).collect())));
+    }
+    let mut s = String::from("{");
+    for (k, v) in pairs {
+        if s.len() > 1 {
+            s.push_str(", ");
+        }
+        json::escape(&key_text(k), &mut s);
+        s.push_str(" : ");
+        json::write_value(v, &mut s)?;
+    }
+    s.push('}');
+    Ok(Value::Json(Json::from_stored(s)))
+}
+
 /// Błąd klucza NULL; `json_build_object` i `jsonb_build_object` mają w PostgreSQL różne kody.
-fn null_key(json: bool, argument: usize) -> crate::Error {
+pub(super) fn null_key(json: bool, argument: usize) -> crate::Error {
     if json {
         err("22004", "null value not allowed for object key", None)
     } else {
@@ -644,7 +700,20 @@ pub fn eval_json(c: &JsonCall, row: &[Value], cx: Subqueries) -> Result<Value> {
                 json::set(target.root(), &path, new, true, Some(*flag))?
             })
         }
-        (JsonOp::StripNulls, [Value::Jsonb(j)]) => jsonb(json::strip_nulls(j.root().to_tree())),
+        (JsonOp::StripNulls, [doc, rest @ ..]) => {
+            let arrays = matches!(rest, [Value::Boolean(true)]);
+            match doc {
+                Value::Jsonb(j) => jsonb(json::strip_nulls(j.root().to_tree(), arrays)),
+                v => {
+                    let text = v.to_string();
+                    let mut out = String::new();
+                    json::write_without_nulls(&text, &json::parse(&text)?, arrays, &mut out);
+                    Value::Json(Json::from_stored(out))
+                }
+            }
+        }
+        (JsonOp::FromPairs { json }, [Value::Array(a)]) => from_pairs(a, None, json)?,
+        (JsonOp::FromPairs { json }, [Value::Array(a), Value::Array(b)]) => from_pairs(a, Some(b), json)?,
         (JsonOp::Pretty, [Value::Jsonb(j)]) => {
             let mut s = String::new();
             j.root().pretty(&mut s, 0);

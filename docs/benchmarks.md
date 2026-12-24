@@ -837,3 +837,6 @@ Fat LTO wydłuża budowanie jednego programu z ok. 30 do 66 s, więc od 23b maj�
 
 23d (`RETURNING old/new`, `NULLS NOT DISTINCT`, format 27) wobec 23c: 21 pomiarów SQL, stara i nowa wersja naprzemiennie po 5 razy, różnice od −3,6% do +4,0% (największa: UPDATE po kluczu z `RETURNING`, w powtórzeniu +2,2%). `bench.rs` bez zmian.
 23e (wiersz jako wartość) wobec 23d: 21 pomiarów SQL, stara i nowa wersja naprzemiennie po 5 razy, różnice od −1,7% do +3,1% (największa: grupowanie po liczbie). `bench.rs` nie był uruchamiany.
+
+23f (SQL/JSON) wobec 23e: 21 pomiarów SQL, stara i nowa wersja naprzemiennie po 5 razy, różnice od −2,1% do +2,0%, a sortowanie z LIMIT +5,4% (czas; niepowtórzone). `bench.rs` nie był uruchamiany.
+Nowe funkcje na 100 tys. dokumentów po dwa obiekty (200 tys. wierszy; mediana z 9): `jsonb_array_elements` z `->>` 100 ms, `jsonb_to_recordset` 99 ms, `JSON_TABLE` 206 ms (każda kolumna to osobna ścieżka); jedna wartość z dokumentu: `->>` 45 ms, `JSON_VALUE` 66 ms.

@@ -881,8 +881,7 @@ fn zone_of(name: &str) -> Result<Zone> {
     let Some(digits) = name.strip_prefix(['+', '-']) else { return Zone::find(name) };
     let parts: Option<Vec<i64>> = match digits.len() {
         3 | 4 if !digits.contains(':') => {
-            let (h, m) = digits.split_at(digits.len() - 2);
-            [h, m].iter().map(|p| p.parse().ok()).collect()
+            digits.split_at_checked(digits.len() - 2).and_then(|(h, m)| [h, m].iter().map(|p| p.parse().ok()).collect())
         }
         _ => digits.split(':').map(|p| p.parse().ok().filter(|_| p.len() <= 2)).collect(),
     };

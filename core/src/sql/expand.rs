@@ -40,6 +40,12 @@ impl Binder<'_> {
         if variadic {
             return Err(no_match(format!("function {name}(VARIADIC ...) does not exist")));
         }
+        if super::sqljson::is_set(name) {
+            let (args, source, shape) = self.record_set(name, self.bind_all(args)?)?;
+            let mut scan = FuncScan::json(name, args, false, source);
+            scan.shape = Some(shape.clone());
+            return Ok(add(list, self.same_srf, scan, DataType::Record, Some(Derivation::Fields(shape))));
+        }
         // argumenty przed dużą ramką stosu `expansion`, jak w `Binder::call`
         expansion(list, self.same_srf, name, self.bind_all(args)?)
     }

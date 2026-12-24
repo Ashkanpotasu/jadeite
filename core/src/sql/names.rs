@@ -94,7 +94,7 @@ fn find(text: &str) -> Result<Vec<Found>> {
             Some(n) => (Some(name.to_string()), n.to_string()),
             None => (None, name.to_string()),
         };
-        let kind = if is_op(before, "::") || word(before, "as") {
+        let kind = if is_op(before, "::") || word(before, "as") || word(before, "returning") {
             Kind::Type
         } else if word(before, "collate") {
             Kind::Collation

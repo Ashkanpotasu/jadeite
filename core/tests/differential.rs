@@ -173,6 +173,8 @@ const INDEXES: &[&str] = &[
     "CREATE INDEX ON {T} (dt, ts)",
     "CREATE INDEX ON {T} (lower(s))",
     "CREATE INDEX ON {T} ((j->>'k'))",
+    "CREATE INDEX ON {T} (JSON_VALUE(j, '$.k'))",
+    "CREATE INDEX ON {T} (JSON_VALUE(j, '$.k' RETURNING numeric), id) WHERE JSON_EXISTS(j, '$.k')",
     "CREATE INDEX ON {T} ((a::bigint + 1))",
     "CREATE INDEX ON {T} (b) WHERE a > 0",
     "CREATE INDEX ON {T} (s) WHERE s IS NOT NULL",
@@ -203,14 +205,15 @@ const INDEXES: &[&str] = &[
 
 fn atom(rng: &mut Rng, q: &str) -> String {
     if rng.below(8) == 0 {
-        let e = rng.pick(&["lower(s)", "j->>'k'", "a::bigint + 1", "j->'k'"]);
+        let e = rng.pick(&["lower(s)", "j->>'k'", "JSON_VALUE(j, '$.k')", "JSON_VALUE(j, '$.k' RETURNING numeric)", "a::bigint + 1", "j->'k'"]);
         let k = match e {
             "lower(s)" => rng.pick(&["'a'", "'ab'", "'żółw'", "'A'", "''"]),
-            "j->>'k'" => rng.pick(&["'a'", "'1'", "'1.0'", "'b'", "NULL"]),
+            "JSON_VALUE(j, '$.k' RETURNING numeric)" => rng.pick(&["1", "1.00", "0", "'1'", "NULL"]),
+            "j->>'k'" | "JSON_VALUE(j, '$.k')" => rng.pick(&["'a'", "'1'", "'1.0'", "'b'", "NULL"]),
             "a::bigint + 1" => rng.pick(&["1", "2", "8", "0", "101", "2.5"]),
             _ => rng.pick(&["'\"a\"'", "'1'", "'null'"]),
         };
-        let e = e.replace("s)", &format!("{q}s)")).replace("j-", &format!("{q}j-")).replace("a::", &format!("{q}a::"));
+        let e = e.replace("s)", &format!("{q}s)")).replace("j-", &format!("{q}j-")).replace("(j,", &format!("({q}j,")).replace("a::", &format!("{q}a::"));
         return format!("{e} {} {k}", rng.pick(&["=", "<", ">=", "<>"]));
     }
     if rng.below(8) == 0 {
@@ -340,7 +343,7 @@ fn random_query(rng: &mut Rng) -> String {
     let c2 = if rng.below(2) == 0 { c } else { &COLS[rng.below(COLS.len())] };
     let (a, b) = (c.name, c2.name);
     let limit = 1 + rng.below(20);
-    match rng.below(41) {
+    match rng.below(44) {
         0 => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY id"),
         1 => format!("SELECT id FROM {{T}} WHERE {a} = {} AND {p} ORDER BY id", rng.pick(c.consts)),
         2 => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY {a}, id LIMIT {limit}"),
@@ -413,6 +416,10 @@ fn random_query(rng: &mut Rng) -> String {
         38 => format!("SELECT x, count(y), (min(y)).id FROM (SELECT id % 5 AS k, a % 3 AS a FROM {{T}} WHERE {p}) x JOIN (SELECT id % 5 AS k, a % 3 AS a, id FROM {{T}} WHERE {p2}) y ON x = ROW(y.k, y.a) GROUP BY x ORDER BY x"),
         39 => format!("SELECT r, (r).f1 FROM (SELECT ROW({a}, id) AS r FROM {{T}} WHERE {p}) q ORDER BY r{} LIMIT {limit}", rng.pick(&["", " DESC"])),
         40 => format!("SELECT id, g FROM {{T}} x, ROWS FROM (generate_series(1, x.id % 3), generate_series(x.id, x.id + 1)) AS g(a, b) WHERE {px} ORDER BY id, g LIMIT {limit}"),
+        // SQL/JSON (0.11.0): indeksy na wyrażeniach, rozwijanie dokumentu wiersz po wierszu, dokument jako wiersz
+        41 => format!("SELECT id, JSON_VALUE(j, '$.k' RETURNING numeric) AS v FROM {{T}} WHERE JSON_EXISTS(j, '$.k') AND {p} ORDER BY v{}, id LIMIT {limit}", rng.pick(&["", " DESC"])),
+        42 => format!("SELECT x.id, t.* FROM {{T}} x LEFT JOIN JSON_TABLE(x.j, '$[*]' COLUMNS (n FOR ORDINALITY, k text, v int PATH '$')) t ON t.k = x.s OR {px} ORDER BY x.id, t.n LIMIT 300"),
+        43 => format!("SELECT x.id, r.k, y.id FROM {{T}} x, jsonb_to_recordset(JSON_ARRAY(x.j RETURNING jsonb)) AS r(k text), {{T}} y WHERE jsonb_typeof(x.j) = 'object' AND y.s = r.k AND {px} ORDER BY 1, 3 LIMIT 300"),
         36 => format!("SELECT percentile_disc(0.3) WITHIN GROUP (ORDER BY id DESC), rank(20) WITHIN GROUP (ORDER BY id), mode() WITHIN GROUP (ORDER BY id) FROM {{T}} WHERE {p}"),
         _ => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY id"),
     }

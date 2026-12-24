@@ -35,6 +35,7 @@ mod vector;
 mod interval;
 mod json;
 mod jsonfn;
+mod sqljson;
 mod srf;
 mod labels;
 mod lexer;

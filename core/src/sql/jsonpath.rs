@@ -4,6 +4,9 @@
 //! Tryb **lax** (domyślny): tablice rozwijane automatycznie o jeden poziom, brakujące klucze i złe indeksy dają pusty wynik. **strict**: błędy.
 //! Błędy tłumi `silent` w funkcjach `jsonb_path_*`.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use super::expr::Bound;
 use super::json::{Jsonb, Kind, Tree};
 use super::numeric::Numeric;
@@ -19,7 +22,7 @@ mod run;
 use run::Ctx;
 
 pub use parser::parse;
-pub use run::{Item, eval, item_jsonb, path_exists};
+pub use run::{Item, Vars, eval, item_jsonb, path_exists, try_eval, try_exists};
 
 pub struct Path {
     expr: Expr,
@@ -166,6 +169,17 @@ fn reads_dates(e: &Expr) -> bool {
     }
 }
 
+/// Jak [`parse`], ale pamięta ostatnią ścieżkę: `JSON_VALUE(j, '$.a')` ma tę samą w każdym wierszu.
+pub fn parse_cached(text: &str) -> Result<Rc<Path>> {
+    thread_local!(static LAST: RefCell<Option<(String, Rc<Path>)>> = const { RefCell::new(None) });
+    if let Some(p) = LAST.with_borrow(|l| l.as_ref().filter(|l| l.0 == text).map(|l| l.1.clone())) {
+        return Ok(p);
+    }
+    let path = Rc::new(parse(text)?);
+    LAST.set(Some((text.to_string(), path.clone())));
+    Ok(path)
+}
+
 /// Zgłasza zależność ścieżki od strefy sesji. Nawet bez `_tz` zależą od niej skróty stref we wzorcu i `.time_tz()` z chwili, a PostgreSQL
 /// pozwala na taki indeks. Dlatego indeks jest liczony w UTC i używają go tylko sesje w UTC.
 pub fn watch_zone(path: &Bound) {
@@ -180,7 +194,7 @@ pub fn watch_zone(path: &Bound) {
 
 // ---------------------------------------------------------------- druk kanoniczny
 
-fn quote(s: &str) -> String {
+pub fn quote(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {

@@ -894,6 +894,7 @@ pub fn output_name(e: &Expr) -> String {
         Expr::WholeRow { table, .. } => table.text.clone(),
         Expr::Expand(e) => output_name(e),
         Expr::Row(..) => "row".into(),
+        Expr::Json(j) => j.op.name().into(),
         // operator jednoargumentowy zapisany jako wywołanie (`~ x`, `|/ x`) nie daje nazwy
         Expr::Call { name, .. } if matches!(name.as_str(), "~" | "|/" | "||/") => "?column?".into(),
         Expr::Call { name, .. } => name.clone(),

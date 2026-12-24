@@ -13,6 +13,7 @@ use super::array::{element_text, is_space};
 use super::ast::{Expr, Name};
 use super::collation::{Collation, Derivation};
 use super::expr::{Binder, Bound, ScopeTable, Subqueries, TableRow, Ty, Typed, eval};
+use super::sqljson::RowType;
 use super::types::{DataType, Value};
 use crate::error::{Result, sql_err, sql_err_at};
 
@@ -209,20 +210,22 @@ pub enum RecordOp {
     Build { parts: Vec<Bound>, shape: Arc<Shape>, nullable: bool },
     /// `(wiersz).pole`
     Field { expr: Bound, index: usize },
+    /// `wiersz::tabela`
+    Cast { expr: Bound, row: Arc<RowType> },
 }
 
 impl RecordOp {
     pub fn children_mut(&mut self) -> Vec<&mut Bound> {
         match self {
             RecordOp::Build { parts, .. } => parts.iter_mut().collect(),
-            RecordOp::Field { expr, .. } => vec![expr],
+            RecordOp::Field { expr, .. } | RecordOp::Cast { expr, .. } => vec![expr],
         }
     }
 
     pub fn columns(&self, out: &mut Vec<usize>) {
         match self {
             RecordOp::Build { parts, .. } => parts.iter().for_each(|p| p.columns(out)),
-            RecordOp::Field { expr, .. } => expr.columns(out),
+            RecordOp::Field { expr, .. } | RecordOp::Cast { expr, .. } => expr.columns(out),
         }
     }
 }
@@ -245,6 +248,7 @@ pub fn eval_record<'a>(op: &'a RecordOp, row: &'a [Value], cx: Subqueries<'a>) -
             Cow::Owned(Value::Record(mut r)) if *index < r.values.len() => r.values.swap_remove(*index),
             _ => Value::Null,
         }),
+        RecordOp::Cast { expr, row: to } => to.cast(eval(expr, row, cx)?.into_owned(), cx),
     }
 }
 

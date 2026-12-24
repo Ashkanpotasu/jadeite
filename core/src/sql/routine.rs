@@ -505,6 +505,7 @@ pub fn is_builtin(name: &str) -> bool {
         || super::srf::is_srf(name)
         || super::func::is_function(name)
         || super::jsonfn::is_function(name)
+        || super::sqljson::is_function(name)
         || super::arrayfn::is_function(name)
         || super::tsfn::handles(name, &[])
         || super::vecfn::handles(name, &[])
@@ -1655,6 +1656,12 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         Code::PlPgSql(code) => code.check(&session).map_err(without_position)?,
     }
     drop(session);
+    if captures {
+        // nowy wariant może uczynić wywołanie w indeksie niejednoznacznym; widok czytający taką tabelę zgłosiłby to jako uszkodzenie pliku
+        for mut t in catalog::load_all_unbound(w)? {
+            t.bind_indexes(Some(&CatalogCollations::with_schema(w, &t.schema)))?;
+        }
+    }
     // Widoki i tabele zapamiętują funkcję tekstem, więc lepiej pasujący wariant po cichu zmieniłby ich znaczenie.
     if captures && let Some(d) = dependents(w, env, &new)?.into_iter().find(|d| !before.contains(d)) {
         let msg = format!("cannot create function {}: {d} would start to use it", new.display_signature());
@@ -1925,6 +1932,7 @@ fn calls_function(e: &Bound, signature: &str) -> bool {
     e.any(&|e| {
         matches!(e, Bound::User(c) if c.func.qualified_signature() == signature)
             || matches!(e, Bound::DomainCheck(d) if d.elem_levels.iter().chain(&d.levels).any(|l| l.checks.iter().any(|(_, b)| calls_function(b, signature))))
+            || e.any_check(&|b| calls_function(b, signature))
     })
 }
 
@@ -2148,14 +2156,19 @@ fn calls_any(e: &Bound, names: &HashSet<String>) -> bool {
     e.any(&|e| match e {
         Bound::User(c) => names.contains(c.func.name()),
         Bound::DomainCheck(d) => d.elem_levels.iter().chain(&d.levels).any(|l| l.checks.iter().any(|(_, b)| calls_any(b, names))),
-        _ => false,
+        e => e.any_check(&|c| calls_any(c, names)),
     })
 }
 
-/// Po zaostrzeniu domeny: indeksy, których wyrażenie na nią rzutuje (może też robić to wołana funkcja), powstają od nowa. Wiersz, dla
+/// Po zmianie warunków domeny (także złagodzeniu, bo `JSON_VALUE(... NULL ON ERROR)` zamienia ich błąd na NULL): indeksy, których wyrażenie na nią rzutuje (może też robić to wołana funkcja), powstają od nowa. Wiersz, dla
 /// którego wyrażenia nie da się już policzyć, daje błąd od razu – inaczej nie dałoby się go później ani zmienić, ani usunąć.
 pub fn rebuild_domain_indexes(w: &mut WriteView, env: Env) -> Result<()> {
-    rebuild_indexes_with(w, env, &|e| e.any(&|e| matches!(e, Bound::User(_) | Bound::DomainCheck(_))))
+    rebuild_indexes_with(w, env, &|e| e.any(&|e| matches!(e, Bound::User(_) | Bound::DomainCheck(_)) || e.any_check(&|_| true)))
+}
+
+/// Po zmianie etykiet `ENUM`: ich zapis jako tekst i z tekstu jest inny niż w chwili budowy indeksu. Zwykłe kolumny trzymają numer etykiety.
+pub fn rebuild_label_indexes(w: &mut WriteView, env: Env) -> Result<()> {
+    rebuild_indexes_with(w, env, &|e| !matches!(e, Bound::Column(_)))
 }
 
 /// Buduje od nowa indeksy, w których któreś wyrażenie spełnia `uses`.
@@ -2178,7 +2191,7 @@ fn rebuild_indexes_with(w: &mut WriteView, env: Env, uses: &dyn Fn(&Bound) -> bo
 
 /// Czy wyrażenie woła funkcję użytkownika?
 pub fn is_used(e: &Bound) -> bool {
-    e.any(&|e| matches!(e, Bound::User(_)) || matches!(e, Bound::DomainCheck(d) if d.calls))
+    e.any(&|e| matches!(e, Bound::User(_)) || matches!(e, Bound::DomainCheck(d) if d.calls) || e.any_check(&Bound::has_subquery))
 }
 
 /// Sprawdza opisy funkcji w katalogu (dla `check_integrity`); typy `ENUM` i `DOMAIN` muszą istnieć.

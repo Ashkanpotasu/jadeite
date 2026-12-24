@@ -362,3 +362,54 @@ fn domain_check_compares_with_the_base_collation() {
         ("INSERT INTO t (a) VALUES ('guest')", "ok"),
     ]);
 }
+
+/// Warunek domeny ma własny tekst: funkcja wołana w nim nie może przestawiać liter w tekście widoku, który na tę domenę rzutuje.
+#[test]
+fn domain_check_does_not_edit_view_text() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE SCHEMA s2", "ok"),
+        ("CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 2'", "ok"),
+        ("CREATE DOMAIN pos AS int CHECK (f(VALUE) > 0)", "ok"),
+        ("CREATE TABLE t (id int)", "ok"),
+        ("INSERT INTO t VALUES (3)", "ok"),
+        ("CREATE VIEW v AS SELECT id::pos AS x FROM t", "ok"),
+        ("ALTER FUNCTION f(int) SET SCHEMA s2", "ok"),
+        ("SELECT * FROM v", "3"),
+        ("SELECT view_definition FROM information_schema.views WHERE table_name = 'v'", "SELECT t.id::public.pos AS x FROM public.t"),
+        ("DROP FUNCTION s2.f(int)", "2BP01"),
+        // wyrażenie z domeną wołającą funkcję w prostym INSERT i UPDATE
+        ("INSERT INTO t VALUES ('4'::pos), (5::pos)", "ok"),
+        ("INSERT INTO t VALUES ((-1)::pos)", "23514"),
+        ("UPDATE t SET id = (id + 1)::pos WHERE id = 5", "ok"),
+        ("SELECT id FROM t ORDER BY id", "3;4;6"),
+    ]);
+}
+
+/// Indeks na `etykieta::text` pamiętał starą etykietę, więc zapytanie z indeksem nie znajdowało wierszy.
+#[test]
+fn renamed_label_rebuilds_expression_indexes() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE TYPE mood AS ENUM ('sad', 'ok')", "ok"),
+        ("CREATE TABLE t (id int PRIMARY KEY, m mood)", "ok"),
+        ("INSERT INTO t SELECT i, (CASE WHEN i % 500 = 0 THEN 'ok' ELSE 'sad' END)::mood FROM generate_series(1, 3000) i", "ok"),
+        ("CREATE INDEX i ON t ((m::text))", "ok"),
+        ("ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'", "ok"),
+        ("SELECT count(*) FROM t WHERE m::text = 'fine'", "6"),
+    ]);
+}
+
+/// Nowy wariant funkcji, przez który wywołanie w indeksie jest niejednoznaczne, to błąd instrukcji, a nie „uszkodzony plik”.
+#[test]
+fn ambiguous_overload_is_not_corruption() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE TABLE t (id int)", "ok"),
+        ("CREATE FUNCTION f(x bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT x - 7'", "ok"),
+        ("CREATE INDEX i ON t ((f(NULL)))", "ok"),
+        ("CREATE VIEW v AS SELECT id FROM t", "ok"),
+        ("CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 7'", "42725"),
+        ("SELECT count(*) FROM v", "0"),
+    ]);
+}
