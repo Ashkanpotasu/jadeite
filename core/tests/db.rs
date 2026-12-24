@@ -747,13 +747,17 @@ fn torn_wal_tail_is_ignored() {
     let copy = TempPath::new("wal-torn-copy");
     let db = Db::open(&t.0).unwrap();
     db.put(b"first", b"1").unwrap();
-    let after_first = std::fs::metadata(t.wal()).unwrap().len();
+    // za ostatnią ramką jest zapas miejsca z samych zer
+    let wal = std::fs::read(t.wal()).unwrap();
+    let used = wal.iter().rposition(|&b| b != 0).unwrap() + 1;
+    let after_first = 32 + (used - 32).next_multiple_of(40 + 4096); // nagłówek pliku i całe ramki
+    assert!(wal.len() > after_first + 1_000_000, "no reserved space in the WAL");
     db.put(b"second", b"2").unwrap();
     std::fs::copy(&t.0, &copy.0).unwrap();
     let mut wal = std::fs::read(t.wal()).unwrap();
     drop(db);
     // przekłamanie bajtu w ramce drugiego commitu
-    wal[after_first as usize + 100] ^= 0xFF;
+    wal[after_first + 100] ^= 0xFF;
     std::fs::write(copy.wal(), &wal).unwrap();
 
     let db = Db::open(&copy.0).unwrap();

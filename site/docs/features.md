@@ -319,5 +319,5 @@ from the Rust API. For JDBC, and for H2 and SQLite, see the [comparison](compari
 | HNSW search, 100k × `vector(128)`, `ef_search` 40 | ~4,000 queries/s |
 
 With `sync=full`, every commit waits for a real fsync. On macOS that limits a single thread to about 250 commits
-per second, and group commit shares one fsync between threads. Use `sync=normal` or batch work into transactions
+per second, and group commit shares one fsync between threads (about 1,500 commits per second with 8 threads). Use `sync=normal` or batch work into transactions
 when you need more. `SET synchronous_commit = off` (0.7.0) does the same as `sync=normal` for one session, and `SET LOCAL` for one transaction.

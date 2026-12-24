@@ -36,13 +36,14 @@
 //!
 //! **Group commit** (tryb `Full`): commit oddaje pisarza zaraz po zapisie do WAL, a dopiero
 //! potem czeka na fsync. Kolejny pisarz pracuje w tym czasie, a jeden fsync utrwala commity
-//! wielu wątków naraz. Commit staje się widoczny dla czytelników dopiero po fsync.
+//! wielu wątków naraz. Kto robi fsync, czeka przedtem krótko na resztę ([`Pager::gather`]), a WAL
+//! ma zapas miejsca, żeby dopisywanie nie czekało na trwający fsync. Commit staje się widoczny dla czytelników dopiero po fsync.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
 use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use crate::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::Duration;
+use crate::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
 
 use crate::interrupt;
 use crate::{Options, SyncMode};
@@ -85,6 +86,13 @@ const MIN_FORMAT_VERSION: u32 = 3;
 const CHECKPOINT_FRAMES: std::ops::RangeInclusive<u64> = 4096..=32768;
 /// Co ile czekający na pisarza sprawdza, czy jego instrukcji nie przerwano.
 const INTERRUPT_POLL: Duration = Duration::from_millis(20);
+/// Kto czeka na pisarza tak długo, dostaje go do ręki, ale nie częściej niż co [`HANDOVER_GAP`]: każde przekazanie to chwila, w której
+/// nikt nie pisze (budzenie wątku), więc przy krótkich transakcjach sprawiedliwość za każdym razem byłaby kilka razy wolniejsza.
+const HANDOVER_WAIT: Duration = Duration::from_millis(2);
+const HANDOVER_GAP: Duration = Duration::from_millis(1);
+/// Najdłuższe czekanie na commity innych wątków przed fsync ([`Pager::gather`]); krótszego niż `GATHER_MIN` nie warto zaczynać.
+const GATHER_MAX: Duration = Duration::from_micros(400);
+const GATHER_MIN: Duration = Duration::from_micros(50);
 /// Maksymalna paczka stron dla grupowanego odczytu z WAL i zapisu do pliku bazy (~1 MiB).
 const IO_BATCH: usize = 256;
 /// Minimalna liczba nowych stron w transakcji, przy której zapisujemy je raz prosto do pliku bazy
@@ -569,6 +577,26 @@ struct SyncState {
     durable_lsn: u64,
     /// Commity zapisane, ale czekające na fsync (tryb `Full` albo `synchronous_commit = on`), rosnąco po LSN.
     waiting: VecDeque<(u64, Header)>,
+    /// Ile commitów czekało pod koniec ostatniego fsync (objęte nim i te, które przyszły w jego trakcie) – tylu można się znów spodziewać.
+    group: usize,
+    /// Ile trwał ostatni fsync.
+    sync_time: Duration,
+    /// Ktoś czeka w [`Pager::gather`], więc nowy commit ma go obudzić.
+    gathering: bool,
+}
+
+/// Miejsce, w którym leży wolny pisarz, i kolejka czekających na niego.
+struct WriterSlot {
+    state: Option<WriterState>,
+    queue: VecDeque<Arc<Waiter>>,
+    /// Leżący tu pisarz jest dla pierwszego z kolejki, nikt inny nie może go wziąć.
+    reserved: bool,
+    last_handover: Option<Instant>,
+}
+
+struct Waiter {
+    since: Instant,
+    free: Condvar,
 }
 
 pub(crate) struct Pager {
@@ -590,12 +618,13 @@ pub(crate) struct Pager {
     /// Liczba stron w indeksie wersji; 0 = wszystko jest w pliku bazy (szybka ścieżka odczytu).
     versioned: AtomicUsize,
     read_state: Vec<Padded<Mutex<ReadState>>>,
-    writer: Mutex<Option<WriterState>>,
-    writer_free: Condvar,
+    writer: Mutex<WriterSlot>,
     /// Właściciel blokad wierszy, który trzyma pisarza (0 = nieznany); ustawia `Db`, zeruje oddanie pisarza.
     holder: Arc<AtomicU64>,
     sync_lock: Mutex<()>,
     sync_state: Mutex<SyncState>,
+    /// Przybył commit, na który czeka [`Pager::gather`].
+    commit_arrived: Condvar,
     /// Ustawiane po błędzie fsync lub checkpointu: stan pliku jest niepewny, więc dalsze
     /// zapisy są odrzucane do ponownego otwarcia bazy.
     poisoned: AtomicBool,
@@ -730,19 +759,24 @@ impl Pager {
                     }))
                 })
                 .collect(),
-            writer: Mutex::new(Some(WriterState {
-                wal: writer,
-                header,
-                written_lsn: 0,
-                checkpointed_lsn: 0,
-                frames_at_checkpoint: 0,
-                on_disk,
-                last_time,
-            })),
-            writer_free: Condvar::new(),
+            writer: Mutex::new(WriterSlot {
+                state: Some(WriterState {
+                    wal: writer,
+                    header,
+                    written_lsn: 0,
+                    checkpointed_lsn: 0,
+                    frames_at_checkpoint: 0,
+                    on_disk,
+                    last_time,
+                }),
+                queue: VecDeque::new(),
+                reserved: false,
+                last_handover: None,
+            }),
             holder: Arc::default(),
             sync_lock: Mutex::new(()),
-            sync_state: Mutex::new(SyncState { durable_lsn: 0, waiting: VecDeque::new() }),
+            sync_state: Mutex::new(SyncState { durable_lsn: 0, waiting: VecDeque::new(), group: 0, sync_time: Duration::ZERO, gathering: false }),
+            commit_arrived: Condvar::new(),
             poisoned: AtomicBool::new(false),
             archive: options.wal_archive.clone(),
         };
@@ -933,27 +967,14 @@ impl Pager {
 
     /// Jak [`begin`](Pager::begin), ale czeka najwyżej `timeout` (zero = wcale).
     pub fn begin_within(&self, timeout: Duration) -> Result<WriteView<'_>> {
-        let deadline = crate::sync::now().checked_add(timeout);
         let mut slot = lock(&self.writer);
-        let st = loop {
-            if let Some(st) = slot.take() {
-                break st;
+        let st = match if slot.reserved { None } else { slot.state.take() } {
+            Some(st) => {
+                drop(slot);
+                st
             }
-            // najpierw wolny pisarz, potem przerwanie: obudzony wątek musi go wziąć, bo innego już nikt nie obudzi
-            let interruptible = interrupt::check_interrupt()?;
-            let mut wait = Duration::from_secs(3600); // bez terminu: i tak czekamy w pętli
-            if let Some(d) = deadline {
-                wait = d.saturating_duration_since(crate::sync::now());
-                if wait.is_zero() {
-                    return Err(Error::Busy);
-                }
-            }
-            if interruptible {
-                wait = wait.min(INTERRUPT_POLL);
-            }
-            slot = self.writer_free.wait_timeout(slot, wait).unwrap_or_else(|e| e.into_inner()).0;
+            None => self.wait_for_writer(slot, timeout)?,
         };
-        drop(slot);
         let view = WriteView {
             pager: self,
             header: st.header,
@@ -974,10 +995,57 @@ impl Pager {
         Ok(view)
     }
 
+    /// Czeka w kolejce na pisarza, najwyżej `timeout`.
+    fn wait_for_writer(&self, mut slot: MutexGuard<'_, WriterSlot>, timeout: Duration) -> Result<WriterState> {
+        let since = crate::sync::now();
+        let deadline = since.checked_add(timeout);
+        let me = Arc::new(Waiter { since, free: Condvar::new() });
+        slot.queue.push_back(me.clone());
+        let result = loop {
+            let first = slot.queue.front().is_some_and(|w| Arc::ptr_eq(w, &me));
+            // najpierw wolny pisarz, potem przerwanie i termin: obudzony wątek musi go wziąć, bo innego już nikt nie obudzi
+            if (first || !slot.reserved)
+                && let Some(st) = slot.state.take()
+            {
+                slot.reserved = false;
+                break Ok(st);
+            }
+            let interruptible = match interrupt::check_interrupt() {
+                Ok(i) => i,
+                Err(e) => break Err(e),
+            };
+            let mut wait = Duration::from_secs(3600); // bez terminu: i tak czekamy w pętli
+            if let Some(d) = deadline {
+                wait = d.saturating_duration_since(crate::sync::now());
+                if wait.is_zero() {
+                    break Err(Error::Busy);
+                }
+            }
+            if interruptible {
+                wait = wait.min(INTERRUPT_POLL);
+            }
+            slot = me.free.wait_timeout(slot, wait).unwrap_or_else(|e| e.into_inner()).0;
+        };
+        slot.queue.retain(|w| !Arc::ptr_eq(w, &me));
+        result
+    }
+
+    /// Oddaje pisarza i budzi pierwszego z kolejki. Zwykle może go ubiec wątek, który właśnie działa (tak jest najszybciej); kto czeka już
+    /// długo, dostaje pisarza na wyłączność.
     fn release(&self, st: WriterState) {
         self.holder.store(0, Ordering::Release);
-        *lock(&self.writer) = Some(st);
-        self.writer_free.notify_one();
+        let mut slot = lock(&self.writer);
+        slot.state = Some(st);
+        let Some(first) = slot.queue.front().cloned() else { return };
+        let now = crate::sync::now();
+        if now.saturating_duration_since(first.since) >= HANDOVER_WAIT
+            && slot.last_handover.is_none_or(|t| now.saturating_duration_since(t) >= HANDOVER_GAP)
+        {
+            slot.reserved = true;
+            slot.last_handover = Some(now);
+        }
+        drop(slot);
+        first.free.notify_one();
     }
 
     /// Tryb trwałości, z którym otwarto bazę.
@@ -1013,24 +1081,55 @@ impl Pager {
 
     /// Group commit: czeka, aż commit `lsn` będzie trwały. Pierwszy czekający robi fsync,
     /// który obejmuje też commity innych wątków zapisane przed nim.
-    fn sync_to(&self, lsn: u64) -> Result<()> {
+    /// `gather`: wolno chwilę poczekać na commity innych (nie, gdy wołający trzyma pisarza, bo wtedy nikt nie przyjdzie).
+    fn sync_to(&self, lsn: u64, gather: bool) -> Result<()> {
         if lock(&self.sync_state).durable_lsn >= lsn {
             return Ok(());
         }
         let _g = lock(&self.sync_lock);
         let target = {
-            let s = lock(&self.sync_state);
+            let mut s = lock(&self.sync_state);
             if s.durable_lsn >= lsn {
                 return Ok(()); // ktoś inny zrobił fsync za nas
             }
+            if gather {
+                s = self.gather(s);
+            }
             s.waiting.back().map_or(lsn, |w| w.0)
         };
+        let start = crate::sync::now();
         if let Err(e) = self.wal.sync() {
             self.poison();
             return Err(e.into());
         }
+        {
+            let mut s = lock(&self.sync_state);
+            s.group = s.waiting.len();
+            s.sync_time = crate::sync::now().saturating_duration_since(start);
+        }
         self.mark_durable(target);
         Ok(())
+    }
+
+    /// Chwila przed fsync na commity wątków, którym poprzedni fsync właśnie pozwolił działać dalej. Bez niej ten fsync ruszałby prawie pusty,
+    /// a one czekałyby na następny. Najwyżej dziesiąta część czasu fsync, więc na szybkim dysku wcale; gdy commituje jeden wątek, nie czeka.
+    fn gather<'a>(&self, mut s: MutexGuard<'a, SyncState>) -> MutexGuard<'a, SyncState> {
+        // symulowany dysk ma fsync w kilka mikrosekund, a testy mają przechodzić także tędy
+        let limit = if cfg!(test) { GATHER_MAX } else { (s.sync_time / 10).min(GATHER_MAX) };
+        if s.waiting.len() >= s.group || limit < GATHER_MIN {
+            return s;
+        }
+        let deadline = crate::sync::now() + limit;
+        s.gathering = true;
+        while s.waiting.len() < s.group {
+            let left = deadline.saturating_duration_since(crate::sync::now());
+            if left.is_zero() {
+                break;
+            }
+            s = self.commit_arrived.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        s.gathering = false;
+        s
     }
 
     /// Commity do `target` są trwałe: stają się widoczne dla nowych czytelników.
@@ -1270,7 +1369,7 @@ impl Pager {
             self.release(st);
             result?;
             if self.sync == SyncMode::Full {
-                self.sync_to(lsn)?;
+                self.sync_to(lsn, false)?;
             }
         }
         Ok(())
@@ -1716,7 +1815,7 @@ impl WriteView<'_> {
                 pager.release(st); // następny pisarz może zaczynać, zanim zrobimy fsync
                 checkpoint?;
                 if wait {
-                    pager.sync_to(lsn)?;
+                    pager.sync_to(lsn, true)?;
                 }
                 Ok(())
             }
@@ -1787,6 +1886,9 @@ impl WriteView<'_> {
             refs.push((0, &header_buf));
         }
         let time = now_micros().max(st.last_time);
+        if wait {
+            st.wal.reserve(&*pager.wal, refs.len());
+        }
         let frames = st.wal.append(&*pager.wal, &pager.layout, &refs, Some(Commit { number: header.commit, time }))?;
         st.last_time = time;
         if with_header {
@@ -1812,7 +1914,11 @@ impl WriteView<'_> {
         st.header = header;
         st.written_lsn = commit_lsn;
         if wait {
-            lock(&pager.sync_state).waiting.push_back((commit_lsn, header));
+            let mut s = lock(&pager.sync_state);
+            s.waiting.push_back((commit_lsn, header));
+            if s.gathering && s.waiting.len() >= s.group {
+                pager.commit_arrived.notify_one();
+            }
         } else {
             pager.set_visible(commit_lsn, header);
         }
@@ -1838,7 +1944,7 @@ impl WriteView<'_> {
                 let due = st.wal.committed_frames().saturating_sub(st.frames_at_checkpoint) >= pager.checkpoint_frames(st.header.page_count);
                 let checkpoint = if due { pager.checkpoint_locked(&mut st).map(drop) } else { Ok(()) };
                 if wait
-                    && let Err(e) = pager.sync_to(lsn)
+                    && let Err(e) = pager.sync_to(lsn, false)
                 {
                     pager.release(st);
                     return Err(e);
@@ -2164,6 +2270,50 @@ mod tests {
         w.note_leaf(7, page, POS_UNKNOWN, false);
         w.rollback_to(&mark);
         assert_eq!(w.recent_leaf(7), None);
+    }
+
+    /// Kto czeka na pisarza dłużej niż `HANDOVER_WAIT`, dostaje go, choć ktoś inny zgłosił się tuż po zwolnieniu.
+    #[test]
+    fn long_waiter_gets_the_writer_first() {
+        let db = Db::memory().unwrap();
+        let pager = &db.pager;
+        let held = pager.begin().unwrap();
+        let (got, wait_got) = std::sync::mpsc::channel();
+        let (done, wait_done) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let w = pager.begin().unwrap();
+                got.send(()).unwrap();
+                wait_done.recv().unwrap();
+                drop(w);
+            });
+            while lock(&pager.writer).queue.is_empty() {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(HANDOVER_WAIT * 2);
+            drop(held);
+            assert!(matches!(pager.begin_within(Duration::ZERO), Err(Error::Busy)), "the writer was not kept for the waiting thread");
+            wait_got.recv().unwrap();
+            done.send(()).unwrap();
+        });
+        let slot = lock(&pager.writer);
+        assert!(slot.state.is_some() && slot.queue.is_empty() && !slot.reserved);
+    }
+
+    /// Kto przestał czekać (termin), znika z kolejki i nie zostawia pisarza zarezerwowanego dla siebie.
+    #[test]
+    fn writer_queue_forgets_those_who_gave_up() {
+        let db = Db::memory().unwrap();
+        let pager = &db.pager;
+        let held = pager.begin().unwrap();
+        std::thread::scope(|s| {
+            for ms in [1, 5, 9] {
+                s.spawn(move || assert!(matches!(pager.begin_within(Duration::from_millis(ms)), Err(Error::Busy))));
+            }
+        });
+        assert!(lock(&pager.writer).queue.is_empty());
+        drop(held);
+        pager.begin_within(Duration::ZERO).unwrap();
     }
 
     /// Plik w formacie 3 (bez katalogu SQL) otwiera się i po zmianie schematu ma bieżącą wersję.

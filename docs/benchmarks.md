@@ -876,3 +876,22 @@ Wnioski i warianty: [`writers.md`](writers.md). MacBook z M5 (10 rdzeni), JDBC, 
 - Jeden gorący wiersz (`UPDATE`, 1 ms, `INSERT`; wcześniejsza seria), 1/4/16 wątków: 749/745/749, H2 774/774/786.
 - Sprawiedliwa kolejka w próbie: p99 z 510 na 28–37 ms, ale autocommit normal z 8 wątków 100 tys. → 42–44 tys. Z progiem 2 ms: 8 wątków 94 tys., 32 wątki 3,4 tys. (z 100 tys.).
 - APFS: zapis wydłużający plik w trakcie fsync tego pliku trwa 2,7 ms, zapis w zarezerwowane miejsce 0,015–0,019 ms. Linuksa i Windowsa nie mierzono.
+
+### Po wykonaniu wariantu A (24 grudnia 2026)
+
+Stary kod (`5834465`) i nowy na zmianę, po dwa przebiegi (3 rundy po 0,8 s), JDBC, mediany z obu przebiegów, transakcje/s; w nawiasie p99 w ms.
+
+| Transakcja | Wątki | trwały, przed | trwały, po | normal, przed | normal, po |
+|---|---:|---:|---:|---:|---:|
+| `UPDATE` w autocommit | 1 | 251 / 251 | 250 / 249 | 128 074 / 123 338 | 121 801 / 118 951 |
+| | 2 | 253 / 256 | 499 / 501 | 110 684 / 106 068 | 106 913 / 107 388 |
+| | 8 | 945 / 980 | 1 496 / 1 546 | 102 343 / 99 501 | 105 003 / 106 091 |
+| | 32 | 1 031 / 1 074 | 2 699 / 2 940 | 101 126 / 98 355 | 102 393 / 103 461 |
+| `UPDATE`, 1 ms, `INSERT` | 1 | 199 / 199 | 195 / 199 | 718 / 739 | 738 / 741 |
+| | 4 | 250 / 251 | 491 / 491 | 739 (109) / 740 (106) | 729 (7) / 716 (6) |
+| | 16 | 249 (296) / 253 (235) | 636 (30) / 644 (40) | 716 (606) / 718 (524) | 704 (45) / 721 (24) |
+| `UPDATE`, 10 ms, `INSERT` | 16 | 80 (680) / 81 (975) | 79 (206) / 79 (209) | 81 (685) / 81 (993) | 81 (202) / 81 (201) |
+| `SELECT`, 1 ms, `UPDATE`, `INSERT` | 16 | 795 / 809 | 1 906 / 1 910 | 10 169 / 10 341 | 10 475 / 10 274 |
+| `UPDATE` 1000 wierszy | 8 | 250 / 255 | 956 / 959 | 3 778 / 3 850 | 3 610 / 3 713 |
+
+`UPDATE` 1000 wierszy w trybie normal wyszedł o 4% wolniej (cena przekazywania pisarza co 1 ms), a jeden wątek w autocommit o 4–5% wolniej, w granicach rozrzutu rund (95–135 tys.).

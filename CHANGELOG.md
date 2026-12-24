@@ -75,6 +75,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Changed
 
+- **More durable commits from several threads** (`sync=full`): 1.6 to 3.8 times as many in our tests with short transactions on macOS; one thread is unchanged. The write-ahead log now keeps reserved space, so a commit no longer waits for
+  the fsync of the previous one, and an fsync waits up to 0.4 ms for commits of other threads. While the database is open, the `.jdt-wal` file can be 4 to 32 MiB larger than its content.
+- **Fairer waiting for the writer:** a transaction that has waited for more than 2 ms gets its turn before newer ones. With 16 threads and 1 ms of work in each transaction, the slowest 1% waited about 25–45 ms instead of 500–600 ms.
 - **Server passwords from environment variables:** `JadeiteServer` reads `JADEITE_SERVER_PASSWORD` and `JADEITE_TLS_PASSWORD`, so the passwords are not visible in the list of processes. `--password` and `--tls-password` still work and take precedence.
 - The native libraries in the JAR are built with link-time optimization: 2–11% faster in our measurements.
 - **Faster `UPDATE ... FROM` and `DELETE ... USING`:** matching rows are found by value instead of comparing every target row with every source row, and through the primary key or an index when the source is small.

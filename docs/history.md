@@ -1568,3 +1568,15 @@ Pięć drobiazgów znalezionych w audycie 0.10.0 (lista na końcu jego opisu). B
 - **`LocalDateTime` w tablicy `timestamptz`**: strefę sesji zna tylko silnik, więc tablica, w której choć jeden element nie ma strefy, idzie jako teksty (parametr 30, ten sam co dla enumów, z nazwą typu `timestamptz`). Zwykłe tablice chwil idą jak dotąd.
 - **Generator jOOQ**: `check_constraints` nie mówi, której tabeli dotyczy warunek (tak samo w PostgreSQL). Nie dokładamy tam własnej kolumny; generator łączy n-te ograniczenie o danej nazwie z n-tym warunkiem, bo oba widoki powstają w tej samej pętli.
 - **Pierwotny wyjątek**: nieudane sprzątanie po błędzie w `runAll` trafia do `getSuppressed()`.
+
+## 23i: jeden piszący bez strat (24 grudnia 2026)
+
+Najpierw pomiary i dokument z wariantami ([`writers.md`](writers.md)), potem decyzja właściciela: na razie wariant A. Bez zmiany formatu, protokołu i API. Kilku piszących naraz pomaga tylko transakcjom, które coś zapiszą
+i czekają; przy samym zapisie H2 z ośmiu wątków zyskuje 18%.
+
+- **WAL z zapasem miejsca**, bo na macOS wydłużanie pliku czeka na trwający fsync tego pliku.
+- **Krótkie czekanie na commity innych** przed fsync, żeby jeden fsync obsłużył całą grupę.
+- **Kolejka do pisarza** z przekazaniem do ręki temu, kto czeka ponad 2 ms, najwyżej raz na 1 ms.
+- Wynik: 1,6–3,8 razy więcej trwałych commitów z wielu wątków przy krótkich transakcjach (przy trzymaniu pisarza 10 ms bez zmian), p99 czekania przy 16 wątkach z ok. 550 na 25–45 ms (pomiary w `benchmarks.md`).
+- Testy: istniejące testy awarii i deterministyczne przechodzą nową drogą (12 000 ziaren na test), nowe w `pager::tests` (kolejka) i sprawdzenie zapasu w `tests/db.rs`.
+- Pomiar dla Linuksa i Windowsa: `core/examples/commits.rs` i ręczny workflow `commits`.

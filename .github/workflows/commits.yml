@@ -1,0 +1,45 @@
+# Pomiar trwałych commitów z wielu wątków na maszynach GitHuba (uruchamiany ręcznie): bieżący kod wobec podanej starszej wersji.
+name: commits
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Version to compare with (tag or commit)
+        default: v0.10.0
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: new
+      - uses: actions/checkout@v7
+        with:
+          path: old
+          ref: ${{ inputs.base }}
+      - uses: ./new/.github/actions/rust
+      - name: Build
+        run: |
+          cp new/core/examples/commits.rs old/core/examples/
+          (cd old && cargo build --release -p jadeite --example commits)
+          (cd new && cargo build --release -p jadeite --example commits)
+          mkdir data
+      - name: Measure
+        run: |
+          for round in 1 2; do
+            for v in old new; do
+              echo "== $v"
+              "$v/target/release/examples/commits" data
+            done
+          done

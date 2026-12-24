@@ -60,6 +60,10 @@ pub struct FrameRef {
     pub lsn: u64,
 }
 
+/// Zapas miejsca w pliku na następne ramki. W testach mały: symulowany dysk kopiuje cały plik przy każdym fsync.
+const RESERVE_MIN: u64 = if cfg!(test) { 32 << 10 } else { 4 << 20 };
+const RESERVE_MAX: u64 = 32 << 20;
+
 /// Stan niezatwierdzonej części WAL w chwili savepointu ([`WalWriter::mark`]).
 #[derive(Debug, Clone)]
 pub(crate) struct WalMark {
@@ -94,6 +98,8 @@ pub(crate) struct WalWriter {
     /// To samo w chwili ostatniego commitu – tu wraca rollback.
     committed_end: u64,
     committed_crc: u32,
+    /// Długość pliku razem z miejscem zarezerwowanym na następne ramki ([`WalWriter::reserve`]).
+    reserved: u64,
     /// LSN następnej ramki (rośnie zawsze, także po rollbacku i resecie).
     next_lsn: u64,
     /// Wersja pliku (1 tylko do pierwszego resetu po otwarciu starego WAL) i rozmiar nagłówka ramki.
@@ -156,6 +162,7 @@ impl WalWriter {
             crc: 0,
             committed_end: WAL_HDR,
             committed_crc: 0,
+            reserved: size,
             next_lsn: 1,
             version: found.map_or(VERSION, |f| f.2),
             frame_hdr: if found.is_some_and(|f| f.2 == 1) { FRAME_HDR_V1 } else { FRAME_HDR },
@@ -265,9 +272,24 @@ impl WalWriter {
         self.pending.clear();
         self.end = WAL_HDR;
         self.committed_end = WAL_HDR;
+        self.reserved = WAL_HDR;
         self.crc = seed(self.salt);
         self.committed_crc = self.crc;
         Ok(())
+    }
+
+    /// Wydłuża plik z zapasem, gdy `frames` następnych ramek się w nim nie zmieści. Dopisywanie na końcu pliku czeka na trwający
+    /// fsync tego pliku (macOS), a zapis w istniejące miejsce nie, więc bez zapasu commity szłyby po jednym na fsync. Zapas to zera,
+    /// a sól nigdy nie jest zerem, więc odtwarzanie kończy na nim tak samo jak na końcu pliku. Znika przy [`WalWriter::reset`].
+    pub fn reserve(&mut self, file: &dyn Storage, frames: usize) {
+        let need = self.end + (frames * self.frame_size()) as u64;
+        if need > self.reserved && !file.in_memory() {
+            let len = need + (need / 4).clamp(RESERVE_MIN, RESERVE_MAX);
+            // to tylko przyspieszenie: bez zapasu zapis sam wydłuży plik, a prawdziwy błąd dysku zgłosi on
+            if file.set_len(len).is_ok() {
+                self.reserved = len;
+            }
+        }
     }
 
     /// Dopisuje ramki stron. Przy `commit` ostatnia ramka dostaje znacznik commitu z numerem i czasem,

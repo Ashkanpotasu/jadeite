@@ -1,7 +1,7 @@
 # Projekt: kilku piszących naraz
 
-Stan: **czeka na decyzję właściciela** (krok 23i, 24 grudnia 2026). Zrobione są tylko pomiary i próby na kopii kodu; w silniku nic się nie zmieniło.
-Zalecenie: wariant **A teraz** (0.11.0), **B jako osobny, większy krok** (własna wersja), **C nie**.
+Stan: **wariant A zrobiony w 0.11.0** (krok 23i, decyzja właściciela z 24 grudnia 2026: „na razie A”). B i C są bez decyzji i poza planem.
+Opis poniżej pokazuje stan sprzed zmiany i liczby z prób; wykonanie i końcowe wyniki – na końcu.
 
 ## Dziś
 
@@ -58,7 +58,7 @@ Jeśli nadal będzie szkodzić, zostawiamy kolejkę, jaka jest.
 
 ## Warianty
 
-### A. Jeden długopis, bez strat (zalecane teraz)
+### A. Jeden długopis, bez strat (wybrane)
 
 Poprawki 1 i 2, a 3 tylko wtedy, gdy pomiar pokaże, że nie szkodzi.
 
@@ -67,7 +67,7 @@ Poprawki 1 i 2, a 3 tylko wtedy, gdy pomiar pokaże, że nie szkodzi.
 - **Koszt i ryzyko:** małe. Format i API bez zmian. Plik `-wal` będzie na dysku trochę większy (zapas 4–32 MiB, znika po checkpoincie). Odtwarzanie po awarii i tak kończy na pierwszej złej ramce,
   a testy awarii sprawdzą to przy każdym zapisie. Do sprawdzenia: w trybie bez czekania na dysk próba wyszła 3–30% wolniejsza przy bardzo rozrzuconych wynikach; ma nie być wolniejsza.
 
-### B. Prywatny brudnopis (zalecane później, w osobnej wersji)
+### B. Prywatny brudnopis (możliwe później, w osobnej wersji)
 
 Działa jak gałąź w Gicie z `git rebase` na końcu.
 
@@ -116,3 +116,27 @@ Ponad B daje tylko równoległe użycie procesora przy samym pisaniu, a pomiar H
 
 **B:** 1. Lista zmian wierszy i jej przenoszenie na nowy stan, z testem losowym wobec prostego modelu. 2. Blokady wierszy i wartości `UNIQUE`. 3. Klucze obce, odłożone ograniczenia, savepointy.
 4. Powrót do długopisu tam, gdzie brudnopis nie działa. 5. Testy deterministyczne z wielu wątków i porównanie zachowania z prawdziwym PostgreSQL. 6. Próby z prawdziwymi aplikacjami i pomiar.
+
+## Jak zostało zrobione A (23i)
+
+- **Zapas w WAL** (`WalWriter::reserve`): 4–32 MiB zer za ostatnią ramką, tylko dla commitów czekających na dysk i tylko w pliku (nie w bazie w pamięci). Znika przy czyszczeniu WAL-a.
+  Odtwarzanie kończy na zerach, bo sól ramki nigdy nie jest zerem.
+- **Czekanie na innych przed fsync** (`Pager::gather`): tylko gdy przy poprzednim fsync było więcej commitów niż teraz, najwyżej dziesiąta część czasu ostatniego fsync i 0,4 ms. Jeden wątek nigdy nie czeka,
+  a na bardzo szybkim dysku (fsync poniżej 0,5 ms) nie czeka nikt.
+- **Kolejka** (`WriterSlot`, `Pager::release`): każdy czekający ma własny „dzwonek”. Kto czeka ponad 2 ms, dostaje długopis do ręki, ale takie przekazanie zdarza się najwyżej raz na 1 ms. Próby bez tego drugiego
+  ograniczenia dławiły krótkie zapisy, bo przy każdym przekazaniu nikt nie pisał, dopóki wątek się nie obudził.
+
+Wynik (transakcje/s; p99 = na tyle czeka najwolniejszy 1%):
+
+| Transakcja | Wątki | przed | po |
+|---|---:|---:|---:|
+| `UPDATE`, trwały | 1 | 251 | 250 |
+| | 2 | 253 | 499 |
+| | 8 | 945 | 1 496 |
+| | 32 | 1 031 | 2 699 |
+| pisze, czeka 1 ms, pisze; trwały | 16 | 249 | 636 |
+| `UPDATE` 1000 wierszy, trwały | 8 | 250 | 956 |
+| `UPDATE`, bez czekania na dysk | 8 | 102 343 | 105 003 |
+| pisze, czeka 1 ms, pisze; bez czekania na dysk | 16 | 716 (p99 606 ms) | 704 (p99 45 ms) |
+
+Linux i Windows: pomiar uruchamia się ręcznie na GitHubie (workflow `commits`, `core/examples/commits.rs`), wyników jeszcze nie ma.
