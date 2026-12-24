@@ -1,0 +1,4 @@
+# Świadome różnice wobec PostgreSQL: instrukcja<TAB>wynik w Jadeite. Każda z powodem.
+
+# PostgreSQL uważa zapis etykiety jako tekst za zmienny (etykietę można przemianować). U nas kolumna VIRTUAL w ogóle nie zna typów użytkownika.
+CREATE TABLE e (a mood, b text GENERATED ALWAYS AS (a::text))	ERROR 0A000
