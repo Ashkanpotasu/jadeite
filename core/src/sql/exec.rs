@@ -39,7 +39,7 @@ use crate::interrupt;
 use crate::pager::{PageRead, ReadSnapshot, WriteView};
 use crate::rowlock::{self, Mode};
 
-pub(crate) use copy::copy_to;
+pub(crate) use copy::{copy_piece, copy_to, open_script};
 pub use describe::{Description, Open, Settled};
 pub(super) use describe::{describe, infer, preferred_moment, unset};
 
@@ -1176,6 +1176,7 @@ fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Re
         Statement::DropTrigger { name, table, if_exists, .. } => trigger::drop_trigger(w, env, name, table, *if_exists)?,
         Statement::AlterTriggerRename { name, table, new_name } => trigger::alter_trigger_rename(w, env, name, table, new_name)?,
         Statement::Backup(_) => return Err(super::backup_in_transaction()), // wykonuje je `Db`, bez pisarza
+        Statement::RunScript { .. } => return Err(sql_err("0A000", "RUNSCRIPT is not supported here")), // wykonuje je `Transaction`
         Statement::Copy(c) if c.from => return Ok(Outcome { count: copy::copy_from(w, env, c)?, ..Outcome::default() }),
         Statement::Copy(c) => return copy::copy_to_ready(w, env, p, c),
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete { .. }

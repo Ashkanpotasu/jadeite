@@ -226,9 +226,14 @@ mod tests {
         let file = std::env::temp_dir().join(format!("jadeite-interrupt-{}.txt", std::process::id()));
         std::fs::write(&file, (70001..70060).map(|i| format!("{i}\t{i}\tcopied {i}\t{{\"k\": 2}}\n")).collect::<String>()).unwrap();
         let copy = format!("COPY t FROM '{}' WHERE id % 7 <> 0", file.display());
+        let script = file.with_extension("sql");
+        std::fs::write(&script, (80001..80012).map(|i| format!("INSERT INTO t VALUES ({i}, {i}, 'script', NULL);\nINSERT INTO t (id) VALUES ({});\n", i / 2 * 2)).collect::<String>()
+            + "CREATE TABLE scripted (id int);\nCOPY scripted FROM stdin;\n1\n2\n\\.\nDROP TABLE scripted;\n").unwrap();
+        let run_script = format!("RUNSCRIPT FROM '{}' (CONTINUE_ON_ERROR)", script.display());
         let mut stops = 0;
         for sql in [
             copy.as_str(),
+            run_script.as_str(),
             "INSERT INTO t SELECT g, g, 'new', '{\"k\": 1}' FROM generate_series(301, 400) g",
             "UPDATE t SET a = a + 1000, s = s || 'y', j = '{\"z\": [1, 2]}' WHERE id % 3 = 0",
             "INSERT INTO t VALUES (1, 5000, 'up', NULL), (900, 900, 'in', NULL) ON CONFLICT (id) DO UPDATE SET s = EXCLUDED.s",
@@ -317,6 +322,7 @@ mod tests {
         }
         assert!(stops > 100, "{stops}");
         let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_file(script);
     }
 
     /// Tabele tymczasowe: przerwanie instrukcji razem z `ON COMMIT` na jej końcu nie zostawia połowy zmian ani złej ścieżki sesji.

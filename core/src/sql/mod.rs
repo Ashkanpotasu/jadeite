@@ -92,6 +92,8 @@ pub use settings::{SessionHandle, SettingsMark};
 pub(crate) use settings::Marked;
 pub use system::catalog_scope;
 pub use routine::{Notice, collect_notices};
+pub(crate) use exec::copy_piece;
+pub(crate) use routine::{emit_notice, warn};
 pub use zone::{RowsZone, value_offset};
 pub use enum_type::RowsEnums;
 pub fn parse_jsonpath(text: &str) -> Result<String> {
@@ -403,6 +405,22 @@ impl Prepared {
         matches!(self.0.stmt, ast::Statement::Backup(_))
     }
 
+    /// Instrukcja, którą wykonuje sama transakcja, a nie executor.
+    pub fn drives_transaction(&self) -> bool {
+        matches!(self.0.stmt, ast::Statement::Savepoint(_) | ast::Statement::RunScript { .. })
+    }
+
+    /// `RUNSCRIPT` – wykonuje je transakcja, instrukcja po instrukcji.
+    pub fn is_script(&self) -> bool {
+        matches!(self.0.stmt, ast::Statement::RunScript { .. })
+    }
+
+    /// Otwarty plik z `RUNSCRIPT` i to, czy pomijać błędne instrukcje.
+    pub(crate) fn open_script(&self, params: &[Value], directory: Option<&std::path::Path>) -> Result<(std::fs::File, bool)> {
+        let ast::Statement::RunScript { file, continue_on_error } = &self.0.stmt else { return Err(sql_err("XX000", "not a script")) };
+        Ok((exec::open_script(params, directory, file)?, *continue_on_error))
+    }
+
     /// Plik z `BACKUP TO` (inna instrukcja: `None`).
     pub fn backup_target(&self, params: &[Value]) -> Result<Option<String>> {
         let path = match &self.0.stmt {
@@ -699,6 +717,15 @@ pub(crate) fn unexpected_rows() -> Error {
 
 pub(crate) fn vacuum_in_transaction() -> Error {
     sql_err("25001", "VACUUM cannot run inside a transaction block")
+}
+
+/// Słowa instrukcji bez cudzysłowów, małymi literami; reszta jest pomijana. Dla skryptów.
+pub(crate) fn words(sql: &str) -> Result<Vec<String>> {
+    let words = lexer::tokenize(sql)?.into_iter().filter_map(|t| match t.tok {
+        lexer::Tok::Word(w) => Some(w),
+        _ => None,
+    });
+    Ok(words.collect())
 }
 
 pub(crate) fn backup_in_transaction() -> Error {

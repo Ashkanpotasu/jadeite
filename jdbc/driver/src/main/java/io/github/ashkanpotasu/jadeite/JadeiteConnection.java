@@ -8,6 +8,7 @@ import java.io.StringWriter;
 import java.io.Writer;
 import java.lang.ref.Cleaner;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Array;
 import java.sql.Blob;
@@ -58,6 +59,9 @@ public final class JadeiteConnection implements Connection {
     private boolean autoCommit = true;
     private boolean readOnly;
     private int isolation = TRANSACTION_READ_COMMITTED;
+    /** Kawałek skryptu przekazywany silnikowi. */
+    private static final int IMPORT_CHUNK = 1 << 20;
+
     private java.sql.SQLWarning warnings;
 
     /** Zamknięcie uchwytu silnika, także gdy połączenie zgubiono bez {@code close()}. */
@@ -224,6 +228,64 @@ public final class JadeiteConnection implements Connection {
             }
             keepWarnings(st);
             return count;
+        }
+    }
+
+    // ---- skrypty i pliki pg_dump ----
+
+    /** Wczytuje plik jak {@link #importDump(Path, boolean)}, przerywając przy pierwszym błędzie. */
+    public ImportResult importDump(Path file) throws SQLException, IOException {
+        return importDump(file, false);
+    }
+
+    /**
+     * Wczytuje plik z {@code pg_dump} (zwykły format, czyli tekst SQL w UTF-8) albo inny skrypt SQL. Plik czyta sterownik, więc działa to
+     * także przez serwer. Całość jest jedną transakcją: w autocommit zatwierdzaną na końcu, inaczej częścią bieżącej.
+     *
+     * <p>Błąd wycofuje wszystko, a wyjątek podaje linię skryptu. Z {@code continueOnError} instrukcja, która się nie udała, jest
+     * pomijana i trafia do {@link ImportResult#skipped()}. Uprawnienia ({@code GRANT}, polityki) są pomijane zawsze, bo Jadeite nie ma ról.
+     */
+    public ImportResult importDump(Path file, boolean continueOnError) throws SQLException, IOException {
+        try (InputStream in = Files.newInputStream(file)) {
+            return importDump(in, continueOnError);
+        }
+    }
+
+    /** Jak {@link #importDump(Path, boolean)}, ze strumienia (np. {@code GZIPInputStream}); ta metoda go nie zamyka. */
+    public ImportResult importDump(InputStream script, boolean continueOnError) throws SQLException, IOException {
+        Objects.requireNonNull(script, "script");
+        long h = handle();
+        importStep(h, Engine.IMPORT_START, continueOnError, new byte[0]);
+        boolean ended = false;
+        try {
+            byte[] chunk = script.readNBytes(IMPORT_CHUNK);
+            while (chunk.length == IMPORT_CHUNK) {
+                byte[] next = script.readNBytes(IMPORT_CHUNK);
+                importStep(h, Engine.IMPORT_DATA, continueOnError, chunk);
+                chunk = next;
+            }
+            Wire.Reader r = engine.importScript(h, Engine.IMPORT_END, continueOnError, chunk);
+            ended = true;
+            ImportResult result = ImportResult.read(r);
+            warnings = Wire.appendWarnings(warnings, r.readWarnings());
+            return result;
+        } finally {
+            if (!ended) {
+                abortImport(h);
+            }
+        }
+    }
+
+    private void importStep(long h, int step, boolean continueOnError, byte[] data) throws SQLException {
+        warnings = Wire.appendWarnings(warnings, engine.importScript(h, step, continueOnError, data).readWarnings());
+    }
+
+    /** Po błędzie silnika nie ma już czego porzucać; po błędzie odczytu strumienia wycofuje to, co zdążyło się wczytać. */
+    private void abortImport(long h) {
+        try {
+            engine.importScript(h, Engine.IMPORT_ABORT, false, new byte[0]);
+        } catch (SQLException ignored) {
+            // połączenie jest zerwane, więc silnik wycofa skrypt sam; ważniejszy jest pierwotny wyjątek
         }
     }
 

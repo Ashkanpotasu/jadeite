@@ -149,6 +149,11 @@ final class RemoteEngine implements Engine {
     }
 
     @Override
+    public Wire.Reader importScript(long conn, int step, boolean continueOnError, byte[] data) throws SQLException {
+        return request(new Wire.Writer().u8(IMPORT).u64(conn).u32(step).u8(continueOnError ? 1 : 0).bytes(data));
+    }
+
+    @Override
     public Description describe(long conn, String sql, byte[] params) throws SQLException {
         return Engine.readDescription(request(new Wire.Writer().u8(DESCRIBE).u64(conn).str(sql).bytes(params)));
     }

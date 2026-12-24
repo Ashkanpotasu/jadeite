@@ -81,6 +81,12 @@ impl<'db> Session<'db> {
             };
             return self.db.backup_to(path).map(|()| 0);
         }
+        if p.is_script() {
+            let mut tx = self.begin()?;
+            let rows = tx.run_script(&p, params)?;
+            tx.commit()?;
+            return Ok(rows);
+        }
         let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
         let result = self.db.execute_prepared(&p, sql, params, &self.handle.current(), owner);
         self.handle.end_statement();

@@ -70,6 +70,18 @@ COPY (SELECT id, name FROM customer WHERE active) TO '/data/active.csv' (FORMAT 
 - An error names the line, the column and the value: `COPY customer, line 3, column id: "x"`. Nothing is loaded then.
 - From Java you can use streams instead of files, see [Getting started](getting-started.md#loading-and-saving-data-with-copy).
 
+### Loading pg_dump files and SQL scripts <small>0.11.0</small>
+
+```sql
+RUNSCRIPT FROM '/data/dump.sql';
+RUNSCRIPT FROM '/data/dump.sql' (CONTINUE_ON_ERROR);
+```
+
+- Loads a plain-format `pg_dump` file, with its `COPY ... FROM stdin` data, or any other SQL script. From Java use `importDump`, from a terminal `JadeiteImport`: see [Getting started](getting-started.md#moving-a-postgresql-database-into-jadeite).
+- Everything is one transaction: an error undoes the whole file and names its line (`script line 120`). With `CONTINUE_ON_ERROR` failing statements are skipped instead, and each one leaves a warning.
+- The result is the number of inserted, updated and deleted rows. `SET` commands in the script do not change your session.
+- `GRANT`, `REVOKE`, row-level security, publications and planner statistics are skipped with a warning, because Jadeite has none of them.
+
 ### Temporary tables
 
 ```sql
@@ -279,7 +291,7 @@ Like H2: a server started from the driver JAR (`JadeiteServer` with `main()`; fl
 
 - Jadeite's own protocol over TCP (the embedded FFI format framed), not PostgreSQL's.
 - One server, many databases; paths (including backups and WAL archives, with symlink checks) confined to the server
-  directory, also in `BACKUP TO` (0.9.0); `mem:` databases in the server process.
+  directory, also in `BACKUP TO` (0.9.0), `COPY` and `RUNSCRIPT` (0.11.0); `mem:` databases in the server process.
 - Password authentication (constant-time comparison with failed-password backoff) and TLS with certificate and hostname
   verification; loopback by default, other interfaces require both.
 - Connection limit (`--max-connections`, default 100), incremental frame reading, TCP keepalive, and client
@@ -287,7 +299,7 @@ Like H2: a server started from the driver JAR (`JadeiteServer` with `main()`; fl
 - `Statement.cancel()` and `setQueryTimeout()` work over the network and embedded (0.6.0): a stopped statement gives
   SQLState `57014`, as in PostgreSQL.
 - Everything works as embedded: transactions, MVCC, savepoints, streaming, arrays, Hibernate/Flyway/Liquibase,
-  `backupTo`, `checkpoint`, `changePassword`, `lastCommit`. A disconnected client's transaction is rolled back.
+  `backupTo`, `importDump`, `checkpoint`, `changePassword`, `lastCommit`. A disconnected client's transaction is rolled back.
 
 ## Performance
 

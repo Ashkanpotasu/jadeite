@@ -462,6 +462,8 @@ pub enum Statement {
     /// `BACKUP TO 'plik'` (własne polecenie, PostgreSQL go nie ma): ścieżka to napis albo parametr.
     Backup(Expr),
     Copy(Box<Copy>),
+    /// `RUNSCRIPT FROM 'plik' [(CONTINUE_ON_ERROR)]` (własne polecenie, jak w H2): wykonuje je transakcja.
+    RunScript { file: Expr, continue_on_error: bool },
 }
 
 /// `COPY tabela [(kolumny)] FROM | TO ...` albo `COPY (zapytanie) TO ...` (0.11.0, 23g1).

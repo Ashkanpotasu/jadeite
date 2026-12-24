@@ -55,12 +55,18 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `COPY t TO 'file'` and `COPY t FROM 'file'` work with files. The file is read as a stream, so its size does not matter. In server mode only files in the server directory can be used, and an existing file is never replaced there.
   - New methods in `JadeiteConnection`: `copyIn(sql, InputStream | Reader)` for `COPY ... FROM STDIN` and `copyOut(sql, OutputStream | Writer)` for `COPY ... TO STDOUT`, also over a server connection.
   - Rows go through triggers, constraints, generated columns and foreign keys as with `INSERT`. An error names the line, the column and the value, and nothing is loaded. `ON_ERROR ignore` skips rows with invalid values, and `WHERE` loads only some rows.
+- **Loading `pg_dump` files and other SQL scripts**, so a PostgreSQL database can be moved into Jadeite with one command (plain SQL format, UTF-8):
+  - `JadeiteConnection.importDump(file)` reads the file in the driver, so it also works over a server connection. `RUNSCRIPT FROM 'file.sql'` does the same in SQL (in server mode only for files in the server directory), and
+    `java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteImport app.jdt dump.sql` from a terminal. In Rust: `Db::import_dump`, `Session::import_dump` and `Transaction::import_dump`.
+  - The whole file is one transaction. An error undoes everything and names the line of the file. With `continueOnError` (`RUNSCRIPT ... (CONTINUE_ON_ERROR)`, `--continue-on-error`) a failing statement is skipped, and the result lists the skipped statements with their lines and reasons.
+  - `COPY ... FROM stdin` data inside the file is loaded in pieces, so a large table does not have to fit in memory. A file that ends in the middle of a statement or of the data is an error.
+  - `GRANT`, `REVOKE`, row-level security, publications and planner statistics in the file are skipped and listed. `SET` commands in the file do not change your session.
 - **Syntax written by `pg_dump`**, also useful in migrations:
   - Session settings: `SET statement_timeout = 0`, `client_encoding`, `standard_conforming_strings`, `row_security`, `default_table_access_method`, `work_mem` and similar are accepted. A value that would change nothing is accepted silently, a value that Jadeite does not follow leaves
     a warning (`SQLWarning` in JDBC), and a value that would change results (`client_encoding = 'LATIN1'`) is an error.
   - `set_config(...)`, `current_setting(...)`, and your own session parameters (`SET app.user = 'anna'`). Triggers can read them, for example to record who changed a row. They follow transactions, `SET LOCAL` and savepoints.
   - Clauses that do not change data are accepted with a warning: `OWNER TO`, `TABLESPACE`, `WITH (fillfactor = ...)`, `UNLOGGED`, `CLUSTER ON`, `REPLICA IDENTITY`, `SET STATISTICS`, `SET STORAGE`, `CREATE STATISTICS`. The names in them are still checked.
-    `GRANT`, `REVOKE` and row-level security remain errors, because ignoring them could hide a missing protection.
+    `GRANT`, `REVOKE` and row-level security remain errors outside `importDump` and `RUNSCRIPT`, because ignoring them could hide a missing protection.
   - `ALTER SEQUENCE ... OWNED BY table.column | NONE`, also in `CREATE SEQUENCE`, `ADD GENERATED ... AS IDENTITY (SEQUENCE NAME ...)`, and changing or dropping the default of a `SERIAL` column.
   - `CHECK` and foreign keys with `NOT VALID`, and `ALTER TABLE ... VALIDATE CONSTRAINT`: a constraint can be added without checking the rows that are already there.
   - Function bodies without quotes: `RETURN x + 1` and `BEGIN ATOMIC ...; END`, also in scripts run by JDBC and Flyway. `SET check_function_bodies = off` creates functions before the tables they use.

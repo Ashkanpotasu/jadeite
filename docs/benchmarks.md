@@ -846,3 +846,7 @@ Zwykłe zapytania wobec 23f: 21 pomiarów, stara i nowa wersja naprzemiennie po 
 
 23g2 (składnia `pg_dump`, `LIKE 'abc%'` z indeksu): tabela 500 tys. wierszy, `LIKE 'name 1234%'` znajduje 111 wierszy: z indeksem 0,11 ms, pełny skan 66,5 ms (jeden przebieg).
 Zwykłe zapytania wobec 23g1: 21 pomiarów, stara i nowa wersja naprzemiennie po 5 razy, różnice czasu od −2,4% do +1,1%. `bench.rs` nie był uruchamiany.
+
+23g3 (skrypty): plik z 2 mln wierszy w `COPY`, kluczem głównym i indeksem wczytuje się w 2,3 s (ok. 330 MB pamięci w szczycie); 500 tys. osobnych `INSERT` w 1,3–1,4 s, z pomijaniem błędów tak samo szybko (po jednym przebiegu, plik na dysku).
+Zwykłe zapytania wobec 23g2: 21 pomiarów, stara i nowa wersja naprzemiennie po 5 razy, różnice czasu od −1,5% do +3,8%. Najwięcej straciły `INSERT ... SELECT` (+3,8%) i `ON CONFLICT DO UPDATE` (+3,6%); w powtórkach było to od +1,7% do +3,8%, więc drobna strata może być prawdziwa.
+Po drodze wyszło, że drugi rzadki warunek w `Transaction::execute` zwalnia `UPDATE` po kluczu o 9% (0,280 → 0,306 µs), choć sam nic nie kosztuje: kompilator inaczej układa resztę funkcji. Dlatego `SAVEPOINT` i `RUNSCRIPT` mają jeden wspólny warunek (`Prepared::drives_transaction`). `bench.rs` nie był uruchamiany.

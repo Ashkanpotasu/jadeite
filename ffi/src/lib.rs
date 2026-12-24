@@ -852,6 +852,50 @@ pub unsafe extern "C" fn jd_indexes(conn: u64, out_len: *mut usize) -> *mut u8 {
     })
 }
 
+/// Wczytuje skrypt SQL po kawałku: `step` 0 = początek (`flags` 1 = pomijaj błędne instrukcje), 1 = dane, 2 = ostatnie dane,
+/// 3 = porzucenie. Odpowiedź: `[ostrzeżenia]`, a po kroku 2 najpierw
+/// `[instrukcje u64][wiersze u64][pominięte u64][n u32][n × linia u64, instrukcja, kod, powód]`.
+///
+/// # Safety
+/// Wskaźniki z długościami opisują bufory ważne przez czas wywołania; `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_import(conn: u64, data: *const u8, data_len: usize, step: u32, flags: u32, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |out| {
+        // SAFETY: jak w opisie funkcji
+        let data = unsafe { bytes(data, data_len) };
+        let (c, running) = conn_running(conn)?;
+        let mut active = Active { interrupt: running.start(0), left: None };
+        let (result, notices) = jadeite::collect_notices(|| {
+            active.run(|| {
+                let mut c = lock(&c);
+                match step {
+                    0 => c.import_start(flags & 1 != 0).map(|()| None),
+                    1 | 2 => c.import_data(data, step == 2),
+                    3 => {
+                        c.import_abort();
+                        Ok(None)
+                    }
+                    _ => Err(sql_error("08P01", format!("invalid message from the JDBC driver: script step {step}"))),
+                }
+            })
+        });
+        if let Some(r) = result? {
+            out.u64(r.statements);
+            out.u64(r.rows);
+            out.u64(r.skipped_count);
+            out.u32(r.skipped.len() as u32);
+            for s in &r.skipped {
+                out.u64(s.line);
+                out.str(&s.statement);
+                out.str(&s.code);
+                out.str(&s.reason);
+            }
+        }
+        out.notices(&notices);
+        Ok(())
+    })
+}
+
 /// Jedno wejście do wszystkich funkcji zwracających odpowiedź (protokół 19). Dzięki niemu FFM i JNI nie mają własnych list funkcji,
 /// które mogłyby się rozjechać. Numery jak w `Native.java`; znaczenie argumentów zależy od funkcji:
 /// `first` i `second` to bufory (tekst w UTF-8 albo wartości), reszta to liczby.
@@ -894,6 +938,7 @@ pub unsafe extern "C" fn jd_call(
             17 => jd_restore(first, first_len, out_len),
             18 => jd_prune_archive(first, first_len, out_len),
             19 => jd_execute_batch(handle, first, first_len, second, second_len, c, d, out_len),
+            20 => jd_import(handle, first, first_len, a, b, out_len),
             _ => reply(out_len, |_| Err(sql_error("08P01", format!("invalid message from the JDBC driver: function {function}")))),
         }
     }
@@ -1016,9 +1061,43 @@ mod tests {
         assert_eq!(at(18, 0, &[9], &[], 0, 0), Err("08P01".into()));
         at(2, c, &[], &[], 0, 0).unwrap();
         assert_eq!(at(8, c, &[], &[], 0, 0), Err("08003".into()));
-        for unknown in [0, 20, u32::MAX] {
+        for unknown in [0, 21, u32::MAX] {
             assert_eq!(at(unknown, 0, &[], &[], 0, 0), Err("08P01".into()));
         }
+    }
+
+    /// Skrypt po kawałku: w trakcie połączenie nie przyjmuje niczego innego, a porzucenie i błąd wycofują całość.
+    #[test]
+    fn script_comes_in_pieces() {
+        let c = open(Path::new("mem:"), &[]).unwrap();
+        let step = |step: u32, data: &[u8], flags: u32| call(|len| unsafe { jd_import(c, data.as_ptr(), data.len(), step, flags, len) });
+        let count = || execute(c, "SELECT count(*) FROM information_schema.tables WHERE table_name = 't'", NO_PARAMS, 10).map(|r| r[r.len() - 13]);
+        assert_eq!(step(1, b"SELECT 1;", 0), Err("55000".into()));
+        for end in [3, 9] {
+            step(0, &[], 0).unwrap();
+            step(1, b"CREATE TABLE t (id int); INSERT INTO t VALUES (1); SEL", 0).unwrap();
+            assert_eq!(step(0, &[], 0), Err("55006".into()));
+            assert_eq!(execute(c, "SELECT 1", NO_PARAMS, 10), Err("55006".into()));
+            assert_eq!(call(|len| unsafe { jd_commit(c, len) }), Err("55006".into()));
+            match end {
+                3 => drop(step(3, &[], 0).unwrap()),
+                _ => assert_eq!(step(2, b"ECT nothing", 0), Err("42703".into())),
+            }
+            assert_eq!(step(2, &[], 0), Err("55000".into()));
+            assert_eq!(count().unwrap(), 0);
+        }
+        assert_eq!(step(7, &[], 0), Err("08P01".into()));
+        step(3, &[], 0).unwrap(); // nie ma czego porzucać
+        step(0, &[], 1).unwrap();
+        step(1, b"CREATE TABLE t (id int); INSERT INTO t VALUES (1); SEL", 0).unwrap();
+        let report = step(2, b"ECT nothing", 0).unwrap();
+        assert_eq!(report[..28], [2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(count().unwrap(), 1);
+        // zamknięcie połączenia w trakcie
+        step(0, &[], 0).unwrap();
+        step(1, b"DROP TABLE t; ", 0).unwrap();
+        call(|len| unsafe { jd_close(c, len) }).unwrap();
+        assert_eq!(step(1, b"SELECT 1;", 0), Err("08003".into()));
     }
 
     /// Wsad jednakowych instrukcji jednym wywołaniem ([`jd_execute_batch`]): liczby wierszy po kolei,

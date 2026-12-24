@@ -2105,7 +2105,7 @@ impl Run<'_> {
         check_depth()?;
         let parsed = parser::parse(sql)?;
         match &parsed.stmt {
-            Statement::Savepoint(_) | Statement::Vacuum(_) | Statement::Backup(_) | Statement::Copy(_) | Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } => {
+            Statement::Savepoint(_) | Statement::Vacuum(_) | Statement::Backup(_) | Statement::Copy(_) | Statement::RunScript { .. } | Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } => {
                 return Err(sql_err("0A000", "this statement is not supported in EXECUTE"));
             }
             _ => {}

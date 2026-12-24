@@ -1326,6 +1326,7 @@ impl<'a> Parser<'a> {
             "vacuum" => self.vacuum(),
             "backup" => self.backup(),
             "copy" => self.copy(),
+            "runscript" => self.run_script(),
             "create" if self.is_kw_at(1, "function") || (self.is_kw_at(1, "or") && self.is_kw_at(3, "function")) => self.create_function(false),
             "create" if self.is_kw_at(1, "procedure") || (self.is_kw_at(1, "or") && self.is_kw_at(3, "procedure")) => self.create_function(true),
             "do" => self.do_block(),
@@ -3574,6 +3575,31 @@ impl<'a> Parser<'a> {
             return Err(self.unexpected());
         }
         Ok(Statement::Backup(self.primary()?.0))
+    }
+
+    /// `RUNSCRIPT FROM 'plik' [[WITH] (CONTINUE_ON_ERROR [wartość logiczna])]`, plik także jako `$1`.
+    fn run_script(&mut self) -> Result<Statement> {
+        self.advance();
+        self.expect_kw("from")?;
+        if !matches!(self.peek(), Tok::String(_) | Tok::Param(_)) {
+            return Err(self.unexpected());
+        }
+        let file = self.primary()?.0;
+        let mut continue_on_error = false;
+        if self.eat_kw("with") && !self.is_op("(") {
+            return Err(self.unexpected());
+        }
+        if self.eat_op("(") {
+            self.expect_kw("continue_on_error")?;
+            continue_on_error = if self.eat_kw("false") || self.eat_kw("off") {
+                false
+            } else {
+                let _ = self.eat_kw("true") || self.eat_kw("on");
+                true
+            };
+            self.expect_op(")")?;
+        }
+        Ok(Statement::RunScript { file, continue_on_error })
     }
 
     /// `VACUUM [(opcje)] | [FULL] [FREEZE] [VERBOSE] [ANALYZE] [[ONLY] tabela [(kol, ...)], ...]`.

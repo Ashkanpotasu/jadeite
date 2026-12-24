@@ -23,7 +23,10 @@ interface Engine {
     // Rodzaje komunikatów TCP (klient → serwer); odpowiedź ma postać bufora biblioteki natywnej: [status][treść].
     int HANDSHAKE = 0, OPEN = 1, CLOSE = 2, EXECUTE = 3, FETCH = 4, CURSOR_CLOSE = 5, COMMIT = 6, ROLLBACK = 7,
             SET = 8, BACKUP = 9, CHANGE_PASSWORD = 10, CHECKPOINT = 11, LAST_COMMIT = 12, INDEXES = 13, PING = 14, CANCEL = 15, DESCRIBE = 16,
-            STOP_KEEP_ALIVE = 17;
+            STOP_KEEP_ALIVE = 17, IMPORT = 18;
+
+    // Kroki wczytywania skryptu (`importScript`)
+    int IMPORT_START = 0, IMPORT_DATA = 1, IMPORT_END = 2, IMPORT_ABORT = 3;
 
     /** Długość klucza anulowania, który serwer nadaje połączeniu w odpowiedzi na {@link #HANDSHAKE}. */
     int CANCEL_KEY = 16;
@@ -53,6 +56,12 @@ interface Engine {
             Consumer<List<Wire.Warning>> onWarnings) throws SQLException {
         throw new UnsupportedOperationException();
     }
+
+    /**
+     * Skrypt SQL po kawałku, w jednej transakcji: {@link #IMPORT_START} (tu liczy się {@code continueOnError}), dowolnie wiele
+     * {@link #IMPORT_DATA} i {@link #IMPORT_END} albo {@link #IMPORT_ABORT}. Odpowiedź to ostrzeżenia, a po {@link #IMPORT_END} najpierw raport.
+     */
+    Wire.Reader importScript(long conn, int step, boolean continueOnError, byte[] data) throws SQLException;
 
     /**
      * Przerywa instrukcję (0 = wszystkie instrukcje połączenia), która trwa albo ma niedoczytany wynik; inaczej nic nie robi.

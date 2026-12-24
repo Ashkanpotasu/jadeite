@@ -163,6 +163,8 @@ pub struct Conn {
     /// Opis ostatniej instrukcji: pochodzi wyłącznie z drzewa składni, więc ten sam tekst daje ten sam wynik.
     /// Sterownik wykonuje tę samą instrukcję tysiące razy (PreparedStatement) – bez szukania w pamięci instrukcji.
     described: Option<(Box<str>, StatementInfo, Option<jadeite::Prepared>)>,
+    /// Skrypt, którego kawałki właśnie przychodzą ([`Conn::import_start`]).
+    import: Option<Box<jadeite::Loader>>,
     /// Ostatnie pole: pola znikają po kolei, a tabele tymczasowe da się usunąć dopiero po sesji ([`Link`]).
     db: Arc<Link>,
 }
@@ -206,7 +208,70 @@ impl Conn {
             next_savepoint: 0,
             settled: Settled::default(),
             described: None,
+            import: None,
         }
+    }
+
+    /// W trakcie wczytywania skryptu połączenie nie przyjmuje niczego innego: trafiłoby między jego instrukcje.
+    fn idle(&self) -> Result<(), Error> {
+        if self.import.is_some() {
+            return Err(sql_error("55006", "the connection is loading a script"));
+        }
+        Ok(())
+    }
+
+    /// Zaczyna wczytywanie skryptu: w autocommit we własnej transakcji, inaczej w bieżącej.
+    pub fn import_start(&mut self, continue_on_error: bool) -> Result<(), Error> {
+        self.idle()?;
+        if self.failed {
+            return Err(aborted());
+        }
+        if self.read_only {
+            return Err(sql_error("25006", "cannot load a script in a read-only transaction"));
+        }
+        self.open_block();
+        self.described = None;
+        if self.writer.is_none() {
+            self.begin(None)?;
+        }
+        self.import = Some(Box::new(jadeite::Loader::new(jadeite::ImportOptions::default().continue_on_error(continue_on_error))));
+        Ok(())
+    }
+
+    /// Kolejny kawałek skryptu, a z `last` także jego koniec (w autocommit z zatwierdzeniem). Błąd kończy wczytywanie.
+    pub fn import_data(&mut self, data: &[u8], last: bool) -> Result<Option<jadeite::Imported>, Error> {
+        let mut loader = self.import.take().ok_or_else(|| sql_error("55000", "no script is being loaded"))?;
+        let result = match &mut self.writer {
+            Some(w) => w.with_dependent_mut(|_, tx| {
+                let tx = tx.as_mut().ok_or(Error::TransactionAborted)?;
+                loader.feed(tx, data)?;
+                if last { loader.finish(tx).map(Some) } else { Ok(None) }
+            }),
+            None => Err(Error::TransactionAborted),
+        };
+        match result {
+            Ok(None) => self.import = Some(loader),
+            Ok(Some(_)) if self.autocommit => self.commit()?,
+            Ok(Some(_)) => {}
+            Err(_) => self.import_failed(),
+        }
+        result
+    }
+
+    /// Porzuca skrypt; w transakcji JDBC działa to jak błąd instrukcji.
+    pub fn import_abort(&mut self) {
+        if self.import.take().is_some() {
+            self.import_failed();
+        }
+    }
+
+    fn import_failed(&mut self) {
+        if self.autocommit {
+            self.writer = None;
+        } else if let Some(w) = &mut self.writer {
+            w.with_dependent_mut(|_, tx| tx.as_mut().map(Transaction::abort));
+        }
+        self.on_error();
     }
 
     /// [`Db::describe`] z pamięcią ostatniego tekstu i przygotowanej instrukcji (klon opisu to kilka liczb i flag).
@@ -234,6 +299,10 @@ impl Conn {
     }
 
     pub fn execute(&mut self, sql: &str, params: Params) -> Result<Outcome, Error> {
+        self.idle()?;
+        if self.autocommit {
+            self.writer = None; // został tylko po panice w trakcie wczytywania skryptu
+        }
         let result = self.settle(sql, params).and_then(|params| self.run(sql, &params));
         if result.is_err() {
             self.on_error();
@@ -243,7 +312,7 @@ impl Conn {
 
     /// Wykonuje pojedynczy wiersz wsadu JDBC, używając zapamiętanego `Prepared` w ramach jednej transakcji piszącej.
     pub fn execute_batch_row(&mut self, sql: &str, params: &mut Params, cache: &mut Option<jadeite::Prepared>) -> Result<Outcome, Error> {
-        if !params.open.is_empty() || self.failed || self.writer.is_none() {
+        if !params.open.is_empty() || self.failed || self.writer.is_none() || self.import.is_some() {
             *cache = None;
             let owned = Params { values: std::mem::take(&mut params.values), open: std::mem::take(&mut params.open) };
             return self.execute(sql, owned);
@@ -494,6 +563,7 @@ impl Conn {
 
     /// Indeksy widziane przez to połączenie: w transakcji piszącej razem z jej zmianami schematu.
     pub fn indexes(&mut self) -> Result<Vec<IndexInfo>, Error> {
+        self.idle()?;
         if self.failed {
             return Err(aborted());
         }
@@ -512,6 +582,7 @@ impl Conn {
 
     /// Typy parametrów i kolumny wyniku instrukcji, której nie wykonujemy. Nigdy nie bierze pisarza; błąd działa jak błąd wykonania.
     pub fn describe(&mut self, sql: &str, params: &[Value]) -> Result<Description, Error> {
+        self.idle()?;
         if self.failed {
             return Err(aborted());
         }
@@ -558,6 +629,7 @@ impl Conn {
     }
 
     pub fn commit(&mut self) -> Result<(), Error> {
+        self.idle()?;
         if self.failed {
             self.failed = false;
             self.end();
@@ -575,12 +647,14 @@ impl Conn {
     }
 
     pub fn rollback(&mut self) {
+        self.import = None;
         self.failed = false;
         self.end();
     }
 
     /// `setAutoCommit`: włączenie w trakcie transakcji ją zatwierdza (wymóg JDBC).
     pub fn set_autocommit(&mut self, on: bool) -> Result<(), Error> {
+        self.idle()?;
         if on && !self.autocommit {
             self.commit()?;
         }

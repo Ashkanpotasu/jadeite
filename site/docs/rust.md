@@ -71,6 +71,21 @@ for item in r.prefix(b"user:") {
 
 There are also `get`, `delete`, `range` and `iter`.
 
+## Loading a pg_dump file <small>0.11.0</small>
+
+```rust
+use jadeite::{Db, ImportOptions};
+
+let db = Db::open("app.jdt")?;
+let file = std::fs::File::open("dump.sql")?;
+let report = db.import_dump(file, ImportOptions::default().continue_on_error(true))?;
+for s in &report.skipped {
+    println!("line {}: {}: {}", s.line, s.statement, s.reason);
+}
+```
+
+Without `continue_on_error` the first error undoes the whole file. `Session` and `Transaction` have the same method; a `pg_dump` file contains `SET`, so the transaction must come from `Session::begin`, not `Db::begin`.
+
 ## Encryption
 
 ```rust

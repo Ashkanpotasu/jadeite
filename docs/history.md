@@ -1542,3 +1542,19 @@ Numer formatu (27) i protokół (25) bez zmian. Opis tabeli ma wersję 12: na ko
 - **Schemat Pagila** (przykładowa baza PostgreSQL): przechodzi wszystko poza partycjami, kolumną `VIRTUAL`, `CREATE AGGREGATE` i tym, co od nich zależy.
 - Testy: `tests/dump_syntax.rs`, Java `DumpSyntaxTest`, funkcja `BEGIN ATOMIC` w migracji Flyway, `OWNED BY` i `NOT VALID` w `schema_changes.rs`, `LIKE` i nowe indeksy w `differential.rs`, plik `format27_not_valid.jdt`; sondy zgodności `dump.sql`.
 - **Porównanie z PostgreSQL 19:** 3 różnice w nowych sondach. Poprawiony kod błędu podwójnej treści funkcji (42P13); dwie są świadome (`dump.differences`): błędny wzorzec `LIKE 'ab\'` i operator z nieistniejącego schematu.
+
+## 23g3: wczytywanie plików `pg_dump` (24 grudnia 2026)
+
+Numer formatu (27) i protokół (25) bez zmian: protokół 25 nie był jeszcze wydany, a doszła funkcja 20 w `jd_call` i komunikat TCP 18.
+
+- **Jeden mechanizm (`core/src/script.rs`)** dla `RUNSCRIPT`, `importDump` i polecenia `JadeiteImport`. `Loader` dostaje plik kawałkami, które mogą się urwać w dowolnym miejscu, i wykonuje instrukcję, gdy tylko jest cała. Dzięki temu plik może czytać
+  sterownik po stronie klienta i przesyłać go do serwera, a w pamięci jest najwyżej jedna instrukcja albo porcja danych.
+- **Podział na instrukcje** jak w psql: napisy, `E'...'`, `$tag$`, zagnieżdżone komentarze, nawiasy, `BEGIN ATOMIC ... END` w treści funkcji.
+- **Dane `COPY`** wchodzą porcjami po 16 MiB, każda jako osobne `COPY`. Tabela z wyzwalaczami albo z kluczem obcym do samej siebie dostaje wszystko naraz, bo wynik zależałby od podziału (`can_split` w `exec/copy.rs`).
+- **Wszystko albo nic**: skrypt to jedna transakcja. Numer linii pliku jest w kontekście błędu (`script line 120`), także dla złej wartości w danych `COPY`. Plik urwany w środku danych jest błędem, choć psql przyjmuje go po cichu: połowa tabeli bez ostrzeżenia to utrata danych.
+- **Pomijanie błędów**: savepoint co 256 instrukcji, a nie przy każdej, bo savepoint zapisuje zmienione strony do WAL. Po błędzie: powrót do savepointu i powtórzenie udanych instrukcji z tej serii. Test porównuje wynik z modelem na losowych skryptach.
+- **Zawsze pomijane i wymieniane w raporcie**: uprawnienia, polityki, publikacje, statystyki planera. `\connect` i `CREATE DATABASE` są błędem, bo dotyczą kilku baz naraz.
+- Ustawienia zmienione przez skrypt wracają na koniec (zrzut ustawia pusty `search_path`, więc bez tego sesja nie widziałaby żadnej tabeli).
+- **Hasło w poleceniu** idzie przez zmienną środowiskową albo pytanie, nie przez argument, bo argumenty widać na liście procesów.
+- **Pagila**: schemat i dane wczytują się w 0,3 s (121 209 wierszy). Pominięte są tylko partycje, kolumna `VIRTUAL`, `CREATE AGGREGATE` i to, co od nich zależy.
+- Testy: `tests/script.rs` (cięcie zrzutu w każdym bajcie, numery linii, losowe skrypty z błędami, uszkodzone skrypty; dłużej: `JADEITE_SCRIPT_ROUNDS`), przerwanie `RUNSCRIPT` przy każdym sprawdzeniu w `interrupt.rs`, `script_comes_in_pieces` w `ffi`, Java `ImportTest` (w procesie, przez serwer, polecenie).

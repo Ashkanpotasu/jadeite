@@ -44,6 +44,7 @@ mod page;
 mod pager;
 mod restore;
 mod rowlock;
+mod script;
 mod session;
 mod sql;
 mod stack;
@@ -71,6 +72,9 @@ pub use crypto::Password;
 pub use restore::{RestoreOptions, Restored, Until, prune_archive, restore};
 pub use error::{Error, Result, SqlError};
 pub use page::PAGE_SIZE;
+pub use script::{ImportOptions, Imported, Skipped};
+#[doc(hidden)]
+pub use script::Loader;
 pub use session::Session;
 #[doc(hidden)]
 pub use interrupt::{Interrupt, check_interrupt};
@@ -400,6 +404,9 @@ impl Db {
         }
         if let Some(path) = p.backup_target(params)? {
             return self.backup_to(path).map(|()| 0);
+        }
+        if p.is_script() {
+            return self.session().execute(sql, params);
         }
         self.execute_prepared(&p, sql, params, &Settings::default(), rowlock::new_owner())
     }
@@ -845,8 +852,8 @@ impl<'db> Transaction<'db> {
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64> {
         let (db, started) = (self.db, self.started);
         let p = self.prepare(sql, params)?;
-        if let Some(c) = p.savepoint() {
-            return self.savepoint_command(c).map(|()| 0);
+        if p.drives_transaction() {
+            return self.drive(&p, params);
         }
         self.sql(|view, scope, deferred| {
             if p.is_select() || p.is_explain() {
@@ -864,6 +871,16 @@ impl<'db> Transaction<'db> {
             }
             Ok(db.sql.run(view, &p, sql, params, Some(started), &scope.current(), Some(deferred), false)?.0)
         })
+    }
+
+    /// `SAVEPOINT` i podobne oraz `RUNSCRIPT`. Osobno i pod jednym warunkiem: drugi warunek w `execute` zwalniał `UPDATE` po kluczu o 9%.
+    #[cold]
+    #[inline(never)]
+    fn drive(&mut self, p: &Prepared, params: &[Value]) -> Result<u64> {
+        match p.savepoint() {
+            Some(c) => self.savepoint_command(c).map(|()| 0),
+            None => self.run_script(p, params),
+        }
     }
 
     /// SELECT widzący zmiany tej transakcji albo zmiana z `RETURNING`. Wynik jest liczony od
@@ -884,6 +901,15 @@ impl<'db> Transaction<'db> {
         })
     }
 
+    /// Instrukcja ze skryptu ([`Loader`]): liczba zmienionych wierszy; wynik zapytania przepada.
+    pub(crate) fn script_statement(&mut self, sql: &str, params: &[Value]) -> Result<u64> {
+        let p = self.prepare(sql, params)?;
+        if p.is_call() || !p.returns_rows() {
+            return self.execute(sql, params);
+        }
+        self.query(sql, params).map(|_| 0)
+    }
+
     /// Przygotowuje instrukcję dla wsadu JDBC: `Some(p)` tylko dla zwykłej zmiany danych/DDL (bez `SELECT`, `CALL`,
     /// `SAVEPOINT`, `SET`, `VACUUM`, `BACKUP`).
     #[doc(hidden)]
@@ -893,6 +919,7 @@ impl<'db> Transaction<'db> {
             || p.is_select()
             || p.is_vacuum()
             || p.is_backup()
+            || p.is_script()
             || p.is_session_command()
             || p.is_call()
             || p.returns_rows()

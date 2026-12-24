@@ -51,6 +51,11 @@ final class LocalEngine implements Engine {
     }
 
     @Override
+    public Wire.Reader importScript(long conn, int step, boolean continueOnError, byte[] data) throws SQLException {
+        return Native.importScript(conn, step, continueOnError, data);
+    }
+
+    @Override
     public void cancel(long conn, long statement) throws SQLException {
         Native.cancel(conn, statement);
     }

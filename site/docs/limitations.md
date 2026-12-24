@@ -141,6 +141,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   `setBlob` / `setClob`.
 - **`COPY`** (0.11.0): no `FORMAT binary`, no `PROGRAM`, and only UTF-8 files. `COPY ... FROM STDIN` needs `JadeiteConnection.copyIn` (a plain `Statement` has no way to send the data), and its input is held in memory, up to 2 GiB.
   It cannot be used inside functions.
+- **`importDump` and `RUNSCRIPT`** (0.11.0): only plain SQL in UTF-8, for one database. psql commands other than `\restrict` and `\unrestrict` (`\connect`, `\i`, variables), `ROLLBACK` and savepoints inside the script are errors, and `BEGIN` and `COMMIT` do nothing.
+  Data of a table with triggers or with a foreign key to itself is held in memory while it loads, as is data in CSV format; other tables are read in pieces.
 - **`Statement.cancel` and `setQueryTimeout`** (0.6.0) do not interrupt an in-memory sort (the statement stops right after it),
   a checkpoint, or a backup made with `backupTo` (they do stop `BACKUP TO`, 0.9.0).
 - **Settings are per database:** `busyTimeout` and the other settings are taken from the first connection to a

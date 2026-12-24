@@ -36,6 +36,7 @@ final class Native {
     private static final int RESTORE = 17;
     private static final int PRUNE_ARCHIVE = 18;
     private static final int EXECUTE_BATCH = 19;
+    private static final int IMPORT = 20;
 
     private static final byte[] NONE = {};
 
@@ -119,6 +120,11 @@ final class Native {
         buf[at + 1] = (byte) (v >>> 8);
         buf[at + 2] = (byte) (v >>> 16);
         buf[at + 3] = (byte) (v >>> 24);
+    }
+
+    /** Kawałek skryptu ({@code jd_import}); argumenty jak w {@link Engine#importScript}. */
+    static Wire.Reader importScript(long conn, int step, boolean continueOnError, byte[] data) throws SQLException {
+        return call(IMPORT, conn, data, NONE, step, continueOnError ? 1 : 0, 0, 0);
     }
 
     /** Przerywa instrukcję połączenia (0 = wszystkie); wolno wołać, gdy inny wątek jest w {@link #execute}. */

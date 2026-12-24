@@ -201,6 +201,33 @@ try (OutputStream out = Files.newOutputStream(Path.of("report.csv"))) {
 - An existing file is replaced by `COPY ... TO 'file'`, as in PostgreSQL, but Jadeite's own database files are refused.
 - In server mode the path is on the server. It must stay inside the server directory (`42501`), and existing files are not replaced (`58P02`).
 
+### Moving a PostgreSQL database into Jadeite
+
+Create a plain SQL dump and load it (0.11.0). The database file is created if it does not exist:
+
+```bash
+pg_dump --no-owner --encoding=UTF8 -f dump.sql mydb
+java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteImport app.jdt dump.sql
+```
+
+The same from Java, embedded and over a server connection:
+
+```java
+JadeiteConnection jc = connection.unwrap(JadeiteConnection.class);
+ImportResult result = jc.importDump(Path.of("dump.sql"));
+System.out.println(result.rows() + " rows, " + result.skippedCount() + " statements skipped");
+```
+
+- By default it is all or nothing: the first error undoes the whole file, and the message names the line. If the dump uses something Jadeite does not have (partitions, extensions), add `--continue-on-error`, or `true` as the second argument of `importDump`.
+  The statements that failed are skipped and listed with their lines and reasons (at most the first 1,000; `skippedCount` counts all of them).
+- `GRANT`, `REVOKE` and row-level security are always skipped and listed, because Jadeite has no roles.
+- Only the plain format works. Convert an archive (`pg_dump -Fc`) first: `pg_restore -f dump.sql archive`. Dump without `--create`.
+- `-` instead of the file name reads standard input: `pg_dump mydb | java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteImport app.jdt -`.
+- Instead of the database file you can give a full URL (`jdbc:jadeite:tcp://...`). Passwords come from the variables `JADEITE_PASSWORD` (database) and `JADEITE_SERVER_PASSWORD` (server), or `--password` asks for the database password.
+- The command returns 0 when everything was loaded, 1 when nothing was, 2 for wrong arguments, and 3 when some statements failed and were skipped.
+- With auto-commit off, `importDump` belongs to the current transaction. `importDump(InputStream, boolean)` reads any stream, for example a `GZIPInputStream`.
+- In SQL: `RUNSCRIPT FROM 'dump.sql'`. In server mode the file must be in the server directory (`42501` otherwise).
+
 ## Server mode <small>0.4.0</small>
 
 Like H2, Jadeite can run as a server that applications connect to over TCP. The server is a class in the driver JAR:
@@ -221,7 +248,7 @@ spring.datasource.url=jdbc:jadeite:tcp://localhost:9137/app.jdt
   that use the same name.
 - Transactions, MVCC and streaming work as embedded; when a client disconnects, its open transaction is rolled back.
 - `backupTo` and `BACKUP TO` (the target stays inside the server directory), `checkpoint`, `changePassword` and `lastCommit` work
-  over TCP. `restore` and `pruneArchive` are local file operations — run them on the server host.
+  over TCP, and so does `importDump`, which reads the file on the client. `restore` and `pruneArchive` are local file operations — run them on the server host.
 - The protocol is Jadeite's own, not PostgreSQL's: psql and pgAdmin do not connect. JDBC tools such as DBeaver or
   DataGrip work after adding the driver JAR manually.
 

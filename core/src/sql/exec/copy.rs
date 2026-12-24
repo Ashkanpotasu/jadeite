@@ -6,6 +6,7 @@
 //! `TO` to zwykłe zapytanie, którego wiersze zamienia na tekst [`Output`]. `STDOUT` oddaje ten tekst jako wynik: kawałki bajtów
 //! i liczba wierszy w każdym, więc sterownik JDBC i serwer czytają go tak samo jak wynik `SELECT`.
 
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -58,10 +59,10 @@ fn file_error(path: &Path, what: &str, e: &io::Error) -> Error {
 }
 
 /// Ścieżka z instrukcji; na serwerze musi leżeć w jego katalogu, tak jak w `BACKUP TO`.
-fn target_path(env: Env, file: &Expr) -> Result<PathBuf> {
+fn target_path(params: &[Value], directory: Option<&Path>, file: &Expr) -> Result<PathBuf> {
     let path = match file {
         Expr::String(s) => s.as_str(),
-        Expr::Param(n) => match env.params.get(*n) {
+        Expr::Param(n) => match params.get(*n) {
             None | Some(Value::Null) => return Err(sql_err("22004", "the file name cannot be null")),
             Some(v) => v.as_str().ok_or_else(|| sql_err("42804", "the file name must be of type text"))?,
         },
@@ -70,10 +71,52 @@ fn target_path(env: Env, file: &Expr) -> Result<PathBuf> {
     if path.is_empty() {
         return Err(sql_err("22023", "the file name cannot be empty"));
     }
-    match &env.settings.directory {
+    match directory {
         Some(root) => backup::confine(root, Path::new(path)),
         None => Ok(path.into()),
     }
+}
+
+/// Plik z `RUNSCRIPT`: te same ograniczenia co w `COPY FROM`.
+pub(crate) fn open_script(params: &[Value], directory: Option<&Path>, file: &Expr) -> Result<File> {
+    open(&target_path(params, directory, file)?)
+}
+
+/// Część danych jednego `COPY`: skrypt z dużą tabelą przychodzi porcjami, żeby nie trzymać jej całej w pamięci.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Piece {
+    /// Ile linii było w poprzednich porcjach.
+    before: u64,
+    /// Będą następne porcje.
+    more: bool,
+    /// Tej tabeli nie wolno wczytywać porcjami; nic nie wstawiono.
+    pub refused: bool,
+    /// Linia danych z błędem, licząc od początku tabeli; 0 = błąd nie dotyczy linii.
+    pub failed: u64,
+}
+
+thread_local! {
+    static PIECE: Cell<Piece> = const { Cell::new(Piece { before: 0, more: false, refused: false, failed: 0 }) };
+}
+
+/// Wykonuje `f` (jedno `COPY ... FROM STDIN`) jako porcję danych, po której wcześniej było `before` linii.
+pub(crate) fn copy_piece<T>(before: u64, more: bool, f: impl FnOnce() -> T) -> (T, Piece) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PIECE.take();
+        }
+    }
+    let _reset = Reset;
+    PIECE.set(Piece { before, more, ..Piece::default() });
+    let result = f();
+    (result, PIECE.get())
+}
+
+/// Czy wynik nie zależy od podziału danych: wyzwalacze i klucz obcy do tej samej tabeli czekają na koniec instrukcji.
+fn can_split(t: &Table, o: &CopyOptions) -> bool {
+    let own = |f: &catalog::ForeignKey| f.table == t.name && f.schema == t.schema;
+    o.format == CopyFormat::Text && matches!(o.header, CopyHeader::Lines(0)) && o.on_error == CopyOnError::Stop && t.triggers.is_empty() && !t.foreign.iter().any(own)
 }
 
 /// Otwiera plik do czytania. Plików samej bazy nie czytamy jako danych.
@@ -459,7 +502,7 @@ impl At<'_> {
 /// Otwarte źródło danych `COPY FROM`.
 fn input<'d>(env: Env<'d>, c: &Copy) -> Result<Box<dyn BufRead + 'd>> {
     if let Some(f) = &c.file {
-        return Ok(Box::new(BufReader::with_capacity(CHUNK, open(&target_path(env, f)?)?)));
+        return Ok(Box::new(BufReader::with_capacity(CHUNK, open(&target_path(env.params, env.settings.directory.as_deref(), f)?)?)));
     }
     match env.params.first() {
         Some(Value::Bytea(b)) => Ok(Box::new(&b[..])),
@@ -471,6 +514,17 @@ fn input<'d>(env: Env<'d>, c: &Copy) -> Result<Box<dyn BufRead + 'd>> {
 /// `COPY tabela FROM ...`: liczba wstawionych wierszy.
 #[inline(never)]
 pub(super) fn copy_from(w: &mut WriteView, env: Env, c: &Copy) -> Result<u64> {
+    let mut line = 0;
+    let result = load(w, env, c, &mut line);
+    if result.is_err() {
+        PIECE.set(Piece { failed: line, ..PIECE.get() });
+    }
+    result
+}
+
+/// `reading`: numer linii danych, przy której trwa praca (0 = poza danymi).
+#[inline(never)]
+fn load(w: &mut WriteView, env: Env, c: &Copy, reading: &mut u64) -> Result<u64> {
     let CopyWhat::Table { name, columns } = &c.what else { return Err(sql_err("XX000", "COPY FROM without a table")) };
     let o = &c.options;
     let t = match env.relation(w, name)? {
@@ -514,6 +568,11 @@ pub(super) fn copy_from(w: &mut WriteView, env: Env, c: &Copy) -> Result<u64> {
     }
     let used = session.into_used();
 
+    let piece = PIECE.get();
+    if piece.more && !can_split(&t, o) {
+        PIECE.set(Piece { refused: true, ..piece });
+        return Ok(0);
+    }
     let mut lines = Lines {
         src: input(env, c)?,
         eol: Eol::Unknown,
@@ -521,7 +580,7 @@ pub(super) fn copy_from(w: &mut WriteView, env: Env, c: &Copy) -> Result<u64> {
         quote: o.quote,
         escape: (o.escape != o.quote).then_some(o.escape),
         line: Vec::new(),
-        number: 0,
+        number: piece.before,
         done: false,
     };
     let mut writer = Writer::new(w, env, &t, &omitted)?;
@@ -547,6 +606,7 @@ pub(super) fn copy_from(w: &mut WriteView, env: Env, c: &Copy) -> Result<u64> {
     loop {
         interrupt::check()?;
         let more = lines.next();
+        *reading = lines.number;
         let at = At { table: &t.name, line: lines.number };
         if !more.map_err(|e| e.add_context(at.line(&lines.line)))? {
             break;
@@ -632,6 +692,7 @@ pub(super) fn copy_from(w: &mut WriteView, env: Env, c: &Copy) -> Result<u64> {
             _ => format!("{skipped} {rows} skipped due to data type incompatibility"),
         });
     }
+    *reading = 0;
     writer.finish(w, env)?;
     used.iter().try_for_each(|s| catalog::save_sequence(w, s))?;
     Ok(count)
@@ -953,7 +1014,7 @@ pub(super) fn copy_to_ready(w: &mut WriteView, env: Env, p: &Parsed, c: &Copy) -
 }
 
 fn save(rows: Rows, env: Env, file: &Expr) -> Result<u64> {
-    let path = target_path(env, file)?;
+    let path = target_path(env.params, env.settings.directory.as_deref(), file)?;
     let mut f = create(env, &path)?;
     let failed = |e: io::Error| file_error(&path, "write to", &e);
     let mut count = 0;
