@@ -529,6 +529,12 @@ impl Target {
         found.map_or_else(|| self.matching(cx, filter), Ok)
     }
 
+    /// Kolumna wirtualna tabeli pod kolumną `c` celu (także przez widok) i jej wyrażenie.
+    fn virtual_column(&self, c: usize) -> Option<(usize, &Bound)> {
+        let p = self.view.as_ref().map_or(c, |v| v.slot(c));
+        self.table.virtuals.iter().find(|v| v.0 == p).map(|(p, e)| (*p, e))
+    }
+
     /// Kolumny widoczne dla instrukcji (z nimi wiąże się wyrażenia).
     fn shape(&self) -> &Table {
         self.view.as_ref().map_or(&self.table, |v| &v.shape)
@@ -629,7 +635,8 @@ struct FromSide<'s> {
     plan: Arc<plan::SelectPlan>,
 }
 
-fn from_side<'s>(env: Env, session: &Session, from: &'s From, target: &str) -> Result<FromSide<'s>> {
+/// `optional`: wiersza źródła może nie być (`WHEN NOT MATCHED BY SOURCE`).
+fn from_side<'s>(env: Env, session: &Session, from: &'s From, target: &str, optional: bool) -> Result<FromSide<'s>> {
     // Odwołanie do celu w źródle FROM bez LATERAL: komunikat jak w PostgreSQL (cel jest, ale nie z tego miejsca).
     let refer = |e: Error| match &e {
         Error::Sql(s) if s.code == "42P01" && s.message.contains(&format!("table \"{target}\"")) => {
@@ -641,6 +648,9 @@ fn from_side<'s>(env: Env, session: &Session, from: &'s From, target: &str) -> R
     let cx = env.context(session);
     let mut leaves = Vec::new();
     cx.leaves(from, &mut leaves).map_err(refer)?;
+    if optional {
+        leaves.iter_mut().filter(|l| l.row == TableRow::Rows).for_each(plan::Leaf::nullable);
+    }
     let mut tables: Vec<ScopeTable> = Vec::with_capacity(leaves.len());
     let mut kinds = Vec::with_capacity(leaves.len());
     let mut width = 0;
@@ -1297,18 +1307,19 @@ pub(super) fn duplicate(t: &Table, name: &str, columns: &[usize], row: &[Value])
 
 /// Sprawdza NOT NULL (w kolejności kolumn) i CHECK (w kolejności nazw; NULL przechodzi).
 /// `Failing row contains (...).` – opis wiersza w błędach ograniczeń, jak w PostgreSQL.
-pub(super) fn failing_row(row: &[Value]) -> String {
-    let cut = |v: &Value| match v {
+pub(super) fn failing_row(t: &Table, row: &[Value]) -> String {
+    let cut = |(i, v): (usize, &Value)| match v {
+        _ if t.columns.get(i).is_some_and(|c| c.is_virtual) => "virtual".to_string(),
         Value::Null => "null".to_string(),
         v => {
             let s = v.to_string();
             if s.len() > 64 { format!("{}...", &s[..s.floor_char_boundary(64)]) } else { s }
         }
     };
-    format!("Failing row contains ({}).", row.iter().map(cut).collect::<Vec<_>>().join(", "))
+    format!("Failing row contains ({}).", row.iter().enumerate().map(cut).collect::<Vec<_>>().join(", "))
 }
 
-/// Wyrażenia kolumn generowanych. Liczy się je z gotowego wiersza: po wyzwalaczach `BEFORE`, a przed NOT NULL, CHECK i kluczami.
+/// Wyrażenia kolumn generowanych `STORED` (wirtualne liczy odczyt). Liczy się je z gotowego wiersza: po wyzwalaczach `BEFORE`, a przed NOT NULL, CHECK i kluczami.
 /// **Każda droga zapisu wierszy musi to zrobić**, a do zmienianych kolumn dopisać zależne ([`Table::add_generated`]).
 #[derive(Default)]
 pub(crate) struct Generated {
@@ -1342,7 +1353,7 @@ pub(super) fn bind_generated(w: &mut WriteView, t: &Table, env: Env) -> Result<G
         return Ok(Generated::default());
     }
     let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
-    let columns = (0..t.columns.len()).filter(|&c| t.columns[c].generated);
+    let columns = (0..t.columns.len()).filter(|&c| t.columns[c].generated && !t.columns[c].is_virtual);
     let list: Vec<(usize, Bound)> = columns.map(|c| Ok((c, catalog::bind_generated(t, c, true, Some(&lookup))?))).collect::<Result<_>>()?;
     let calls = list.iter().any(|(_, e)| routine::is_used(e));
     Ok(Generated { list, calls })
@@ -1419,11 +1430,11 @@ fn check_row(w: &mut WriteView, env: Env, t: &Table, checks: &Checks, row: &[Val
     let Checks { list, domains, calls } = checks;
     let failed = |code, msg: String| {
         let mut e = sql_err(code, msg);
-        set_detail(&mut e, failing_row(row));
+        set_detail(&mut e, failing_row(t, row));
         Err(e)
     };
-    if let Some((c, _)) = t.columns.iter().zip(row).find(|(c, v)| c.not_null && v.is_null()) {
-        let msg = format!("null value in column \"{}\" of relation \"{}\" violates not-null constraint", c.name, t.name);
+    if let Some(c) = t.null_violation(row)? {
+        let msg = format!("null value in column \"{}\" of relation \"{}\" violates not-null constraint", t.columns[c].name, t.name);
         return failed("23502", msg);
     }
     if list.is_empty() && domains.is_empty() {
@@ -1611,6 +1622,8 @@ struct Returning {
     late: bool,
     /// Lista czyta `old` albo `new`: szerokość każdego z tych wierszy (stoją za wierszem podanym do [`add`](Self::add)).
     versions: Option<usize>,
+    /// Używane kolumny wirtualne: (początek wiersza `old` albo `new` za wierszem podanym do `add`, numer kolumny, wyrażenie).
+    virtuals: Vec<(usize, usize, Bound)>,
 }
 
 /// Wiersze `old` i `new` dla RETURNING, z kolumnami od `base`. Zwykłej nazwy nie ma, gdy nosi ją już tabela instrukcji (jak w PostgreSQL).
@@ -1639,10 +1652,13 @@ impl Returning {
     fn beside(b: &Binder, target: &Target, list: &super::ast::Returning, side: usize) -> Result<Returning> {
         let (width, ext) = (target.shape().columns.len(), target.extended_width());
         let base = width + side;
-        let versions = row_versions(list, b.tables, target.shape(), base)?;
+        // wiersza `old` albo `new` może nie być, więc jego kolumny wirtualne liczy `add`
+        let computing = target.shape().has_virtual().then(|| target.shape().computing());
+        let versions = row_versions(list, b.tables, computing.as_ref().unwrap_or(target.shape()), base)?;
         let (mut items, derivs, columns, _) = bind_items_with_derivations(&Binder { versions: &versions, ..*b }, &list.items, &[])?;
         let mut used = Vec::new();
         items.iter().for_each(|e| e.columns(&mut used));
+        let mut virtuals: Vec<(usize, usize, Bound)> = Vec::new();
         for e in &mut items {
             e.map_columns(0, &mut |c| {
                 let (c, shift) = match c.checked_sub(base) {
@@ -1650,6 +1666,16 @@ impl Returning {
                     None if c >= width => return Bound::Column(c - width + ext),
                     None => (c, 0),
                 };
+                if shift > 0
+                    && let Some((p, e)) = target.virtual_column(c)
+                {
+                    // miejsca `old` i `new` liczą się od końca wiersza podanego do `add`
+                    let start = shift - ext - side;
+                    if !virtuals.iter().any(|v| (v.0, v.1) == (start, p)) {
+                        virtuals.push((start, p, e.clone()));
+                    }
+                    return Bound::Column(p + shift);
+                }
                 let mut one = Bound::Column(c);
                 target.remap(&mut one);
                 if shift > 0 {
@@ -1659,7 +1685,7 @@ impl Returning {
             });
         }
         let versions = used.iter().any(|c| *c >= base).then_some(ext);
-        Ok(Returning { versions, ..Returning::of(items, columns, derivs)? })
+        Ok(Returning { versions, virtuals, ..Returning::of(items, columns, derivs)? })
     }
 
     fn of(items: Vec<Bound>, columns: Vec<ColumnInfo>, derivs: Vec<Derivation>) -> Result<Returning> {
@@ -1667,7 +1693,7 @@ impl Returning {
         if late && items.iter().any(|e| e.any(&|e| matches!(e, Bound::User(c) if c.func.volatility != Volatility::Immutable))) {
             return Err(sql_err("0A000", "only IMMUTABLE user-defined functions are supported in RETURNING yet"));
         }
-        Ok(Returning { items, columns, derivs, rows: Vec::new(), late, versions: None })
+        Ok(Returning { items, columns, derivs, rows: Vec::new(), late, versions: None, virtuals: Vec::new() })
     }
 
     /// `row` to wiersz widoczny pod nazwą tabeli (ze źródłami FROM), `old` i `new` – wersje wiersza celu przed zmianą i po niej.
@@ -1682,6 +1708,11 @@ impl Returning {
                     match version {
                         Some(v) => all.extend_from_slice(&v[..width]),
                         None => all.resize(all.len() + width, Value::Null),
+                    }
+                }
+                for (start, c, e) in &self.virtuals {
+                    if let Some(v) = if *start == 0 { old } else { new } {
+                        all[row.len() + start + c] = eval(e, v, None)?.into_owned();
                     }
                 }
                 &all[..]
@@ -3036,7 +3067,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
     let shape = target.shape();
     let width = shape.columns.len();
     let mut from = match &u.from {
-        Some(f) => Some(from_side(env, &session, f, visible(&u.table))?),
+        Some(f) => Some(from_side(env, &session, f, visible(&u.table), false)?),
         None => None,
     };
     let (tables, merged) = match &from {
@@ -3302,7 +3333,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
     let t = target.table.clone();
     let width = target.shape().columns.len();
     let mut from = match using {
-        Some(f) => Some(from_side(env, &session, f, visible(table))?),
+        Some(f) => Some(from_side(env, &session, f, visible(table), false)?),
         None => None,
     };
     let (tables, merged) = match &from {
@@ -3763,7 +3794,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
     let ext = target.extended_width();
     let vis = visible(&m.table);
 
-    let from = from_side(env, &session, &m.source, vis)?;
+    let from = from_side(env, &session, &m.source, vis, m.may_lack_source())?;
     let source_width = from.width();
     let (comb_tables, comb_merged) = combined(&target, vis, &from, width);
     let comb_b = Binder { tables: &comb_tables, merged: &comb_merged, ..plain };

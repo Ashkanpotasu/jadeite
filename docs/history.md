@@ -1605,3 +1605,20 @@ oraz 30 000 `sched`. Wszystkie bez błędów.
 archiwum do punktu i do końca. 0.10.0 odrzuca format 27 błędem `XX001 unsupported format version 27`, a serwer i sterownik z różnych wersji dają `08001` w obie strony.
 
 **Zależności:** Rust i Java bez nowszych wersji, poza H2 w benchmarku (2.6.260); `cargo audit` bez uwag. Szybkość: `benchmarks.md`, sekcja 23j.
+
+## 24a: kolumny generowane `VIRTUAL` (24 grudnia 2026)
+
+`GENERATED ALWAYS AS (...) VIRTUAL` albo bez słowa na końcu: wartości nie ma w pliku, liczy ją dopiero odczyt (format 28).
+
+**Pomysł:** nazwa takiej kolumny jest przy wiązaniu zamieniana na jej wyrażenie, jak kolumna widoku. Dzięki temu nie płaci za nią nikt, kto jej nie czyta, błąd w wyrażeniu nie blokuje `DELETE`, a warunek na kolumnie sam trafia w indeks na tym samym wyrażeniu.
+Wyjątkiem są miejsca, w których wiersza może nie być (`LEFT JOIN`, `old`/`new` w `RETURNING`): tam liczy odczyt wiersza, bo `coalesce(a, 0)` z brakującego wiersza dałoby 0 zamiast NULL.
+
+**Ograniczenia jak w PostgreSQL:** bez typów i funkcji użytkownika, bez indeksów i kluczy na kolumnie, `DROP EXPRESSION` → 0A000, wyzwalacze widzą NULL. `SET EXPRESSION` i `ADD COLUMN` nie przepisują tabeli, tylko sprawdzają NOT NULL i CHECK.
+
+**Znalezione w testach:**
+- `DROP FUNCTION`, `DROP TYPE` i podobne czytały opisy tabel bez związanych kolumn wirtualnych, więc CHECK albo WHEN z taką kolumną dawał XX000 (`schema_changes`, ziarno 5158).
+- Funkcja użytkownika utworzona później, o nazwie i typach pasujących lepiej niż wbudowana, przejmowała wywołanie w zapisanym wyrażeniu i blokowała zapis do tabeli.
+
+**Testy:** `tests/virtual_columns.rs`, w tym losowe porównanie z tą samą tabelą `STORED` (6000 rund), kolumny wirtualne dołożone do `write_paths.rs` i `schema_changes.rs`, sonda `virtual.sql`. Szybkość zwykłych instrukcji bez zmian (`bench.rs`, 6 przebiegów na przemian).
+
+Przy okazji podzapytanie może czytać wspólną kolumnę `FULL JOIN ... USING` z zapytania zewnętrznego (wcześniej 0A000).

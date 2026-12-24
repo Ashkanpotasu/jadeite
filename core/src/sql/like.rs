@@ -78,10 +78,10 @@ pub fn copy(w: &mut WriteView, env: Env, like: &Like, schema: &str, table: &str,
     let keep = |c: &Comment| if like.comments { c.clone() } else { None };
     let mut columns = Vec::with_capacity(from.columns.len());
     for old in &from.columns {
-        let mut c = Column { default: None, generated: false, identity: None, sequence: None, comment: keep(&old.comment), ..old.clone() };
+        let mut c = Column { default: None, generated: false, is_virtual: false, identity: None, sequence: None, comment: keep(&old.comment), ..old.clone() };
         if let Some((_, text)) = old.default.as_ref().filter(|_| if old.generated { like.generated } else { like.defaults }) {
             c.default = Some(to.expr(w, text)?);
-            c.generated = old.generated;
+            (c.generated, c.is_virtual) = (old.generated, old.is_virtual);
         }
         if let Some(name) = &old.sequence {
             if old.identity.is_some() && like.identity {

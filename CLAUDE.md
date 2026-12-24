@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (24 grudnia 2026): 0.10.0 opublikowane w Maven Central, 0.11.0 otagowane (`v0.11.0`, commit `863269b`), publikacja czekała na CI (sprawdź w Maven Central). Wersje w repozytorium podbite do `0.12.0-SNAPSHOT` (Java)
-i `0.12.0` (crate-y), format 27, protokół 25. Zakres 0.12.0 nie jest jeszcze ustalony.
+i `0.12.0` (crate-y), format 28, protokół 25. Trwa 0.12.0 (plan niżej): 24a gotowe, następny krok 24b.
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania; 0.9.0, 0.10.0 i 0.11.0 je wykorzystały. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -183,7 +183,28 @@ Pierwszy krok podbija wersje w repozytorium na `0.10.0-SNAPSHOT` (pom-y) i `0.10
 9. ✅ **23i** Kilku piszących naraz: pomiary i warianty w [`docs/writers.md`](docs/writers.md); decyzja właściciela: na razie A (jeden piszący bez strat przy fsync, sprawiedliwsza kolejka), a B (prywatny brudnopis) i C (wnętrze jak w PostgreSQL) bez decyzji (24 grudnia 2026).
 10. ✅ **23j** Audyt (poprawiony m.in. indeks niepasujący do tabeli po dodaniu funkcji o tej samej nazwie), próba przejścia z 0.10.0, zależności i dokumenty do wydania (24 grudnia 2026).
 
-Następne wersje (kolejność do ustalenia): zakresy (`range`) i `EXCLUDE`, typy złożone w kolumnach, `CREATE AGGREGATE`/`OPERATOR`, partycje, role i `GRANT` z RLS, `LISTEN`/`NOTIFY`, `inet`/`xml`/`money`/`timetz`, kolumny `VIRTUAL`, własne konfiguracje pełnego tekstu, część `pg_catalog`.
+### Plan 0.12.0 (decyzja właściciela, 24 grudnia 2026): nowe typy danych i powiadomienia
+
+Format pliku rośnie do 28 (zgoda właściciela). Wydanie najwcześniej w styczniu 2027.
+
+1. ✅ **24a** Kolumny generowane `VIRTUAL`, domyślny rodzaj w nowym PostgreSQL (format 28; 24 grudnia 2026).
+2. **24b** Typy złożone w kolumnach (`CREATE TYPE ... AS (...)`).
+3. **24c** Zakresy (`daterange`, `int4range`, `tstzrange`... i ich odmiany `multirange`).
+4. **24d** `EXCLUDE` (np. zakaz nakładających się rezerwacji) i indeks, który szuka nakładających się zakresów.
+5. **24e** `LISTEN`/`NOTIFY`, też w JDBC i po TCP.
+6. **24f** `inet`/`cidr` i `timetz`.
+7. **24g** GIN na kilku kolumnach, `CREATE AGGREGATE`.
+8. **24h** Próby z prawdziwymi aplikacjami, audyt, próba przejścia z 0.11.0, dokumenty do wydania.
+
+### Po krokach 24 (decyzja właściciela, 24 grudnia 2026; następna wersja, kolejność orientacyjna)
+
+1. **25a** Role, `GRANT`/`REVOKE` i uprawnienia do wierszy (RLS), głównie dla trybu serwerowego.
+2. **25b** Partycje.
+3. **25c** Część `pg_catalog` potrzebna narzędziom.
+4. **25d** Kilku piszących naraz, wariant B z [`docs/writers.md`](docs/writers.md) (przed startem jeszcze raz potwierdź z właścicielem: duża zmiana w rdzeniu).
+5. **25e** `xml` i `money`.
+
+Bez terminu: `CREATE OPERATOR`, własne konfiguracje pełnego tekstu.
 
 Poza planem: dialekt MariaDB, Java 8/11.
 
@@ -317,7 +338,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–27 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS, 21 z typem `jsonpath`, `format21_indexes` i 22 z tymi samymi indeksami w starym i krótkim zapisie, 23 z sortowaniami (`tests/collate.rs`) i ograniczeniami DEFERRABLE (`format23_deferrable`, `tests/deferrable.rs`), 24 z funkcjami (`tests/functions.rs`), 25 z wieloma schematami (`tests/schemas.rs`) – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture`/`write_format21_fixture`/`write_format22_fixture`/`write_format23_fixture`/`write_format24_fixture`/`write_format25_fixture` z `#[ignore]`) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–28 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS, 21 z typem `jsonpath`, `format21_indexes` i 22 z tymi samymi indeksami w starym i krótkim zapisie, 23 z sortowaniami (`tests/collate.rs`) i ograniczeniami DEFERRABLE (`format23_deferrable`, `tests/deferrable.rs`), 24 z funkcjami (`tests/functions.rs`), 25 z wieloma schematami (`tests/schemas.rs`) – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture`/`write_format21_fixture`/`write_format22_fixture`/`write_format23_fixture`/`write_format24_fixture`/`write_format25_fixture` z `#[ignore]`) |
 | `tests/differential.rs`, `tests/corruption.rs` | Testy losowe bez wzorca z zewnątrz (audyt, grudzień 2026): te same zapytania na tabeli z indeksami i bez nich (każdy sposób dostępu musi dać to co pełny skan; też po zmianach danych i z pamięci planów), zapis przez widoki z `CHECK OPTION` wobec modelu reguł PostgreSQL, wyzwalacze po wszystkich drogach zapisu (`triggers_match_across_all_write_paths`, 21i); strony uszkodzone z poprawną sumą kontrolną – nigdy panika, przepełnienie stosu ani pętla. Rundy i ziarno: `JADEITE_DIFF_ROUNDS`/`JADEITE_DIFF_SEED`, `JADEITE_CORRUPT_ROUNDS`/`JADEITE_CORRUPT_SEED` (dłuższe przebiegi przy zmianach planera lub formatu) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami); `-- timezone: ...` ustawia strefę sesji; `-- mode: statements` (21i: `routines.sql`, `triggers.sql`) wykonuje ciąg instrukcji w osobnej bazie |
 | `tests/row_locks.rs` | Blokady wierszy z wielu wątków: osłona, `SKIP LOCKED`/`NOWAIT`, savepointy, 40P01, klucze obce i DDL, „cała baza”, przelewy bez zgubionych zmian |
@@ -415,7 +436,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 27; wersje 3–26 otwierają się bez konwersji)
+### Format pliku (wersja formatu 28; wersje 3–27 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5, HnswMeta=7, HnswNodes=8`). Liczby w little-endian.
@@ -546,6 +567,7 @@ Także w wersji 26 (22g) lista ograniczeń DEFERRABLE w opisie tabeli (od wersji
 Wersja 27 (0.11.0, 23d) dodała `NULLS NOT DISTINCT`: opis tabeli w wersji 11 (`TABLE_VERSION = 11`) ma na końcu, za komentarzami, `[liczba varint][numery indeksów varint]`. Taki indeks musi pilnować unikalności, być B+drzewem i nie być kluczem głównym (inaczej albo przy powtórzeniu → `Corruption`). Wpis z NULL-em
 wygląda w nim jak każdy inny wpis UNIQUE: klucz wiersza jest w wartości, nie na końcu klucza. Numer 27 przy CREATE/ALTER, jak przy wersji 9.
 Także w wersji 27 (23g2, niewydana) opis tabeli w wersji 12 ma za tym `[liczba varint]` i na każde ograniczenie `NOT VALID` `[rodzaj u8: 4 CHECK, 5 klucz obcy][numer varint]`; inny rodzaj, brak takiego ograniczenia albo powtórzenie → `Corruption`.
+Wersja 28 (0.12.0, 24a) dodała kolumny `VIRTUAL`: flaga kolumny `128` w opisie tabeli, zawsze razem z `64` (generowana), nigdy w kluczu głównym ani z typem użytkownika (inaczej `Corruption`). W wierszu taka kolumna ma zawsze NULL; pilnuje tego `check_database`. Numer 28 przy CREATE/ALTER, jak przy wersji 9.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -1097,6 +1119,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Kolumny generowane (0.10.0, 22d, `Column::generated`, `exec::Generated`)**: wyrażenie siedzi w `Column::default`, więc **kod czytający `default` musi sprawdzić `generated`**. Wartość liczy się z gotowego wiersza: po wyzwalaczach `BEFORE`, a przed NOT NULL, CHECK
   i kluczami. **Nowa droga zapisu wierszy musi wołać `Generated::fill`/`compute`**, a listę zmienianych kolumn uzupełnić przez `Table::add_generated` (inaczej indeks, klucz obcy albo wyzwalacz `UPDATE OF` nie zauważy zmiany). Pilnuje tego `random_changes_keep_columns_in_step`.
   `ddl::drop_column` może usunąć więcej niż jedną kolumnę, więc numerów kolumn po nim nie używaj bez sprawdzenia.
+- **Kolumny `VIRTUAL` (0.12.0, 24a, `Table::virtuals`)**: w wierszu jest NULL, a wartość to wyrażenie wstawiane przy wiązaniu, dlatego **kolumnę tabeli zamieniaj na `Bound` przez `ScopeTable::value`, nigdy wprost `Bound::Column`**. Gdy wiersza może nie być (strona NULL-i, `old`/`new`), użyj opisu z `Table::computing()`: liczy wtedy
+  odczyt wiersza (`decode_computed`, `Returning::add`), bo inaczej `coalesce(a, 0)` dałoby 0 zamiast NULL. Po zmianie kolumn wołaj `bind_virtuals` przed wiązaniem CHECK i WHEN, NOT NULL sprawdzaj przez `null_violation`, a wiersz do błędu wypisuj przez `failing_row`. Zapisane wyrażenie woła tylko funkcje wbudowane (`Binder::only_builtin`).
+  Pilnuje tego `virtual_columns_match_stored_ones` (`tests/virtual_columns.rs`, `JADEITE_VIRTUAL_ROUNDS`/`SEED`).
 - **Komentarze (0.10.0, 22e)**: są polem `comment` w opisie obiektu, więc `RENAME`, `SET SCHEMA`, przepisanie tabeli i `DROP` nie mają osobnego kodu. **Kod, który buduje opis obiektu od nowa (`CREATE OR REPLACE`, podmiana widoku), musi przenieść komentarz** (widok: `View::replacing`).
   Komentarz widoku zmaterializowanego leży w opisie tabeli, nie widoku. `Objects` dzieli po numerze sekwencji tylko jej stan (licznik); opis (nazwa, schemat, komentarz) zawsze czytaj z katalogu.
   Liquibase 5 zna `setTableRemarks` tylko dla klasy `PostgresDatabase`, stąd `JadeiteTableRemarksGenerator`.
@@ -1265,7 +1290,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Podpowiedzi (`hint`) są tylko w części błędów (patrz „Podpowiedzi w błędach”); pozostałe podpowiedzi PostgreSQL można dopisać później.
 - `ORDER BY ... LIMIT` nad JOIN-em kończy wcześniej tylko, gdy wszystkie kolumny ORDER BY są z jednej tabeli (18s); równość z warunku JOIN-a
   (`c.id = 5` przy `c.id = i.cat_id`) nie przechodzi na drugą tabelę.
-- Kolumny generowane: tylko `STORED` (`VIRTUAL` albo brak słowa → `0A000`); podmiana funkcji nie przelicza zapisanych wartości (jak w PostgreSQL); `ALTER COLUMN ... TYPE` liczy je od nowa z wyrażenia (PostgreSQL rzutuje stare).
+- Kolumny generowane: `VIRTUAL` bez typów i funkcji użytkownika, bez indeksu i klucza na niej (jak w PostgreSQL; indeks można założyć na wyrażeniu); `GROUP BY a` pozwala czytać kolumnę wirtualną liczoną z `a` (PostgreSQL: 42803); podmiana funkcji nie przelicza zapisanych wartości (jak w PostgreSQL); `ALTER COLUMN ... TYPE` liczy je od nowa z wyrażenia (PostgreSQL rzutuje stare).
 - Komentarze (22e): brak `obj_description`/`col_description`; JDBC oddaje komentarze tabel, widoków, kolumn, funkcji, procedur i typów, a pozostałe (indeksy, ograniczenia, sekwencje, wyzwalacze, sortowania, schematy) są zapisane, ale użytkownik ich nie odczyta. `NOT NULL` nie ma u nas nazwy, więc komentarz do niego → 42704.
 - Blokady doradcze: transakcja, która już pisze, czeka na nie z pisarzem w ręku; potrzebna sesja (tak jak `setseed`). `pg_typeof` daje tekst (nie `regtype`), `convert_to`/`convert_from` znają tylko UTF8, brak napisów `U&'...'`.
 - SQL poza planem (sprawdzone 22 grudnia 2026): partycje, `TABLESAMPLE`, role i `GRANT`, inne rozszerzenia, `pg_catalog`. Pełna lista dla użytkownika: `site/docs/limitations.md`.

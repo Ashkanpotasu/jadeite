@@ -1,0 +1,97 @@
+-- mode: statements
+-- Kolumny generowane VIRTUAL (0.12.0, 24a): domyślny rodzaj od PostgreSQL 18.
+CREATE TABLE t (id int PRIMARY KEY, a int, b int GENERATED ALWAYS AS (a * 2), s text, u text GENERATED ALWAYS AS (upper(s) || id) VIRTUAL)
+INSERT INTO t (id, a, s) VALUES (1, 10, 'x'), (2, NULL, 'y') RETURNING *
+INSERT INTO t VALUES (3, 30, DEFAULT, 'z', DEFAULT) RETURNING b, u, old.b, new.b
+INSERT INTO t VALUES (4, 40, 80)
+INSERT INTO t (id, b) VALUES (5, DEFAULT), (6, 7)
+SELECT * FROM t ORDER BY b NULLS FIRST
+SELECT (t).b, t FROM t WHERE b = 60
+UPDATE t SET a = b + 1 WHERE b = 20 RETURNING b, old.b, new.b, old.u
+UPDATE t SET b = 1
+UPDATE t SET b = DEFAULT WHERE id = 1 RETURNING b
+DELETE FROM t USING (VALUES (42)) x(n) WHERE b = n RETURNING b, old.b, new.b
+INSERT INTO t (id, a) VALUES (3, 7) ON CONFLICT (id) DO UPDATE SET a = excluded.b + t.b WHERE t.b = 60 RETURNING a, b, old.b
+MERGE INTO t USING (VALUES (3, 1), (9, 4)) x(i, n) ON id = i WHEN MATCHED AND b = 148 THEN UPDATE SET a = n + b WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, n) RETURNING id, b, old.b
+
+-- strona NULL-i złączenia
+CREATE TABLE n (id int PRIMARY KEY, a int, b int GENERATED ALWAYS AS (coalesce(a, 0)), one int GENERATED ALWAYS AS (1))
+INSERT INTO n VALUES (1, NULL), (2, 5)
+SELECT o.id, n.b, n.one, n FROM (VALUES (2), (3)) o(id) LEFT JOIN n USING (id) ORDER BY 1
+SELECT o.id FROM (VALUES (2), (3)) o(id) LEFT JOIN n USING (id) WHERE n.one IS NULL
+INSERT INTO n VALUES (7) RETURNING old.one, new.one, old
+
+-- błąd w wyrażeniu przeszkadza tylko temu, kto czyta kolumnę
+CREATE TABLE f (id int PRIMARY KEY, a int, b int GENERATED ALWAYS AS (10 / a), c varchar(2) GENERATED ALWAYS AS (a::text))
+INSERT INTO f VALUES (1, 0), (2, 5), (3, 1000)
+SELECT id, a FROM f ORDER BY id
+SELECT b FROM f
+SELECT CASE WHEN a <> 0 THEN b END FROM f ORDER BY id
+DELETE FROM f WHERE id = 1
+
+-- definicje
+CREATE TYPE mood AS ENUM ('sad', 'ok')
+CREATE DOMAIN pos AS int CHECK (VALUE > 0)
+CREATE FUNCTION own(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1'
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS (a) PRIMARY KEY)
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS (a) UNIQUE)
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS (a) REFERENCES t)
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS (b + 1))
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS (a), c int GENERATED ALWAYS AS (b))
+CREATE TABLE e (a int, b double precision GENERATED ALWAYS AS (random()))
+CREATE TABLE e (a int, b mood GENERATED ALWAYS AS ('ok'))
+CREATE TABLE e (a int, b pos GENERATED ALWAYS AS (a))
+CREATE TABLE e (a mood, b text GENERATED ALWAYS AS (a::text))
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS (own(a)))
+CREATE INDEX t_b ON t (b)
+CREATE INDEX t_b ON t ((b + 1))
+CREATE INDEX t_b ON t (a) WHERE b > 1
+CREATE INDEX t_b ON t (a) INCLUDE (b)
+
+-- ograniczenia
+CREATE TABLE c (id int PRIMARY KEY, a int, b int NOT NULL GENERATED ALWAYS AS (nullif(a, 3)) CHECK (b < 100))
+INSERT INTO c VALUES (1, 1)
+INSERT INTO c VALUES (2, 3)
+INSERT INTO c VALUES (2, 100)
+UPDATE c SET a = 3
+ALTER TABLE c ALTER COLUMN b SET EXPRESSION AS (nullif(a, 1))
+ALTER TABLE c ALTER COLUMN b SET EXPRESSION AS (a + 50)
+SELECT * FROM c
+ALTER TABLE c ADD COLUMN d int GENERATED ALWAYS AS (nullif(a, 1)) NOT NULL
+ALTER TABLE c ADD COLUMN d int GENERATED ALWAYS AS (nullif(a, 1))
+ALTER TABLE c ALTER COLUMN d SET NOT NULL
+ALTER TABLE c ALTER COLUMN d DROP EXPRESSION
+ALTER TABLE c ALTER COLUMN d SET DEFAULT 5
+ALTER TABLE c ALTER COLUMN d TYPE bigint
+SELECT *, pg_typeof(d) FROM c
+
+-- widoki
+CREATE VIEW v1 AS SELECT id, a, b AS bb, b + 1 AS more FROM t WHERE b < 1000 WITH CHECK OPTION
+INSERT INTO v1 (id, a, bb) VALUES (20, 5, DEFAULT) RETURNING *, old.bb, new.bb
+INSERT INTO v1 (id, a, bb) VALUES (21, 5, 1)
+INSERT INTO v1 (id, a) VALUES (21, 5000)
+UPDATE v1 SET bb = 3
+UPDATE v1 SET a = bb + 1 WHERE bb = 10 RETURNING bb, old.bb, more
+DELETE FROM v1 WHERE bb = 22 RETURNING bb
+
+-- wyzwalacze
+CREATE TABLE tr (id int PRIMARY KEY, a int, b int GENERATED ALWAYS AS (coalesce(a, 0) + 1))
+CREATE TABLE log (seq serial, m text)
+CREATE FUNCTION lg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (m) VALUES (TG_NAME || coalesce(NEW.b::text, 'null') || NEW.a); RETURN NEW; END $$
+CREATE TRIGGER k AFTER INSERT ON tr FOR EACH ROW EXECUTE FUNCTION lg()
+CREATE TRIGGER w AFTER UPDATE ON tr FOR EACH ROW WHEN (NEW.b > 10 AND OLD.b < 10) EXECUTE FUNCTION lg()
+CREATE TRIGGER o AFTER UPDATE OF b ON tr FOR EACH ROW EXECUTE FUNCTION lg()
+CREATE TRIGGER z BEFORE INSERT ON tr FOR EACH ROW WHEN (NEW.b > 0) EXECUTE FUNCTION lg()
+INSERT INTO tr VALUES (1, 5)
+UPDATE tr SET a = 20
+UPDATE tr SET id = 2
+SELECT m FROM log ORDER BY seq
+
+-- LIKE i metadane
+CREATE TABLE l (LIKE t INCLUDING GENERATED)
+CREATE TABLE p (LIKE t)
+INSERT INTO l VALUES (1, 4, DEFAULT, 'q')
+INSERT INTO p VALUES (1, 4, 5, 'q', 'w')
+SELECT * FROM l UNION ALL SELECT * FROM p
+SELECT column_name, is_generated FROM information_schema.columns WHERE table_name = 'l' ORDER BY ordinal_position
+ALTER TABLE l DROP COLUMN a

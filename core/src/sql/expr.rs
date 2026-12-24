@@ -1279,6 +1279,23 @@ pub struct ScopeTable<'a> {
     pub row: TableRow,
 }
 
+impl ScopeTable<'_> {
+    /// Kolumna `i` tej tabeli jako wyrażenie: zwykła to `Column`, a wirtualna – jej wyrażenie. **Kto wiąże kolumnę tabeli, bierze ją stąd**,
+    /// bo w wierszu kolumna wirtualna jest zawsze NULL-em.
+    #[inline]
+    pub fn value(&self, i: usize) -> Result<Bound> {
+        if self.table.columns[i].is_virtual && !self.table.computes { self.computed(i) } else { Ok(Bound::Column(self.offset + i)) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn computed(&self, i: usize) -> Result<Bound> {
+        let mut e = self.table.virtual_expr(i)?.clone();
+        e.map_columns(0, &mut |c| Bound::Column(self.offset + c));
+        Ok(e)
+    }
+}
+
 /// Co znaczy sama nazwa tabeli w wyrażeniu (`SELECT t FROM t`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TableRow {
@@ -1340,6 +1357,8 @@ pub struct Binder<'a> {
     pub same_srf: bool,
     /// Argumenty i zmienne funkcji, w której treści jest to zapytanie.
     pub vars: Option<&'a (dyn Names + 'a)>,
+    /// Zapisane wyrażenie kolumny wirtualnej: funkcji użytkownika nie może wołać, więc nowa funkcja nie przejmie wywołania wbudowanej.
+    pub only_builtin: bool,
 }
 
 /// W PL/pgSQL nazwa, która jest i kolumną, i zmienną, jest błędem (chyba że treść mówi inaczej przez `#variable_conflict`).
@@ -1356,7 +1375,7 @@ fn ambiguous(vars: &dyn Names, table: Option<&Name>, name: &Name) -> Result<()> 
 impl<'a> Binder<'a> {
     /// Analiza bez tabeli (wartości INSERT, DEFAULT, LIMIT).
     pub fn plain(params: &'a [Value], now: &'a OnceCell<i64>, session: Option<&'a (dyn Lookup + 'a)>) -> Binder<'a> {
-        Binder { tables: &[], versions: &[], merged: &[], outer: None, params, reusable: false, now, session, ctes: None, level: 0, deepest: None, aggregates: None, windows: Err("42P20"), srfs: Err(expand::NOT_HERE), named_windows: &[], merge_action: None, same_srf: false, vars: None }
+        Binder { tables: &[], versions: &[], merged: &[], outer: None, params, reusable: false, now, session, ctes: None, level: 0, deepest: None, aggregates: None, windows: Err("42P20"), srfs: Err(expand::NOT_HERE), named_windows: &[], merge_action: None, same_srf: false, vars: None, only_builtin: false }
     }
 
     fn sequence(&self, schema: Option<&str>, name: &str, func: &str) -> Result<SequenceRef> {
@@ -1753,8 +1772,8 @@ impl<'a> Binder<'a> {
 
     fn has_function(&self, name: &str) -> Result<bool> {
         Ok(match self.session {
-            Some(s) => !s.functions(None, name)?.is_empty(),
-            None => false,
+            Some(s) if !self.only_builtin => !s.functions(None, name)?.is_empty(),
+            _ => false,
         })
     }
 
@@ -2042,9 +2061,6 @@ impl<'a> Binder<'a> {
             }
         };
         let col_deriv = |t: &ScopeTable, i: usize| t.table.columns[i].derivation();
-        let find = |t: &ScopeTable| {
-            t.table.column(&name.text).map(|i| (Bound::Column(t.offset + i), t.table.columns[i].ty, col_deriv(t, i)))
-        };
         let ambiguous = || sql_err_at("42702", format!("column reference \"{}\" is ambiguous", name.text), name.pos);
         // podzapytanie i funkcja mogą mieć dwie kolumny o tej samej nazwie
         let twice = |t: &ScopeTable, i: usize| t.table.columns[i + 1..].iter().any(|c| c.name == name.text);
@@ -2060,22 +2076,23 @@ impl<'a> Binder<'a> {
                 return Err(ambiguous());
             }
             note(t, i);
-            return Ok(Some((Bound::Column(t.offset + i), t.table.columns[i].ty, col_deriv(t, i))));
+            return Ok(Some((t.value(i)?, t.table.columns[i].ty, col_deriv(t, i))));
         }
         // ostatnie USING obejmuje wcześniejsze o tej samej nazwie
         let merged = self.merged.iter().rev().find(|m| m.name == name.text);
-        let hidden = |e: &Bound| matches!((merged, e), (Some(m), Bound::Column(c)) if m.hides.contains(c));
-        let mut found = self.tables.iter().filter_map(|t| find(t).map(|f| (t, f))).filter(|(_, (e, _, _))| !hidden(e));
+        let hidden = |c: usize| merged.is_some_and(|m| m.hides.contains(&c));
+        let mut found = self.tables.iter().filter_map(|t| t.table.column(&name.text).map(|i| (t, i))).filter(|(t, i)| !hidden(t.offset + i));
         let mut repeated = false;
         let first = match merged {
             Some(m) => Some((m.expr.clone(), m.ty, m.derivation.clone())),
-            None => found.next().map(|(t, (e, ty, d))| {
-                if let Bound::Column(c) = e {
-                    note(t, c - t.offset);
-                    repeated = twice(t, c - t.offset);
+            None => match found.next() {
+                Some((t, i)) => {
+                    note(t, i);
+                    repeated = twice(t, i);
+                    Some((t.value(i)?, t.table.columns[i].ty, col_deriv(t, i)))
                 }
-                (e, ty, d)
-            }),
+                None => None,
+            },
         };
         if repeated || found.next().is_some() {
             return Err(ambiguous());
@@ -2095,10 +2112,8 @@ impl<'a> Binder<'a> {
         while let Some(b) = scope {
             if let Some((mut e, ty, deriv)) = b.own_column(schema, table, name, level)? {
                 if level > 0 {
-                    e = match e {
-                        Bound::Column(c) => Bound::Outer(level, c),
-                        _ => return Err(sql_err_at("0A000", "an outer reference to a FULL JOIN USING column is not supported yet", name.pos)),
-                    };
+                    // kolumna scalona przez FULL JOIN USING i kolumna wirtualna to całe wyrażenia
+                    e.map_columns(0, &mut |c| Bound::Outer(level, c));
                 }
                 if schema.is_none()
                     && let Some(v) = self.vars

@@ -6,8 +6,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 ## SQL
 
 - **Not yet supported:**
-    - Tables: `VIRTUAL` generated columns (`STORED` ones work since 0.10.0; without `STORED` you get `0A000`), partitioning,
-      and `EXCLUDE` constraints. `CREATE TABLE ... AS` (0.10.0) does not take a query with a data change in `WITH`.
+    - Tables: partitioning and `EXCLUDE` constraints. `CREATE TABLE ... AS` (0.10.0) does not take a query with a data change in `WITH`.
     - Your own types and operators: composite and range `CREATE TYPE`, `CREATE AGGREGATE`, `CREATE OPERATOR` (`CREATE TYPE ... AS ENUM` and `CREATE DOMAIN` are supported since 0.10.0; arrays of domains over arrays return `0A000`, and `NOT VALID` is not supported for domain `NOT NULL` constraints).
     - Types: `money`, `xml`, `inet`, ranges.
     - Queries: `TABLESAMPLE`, and subqueries in `RETURNING`. (`ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP`, `FETCH ... WITH TIES`,
@@ -62,6 +61,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **`BETWEEN SYMMETRIC`** (0.11.0) does not use an index.
 - **Generated columns** (0.10.0): replacing a function with `CREATE OR REPLACE FUNCTION` does not recompute stored values (as in PostgreSQL); use `ALTER COLUMN ... SET EXPRESSION` to recompute them. Changing the type of a generated column
   computes its values again from the expression, while PostgreSQL casts the stored ones.
+- **`VIRTUAL` generated columns** (0.12.0) have PostgreSQL's restrictions: no user-defined types or functions, and no index, primary key, `UNIQUE` or foreign key on the column (`0A000`). Create an index on the expression instead: a condition on the column uses it.
+  `SELECT b ... GROUP BY a`, where `b` is computed from `a`, is accepted, while PostgreSQL wants `b` in `GROUP BY`.
 - **Comments** (0.10.0): there is no `obj_description` or `col_description`, so read comments through JDBC `DatabaseMetaData` (`REMARKS`). It covers tables, views, columns, functions, procedures and types; comments on indexes, constraints,
   sequences, triggers, collations and schemas are stored but cannot be read back yet. `COMMENT ON` for a `NOT NULL` constraint gives `42704`, because these constraints have no names here.
 - **Temporary tables** (0.10.0): their rows are stored in the database file and its log until the session ends, so they are not faster than permanent tables. Creating or dropping one makes all sessions plan their

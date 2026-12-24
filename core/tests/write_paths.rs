@@ -47,6 +47,8 @@ fn schema(rng: &mut Rng) -> Vec<String> {
     for (part, n) in [
         ("g int GENERATED ALWAYS AS (a * 2 + 1) STORED", 2),
         ("h text GENERATED ALWAYS AS (upper(s)) STORED UNIQUE", 6),
+        ("v int NOT NULL GENERATED ALWAYS AS (coalesce(a, 0) - 1)", 3),
+        ("w text GENERATED ALWAYS AS (s || '!') VIRTUAL CHECK (w <> 'b!')", 3),
         ("d int DEFAULT 7", 2),
         ("e int DEFAULT f(5)", 4),
         ("UNIQUE NULLS NOT DISTINCT (a, s)", 3),

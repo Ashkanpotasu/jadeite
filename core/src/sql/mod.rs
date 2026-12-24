@@ -899,6 +899,9 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
             });
             for (k, v) in batch {
                 let row = codec::decode_row(t, &k, &v)?;
+                if t.columns.iter().zip(&row).any(|(c, v)| c.is_virtual && !v.is_null()) {
+                    return Err(Error::Corruption(format!("a row of table \"{}\" stores a value of a virtual column", t.name)));
+                }
                 foreign_keys.extend(t.foreign.iter().filter(|f| !f.not_valid).filter_map(|f| Some((f, foreign::key_of(&row, &f.columns)?))));
                 for (ix, list) in t.indexes.iter().zip(&mut entries) {
                     let broken = |_| Error::Corruption(format!("index \"{}\" cannot be computed for a row of \"{}\"", ix.name, t.name));

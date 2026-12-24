@@ -416,17 +416,23 @@ impl<'a> Binder<'a> {
         if t.row == TableRow::Stored {
             return Err(sql_err_at("0A000", "a whole-row reference is not supported in this expression", table.pos));
         }
-        let column = |i: usize| if level == 0 { Bound::Column(t.offset + i) } else { Bound::Outer(level, t.offset + i) };
+        let column = |i: usize| {
+            let mut e = t.value(i)?;
+            if level > 0 {
+                e.map_columns(0, &mut |c| Bound::Outer(level, c));
+            }
+            Ok::<_, crate::Error>(e)
+        };
         if let Some(r) = self.session.and_then(|s| s.recorder()) {
             r.whole(t, table.pos);
         }
         // funkcja z jedną wartością (`jsonb_array_elements(x) e`): `e` to sama wartość, jak w PostgreSQL
         if t.row == TableRow::Scalar {
             let c = &t.table.columns[0];
-            return Ok(Some((column(0), Ty::Is(c.ty), c.derivation())));
+            return Ok(Some((column(0)?, Ty::Is(c.ty), c.derivation())));
         }
         let fields = t.table.columns.iter().map(|c| Field { name: c.name.clone(), ty: c.ty, deriv: c.derivation() }).collect();
-        Ok(Some(build((0..t.table.columns.len()).map(column).collect(), fields, t.row == TableRow::Nullable)))
+        Ok(Some(build((0..t.table.columns.len()).map(column).collect::<Result<_>>()?, fields, t.row == TableRow::Nullable)))
     }
 
     /// `t.*` użyte jako jedna wartość: tabela z FROM albo zmienna wierszowa PL/pgSQL.

@@ -349,7 +349,7 @@ fn change<P: PageRead>(
     let session = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let plain = env.binder(&session);
     let target = Target::new(relation, &plain, op)?;
-    let mut from = from.map(|f| from_side(env, &session, f, visible(table))).transpose()?;
+    let mut from = from.map(|f| from_side(env, &session, f, visible(table), false)).transpose()?;
     let (tables, merged) = match &from {
         Some(f) => combined(&target, visible(table), f, target.shape().columns.len()),
         None => (scope(visible(table), target.shape()).to_vec(), Vec::new()),
@@ -386,7 +386,7 @@ fn merge<P: PageRead>(p: &mut P, env: Env, m: &Merge) -> Result<Vec<ColumnInfo>>
     let shape = target.shape();
     let width = shape.columns.len();
     let vis = visible(&m.table);
-    let from = from_side(env, &session, &m.source, vis)?;
+    let from = from_side(env, &session, &m.source, vis, m.may_lack_source())?;
     let (tables, merged) = combined(&target, vis, &from, width);
     let both = Binder { tables: &tables, merged: &merged, ..plain };
     // zakres samego źródła (kolumny od 0) i samego celu, jak przy wykonaniu

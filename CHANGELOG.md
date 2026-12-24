@@ -8,6 +8,16 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [0.12.0] – unreleased
 
+**Upgrading from 0.11.0:** open the database with 0.12.0; no conversion is needed. Format 27 and older files remain readable, and creating or altering schema objects upgrades the file to format 28 (0.11.0 cannot open format 28, so make a backup first).
+
+### Added
+
+- **`VIRTUAL` generated columns**: `GENERATED ALWAYS AS (price * quantity) VIRTUAL`, or without the last word, as in PostgreSQL 18.
+  - The value takes no space in the file and is computed when a query reads it, so adding such a column or changing its expression does not rewrite the table.
+  - `NOT NULL`, `CHECK`, views (also when writing through them), `RETURNING`, `MERGE` and `LIKE ... INCLUDING GENERATED` work. A condition on the column can use an index created on the same expression.
+  - PostgreSQL's restrictions apply (`0A000`): no user-defined types or functions in the expression, and no index, key or foreign key on the column. Triggers see `NULL` in it.
+- A correlated subquery can read the common column of a `FULL JOIN ... USING` in the outer query.
+
 ## [0.11.0] – 2026-12-24
 
 **Upgrading from 0.10.0:** open the database with 0.11.0; no conversion is needed. Format 26 and older files remain readable, and creating or altering schema objects upgrades the file to format 27 (0.10.0 cannot open format 27, so make a backup first). In server mode, upgrade the server and the clients together (wire protocol is now 25).

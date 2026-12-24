@@ -93,7 +93,7 @@ impl Ctes<'_> {
     pub fn transitions<'n>(t: &Table, list: impl Iterator<Item = (&'n str, Arc<Vec<Vec<Value>>>)>) -> Ctes<'static> {
         let scope = Ctes { transitions: true, ..Ctes::default() };
         for (name, rows) in list {
-            let columns = t.columns.iter().map(|c| Column { not_null: false, default: None, generated: false, identity: None, sequence: None, ..c.clone() }).collect();
+            let columns = t.columns.iter().map(|c| Column { not_null: false, default: None, generated: false, is_virtual: false, identity: None, sequence: None, ..c.clone() }).collect();
             let table = Arc::new(Table::new(0, 0, name.into(), columns, vec![], String::new(), vec![], vec![]));
             scope.set(name, Def::Ready { table, kind: NodeKind::Rows(rows), height: 0 });
         }
@@ -131,6 +131,7 @@ pub fn derived_with(visible: &str, names: &[Name], columns: Vec<ColumnInfo>, der
             not_null: false,
             default: None,
             generated: false,
+            is_virtual: false,
             identity: None,
             sequence: None,
             collation_schema,

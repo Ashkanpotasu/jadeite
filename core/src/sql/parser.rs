@@ -2599,7 +2599,7 @@ impl<'a> Parser<'a> {
             }
             None => (self.type_name()?, None),
         };
-        let mut col = ColumnSpec { name: name.clone(), ty, collation: None, not_null: serial.is_some(), default: None, generated: false, sequence };
+        let mut col = ColumnSpec { name: name.clone(), ty, collation: None, not_null: serial.is_some(), default: None, generated: false, is_virtual: false, sequence };
         let mut generated = None;
         let mut nullable = false;
         loop {
@@ -2655,10 +2655,12 @@ impl<'a> Parser<'a> {
                         return Err(sql_err_at("42601", "for a generated column, GENERATED ALWAYS must be specified", pos));
                     }
                     let expr = self.generation_expression()?;
-                    if !self.eat_kw("stored") {
-                        return Err(sql_err_at("0A000", "virtual generated columns are not supported yet", self.pos())
-                            .with_hint("Add STORED after the expression."));
+                    // jak w PostgreSQL od wersji 18: bez słowa na końcu kolumna jest wirtualna
+                    let stored = self.eat_kw("stored");
+                    if !stored {
+                        self.eat_kw("virtual");
                     }
+                    col.is_virtual = !stored;
                     if generated.replace(expr).is_some() {
                         let msg = format!("multiple generation clauses specified for column \"{}\" of table \"{}\"", name.text, t.name.name.text);
                         return Err(sql_err_at("42601", msg, pos));

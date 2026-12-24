@@ -122,8 +122,6 @@ fn definitions_are_checked() {
     start("b INT GENERATED ALWAYS AS (generate_series(1, a)) STORED", "0A000 ");
     start("b INT GENERATED ALWAYS AS (nope) STORED", "42703 ");
     start("b BOOLEAN GENERATED ALWAYS AS (a) STORED", "42804 ");
-    start("b INT GENERATED ALWAYS AS (a) VIRTUAL", "0A000 virtual generated columns are not supported yet / Add STORED after the expression.");
-    start("b INT GENERATED ALWAYS AS (a)", "0A000 virtual generated columns are not supported yet / Add STORED after the expression.");
     run(&db, &["CREATE TABLE p (id INT PRIMARY KEY)"]);
     for (action, what) in [("ON UPDATE CASCADE", "UPDATE"), ("ON UPDATE SET NULL", "UPDATE"), ("ON DELETE SET NULL", "DELETE"), ("ON DELETE SET DEFAULT", "DELETE")] {
         assert_eq!(

@@ -108,7 +108,7 @@ databaseChangeLog:
               - column: { name: speakers, type: 'VARCHAR(255) ARRAY' }
               - column: { name: scores, type: 'INTEGER[]' }
         - sql:
-            sql: ALTER TABLE event ADD COLUMN legs INTEGER GENERATED ALWAYS AS (seats * 2) STORED
+            sql: ALTER TABLE event ADD COLUMN legs INTEGER GENERATED ALWAYS AS (seats * 2) VIRTUAL
         - sql:
             sql: ALTER TABLE event ADD CONSTRAINT event_kind_check CHECK (kind BETWEEN 0 AND 2)
         - createTable:

@@ -764,6 +764,9 @@ fn key_columns(columns: &[Column], names: &[Name], what: &str) -> Result<Vec<usi
         if key.contains(&i) {
             return Err(sql_err_at("42701", format!("column \"{}\" appears twice in {what}", n.text), n.pos));
         }
+        if columns[i].is_virtual {
+            return Err(sql_err_at("0A000", format!("{} on virtual generated columns are not supported", if what.starts_with("primary") { "primary keys".into() } else { format!("{what}s") }), n.pos));
+        }
         no_btree(columns[i].ty, n.pos)?;
         key.push(i);
     }
@@ -898,6 +901,7 @@ fn new_column(w: &mut WriteView, env: Env, schema: &str, table: &str, col: &Colu
         not_null: col.not_null,
         default,
         generated: col.generated,
+        is_virtual: col.is_virtual,
         identity,
         sequence,
         collation_schema,
@@ -1021,6 +1025,7 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
         temp::has_on_commit(env.settings);
     }
     (0..t.columns.len()).filter(|&c| t.columns[c].generated).try_for_each(|c| check_generated(w, &t, c))?;
+    t.bind_virtuals(Some(&CatalogCollations::with_schema(w, &schema)))?;
     for (check, pos) in checks {
         let name = Name { text: check.name.clone(), pos };
         add_check(w, env, &mut t, Some(&name), &[], (check.expr, check.text), zone::Literals::Utc, true)?;
@@ -1061,7 +1066,8 @@ fn add_check(
 ) -> Result<()> {
     let bound = bind_check(w, env, t, &expr, literals)?;
     let mut used = Vec::new();
-    bound.columns(&mut used);
+    expr.visit_columns(&mut |_, n| used.extend(t.column(&n.text)));
+    used.sort_unstable();
     used.dedup();
     let base = match used[..] {
         [c] => format!("{}_{}", t.name, t.columns[c].name),
@@ -1601,6 +1607,10 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 let msg = format!("column \"{}\" of relation \"{}\" is not a generated column", name.text, t.name);
                 return Err(sql_err_at("55000", msg, name.pos));
             }
+            if expr.is_none() && t.columns[c].is_virtual {
+                return Err(sql_err_at("0A000", "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns", name.pos)
+                    .with_detail(format!("Column \"{}\" of relation \"{}\" is a virtual generated column.", name.text, t.name)));
+            }
             match expr {
                 // policzone wartości zostają, kolumna staje się zwykła
                 None => (t.columns[c].default, t.columns[c].generated) = (None, false),
@@ -1615,7 +1625,9 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
         Alter::NotNull { column: name, set } => {
             let c = column(t, name)?;
             if *set && !t.columns[c].not_null {
-                scan_rows(w, t, |_, _, row| if row[c].is_null() { Err(contains_nulls(t, c)) } else { Ok(()) })?;
+                let mut one = t.clone();
+                one.columns.iter_mut().enumerate().for_each(|(i, col)| col.not_null = i == c);
+                scan_rows(w, t, |_, _, row| if one.null_violation(&row)?.is_some() { Err(contains_nulls(t, c)) } else { Ok(()) })?;
             }
             if !set && (t.primary_key.contains(&c) || t.indexes.iter().any(|ix| ix.primary && ix.columns.contains(&c))) {
                 return Err(sql_err_at("42P16", format!("column \"{}\" is in a primary key", name.text), name.pos));
@@ -1785,7 +1797,7 @@ fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: 
     let mut number = 0u64;
     scan_rows(w, t, |w, key, row| {
         let row = map(w, &row)?;
-        if let Some(c) = (0..row.len()).find(|&c| new.columns[c].not_null && row[c].is_null()) {
+        if let Some(c) = new.null_violation(&row)? {
             return Err(contains_nulls(&new, c));
         }
         checks.check_domains(w, env, &row)?;
@@ -1812,8 +1824,39 @@ fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: 
     Ok(())
 }
 
+/// Nowa albo zmieniona kolumna wirtualna `c`: wierszy nie trzeba przepisywać, tylko sprawdzić z nimi NOT NULL i warunki CHECK.
+fn redefine_virtual(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, c: usize) -> Result<()> {
+    new.layout();
+    new.bind_indexes(Some(&CatalogCollations::with_schema(w, &new.schema)))?;
+    let reads = |check: &Check| {
+        let mut uses = false;
+        check.expr.visit_columns(&mut |_, n| uses |= n.text == new.columns[c].name);
+        uses && !check.not_valid
+    };
+    let affected: Vec<bool> = new.checks.iter().map(reads).collect();
+    if new.columns[c].not_null || affected.contains(&true) {
+        let checks = bind_checks(w, &new, env)?;
+        let width = new.columns.len();
+        scan_rows(w, t, |w, _, mut row| {
+            row.resize(width, Value::Null);
+            if let Some(c) = new.null_violation(&row)? {
+                return Err(contains_nulls(&new, c));
+            }
+            match checks.violated_among(w, env, &row, |i| affected[i])? {
+                Some(i) => Err(check_violated(&new, &new.checks[i])),
+                None => Ok(()),
+            }
+        })?;
+    }
+    *t = new;
+    Ok(())
+}
+
 /// Przepisuje tabelę, licząc od nowa kolumnę generowaną `c` (może jej jeszcze nie być w starych wierszach).
 fn recompute(w: &mut WriteView, env: Env, t: &mut Table, new: Table, c: usize) -> Result<()> {
+    if new.columns[c].is_virtual {
+        return redefine_virtual(w, env, t, new, c);
+    }
     let generated = bind_generated(w, &new, env)?;
     let width = new.columns.len();
     rebuild(w, env, t, new, |w, row| {
@@ -2469,6 +2512,25 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
     }
     if (gin || is_hnsw) && !include.is_empty() {
         return Err(sql_err_at("0A000", "INCLUDE is supported only for btree indexes", table_pos));
+    }
+    let mut virtual_column = None;
+    let mut note = |n: &Name| {
+        if t.column(&n.text).is_some_and(|c| t.columns[c].is_virtual) {
+            virtual_column.get_or_insert(n.pos);
+        }
+    };
+    for p in parts {
+        match p {
+            IndexPart::Column(n) => note(n),
+            IndexPart::Expr { expr, .. } => expr.visit_columns(&mut |_, n| note(n)),
+        }
+    }
+    if let Some(p) = &predicate {
+        p.0.visit_columns(&mut |_, n| note(n));
+    }
+    include.iter().for_each(&mut note);
+    if let Some(pos) = virtual_column {
+        return Err(sql_err_at("0A000", "indexes on virtual generated columns are not supported", pos));
     }
     let mut include_cols = Vec::new();
     for n in include {

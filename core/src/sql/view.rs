@@ -1135,7 +1135,9 @@ fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Resu
         }
         None => {
             let t = session.table(&r.name)?;
-            (Base::Table(t.clone()), t)
+            // kolumna wirtualna ma tu zostać kolumną (przez widok też wolno jej dać DEFAULT); na wyrażenie zamienia ją dopiero `expand`
+            let shape = if t.has_virtual() { Arc::new(t.computing()) } else { t.clone() };
+            (Base::Table(t), shape)
         }
     };
     let visible = r.alias.as_deref().unwrap_or(&r.name.name.text);
@@ -1212,12 +1214,13 @@ fn resolve(b: &Binder, v: &View, op: Op, instead: Instead, above: bool, depth: u
     }
     let width = w.table.columns.len();
     let below = std::mem::take(&mut w.map);
-    let remap = |e: &mut Bound| e.map_columns(0, &mut |c| Bound::Column(below[c]));
-    for (mut e, c) in level.items.into_iter().zip(&v.columns) {
-        remap(&mut e);
+    let table = w.table.clone();
+    let remap = |e: &mut Bound| e.map_columns(0, &mut |c| expand(&table, below[c]));
+    for (e, c) in level.items.into_iter().zip(&v.columns) {
         w.map.push(match e {
-            Bound::Column(p) => p,
-            e => {
+            Bound::Column(c) => below[c],
+            mut e => {
+                remap(&mut e);
                 w.computed.push(e);
                 w.origin.push((v.name.clone(), c.name.clone()));
                 width + w.computed.len() - 1
@@ -1260,6 +1263,14 @@ pub fn updatability(b: &Binder, v: &View) -> Result<Option<Vec<bool>>> {
     }
 }
 
+/// Miejsce `p` wiersza rozszerzonego jako wyrażenie; kolumna wirtualna tabeli to jej wyrażenie.
+fn expand(table: &Table, p: usize) -> Bound {
+    match table.virtuals.iter().find(|v| v.0 == p) {
+        Some((_, e)) if !table.computes => e.clone(),
+        _ => Bound::Column(p),
+    }
+}
+
 impl Writable {
     /// Kolumna tabeli dla kolumny widoku `i`; kolumna liczona → 0A000 jak w PostgreSQL.
     pub fn base_column(&self, i: usize, op: Op) -> Result<usize> {
@@ -1274,9 +1285,14 @@ impl Writable {
         Err(e)
     }
 
+    /// Miejsce kolumny widoku `i` w wierszu rozszerzonym.
+    pub fn slot(&self, i: usize) -> usize {
+        self.map[i]
+    }
+
     /// Wyrażenie nad kolumnami widoku → wyrażenie nad wierszem rozszerzonym.
     pub fn remap(&self, e: &mut Bound) {
-        e.map_columns(0, &mut |c| Bound::Column(self.map[c]));
+        e.map_columns(0, &mut |c| expand(&self.table, self.map[c]));
     }
 
     /// Długość wiersza rozszerzonego: kolumny tabeli bazowej i kolumny liczone.
@@ -1317,7 +1333,7 @@ impl Writable {
         for (view, e) in &self.checks {
             if eval_bool(e, extended, cx)? != Some(true) {
                 let mut e = sql_err("44000", format!("new row violates check option for view \"{view}\""));
-                set_detail(&mut e, failing_row(row));
+                set_detail(&mut e, failing_row(&self.table, row));
                 return Err(e);
             }
         }

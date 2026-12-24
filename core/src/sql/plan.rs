@@ -533,6 +533,19 @@ pub(crate) struct Leaf<'s> {
     pub(crate) row: TableRow,
 }
 
+impl Leaf<'_> {
+    /// Wiersza tego źródła może w wyniku nie być.
+    pub(crate) fn nullable(&mut self) {
+        self.row = TableRow::Nullable;
+        if let NodeKind::Table(t) = &mut self.kind
+            && t.has_virtual()
+        {
+            *t = Arc::new(t.computing());
+            self.table = t.clone();
+        }
+    }
+}
+
 /// Wspólne dane analizy jednego SELECT.
 #[derive(Clone, Copy)]
 pub struct Context<'a> {
@@ -640,7 +653,7 @@ impl<'a> Context<'a> {
                 self.leaves(right, out)?;
                 let nullable = |l: &mut Leaf| {
                     if l.row == TableRow::Rows {
-                        l.row = TableRow::Nullable;
+                        l.nullable();
                     }
                 };
                 if matches!(kind, JoinKind::Right | JoinKind::Full) {
@@ -758,9 +771,8 @@ impl<'a> Context<'a> {
             let (l, r) = comparable("=", l, r).map_err(|e| e.or_at(n.pos))?;
             let coll = l.2.combine(&r.2).and_then(|d| d.resolve("=")).map_err(|e| e.or_at(n.pos))?;
             conditions.push(Bound::Compare(BinOp::Eq, coll, Box::new(l.0.clone()), Box::new(r.0.clone())));
-            let mut hides = Vec::new();
-            l.0.columns(&mut hides);
-            r.0.columns(&mut hides);
+            let named = |t: &ScopeTable| t.table.column(&n.text).map(|i| t.offset + i);
+            let mut hides: Vec<usize> = tables[first..*next].iter().filter_map(named).collect();
             for m in [&mut left_merged, &mut right_merged] {
                 if let Some(i) = m.iter().position(|m| m.name == n.text) {
                     hides.extend(m.remove(i).hides);
@@ -985,7 +997,7 @@ pub fn bind_items_with_derivations(
                         Shown::Merged(m) => (m.expr.clone(), m.ty, m.derivation.clone(), None),
                         Shown::Column(t, i) => {
                             let c = &t.table.columns[i];
-                            (Bound::Column(t.offset + i), c.ty, c.derivation(), Some((t, i)))
+                            (t.value(i)?, c.ty, c.derivation(), Some((t, i)))
                         }
                     };
                     items.push(bound);

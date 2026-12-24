@@ -211,6 +211,8 @@ const HAS_SEQUENCE: u8 = 16;
 const HAS_COLLATION: u8 = 32;
 /// Format 26: kolumna generowana; jej wyrażenie leży na miejscu DEFAULT.
 const GENERATED: u8 = 64;
+/// Format 28: kolumna generowana `VIRTUAL` (zawsze razem z [`GENERATED`]); w wierszu jest NULL.
+const VIRTUAL: u8 = 128;
 
 #[derive(Debug, Clone)]
 pub struct Column {
@@ -219,8 +221,11 @@ pub struct Column {
     pub not_null: bool,
     /// Wyrażenie DEFAULT i jego tekst; w kolumnie generowanej jej wyrażenie.
     pub default: Option<(Expr, String)>,
-    /// `GENERATED ALWAYS AS (...) STORED`: wartość liczy baza przy każdym zapisie wiersza (`exec::Generated`).
+    /// `GENERATED ALWAYS AS (...)`: wartość liczy baza, przy każdym zapisie wiersza (`exec::Generated`) albo, gdy `is_virtual`, przy odczycie.
     pub generated: bool,
+    /// Kolumna generowana `VIRTUAL`: w wierszu (także w pamięci) zawsze NULL, a odwołanie do niej wiązanie zamienia na jej
+    /// wyrażenie ([`ScopeTable::value`]).
+    pub is_virtual: bool,
     pub identity: Option<Identity>,
     /// Sekwencja należąca do kolumny (IDENTITY, SERIAL); znika razem z tabelą (zawsze w schemacie tabeli).
     pub sequence: Option<String>,
@@ -253,6 +258,7 @@ impl Column {
             not_null: false,
             default: None,
             generated: false,
+            is_virtual: false,
             identity: None,
             sequence: None,
             collation_schema: None,
@@ -690,6 +696,36 @@ pub fn bind_index_expr(
     Ok((bound, ty, deriv, zone))
 }
 
+/// Typ użytkownika (`ENUM`, domena) albo tablica takich?
+fn is_user_type(ty: DataType) -> bool {
+    let user = |t| matches!(t, DataType::Enum(_) | DataType::Domain(_));
+    user(ty) || ty.element().is_some_and(user)
+}
+
+/// Ograniczenia kolumn wirtualnych, takie same jak w PostgreSQL. Dzięki nim wyrażenie da się policzyć z samego wiersza, bez dostępu do bazy.
+fn check_virtual(t: &Table, col: &Column, bound: &BoundExpr) -> Result<()> {
+    let refused = |msg: String, what: &str| {
+        Err(sql_err("0A000", msg).with_detail(format!("Virtual generated columns that make use of user-defined {what} are not yet supported.")))
+    };
+    if is_user_type(col.ty) {
+        return refused(format!("virtual generated column \"{}\" cannot have a user-defined type", col.name), "types");
+    }
+    if routine::is_used(bound) {
+        return refused("generation expression uses user-defined function".into(), "functions");
+    }
+    let user_type = |e: &BoundExpr| match e {
+        BoundExpr::Cast { to, .. } => is_user_type(*to),
+        BoundExpr::Const(v) => matches!(v, Value::Enum(..)),
+        BoundExpr::Column(c) => is_user_type(t.columns[*c].ty),
+        BoundExpr::DomainCheck(_) => true,
+        _ => false,
+    };
+    if bound.any(&user_type) {
+        return refused("generation expression uses user-defined type".into(), "types");
+    }
+    Ok(())
+}
+
 /// Wiąże wyrażenie kolumny generowanej `c` z kolumnami tabeli. `stored` = z katalogu, inaczej z tej instrukcji.
 pub fn bind_generated(t: &Table, c: usize, stored: bool, lookup: Option<&dyn Lookup>) -> Result<BoundExpr> {
     let col = &t.columns[c];
@@ -709,7 +745,7 @@ pub fn bind_generated(t: &Table, c: usize, stored: bool, lookup: Option<&dyn Loo
     let _literals = zone::literals(if stored { Literals::Utc } else { Literals::Stored });
     let scope = [ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0, row: TableRow::Stored }];
     let now = std::cell::OnceCell::new();
-    let b = Binder { tables: &scope, ..Binder::plain(&[], &now, lookup) };
+    let b = Binder { tables: &scope, only_builtin: col.is_virtual && stored, ..Binder::plain(&[], &now, lookup) };
     let (bound, zone) = zone::watch(|| b.assign(e, &col.name, col.ty));
     let bound = bound.map_err(|e| impure(e, "generation expression is not immutable"))?;
     let mut calls = Vec::new();
@@ -718,6 +754,9 @@ pub fn bind_generated(t: &Table, c: usize, stored: bool, lookup: Option<&dyn Loo
     // z katalogu bez tego sprawdzenia: funkcję mogło zmienić CREATE OR REPLACE, a zapis ma dalej działać (jak w PostgreSQL)
     if !stored && (!bound.is_immutable() || now.get().is_some() || schema_stable || zone == Dependence::Session) {
         return Err(sql_err("42P17", "generation expression is not immutable"));
+    }
+    if col.is_virtual && !stored {
+        check_virtual(t, col, &bound)?;
     }
     Ok(bound)
 }
@@ -799,11 +838,16 @@ pub struct Table {
     pub comment: Comment,
     /// Komentarze klucza głównego: jego indeksu i samego ograniczenia.
     pub pk_comments: [Comment; 2],
+    /// Związane wyrażenia kolumn wirtualnych ([`Table::bind_virtuals`]).
+    pub virtuals: Arc<[(usize, BoundExpr)]>,
+    /// Kopia opisu, przy której kolumny wirtualne liczy już odczyt wiersza ([`Table::computing`]).
+    pub computes: bool,
 }
 
 impl Table {
     /// Wiąże wyrażenia indeksów z (być może zmienionymi) kolumnami tabeli.
     pub fn bind_indexes(&mut self, lookup: Option<&dyn Lookup>) -> Result<()> {
+        self.bind_virtuals(lookup)?;
         let mut bound = Vec::new();
         for ix in &self.indexes {
             for p in &ix.parts {
@@ -909,7 +953,7 @@ impl Table {
     ) -> Table {
         checks.sort_by(|a, b| a.name.cmp(&b.name));
         let (stored, foreign, triggers) = (vec![], vec![], vec![]);
-        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows, comment: None, pk_comments: [None, None] };
+        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows, comment: None, pk_comments: [None, None], virtuals: Arc::default(), computes: false };
         t.layout();
         t
     }
@@ -958,6 +1002,41 @@ impl Table {
 
     pub fn has_generated(&self) -> bool {
         self.columns.iter().any(|c| c.generated)
+    }
+
+    pub fn has_virtual(&self) -> bool {
+        self.columns.iter().any(|c| c.is_virtual)
+    }
+
+    /// Wiąże wyrażenia kolumn wirtualnych; potrzebne po każdej zmianie kolumn, zanim ktoś zwiąże z tabelą inne wyrażenie.
+    pub fn bind_virtuals(&mut self, lookup: Option<&dyn Lookup>) -> Result<()> {
+        if !self.virtuals.is_empty() || self.has_virtual() {
+            let columns = (0..self.columns.len()).filter(|&c| self.columns[c].is_virtual);
+            self.virtuals = columns.map(|c| Ok((c, bind_generated(self, c, true, lookup)?))).collect::<Result<_>>()?;
+        }
+        Ok(())
+    }
+
+    /// Wyrażenie kolumny wirtualnej `c`.
+    pub fn virtual_expr(&self, c: usize) -> Result<&BoundExpr> {
+        let missing = || sql_err("XX000", format!("virtual column \"{}\" of table \"{}\" is not bound", self.columns[c].name, self.name));
+        self.virtuals.iter().find(|v| v.0 == c).map(|v| &v.1).ok_or_else(missing)
+    }
+
+    /// Opis dla tabeli, której wiersza może nie być (strona uzupełniana NULL-ami w złączeniu, `old` w RETURNING). Kolumny wirtualne liczy
+    /// wtedy odczyt wiersza, a nie wyrażenie nad złączeniem: inaczej `coalesce(a, 0)` dałoby 0 zamiast NULL dla wiersza, którego nie ma.
+    pub fn computing(&self) -> Table {
+        Table { computes: true, ..self.clone() }
+    }
+
+    /// Pierwsza kolumna NOT NULL, która w tym wierszu ma NULL (wirtualne są tu liczone).
+    pub fn null_violation(&self, row: &[Value]) -> Result<Option<usize>> {
+        for (i, (c, v)) in self.columns.iter().zip(row).enumerate() {
+            if c.not_null && v.is_null() && (!c.is_virtual || super::expr::eval(self.virtual_expr(i)?, row, None)?.is_null()) {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
     }
 
     /// Kolumny generowane, których wyrażenie czyta kolumnę `c`.
@@ -1207,6 +1286,7 @@ fn encode_table(t: &Table) -> Vec<u8> {
             (c.sequence.is_some(), HAS_SEQUENCE),
             (c.collation_name.is_some(), HAS_COLLATION),
             (c.generated, GENERATED),
+            (c.is_virtual, VIRTUAL),
         ] {
             flags |= if set { bit } else { 0 };
         }
@@ -1650,6 +1730,10 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
         if generated && flags & (HAS_DEFAULT | ALWAYS | BY_DEFAULT | HAS_SEQUENCE) != HAS_DEFAULT {
             return Err(corrupt());
         }
+        let is_virtual = flags & VIRTUAL != 0;
+        if is_virtual && (!generated || is_user_type(ty)) {
+            return Err(corrupt());
+        }
         let sequence = if flags & HAS_SEQUENCE != 0 { Some(r.string()?) } else { None };
         let (collation_schema, collation_name) = if flags & HAS_COLLATION != 0 {
             let cname = r.string()?;
@@ -1664,6 +1748,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             not_null: flags & NOT_NULL != 0,
             default,
             generated,
+            is_virtual,
             identity,
             sequence,
             collation_schema,
@@ -1687,7 +1772,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
         Ok(list)
     };
     let primary_key = column_list(&mut r)?;
-    if primary_key.iter().any(|&c| !columns[c].not_null || columns[c].ty.require(true).is_err()) {
+    if primary_key.iter().any(|&c| columns[c].is_virtual || !columns[c].not_null || columns[c].ty.require(true).is_err()) {
         return Err(corrupt());
     }
     let (mut indexes, mut checks, mut foreign) = (Vec::new(), Vec::new(), Vec::new());
@@ -1949,9 +2034,14 @@ pub fn load_all(pager: &mut dyn PageRead) -> Result<Vec<Table>> {
     load_each(pager, &|schema, name, data, lookup| decode_bound(schema, name, data, lookup))
 }
 
-/// Jak [`load_all`], ale bez wiązania wyrażeń indeksów: zmiana funkcji sprawdza je sama, żeby zgłosić prawdziwy błąd.
+/// Jak [`load_all`], ale bez wiązania wyrażeń indeksów: zmiana funkcji sprawdza je sama, żeby zgłosić prawdziwy błąd. Kolumny wirtualne
+/// są związane (potrzebują ich CHECK i WHEN), a funkcji użytkownika wołać nie mogą.
 pub fn load_all_unbound(pager: &mut dyn PageRead) -> Result<Vec<Table>> {
-    load_each(pager, &|schema, name, data, lookup| decode_table_in(schema, name, data, Some(lookup)))
+    load_each(pager, &|schema, name, data, lookup| {
+        let mut t = decode_table_in(schema, name, data, Some(lookup))?;
+        t.bind_virtuals(Some(lookup))?;
+        Ok(t)
+    })
 }
 
 type Decode<'a> = &'a dyn Fn(&str, &str, &[u8], &dyn Lookup) -> Result<Table>;

@@ -536,8 +536,14 @@ class DriverTest {
 
     @Test
     void generatedColumns() throws SQLException {
+        generatedColumns("STORED");
+        generatedColumns("VIRTUAL");
+    }
+
+    private void generatedColumns(String kind) throws SQLException {
         try (Connection c = open()) {
-            exec(c, "CREATE TABLE gen (id INT PRIMARY KEY, a INT, b INT GENERATED ALWAYS AS (a * 2) STORED)");
+            exec(c, "DROP TABLE IF EXISTS gen");
+            exec(c, "CREATE TABLE gen (id INT PRIMARY KEY, a INT, b INT GENERATED ALWAYS AS (a * 2) " + kind + ")");
             assertEquals(List.of("id|null|NO", "a|null|NO", "b|null|YES"),
                     rows(c.getMetaData().getColumns(null, null, "gen", null), "COLUMN_NAME", "COLUMN_DEF", "IS_GENERATEDCOLUMN"));
             try (PreparedStatement p = c.prepareStatement("INSERT INTO gen (id, a) VALUES (?, ?)", new String[] {"b"})) {

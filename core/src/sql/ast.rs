@@ -734,8 +734,10 @@ pub struct ColumnSpec {
     pub not_null: bool,
     /// Wyrażenie i jego tekst źródłowy (tekst trafia do katalogu).
     pub default: Option<(Expr, String)>,
-    /// `default` to wyrażenie `GENERATED ALWAYS AS (...) STORED`.
+    /// `default` to wyrażenie `GENERATED ALWAYS AS (...)`.
     pub generated: bool,
+    /// Kolumna generowana bez `STORED`.
+    pub is_virtual: bool,
     /// `None` w parze = SERIAL (zwykła wartość domyślna z własnej sekwencji).
     pub sequence: Option<(Option<Identity>, SequenceOptions)>,
 }
@@ -909,6 +911,13 @@ pub struct Merge {
     pub on: Expr,
     pub clauses: Vec<MergeClause>,
     pub returning: Returning,
+}
+
+impl Merge {
+    /// Czy któraś klauzula działa na wierszach celu bez wiersza źródła?
+    pub fn may_lack_source(&self) -> bool {
+        self.clauses.iter().any(|c| c.kind == MergeWhen::NotMatchedBySource)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

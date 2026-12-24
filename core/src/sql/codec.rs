@@ -1071,9 +1071,31 @@ pub fn decode_row(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Value>>
 
 /// Jak [`decode_row`], ale kolumny spoza `columns` mogą zostać NULL-em: zapytanie ich nie czyta, więc szkoda czasu
 /// na kopiowanie tekstów.
+#[inline]
 pub fn decode_columns(table: &Table, key: &[u8], value: &[u8], columns: Columns) -> Result<Vec<Value>> {
+    if table.computes {
+        return decode_computed(table, key, value, columns);
+    }
     let mut row = Vec::with_capacity(table.columns.len());
     decode_columns_into(&mut row, table, key, value, columns)?;
+    Ok(row)
+}
+
+/// Wiersz z policzonymi kolumnami wirtualnymi, o które ktoś pyta ([`Table::computing`]).
+#[cold]
+#[inline(never)]
+fn decode_computed(table: &Table, key: &[u8], value: &[u8], columns: Columns) -> Result<Vec<Value>> {
+    let wanted = |c: usize| columns == ALL_COLUMNS || (c < 64 && columns >> c & 1 == 1);
+    let list = || table.virtuals.iter().filter(|v| wanted(v.0));
+    let mut sources = Vec::new();
+    list().for_each(|(_, e)| e.columns(&mut sources));
+    let all = columns == ALL_COLUMNS || sources.iter().any(|&c| c >= 64);
+    let read = if all { ALL_COLUMNS } else { sources.iter().fold(columns, |set, c| set | 1 << c) };
+    let mut row = Vec::with_capacity(table.columns.len());
+    decode_columns_into(&mut row, table, key, value, read)?;
+    for (c, e) in list() {
+        row[*c] = super::expr::eval(e, &row, None)?.into_owned();
+    }
     Ok(row)
 }
 
@@ -1141,6 +1163,7 @@ mod tests {
                 not_null: false,
                 default: None,
                 generated: false,
+                is_virtual: false,
                 identity: None,
                 sequence: None,
                 collation_schema: None,
