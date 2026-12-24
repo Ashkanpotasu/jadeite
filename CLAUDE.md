@@ -19,9 +19,9 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (24 grudnia 2026): 0.10.0 opublikowane w Maven Central. Wersje w repozytorium podbite do `0.11.0-SNAPSHOT` (Java) i `0.11.0` (crate-y),
-format 27, protokół 25. Kroki `23a`–`23j` zrobione, 0.11.0 czeka na wydanie (tag stawia właściciel; w `CHANGELOG.md` popraw datę, jeśli wyjdzie innego dnia).
-**Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
+Stan (24 grudnia 2026): 0.10.0 opublikowane w Maven Central, 0.11.0 otagowane (`v0.11.0`, commit `863269b`), publikacja czekała na CI (sprawdź w Maven Central). Wersje w repozytorium podbite do `0.12.0-SNAPSHOT` (Java)
+i `0.12.0` (crate-y), format 27, protokół 25. Zakres 0.12.0 nie jest jeszcze ustalony.
+**Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania; 0.9.0, 0.10.0 i 0.11.0 je wykorzystały. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -110,7 +110,7 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 | 0.8.0 (19 grudnia 2026) | `COLLATE`, `VACUUM`, `DEFERRABLE`, agregaty (`string_agg`, `json_agg`, `FILTER`), funkcje zwracające wiersze w liście SELECT, argumenty z nazwą, Flyway 8.0, poprawiony HNSW, wydajność (format 23) |
 | 0.9.0 (21 grudnia 2026) | `BACKUP TO`, Spring Boot bez `driver-class-name`, funkcje SQL i PL/pgSQL, procedury i `DO`, JDBC `CallableStatement`, wyzwalacze (`BEFORE`/`AFTER`/`INSTEAD OF`/`CONSTRAINT`/`TRUNCATE`/`ENABLE`/`DISABLE`), `SIMILAR TO ... ESCAPE`, pełne `regexp_instr`, szybszy zapis masowy i UPDATE po kluczu (format 24, protokół 22) |
 | 0.10.0 (23 grudnia 2026) | wiele schematów, `ENUM` i domeny, tabele tymczasowe, kolumny generowane, `COMMENT ON`, `EXPLAIN ANALYZE`, `CREATE TABLE AS`, `DISTINCT ON`, `PRIMARY KEY DEFERRABLE`, kilka instrukcji w wywołaniu JDBC, przewijany wynik, Spring Data JDBC, Quarkus, Micronaut, jOOQ z generatorem, fuzzing i testy deterministyczne (format 26, protokół 24) |
-| 0.11.0 (24 grudnia 2026, do wydania) | ok. 90 funkcji, blokady doradcze, zestawy grupowania i `WITHIN GROUP`, `RETURNING old/new`, `CREATE TABLE (LIKE)`, `NULLS NOT DISTINCT`, wiersz jako wartość, SQL/JSON, `COPY`, wczytywanie `pg_dump`, szybsze trwałe commity i sprawiedliwsza kolejka przy zapisie z wielu wątków (format 27, protokół 25) |
+| 0.11.0 (24 grudnia 2026) | ok. 90 funkcji, blokady doradcze, zestawy grupowania i `WITHIN GROUP`, `RETURNING old/new`, `CREATE TABLE (LIKE)`, `NULLS NOT DISTINCT`, wiersz jako wartość, SQL/JSON, `COPY`, wczytywanie `pg_dump`, szybsze trwałe commity i sprawiedliwsza kolejka przy zapisie z wielu wątków (format 27, protokół 25) |
 
 ### Kroki wersji 0.6.0 i 0.7.0
 
@@ -209,7 +209,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 - **Testy zgodności:** wyniki `*.expected` liczy zadanie CI `postgres` na PostgreSQL 19 z pgvector; lokalnie nie ma PostgreSQL ani Dockera.
   Nowy plik `.sql` bez `.expected` powoduje czerwone CI: właściciel pobiera wtedy artefakt `postgres-expected` i zatwierdza wynik.
 
-## Stan obecny (fazy 1–9; wydania 0.1.0–0.10.0)
+## Stan obecny (fazy 1–9; wydania 0.1.0–0.11.0)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 
