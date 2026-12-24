@@ -3,26 +3,28 @@
 //!
 //! Porównanie krotek jest zamieniane na zwykłe porównania kolumn, więc klucze i indeksy działają bez osobnego kodu,
 //! a wynik ma tę samą logikę NULL co w PostgreSQL (kolumny po kolei, NULL rozstrzyga dopiero wtedy, gdy na niego
-//! trafimy). Krotka jako wartość (kolumna wyniku, sortowanie, grupowanie) nie istnieje.
+//! trafimy). Krotka w innym miejscu to wartość typu `record` (`record.rs`), a porównanie krotki z taką wartością jest zwykłym
+//! porównaniem dwóch wierszy (NULL równy NULL).
 
 use super::ast::{BinOp, Expr, Select};
 use super::collation::Collation;
 use super::expr::{BOOL, Binder, Bound, InExpr, Subquery, SubqueryKind, Ty, Typed, cmp_with, comparable, test, typed};
-use super::types::Value;
+use super::types::{DataType, Value};
 use super::run::too_many_rows;
 use crate::error::{Error, Result, no_match, sql_err, sql_err_at};
 
 /// Pary odpowiadających sobie kolumn, już we wspólnych typach i z rozstrzygniętym sortowaniem.
 type Pairs = Vec<(Bound, Bound, Collation)>;
 
-/// Czy wyrażenie to krotka albo porównanie z krotką?
+/// Czy wyrażenie to porównanie samych krotek (zapisanych wprost, nie wartości typu `record`)?
 pub fn involved(e: &Expr) -> bool {
     let row = |e: &Expr| matches!(e, Expr::Row(..));
+    let row_or_query = |e: &Expr| matches!(e, Expr::Row(..) | Expr::Scalar(..));
     match e {
-        Expr::Row(..) => true,
-        Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => row(left) || row(right),
-        Expr::In { expr, list, .. } => row(expr) || list.iter().any(row),
-        Expr::Between { expr, low, high, .. } => row(expr) || row(low) || row(high),
+        Expr::Binary { left, right, .. } => row(left) && row_or_query(right),
+        Expr::Distinct { left, right, .. } => row(left) && row(right),
+        Expr::In { expr, list, .. } => row(expr) && list.iter().all(row),
+        Expr::Between { expr, low, high, .. } => row(expr) && row_or_query(low) && row_or_query(high),
         Expr::IsNull { expr, .. } | Expr::Quantified { expr, .. } => row(expr),
         _ => false,
     }
@@ -50,11 +52,16 @@ impl Binder<'_> {
             // `IS NOT NULL` = każda kolumna różna od NULL, więc to nie jest zaprzeczenie `IS NULL`
             Expr::IsNull { expr, not } => {
                 let Expr::Row(items, _) = &**expr else { return Err(unexpected()) };
-                let part = |e| Ok(Bound::IsNull { expr: Box::new(self.bind(e)?.0), not: *not });
-                Bound::And(items.iter().map(part).collect::<Result<_>>()?)
+                let items = self.expanded(items)?;
+                let parts = items.iter().map(|e| self.bind(e)).collect::<Result<Vec<_>>>()?;
+                // wiersz w polu liczy się jako całość: `ROW(ROW(NULL)) IS NULL` to fałsz
+                if parts.is_empty() || parts.iter().any(|p| p.1 == Ty::Is(DataType::Record)) {
+                    Bound::IsNull { expr: Box::new(self.row_constructor(&items)?.0), not: *not }
+                } else {
+                    Bound::And(parts.into_iter().map(|p| Bound::IsNull { expr: Box::new(p.0), not: *not }).collect())
+                }
             }
             Expr::Quantified { expr, op, all, select, pos } => self.row_subquery(expr, *op, *all, false, select, *pos)?,
-            Expr::Row(_, pos) => return Err(sql_err_at("0A000", "a row constructor is supported only in comparisons", *pos)),
             _ => return Err(unexpected()),
         };
         Ok(typed(bound, BOOL))
@@ -68,15 +75,10 @@ impl Binder<'_> {
         }
     }
 
-    /// Kolumny obu krotek parami. Krotka z czymś, co krotką nie jest → błąd jak w PostgreSQL (typ `record`).
+    /// Kolumny obu krotek parami.
     fn pairs(&self, op: &str, left: &Expr, right: &Expr, pos: usize) -> Result<Pairs> {
-        let (Expr::Row(l, _), Expr::Row(r, _)) = (left, right) else {
-            let name = |e: &Expr| match e {
-                Expr::Row(..) => Ok::<_, Error>("record"),
-                e => Ok(self.bind(e)?.1.name()),
-            };
-            return Err(no_match(format!("operator does not exist: {} {op} {}", name(left)?, name(right)?)).or_at(pos));
-        };
+        let (Expr::Row(l, _), Expr::Row(r, _)) = (left, right) else { return Err(unexpected()) };
+        let (l, r) = (self.expanded(l)?, self.expanded(r)?);
         if l.len() != r.len() {
             return Err(sql_err_at("42601", "unequal number of entries in row expressions", pos));
         }
@@ -88,7 +90,7 @@ impl Binder<'_> {
             let coll = l.2.combine(&r.2).and_then(|d| d.resolve(op)).map_err(|e| e.or_at(pos))?;
             Ok((l.0, r.0, coll))
         };
-        l.iter().zip(r).map(pair).collect()
+        l.iter().zip(r.iter()).map(pair).collect()
     }
 
     fn row_in(&self, expr: &Expr, list: &[Expr], not: bool, pos: usize) -> Result<Bound> {
@@ -123,6 +125,7 @@ impl Binder<'_> {
     /// `krotka op ANY/ALL (SELECT ...)` albo (`single`) `krotka op (SELECT ...)`.
     fn row_subquery(&self, expr: &Expr, op: BinOp, all: bool, single: bool, select: &Select, pos: usize) -> Result<Bound> {
         let Expr::Row(items, _) = expr else { return Err(unexpected()) };
+        let items = self.expanded(items)?;
         let (plan, types) = self.subquery_columns(select).map_err(|e| e.or_at(pos))?;
         if types.len() != items.len() {
             let what = if types.len() < items.len() { "few" } else { "many" };

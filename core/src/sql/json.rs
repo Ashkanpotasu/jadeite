@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use super::codec::{Reader, put_varint};
 use super::numeric::Numeric;
+use super::record::Record;
 use super::types::Value;
 use crate::error::{Error, Result, SqlError};
 
@@ -1389,6 +1390,7 @@ pub(crate) fn from_value(v: &Value) -> Result<Tree> {
         }
         Value::Date(_) | Value::Time(_) | Value::Timestamp(_) | Value::Timestamptz(_) => Tree::String(moment_text(v)),
         Value::Array(a) => array_to_tree(a.dims(), a.elements())?,
+        Value::Record(r) => Tree::object(r.fields().map(|(n, v)| Ok((n.to_string(), from_value(v)?))).collect::<Result<_>>()?),
         v => match v.as_i64() {
             Some(n) => Tree::Number(n.into()),
             None => Tree::String(v.to_string()), // bytea, uuid, NaN/nieskończoność
@@ -1412,14 +1414,14 @@ fn array_to_tree(dims: &[super::array::Dimension], items: &[Value]) -> Result<Tr
     Ok(Tree::Array(out))
 }
 
-fn write_array(dims: &[super::array::Dimension], items: &[Value], out: &mut String) -> Result<()> {
+fn write_array(dims: &[super::array::Dimension], items: &[Value], separator: &str, out: &mut String) -> Result<()> {
     out.push('[');
     if let Some((first, rest)) = dims.split_first() {
         let n = first.len as usize;
         if rest.is_empty() {
             for (i, v) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.push_str(separator);
                 }
                 write_value(v, out)?;
             }
@@ -1427,14 +1429,37 @@ fn write_array(dims: &[super::array::Dimension], items: &[Value], out: &mut Stri
             let stride = items.len() / n;
             for (i, chunk) in items.chunks_exact(stride).enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.push_str(separator);
                 }
-                write_array(rest, chunk, out)?;
+                write_array(rest, chunk, ",", out)?;
             }
         }
     }
     out.push(']');
     Ok(())
+}
+
+fn write_record(r: &Record, separator: &str, out: &mut String) -> Result<()> {
+    out.push('{');
+    for (i, (name, v)) in r.fields().enumerate() {
+        if i > 0 {
+            out.push_str(separator);
+        }
+        escape(name, out);
+        out.push(':');
+        write_value(v, out)?;
+    }
+    out.push('}');
+    Ok(())
+}
+
+/// Wiersz albo tablica z każdym elementem w osobnej linii (`row_to_json(x, true)`); w głębi już bez podziału, jak w PostgreSQL.
+pub(crate) fn write_lines(v: &Value, out: &mut String) -> Result<()> {
+    match v {
+        Value::Record(r) => write_record(r, ",\n ", out),
+        Value::Array(a) => write_array(a.dims(), a.elements(), ",\n ", out),
+        v => write_value(v, out),
+    }
 }
 
 /// Wartość SQL jako tekst JSON (`to_json`, `json_build_*`): `json` i `jsonb` bez zmian.
@@ -1446,7 +1471,8 @@ pub(crate) fn write_value(v: &Value, out: &mut String) -> Result<()> {
         Value::Double(d) if d.is_finite() => out.push_str(&v.to_string()),
         Value::Real(r) if r.is_finite() => out.push_str(&v.to_string()),
         Value::Text(s) => escape(s, out),
-        Value::Array(a) => write_array(a.dims(), a.elements(), out)?,
+        Value::Array(a) => write_array(a.dims(), a.elements(), ",", out)?,
+        Value::Record(r) => write_record(r, ",", out)?,
         _ => from_value(v)?.encode().root().write(out),
     }
     Ok(())

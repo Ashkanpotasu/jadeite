@@ -836,3 +836,4 @@ Fat LTO wydłuża budowanie jednego programu z ok. 30 do 66 s, więc od 23b maj�
 23b (90 nowych funkcji) wobec 23a: 12 pomiarów tym samym programem, różnice od −0,2% do +2,3%, a pełny skan −4,2%, czyli w granicach szumu między kompilacjami.
 
 23d (`RETURNING old/new`, `NULLS NOT DISTINCT`, format 27) wobec 23c: 21 pomiarów SQL, stara i nowa wersja naprzemiennie po 5 razy, różnice od −3,6% do +4,0% (największa: UPDATE po kluczu z `RETURNING`, w powtórzeniu +2,2%). `bench.rs` bez zmian.
+23e (wiersz jako wartość) wobec 23d: 21 pomiarów SQL, stara i nowa wersja naprzemiennie po 5 razy, różnice od −1,7% do +3,1% (największa: grupowanie po liczbie). `bench.rs` nie był uruchamiany.

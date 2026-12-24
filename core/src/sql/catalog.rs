@@ -58,10 +58,11 @@ use super::domain::{self, DomainCheck, DomainDef, DomainMap, MAX_DOMAIN_DEPTH};
 use super::enum_type::{EnumDef, EnumLabel, EnumMap};
 use super::exec::ColumnInfo;
 use super::codec::{Reader, key_is_lossless, put_varint};
-use super::expr::{Binder, Bound as BoundExpr, Lookup, ScopeTable, Subqueries, eval_bool};
+use super::expr::{Binder, Bound as BoundExpr, Lookup, ScopeTable, TableRow, Subqueries, eval_bool};
 use super::gin::Ops;
 use super::hnsw;
 use super::parser::parse_expr;
+use super::record::Shape;
 use super::interval::IntervalFields;
 use super::types::{DataType, Value};
 use super::zone::{self, Dependence, Literals};
@@ -229,10 +230,21 @@ pub struct Column {
     pub collation: Collation,
     /// Definicja typu `ENUM` dla kolumny `enum` albo `enum[]` (wypełniana przy wczytywaniu tabeli).
     pub enum_def: Option<Arc<EnumDef>>,
+    /// Pola kolumny typu `record` (tylko w wyniku podzapytania, nigdy w zapisanej tabeli).
+    pub shape: Option<Arc<Shape>>,
     pub comment: Comment,
 }
 
 impl Column {
+    /// Reguły sortowania albo pola, z którymi kolumna wchodzi do wyrażeń.
+    pub fn derivation(&self) -> Derivation {
+        match &self.shape {
+            Some(s) => Derivation::Fields(s.clone()),
+            None if self.ty.is_collatable() => Derivation::from_column(self.collation_schema.as_deref(), self.collation_name.as_deref(), &self.collation),
+            None => Derivation::None.fit(self.ty),
+        }
+    }
+
     pub fn plain(name: String, ty: DataType) -> Column {
         Column {
             name,
@@ -246,6 +258,7 @@ impl Column {
             collation_name: None,
             collation: Collation::default(),
             enum_def: None,
+            shape: None,
             comment: None,
         }
     }
@@ -651,7 +664,7 @@ pub fn bind_index_expr(
     lookup: Option<&dyn Lookup>,
 ) -> Result<(BoundExpr, DataType, Derivation, Dependence)> {
     let _literals = zone::literals(if stored { Literals::Utc } else { Literals::Stored });
-    let scope = [ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0 }];
+    let scope = [ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0, row: TableRow::Stored }];
     let now = std::cell::OnceCell::new();
     let b = Binder { tables: &scope, ..Binder::plain(&[], &now, lookup) };
     let (bound, zone) = zone::watch(|| match predicate {
@@ -690,7 +703,7 @@ pub fn bind_generated(t: &Table, c: usize, stored: bool, lookup: Option<&dyn Loo
             .with_detail("A generated column cannot reference another generated column."));
     }
     let _literals = zone::literals(if stored { Literals::Utc } else { Literals::Stored });
-    let scope = [ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0 }];
+    let scope = [ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0, row: TableRow::Stored }];
     let now = std::cell::OnceCell::new();
     let b = Binder { tables: &scope, ..Binder::plain(&[], &now, lookup) };
     let (bound, zone) = zone::watch(|| b.assign(e, &col.name, col.ty));
@@ -1146,7 +1159,7 @@ fn put_type(out: &mut Vec<u8>, ty: DataType) {
         DataType::TsVector => (20, 0),
         DataType::TsQuery => (21, 0),
         // `ddl::storable` nie wpuszcza go do tabeli
-        DataType::RegConfig => (6, 0),
+        DataType::RegConfig | DataType::Record => (6, 0),
         DataType::Real => (17, 0),
         DataType::Char(n) => (18, n.unwrap_or(0)),
         // pola << 8 | dokładność + 1 (0 = bez dokładności)
@@ -1641,6 +1654,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             collation_name,
             collation: Collation::default(),
             enum_def: None,
+            shape: None,
             comment: None,
         });
     }

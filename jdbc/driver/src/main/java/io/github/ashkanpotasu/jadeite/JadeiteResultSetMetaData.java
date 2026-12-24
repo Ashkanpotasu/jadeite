@@ -148,7 +148,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
     @Override
     public boolean isCaseSensitive(int i) throws SQLException {
         return switch (column(i).kind()) {
-            case Wire.TEXT, Wire.VARCHAR, Wire.CHAR, Wire.JSON, Wire.JSONB, Wire.JSONPATH, Wire.TSVECTOR, Wire.TSQUERY -> true;
+            case Wire.TEXT, Wire.VARCHAR, Wire.CHAR, Wire.JSON, Wire.JSONB, Wire.JSONPATH, Wire.RECORD, Wire.TSVECTOR, Wire.TSQUERY -> true;
             default -> false;
         };
     }

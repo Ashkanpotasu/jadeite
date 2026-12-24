@@ -30,7 +30,7 @@ use wire::{In, Out, Params, sql_error};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Wersja protokołu między tą biblioteką a `Engine.PROTOCOL`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 24;
+pub const PROTOCOL: u32 = 25;
 
 /// Flaga `jd_execute`: zapytanie o metadane (protokół 10).
 const CATALOG: u32 = 1;

@@ -10,17 +10,17 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
       and `EXCLUDE` constraints. `CREATE TABLE ... AS` (0.10.0) does not take a query with a data change in `WITH`.
     - Your own types and operators: composite and range `CREATE TYPE`, `CREATE AGGREGATE`, `CREATE OPERATOR` (`CREATE TYPE ... AS ENUM` and `CREATE DOMAIN` are supported since 0.10.0; arrays of domains over arrays return `0A000`, and `NOT VALID` is not supported for domain `NOT NULL` constraints).
     - Types: `money`, `xml`, `inet`, ranges.
-    - Queries: `TABLESAMPLE`, `ROWS FROM (...)`, and subqueries in `RETURNING`. (`ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP`, `FETCH ... WITH TIES`,
+    - Queries: `TABLESAMPLE`, and subqueries in `RETURNING`. (`ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP`, `FETCH ... WITH TIES`,
       `EXCLUDE` in window frames and windows based on another window work since 0.11.0.)
     - Statements: `COPY`, `LOCK TABLE`, `PREPARE`, `DECLARE CURSOR`, `LISTEN` / `NOTIFY`, `ANALYZE` (the planner does not need it).
     - `EXPLAIN` options other than `ANALYZE`, `COSTS`, `TIMING`, `SUMMARY` and `FORMAT TEXT` (no `BUFFERS`, `VERBOSE` or JSON output). `EXPLAIN ANALYZE` counts the time of triggers and foreign keys in the data-changing node, and does not
       show the join between the target and the `FROM` / `USING` source as a separate node.
     - Functions:
         - Numbers: `erf`, `erfc`, `gamma` and `lgamma`.
-        - JSON: `row_to_json`, `array_to_json` (use `to_json`), `json_object`, `json_strip_nulls` (`jsonb_strip_nulls` works), `jsonb_to_recordset`, `IS JSON`, `json_value` and `json_table`.
+        - JSON: `json_object`, `json_strip_nulls` (`jsonb_strip_nulls` works), `jsonb_to_recordset`, `IS JSON`, `json_value` and `json_table`.
         - System information: `current_user`, `current_setting`, `set_config`, `pg_get_serial_sequence`, `pg_size_pretty`, `pg_backend_pid`, `txid_current`, `to_regclass`, `pg_input_is_valid` and the `has_*_privilege` functions.
         - `convert_to` and `convert_from` know only `UTF8`. `pg_typeof` returns text, not `regtype`.
-    - Smaller syntax: `old` or `new` as one value in `RETURNING` (`old.*` and `old.column` work since 0.11.0), strings such as `U&'\0041'` (use `E'\u0041'`), and a negative scale in `numeric(p, s)`.
+    - Smaller syntax: strings such as `U&'\0041'` (use `E'\u0041'`), and a negative scale in `numeric(p, s)`.
     - `currval` and `lastval` (0.10.0) need a session (a JDBC connection, or `Db::session()` in Rust), and
       `currval` a constant name; after `ALTER SEQUENCE` or `TRUNCATE ... RESTART IDENTITY` they are undefined (`55000`) until the next `nextval`.
 - **Advisory locks** (0.11.0) and `setseed` need a session, like `currval`. The locks live in the memory of the process that opened the database. As in PostgreSQL, waiting for one has no time limit unless you set one (`setQueryTimeout`).
@@ -39,14 +39,14 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   Without a year in a `to_date`/`to_timestamp`
   pattern PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008`. In SQL/JSON path, the `id` values from `.keyvalue()` number
   the objects from 0, while PostgreSQL derives them from its internal storage layout. Aggregate `ORDER BY` is not implemented for window functions (`0A000`).
-- **User-defined functions** (0.9.0): `LANGUAGE sql` or `LANGUAGE plpgsql`. A function returning several columns works only in `FROM`, not in the select list. All its rows are collected in memory first.
+- **User-defined functions** (0.9.0): `LANGUAGE sql` or `LANGUAGE plpgsql`. Parameters and single results of type `record` are not supported. All rows a function returns are collected in memory first.
   `RETURNS record` needs `OUT` parameters (no column definition list in the query), and a set-returning function of your own cannot be used in `INSERT ... VALUES`. Renaming or dropping a column of a table
   does not update the views that read it through a function returning rows of that table; recreate such views.
   Only an `IMMUTABLE` function can be used in `RETURNING`. Functions in `CHECK`, index expressions, `USING` and trigger `WHEN` may read tables but not change them (`0A000`).
   As in PostgreSQL, a `CHECK` is verified only when its row is written, not when another table it reads changes. Recursion depth scales with the remaining OS thread stack (raises `54001` before running out; in Java, increase `-Xss` if deeper recursion is needed; falls back to a fixed limit if the OS cannot be queried).
 - **Triggers** (0.9.0): triggers can start other triggers at most 32 levels deep (`54001`). `ENABLE` / `DISABLE TRIGGER { name | ALL | USER }` is supported; `ENABLE REPLICA` / `ALWAYS TRIGGER` is not (`0A000`). Foreign-key cascades run before all `AFTER` triggers of the statement; PostgreSQL orders them together by name.
   The rows of transition tables and of deferred trigger calls are kept in memory.
-- **PL/pgSQL** (0.9.0): a whole record cannot be used as a value in an expression, so `RETURN (1, 2)` fails with `0A000`; assign the row to a record variable instead.
+- **PL/pgSQL** (0.9.0): a row kept in a field of a record variable can be read as a whole, but not field by field (`(r.f).x`).
   A cursor reads its whole result when it is opened, and it cannot leave the function (no `refcursor` arguments or results). `EXECUTE` does not accept `SET` (including `SET CONSTRAINTS`), `SAVEPOINT`, `VACUUM` or `BACKUP`.
   `COMMIT` and `ROLLBACK` work only in a `DO` block or procedure started outside a transaction, and not inside a block with `EXCEPTION` (`2D000`).
   A built-in function cannot be overloaded or replaced. Recursion depth scales with the thread stack (in Java, `-Xss`) and raises `54001` before overflowing. As in PostgreSQL, dropping a table does not
@@ -72,7 +72,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   supports only `RENAME` and `SET SCHEMA` (0.10.0). `REFRESH ... CONCURRENTLY` replaces all rows like a normal `REFRESH` (with one writer at a
   time, it would not let other writers in anyway). `REFRESH` holds the new rows in memory before writing them. Liquibase `dropAll` does not drop
   materialized views (it does not with PostgreSQL either), unless they read a table that it drops.
-- **Set-returning functions** with several result columns (`jsonb_each`, `unnest` with several arrays) work only in `FROM`, not in the select list.
+- **Rows as values** (0.11.0): a row (`ROW(1, 'a')`, `SELECT t FROM t`) cannot be stored in a column, passed as a parameter or cast to a table's type (`ROW(...)::my_table`). Its type is always `record`, so `pg_typeof(t)` does not show the table name.
+  Rows can be nested up to 24 levels. `CHECK` constraints and indexes cannot use the whole row of their table. When a view reads a column through a row value (`(q.r).name`), that column cannot be renamed (`0A000`).
 - **Time:** dates use ISO format only (no `'January 8, 1999'`, `'today'` or `'epoch'`), and zone offsets are limited to 18 hours. Outside UTC, a view, `CHECK`, `DEFAULT` or index expression
   cannot contain a `timestamptz` literal without an offset (`0A000`). In Rust, a `Value` printed outside a query is always in UTC. There is no `time with time zone` type and no `pg_timezone_names` view. Time zone rules are part of the library: if a new
   version changes the rules of a zone, recreate indexes on `AT TIME ZONE` expressions that use it.

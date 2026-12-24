@@ -320,7 +320,7 @@ final class JadeiteArray implements Array {
                     yield new BigDecimal(el.toString().strip());
                 }
                 case Wire.ENUM -> el instanceof Enum<?> e ? e.name() : el.toString();
-                case Wire.TEXT, Wire.VARCHAR, Wire.CHAR, Wire.JSON, Wire.JSONB, Wire.JSONPATH, Wire.TSVECTOR, Wire.TSQUERY,
+                case Wire.TEXT, Wire.VARCHAR, Wire.CHAR, Wire.JSON, Wire.JSONB, Wire.JSONPATH, Wire.RECORD, Wire.TSVECTOR, Wire.TSQUERY,
                         Wire.VECTOR, Wire.HALFVEC, Wire.SPARSEVEC, Wire.BIT, Wire.VARBIT ->
                         el instanceof float[] f && (kind == Wire.VECTOR || kind == Wire.HALFVEC)
                                 ? Wire.vectorText(f) : Floats.text(el);
@@ -599,6 +599,7 @@ final class JadeiteArray implements Array {
             case Wire.JSON -> "json";
             case Wire.JSONB -> "jsonb";
             case Wire.JSONPATH -> "jsonpath";
+            case Wire.RECORD -> "record";
             case Wire.INTERVAL -> "interval";
             case Wire.TSVECTOR -> "tsvector";
             case Wire.TSQUERY -> "tsquery";

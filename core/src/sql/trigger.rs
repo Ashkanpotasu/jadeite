@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::ast::{CreateTrigger, Deferral, Expr, Name, ObjectName, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming};
 use super::catalog::{self, CatalogCollations, Table, Trigger, View};
 use super::exec::Env;
-use super::expr::{Binder, Bound, Lookup, ScopeTable, Session, eval_bool};
+use super::expr::{Binder, Bound, Lookup, ScopeTable, Session, TableRow, eval_bool};
 use super::names;
 use super::plpgsql::{Shape, TriggerMeta};
 use super::routine::{self, Function, Host, InUse};
@@ -210,11 +210,11 @@ fn bind_when_in(t: &Table, level: TriggerLevel, events: u8, expr: &Expr, now: &O
     let width = t.columns.len();
     let scopes: Vec<ScopeTable<'_>> = match (allow_old, allow_new) {
         (true, true) => vec![
-            ScopeTable { schema: None, visible: "old", table: t, offset: 0 },
-            ScopeTable { schema: None, visible: "new", table: t, offset: width },
+            ScopeTable { schema: None, visible: "old", table: t, offset: 0, row: TableRow::Rows },
+            ScopeTable { schema: None, visible: "new", table: t, offset: width, row: TableRow::Rows },
         ],
-        (false, true) => vec![ScopeTable { schema: None, visible: "new", table: t, offset: 0 }],
-        (true, false) => vec![ScopeTable { schema: None, visible: "old", table: t, offset: 0 }],
+        (false, true) => vec![ScopeTable { schema: None, visible: "new", table: t, offset: 0, row: TableRow::Rows }],
+        (true, false) => vec![ScopeTable { schema: None, visible: "old", table: t, offset: 0, row: TableRow::Rows }],
         (false, false) => Vec::new(),
     };
     let _literals = zone::literals(mode);

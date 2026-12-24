@@ -132,6 +132,7 @@ pub fn push_key_collated(out: &mut Vec<u8>, v: &Value, coll: &Collation) {
         Value::SparseVec(v) => v.push_key(out),
         Value::Bit(b) => b.push_key(out),
         Value::Array(a) => a.push_key(out),
+        Value::Record(r) => r.push_key(out),
         // `json` i `jsonpath` nie mają równości – binder nie dopuści ich do kluczy; tu tylko bez paniki
         Value::Json(j) => {
             out.extend(j.as_str().bytes().filter(|&b| b != 0));
@@ -704,6 +705,12 @@ pub(crate) fn put_value(out: &mut Vec<u8>, v: &Value) {
             put_varint(out, b.len() as u64);
             out.extend(b);
         }
+        // `ddl::storable` nie wpuszcza wierszy do kolumn; gdyby jednak, zostaje tekst, a nie panika
+        Value::Record(_) => {
+            let text = v.to_string();
+            put_varint(out, text.len() as u64);
+            out.extend(text.as_bytes());
+        }
         v => put_varint(out, zigzag(integer(v))),
     }
 }
@@ -1141,6 +1148,7 @@ mod tests {
                 collation: Collation::default(),
                 enum_def: None,
                 comment: None,
+                shape: None,
             })
             .collect();
         Table::new(1, 1, "t".into(), columns, primary_key, "t_pkey".into(), vec![], vec![])

@@ -15,7 +15,7 @@ use super::enum_type::{self, EnumDef, EnumLabel};
 use super::exec::{Checks, ColumnInfo, Env, add_index_entry, bind_checks, bind_generated, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
 use super::plan::output_name;
 use super::routine::{self, Dependent, InUse};
-use super::expr::{Binder, Bound, ScopeTable, Session, eval};
+use super::expr::{Binder, Bound, ScopeTable, TableRow, Session, eval};
 use super::names::{self, Kind, Moves};
 use super::foreign::{key_of, unique_key_of, missing_parent, parent_exists};
 use super::trigger::{self, Event, Transitions};
@@ -724,6 +724,9 @@ fn storable(ty: DataType, pos: usize) -> Result<()> {
     if ty == DataType::RegConfig || ty.element() == Some(DataType::RegConfig) {
         return Err(sql_err_at("0A000", "type regconfig is supported only in expressions, not as a stored value", pos));
     }
+    if ty == DataType::Record || ty.element() == Some(DataType::Record) {
+        return Err(sql_err_at("42P16", format!("a column cannot have pseudo-type {}", ty.base_name()), pos));
+    }
     Ok(())
 }
 
@@ -886,6 +889,7 @@ fn new_column(w: &mut WriteView, env: Env, schema: &str, table: &str, col: &Colu
         collation_name,
         collation,
         enum_def,
+        shape: None,
         comment: None,
     })
 }
@@ -1032,7 +1036,7 @@ fn bound_index(w: &mut WriteView, t: &Table, ix: Index) -> Result<Index> {
 fn add_check(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Name>, reserved: &[&str], (expr, text): (Expr, String), literals: zone::Literals) -> Result<()> {
     let bound = {
         let lookup = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
-        let b = Binder { tables: &[ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, Some(&lookup)) };
+        let b = Binder { tables: &[ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0, row: TableRow::Stored }], ..Binder::plain(&[], env.now, Some(&lookup)) };
         let _literals = zone::literals(literals);
         b.boolean(&expr, "CHECK")?
     };
@@ -1920,7 +1924,7 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
     let this = Expr::Column { schema: None, table: None, name: Name { text: old.name.clone(), pos: 0 } };
     let value = {
         let lookup = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path());
-        let b = Binder { tables: &[ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0 }], ..Binder::plain(&[], env.now, Some(&lookup)) };
+        let b = Binder { tables: &[ScopeTable { schema: Some(&t.schema), visible: &t.name, table: t, offset: 0, row: TableRow::Stored }], ..Binder::plain(&[], env.now, Some(&lookup)) };
         b.assign(using.unwrap_or(&this), &old.name, ty).map_err(|e| match e {
             Error::Sql(s) if s.code == "42804" && using.is_none() => {
                 let mut e = sql_err("42804", format!("column \"{}\" cannot be cast automatically to type {}", old.name, enum_type::display_type_name(ty)));
@@ -2962,7 +2966,7 @@ fn expr_uses_collation(e: &Expr, schema: &str, name: &str) -> bool {
             (collation.name.text == name && collation.schema_str().is_none_or(|s| s == schema))
                 || expr_uses_collation(expr, schema, name)
         }
-        Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } => false,
+        Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } | Expr::WholeRow { .. } => false,
         Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().any(|x| expr_uses_collation(x, schema, name)),
         Expr::Not(x)
         | Expr::Neg(x, _)
@@ -2971,6 +2975,9 @@ fn expr_uses_collation(e: &Expr, schema: &str, name: &str) -> bool {
         | Expr::IsBool { expr: x, .. }
         | Expr::IsUnknown { expr: x, .. }
         | Expr::Named(_, x)
+        | Expr::Field { expr: x, .. }
+        | Expr::FieldAt { expr: x, .. }
+        | Expr::Expand(x)
         | Expr::Cast { expr: x, .. } => expr_uses_collation(x, schema, name),
         Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
             expr_uses_collation(left, schema, name) || expr_uses_collation(right, schema, name)
@@ -3022,7 +3029,7 @@ fn from_uses_collation(f: &From, schema: &str, name: &str) -> bool {
                 || from_uses_collation(right, schema, name)
                 || matches!(on, JoinOn::On(e) if expr_uses_collation(e, schema, name))
         }
-        From::Function(f) => f.args.iter().any(|e| expr_uses_collation(e, schema, name)),
+        From::Function(f) => f.all_args().any(|e| expr_uses_collation(e, schema, name)),
     }
 }
 
@@ -3259,6 +3266,9 @@ pub fn create_domain(
         return Err(sql_err_at("42710", format!("type \"{}\" already exists", name.name.text), name.name.pos));
     }
     let (base_type, _) = resolve_type_name(w, env, ty)?;
+    if base_type == DataType::Record || base_type.element() == Some(DataType::Record) {
+        return Err(sql_err_at("42804", format!("\"{}\" is not a valid base type for a domain", base_type.base_name()), name.name.pos));
+    }
     storable(base_type, name.name.pos)?;
     let root_type = base_type.unwrap_domain();
     let (collation_schema, collation_name, coll) = resolve_column_collation(w, env.search_path(), base_type, collation)?;
@@ -3617,7 +3627,7 @@ fn type_name_matches(ty: &TypeName, schema: &str, name: &str) -> bool {
 fn expr_uses_type(e: &Expr, schema: &str, name: &str) -> bool {
     match e {
         Expr::Cast { expr, to, .. } => type_name_matches(to, schema, name) || expr_uses_type(expr, schema, name),
-        Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } => false,
+        Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } | Expr::WholeRow { .. } => false,
         Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().any(|x| expr_uses_type(x, schema, name)),
         Expr::Not(x)
         | Expr::Neg(x, _)
@@ -3626,6 +3636,9 @@ fn expr_uses_type(e: &Expr, schema: &str, name: &str) -> bool {
         | Expr::IsBool { expr: x, .. }
         | Expr::IsUnknown { expr: x, .. }
         | Expr::Named(_, x)
+        | Expr::Field { expr: x, .. }
+        | Expr::FieldAt { expr: x, .. }
+        | Expr::Expand(x)
         | Expr::Collate { expr: x, .. } => expr_uses_type(x, schema, name),
         Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
             expr_uses_type(left, schema, name) || expr_uses_type(right, schema, name)
@@ -3677,7 +3690,7 @@ fn from_uses_type(f: &From, schema: &str, name: &str) -> bool {
                 || from_uses_type(right, schema, name)
                 || matches!(on, JoinOn::On(e) if expr_uses_type(e, schema, name))
         }
-        From::Function(f) => f.args.iter().any(|e| expr_uses_type(e, schema, name)),
+        From::Function(f) => f.all_args().any(|e| expr_uses_type(e, schema, name)),
     }
 }
 

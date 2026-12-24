@@ -8,7 +8,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [0.11.0] – unreleased
 
-**Upgrading from 0.10.0:** open the database with 0.11.0; no conversion is needed. Format 26 and older files remain readable, and creating or altering schema objects upgrades the file to format 27 (0.10.0 cannot open format 27, so make a backup first).
+**Upgrading from 0.10.0:** open the database with 0.11.0; no conversion is needed. Format 26 and older files remain readable, and creating or altering schema objects upgrades the file to format 27 (0.10.0 cannot open format 27, so make a backup first). In server mode, upgrade the server and the clients together (wire protocol is now 25).
 
 ### Added
 
@@ -34,6 +34,14 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **Tables:**
   - `CREATE TABLE copy (LIKE source INCLUDING ALL)`, with every `INCLUDING` / `EXCLUDING` option of PostgreSQL. The source can also be a view. Foreign keys and triggers are not copied, as in PostgreSQL.
   - `NULLS NOT DISTINCT` for `UNIQUE` constraints and unique indexes: at most one row may have `NULL` there. `information_schema.table_constraints` has the column `nulls_distinct`.
+- **Rows as values:**
+  - `SELECT t FROM t`, `ROW(1, 'a')` and `(a, b)` give a value of type `record`, written as in PostgreSQL: `(1,"a b",)`. Rows can be compared, sorted, grouped, aggregated, put in arrays and used in window functions. `(row).column` and `(row).*` read the columns back.
+  - `row_to_json(t)`, `to_jsonb(t)`, `json_agg(t)`, `jsonb_build_object('t', t)` and `array_to_json(...)` turn whole rows into JSON objects with the column names.
+  - Functions with several result columns also work in the select list: `SELECT jsonb_each(j)`, `SELECT (my_function(id)).*`.
+  - `ROWS FROM (f(...), g(...))` joins the results of functions side by side, also `WITH ORDINALITY`.
+  - `RETURNING old, new` returns whole rows, for example `row_to_json(new)`.
+  - PL/pgSQL: `RETURN (1, 'x')`, `RETURN NEXT row`, `r := ROW(...)`, `row_to_json(r)`, `NEW.* IS DISTINCT FROM OLD.*`, `INSERT INTO log VALUES (OLD.*)`, `to_jsonb(NEW)`, and a default value for a record variable.
+  - A row cannot be stored in a column or passed as a parameter. In JDBC it has type `record` (`Types.OTHER`) and is read as text.
 - **Smaller syntax:** `BETWEEN SYMMETRIC`, `TABLE name` as a short form of `SELECT * FROM name`, and integers written as `0x1F`, `0o17`, `0b101` or `1_000_000`.
 
 ### Changed
@@ -45,6 +53,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Fixed
 
+- A column name that occurs twice in a subquery or function result (`SELECT a FROM (SELECT 1 AS a, 2 AS a) x`) is now reported as ambiguous (`42702`), as in PostgreSQL. Before, the first column was used silently.
 - `MERGE` did not match equal values of different types, such as an `int` key and a `numeric` source column (`ON t.id = s.n`), and treated such rows as not matched. Present since 0.6.0.
 - `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` can now be cancelled, and stopped by `setQueryTimeout`, while they compare rows.
 

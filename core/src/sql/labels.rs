@@ -13,7 +13,7 @@ use super::catalog::{self, CatalogCollations, Part, Table, View};
 use super::domain;
 use super::enum_type::{self, EnumDef};
 use super::exec::Env;
-use super::expr::{Binder, Lookup, ScopeTable, Session};
+use super::expr::{Binder, Lookup, ScopeTable, TableRow, Session};
 use super::lexer::{Tok, tokenize};
 use super::parser::parse_expr;
 use super::routine::Param;
@@ -107,7 +107,7 @@ impl Rename<'_> {
                     catalog::bind_generated(&tried, i, true, Some(&session)).map(drop)
                 })?;
             }
-            let scope = [ScopeTable { schema: Some(&old.schema), visible: &old.name, table: old, offset: 0 }];
+            let scope = [ScopeTable { schema: Some(&old.schema), visible: &old.name, table: old, offset: 0, row: TableRow::Stored }];
             let b = Binder { tables: &scope, ..plain };
             for c in &mut t.checks {
                 changed |= self.expr((&mut c.expr, &mut c.text), &mut |e| b.boolean(e, "CHECK").map(drop))?;

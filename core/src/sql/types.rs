@@ -15,6 +15,7 @@ use super::bits::{self, BitString};
 use super::tsearch::{TsQuery, TsVector};
 use super::vector::{self as vecs, HalfVec, SparseVec, Vector};
 use super::numeric::Numeric;
+use super::record::Record;
 use crate::error::{Error, Result, sql_err};
 
 /// Typ kolumny.
@@ -76,6 +77,8 @@ pub enum DataType {
     Enum(u32),
     /// Domena użytkownika (`CREATE DOMAIN`), identyfikowana numerem z katalogu.
     Domain(u32),
+    /// Wiersz (`ROW(1, 'a')`, cały wiersz tabeli). Tylko w wyrażeniach, nie może być typem kolumny.
+    Record,
     /// Tablica (`integer[]`, `varchar(10)[]`): typ elementów z parametrami. Liczba wymiarów nie należy do typu
     /// (jak w PostgreSQL `int[]` = `int[][]`). Tworzy go [`DataType::array_of`].
     Array(ArrayType),
@@ -115,6 +118,7 @@ enum ScalarType {
     VarBit(Option<u32>),
     Enum(u32),
     Domain(u32),
+    Record,
 }
 
 /// Typ tablicy: typ elementów z parametrami (np. `varchar(10)`).
@@ -155,6 +159,7 @@ impl ArrayType {
             ScalarType::VarBit(n) => DataType::VarBit(n),
             ScalarType::Enum(id) => DataType::Enum(id),
             ScalarType::Domain(id) => DataType::Domain(id),
+            ScalarType::Record => DataType::Record,
         }
     }
 
@@ -190,6 +195,7 @@ impl ArrayType {
             ScalarType::VarBit(_) => "bit varying[]",
             ScalarType::Enum(_) => "enum[]",
             ScalarType::Domain(_) => "domain[]",
+            ScalarType::Record => "record[]",
         }
     }
 
@@ -225,6 +231,7 @@ impl ArrayType {
             ScalarType::VarBit(_) => "_varbit",
             ScalarType::Enum(_) => "_enum",
             ScalarType::Domain(_) => "_domain",
+            ScalarType::Record => "_record",
         }
     }
 }
@@ -291,6 +298,7 @@ impl DataType {
             DataType::VarBit(n) => ScalarType::VarBit(n),
             DataType::Enum(id) => ScalarType::Enum(id),
             DataType::Domain(id) => ScalarType::Domain(id),
+            DataType::Record => ScalarType::Record,
         };
         DataType::Array(ArrayType(s))
     }
@@ -390,6 +398,7 @@ impl DataType {
             DataType::VarBit(_) => "bit varying",
             DataType::Enum(_) => "enum",
             DataType::Domain(_) => "domain",
+            DataType::Record => "record",
             DataType::Array(a) => a.base_name(),
         }
     }
@@ -435,6 +444,7 @@ impl DataType {
             DataType::VarBit(_) => "varbit",
             DataType::Enum(_) => "enum",
             DataType::Domain(_) => "domain",
+            DataType::Record => "record",
             // `'{1}'::int[]` ma w PostgreSQL kolumnę `int4` (nazwa z typu w rzutowaniu)
             DataType::Array(a) => a.element().internal_name(),
         }
@@ -582,6 +592,8 @@ pub enum Value {
     Bit(BitString),
     /// Wartość typu wyliczeniowego użytkownika (`ENUM`); etykieta i kolejność są współdzielone z katalogiem.
     Enum(Arc<EnumLabel>),
+    /// Wiersz (`ROW(1, 'a')`). W `Box` jak tablica.
+    Record(Box<Record>),
     /// Tablica (`integer[]` itd.). W `Box`, żeby nie powiększać `Value`.
     Array(Box<Array>),
 }
@@ -662,6 +674,7 @@ impl fmt::Display for Value {
             Value::Bit(b) => write!(f, "{b}"),
             Value::Enum(e) => f.write_str(&e.label),
             Value::Array(a) => write!(f, "{a}"),
+            Value::Record(r) => write!(f, "{r}"),
         }
     }
 }
@@ -746,8 +759,12 @@ impl Value {
             Value::Date(d) => datetime::check_date(d.into()).map(drop),
             Value::Time(t) if !(0..=DAY).contains(&t) => Err(sql_err("22008", "time out of range")),
             Value::Timestamp(t) | Value::Timestamptz(t) => datetime::check_timestamp(t).map(drop),
+            Value::Record(_) => Err(sql_err("0A000", "a row value cannot be used as a parameter")),
             Value::Array(ref a) => {
                 let elem = a.element_type();
+                if elem == DataType::Record {
+                    return Err(sql_err("0A000", "a row value cannot be used as a parameter"));
+                }
                 if elem == DataType::RegConfig {
                     return Err(sql_err("0A000", "type regconfig is supported only in expressions, not as a stored value"));
                 }
@@ -805,6 +822,7 @@ impl Value {
             Value::Bit(_) => DataType::Bit(None),
             Value::Enum(e) => DataType::Enum(e.type_id),
             Value::Array(a) => a.element_type().array_of(),
+            Value::Record(_) => DataType::Record,
         })
     }
 }
@@ -857,6 +875,7 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
         (Value::Bit(a), Value::Bit(b)) => a.compare(b),
         (Value::Enum(a), Value::Enum(b)) => a.sort_order.total_cmp(&b.sort_order),
         (Value::Array(a), Value::Array(b)) => array::compare_arrays(a, b),
+        (Value::Record(a), Value::Record(b)) => a.compare(b),
         (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_), _) => {
             let (a, b) = zone::aligned(a, b);
             a.cmp(&b)
@@ -980,6 +999,7 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         DataType::Bit(_) | DataType::VarBit(_) => fit_bits(BitString::parse(s)?, t, false).map(Value::Bit),
         DataType::Enum(id) => enum_type::parse_enum(id, s),
         DataType::Domain(id) => Err(sql_err("42704", format!("type with id {id} does not exist"))),
+        DataType::Record => Err(sql_err("0A000", "input of anonymous composite types is not implemented")),
         DataType::Array(a) => array::parse(s, a.element()).map(Value::from),
     }
 }

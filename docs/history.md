@@ -1483,3 +1483,19 @@ Format pliku 27 (zgoda właściciela), protokół 24 bez zmian.
 - **Drobna składnia:** `BETWEEN SYMMETRIC` (bez indeksu), `TABLE nazwa`, liczby `0x1F`, `0o17`, `0b101`, `1_000`.
 - **Znalezione testami:** nieskończona rekurencja przy zamianie na `numeric` tekstu z literą `x`, `o` albo `b` (`Numeric::from_str`), poprawiona, zanim trafiła do repozytorium.
 - Testy: `tests/data_changes.rs` (model dla `NULLS NOT DISTINCT`, `old`/`new` wobec stanu tabeli, pliki w formacie 26 i 27), nowe rodzaje instrukcji w `differential.rs`, `schema_changes.rs` i teście przerwań; sondy zgodności `changes.sql`.
+
+## 23e: wiersz jako wartość (24 grudnia 2026)
+
+Format pliku bez zmian (wiersza nie można zapisać w kolumnie), protokół 25 (kolumna i element tablicy `record` = 29; wartość idzie jako tekst).
+
+- **`Value::Record` i typ `record` (`sql/record.rs`).** Jeden typ dla wszystkich wierszy, a nazwy i typy pól (`Shape`) idą osobno, w tym samym miejscu co sortowanie tekstu (`Derivation::Fields`). Dzięki temu `Value`, `Bound` i zwykłe zapytania nie urosły, a kształt przechodzi przez podzapytania, WITH, agregaty i tablice:
+  `(array_agg(t))[1].name` działa.
+- **`(ROW(...)).pole` i `(t).pole`** są przy wiązaniu zamieniane na samo pole, więc działają na nich indeksy, a zapytanie czyta z tabeli tylko potrzebne kolumny.
+- **Dwa rodzaje porównań**, jak w PostgreSQL: dwie krotki zapisane wprost porównuje się kolumnami (NULL daje NULL), a wiersze jako wartości w całości (NULL równy NULL).
+- **Wiersz, którego nie ma:** tabela po stronie uzupełnianej NULL-ami daje NULL, a nie wiersz z samych NULL-i (`count(t)`, `t IS NULL`).
+- **Funkcje z kilkoma kolumnami** w liście SELECT dają wiersz; `ROWS FROM` to kilka funkcji w jednym skanie, krótsza jest uzupełniana NULL-ami.
+- **PL/pgSQL**: zmienna wierszowa jest wartością w każdym wyrażeniu, `RETURN`, `RETURN NEXT` i `:=` przyjmują wyrażenie dające wiersz, wyzwalacz może zwrócić `ROW(...)`.
+- **Widoki** zapisują zależność od wszystkich kolumn wiersza. `RENAME COLUMN` nie umie poprawić `(q.r).nazwa`, więc odmawia (0A000), zamiast zepsuć widok.
+- **Limit 24 poziomów** zagnieżdżenia: każdy poziom podwaja cudzysłowy w tekście, więc przy 100 poziomach samo wypisanie wartości zabrałoby całą pamięć. Znalezione przy pisaniu testu stosu.
+- **Stary błąd znaleziony testem:** dwie kolumny o tej samej nazwie w podzapytaniu nie były zgłaszane jako niejednoznaczne, brana była pierwsza.
+- Testy: `tests/records.rs`, Java `RecordTest`, nowe rodzaje zapytań w `differential.rs`, widoki i wyzwalacze z całym wierszem w `schema_changes.rs`, najgłębszy wiersz w teście stosu; sondy zgodności `records.sql`.

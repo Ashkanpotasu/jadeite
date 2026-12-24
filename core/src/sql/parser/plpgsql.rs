@@ -480,11 +480,7 @@ impl Pl<'_> {
             return Err(self.p.unsupported("COLLATE in a variable declaration"));
         }
         let not_null = self.p.eat_kws(&["not", "null"]);
-        let is_record = kind.is_record();
         let default = if self.p.eat_kw("default") || self.assignment() {
-            if is_record {
-                return Err(self.p.unsupported("a default value of a record variable"));
-            }
             Some(self.expr(&[";"])?)
         } else {
             None
@@ -728,7 +724,8 @@ impl Pl<'_> {
                     Some(from) if self.vars[from.var].kind.is_record() => Ok(Stmt::CopyRecord(place.var, Some(from.var))),
                     _ => Err(sql_err_at("42804", "cannot assign non-composite value to a record variable", pos)),
                 },
-                _ => Err(sql_err_at("0A000", "assigning an expression to a record variable is not supported yet; use SELECT ... INTO", pos)),
+                Some(e) if is_constant(e) => Err(sql_err_at("42804", "cannot assign non-composite value to a record variable", pos)),
+                _ => Ok(Stmt::Assign(place, value)),
             };
         }
         Ok(Stmt::Assign(place, value))
@@ -972,12 +969,8 @@ impl Pl<'_> {
                     Some(p) if p.field.is_none() && self.vars[p.var].kind.may_be_record() => Ok(Stmt::ReturnRecord(Some(p.var))),
                     _ => Err(sql_err_at("42804", "RETURN in a trigger function must return a record variable or NULL", pos)),
                 },
-                Some(Expr::Row(..) | Expr::Scalar(..)) | None => Err(sql_err_at(
-                    "0A000",
-                    "returning an expression from a trigger function is not supported yet; assign to NEW or a record variable",
-                    pos,
-                )),
-                _ => Err(sql_err_at("42804", "RETURN in a trigger function must return a record variable or NULL", pos)),
+                Some(e) if is_constant(e) => Err(sql_err_at("42804", "RETURN in a trigger function must return a record variable or NULL", pos)),
+                _ => Ok(Stmt::Return(Some(e))),
             };
         }
         if self.return_type == ReturnType::Procedure {
@@ -1000,7 +993,13 @@ impl Pl<'_> {
         if self.return_type == ReturnType::Record {
             let pos = self.p.pos();
             let e = self.expr(&[";"])?;
-            return Ok(Stmt::ReturnRecord(if e.expression() == Some(&Expr::Null) { None } else { Some(self.whole_row(&e, pos)?) }));
+            if e.expression() == Some(&Expr::Null) {
+                return Ok(Stmt::ReturnRecord(None));
+            }
+            return Ok(match self.whole_row(&e, pos)? {
+                Some(var) => Stmt::ReturnRecord(Some(var)),
+                None => Stmt::Return(Some(e)),
+            });
         }
         match (self.void, self.p.is_op(";")) {
             (true, true) => Ok(Stmt::Return(None)),
@@ -1009,17 +1008,20 @@ impl Pl<'_> {
         }
     }
 
-    /// Zmienna z całym wierszem, jedyna postać wiersza, którą umiemy zwrócić.
-    fn whole_row(&self, e: &Snippet, pos: usize) -> Result<usize> {
+    /// Zmienna z całym wierszem; `None` = wyrażenie, które trzeba policzyć.
+    fn whole_row(&self, e: &Snippet, pos: usize) -> Result<Option<usize>> {
         if let Some(Expr::Column { schema: None, table, name }) = e.expression()
             && let Some(p) = self.find(table.as_ref().map(|t| t.text.as_str()), &name.text)
         {
             return match p.field.is_none() && self.vars[p.var].kind.may_be_record() {
-                true => Ok(p.var),
+                true => Ok(Some(p.var)),
                 false => Err(sql_err_at("42804", "cannot return non-composite value from function returning composite type", pos)),
             };
         }
-        Err(sql_err_at("0A000", "returning a row built by an expression is not supported yet; assign it to a record variable", pos))
+        if e.expression().is_some_and(is_constant) {
+            return Err(sql_err_at("42804", "cannot return non-composite value from function returning composite type", pos));
+        }
+        Ok(None)
     }
 
     /// `RETURN NEXT` i `RETURN QUERY`: dopisują wiersze do wyniku, a funkcja działa dalej.
@@ -1051,7 +1053,10 @@ impl Pl<'_> {
         let e = self.expr(&[";"])?;
         Ok(Stmt::ReturnNext(match self.return_type {
             ReturnType::Record if e.expression() == Some(&Expr::Null) => NextRow::Record(None),
-            ReturnType::Record => NextRow::Record(Some(self.whole_row(&e, pos)?)),
+            ReturnType::Record => match self.whole_row(&e, pos)? {
+                Some(var) => NextRow::Record(Some(var)),
+                None => NextRow::Row(e),
+            },
             _ => NextRow::Value(e),
         }))
     }
@@ -1567,4 +1572,9 @@ impl Pl<'_> {
         self.has_writes = true;
         Ok(Stmt::Do(body))
     }
+}
+
+/// Stała, czyli na pewno nie wiersz.
+fn is_constant(e: &Expr) -> bool {
+    matches!(e, Expr::String(_) | Expr::Number(_) | Expr::Boolean(_))
 }

@@ -219,7 +219,7 @@ fn collect_calls_expr(e: &Expr, calls: &mut Vec<String>, tables: &mut Vec<String
         }
     }
     match e {
-        Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } => {}
+        Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } | Expr::WholeRow { .. } => {}
         Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().for_each(|x| collect_calls_expr(x, calls, tables)),
         Expr::Not(x)
         | Expr::Neg(x, _)
@@ -229,6 +229,9 @@ fn collect_calls_expr(e: &Expr, calls: &mut Vec<String>, tables: &mut Vec<String
         | Expr::IsUnknown { expr: x, .. }
         | Expr::Cast { expr: x, .. }
         | Expr::Collate { expr: x, .. }
+        | Expr::Field { expr: x, .. }
+        | Expr::FieldAt { expr: x, .. }
+        | Expr::Expand(x)
         | Expr::Named(_, x) => collect_calls_expr(x, calls, tables),
         Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
             collect_calls_expr(left, calls, tables);
@@ -328,7 +331,7 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
     }
     fn walk_expr(e: &Expr, calls: &mut Vec<String>, tables: &mut Vec<String>) {
         match e {
-            Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } => {}
+            Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } | Expr::WholeRow { .. } => {}
             Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().for_each(|x| walk_expr(x, calls, tables)),
             Expr::Not(x)
             | Expr::Neg(x, _)
@@ -338,6 +341,9 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
             | Expr::IsUnknown { expr: x, .. }
             | Expr::Cast { expr: x, .. }
             | Expr::Collate { expr: x, .. }
+            | Expr::Field { expr: x, .. }
+            | Expr::FieldAt { expr: x, .. }
+            | Expr::Expand(x)
             | Expr::Named(_, x) => walk_expr(x, calls, tables),
             Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
                 walk_expr(left, calls, tables);
@@ -433,8 +439,8 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
                 }
             }
             From::Function(func) => {
-                push_unique(calls, &func.name.name.text);
-                func.args.iter().for_each(|x| walk_expr(x, calls, tables));
+                std::iter::once(&**func).chain(&func.others).for_each(|f| push_unique(calls, &f.name.name.text));
+                func.all_args().for_each(|x| walk_expr(x, calls, tables));
             }
         }
     }
@@ -768,6 +774,11 @@ fn bx(e: Expr) -> Box<Expr> {
     Box::new(e)
 }
 
+/// O ile poziomów porównanie `<` albo BETWEEN z tą krotką zagnieżdża warunki: po dwa na kolumnę (`rowcmp::compare`).
+fn nested_by(e: &Expr) -> usize {
+    if let Expr::Row(items, _) = e { 2 * items.len() } else { 0 }
+}
+
 /// Wywołanie funkcji wbudowanej, w które parser zamienia operator albo składnię specjalną.
 fn function(name: &str, args: Vec<Expr>, pos: usize) -> Expr {
     Expr::Call { schema: None, name: name.into(), args, star: false, distinct: false, variadic: false, agg: None, pos }
@@ -1027,6 +1038,7 @@ impl<'a> Parser<'a> {
             "json" => DataType::Json,
             "jsonb" => DataType::Jsonb,
             "jsonpath" => DataType::Jsonpath,
+            "record" => DataType::Record,
             "tsvector" => DataType::TsVector,
             "tsquery" => DataType::TsQuery,
             "regconfig" => DataType::RegConfig,
@@ -3749,13 +3761,18 @@ impl<'a> Parser<'a> {
                 Ok(row)
             })?
         };
+        // `VALUES (NEW.*)`: ile to kolumn, wiadomo dopiero po znalezieniu tabeli albo zmiennej
+        let expands = rows.iter().flatten().flatten().any(|e| matches!(e, Expr::Expand(_)));
+        if expands && (rows.len() > 1 || rows[0].iter().any(Option::is_none)) {
+            return Err(sql_err("0A000", "row expansion via \"*\" is supported only in a single VALUES row without DEFAULT"));
+        }
         if rows.iter().any(|r| r.len() != rows[0].len()) {
             return Err(sql_err("42601", "VALUES lists must all be the same length"));
         }
         self.reject(&["union", "intersect", "except", "order", "limit", "offset", "fetch"])?;
         // jak w PostgreSQL: jeden wiersz VALUES z funkcją zwracającą wiersze działa jak `INSERT ... SELECT`
         let mut select = None;
-        if self.srfs > srfs && rows.len() == 1 && rows[0].iter().all(Option::is_some) {
+        if (self.srfs > srfs || expands) && rows.len() == 1 && rows[0].iter().all(Option::is_some) {
             let items = rows.remove(0).into_iter().flatten().map(|expr| SelectItem::Expr { expr, alias: None, end: 0 }).collect();
             select = Some(Box::new(Select { items, ..Select::default() }));
         }
@@ -4494,7 +4511,8 @@ impl<'a> Parser<'a> {
         }
         self.reject(&["lateral", "only"])?;
         if self.is_kw("rows") && self.is_kw_at(1, "from") && matches!(self.peek_at(2), Tok::Op("(")) {
-            return Err(self.unsupported("ROWS FROM"));
+            self.i += 2;
+            return self.function_item(None);
         }
         if self.eat_op("(") {
             if !self.inner_query() {
@@ -4516,7 +4534,7 @@ impl<'a> Parser<'a> {
         }
         let table = self.table_ref()?;
         if self.is_op("(") && table.alias.is_none() && !table.system() {
-            return self.function_item(table.name);
+            return self.function_item(Some(table.name));
         }
         if self.is_op("(") {
             return Err(self.unsupported("column aliases for a table"));
@@ -4528,7 +4546,8 @@ impl<'a> Parser<'a> {
     }
 
     /// Funkcja w FROM (nazwa przeczytana, nawias jeszcze nie).
-    fn function_item(&mut self, name: ObjectName) -> Result<(From, usize)> {
+    /// Funkcja z argumentami w FROM (`name` już przeczytane) i jej wysokość.
+    fn function_call(&mut self, name: ObjectName) -> Result<(FuncRef, usize)> {
         self.expect_op("(")?;
         let mut height = 0;
         let (mut names, mut variadic) = (Vec::new(), false);
@@ -4550,14 +4569,39 @@ impl<'a> Parser<'a> {
             args = named::arrange(name.schema_str(), &name.name, args, names)?;
         }
         self.expect_op(")")?;
-        let ordinality = self.eat_kws(&["with", "ordinality"]);
+        Ok((FuncRef { name, args, variadic, ordinality: false, alias: None, columns: Vec::new(), others: Vec::new() }, height))
+    }
+
+    /// `f(...) [WITH ORDINALITY] [AS] alias [(kolumny)]` albo `ROWS FROM (f(...), g(...)) ...` (`first` = już przeczytana funkcja).
+    fn function_item(&mut self, first: Option<ObjectName>) -> Result<(From, usize)> {
+        let (mut f, height) = match first {
+            Some(name) => self.function_call(name)?,
+            None => {
+                self.expect_op("(")?;
+                let mut height = 0;
+                let mut list = self.comma_list(|p| {
+                    let name = p.object_name()?;
+                    let (f, h) = p.function_call(name)?;
+                    height = height.max(h);
+                    if p.is_kw("as") {
+                        return Err(p.unsupported("a column definition list"));
+                    }
+                    Ok(f)
+                })?;
+                self.expect_op(")")?;
+                let mut first = list.remove(0);
+                first.others = list;
+                (first, height)
+            }
+        };
+        f.ordinality = self.eat_kws(&["with", "ordinality"]);
         let pos = self.pos();
         let alias = match self.eat_kw("as") {
             true => Some(self.name()?),
             false => self.alias(&[])?.map(|text| Name { text, pos }),
         };
-        let columns = if alias.is_some() && self.is_op("(") { self.names()? } else { Vec::new() };
-        let f = FuncRef { name, args, variadic, ordinality, alias, columns };
+        f.columns = if alias.is_some() && self.is_op("(") { self.names()? } else { Vec::new() };
+        f.alias = alias;
         Ok((From::Function(Box::new(f)), self.check_height(height + 1)?))
     }
 
@@ -4661,7 +4705,13 @@ impl<'a> Parser<'a> {
         if self.eat_op("*") {
             return Ok(SelectItem::All { schema: None, table: None, pos });
         }
-        if matches!(self.peek_at(1), Tok::Op(".")) && matches!(self.peek_at(2), Tok::Op("*")) {
+        // `t.* IS NULL`, `t.* = u.*`: cały wiersz jako wartość, więc zwykłe wyrażenie
+        let compared = |at: usize| match self.peek_at(at) {
+            Tok::Op(o) => !matches!(*o, "," | ")" | ";"),
+            Tok::Word(w) => matches!(w.as_str(), "is" | "in"),
+            _ => false,
+        };
+        if matches!(self.peek_at(1), Tok::Op(".")) && matches!(self.peek_at(2), Tok::Op("*")) && !compared(3) {
             let table = Some(self.name()?);
             self.i += 2;
             return Ok(SelectItem::All { schema: None, table, pos });
@@ -4669,6 +4719,7 @@ impl<'a> Parser<'a> {
         if matches!(self.peek_at(1), Tok::Op("."))
             && matches!(self.peek_at(3), Tok::Op("."))
             && matches!(self.peek_at(4), Tok::Op("*"))
+            && !compared(5)
         {
             let schema = Some(self.name()?);
             self.advance();
@@ -4678,7 +4729,11 @@ impl<'a> Parser<'a> {
         }
         let expr = self.expr()?;
         let end = self.toks[self.i - 1].end;
+        let pos = self.pos();
         let alias = self.alias(NOT_BARE_ALIAS)?;
+        if alias.is_some() && matches!(expr, Expr::Expand(_)) {
+            return Err(sql_err_at("42601", "row expansion via \"*\" cannot have an alias", pos));
+        }
         Ok(SelectItem::Expr { expr, alias, end })
     }
 
@@ -4891,6 +4946,13 @@ impl<'a> Parser<'a> {
                 e = (Expr::Cast { expr: bx(e.0), to, pos }, self.check_height(e.1 + 1)?);
             } else if self.is_op("[") && subscriptable {
                 e = self.subscripts(e, pos)?;
+            } else if self.is_op(".") && (paren || matches!(e.0, Expr::Param(_) | Expr::Subscript { .. } | Expr::Field { .. })) {
+                self.advance();
+                let height = self.check_height(e.1 + 1)?;
+                if self.eat_op("*") {
+                    return Ok((Expr::Expand(bx(e.0)), height));
+                }
+                e = (Expr::Field { expr: bx(e.0), name: self.name()? }, height);
             } else {
                 return Ok(e);
             }
@@ -5008,6 +5070,8 @@ impl<'a> Parser<'a> {
                     return Ok((Expr::Quantified { expr: bx(left), op, all, select, pos }, lh.max(h) + 1));
                 }
                 let (right, rh) = self.expr_bp(power)?;
+                let ordered = matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+                let rh = if ordered { self.check_height(rh + nested_by(&right))? } else { rh };
                 Ok((Expr::Binary { op, left: bx(left), right: bx(right), pos }, lh.max(rh) + 1))
             }
         }
@@ -5077,6 +5141,7 @@ impl<'a> Parser<'a> {
             let (low, h1) = self.expr_bp(bp::RANGE)?;
             self.expect_kw("and")?;
             let (high, h2) = self.expr_bp(bp::RANGE)?;
+            let h2 = self.check_height(h2 + nested_by(&expr))?;
             return Ok((Expr::Between { expr, low: bx(low), high: bx(high), not, symmetric, pos }, lh.max(h1).max(h2) + 1));
         }
         if self.eat_kw("in") {
@@ -5115,9 +5180,7 @@ impl<'a> Parser<'a> {
             Ok(e)
         })?);
         self.expect_op(")")?;
-        // porównanie `<` krotek zagnieżdża warunki: po dwa poziomy na kolumnę (`rowcmp::compare`)
-        let nested = 2 * items.len();
-        Ok((Expr::Row(items, pos), self.check_height(height + nested)?))
+        Ok((Expr::Row(items, pos), self.check_height(height + 1)?))
     }
 
     fn primary(&mut self) -> Result<Tall> {
@@ -5243,6 +5306,9 @@ impl<'a> Parser<'a> {
         if !self.eat_op(".") {
             return Ok((Expr::Column { schema: None, table: None, name: first }, 1));
         }
+        if self.eat_op("*") {
+            return Ok((Expr::Expand(bx(Expr::WholeRow { schema: None, table: first })), 1));
+        }
         let second = self.name()?;
         if matches!(self.peek(), Tok::String(_)) {
             self.i = start;
@@ -5259,6 +5325,9 @@ impl<'a> Parser<'a> {
             return self.call(Some(first), second);
         }
         if self.eat_op(".") {
+            if self.eat_op("*") {
+                return Ok((Expr::Expand(bx(Expr::WholeRow { schema: Some(first), table: second })), 1));
+            }
             let third = self.name()?;
             return Ok((Expr::Column { schema: Some(first), table: Some(second), name: third }, 1));
         }

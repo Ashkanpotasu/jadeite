@@ -13,6 +13,7 @@ use super::interval::{self, Interval, IntervalFields};
 use super::expr::{Binder, Bound, Subqueries, Ty, Typed, coerce, eval, output};
 use super::json::{self, Json, Jsonb, Kind, PNode, Spanned};
 use super::numeric::Numeric;
+use super::record::Shape;
 use super::routine::{self, Function, UserCall};
 use super::types::{DataType, Value};
 use super::zone::{self, Zone};
@@ -64,6 +65,17 @@ pub enum Func {
     Scalar,
     /// Funkcja użytkownika, która zwraca wiersze; `args[0]` to jej wywołanie ([`Bound::User`]).
     User,
+    /// `ROWS FROM (f(...), g(...))`: funkcje z [`FuncScan::parts`], wiersz obok wiersza.
+    Several,
+}
+
+/// Jedna z funkcji `ROWS FROM`: bierze kolejne `args` argumentów, a daje `width` kolumn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    func: Func,
+    name: String,
+    args: usize,
+    width: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,9 +87,23 @@ pub struct FuncScan {
     pub ordinality: bool,
     /// Argumenty czytają kolumny lewej strony JOIN-a (numerowane od początku jej wiersza).
     pub lateral: bool,
+    pub parts: Vec<Part>,
+    /// Poza FROM funkcja z kilkoma kolumnami daje jedną wartość: wiersz o tych polach.
+    pub shape: Option<Arc<Shape>>,
 }
 
 impl FuncScan {
+    fn new(func: Func, name: &str, args: Vec<Bound>, ordinality: bool) -> FuncScan {
+        FuncScan { func, name: name.into(), args, ordinality, lateral: false, parts: Vec::new(), shape: None }
+    }
+
+    /// Czy nazwa funkcji w FROM znaczy samą wartość, a nie wiersz? Tak jest, gdy wynikiem jest jedna wartość (także `value`
+    /// z `jsonb_array_elements`). `columns` = liczba kolumn wyniku.
+    pub fn is_value(&self, columns: usize) -> bool {
+        let row = matches!(self.args.as_slice(), [Bound::User(c)] if c.func.return_type == ReturnType::Record);
+        columns == 1 && !self.ordinality && !row
+    }
+
     /// Czy wynik ma jedną kolumnę nazwaną jak funkcja (alias zmienia wtedy też nazwę kolumny).
     pub fn is_scalar(&self) -> bool {
         if let (Func::Scalar | Func::User, [Bound::User(c)]) = (self.func, self.args.as_slice()) {
@@ -91,6 +117,24 @@ impl FuncScan {
 
 /// Opis funkcji z FROM: plan i kolumny wyniku (bez aliasów).
 pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Derivation>)> {
+    if f.others.is_empty() {
+        return bind_one(b, f);
+    }
+    let mut scan = FuncScan::new(Func::Several, "ROWS FROM", Vec::new(), f.ordinality);
+    let (mut columns, mut derivs) = (Vec::new(), Vec::new());
+    for one in std::iter::once(f).chain(&f.others) {
+        let (s, c, mut d) = bind_one(b, one)?;
+        // brak listy = domyślne sortowania
+        c.iter().skip(d.len()).map(|c| c.data_type).collect::<Vec<_>>().into_iter().for_each(|t| d.push(Derivation::None.fit(t)));
+        scan.parts.push(Part { func: s.func, name: s.name, args: s.args.len(), width: c.len() });
+        scan.args.extend(s.args);
+        columns.extend(c);
+        derivs.extend(d);
+    }
+    Ok((scan, columns, derivs))
+}
+
+fn bind_one(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Derivation>)> {
     if f.name.schema_str().is_some_and(|s| s != "pg_catalog") || !is_srf(&f.name.name.text) {
         return scalar(b, f);
     }
@@ -156,7 +200,7 @@ pub fn bind_with(name: &str, bound: Vec<Typed>, ordinality: bool) -> Result<(Fun
             (func, vec![e], columns)
         }
     };
-    let scan = FuncScan { func, name: name.into(), args, ordinality, lateral: false };
+    let scan = FuncScan::new(func, name, args, ordinality);
     Ok((scan, columns, derivs))
 }
 
@@ -183,7 +227,7 @@ fn scalar(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Der
         pos: f.name.pos(),
     };
     let (e, ty, d) = b.output_with_derivation(&call)?;
-    let scan = FuncScan { func: Func::Scalar, name: name.into(), args: vec![e], ordinality: f.ordinality, lateral: false };
+    let scan = FuncScan::new(Func::Scalar, name, vec![e], f.ordinality);
     Ok((scan, vec![column(name, ty)], vec![d]))
 }
 
@@ -203,7 +247,7 @@ fn user(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Deriv
 pub fn user_scan(func: Arc<Function>, args: Vec<Bound>, ordinality: bool) -> FuncScan {
     let kind = if func.returns_rows() { Func::User } else { Func::Scalar };
     let name = func.name().to_string();
-    FuncScan { func: kind, name, args: vec![Bound::User(Box::new(UserCall { func, args }))], ordinality, lateral: false }
+    FuncScan::new(kind, &name, vec![Bound::User(Box::new(UserCall { func, args }))], ordinality)
 }
 
 fn column(name: &str, data_type: DataType) -> ColumnInfo {
@@ -347,6 +391,8 @@ enum Rows {
     Json { text: Json, items: Vec<(Option<String>, Spanned)>, i: usize },
     Unnest { arrays: Vec<Vec<Value>>, i: usize, len: usize },
     Buffered { rows: Vec<Vec<Value>>, i: usize },
+    /// Funkcje `ROWS FROM`: opis, wiersze (`None` = skończone) i liczba kolumn.
+    Several(Vec<(FuncScan, Option<Scan>, usize)>),
     One(Option<Value>),
 }
 
@@ -359,6 +405,9 @@ impl Scan {
     pub fn start(f: &FuncScan, row: &[Value], cx: Subqueries) -> Result<Scan> {
         if let (Func::User, [Bound::User(c)]) = (f.func, f.args.as_slice()) {
             return Ok(Scan { rows: Rows::Buffered { rows: routine::eval_rows(c, row, cx)?, i: 0 }, n: 0 });
+        }
+        if f.func == Func::Several {
+            return Scan::several(f, row, cx);
         }
         let mut args = Vec::with_capacity(f.args.len());
         for a in &f.args {
@@ -378,7 +427,7 @@ impl Scan {
                 Rows::Unnest { arrays, i: 0, len }
             }
             // jeden wiersz, także z NULL-em (jak w PostgreSQL)
-            Func::Scalar | Func::User => Rows::One(args.pop()),
+            Func::Scalar | Func::User | Func::Several => Rows::One(args.pop()),
             _ if args.iter().any(Value::is_null) => Rows::Done,
             Func::RegexpMatches | Func::RegexpSplitTable => {
                 let source = args[0].as_str().unwrap_or_default();
@@ -503,6 +552,18 @@ impl Scan {
         Ok(Scan { rows, n: 0 })
     }
 
+    #[inline(never)]
+    fn several(f: &FuncScan, row: &[Value], cx: Subqueries) -> Result<Scan> {
+        let mut args = f.args.iter();
+        let mut out = Vec::with_capacity(f.parts.len());
+        for p in &f.parts {
+            let one = FuncScan::new(p.func, &p.name, args.by_ref().take(p.args).cloned().collect(), false);
+            let scan = Scan::start(&one, row, cx)?;
+            out.push((one, Some(scan), p.width));
+        }
+        Ok(Scan { rows: Rows::Several(out), n: 0 })
+    }
+
     /// Następny wiersz (z numerem, gdy WITH ORDINALITY).
     pub fn next(&mut self, f: &FuncScan) -> Result<Option<Vec<Value>>> {
         let Some(mut row) = self.rows.next(f.func)? else { return Ok(None) };
@@ -595,6 +656,31 @@ impl Rows {
                 let Some(row) = rows.get(*i) else { return Ok(None) };
                 *i += 1;
                 row.clone()
+            }
+            Rows::Several(list) => {
+                let mut row = Vec::new();
+                let mut any = false;
+                for (f, scan, width) in list {
+                    let part = match scan {
+                        Some(s) => s.next(f)?,
+                        None => None,
+                    };
+                    match part {
+                        Some(v) => {
+                            any = true;
+                            row.extend(v);
+                        }
+                        // krótsza funkcja jest dopełniana NULL-ami
+                        None => {
+                            *scan = None;
+                            row.extend(std::iter::repeat_n(Value::Null, *width));
+                        }
+                    }
+                }
+                if !any {
+                    return Ok(None);
+                }
+                row
             }
         };
         Ok(Some(row))

@@ -15,7 +15,8 @@ use icu_locale_core::Locale;
 use super::ast::Name;
 use super::codec::Reader;
 use super::expr::Ty;
-use super::types::{Value, compare};
+use super::record::Shape;
+use super::types::{DataType, Value, compare};
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::interrupt;
 
@@ -151,6 +152,8 @@ pub enum Derivation {
     Conflict,
     /// Jawnie podane `... COLLATE "..."`.
     Explicit(Arc<NamedCollation>),
+    /// Pola wiersza (typ `record` albo tablica wierszy). Wędrują z wyrażeniem tą samą drogą co sortowanie.
+    Fields(Arc<Shape>),
 }
 
 // wchodzi w wynik każdego poziomu rekurencyjnego wiązania wyrażeń, więc musi być małe (stos wątku Javy)
@@ -159,8 +162,8 @@ const _: () = assert!(std::mem::size_of::<Derivation>() == 16);
 impl Derivation {
     pub fn for_ty(ty: Ty) -> Self {
         match ty {
-            Ty::Is(t) if t.is_collatable() => Derivation::Default,
-            _ => Derivation::None,
+            Ty::Is(t) => Derivation::None.fit(t),
+            Ty::Unknown => Derivation::None,
         }
     }
 
@@ -172,6 +175,18 @@ impl Derivation {
                 let schema = collation_schema.unwrap_or(if is_builtin(name) { "pg_catalog" } else { "public" }).to_string();
                 Derivation::Implicit(Arc::new(NamedCollation { schema, name: name.to_string(), collation: collation.clone() }))
             }
+        }
+    }
+
+    /// To, co z reguł zostaje przy typie `t`: sortowanie przy tekstach, pola przy wierszach.
+    pub fn fit(self, t: DataType) -> Derivation {
+        let row = t == DataType::Record || t.element() == Some(DataType::Record);
+        match self {
+            Derivation::Fields(_) if row => self,
+            _ if row => Derivation::Fields(Shape::unknown()),
+            Derivation::None | Derivation::Fields(_) if t.is_collatable() => Derivation::Default,
+            d if t.is_collatable() => d,
+            _ => Derivation::None,
         }
     }
 
@@ -187,6 +202,9 @@ impl Derivation {
     /// Łączy reguły dwóch operandów według priorytetu PostgreSQL.
     pub fn combine(&self, other: &Derivation) -> Result<Derivation> {
         Ok(match (self, other) {
+            (Derivation::Fields(a), Derivation::Fields(b)) => Derivation::Fields(if a == b { a.clone() } else { Shape::unknown() }),
+            (Derivation::Fields(a), Derivation::None) | (Derivation::None, Derivation::Fields(a)) => Derivation::Fields(a.clone()),
+            (Derivation::Fields(_), d) | (d, Derivation::Fields(_)) => d.clone(),
             (Derivation::Explicit(a), Derivation::Explicit(b)) => {
                 if a.same(b) {
                     Derivation::Explicit(a.clone())
@@ -236,6 +254,10 @@ impl Derivation {
         match self {
             Derivation::Explicit(n) | Derivation::Implicit(n) => Ok(n.collation.clone()),
             Derivation::Default | Derivation::None => Ok(Collation::default()),
+            Derivation::Fields(s) => {
+                s.check_comparable(matches!(what, "=" | "<>" | "IN" | "CASE" | "IS DISTINCT FROM" | "SELECT DISTINCT" | "GROUP BY"))?;
+                Ok(Collation::default())
+            }
             Derivation::Conflict => {
                 let what = match what {
                     "LIKE" | "ILIKE" | "regular expression" => what,

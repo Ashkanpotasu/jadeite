@@ -11,9 +11,10 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use super::ast::Expr;
+use super::ast::{Expr, ReturnType};
 use super::collation::Derivation;
 use super::expr::{Binder, Bound, Ty, Typed};
+use super::record::{Shape, from_row};
 use super::run::Cx;
 use super::srf::{self, Func, FuncScan, Scan};
 use super::routine::Function;
@@ -47,8 +48,13 @@ impl Binder<'_> {
     #[inline(never)]
     pub fn user_rows(&self, func: Arc<Function>, args: Vec<Bound>) -> Result<Typed> {
         let list = self.srfs.map_err(refused)?;
-        let ty = func.returns;
-        Ok(add(list, self.same_srf, srf::user_scan(func, args, false), ty, None))
+        let mut scan = srf::user_scan(func.clone(), args, false);
+        if func.return_type != ReturnType::Record {
+            return Ok(add(list, self.same_srf, scan, func.returns, None));
+        }
+        let shape = Shape::of(&func.outs);
+        scan.shape = Some(shape.clone());
+        Ok(add(list, self.same_srf, scan, DataType::Record, Some(Derivation::Fields(shape))))
     }
 
     /// CASE i COALESCE liczą tylko część argumentów, więc liczba wierszy byłaby niejasna.
@@ -65,12 +71,16 @@ impl Binder<'_> {
 /// Dopisuje funkcję do listy zapytania (albo znajduje w niej taką samą).
 #[inline(never)]
 fn expansion(list: &RefCell<Vec<FuncScan>>, same: bool, name: &str, args: Vec<Typed>) -> Result<Typed> {
-    let (scan, columns, mut derivs) = srf::bind_with(name, args, false)?;
+    let (mut scan, columns, mut derivs) = srf::bind_with(name, args, false)?;
     let [column] = &columns[..] else {
         return Err(match scan.func {
             // w PostgreSQL `unnest` z kilkoma tablicami istnieje tylko w FROM
             Func::Unnest => no_match("function unnest with several arrays exists only in FROM"),
-            _ => sql_err("0A000", format!("set-returning function {name} returns several columns, so it is supported only in FROM")),
+            _ => {
+                let shape = Shape::of(&columns.into_iter().map(|c| (c.name, c.data_type)).collect::<Vec<_>>());
+                scan.shape = Some(shape.clone());
+                return Ok(add(list, same, scan, DataType::Record, Some(Derivation::Fields(shape))));
+            }
         });
     };
     Ok(add(list, same, scan, column.data_type, derivs.pop()))
@@ -202,7 +212,10 @@ fn next(levels: &mut [Level], plan: &[Vec<FuncScan>], cx: &Cx, input: &mut dyn F
             let mut out = Vec::with_capacity(row.len() + funcs.len());
             for (scan, f) in level.scans.iter_mut().zip(funcs) {
                 let value = match scan {
-                    Some(s) => s.next(f)?.and_then(|mut v| v.pop()),
+                    Some(s) => match (s.next(f)?, &f.shape) {
+                        (Some(row), Some(shape)) => Some(from_row(shape, row)?),
+                        (row, _) => row.and_then(|mut v| v.pop()),
+                    },
                     None => None,
                 };
                 if value.is_none() {

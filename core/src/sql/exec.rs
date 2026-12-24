@@ -20,7 +20,7 @@ use super::domain::{self, BoundDomainLevel, DomainMap};
 use super::enum_type::{self, EnumMap};
 use super::matview;
 use super::explain;
-use super::expr::{Binder, Bound, Lookup, Merged, RunSubquery, ScopeTable, Session, SharedRow, Subqueries, Subquery, SubqueryKind, Ty, assign, eval, eval_bool, in_schema, typed};
+use super::expr::{Binder, Bound, Lookup, Merged, RunSubquery, ScopeTable, TableRow, Session, SharedRow, Subqueries, Subquery, SubqueryKind, Ty, assign, eval, eval_bool, in_schema, typed};
 use super::foreign::{self, Deferred, Effects};
 use super::parser::{ChangeKind, Parsed, PlanKey, SharedChange, SharedPlan};
 use super::routine::{self, Host, InUse};
@@ -565,7 +565,7 @@ fn visible(t: &TableRef) -> &str {
 
 /// Tabela zmienianej instrukcją UPDATE, DELETE albo INSERT (RETURNING).
 fn scope<'a>(visible: &'a str, table: &'a Table) -> [ScopeTable<'a>; 1] {
-    [ScopeTable { schema: Some(&table.schema), visible, table, offset: 0 }]
+    [ScopeTable { schema: Some(&table.schema), visible, table, offset: 0, row: TableRow::Rows }]
 }
 
 /// Jak [`Target::remap`], ale kolumny celu (`0..width`) mapuje na układ wiersza rozszerzonego celu,
@@ -640,7 +640,7 @@ fn from_side<'s>(env: Env, session: &Session, from: &'s From, target: &str) -> R
         if !l.visible.is_empty() && (l.visible == target || tables.iter().any(|t| t.visible == l.visible)) {
             return Err(sql_err_at("42712", format!("table name \"{}\" specified more than once", l.visible), l.pos));
         }
-        tables.push(ScopeTable { schema: l.schema.as_deref(), visible: l.visible, table: &l.table, offset: width });
+        tables.push(ScopeTable { schema: l.schema.as_deref(), visible: l.visible, table: &l.table, offset: width, row: l.row });
         kinds.push(std::mem::replace(&mut l.kind, plan::NodeKind::Rows(Arc::default())));
         width += l.table.columns.len();
     }
@@ -726,10 +726,10 @@ fn read_from<'x>(own: &'x mut Option<ReadSnapshot<'_>>, read: &'x mut Option<&mu
 
 /// Zakres UPDATE/DELETE ze źródłami FROM: kolumny celu, potem kolumny źródeł (za wierszem rozszerzonym celu).
 fn combined<'a>(target: &'a Target, visible: &'a str, from: &'a FromSide<'_>, base: usize) -> (Vec<ScopeTable<'a>>, Vec<Merged>) {
-    let mut tables = vec![ScopeTable { schema: Some(&target.table.schema), visible, table: target.shape(), offset: 0 }];
+    let mut tables = vec![ScopeTable { schema: Some(&target.table.schema), visible, table: target.shape(), offset: 0, row: TableRow::Rows }];
     let mut offset = base;
     for l in &from.leaves {
-        tables.push(ScopeTable { schema: l.schema.as_deref(), visible: l.visible, table: &l.table, offset });
+        tables.push(ScopeTable { schema: l.schema.as_deref(), visible: l.visible, table: &l.table, offset, row: l.row });
         offset += l.table.columns.len();
     }
     let merged = from.merged.iter().map(|m| {
@@ -1594,7 +1594,7 @@ fn row_versions<'a>(list: &'a super::ast::Returning, tables: &[ScopeTable], shap
                 None => continue,
             }
         }
-        out.push(ScopeTable { schema: None, visible, table: shape, offset: base + i * shape.columns.len() });
+        out.push(ScopeTable { schema: None, visible, table: shape, offset: base + i * shape.columns.len(), row: TableRow::Nullable });
     }
     Ok(out)
 }
@@ -1823,8 +1823,8 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
         ConflictAction::Nothing => BoundConflictAction::Nothing,
         ConflictAction::Update { set: raw_set, filter: raw_filter } => {
             let tables = [
-                ScopeTable { schema: Some(&target.table.schema), visible: vis, table: shape, offset: 0 },
-                ScopeTable { schema: None, visible: "excluded", table: shape, offset: width },
+                ScopeTable { schema: Some(&target.table.schema), visible: vis, table: shape, offset: 0, row: TableRow::Rows },
+                ScopeTable { schema: None, visible: "excluded", table: shape, offset: width, row: TableRow::Rows },
             ];
             let ub = Binder { tables: &tables, ..*b };
             let set = bind_assignments(&ub, b, target, raw_set, &|e| remap_conflict(target, e, width))?;
@@ -3739,7 +3739,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
     let mut src_tables = Vec::with_capacity(from.leaves.len());
     let mut src_off = 0;
     for l in &from.leaves {
-        src_tables.push(ScopeTable { schema: l.schema.as_deref(), visible: l.visible, table: &l.table, offset: src_off });
+        src_tables.push(ScopeTable { schema: l.schema.as_deref(), visible: l.visible, table: &l.table, offset: src_off, row: l.row });
         src_off += l.table.columns.len();
     }
     let src_b = Binder { tables: &src_tables, merged: &from.merged, ..plain };

@@ -1003,12 +1003,12 @@ impl Array {
 
 // ---------------------------------------------------------------- tekst
 
-fn is_space(c: char) -> bool {
+pub(super) fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C')
 }
 
 /// Tekst elementu tak, jak go pisze PostgreSQL (`boolean` jako `t`/`f`).
-fn element_text(v: &Value) -> Cow<'_, str> {
+pub(super) fn element_text(v: &Value) -> Cow<'_, str> {
     match v {
         Value::Boolean(b) => Cow::Borrowed(if *b { "t" } else { "f" }),
         Value::Text(s) | Value::Char(s) => Cow::Borrowed(s),

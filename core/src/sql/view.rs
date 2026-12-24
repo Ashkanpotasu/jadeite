@@ -20,7 +20,7 @@ use super::catalog::{self, Column, Dependency, Table, View, display_object};
 use super::collation::{Derivation, NamedCollation};
 use super::exec::{ColumnInfo, Env, failing_row, set_detail};
 use super::expand;
-use super::expr::{Binder, Bound, ScopeTable, Session, Subqueries, eval, eval_bool};
+use super::expr::{Binder, Bound, ScopeTable, TableRow, Session, Subqueries, eval, eval_bool};
 use super::sets;
 use super::temp;
 use super::types::Value;
@@ -72,6 +72,8 @@ pub struct Recorder {
     refs: RefCell<Vec<ColumnRef>>,
     /// `*`, `t.*` albo `s.t.*`: miejsce i rozwinięcie.
     stars: RefCell<Vec<(usize, String)>>,
+    /// Nazwa tabeli użyta jako cały wiersz (`row_to_json(t)`): (relacja, miejsce).
+    wholes: RefCell<Vec<(usize, usize)>>,
     /// Elementy listy SELECT bez aliasu nazwane od kolumny: (miejsce nazwy kolumny, koniec elementu).
     items: RefCell<Vec<(usize, usize)>>,
     /// Funkcje użytkownika, jak `schemat.nazwa(typy)`.
@@ -120,6 +122,33 @@ impl Recorder {
         let in_using = self.in_using.get();
         let r = ColumnRef { relation, column, pos: Some(name.pos), qualifier: qualifier.map(|q| q.pos), qualify, in_using };
         self.refs.borrow_mut().push(r);
+    }
+
+    /// Cały wiersz tabeli `t` wskazany nazwą w miejscu `pos`.
+    pub fn whole(&self, t: &ScopeTable, pos: usize) {
+        if self.active()
+            && let Some(relation) = self.find(t)
+        {
+            self.wholes.borrow_mut().push((relation, pos));
+        }
+    }
+
+    /// `(wiersz).name`, gdzie nie wiadomo, z której tabeli jest wiersz: zależność od takiej kolumny każdej z możliwych.
+    pub fn field(&self, name: &str) {
+        if !self.active() {
+            return;
+        }
+        for &(relation, _) in self.wholes.borrow().iter() {
+            if self.relations.borrow()[relation].table.column(name).is_some() {
+                let r = ColumnRef { relation, column: name.into(), pos: None, qualifier: None, qualify: None, in_using: false };
+                self.refs.borrow_mut().push(r);
+            }
+        }
+    }
+
+    /// Czy zapytanie bierze gdzieś cały wiersz tabeli? Jego pola zmieniają się razem z tabelą, a kolumny widoku nie mogą.
+    pub fn has_whole_rows(&self) -> bool {
+        self.active() && !self.wholes.borrow().is_empty()
     }
 
     /// Wywołanie funkcji użytkownika.
@@ -334,6 +363,9 @@ pub(super) fn view_columns(columns: Vec<ColumnInfo>, names: &[Name], too_many: &
         }
         if c.data_type == DataType::RegConfig {
             return Err(sql_err("0A000", "type regconfig is supported only in expressions, not as a stored value"));
+        }
+        if c.data_type == DataType::Record || c.data_type.element() == Some(DataType::Record) {
+            return Err(sql_err("42P16", format!("column \"{name}\" has pseudo-type {}", c.data_type.base_name())));
         }
         out.push(ColumnInfo { name, data_type: c.data_type });
     }
@@ -559,8 +591,20 @@ pub fn before_rename(w: &mut WriteView, env: Env, schema: &str, relation: &str, 
                         edits.push((q, tokens[token_at(&tokens, q)?].end, quote_ident(new)));
                     }
                 }
+                let old = relation;
+                for &(relation, pos) in rec.wholes.borrow().iter().filter(|_| !taken) {
+                    let r = &relations[relation];
+                    if r.schema == schema && r.name == old && !r.aliased {
+                        edits.push((pos, tokens[token_at(&tokens, pos)?].end, quote_ident(new)));
+                    }
+                }
             }
             Some(old) => {
+                let whole = rec.wholes.borrow().iter().any(|&(r, _)| relations[r].schema == schema && relations[r].name == relation);
+                if whole && field_by_name(&tokens, old, &rec) {
+                    let msg = format!("renaming column \"{old}\" is not supported yet: view \"{}\" reads it from a whole-row value", v.name);
+                    return Err(sql_err("0A000", msg));
+                }
                 for c in rec.refs.borrow().iter() {
                     let r = &relations[c.relation];
                     if let (Some(pos), true) = (c.pos, r.schema == schema && r.name == relation && c.column == old) {
@@ -594,6 +638,16 @@ pub fn before_rename(w: &mut WriteView, env: Env, schema: &str, relation: &str, 
         routine::before_relation_rename(w, schema, relation, new)?;
     }
     Ok(())
+}
+
+/// Czy w tekście jest `(wyrażenie).nazwa`, którego nie rozpoznaliśmy jako kolumny tabeli?
+fn field_by_name(tokens: &[Token], name: &str, rec: &Recorder) -> bool {
+    tokens.windows(3).any(|t| {
+        matches!(&t[0].tok, Tok::Op(")" | "]"))
+            && matches!(&t[1].tok, Tok::Op("."))
+            && matches!(&t[2].tok, Tok::Word(w) | Tok::Quoted(w) if w == name)
+            && !rec.refs.borrow().iter().any(|c| c.pos == Some(t[2].pos))
+    })
 }
 
 /// Poprawia teksty i zależności widoków przed przeniesieniem relacji `(old_schema, relation)` do `new_schema`.
@@ -1052,7 +1106,7 @@ fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Resu
         }
     };
     let visible = r.alias.as_deref().unwrap_or(&r.name.name.text);
-    let tables = [ScopeTable { schema: r.alias.is_none().then_some(shape.schema.as_str()), visible, table: &shape, offset: 0 }];
+    let tables = [ScopeTable { schema: r.alias.is_none().then_some(shape.schema.as_str()), visible, table: &shape, offset: 0, row: TableRow::Rows }];
     let aggregates = RefCell::new(Vec::new());
     let windows = RefCell::new(Vec::new());
     let srfs = RefCell::new(Vec::new());

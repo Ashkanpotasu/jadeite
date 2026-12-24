@@ -189,7 +189,7 @@ fn queries_and_records() {
         ("text", "BEGIN SELECT name FROM item; RETURN 1; END", "42601"),
         ("text", "DECLARE r record; BEGIN RETURN r.name; END", "55000"),
         ("text", "DECLARE r record; BEGIN SELECT 1 AS a INTO r; RETURN r.b; END", "42703"),
-        ("text", "DECLARE r record; BEGIN SELECT 1 AS a INTO r; RETURN r; END", "0A000"),
+        ("text", "DECLARE r record; BEGIN SELECT 1 AS a INTO r; RETURN r.b.c; END", "42P01"),
     ];
     for (returns, body, expected) in errors {
         assert_eq!(run_error(&db, returns, body).code, expected, "{body}");

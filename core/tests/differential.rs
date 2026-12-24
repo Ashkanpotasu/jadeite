@@ -340,7 +340,7 @@ fn random_query(rng: &mut Rng) -> String {
     let c2 = if rng.below(2) == 0 { c } else { &COLS[rng.below(COLS.len())] };
     let (a, b) = (c.name, c2.name);
     let limit = 1 + rng.below(20);
-    match rng.below(37) {
+    match rng.below(41) {
         0 => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY id"),
         1 => format!("SELECT id FROM {{T}} WHERE {a} = {} AND {p} ORDER BY id", rng.pick(c.consts)),
         2 => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY {a}, id LIMIT {limit}"),
@@ -408,6 +408,11 @@ fn random_query(rng: &mut Rng) -> String {
         }),
         34 if !inexact(c) => format!("SELECT {a} FROM {{T}} WHERE {p} ORDER BY {a}{} FETCH FIRST {limit} ROWS WITH TIES", rng.pick(&["", " DESC", " NULLS FIRST"])),
         35 => format!("SELECT x.id FROM {{T}} x JOIN {{T}} y ON x.{a} = y.{b} WHERE {px} ORDER BY x.id DESC OFFSET {} FETCH FIRST {limit} ROWS WITH TIES", rng.below(5)),
+        // wiersz jako wartość (0.11.0): pola z całego wiersza, łączenie, grupowanie i sortowanie po wierszu
+        37 => format!("SELECT x.id, (x).{a}, (y).id, y IS NULL FROM {{T}} x LEFT JOIN {{T}} y ON (x).{a} = (y).{b} AND {py} WHERE {px} ORDER BY 1, 3 LIMIT 300"),
+        38 => format!("SELECT x, count(y), (min(y)).id FROM (SELECT id % 5 AS k, a % 3 AS a FROM {{T}} WHERE {p}) x JOIN (SELECT id % 5 AS k, a % 3 AS a, id FROM {{T}} WHERE {p2}) y ON x = ROW(y.k, y.a) GROUP BY x ORDER BY x"),
+        39 => format!("SELECT r, (r).f1 FROM (SELECT ROW({a}, id) AS r FROM {{T}} WHERE {p}) q ORDER BY r{} LIMIT {limit}", rng.pick(&["", " DESC"])),
+        40 => format!("SELECT id, g FROM {{T}} x, ROWS FROM (generate_series(1, x.id % 3), generate_series(x.id, x.id + 1)) AS g(a, b) WHERE {px} ORDER BY id, g LIMIT {limit}"),
         36 => format!("SELECT percentile_disc(0.3) WITHIN GROUP (ORDER BY id DESC), rank(20) WITHIN GROUP (ORDER BY id), mode() WITHIN GROUP (ORDER BY id) FROM {{T}} WHERE {p}"),
         _ => format!("SELECT id FROM {{T}} WHERE {p} ORDER BY id"),
     }

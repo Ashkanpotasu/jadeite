@@ -106,11 +106,7 @@ pub fn is_function(name: &str) -> bool {
 }
 
 fn call_with(f: ArrayFn, args: Vec<Bound>, ty: DataType, collation: Collation, deriv: Derivation) -> Typed {
-    let deriv = if ty.is_collatable() {
-        if deriv == Derivation::None { Derivation::Default } else { deriv }
-    } else {
-        Derivation::None
-    };
+    let deriv = deriv.fit(ty);
     (Bound::Array(Box::new(ArrayCall { f, args, collation })), Ty::Is(ty), deriv)
 }
 

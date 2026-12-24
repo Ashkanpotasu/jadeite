@@ -22,6 +22,7 @@ use super::format::piece;
 use super::parser::{self, Parsed, PlanKey};
 use super::plan::{self, Context, SelectPlan};
 use super::routine::{self, CallArgs, Conflict, Function, Host, InUse, Names, Notice, check_depth, check_stack};
+use super::record;
 use super::run::{Cx, LoopState, Query};
 use super::sets::Ctes;
 use super::settings::Settings;
@@ -175,6 +176,8 @@ pub enum NextRow {
     Outputs,
     Value(Snippet),
     Record(Option<usize>),
+    /// Wyrażenie, którego wartością jest wiersz.
+    Row(Snippet),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -550,7 +553,7 @@ struct Ready {
     /// `$n` w planie → zmienna.
     refs: Vec<Ref>,
     /// Rekordy i wartości z `CASE` użyte w planie. Ich typ może się zmienić, a wtedy plan jest nieważny.
-    shapes: Vec<(usize, Arc<Shape>)>,
+    shapes: Vec<(usize, Option<Arc<Shape>>)>,
     computed: Vec<(usize, Option<DataType>)>,
     /// Czy plan można zachować w pamięci wywołania (brak podzapytań w widokach, sekwencji itp.).
     reusable: bool,
@@ -587,7 +590,7 @@ struct Visible<'a> {
     run: &'a Frame<'a>,
     scope: Scope,
     refs: RefCell<Vec<Ref>>,
-    shapes: RefCell<Vec<(usize, Arc<Shape>)>>,
+    shapes: RefCell<Vec<(usize, Option<Arc<Shape>>)>>,
     computed: RefCell<Vec<(usize, Option<DataType>)>>,
 }
 
@@ -611,15 +614,17 @@ impl Frame<'_> {
 
 impl Visible<'_> {
     fn bind(&self, p: &Place) -> Result<Typed> {
+        let mut fields = None;
         let (slot, ty) = match (&self.run.slots[p.var], &p.field) {
             (Slot::Row(shape, _), Some(f)) => {
                 let (shape, i) = field(&self.run.code.vars[p.var].name, shape.as_ref(), f)?;
-                self.shapes.borrow_mut().push((p.var, shape.clone()));
+                self.shapes.borrow_mut().push((p.var, Some(shape.clone())));
                 (Ref(p.var, Some(i)), shape[i].1)
             }
-            (Slot::Row(..), None) => {
-                let name = &self.run.code.vars[p.var].name;
-                return Err(sql_err("0A000", format!("using the whole row of record \"{name}\" in an expression is not supported yet")));
+            (Slot::Row(shape, _), None) => {
+                self.shapes.borrow_mut().push((p.var, shape.clone()));
+                fields = Some(row_fields(shape.as_ref()));
+                (Ref(p.var, None), DataType::Record)
             }
             (Slot::Computed(t, _), _) => {
                 self.computed.borrow_mut().push((p.var, *t));
@@ -636,7 +641,7 @@ impl Visible<'_> {
             refs.push(slot);
             refs.len() - 1
         });
-        Ok((Bound::Param(i), Ty::Is(ty), Derivation::for_ty(Ty::Is(ty))))
+        Ok((Bound::Param(i), Ty::Is(ty), fields.unwrap_or_else(|| Derivation::for_ty(Ty::Is(ty)))))
     }
 }
 
@@ -646,6 +651,31 @@ fn field<'s>(name: &str, shape: Option<&'s Arc<Shape>>, field: &str) -> Result<(
     })?;
     let i = shape.iter().position(|c| c.0 == field).ok_or_else(|| sql_err("42703", format!("record \"{name}\" has no field \"{field}\"")))?;
     Ok((shape, i))
+}
+
+/// Pola rekordu jako całej wartości.
+fn row_fields(shape: Option<&Arc<Shape>>) -> Derivation {
+    Derivation::Fields(shape.map_or_else(record::Shape::unknown, |s| record::Shape::of(s)))
+}
+
+/// Rekord jako jedna wartość; bez przypisanego wiersza (`OLD` w INSERT) to NULL.
+fn row_value(shape: Option<&Arc<Shape>>, values: &[Value]) -> Result<Value> {
+    match shape {
+        Some(s) if values.len() == s.len() => record::from_row(&record::Shape::of(s), values.to_vec()),
+        _ => Ok(Value::Null),
+    }
+}
+
+/// Rozkłada wartość wyrażenia przypisywanego do rekordu na pola; `None` = NULL.
+fn composite(v: Value, message: &str) -> Result<Option<(Arc<Shape>, Vec<Value>)>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Record(r) => {
+            let shape = r.shape().fields.iter().map(|f| (f.name.clone(), f.ty)).collect();
+            Ok(Some((Arc::new(shape), r.into_values())))
+        }
+        _ => Err(sql_err("42804", message)),
+    }
 }
 
 impl Names for Visible<'_> {
@@ -679,9 +709,8 @@ impl LivePlNames<'_> {
                 let (shape, i) = field(&self.run.code.vars[p.var].name, shape.as_ref(), f)?;
                 (values.get(i).cloned().unwrap_or(Value::Null), shape[i].1)
             }
-            (Slot::Row(..), None) => {
-                let name = &self.run.code.vars[p.var].name;
-                return Err(sql_err("0A000", format!("using the whole row of record \"{name}\" in an expression is not supported yet")));
+            (Slot::Row(shape, values), None) => {
+                return Ok((Bound::Const(row_value(shape.as_ref(), values)?), Ty::Is(DataType::Record), row_fields(shape.as_ref())));
             }
             (Slot::Computed(None, _), _) => return Ok((Bound::Const(Value::Null), Ty::Unknown, Derivation::Default)),
             (Slot::Computed(Some(t), v), _) => (v.clone(), *t),
@@ -791,7 +820,7 @@ pub fn call(host: &Host, source: &mut dyn PageRead, settings: &Settings, f: &Fun
     let flow = run.block(&code.body);
     let flow = finish_context(&run, flow)?;
     if let Some(&out) = code.outputs.first() {
-        return Ok(run.get(&Ref(out, None)));
+        return run.get(&Ref(out, None));
     }
     match flow {
         Flow::Return(v) => Ok(v),
@@ -819,7 +848,7 @@ pub fn call_rows(
     let flow = finish_context(&run, flow)?;
     match flow {
         _ if f.set => Ok(run.emitted),
-        _ if !code.outputs.is_empty() => Ok(vec![run.outputs()]),
+        _ if !code.outputs.is_empty() => Ok(vec![run.outputs()?]),
         Flow::ReturnRow(row) => Ok(row.into_iter().collect()),
         _ => Err(sql_err("2F005", "control reached end of function without RETURN").add_context(format!("PL/pgSQL function {}", run.owner))),
     }
@@ -833,7 +862,15 @@ pub fn call_procedure(host: &Host, source: &mut dyn PageRead, settings: &Setting
     run.tx_control = host.tx_control;
     let flow = run.block(&code.body);
     finish_context(&run, flow)?;
-    Ok(run.outputs())
+    run.outputs()
+}
+
+/// Wiersz zwrócony przez funkcję wyzwalacza, w typach tabeli.
+fn trigger_row(values: Vec<Value>, target: &Shape) -> Result<Vec<Value>> {
+    if values.len() != target.len() {
+        return Err(sql_err("42804", "returned row structure does not match the structure of the triggering table"));
+    }
+    values.into_iter().zip(target).map(|(v, c)| convert(v, c.1)).collect()
 }
 
 fn default_slot(ty: &SlotType) -> Slot {
@@ -965,12 +1002,13 @@ impl<'a> Run<'a> {
 impl Run<'_> {
     // ------------------------------------------------------------ zmienne
 
-    fn get(&self, r: &Ref) -> Value {
-        match (&self.slots[r.0], r.1) {
+    fn get(&self, r: &Ref) -> Result<Value> {
+        Ok(match (&self.slots[r.0], r.1) {
             (Slot::Value(v) | Slot::Computed(_, v), _) => v.clone(),
             (Slot::Row(_, values), Some(i)) => values.get(i).cloned().unwrap_or(Value::Null),
-            (Slot::Row(..) | Slot::Cursor(_), _) => Value::Null,
-        }
+            (Slot::Row(shape, values), None) => row_value(shape.as_ref(), values)?,
+            (Slot::Cursor(_), _) => Value::Null,
+        })
     }
 
     /// Typ miejsca, do którego przypisujemy.
@@ -982,6 +1020,9 @@ impl Run<'_> {
     }
 
     fn set(&mut self, p: &Place, v: Value) -> Result<()> {
+        if p.field.is_none() && matches!(self.slots[p.var], Slot::Row(..)) {
+            return self.set_record(p.var, v);
+        }
         let v = convert(v, self.type_of(p)?)?;
         let var = &self.code.vars[p.var];
         if var.not_null && v.is_null() {
@@ -1000,11 +1041,23 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Wiersz do rekordu; `None` = same NULL-e.
+    /// Wartość wyrażenia do zmiennej, która jest rekordem.
+    #[inline(never)]
+    fn set_record(&mut self, var: usize, v: Value) -> Result<()> {
+        match composite(v, "cannot assign non-composite value to a record variable")? {
+            Some((shape, row)) => self.set_row(var, &shape, Some(row)),
+            None => self.declare(var, None),
+        }
+    }
+
+    /// Wiersz do rekordu; `None` albo rekord bez wartości = NULL (pola czytają się wtedy jako NULL).
     fn set_row(&mut self, var: usize, shape: &Arc<Shape>, row: Option<Vec<Value>>) -> Result<()> {
-        let mut row = row.unwrap_or_default();
-        if let SlotType::Row(own) = &self.layout.0[var] {
-            let own = own.clone();
+        let own = if let SlotType::Row(own) = &self.layout.0[var] { Some(own.clone()) } else { None };
+        let Some(mut row) = row.filter(|r| !r.is_empty() || shape.is_empty()) else {
+            self.slots[var] = Slot::Row(Some(own.unwrap_or_else(|| shape.clone())), Vec::new());
+            return Ok(());
+        };
+        if let Some(own) = own {
             row.resize(own.len(), Value::Null);
             let row = row.into_iter().zip(own.iter()).map(|(v, c)| convert(v, c.1)).collect::<Result<_>>()?;
             self.slots[var] = Slot::Row(Some(own), row);
@@ -1046,7 +1099,11 @@ impl Run<'_> {
     /// Czy plan pasuje do obecnych typów zmiennych?
     fn fits(&self, r: &Ready, want: Option<DataType>) -> bool {
         r.want == want
-            && r.shapes.iter().all(|(var, s)| matches!(&self.slots[*var], Slot::Row(Some(own), _) if Arc::ptr_eq(own, s) || own == s))
+            && r.shapes.iter().all(|(var, s)| match (&self.slots[*var], s) {
+                (Slot::Row(Some(own), _), Some(s)) => Arc::ptr_eq(own, s) || own == s,
+                (Slot::Row(None, _), None) => true,
+                _ => false,
+            })
             && r.computed.iter().all(|(var, t)| matches!(&self.slots[*var], Slot::Computed(own, _) if own == t))
     }
 
@@ -1192,7 +1249,7 @@ impl Run<'_> {
             self.keep(s, r);
             return self.eval_writing(s);
         }
-        let params: Vec<Value> = r.refs.iter().map(|x| self.get(x)).collect();
+        let params: Vec<Value> = r.refs.iter().map(|x| self.get(x)).collect::<Result<_>>()?;
         self.cx.start(params);
         self.cx.set_reading(s.tables.clone());
         let out = match &r.plan {
@@ -1266,7 +1323,7 @@ impl Run<'_> {
     /// Zaczyna zapytanie; wiersze daje [`Query::next`] z `self.cx`. Zwraca też użyte sekwencje do zapisania po wykonaniu.
     fn open(&mut self, s: &Snippet) -> Result<(Query, Arc<Shape>, Vec<Arc<catalog::Sequence>>)> {
         let r = self.prepare(s, None, true)?;
-        let params = r.refs.iter().map(|x| self.get(x)).collect();
+        let params = r.refs.iter().map(|x| self.get(x)).collect::<Result<_>>()?;
         let seqs = if r.sequences.is_empty() { Vec::new() } else { r.sequences.clone() };
         let ReadyPlan::Query(plan, shape) = &r.plan else { unreachable!("prepared as a query") };
         let out = (Query::new(plan.clone()), shape.clone(), seqs);
@@ -1376,16 +1433,13 @@ impl Run<'_> {
     #[inline(never)]
     fn declare(&mut self, var: usize, default: Option<&Snippet>) -> Result<()> {
         self.slots[var] = match &self.layout.0[var] {
-            SlotType::Row(shape) => Slot::Row(Some(shape.clone()), vec![Value::Null; shape.len()]),
+            SlotType::Row(shape) => Slot::Row(Some(shape.clone()), Vec::new()),
             SlotType::Free => Slot::Row(None, Vec::new()),
             SlotType::Is(_) => Slot::Value(Value::Null),
             SlotType::Cursor => Slot::Cursor(CursorVar::Null),
         };
         match default {
             Some(s) => {
-                if matches!(self.slots[var], Slot::Row(..)) {
-                    return Err(sql_err("0A000", "a default value of a record variable is not supported yet"));
-                }
                 self.assign(&Place { var, field: None }, s)
             }
             None => {
@@ -1420,22 +1474,11 @@ impl Run<'_> {
     #[inline(never)]
     fn assign(&mut self, p: &Place, s: &Snippet) -> Result<()> {
         if p.field.is_none() && matches!(self.slots[p.var], Slot::Row(..)) {
-            return match s.expression() {
-                Some(Expr::Null) => self.declare(p.var, None),
-                Some(Expr::Column { schema: None, table: None, name }) => match lookup(&self.code.levels, &self.code.vars, s.scope, None, &name.text) {
-                    Some(from) if from.field.is_none() && matches!(self.slots[from.var], Slot::Row(..)) => {
-                        match &self.slots[from.var] {
-                            Slot::Row(Some(shape), row) => {
-                                let (shape, row) = (shape.clone(), row.clone());
-                                self.set_row(p.var, &shape, Some(row))
-                            }
-                            _ => self.declare(p.var, None),
-                        }
-                    }
-                    _ => Err(sql_err("42804", "cannot assign non-composite value to a record variable")),
-                },
-                _ => Err(sql_err("0A000", "assigning an expression to a record variable is not supported yet; use SELECT ... INTO")),
-            };
+            if s.expression() == Some(&Expr::Null) {
+                return self.declare(p.var, None);
+            }
+            let (v, _) = self.eval(s, None)?;
+            return self.set_record(p.var, v);
         }
         let want = self.type_of(p)?;
         let (v, _) = self.eval(s, Some(want))?;
@@ -1481,9 +1524,26 @@ impl Run<'_> {
 
     fn result(&mut self, value: Option<&Snippet>) -> Result<Flow> {
         let Some(s) = value else { return Ok(Flow::Return(Value::Text(String::new()))) };
+        if self.outs.is_some() || self.target_shape.is_some() {
+            return self.return_row(s);
+        }
         let to = self.returns.unwrap_or(DataType::Text);
         let (v, _) = self.eval(s, Some(to))?;
         convert(v, to).map(Flow::Return)
+    }
+
+    /// `RETURN` z wyrażeniem, którego wartością jest cały wiersz.
+    #[inline(never)]
+    fn return_row(&mut self, s: &Snippet) -> Result<Flow> {
+        let v = self.eval(s, None)?.0;
+        if let Some(target) = self.target_shape {
+            let target = target.clone();
+            let row = composite(v, "RETURN in a trigger function must return a record variable or NULL")?;
+            return row.map(|(_, row)| trigger_row(row, &target)).transpose().map(Flow::ReturnRow);
+        }
+        let row = composite(v, "cannot return non-composite value from function returning composite type")?;
+        let row = row.map(|(shape, row)| self.to_result(&shape, std::iter::once(row), "returned record type does not match expected record type"));
+        Ok(Flow::ReturnRow(row.transpose()?.and_then(|mut r| r.pop())))
     }
 
     fn return_record(&mut self, var: Option<usize>) -> Result<Flow> {
@@ -1496,25 +1556,21 @@ impl Run<'_> {
                 if Arc::ptr_eq(shape, target) {
                     return Ok(Flow::ReturnRow(Some(values.clone())));
                 }
-                if values.len() != target.len() {
-                    return Err(sql_err("42804", "returned row structure does not match the structure of the triggering table"));
-                }
-                let converted = values.iter().zip(target.iter()).map(|(v, c)| convert(v.clone(), c.1)).collect::<Result<Vec<_>>>()?;
-                Ok(Flow::ReturnRow(Some(converted)))
+                trigger_row(values.clone(), target).map(|row| Flow::ReturnRow(Some(row)))
             }
             _ => Err(sql_err("42804", "RETURN in a trigger function must return a record variable or NULL")),
         }
     }
 
     /// Wartości parametrów `OUT`.
-    fn outputs(&self) -> Vec<Value> {
+    fn outputs(&self) -> Result<Vec<Value>> {
         self.code.outputs.iter().map(|&i| self.get(&Ref(i, None))).collect()
     }
 
     /// Zawartość rekordu jako wiersz wyniku funkcji; `message` = początek komunikatu, gdy nie pasuje.
     fn row_of(&self, var: usize, message: &str) -> Result<Option<Vec<Value>>> {
         let Slot::Row(shape, values) = &self.slots[var] else { return Err(sql_err("42804", message)) };
-        let Some(shape) = shape else { return Ok(None) };
+        let Some(shape) = shape.as_ref().filter(|s| values.len() == s.len()) else { return Ok(None) };
         self.to_result(shape, std::iter::once(values.clone()), message).map(|mut r| r.pop())
     }
 
@@ -1535,7 +1591,7 @@ impl Run<'_> {
     #[inline(never)]
     fn return_next(&mut self, next: &NextRow) -> Result<()> {
         let row = match next {
-            NextRow::Outputs => self.outputs(),
+            NextRow::Outputs => self.outputs()?,
             NextRow::Record(var) => {
                 let columns = self.outs.as_ref().map_or(0, |o| o.len());
                 match var {
@@ -1543,6 +1599,10 @@ impl Run<'_> {
                     None => vec![Value::Null; columns],
                 }
             }
+            NextRow::Row(s) => match composite(self.eval(s, None)?.0, "cannot return non-composite value from function returning composite type")? {
+                Some((shape, row)) => self.to_result(&shape, std::iter::once(row), "wrong record type supplied in RETURN NEXT")?.remove(0),
+                None => vec![Value::Null; self.outs.as_ref().map_or(0, |o| o.len())],
+            },
             NextRow::Value(s) => {
                 let to = self.returns.unwrap_or(DataType::Text);
                 vec![convert(self.eval(s, Some(to))?.0, to)?]

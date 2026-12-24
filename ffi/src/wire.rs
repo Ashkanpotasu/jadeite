@@ -303,6 +303,7 @@ impl Out {
                 let name = enums.wire_type_name(ty).unwrap_or_else(|| "enum".into());
                 self.str(&name);
             }
+            DataType::Record => self.u8(29),
             _ => self.u8(5),
         }
     }
@@ -616,6 +617,7 @@ fn elem_kind(t: DataType) -> u8 {
         DataType::VarBit(_) => 25,
         DataType::Jsonpath => 27,
         DataType::Enum(_) => 28,
+        DataType::Record => 29,
         _ => 5,
     }
 }

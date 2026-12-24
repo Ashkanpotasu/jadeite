@@ -5938,15 +5938,15 @@ fn renaming_columns_under_views_keeps_output_names() {
         "INSERT INTO t VALUES (1, 10)",
         "INSERT INTO u VALUES (1, 5)",
         "CREATE VIEW sub AS SELECT s.a FROM (SELECT * FROM t) s ORDER BY a",
-        "CREATE VIEW cte AS WITH w AS (SELECT a, a::text FROM t) SELECT w.a FROM w",
+        "CREATE VIEW cte AS WITH w AS (SELECT a, a::text FROM t) SELECT count(*) AS n FROM w",
         "CREATE VIEW joined AS SELECT * FROM t JOIN u USING (id)",
     ]);
     db.execute("ALTER TABLE t RENAME COLUMN a TO amount", &[]).unwrap();
     let definition = |v: &str| show(&db, &format!("SELECT view_definition FROM information_schema.views WHERE table_name = '{v}'"));
     assert_eq!(definition("sub"), "SELECT s.a FROM (SELECT t.id, t.amount AS a FROM public.t) s ORDER BY a");
-    assert_eq!(definition("cte"), "WITH w AS (SELECT t.amount AS a, t.amount::text AS a FROM public.t) SELECT w.a FROM w");
+    assert_eq!(definition("cte"), "WITH w AS (SELECT t.amount AS a, t.amount::text AS a FROM public.t) SELECT count(*) AS n FROM w");
     assert_eq!(show(&db, "SELECT * FROM sub"), "10");
-    assert_eq!(show(&db, "SELECT * FROM cte"), "10");
+    assert_eq!(show(&db, "SELECT * FROM cte"), "1");
     let e = sql_error(db.execute("ALTER TABLE u RENAME COLUMN id TO uid", &[]));
     assert_eq!((e.code, e.message.as_str()), ("0A000", "renaming column \"id\" is not supported yet: view \"joined\" uses it in JOIN ... USING"));
     db.execute("ALTER TABLE u RENAME COLUMN c TO cc", &[]).unwrap();
@@ -5990,6 +5990,7 @@ fn deepest_inputs_fit_on_a_small_stack() {
         format!("SELECT {}", nest(11, "(SELECT ", "1", ")")),
         format!("SELECT {}", nest(99, "generate_series(1, ", "1", ")")),
         format!("SELECT 1 FROM j t0{}", (1..99).map(|i| format!(" JOIN j t{i} ON true")).collect::<String>()),
+        format!("SELECT {0}, {0} = {0}, row_to_json({0}), to_jsonb({0})", nest(20, "ROW(", "1", ")")),
         format!("SELECT q, 'a'::tsvector @@ q FROM (SELECT '{}'::tsquery AS q) s", nest(199, "a & (", "a", ")")),
     ];
     // jsonpath: limit 64 poziomów, każdy filtr kosztuje jeden, a kroki liczą się do tego samego limitu
@@ -6045,7 +6046,9 @@ fn deepest_inputs_fit_on_a_small_stack() {
     let nested_do = (0..600)
         .fold("BEGIN END".to_string(), |body, i| format!("BEGIN DO $d{i}$ {body} $d{i}$; END"));
     let nested_do = format!("DO $top$ {nested_do} $top$");
+    let rows = format!("SELECT {}", nest(99, "ROW(", "1", ")"));
     let overflow = [
+        rows.as_str(),
         "SELECT guarded_rec(1)",
         "SELECT exec_rec(1)",
         "SELECT loop_rec(1)",
@@ -8902,7 +8905,7 @@ fn row_comparisons() {
     db.check_integrity().unwrap();
 
     for (sql, expected) in [
-        ("SELECT (1, 2)", "0A000"),
+        ("SELECT (1, 2)", "ok"),
         ("SELECT a FROM t GROUP BY (a, b)", "ok"),
         ("SELECT (1, 2) = (SELECT 1)", "42601"),
         ("SELECT (1, 2) = (SELECT 1, 2, 3)", "42601"),
@@ -9565,7 +9568,6 @@ fn set_returning_functions_in_select() {
         ("CREATE TABLE x (a INT DEFAULT generate_series(1, 2))", "0A000"),
         ("CREATE TABLE x (a INT CHECK (a = generate_series(1, 2)))", "0A000"),
         ("CREATE INDEX ON s ((generate_series(1, a)))", "0A000"),
-        ("SELECT jsonb_each('{\"a\": 1}')", "0A000"),
         ("SELECT id, unnest(tags) FROM t FOR UPDATE", "0A000"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");

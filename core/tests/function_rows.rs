@@ -178,7 +178,6 @@ fn out_parameters() {
     assert_eq!(names(&db, "SELECT * FROM two(1)"), ["sum", "column2"]);
     assert_eq!(names(&db, "SELECT one_out(1)"), ["one_out"]);
     fails(&db, &[
-        ("SELECT two(1)", "0A000", "supported only in FROM"),
         ("SELECT * FROM two(1, 2)", "42883", "does not exist"),
         ("CREATE FUNCTION g(OUT a int) RETURNS text LANGUAGE sql AS 'SELECT 1'", "42P13", "function result type must be integer because of OUT parameters"),
         ("CREATE FUNCTION g(OUT a int, OUT b int) RETURNS int LANGUAGE sql AS 'SELECT 1'", "42P13", "function result type must be record"),
@@ -229,7 +228,6 @@ fn sets_in_sql() {
     fails(&db, &[
         ("SELECT 1 WHERE ids(1) = 1", "0A000", "set-returning functions are not allowed here"),
         ("SELECT CASE WHEN true THEN ids(1) END", "0A000", "not allowed in CASE"),
-        ("SELECT found('%')", "0A000", "supported only in FROM"),
         ("SELECT sum(ids(1))", "0A000", "cannot contain set-returning"),
         ("CREATE FUNCTION g() RETURNS int ROWS 5 LANGUAGE sql AS 'SELECT 1'", "22023", "ROWS is not applicable"),
         ("CREATE FUNCTION g() RETURNS SETOF missing LANGUAGE sql AS 'SELECT 1'", "42704", "type \"missing\" does not exist"),
@@ -287,7 +285,7 @@ fn sets_in_plpgsql() {
         ("CREATE FUNCTION g() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN QUERY SELECT 1; END'", "42804", "cannot use RETURN QUERY in a non-SETOF function"),
         ("CREATE FUNCTION g() RETURNS TABLE (a int) LANGUAGE plpgsql AS 'BEGIN RETURN NEXT 1; END'", "42804", "RETURN NEXT cannot have a parameter"),
         ("CREATE FUNCTION g() RETURNS SETOF item LANGUAGE plpgsql AS 'DECLARE i int; BEGIN RETURN NEXT i; END'", "42804", "non-composite value"),
-        ("CREATE FUNCTION g() RETURNS SETOF item LANGUAGE plpgsql AS 'BEGIN RETURN NEXT (1, 2); END'", "0A000", "row built by an expression"),
+        ("CREATE FUNCTION g() RETURNS SETOF item LANGUAGE plpgsql AS 'BEGIN RETURN NEXT 1; END'", "42804", "non-composite value"),
     ]);
     let wrong = [
         ("RETURN QUERY SELECT 1", "structure of query does not match function result type", "Number of returned columns (1) does not match expected column count (2)."),

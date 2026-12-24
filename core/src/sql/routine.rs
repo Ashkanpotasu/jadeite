@@ -15,11 +15,12 @@ use super::enum_type;
 use super::catalog::{self, CatalogCollations};
 use super::ddl::CASCADE_HINT;
 use super::exec::{self, Env, set_detail};
-use super::expr::{self, Binder, Bound, RunSubquery, ScopeTable, Session, Ty, Typed, coerce, typed};
+use super::expr::{self, Binder, Bound, RunSubquery, ScopeTable, TableRow, Session, Ty, Typed, coerce, typed};
 use super::foreign::Deferred;
 use super::parser::{self, Parsed, PlanKey, SharedPlan};
 use super::plan::{self, Context};
 use super::plpgsql;
+use super::record::{self, Shape};
 use super::run::{Cx, Query};
 use super::settings::Settings;
 use super::types::{DataType, Value, can_cast, cast};
@@ -806,6 +807,10 @@ pub fn bind_procedure(b: &Binder, name: &ObjectName, args: &[Expr], variadic: bo
 
 /// Wywołanie `func`, która zwraca jedną wartość.
 pub fn value(func: Arc<Function>, args: Vec<Bound>) -> Typed {
+    if func.return_type == ReturnType::Record {
+        let fields = Derivation::Fields(Shape::of(&func.outs));
+        return (Bound::User(Box::new(UserCall { func, args })), Ty::Is(DataType::Record), fields);
+    }
     let returns = Ty::Is(func.returns);
     typed(Bound::User(Box::new(UserCall { func, args })), returns)
 }
@@ -818,6 +823,10 @@ pub fn eval_call(c: &UserCall, row: &[Value], cx: super::expr::Subqueries) -> Re
     if c.func.strict && args.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
+    if c.func.return_type == ReturnType::Record {
+        let row = runner.call_rows(&c.func, args)?.into_iter().next();
+        return row.map_or(Ok(Value::Null), |row| record::from_row(&Shape::of(&c.func.outs), row));
+    }
     runner.call(&c.func, args)
 }
 
@@ -829,7 +838,11 @@ pub fn eval_rows(c: &UserCall, row: &[Value], cx: super::expr::Subqueries) -> Re
     if c.func.strict && args.iter().any(Value::is_null) {
         return Ok(if c.func.set { Vec::new() } else { vec![vec![Value::Null; c.func.outs.len()]] });
     }
-    runner.call_rows(&c.func, args)
+    let mut rows = runner.call_rows(&c.func, args)?;
+    if !c.func.set && rows.is_empty() {
+        rows.push(vec![Value::Null; c.func.outs.len()]);
+    }
+    Ok(rows)
 }
 
 // ---------------------------------------------------------------- wykonanie
@@ -1161,7 +1174,7 @@ impl<'a> Host<'a> {
         .map_err(without_position)
     }
 
-    /// Jak [`Host::call`] dla funkcji, która zwraca wiersze. Bez `SETOF` wiersz jest zawsze jeden (z NULL-ami, gdy treść nic nie zwróciła).
+    /// Jak [`Host::call`] dla funkcji, która zwraca wiersze. Bez `SETOF` wiersz jest najwyżej jeden (brak = NULL).
     #[inline(never)]
     pub fn call_rows(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function, args: Vec<Value>) -> Result<Vec<Vec<Value>>> {
         interrupt::check()?;
@@ -1172,16 +1185,12 @@ impl<'a> Host<'a> {
         let ro = self.read_only_fn || f.volatility != Volatility::Volatile;
         let link = self.link();
         let host = Host { in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, ro) };
-        let mut rows = match &f.code {
+        match &f.code {
             Code::Sql(parsed) => host.run_rows(source, settings, f, parsed, args, now, base, ro),
             Code::SqlMany(stmts) => host.run_many(source, settings, f, stmts, args, now, base, ro),
             Code::PlPgSql(code) => plpgsql::call_rows(&host, source, settings, f, code, args, now, base),
         }
-        .map_err(without_position)?;
-        if !f.set && rows.is_empty() {
-            rows.push(vec![Value::Null; f.outs.len()]);
-        }
-        Ok(rows)
+        .map_err(without_position)
     }
 
     /// Wykonuje funkcję wyzwalacza; `Ok(None)` = `RETURN NULL` (pomiń wiersz).
@@ -1438,7 +1447,20 @@ fn collect(f: &Function, query: &mut Query, cx: &Cx) -> Result<Vec<Vec<Value>>> 
     Ok(out)
 }
 
-fn convert_row(f: &Function, row: Vec<Value>) -> Result<Vec<Value>> {
+fn convert_row(f: &Function, mut row: Vec<Value>) -> Result<Vec<Value>> {
+    // `SELECT t FROM t`: jedna kolumna z całym wierszem
+    if f.return_type == ReturnType::Record && let [Value::Record(_)] = row.as_slice() {
+        let Some(Value::Record(r)) = row.pop() else { unreachable!("just checked") };
+        let given = r.values().len();
+        if given != f.outs.len() {
+            let mut e = sql_err("42804", "returned record type does not match expected record type");
+            set_detail(&mut e, format!("Number of returned columns ({given}) does not match expected column count ({}).", f.outs.len()));
+            return Err(e);
+        }
+        row = r.into_values();
+    } else if f.return_type == ReturnType::Record && row.len() == 1 && f.outs.len() > 1 {
+        row = vec![Value::Null; f.outs.len()];
+    }
     row.into_iter()
         .zip(f.outs.iter())
         .map(|(v, c)| {
@@ -1453,7 +1475,7 @@ fn convert_row(f: &Function, row: Vec<Value>) -> Result<Vec<Value>> {
 
 /// Czy kolumny ostatniego zapytania pasują do wyniku funkcji?
 fn check_result(f: &Function, columns: &[super::exec::ColumnInfo]) -> Result<()> {
-    if f.outs.is_empty() {
+    if f.outs.is_empty() || f.return_type == ReturnType::Record && matches!(columns, [c] if c.data_type == DataType::Record) {
         return Ok(());
     }
     let wrong = columns.iter().zip(f.outs.iter()).position(|(c, o)| !can_cast(c.data_type, o.1, false));
@@ -1505,6 +1527,11 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     let mut arg_types = Vec::with_capacity(c.args.len());
     for a in &c.args {
         arg_types.push(resolve_type_name_in(w, env, &a.ty)?);
+    }
+    // typ `record` nie ma zapisu w pliku, więc nie może być w opisie funkcji
+    let returned = if let Some(AstReturnType::Value(TypeName::Builtin(d))) = &c.returns { Some(*d) } else { None };
+    if arg_types.iter().copied().chain(returned).any(|t| t == DataType::Record || t.element() == Some(DataType::Record)) {
+        return Err(sql_err_at("0A000", "parameters and results of type record are not supported yet", name.pos()));
     }
     let mut resolved_row_of = c.row_of.clone();
     let resolved_returns = match &c.returns {
@@ -1946,7 +1973,7 @@ pub(super) fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Ve
                     out.push(Dependent::Default { schema: schema.clone(), table: table.clone(), column: c.name.clone() });
                 }
             }
-            let scope = [ScopeTable { schema: Some(&schema), visible: &table, table: &t, offset: 0 }];
+            let scope = [ScopeTable { schema: Some(&schema), visible: &table, table: &t, offset: 0, row: TableRow::Stored }];
             let b = Binder { tables: &scope, ..plain };
             for c in &t.checks {
                 if calls_function(&b.boolean(&c.expr, "CHECK")?, &signature) {

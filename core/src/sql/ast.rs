@@ -182,8 +182,16 @@ pub enum Expr {
     Cast { expr: Box<Expr>, to: TypeName, pos: usize },
     /// `expr COLLATE [schema.]"nazwa"`
     Collate { expr: Box<Expr>, collation: ObjectName, pos: usize },
-    /// `(a, b)` albo `ROW(a, b)` – tylko w porównaniach (`rowcmp`).
+    /// `(a, b)` albo `ROW(a, b)`: wartość typu `record`, a obok drugiej krotki porównanie kolumn (`rowcmp`).
     Row(Vec<Expr>, usize),
+    /// `(wyrażenie).pole`
+    Field { expr: Box<Expr>, name: Name },
+    /// Pole o tym numerze (z rozwinięcia `(wyrażenie).*`).
+    FieldAt { expr: Box<Expr>, index: usize, name: String },
+    /// Tabela z `t.*` albo `s.t.*` jako jeden wiersz.
+    WholeRow { schema: Option<Name>, table: Name },
+    /// `(wyrażenie).*`: w liście SELECT, ROW i VALUES zamienia się na wszystkie pola, gdzie indziej znaczy cały wiersz.
+    Expand(Box<Expr>),
     /// `ARRAY[a, b]`; wewnętrzne `[...]` w `ARRAY[[1, 2], [3, 4]]` też są `Array`.
     Array(Vec<Expr>, usize),
     /// `ARRAY(SELECT ...)`
@@ -695,6 +703,15 @@ pub struct FuncRef {
     pub ordinality: bool,
     pub alias: Option<Name>,
     pub columns: Vec<Name>,
+    /// Kolejne funkcje z `ROWS FROM (f(...), g(...))`; ich wiersze stoją obok siebie.
+    pub others: Vec<FuncRef>,
+}
+
+impl FuncRef {
+    /// Argumenty wszystkich funkcji.
+    pub fn all_args(&self) -> impl Iterator<Item = &Expr> {
+        self.args.iter().chain(self.others.iter().flat_map(|f| &f.args))
+    }
 }
 
 /// Przecinek i CROSS JOIN to `Inner` bez warunku.
@@ -834,7 +851,7 @@ impl Expr {
     /// (używane dla CHECK, gdzie ich nie ma).
     pub fn visit_columns(&self, f: &mut dyn FnMut(Option<&Name>, &Name)) {
         match self {
-            Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) => {}
+            Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::WholeRow { .. } => {}
             Expr::Column { table, name, .. } => f(table.as_ref(), name),
             Expr::Window { call, over, .. } => {
                 call.visit_columns(f);
@@ -854,6 +871,9 @@ impl Expr {
             | Expr::IsUnknown { expr, .. }
             | Expr::Cast { expr, .. }
             | Expr::Collate { expr, .. }
+            | Expr::Field { expr, .. }
+            | Expr::FieldAt { expr, .. }
+            | Expr::Expand(expr)
             | Expr::Named(_, expr) => {
                 expr.visit_columns(f);
             }

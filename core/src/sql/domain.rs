@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use super::catalog::{self, Column, Table};
 use super::collation::{Collation, Derivation};
-use super::expr::{self, Binder, Bound, Lookup, ScopeTable, Subqueries, eval};
+use super::expr::{self, Binder, Bound, Lookup, ScopeTable, TableRow, Subqueries, eval};
 use super::parser;
 use super::types::{DataType, Value};
 use super::zone;
@@ -264,7 +264,7 @@ pub(crate) fn bind_check_expr(
         (col.collation_schema, col.collation_name, col.collation) = effective_collation(&map, parent);
     }
     let table = Table::in_schema(0, 0, String::new(), String::new(), vec![col], Vec::new(), String::new(), Vec::new(), Vec::new());
-    let scope = [ScopeTable { schema: None, visible: "", table: &table, offset: 0 }];
+    let scope = [ScopeTable { schema: None, visible: "", table: &table, offset: 0, row: TableRow::Stored }];
     let now = OnceCell::new();
     let b = Binder { tables: &scope, ..Binder::plain(&[], &now, lookup) };
     let (bound, ty, _) = expr::in_schema(lookup, &def.schema, || b.bind(&e))?;

@@ -150,6 +150,8 @@ pub fn is_function(name: &str) -> bool {
         name,
         "to_jsonb"
             | "to_json"
+            | "row_to_json"
+            | "array_to_json"
             | "jsonb_build_object"
             | "jsonb_build_array"
             | "json_build_object"
@@ -194,12 +196,29 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
                 call(JsonOp::ToJson, vec![a.0], Ty::Is(DataType::Json))
             })
         }
+        "row_to_json" | "array_to_json" => {
+            if name == "row_to_json" && matches!(args.first(), Some((_, Ty::Unknown, _))) {
+                args[0] = coerce(args[0].clone(), DataType::Record)?;
+            }
+            let fits = matches!(args.first(), Some((_, Ty::Is(t), _)) if if name == "row_to_json" { *t == DataType::Record } else { t.is_array() });
+            if !fits || args.len() > 2 {
+                return Err(missing());
+            }
+            if args.len() == 2 {
+                let (e, t, d) = coerce(args.remove(1), DataType::Boolean)?;
+                if t != Ty::Is(DataType::Boolean) {
+                    return Err(missing());
+                }
+                args.push((e, t, d));
+            }
+            Ok(call(JsonOp::ToJson, args.into_iter().map(|a| a.0).collect(), Ty::Is(DataType::Json)))
+        }
         "jsonb_build_object" | "json_build_object" => {
             if args.len() % 2 == 1 {
                 return Err(err("22023", "argument list must have even number of elements", None));
             }
             for (i, a) in args.iter().enumerate().step_by(2) {
-                if matches!(a.1, Ty::Is(t) if matches!(t, DataType::Json | DataType::Jsonb) || t.is_array()) {
+                if matches!(a.1, Ty::Is(t) if matches!(t, DataType::Json | DataType::Jsonb | DataType::Record) || t.is_array()) {
                     let msg = format!("argument {}: key must be scalar, not array, composite, or json", i + 1);
                     return Err(err("22023", msg, None));
                 }
@@ -488,9 +507,12 @@ pub fn eval_json(c: &JsonCall, row: &[Value], cx: Subqueries) -> Result<Value> {
             Value::Jsonb(json::delete_path(a.root(), &array_path(arr))?)
         }
         (JsonOp::ToJsonb, [v]) => jsonb(json::from_value(v)?),
-        (JsonOp::ToJson, [v]) => {
+        (JsonOp::ToJson, [v, pretty @ ..]) => {
             let mut s = String::new();
-            json::write_value(v, &mut s)?;
+            match pretty {
+                [Value::Boolean(true)] => json::write_lines(v, &mut s)?,
+                _ => json::write_value(v, &mut s)?,
+            }
             Value::Json(Json::from_stored(s))
         }
         (JsonOp::BuildObject { json }, args) => {

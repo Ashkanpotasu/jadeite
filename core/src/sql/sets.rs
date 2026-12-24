@@ -11,7 +11,7 @@ use super::ast::*;
 use super::catalog::{Column, Table};
 use super::collation::{Collation, Derivation};
 use super::exec::ColumnInfo;
-use super::expr::{Bound, ScopeTable, Ty, coerce, common_type, typed};
+use super::expr::{Bound, ScopeTable, TableRow, Ty, coerce, common_type, typed};
 use super::explain;
 use super::plan::{self, Context, Node, NodeKind, SelectPlan, select};
 use super::run::CteRows;
@@ -137,6 +137,7 @@ pub fn derived_with(visible: &str, names: &[Name], columns: Vec<ColumnInfo>, der
             collation_name,
             collation,
             enum_def: None,
+            shape: derivs.get(i).and_then(|d| if let Derivation::Fields(s) = d { Some(s.clone()) } else { None }),
             comment: None,
         }
     };
@@ -275,7 +276,7 @@ fn read_all(cx: Context, s: &Select, what: &str, t: &Table, kind: NodeKind, unty
         ..Select::default()
     };
     let node = Node { id: plan::new_ids(1), width: t.columns.len(), filter: None, kind };
-    let (mut plan, columns) = cx.select(&outer, &[], &[ScopeTable { schema: None, visible: "", table: t, offset: 0 }], &[], Some(node))?;
+    let (mut plan, columns) = cx.select(&outer, &[], &[ScopeTable { schema: None, visible: "", table: t, offset: 0, row: TableRow::Rows }], &[], Some(node))?;
     plan.untyped = untyped;
     Ok((plan, columns))
 }

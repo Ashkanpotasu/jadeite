@@ -13,7 +13,7 @@ use super::collation::{Collation, Derivation};
 use super::exec::ColumnInfo;
 use super::expand::{self, Expansion};
 use super::explain;
-use super::expr::{self, AggKind, Aggregate, Binder, Bound, Lookup, Merged, ScopeTable, Typed, coerce, common_type, comparable};
+use super::expr::{self, AggKind, Aggregate, Binder, Bound, Lookup, Merged, ScopeTable, TableRow, Typed, coerce, common_type, comparable};
 use super::sets::{Cte, Ctes, Recursive, SetPlan, derived_with, set_query, with_query};
 use super::srf::{self, FuncScan};
 use super::types::{DataType, Value, parse_text};
@@ -529,6 +529,8 @@ pub(crate) struct Leaf<'s> {
     pub(crate) table: Arc<Table>,
     pub(crate) kind: NodeKind,
     pub(crate) pos: usize,
+    /// Co znaczy sama nazwa tego źródła.
+    pub(crate) row: TableRow,
 }
 
 /// Wspólne dane analizy jednego SELECT.
@@ -605,7 +607,7 @@ impl<'a> Context<'a> {
             }
             (t.alias.is_none().then_some(rel_schema), table, kind)
         };
-        Ok(Leaf { schema, visible, table, kind, pos: t.name.pos() })
+        Ok(Leaf { schema, visible, table, kind, pos: t.name.pos(), row: TableRow::Rows })
     }
 
     /// Widok w FROM: jego zapytanie jak podzapytanie (bez dostępu do WITH i kolumn zapytania, które go czyta),
@@ -631,9 +633,23 @@ impl<'a> Context<'a> {
     /// Tabele z FROM, od lewej do prawej.
     pub(crate) fn leaves<'s>(&self, from: &'s From, out: &mut Vec<Leaf<'s>>) -> Result<()> {
         match from {
-            From::Join { left, right, .. } => {
+            From::Join { left, right, kind, .. } => {
+                let first = out.len();
                 self.leaves(left, out)?;
-                self.leaves(right, out)
+                let middle = out.len();
+                self.leaves(right, out)?;
+                let nullable = |l: &mut Leaf| {
+                    if l.row == TableRow::Rows {
+                        l.row = TableRow::Nullable;
+                    }
+                };
+                if matches!(kind, JoinKind::Right | JoinKind::Full) {
+                    out[first..middle].iter_mut().for_each(nullable);
+                }
+                if matches!(kind, JoinKind::Left | JoinKind::Full) {
+                    out[middle..].iter_mut().for_each(nullable);
+                }
+                Ok(())
             }
             From::Table(t) => {
                 out.push(self.table(t)?);
@@ -647,7 +663,7 @@ impl<'a> Context<'a> {
                         .iter()
                         .map(|l| {
                             offset += l.table.columns.len();
-                            ScopeTable { schema: l.schema.as_deref(), visible: l.visible, table: &l.table, offset: offset - l.table.columns.len() }
+                            ScopeTable { schema: l.schema.as_deref(), visible: l.visible, table: &l.table, offset: offset - l.table.columns.len(), row: l.row }
                         })
                         .collect();
                     let outer = self.binder(&scope, &[]);
@@ -669,7 +685,7 @@ impl<'a> Context<'a> {
                 } else {
                     NodeKind::Select(plan)
                 };
-                out.push(Leaf { schema: None, visible, table, kind, pos });
+                out.push(Leaf { schema: None, visible, table, kind, pos, row: TableRow::Rows });
                 Ok(())
             }
             From::Function(f) => {
@@ -679,7 +695,7 @@ impl<'a> Context<'a> {
                     .iter()
                     .map(|l| {
                         offset += l.table.columns.len();
-                        ScopeTable { schema: l.schema.as_deref(), visible: l.visible, table: &l.table, offset: offset - l.table.columns.len() }
+                        ScopeTable { schema: l.schema.as_deref(), visible: l.visible, table: &l.table, offset: offset - l.table.columns.len(), row: l.row }
                     })
                     .collect();
                 let (scan, mut columns, derivs) = srf::bind(&self.binder(&scope, &[]), f)?;
@@ -687,12 +703,13 @@ impl<'a> Context<'a> {
                 if let (true, Some(a)) = (scan.is_scalar(), &f.alias) {
                     columns[0].name = a.text.clone();
                 }
+                let row = if scan.is_value(columns.len()) { TableRow::Scalar } else { TableRow::Rows };
                 if scan.ordinality {
                     columns.push(ColumnInfo { name: "ordinality".into(), data_type: DataType::BigInt });
                 }
                 let pos = f.alias.as_ref().map_or(f.name.pos(), |a| a.pos);
                 let table = derived_with(visible, &f.columns, columns, &derivs, pos)?;
-                out.push(Leaf { schema: None, visible, table, kind: NodeKind::Function(Arc::new(scan)), pos });
+                out.push(Leaf { schema: None, visible, table, kind: NodeKind::Function(Arc::new(scan)), pos, row });
                 Ok(())
             }
         }
@@ -872,7 +889,11 @@ fn first_select(s: &Select) -> &Select {
 /// Nazwa kolumny wyniku bez aliasu (reguły PostgreSQL).
 pub fn output_name(e: &Expr) -> String {
     match e {
-        Expr::Column { name, .. } => name.text.clone(),
+        Expr::Column { name, .. } | Expr::Field { name, .. } => name.text.clone(),
+        Expr::FieldAt { name, .. } => name.clone(),
+        Expr::WholeRow { table, .. } => table.text.clone(),
+        Expr::Expand(e) => output_name(e),
+        Expr::Row(..) => "row".into(),
         // operator jednoargumentowy zapisany jako wywołanie (`~ x`, `|/ x`) nie daje nazwy
         Expr::Call { name, .. } if matches!(name.as_str(), "~" | "|/" | "||/") => "?column?".into(),
         Expr::Call { name, .. } => name.clone(),
@@ -899,7 +920,7 @@ pub fn output_name(e: &Expr) -> String {
 /// Kolumna, od której element listy bez aliasu bierze nazwę (`t.a`, `a::text`) – jak w [`output_name`].
 fn column_named(e: &Expr) -> Option<&Name> {
     match e {
-        Expr::Column { name, .. } => Some(name),
+        Expr::Column { name, .. } | Expr::Field { name, .. } => Some(name),
         Expr::Cast { expr, .. } | Expr::Collate { expr, .. } => column_named(expr),
         _ => None,
     }
@@ -917,16 +938,41 @@ pub fn bind_items_with_derivations(
     let mut derivs = Vec::new();
     let mut columns = Vec::new();
     let mut untyped = Vec::new();
+    // `VALUES (t.*, 1)`: nazwy `column1`, `column2`... liczą się po rozwinięciu
+    let numbered = list.iter().any(|i| matches!(i, SelectItem::Expr { expr: Expr::Expand(_), alias: Some(_), .. }));
+    let mut add = |items: &mut Vec<Bound>, derivs: &mut Vec<Derivation>, columns: &mut Vec<ColumnInfo>, e: &Expr, name: String| {
+        let mut bound = b.bind(e)?;
+        if let Some(t) = targets.get(items.len()) {
+            bound = coerce(bound, *t)?;
+        }
+        if bound.1 == expr::Ty::Unknown {
+            untyped.push(items.len());
+        }
+        let (bound, data_type, deriv) = expr::output_with_derivation(bound)?;
+        items.push(bound);
+        derivs.push(deriv);
+        columns.push(ColumnInfo { name: if numbered { format!("column{}", items.len()) } else { name }, data_type });
+        Ok::<_, Error>(())
+    };
     for item in list {
         match item {
             SelectItem::All { schema, table: q, pos } => {
                 let one;
                 let tables = match q {
                     None => b.tables,
-                    Some(q) => {
-                        one = [*b.qualified(schema.as_ref(), q).ok_or_else(|| b.no_table(schema.as_ref(), q))?];
-                        &one[..]
-                    }
+                    Some(q) => match b.qualified(schema.as_ref(), q) {
+                        Some(t) => {
+                            one = [*t];
+                            &one[..]
+                        }
+                        // tabela z zapytania zewnętrznego albo zmienna wierszowa PL/pgSQL
+                        None => {
+                            for (name, e) in b.expand_row(&Expr::WholeRow { schema: schema.clone(), table: q.clone() })? {
+                                add(&mut items, &mut derivs, &mut columns, &e, name)?;
+                            }
+                            continue;
+                        }
+                    },
                 };
                 if tables.is_empty() {
                     return Err(sql_err_at("42601", "SELECT * with no tables specified is not valid", *pos));
@@ -938,12 +984,7 @@ pub fn bind_items_with_derivations(
                         Shown::Merged(m) => (m.expr.clone(), m.ty, m.derivation.clone(), None),
                         Shown::Column(t, i) => {
                             let c = &t.table.columns[i];
-                            let d = if c.ty.is_collatable() {
-                                Derivation::from_column(c.collation_schema.as_deref(), c.collation_name.as_deref(), &c.collation)
-                            } else {
-                                Derivation::None
-                            };
-                            (Bound::Column(t.offset + i), c.ty, d, Some((t, i)))
+                            (Bound::Column(t.offset + i), c.ty, c.derivation(), Some((t, i)))
                         }
                     };
                     items.push(bound);
@@ -955,21 +996,16 @@ pub fn bind_items_with_derivations(
                     r.star(*pos, &expanded);
                 }
             }
+            SelectItem::Expr { expr: Expr::Expand(e), .. } => {
+                for (name, e) in b.expand_row(e)? {
+                    add(&mut items, &mut derivs, &mut columns, &e, name)?;
+                }
+            }
             SelectItem::Expr { expr: e, alias, end } => {
                 if let (None, Some(r), Some(name)) = (alias, b.session.and_then(|s| s.recorder()), column_named(e)) {
                     r.item(name.pos, *end);
                 }
-                let mut bound = b.bind(e)?;
-                if let Some(t) = targets.get(items.len()) {
-                    bound = coerce(bound, *t)?;
-                }
-                if bound.1 == expr::Ty::Unknown {
-                    untyped.push(items.len());
-                }
-                let (bound, data_type, deriv) = expr::output_with_derivation(bound)?;
-                items.push(bound);
-                derivs.push(deriv);
-                columns.push(ColumnInfo { name: alias.clone().unwrap_or_else(|| output_name(e)), data_type });
+                add(&mut items, &mut derivs, &mut columns, e, alias.clone().unwrap_or_else(|| output_name(e)))?;
             }
         }
     }
@@ -1024,7 +1060,7 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
             let (mut plan, columns) = cx.select(
                 s,
                 targets,
-                &[ScopeTable { schema: leaf.schema.as_deref(), visible: leaf.visible, table: &leaf.table, offset: 0 }],
+                &[ScopeTable { schema: leaf.schema.as_deref(), visible: leaf.visible, table: &leaf.table, offset: 0, row: TableRow::Rows }],
                 &[],
                 Some(node),
             )?;
@@ -1055,11 +1091,11 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
             lock_plan(&s.locks, &described)
         }
     };
-    for Leaf { schema, visible, table, kind, pos } in &mut leaves {
+    for Leaf { schema, visible, table, kind, pos, row } in &mut leaves {
         if !visible.is_empty() && tables.iter().any(|t| t.visible == *visible) {
             return Err(sql_err_at("42712", format!("table name \"{visible}\" specified more than once"), *pos));
         }
-        tables.push(ScopeTable { schema: schema.as_deref(), visible, table, offset });
+        tables.push(ScopeTable { schema: schema.as_deref(), visible, table, offset, row: *row });
         kinds.push(std::mem::replace(kind, NodeKind::Rows(Arc::default())));
         offset += table.columns.len();
     }

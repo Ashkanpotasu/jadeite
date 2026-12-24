@@ -18,6 +18,7 @@ use super::builtin;
 use super::stats::Regression;
 use super::plan::{self, Context, SelectPlan, SortKey};
 use super::orderedset::{self, OrderedSet};
+use super::record::{self, RecordOp, eval_record};
 use super::rowcmp;
 use super::run::Results;
 use super::datetime::{self, DAY};
@@ -100,6 +101,8 @@ pub enum Bound {
     Array(Box<ArrayCall>),
     /// Funkcja użytkownika.
     User(Box<UserCall>),
+    /// Wiersz jako wartość i jego pola.
+    Record(Box<RecordOp>),
     /// Sprawdzenie ograniczeń domeny (`CAST`, `INSERT`, `UPDATE`, argument funkcji).
     DomainCheck(Box<DomainCheckExpr>),
 }
@@ -477,6 +480,7 @@ impl Bound {
             Bound::Vec(c) => c.args.iter_mut().collect(),
             Bound::Array(c) => c.args.iter_mut().collect(),
             Bound::User(c) => c.args.iter_mut().collect(),
+            Bound::Record(r) => r.children_mut(),
             // Uwaga: `d.levels`/`d.elem_levels` używają syntetycznej kolumny 0 (`VALUE`), więc chodzimy tylko po `d.expr`!
             Bound::DomainCheck(d) => vec![&mut d.expr],
         }
@@ -629,6 +633,7 @@ impl Bound {
             }
             Bound::Json(c) => c.args.iter().for_each(|e| e.columns(out)),
             Bound::Call(c) => c.args.iter().for_each(|e| e.columns(out)),
+            Bound::Record(r) => r.columns(out),
             e => {
                 if let Bound::Subquery(q) = e {
                     out.extend(q.outer.iter().filter(|o| o.0 == 1).map(|o| o.1));
@@ -823,6 +828,9 @@ pub fn comparable(op: &str, l: Typed, r: Typed) -> Result<(Typed, Typed)> {
         }
         (Ty::Is(a), Ty::Is(b)) if a.comparable(b) => {
             zone::depends_on_types(a, b);
+            if a == DataType::Record {
+                record::check_shapes(&l.2, &r.2)?;
+            }
             Ok((l, r))
         }
         _ => Err(no_operator(op, before.0, before.1)),
@@ -871,13 +879,7 @@ pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType
         };
     }
     let t = common.unwrap_or(DataType::Text);
-    let deriv = if !t.is_collatable() {
-        Derivation::None
-    } else if deriv == Derivation::None {
-        Derivation::Default
-    } else {
-        deriv
-    };
+    let deriv = deriv.fit(t);
     let mut out = Vec::with_capacity(args.len());
     for a in args {
         let (e, ty, _) = coerce(a, t)?;
@@ -1251,6 +1253,20 @@ pub struct ScopeTable<'a> {
     pub table: &'a Table,
     /// Numer jej pierwszej kolumny w połączonym wierszu.
     pub offset: usize,
+    pub row: TableRow,
+}
+
+/// Co znaczy sama nazwa tabeli w wyrażeniu (`SELECT t FROM t`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TableRow {
+    /// Cały wiersz.
+    Rows,
+    /// To samo po stronie uzupełnianej NULL-ami w złączeniu zewnętrznym: wiersz z samych NULL-i to brak wiersza.
+    Nullable,
+    /// Funkcja z FROM, która daje jedną wartość: nazwa znaczy tę wartość.
+    Scalar,
+    /// Wyrażenie zapisane w opisie tabeli (CHECK, indeks): cały wiersz jest niedozwolony, bo jego pola zmieniałby `ALTER TABLE`.
+    Stored,
 }
 
 /// Kolumna scalona przez `JOIN ... USING (nazwa)`.
@@ -1756,12 +1772,8 @@ impl<'a> Binder<'a> {
     #[inline(never)]
     fn user_call(&self, schema: Option<&Name>, name: &str, call: CallArgs, pos: usize) -> Result<Typed> {
         let (func, args) = self.choose(schema, name, call, pos)?;
-        if !func.returns_rows() {
+        if !func.set {
             return Ok(routine::value(func, args));
-        }
-        if func.return_type == super::ast::ReturnType::Record {
-            let msg = format!("function {} returns a row with several columns, so it is supported only in FROM", func.signature());
-            return Err(sql_err("0A000", msg));
         }
         self.user_rows(func, args)
     }
@@ -1940,7 +1952,7 @@ impl<'a> Binder<'a> {
             "bool_or" if ty == DataType::Boolean => (AggKind::BoolOr, ty, Derivation::None),
             "jsonb_agg" => (AggKind::JsonbAgg, DataType::Jsonb, Derivation::None),
             "jsonb_object_agg" if args.len() == 2 => (AggKind::JsonbObjectAgg, DataType::Jsonb, Derivation::None),
-            "json_agg" => (AggKind::JsonAgg { array: ty.element().is_some() }, DataType::Json, Derivation::None),
+            "json_agg" => (AggKind::JsonAgg { array: ty.element().is_some() || ty == DataType::Record }, DataType::Json, Derivation::None),
             "json_object_agg" if args.len() == 2 => (AggKind::JsonObjectAgg, DataType::Json, Derivation::None),
             "string_agg" if args.len() == 2 && ty == DataType::Text => (AggKind::StringAggText, DataType::Text, in_deriv),
             "string_agg" if args.len() == 2 && ty == DataType::Bytea => (AggKind::StringAggBytes, DataType::Bytea, Derivation::None),
@@ -2002,13 +2014,13 @@ impl<'a> Binder<'a> {
                 r.column(t, i, name, table, level == 0);
             }
         };
-        let col_deriv = |t: &ScopeTable, i: usize| {
-            let c = &t.table.columns[i];
-            if c.ty.is_collatable() { Derivation::from_column(c.collation_schema.as_deref(), c.collation_name.as_deref(), &c.collation) } else { Derivation::None }
-        };
+        let col_deriv = |t: &ScopeTable, i: usize| t.table.columns[i].derivation();
         let find = |t: &ScopeTable| {
             t.table.column(&name.text).map(|i| (Bound::Column(t.offset + i), t.table.columns[i].ty, col_deriv(t, i)))
         };
+        let ambiguous = || sql_err_at("42702", format!("column reference \"{}\" is ambiguous", name.text), name.pos);
+        // podzapytanie i funkcja mogą mieć dwie kolumny o tej samej nazwie
+        let twice = |t: &ScopeTable, i: usize| t.table.columns[i + 1..].iter().any(|c| c.name == name.text);
         if let Some(q) = table {
             let Some(t) = self.qualified(schema, q) else { return Ok(None) };
             let shown = match schema {
@@ -2017,6 +2029,9 @@ impl<'a> Binder<'a> {
             };
             let missing = || sql_err_at("42703", format!("column {shown}.{} does not exist", name.text), name.pos);
             let i = t.table.column(&name.text).ok_or_else(missing)?;
+            if twice(t, i) {
+                return Err(ambiguous());
+            }
             note(t, i);
             return Ok(Some((Bound::Column(t.offset + i), t.table.columns[i].ty, col_deriv(t, i))));
         }
@@ -2024,17 +2039,19 @@ impl<'a> Binder<'a> {
         let merged = self.merged.iter().rev().find(|m| m.name == name.text);
         let hidden = |e: &Bound| matches!((merged, e), (Some(m), Bound::Column(c)) if m.hides.contains(c));
         let mut found = self.tables.iter().filter_map(|t| find(t).map(|f| (t, f))).filter(|(_, (e, _, _))| !hidden(e));
+        let mut repeated = false;
         let first = match merged {
             Some(m) => Some((m.expr.clone(), m.ty, m.derivation.clone())),
             None => found.next().map(|(t, (e, ty, d))| {
                 if let Bound::Column(c) = e {
                     note(t, c - t.offset);
+                    repeated = twice(t, c - t.offset);
                 }
                 (e, ty, d)
             }),
         };
-        if found.next().is_some() {
-            return Err(sql_err_at("42702", format!("column reference \"{}\" is ambiguous", name.text), name.pos));
+        if repeated || found.next().is_some() {
+            return Err(ambiguous());
         }
         Ok(first)
     }
@@ -2065,6 +2082,15 @@ impl<'a> Binder<'a> {
             }
             scope = b.outer;
             level += 1;
+        }
+        if schema.is_none()
+            && table.is_none()
+            && let Some(found) = self.table_row(None, name)?
+        {
+            if let Some(v) = self.vars {
+                ambiguous(v, None, name)?;
+            }
+            return Ok(found);
         }
         if schema.is_none()
             && let Some(v) = self.vars
@@ -2120,7 +2146,10 @@ impl<'a> Binder<'a> {
             return self.bind_rows(e);
         }
         Ok(match e {
-            Expr::Row(..) => return self.bind_rows(e),
+            Expr::Row(items, _) => self.row_constructor(items)?,
+            Expr::Field { .. } | Expr::FieldAt { .. } => self.bind_field(e)?,
+            Expr::WholeRow { schema, table } => self.whole_row(schema.as_ref(), table)?,
+            Expr::Expand(e) => self.bind(e)?,
             Expr::Named(n, _) => return Err(sql_err_at("42601", "a named argument is allowed only in a function call", n.pos)),
             Expr::Array(list, pos) => at(self.array(list, None), *pos)?,
             Expr::Subscript { .. } | Expr::QuantifiedArray { .. } | Expr::ArraySelect(..) => self.bind_array(e)?,
@@ -2385,7 +2414,7 @@ impl<'a> Binder<'a> {
                         d
                     }
                 } else {
-                    Derivation::None
+                    d.fit(to)
                 };
                 let b = if to.has_domain() {
                     self.wrap_domain(e, to, true)?
@@ -2453,11 +2482,7 @@ impl<'a> Binder<'a> {
             Expr::ArraySelect(s, pos) => {
                 let (plan, ty, deriv) = at(self.subquery(s, true), *pos)?;
                 let elem = ty.element().unwrap_or(ty).general();
-                let d = if elem.array_of().is_collatable() {
-                    if deriv == Derivation::None { Derivation::Default } else { deriv }
-                } else {
-                    Derivation::None
-                };
+                let d = deriv.fit(elem.array_of());
                 (Bound::Subquery(Box::new(Subquery::new(SubqueryKind::Array(ty.general()), plan))), Ty::Is(elem.array_of()), d)
             }
             _ => unreachable!("called only for array expressions"),
@@ -2851,7 +2876,10 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<Va
             let same = cmp_with(collation, &l, &r).map_or(l.is_null() && r.is_null(), Ordering::is_eq);
             boolean(Some(same == *not))
         }
-        Bound::IsNull { expr, not } => boolean(Some(eval(expr, row, cx)?.is_null() != *not)),
+        Bound::IsNull { expr, not } => boolean(Some(match &*eval(expr, row, cx)? {
+            Value::Record(r) => r.is_null_test(*not),
+            v => v.is_null() != *not,
+        })),
         Bound::IsBool { expr, value, not } => boolean(Some((eval_bool(expr, row, cx)? == Some(*value)) != *not)),
         Bound::In(i) => {
             let v = eval(&i.expr, row, cx)?;
@@ -2981,6 +3009,7 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
         Bound::Vec(c) => Cow::Owned(vecfn::eval_vec(c, row, cx)?),
         Bound::Array(c) => Cow::Owned(arrayfn::eval_array(c, row, cx)?),
         Bound::User(c) => Cow::Owned(routine::eval_call(c, row, cx)?),
+        Bound::Record(r) => Cow::Owned(eval_record(r, row, cx)?),
         Bound::DomainCheck(d) => {
             let v = cast(eval(&d.expr, row, cx)?.into_owned(), d.storage_type, d.explicit)?;
             domain::check_value(&v, d.is_array, &d.elem_levels, &d.levels, cx)?;
