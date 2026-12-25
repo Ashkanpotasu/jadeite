@@ -99,6 +99,8 @@ const SEQUENCE_TAG: u8 = 3;
 const INDEX_TAG: u8 = 4;
 const VIEW_TAG: u8 = 6;
 const COLLATION_TAG: u8 = 7;
+/// Polityki dostępu do wierszy (format 29): `[16]<schemat>\0<tabela>\0<polityka>`.
+const POLICY_TAG: u8 = 16;
 /// Funkcje: za nazwą i zerem stoją jeszcze typy argumentów, bo warianty jednej funkcji różnią się tylko nimi.
 const FUNCTION_TAG: u8 = 8;
 /// Schematy (format 25): pusty klucz `[9]` = jawna lista schematów istnieje; `[9]<schemat>` = schemat istnieje.
@@ -215,7 +217,10 @@ const SECURITY_INVOKER: u8 = 8;
 /// Wersja 11 (format 27) ma za nimi numery indeksów z `NULLS NOT DISTINCT`.
 /// Wersja 12 (też format 27) ma za nimi ograniczenia CHECK i klucze obce, których stare wiersze nie są sprawdzone (`NOT VALID`).
 /// Wersja 13 (format 28) ma za nimi indeksy zakresów i operatory ograniczeń `EXCLUDE`.
-const TABLE_VERSION: u8 = 13;
+/// Wersja 14 (format 29) ma na końcu bajt flag: [`ROW_SECURITY`], [`FORCE_ROW_SECURITY`].
+const TABLE_VERSION: u8 = 14;
+const ROW_SECURITY: u8 = 1;
+const FORCE_ROW_SECURITY: u8 = 2;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
 const PARTIAL: u8 = 4;
 /// Indeks GIN (format 14): za częściami bajt klasy operatorów każdej z nich ([`Ops::code`]).
@@ -887,6 +892,10 @@ pub struct Table {
     pub computes: bool,
     /// Kolumny, których nie może czytać rola wiążąca instrukcję (0.13.0, 25a2). Tylko w opisie zrobionym na czas wiązania, nigdy w pamięci.
     pub denied: Option<Arc<privileges::Denied>>,
+    /// `ENABLE ROW LEVEL SECURITY` (0.13.0, 25a4): o widocznych wierszach decydują polityki.
+    pub row_security: bool,
+    /// `FORCE ROW LEVEL SECURITY`: polityki dotyczą też właściciela.
+    pub force_security: bool,
 }
 
 impl Table {
@@ -1005,7 +1014,7 @@ impl Table {
     ) -> Table {
         checks.sort_by(|a, b| a.name.cmp(&b.name));
         let (stored, foreign, triggers) = (vec![], vec![], vec![]);
-        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows, comment: None, pk_comments: [None, None], virtuals: Arc::default(), computes: false, denied: None };
+        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows, comment: None, pk_comments: [None, None], virtuals: Arc::default(), computes: false, denied: None, row_security: false, force_security: false };
         t.layout();
         t
     }
@@ -1086,7 +1095,11 @@ impl Table {
     pub fn may_read(&self, i: usize) -> Result<()> {
         match &self.denied {
             Some(d) if d.columns[i] => Err(privileges::denied(&d.object)),
-            _ => Ok(()),
+            Some(d) => {
+                d.read.mark();
+                Ok(())
+            }
+            None => Ok(()),
         }
     }
 
@@ -1219,6 +1232,9 @@ pub(super) fn has_key<P: PageRead>(p: P, key: &[u8]) -> Result<bool> {
 pub(super) fn describe_key(p: &mut dyn PageRead, key: &[u8]) -> Result<String> {
     let kind = kind_of_key(key);
     Ok(match kind {
+        None if let Some(n) = key.strip_prefix(&[POLICY_TAG]).and_then(|n| std::str::from_utf8(n).ok()).and_then(|n| PolicyName::of("", n)) => {
+            format!("policy {} on table {}", n.policy, display_object(n.schema, n.table))
+        }
         None => format!("database {}", super::system::CATALOG),
         Some(Kind::Schema) => format!("schema {}", String::from_utf8_lossy(&key[1..])),
         Some(Kind::Function) => {
@@ -1375,6 +1391,9 @@ pub(crate) fn quote_ident(s: &str) -> String {
 }
 
 pub(crate) fn display_object(schema: &str, name: &str) -> String {
+    if let Some(p) = PolicyName::of(schema, name) {
+        return format!("{} on table {}", quote_ident(p.policy), display_object(p.schema, p.table));
+    }
     if schema == DEFAULT_SCHEMA || super::temp::is_temp_schema(schema) {
         quote_ident(name)
     } else {
@@ -1619,6 +1638,7 @@ fn encode_table(t: &Table) -> Vec<u8> {
         out.push(u8::from(!ix.exclude.is_empty()));
         out.extend(ix.exclude.iter().map(|o| o.code()));
     }
+    out.push(if t.row_security { ROW_SECURITY } else { 0 } | if t.force_security { FORCE_ROW_SECURITY } else { 0 });
     out
 }
 
@@ -2185,6 +2205,10 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
     if materialized.is_some() && !triggers.is_empty() {
         return Err(corrupt());
     }
+    let security = if version >= 14 { r.u8()? } else { 0 };
+    if security & !(ROW_SECURITY | FORCE_ROW_SECURITY) != 0 || materialized.is_some() && security != 0 {
+        return Err(corrupt());
+    }
     r.finish()?;
     // sortowania kolumn rozwiązujemy po wczytaniu wersji 9 (z pełnym schematem)
     for c in &mut columns {
@@ -2221,6 +2245,8 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
     t.on_commit = on_commit;
     t.comment = comment;
     t.pk_comments = pk_comments;
+    t.row_security = security & ROW_SECURITY != 0;
+    t.force_security = security & FORCE_ROW_SECURITY != 0;
     Ok(t)
 }
 
@@ -2353,6 +2379,7 @@ pub fn delete_table_entry<P: PageWrite>(pager: &mut P, schema: &str, name: &str)
 pub fn rename_table<P: PageWrite>(pager: &mut P, t: &mut Table, name: &str) -> Result<()> {
     BTree::new(&mut *pager, Root::Catalog).delete(&obj_key(TABLE_TAG, &t.schema, &t.name))?;
     privileges::moved(pager, &table_key(&t.schema, &t.name), &table_key(&t.schema, name))?;
+    move_policies(pager, [&t.schema, &t.name], [&t.schema, name])?;
     t.name = name.to_string();
     for ix in t.indexes.iter().map(|ix| &ix.name).chain(Some(&t.pk_name).filter(|n| !n.is_empty())) {
         register_index(pager, &t.schema, ix, name)?;
@@ -2415,6 +2442,9 @@ pub fn drop_table<P: PageWrite>(pager: &mut P, t: &Table) -> Result<()> {
         if let Some(seq) = load_sequence(&mut *pager, &t.schema, name)? {
             drop_sequence(pager, &seq)?;
         }
+    }
+    for v in load_policies(&mut *pager, &t.schema, &t.name)? {
+        drop_view(pager, &v.schema, &v.name)?;
     }
     BTree::new(&mut *pager, Root::Catalog).delete(&obj_key(TABLE_TAG, &t.schema, &t.name))?;
     pager.header_mut().schema_version += 1;
@@ -2721,6 +2751,63 @@ pub struct View {
     pub comment: Comment,
     /// Tyle, co kolumn.
     pub column_comments: Vec<Comment>,
+    /// To nie widok, tylko polityka dostępu do wierszy ([`Policy`]).
+    pub policy: Option<Policy>,
+}
+
+/// Polityka dostępu do wierszy (0.13.0, 25a4). Jej wyrażenia leżą w katalogu jak zapytanie widoku nad jej tabelą:
+/// `SELECT (USING) AS "using", (WITH CHECK) AS "check" FROM schemat.tabela` (brak części = `true` i flaga). Dzięki temu zależności
+/// i zmiany nazw działają tak samo jak w widokach. W pamięci to [`View`] z pustym schematem i nazwą [`PolicyName::join`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Policy {
+    pub command: PolicyCommand,
+    pub permissive: bool,
+    /// Numery ról; puste = `PUBLIC`.
+    pub roles: Vec<u32>,
+    pub using: bool,
+    pub check: bool,
+}
+
+/// Czego dotyczy polityka (`FOR ...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyCommand {
+    All,
+    Select,
+    Insert,
+    Update,
+    Delete,
+}
+
+impl PolicyCommand {
+    const LIST: [PolicyCommand; 5] = [PolicyCommand::All, PolicyCommand::Select, PolicyCommand::Insert, PolicyCommand::Update, PolicyCommand::Delete];
+}
+
+const POLICY_VERSION: u8 = 1;
+const PERMISSIVE: u8 = 1;
+const HAS_USING: u8 = 2;
+const HAS_CHECK: u8 = 4;
+
+/// Nazwa polityki rozłożona na części.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PolicyName<'a> {
+    pub schema: &'a str,
+    pub table: &'a str,
+    pub policy: &'a str,
+}
+
+impl<'a> PolicyName<'a> {
+    /// Nazwa [`View`]-a, który jest polityką; `None` = zwykły widok (ma schemat).
+    pub fn of(schema: &str, name: &'a str) -> Option<PolicyName<'a>> {
+        if !schema.is_empty() {
+            return None;
+        }
+        let mut parts = name.splitn(3, '\0');
+        Some(PolicyName { schema: parts.next()?, table: parts.next()?, policy: parts.next()? })
+    }
+
+    pub fn join(&self) -> String {
+        [self.schema, self.table, self.policy].join("\0")
+    }
 }
 
 impl View {
@@ -2738,16 +2825,22 @@ impl View {
         let reusable = parsed.reusable;
         let super::ast::Statement::Select(query) = parsed.stmt else { return None };
         let column_comments = vec![None; columns.len()];
-        Some(View { schema, name, text, query: *query, columns, deps, reusable, options, materialized, triggers: Vec::new(), comment: None, column_comments })
+        Some(View { schema, name, text, query: *query, columns, deps, reusable, options, materialized, triggers: Vec::new(), comment: None, column_comments, policy: None })
     }
 
     /// Przejmuje z poprzedniej postaci tego widoku to, czego nie ma w jego zapytaniu: wyzwalacze i komentarze.
     pub fn replacing(mut self, old: &View) -> View {
         self.triggers = old.triggers.clone();
         self.comment = old.comment.clone();
+        self.policy = old.policy.clone();
         // `CREATE OR REPLACE VIEW` może tylko dopisać kolumny na końcu, a zmiana nazwy zostawia ich kolejność
         self.column_comments.iter_mut().zip(&old.column_comments).for_each(|(new, old)| new.clone_from(old));
         self
+    }
+
+    /// Nazwa polityki; `None` = to widok.
+    pub fn policy_name(&self) -> Option<PolicyName<'_>> {
+        PolicyName::of(&self.schema, &self.name)
     }
 
     /// Czy widok używa kolumny `column` (`None` = czegokolwiek) z relacji `(schema, relation)`?
@@ -2856,7 +2949,131 @@ pub fn decode_view(schema: &str, name: &str, data: &[u8]) -> Result<View> {
     Ok(View { triggers, comment, column_comments, ..v })
 }
 
+/// Klucz tabeli, której dotyczy polityka spod klucza `key`; `None` = to nie polityka.
+pub(super) fn table_of_policy(key: &[u8]) -> Option<Vec<u8>> {
+    let name = std::str::from_utf8(key.strip_prefix(&[POLICY_TAG])?).ok()?;
+    PolicyName::of("", name).map(|n| table_key(n.schema, n.table))
+}
+
+fn policy_key(name: &str) -> Vec<u8> {
+    [&[POLICY_TAG], name.as_bytes()].concat()
+}
+
+/// Kolumny zapytania polityki: zawsze te same, więc w pliku ich nie ma.
+pub(super) fn policy_columns() -> Vec<ColumnInfo> {
+    ["using", "check"].map(|name| ColumnInfo { name: name.into(), data_type: DataType::Boolean }).to_vec()
+}
+
+fn encode_policy(v: &View, p: &Policy) -> Vec<u8> {
+    let command = PolicyCommand::LIST.iter().position(|c| *c == p.command).unwrap_or_default();
+    let flags = [(p.permissive, PERMISSIVE), (p.using, HAS_USING), (p.check, HAS_CHECK)];
+    let mut out = vec![POLICY_VERSION, command as u8, flags.iter().filter(|f| f.0).map(|f| f.1).sum()];
+    put_varint(&mut out, p.roles.len() as u64);
+    p.roles.iter().for_each(|r| out.extend_from_slice(&r.to_le_bytes()));
+    put_str(&mut out, &v.text);
+    put_varint(&mut out, v.deps.len() as u64);
+    for d in &v.deps {
+        put_str(&mut out, &d.schema);
+        put_str(&mut out, &d.relation);
+        put_varint(&mut out, d.columns.len() as u64);
+        d.columns.iter().for_each(|c| put_str(&mut out, c));
+    }
+    put_comment(&mut out, &v.comment);
+    out
+}
+
+fn decode_policy(name: &str, data: &[u8]) -> Result<View> {
+    let corrupt = || Error::Corruption("malformed catalog entry of a row security policy".into());
+    if PolicyName::of("", name).is_none_or(|p| p.schema.is_empty() || p.table.is_empty() || p.policy.is_empty() || p.policy.contains('\0')) {
+        return Err(corrupt());
+    }
+    let mut r = Reader(data);
+    if r.u8()? != POLICY_VERSION {
+        return Err(corrupt());
+    }
+    let command = *PolicyCommand::LIST.get(usize::from(r.u8()?)).ok_or_else(corrupt)?;
+    let flags = r.u8()?;
+    let (using, check) = (flags & HAS_USING != 0, flags & HAS_CHECK != 0);
+    let bad = match command {
+        PolicyCommand::Select | PolicyCommand::Delete => check,
+        PolicyCommand::Insert => using,
+        PolicyCommand::All | PolicyCommand::Update => false,
+    };
+    if bad || flags & !(PERMISSIVE | HAS_USING | HAS_CHECK) != 0 {
+        return Err(corrupt());
+    }
+    let mut roles = Vec::new();
+    for _ in 0..r.len()? {
+        let role = u32::from_le_bytes(r.array()?);
+        if roles.contains(&role) {
+            return Err(corrupt());
+        }
+        roles.push(role);
+    }
+    let text = r.string()?;
+    let mut deps = Vec::new();
+    for _ in 0..r.len()? {
+        let (schema, relation) = (r.string()?, r.string()?);
+        let columns = (0..r.len()?).map(|_| r.string()).collect::<Result<_>>()?;
+        deps.push(Dependency { schema, relation, columns });
+    }
+    let comment = read_comment(&mut r)?;
+    r.finish()?;
+    let policy = Policy { command, permissive: flags & PERMISSIVE != 0, roles, using, check };
+    let v = View::new(String::new(), name.to_string(), text, policy_columns(), deps, ViewOptions::default(), false).ok_or_else(corrupt)?;
+    Ok(View { comment, policy: Some(policy), ..v })
+}
+
+fn read_policies(pager: &mut dyn PageRead, prefix: &[u8]) -> Result<Vec<View>> {
+    let mut it = Iter::new(Source::Borrowed(pager), Root::Catalog, Bound::Included(prefix), Bound::Unbounded);
+    it.set_end(prefix_end(prefix));
+    it.map(|entry| {
+        let (k, v) = entry?;
+        let bad = || Error::Corruption("invalid row security policy name in the catalog".into());
+        let name = std::str::from_utf8(k.strip_prefix(&[POLICY_TAG]).ok_or_else(bad)?).map_err(|_| bad())?;
+        decode_policy(name, &v)
+    })
+    .collect()
+}
+
+/// Polityki tabeli, w kolejności nazw.
+pub fn load_policies(pager: &mut dyn PageRead, schema: &str, table: &str) -> Result<Vec<View>> {
+    read_policies(pager, &policy_key(&PolicyName { schema, table, policy: "" }.join()))
+}
+
+pub fn load_all_policies(pager: &mut dyn PageRead) -> Result<Vec<View>> {
+    read_policies(pager, &[POLICY_TAG])
+}
+
+/// Widoki i polityki: wszystko, co ma zapisane zapytanie. **Kto poprawia zapisane teksty albo szuka zależności, bierze je stąd.**
+pub fn load_queries(pager: &mut dyn PageRead) -> Result<Vec<View>> {
+    let mut all = load_all_views(&mut *pager)?;
+    all.extend(load_all_policies(pager)?);
+    Ok(all)
+}
+
+/// Przenosi polityki razem z tabelą `[schemat, nazwa]`; ich teksty poprawiono wcześniej jak teksty widoków.
+pub fn move_policies<P: PageWrite>(pager: &mut P, from: [&str; 2], to: [&str; 2]) -> Result<()> {
+    for mut v in load_policies(&mut *pager, from[0], from[1])? {
+        drop_view(pager, &v.schema, &v.name)?;
+        let moved = v.policy_name().map(|p| PolicyName { schema: to[0], table: to[1], ..p }.join());
+        v.name = moved.unwrap_or_default();
+        save_view(pager, &v)?;
+    }
+    Ok(())
+}
+
+/// Klucz widoku albo polityki.
+fn query_key(schema: &str, name: &str) -> Vec<u8> {
+    if schema.is_empty() { policy_key(name) } else { obj_key(VIEW_TAG, schema, name) }
+}
+
+/// Widok albo (przy pustym schemacie) polityka.
 pub fn load_view<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<Option<View>> {
+    if schema.is_empty() {
+        let data = BTree::new(pager, Root::Catalog).get(&policy_key(name))?;
+        return data.map(|d| decode_policy(name, &d)).transpose();
+    }
     let data = BTree::new(pager, Root::Catalog).get(&obj_key(VIEW_TAG, schema, name))?;
     data.map(|d| decode_view(schema, name, &d)).transpose()
 }
@@ -2886,15 +3103,16 @@ pub fn load_views_in(pager: &mut dyn PageRead, schema: &str) -> Result<Vec<View>
     .collect()
 }
 
-/// Zapisuje (nowy lub zmieniony) widok.
+/// Zapisuje (nowy lub zmieniony) widok albo politykę.
 pub fn save_view<P: PageWrite>(pager: &mut P, v: &View) -> Result<()> {
-    BTree::new(&mut *pager, Root::Catalog).insert(&obj_key(VIEW_TAG, &v.schema, &v.name), &encode_view(v))?;
+    let data = v.policy.as_ref().map_or_else(|| encode_view(v), |p| encode_policy(v, p));
+    BTree::new(&mut *pager, Root::Catalog).insert(&query_key(&v.schema, &v.name), &data)?;
     pager.header_mut().schema_version += 1;
     Ok(())
 }
 
 pub fn drop_view<P: PageWrite>(pager: &mut P, schema: &str, name: &str) -> Result<()> {
-    BTree::new(&mut *pager, Root::Catalog).delete(&obj_key(VIEW_TAG, schema, name))?;
+    BTree::new(&mut *pager, Root::Catalog).delete(&query_key(schema, name))?;
     pager.header_mut().schema_version += 1;
     Ok(())
 }
@@ -3810,6 +4028,8 @@ struct Known {
     functions: Names<Arc<[Arc<Function>]>>,
     /// `(schemat, tabela)` → tabele, które mają do niej klucz obcy. `None` = jeszcze nie policzone.
     referrers: Option<ReferrerMap>,
+    /// Polityki dostępu do wierszy według `(schemat, tabela)`.
+    policies: Names<Arc<[View]>>,
     /// Nazwy funkcji i widoków, których wywołanie/czytanie może zapisać do bazy (punkt stały na wersję schematu).
     writing: Option<Arc<(HashSet<String>, HashSet<String>)>>,
     /// Typy użytkownika (`ENUM` i `DOMAIN`) wg `(schemat, nazwa)`.
@@ -4091,6 +4311,19 @@ impl Objects {
         Ok(found)
     }
 
+    /// Polityki dostępu do wierszy tabeli `(schema, table)`, w kolejności nazw.
+    pub fn policies(&self, p: &mut dyn PageRead, private: bool, schema: &str, table: &str) -> Result<Arc<[View]>> {
+        let (version, private) = (p.header().schema_version, private || p.has_private_schema());
+        if !private && let Some(v) = self.known(version, |k| k.policies.get(&(schema, table) as &dyn NamePair).cloned()) {
+            return Ok(v);
+        }
+        let list: Arc<[View]> = load_policies(p, schema, table)?.into();
+        if !private {
+            self.remember(version, |k| drop(k.policies.insert((schema.to_string(), table.to_string()), list.clone())));
+        }
+        Ok(list)
+    }
+
     /// Szybkie sprawdzenie bez blokady `RwLock`, czy w bieżącej wersji schematu istnieją jakiekolwiek obiekty zapisujące.
     pub fn has_writing_objects(&self, p: &mut dyn PageRead, private: bool) -> Result<bool> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
@@ -4116,12 +4349,14 @@ impl Objects {
         let view_refs: Vec<(String, Vec<String>, Vec<String>)> = if writing_fns.is_empty() {
             Vec::new()
         } else {
-            load_all_views(p)?
+            load_queries(p)?
                 .into_iter()
                 .map(|v| {
+                    // tabela, której polityka woła piszącą funkcję, pisze przy odczycie tak samo jak widok
+                    let shown = v.policy_name().map(|p| p.table.to_string());
                     let (mut calls, mut tables) = (Vec::new(), Vec::new());
                     super::parser::collect_calls(&super::ast::Statement::Select(Box::new(v.query)), &mut calls, &mut tables);
-                    (v.name, calls, tables)
+                    (shown.unwrap_or(v.name), calls, tables)
                 })
                 .collect()
         };

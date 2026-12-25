@@ -840,7 +840,6 @@ enum Kind {
     Refused(Error),
 }
 
-const POLICIES: &str = "Jadeite does not support row-level security yet";
 const LABELS: &str = "Jadeite does not support security labels";
 const REPLICATION: &str = "Jadeite has no logical replication";
 const STATISTICS: &str = "Jadeite keeps no planner statistics";
@@ -875,9 +874,7 @@ fn kind(sql: &str) -> Kind {
         ("security", "label") => Kind::Skip(LABELS),
         ("alter", "default") if is(&["alter", "default", "privileges"]) => Kind::Roles,
         ("reassign" | "drop", "owned") => Kind::Roles,
-        ("alter" | "create" | "drop", "policy") => Kind::Skip(POLICIES),
-        ("alter", "table") if words.ends_with(&["row", "level", "security"].map(String::from)) => Kind::Skip(POLICIES),
-        ("comment", "on") if word(2) == "policy" => Kind::Skip(POLICIES),
+        ("alter" | "create", "policy") => Kind::Roles,
         ("alter" | "create" | "drop", "publication" | "subscription") => Kind::Skip(REPLICATION),
         ("comment", "on") if matches!(word(2), "publication" | "subscription") => Kind::Skip(REPLICATION),
         ("analyze" | "vacuum", _) | ("create" | "alter" | "drop", "statistics") => Kind::Skip(STATISTICS),

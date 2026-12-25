@@ -86,8 +86,8 @@ fn create_call_drop_and_overloading() {
 
     // Wrong attributes on procedure
     assert_eq!(fail(&db, "CREATE PROCEDURE bad() RETURNS int LANGUAGE sql AS 'SELECT 1'").code, "42601");
-    assert_eq!(fail(&db, "CREATE PROCEDURE bad() IMMUTABLE LANGUAGE sql AS 'SELECT 1'").code, "42601");
-    assert_eq!(fail(&db, "CREATE PROCEDURE bad() STRICT LANGUAGE sql AS 'SELECT 1'").code, "42601");
+    assert_eq!(fail(&db, "CREATE PROCEDURE bad() IMMUTABLE LANGUAGE sql AS 'SELECT 1'").code, "42P13");
+    assert_eq!(fail(&db, "CREATE PROCEDURE bad() STRICT LANGUAGE sql AS 'SELECT 1'").code, "42P13");
 
     // Wrong kind calls/drops -> 42809
     assert_eq!(db.query("SELECT add_item(1)", &[]).err().unwrap().sqlstate(), "42809");

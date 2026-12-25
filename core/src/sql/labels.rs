@@ -258,8 +258,9 @@ fn apply(w: &mut WriteView, env: Env, r: &Rename) -> Result<()> {
         tables.extend(r.table(w, env, &t).map_err(|e| r.at(e, "table", &t.schema, &t.name))?);
     }
     let mut views = Vec::new();
-    for v in catalog::load_all_views(&mut *w)? {
-        views.extend(r.view(w, env, &v).map_err(|e| r.at(e, "view", &v.schema, &v.name))?);
+    for v in catalog::load_queries(&mut *w)? {
+        let what = if v.policy.is_some() { "policy" } else { "view" };
+        views.extend(r.view(w, env, &v).map_err(|e| r.at(e, what, &v.schema, &v.name))?);
     }
     let mut domains = catalog::load_all_types(&mut *w)?.domains;
     let mut changed_domains = Vec::new();

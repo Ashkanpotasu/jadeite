@@ -52,10 +52,12 @@ pub const BYPASSRLS: u8 = 64;
 pub struct Identity {
     pub session: u32,
     pub current: u32,
+    /// `row_security = off`: zapytanie, które polityka by ograniczyła, jest błędem.
+    pub rows_off: bool,
 }
 
 impl Identity {
-    pub const ADMIN: Identity = Identity { session: ADMIN, current: ADMIN };
+    pub const ADMIN: Identity = Identity { session: ADMIN, current: ADMIN, rows_off: false };
 }
 
 /// Role wybrane w sesji, razem z nazwami podanymi przy wyborze (`SHOW role`).
@@ -68,7 +70,7 @@ pub struct Acting {
 impl Acting {
     pub fn identity(&self) -> Identity {
         let session = self.session.as_ref().map_or(ADMIN, |r| r.0);
-        Identity { session, current: self.role.as_ref().map_or(session, |r| r.0) }
+        Identity { session, current: self.role.as_ref().map_or(session, |r| r.0), rows_off: false }
     }
 
     /// Nazwa bieżącej roli, gdy nie jest nią administrator (dla `"$user"` na ścieżce).

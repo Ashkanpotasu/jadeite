@@ -6,10 +6,11 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
 
 use super::access::conjuncts;
+use super::policy::{self, Rules};
 use super::privileges::{self, Object};
 use super::routine::Names;
 use super::ast::*;
-use super::catalog::{Table, View};
+use super::catalog::{PolicyCommand, Table, View};
 use super::collation::{Collation, Derivation};
 use super::exec::ColumnInfo;
 use super::expand::{self, Expansion};
@@ -259,6 +260,14 @@ pub fn add(slot: &mut Option<Bound>, e: Bound) {
         }
         Some(old) => Bound::And(vec![old, e]),
     });
+}
+
+/// Wyrażenia z listy SELECT.
+pub(super) fn item_exprs(s: &Select) -> impl Iterator<Item = &Expr> {
+    s.items.iter().filter_map(|i| match i {
+        SelectItem::Expr { expr, .. } => Some(expr),
+        SelectItem::All { .. } => None,
+    })
 }
 
 /// Rozbija warunek na części połączone AND.
@@ -534,6 +543,8 @@ pub(crate) struct Leaf<'s> {
     pub(crate) row: TableRow,
     /// Tabela albo widok do sprawdzenia przy `FOR UPDATE`; `None`, gdy nikt nie pyta o uprawnienia.
     pub(crate) object: Option<Object>,
+    /// Warunek polityk: które wiersze tabeli widzi ta rola (kolumny tej tabeli od 0).
+    pub(crate) policy: Option<Bound>,
 }
 
 impl Leaf<'_> {
@@ -601,6 +612,7 @@ impl<'a> Context<'a> {
         let visible = t.alias.as_deref().unwrap_or(&t.name.name.text);
         let checks = privileges::reader().is_some();
         let mut object = None;
+        let mut hidden = None;
         let (schema, table, kind) = if t.system() {
             let (table, rows) = self.session.system(&t.name.name)?;
             (t.alias.is_none().then(|| "information_schema".to_string()), Arc::new(table), NodeKind::Rows(Arc::new(rows)))
@@ -615,6 +627,11 @@ impl<'a> Context<'a> {
                 }
                 Ok(table) => {
                     let mut shown = table.clone();
+                    if table.row_security
+                        && let Some(rules) = Rules::of(self.session, &table)?
+                    {
+                        hidden = policy::before(rules.using(&self.plain(), PolicyCommand::Select)?, None);
+                    }
                     if checks {
                         object = Some(Object::table(&table));
                         shown = privileges::readable(self.session, || Object::table(&table), shown, true)?;
@@ -639,7 +656,7 @@ impl<'a> Context<'a> {
             }
             (t.alias.is_none().then_some(rel_schema), table, kind)
         };
-        Ok(Leaf { schema, visible, table, kind, pos: t.name.pos(), row: TableRow::Rows, object })
+        Ok(Leaf { schema, visible, table, kind, pos: t.name.pos(), row: TableRow::Rows, object, policy: hidden })
     }
 
     /// Widok w FROM: jego zapytanie jak podzapytanie (bez dostępu do WITH i kolumn zapytania, które go czyta),
@@ -718,7 +735,7 @@ impl<'a> Context<'a> {
                 } else {
                     NodeKind::Select(plan)
                 };
-                out.push(Leaf { schema: None, visible, table, kind, pos, row: TableRow::Rows, object: None });
+                out.push(Leaf { schema: None, visible, table, kind, pos, row: TableRow::Rows, object: None, policy: None });
                 Ok(())
             }
             From::Function(f) => {
@@ -748,7 +765,7 @@ impl<'a> Context<'a> {
                 }
                 let pos = f.alias.as_ref().map_or(f.name.pos(), |a| a.pos);
                 let table = derived_with(visible, &f.columns, columns, &derivs, pos)?;
-                out.push(Leaf { schema: None, visible, table, kind: NodeKind::Function(Arc::new(scan)), pos, row, object: None });
+                out.push(Leaf { schema: None, visible, table, kind: NodeKind::Function(Arc::new(scan)), pos, row, object: None, policy: None });
                 Ok(())
             }
         }
@@ -756,11 +773,12 @@ impl<'a> Context<'a> {
 
     /// Buduje drzewo. `tables` to wszystkie tabele zapytania, `next` – numer pierwszej tabeli
     /// tego fragmentu. ON widzi tylko tabele ze swojego JOIN-a.
-    pub(crate) fn node(&self, from: &From, tables: &[ScopeTable], kinds: &mut Vec<NodeKind>, next: &mut usize) -> Result<(Node, Vec<Merged>)> {
+    pub(crate) fn node(&self, from: &From, tables: &[ScopeTable], kinds: &mut Vec<(NodeKind, Option<Bound>)>, next: &mut usize) -> Result<(Node, Vec<Merged>)> {
         let From::Join { left, right, kind, on } = from else {
             let width = tables[*next].table.columns.len();
             *next += 1;
-            return Ok((Node { id: new_ids(1), width, filter: None, kind: kinds.remove(0) }, Vec::new()));
+            let (kind, filter) = kinds.remove(0);
+            return Ok((Node { id: new_ids(1), width, filter, kind }, Vec::new()));
         };
         let first = *next;
         let (left, left_merged) = self.node(left, tables, kinds, next)?;
@@ -1103,13 +1121,13 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
         }
         // najczęstszy przypadek bez list na stercie: alokacje są tu droższe niż reszta analizy
         Some(From::Table(t)) => {
-            let leaf = cx.table(t)?;
+            let mut leaf = cx.table(t)?;
             if !s.locks.is_empty() {
                 check_locks(&s.locks, &[(leaf.visible, &leaf.kind, false)])?;
-                may_lock(cx, &s.locks, std::slice::from_ref(&leaf))?;
+                may_lock(cx, &s.locks, std::slice::from_mut(&mut leaf))?;
             }
             let locking = lock_plan(&s.locks, &[(leaf.visible, &leaf.kind, 0)]);
-            let node = Node { id: new_ids(1), width: leaf.table.columns.len(), filter: None, kind: leaf.kind };
+            let node = Node { id: new_ids(1), width: leaf.table.columns.len(), filter: leaf.policy, kind: leaf.kind };
             let (mut plan, columns) = cx.select(
                 s,
                 targets,
@@ -1129,7 +1147,7 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
         nullable_sides(f, false, &mut nullable);
         let described: Vec<_> = leaves.iter().zip(nullable).map(|(l, n)| (l.visible, &l.kind, n)).collect();
         check_locks(&s.locks, &described)?;
-        may_lock(cx, &s.locks, &leaves)?;
+        may_lock(cx, &s.locks, &mut leaves)?;
     }
     let mut tables: Vec<ScopeTable> = Vec::with_capacity(leaves.len());
     let mut kinds = Vec::with_capacity(leaves.len());
@@ -1145,12 +1163,12 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
             lock_plan(&s.locks, &described)
         }
     };
-    for Leaf { schema, visible, table, kind, pos, row, .. } in &mut leaves {
+    for Leaf { schema, visible, table, kind, pos, row, policy, .. } in &mut leaves {
         if !visible.is_empty() && tables.iter().any(|t| t.visible == *visible) {
             return Err(sql_err_at("42712", format!("table name \"{visible}\" specified more than once"), *pos));
         }
         tables.push(ScopeTable { schema: schema.as_deref(), visible, table, offset, row: *row });
-        kinds.push(std::mem::replace(kind, NodeKind::Rows(Arc::default())));
+        kinds.push((std::mem::replace(kind, NodeKind::Rows(Arc::default())), policy.take()));
         offset += table.columns.len();
     }
     let (node, merged) = cx.node(f, &tables, &mut kinds, &mut 0)?;
@@ -1159,13 +1177,18 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
     Ok((plan, columns))
 }
 
-/// `FOR UPDATE` i podobne wymagają prawa `UPDATE` do choć jednej kolumny blokowanej tabeli.
-fn may_lock(cx: Context, locks: &[Lock], leaves: &[Leaf]) -> Result<()> {
+/// `FOR UPDATE` i podobne wymagają prawa `UPDATE` do choć jednej kolumny blokowanej tabeli, a jej wiersze muszą spełnić także polityki `UPDATE`.
+fn may_lock(cx: Context, locks: &[Lock], leaves: &mut [Leaf]) -> Result<()> {
     for l in leaves {
         if let Some(o) = &l.object
             && locks.iter().any(|k| k.of.is_empty() || k.of.iter().any(|n| n.text == l.visible))
         {
             privileges::check_any(cx.session, o, privileges::UPDATE)?;
+            if let NodeKind::Table(t) = &l.kind
+                && let Some(rules) = Rules::of(cx.session, t)?
+            {
+                l.policy = policy::before(rules.using(&cx.plain(), PolicyCommand::Update)?, l.policy.take());
+            }
         }
     }
     Ok(())
@@ -1382,7 +1405,7 @@ impl Context<'_> {
         if let Some(node) = &mut from {
             match (&node.kind, filter.take()) {
                 (NodeKind::Join(_) | NodeKind::Select(_), Some(f)) => split(f).into_iter().for_each(|e| node.add_filter(e)),
-                (_, f) => node.filter = f,
+                (_, f) => node.filter = policy::before(node.filter.take().map_or_else(Vec::new, split), f),
             }
             node.find_keys();
         }

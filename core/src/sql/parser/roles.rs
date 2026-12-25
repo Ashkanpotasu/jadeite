@@ -1,6 +1,7 @@
 //! `CREATE`/`ALTER`/`DROP ROLE | USER | GROUP`, `GRANT rola TO rola`, `REVOKE` i `SET ROLE` (0.13.0, 25a1).
 
-use super::super::ast::{DefaultPrivileges, FutureKind, GrantOn, Privileges, RoleChange, RoleGrant, RoleOption, RoleSpec};
+use super::super::ast::{AlterPolicy, CreatePolicy, DefaultPrivileges, FutureKind, GrantOn, Privileges, RoleChange, RoleGrant, RoleOption, RoleSpec};
+use super::super::catalog::PolicyCommand;
 use super::super::roles::{BYPASSRLS, CREATEDB, CREATEROLE, INHERIT, LOGIN, REPLICATION, SUPERUSER};
 use super::*;
 
@@ -307,6 +308,74 @@ impl Parser<'_> {
                 false => p.role_spec().map(Some),
             }
         })
+    }
+
+    /// `CREATE POLICY nazwa ON tabela [AS ...] [FOR ...] [TO role] [USING (...)] [WITH CHECK (...)]`.
+    pub(super) fn create_policy(&mut self) -> Result<Statement> {
+        self.i += 2;
+        let name = self.name()?;
+        self.expect_kw("on")?;
+        let table = self.object_name()?;
+        let permissive = if self.eat_kw("as") {
+            let kind = self.name()?;
+            match kind.text.as_str() {
+                "permissive" => true,
+                "restrictive" => false,
+                other => {
+                    let e = sql_err_at("42601", format!("unrecognized row security option \"{other}\""), kind.pos);
+                    return Err(e.with_hint("Only PERMISSIVE or RESTRICTIVE policies are supported currently."));
+                }
+            }
+        } else {
+            true
+        };
+        let mut command = PolicyCommand::All;
+        if self.eat_kw("for") {
+            let words = [("all", PolicyCommand::All), ("select", PolicyCommand::Select), ("insert", PolicyCommand::Insert), ("update", PolicyCommand::Update), ("delete", PolicyCommand::Delete)];
+            command = words.into_iter().find(|w| self.eat_kw(w.0)).ok_or_else(|| self.unexpected())?.1;
+        }
+        let roles = if self.eat_kw("to") { self.grantees()? } else { vec![None] };
+        let (using, check) = self.policy_conditions()?;
+        Ok(Statement::CreatePolicy(Box::new(CreatePolicy { name, table, permissive, command, roles, using, check })))
+    }
+
+    pub(super) fn alter_policy(&mut self) -> Result<Statement> {
+        self.i += 2;
+        let name = self.name()?;
+        self.expect_kw("on")?;
+        let table = self.object_name()?;
+        if self.eat_kws(&["rename", "to"]) {
+            return Ok(Statement::RenamePolicy { name, table, to: self.name()? });
+        }
+        let roles = if self.eat_kw("to") { Some(self.grantees()?) } else { None };
+        let (using, check) = self.policy_conditions()?;
+        Ok(Statement::AlterPolicy(Box::new(AlterPolicy { name, table, roles, using, check })))
+    }
+
+    pub(super) fn drop_policy(&mut self) -> Result<Statement> {
+        self.i += 2;
+        let if_exists = self.eat_kws(&["if", "exists"]);
+        let name = self.name()?;
+        self.expect_kw("on")?;
+        let table = self.object_name()?;
+        self.cascade(); // od polityki nic nie zależy
+        Ok(Statement::DropPolicy { name, table, if_exists })
+    }
+
+    fn policy_conditions(&mut self) -> Result<(Option<String>, Option<String>)> {
+        let using = if self.eat_kw("using") { Some(self.condition_text()?) } else { None };
+        let check = if self.eat_kws(&["with", "check"]) { Some(self.condition_text()?) } else { None };
+        Ok((using, check))
+    }
+
+    /// Tekst wyrażenia w nawiasach (bez nich); składnię sprawdza od razu zwykły parser.
+    fn condition_text(&mut self) -> Result<String> {
+        self.expect_op("(")?;
+        let start = self.pos();
+        self.expr()?;
+        let end = self.toks[self.i - 1].end;
+        self.expect_op(")")?;
+        Ok(self.sql[start..end].to_string())
     }
 
     /// `ALTER DEFAULT PRIVILEGES [FOR ROLE ...] [IN SCHEMA ...] GRANT | REVOKE ...`.

@@ -252,6 +252,13 @@ pub fn drop(w: &mut WriteView, env: Env, specs: &[RoleSpec], if_exists: bool) ->
                 uses.extend(a.columns.iter().filter(|c| named(c.1)).map(|c| format!("privileges for column {} of {what}", c.0)));
             }
         }
+        for v in catalog::load_all_policies(&mut *w)? {
+            if let (Some(n), Some(p)) = (v.policy_name(), &v.policy)
+                && p.roles.contains(&g.id)
+            {
+                uses.push(format!("target of policy {} on table {}", n.policy, catalog::display_object(n.schema, n.table)));
+            }
+        }
         for d in super::super::privileges::defaults::load(&mut *w)? {
             if d.owner == g.id {
                 uses.push(format!("owner of {}", d.describe(&all)?));

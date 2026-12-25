@@ -26,14 +26,14 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Advisory locks** (0.11.0) and `setseed` need a session, like `currval`. The locks live in the memory of the process that opened the database. As in PostgreSQL, waiting for one has no time limit unless you set one (`setQueryTimeout`).
   A transaction that has already changed data keeps the only write slot while it waits, so take the advisory lock before the first change.
 - **Roles and privileges** (0.13.0): checked after `SET ROLE`. A connection starts as the administrator, and nobody can log in as a role yet. Role passwords, connection limits and `ALTER ROLE ... SET` are stored but not used. Access to the whole database is controlled by the file, its password and the server password.
-    - Not there yet (`0A000`): row-level security.
+    - Row-level security: `COPY ... FROM` into a table whose policies limit you is an error (`0A000`), as in PostgreSQL; use `INSERT`. `SELECT ... FOR UPDATE` through a view checks the policies for reading only, not those for `UPDATE`. There is no `pg_policies` view yet.
     - A function used in an index must stay `IMMUTABLE`: `ALTER FUNCTION ... VOLATILE` is then an error (`42P17`), which PostgreSQL does not report.
     - Built-in types and functions always belong to everyone; their privileges cannot be changed. The `has_*_privilege` functions take names, not OIDs or column numbers, and do not work in `DEFAULT`, `CHECK` and indexes.
     - A function used in `CHECK`, an index or a generated column is checked when it is put there, not again for every row. A trigger function is checked by `CREATE TRIGGER`.
     - A query that is wrong in two ways may report the missing privilege where PostgreSQL reports the unknown column, and the owner of a view needs `SELECT` on the columns the view reads also for an `INSERT` through it.
     - JDBC `DatabaseMetaData` lists all objects, also those the role cannot use, as the PostgreSQL driver does.
 - **Clauses and settings without effect** (0.11.0): `TABLESPACE`, `UNLOGGED`, `fillfactor` and other storage parameters, `CLUSTER ON`, `REPLICA IDENTITY`, `CREATE STATISTICS`, and settings such as `statement_timeout` or `work_mem` are accepted with a warning
-  and do nothing. Set a time limit with `setQueryTimeout` in JDBC. `SHOW` and `current_setting` return the value that really applies. `CREATE POLICY` and `ENABLE ROW LEVEL SECURITY` are errors (`0A000`). An unknown setting without a dot in its name is `0A000` too.
+  and do nothing. Set a time limit with `setQueryTimeout` in JDBC. `SHOW` and `current_setting` return the value that really applies. An unknown setting without a dot in its name is `0A000` too.
 - **`set_config`** (0.11.0): inside a function it changes only your own parameters (`app.user`); built-in ones (`search_path`, `TimeZone`) give `0A000` there. Your own parameters and `current_setting` need a session, like `currval`.
 - **`ALTER SEQUENCE ... OWNED BY`** (0.11.0): a column can own one sequence, and a generated column none (`0A000`).
 - **Function bodies without quotes** (0.11.0): `RETURN ...` and `BEGIN ATOMIC` are checked when the function is created, but stored as text, so names are looked up again at each call. PostgreSQL links them to the tables, so there dropping such a table is refused.

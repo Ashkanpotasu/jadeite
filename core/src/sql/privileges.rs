@@ -22,6 +22,7 @@ use crate::btree::{BTree, Iter, Root, Source, prefix_end};
 use crate::error::{Error, Result, sql_err};
 use crate::pager::{PageRead, PageWrite};
 use crate::sync::Arc;
+use crate::sync::atomic::{AtomicBool, Ordering};
 
 pub mod ask;
 pub mod change;
@@ -139,6 +140,11 @@ impl Object {
     pub fn table(t: &catalog::Table) -> Object {
         let kind = if t.materialized.is_some() { Kind::MatView } else { Kind::Table };
         Object { kind, key: catalog::table_key(&t.schema, &t.name), name: t.name.clone() }
+    }
+
+    /// Zwykła tabela o tej nazwie.
+    pub fn table_named(schema: &str, name: &str) -> Object {
+        Object { kind: Kind::Table, key: catalog::table_key(schema, name), name: name.into() }
     }
 
     /// Widok zmaterializowany ma uprawnienia przy swojej tabeli.
@@ -301,6 +307,11 @@ impl AccessMap {
                 None => return Err(bad("belong to a missing object")),
                 Some(columns) if a.columns.keys().any(|c| !columns.contains(c)) => return Err(bad("reference a missing column")),
                 Some(_) => {}
+            }
+        }
+        for v in catalog::load_all_policies(p)? {
+            if v.policy.iter().flat_map(|p| &p.roles).any(|&id| roles.by_id(id).is_none()) {
+                return Err(Error::Corruption(format!("policy {:?} references a missing role", v.name)));
             }
         }
         Ok(())
@@ -539,6 +550,10 @@ impl Drop for Guarded {
     }
 }
 
+pub fn current() -> Guard {
+    GUARD.get()
+}
+
 #[must_use]
 pub fn guard(g: Guard) -> Guarded {
     Guarded(GUARD.replace(g))
@@ -612,6 +627,43 @@ pub type Known = (Arc<Roles>, Arc<AccessMap>);
 pub struct Denied {
     pub object: Object,
     pub columns: Vec<bool>,
+    /// Czy instrukcja przeczytała jakąś kolumnę? Od tego zależy, które polityki sprawdzają zmieniane wiersze.
+    pub read: Read,
+}
+
+/// Znacznik, który nie należy do opisu tabeli, więc każdy jest równy każdemu.
+#[derive(Debug, Default)]
+pub struct Read(AtomicBool);
+
+impl Read {
+    pub fn mark(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl Clone for Read {
+    fn clone(&self) -> Read {
+        Read(AtomicBool::new(self.get()))
+    }
+}
+
+impl PartialEq for Read {
+    fn eq(&self, _: &Read) -> bool {
+        true
+    }
+}
+
+/// Opis celu zmiany danych, w którym widać, czy instrukcja czyta jego kolumny ([`Denied::read`]).
+pub fn watched(t: Arc<Table>, object: Object) -> Arc<Table> {
+    if t.denied.is_some() {
+        return t;
+    }
+    let columns = vec![false; t.columns.len()];
+    Arc::new(Table { denied: Some(Arc::new(Denied { object, columns, read: Read::default() })), ..(*t).clone() })
 }
 
 /// Opis relacji, w którym zaznaczone są kolumny bez prawa `SELECT`; użycie takiej kolumny to 42501. `strict`: relacja z FROM, więc trzeba
@@ -627,7 +679,7 @@ pub fn readable(session: &dyn Lookup, o: impl FnOnce() -> Object, t: Arc<Table>,
         return Err(denied(&object));
     }
     let columns = t.columns.iter().map(|c| access.column_rights(&roles, who, &object, &c.name) & SELECT == 0).collect();
-    Ok(Arc::new(Table { denied: Some(Arc::new(Denied { object, columns })), ..(*t).clone() }))
+    Ok(Arc::new(Table { denied: Some(Arc::new(Denied { object, columns, read: Read::default() })), ..(*t).clone() }))
 }
 
 /// Czytający widoku musi mieć `right` do całej relacji albo choć jednej kolumny (`FOR UPDATE`).

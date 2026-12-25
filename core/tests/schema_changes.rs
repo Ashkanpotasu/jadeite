@@ -274,6 +274,19 @@ const CHANGES: &[&str] = &[
     "ALTER VIEW {v} RESET (security_invoker, check_option)",
     "ALTER VIEW {v} SET (check_option = local)",
     "CREATE VIEW {s}.{n} WITH (security_invoker) AS SELECT * FROM {r}",
+    "CREATE POLICY p1 ON {t} USING ({b})",
+    "CREATE POLICY p2 ON {t} AS RESTRICTIVE FOR UPDATE TO other, dev USING ({c} IS NOT NULL) WITH CHECK ({b})",
+    "CREATE POLICY p3 ON {t} FOR SELECT TO PUBLIC USING (EXISTS (SELECT 1 FROM {r} x WHERE x.id = {f}(1)))",
+    "CREATE POLICY {n} ON {t} FOR INSERT WITH CHECK ({b} OR current_user = 'other')",
+    "ALTER POLICY p1 ON {t} TO dev USING ({c} IS NULL) WITH CHECK (id > 0)",
+    "ALTER POLICY p1 ON {t} RENAME TO p2",
+    "DROP POLICY p1 ON {t}",
+    "DROP POLICY IF EXISTS p2 ON {t}",
+    "COMMENT ON POLICY p1 ON {t} IS 'p'",
+    "ALTER TABLE {t} ENABLE ROW LEVEL SECURITY",
+    "ALTER TABLE {t} DISABLE ROW LEVEL SECURITY",
+    "ALTER TABLE {t} ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY",
+    "ALTER TABLE {t} NO FORCE ROW LEVEL SECURITY",
     "SET search_path = {s}, public",
     "SET search_path = {s}",
     "RESET search_path",
@@ -409,6 +422,11 @@ fn dump(db: &Db, s: &Session) -> Result<String, String> {
         let name = quoted(name);
         let rows = match s.query(&format!("SELECT * FROM {name}"), &[]) {
             Ok(rows) => rows,
+            // polityki, które czytają się nawzajem; błąd widać dopiero przy użyciu
+            Err(e) if e.sqlstate() == "42P17" => {
+                writeln!(out, "{name}: 42P17").unwrap();
+                continue;
+            }
             Err(e) => return Err(format!("{name} cannot be read: {} {e}", e.sqlstate())),
         };
         let mut lines = Vec::new();
@@ -429,6 +447,11 @@ fn dump(db: &Db, s: &Session) -> Result<String, String> {
     Ok(out)
 }
 
+/// Czy to polityki wierszy (`FORCE`) nie pozwoliły właścicielowi?
+fn limited(e: &Error) -> bool {
+    e.to_string().contains("row-level security policy")
+}
+
 /// Zapis do każdej tabeli musi znaleźć wszystko, czego używają jej wyrażenia: wartości domyślne liczy dopiero on. Wycofywany.
 fn check_writes(s: &Session) -> Result<(), String> {
     for name in names(s).tables {
@@ -439,7 +462,7 @@ fn check_writes(s: &Session) -> Result<(), String> {
             if let Err(e) = tx.execute(&sql, &[]) {
                 // treści funkcji nikt nie poprawia, więc błąd z jej wnętrza jest w porządku
                 let inside = matches!(&e, Error::Sql(e) if e.context.is_some());
-                if !inside && !["22", "23", "428C9"].iter().any(|c| e.sqlstate().starts_with(c)) {
+                if !inside && !["22", "23", "428C9", "42P17"].iter().any(|c| e.sqlstate().starts_with(c)) && !limited(&e) {
                     return Err(format!("{sql}: {} {e}", e.sqlstate()));
                 }
                 tx.execute("ROLLBACK TO x", &[]).unwrap();
@@ -516,7 +539,7 @@ fn round(seed: u64) -> Result<usize, String> {
                     return fail(format!("{} {e}", e.sqlstate()));
                 }
                 if let Err(e) = &result
-                    && owner && e.sqlstate() == "42501"
+                    && owner && e.sqlstate() == "42501" && !limited(e)
                     && !["OWNER TO", "OWNED BY other"].iter().any(|w| sql.contains(w))
                 {
                     return fail(format!("the owner is refused: {e}"));

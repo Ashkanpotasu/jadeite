@@ -40,6 +40,8 @@ pub struct Settings {
     pub(crate) directory: Option<Arc<Path>>,
     /// `check_function_bodies = off`: `CREATE FUNCTION` nie sprawdza treści, więc funkcja może powstać przed swoimi tabelami.
     pub(crate) unchecked_bodies: bool,
+    /// `row_security = off`: zapytanie ograniczone polityką jest błędem, zamiast po cichu pominąć wiersze.
+    rows_off: bool,
     /// Własne parametry aplikacji (`SET app.user = 'jan'`) i `application_name`.
     own: Option<Arc<BTreeMap<String, String>>>,
     /// Role z `SET ROLE` i `SET SESSION AUTHORIZATION`; `None` = administrator.
@@ -77,7 +79,7 @@ impl Default for Hnsw {
 }
 
 /// Parametry, które znamy (jak w PostgreSQL wielkość liter nie ma znaczenia).
-const NAMES: [&str; 8] = ["TimeZone", "check_function_bodies", "synchronous_commit", "search_path", "hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier"];
+const NAMES: [&str; 9] = ["TimeZone", "row_security", "check_function_bodies", "synchronous_commit", "search_path", "hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier"];
 
 /// Co zrobić z inną wartością parametru, który istnieje tylko w PostgreSQL.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -86,8 +88,6 @@ enum Other {
     Ignore,
     /// Zmieniłaby wyniki albo znaczenie tekstu SQL, więc błąd.
     Refuse,
-    /// Każda znaczy to samo.
-    Same,
 }
 
 /// Parametry PostgreSQL, których tu nie ma czym ustawiać: nazwa i wartość opisująca to, jak naprawdę działa Jadeite.
@@ -113,7 +113,6 @@ const FIXED: &[(&str, &str, Other)] = &[
     ("max_parallel_maintenance_workers", "0", Other::Ignore),
     ("max_parallel_workers_per_gather", "0", Other::Ignore),
     ("random_page_cost", "0", Other::Ignore),
-    ("row_security", "on", Other::Same),
     ("server_encoding", "UTF8", Other::Refuse),
     ("standard_conforming_strings", "on", Other::Refuse),
     ("statement_timeout", "0", Other::Ignore),
@@ -343,6 +342,7 @@ impl Settings {
         };
         Ok(match key {
             "check_function_bodies" => if self.unchecked_bodies { "off" } else { "on" }.into(),
+            "row_security" => if self.rows_off { "off" } else { "on" }.into(),
             "synchronous_commit" => self.sync_commit.unwrap_or(if sync == SyncMode::Full { "on" } else { "off" }).into(),
             "TimeZone" => self.zone.as_ref().map_or("UTC", |z| &z.name).into(),
             "search_path" => format_search_path(self.listed()),
@@ -407,12 +407,13 @@ impl Settings {
             _ => return Err(sql_err("22023", format!("SET {key} takes only one argument"))),
         };
         match key {
-            "check_function_bodies" => {
-                self.unchecked_bodies = match value.map(|v| (same_value("on", v), same_value("off", v))) {
+            "check_function_bodies" | "row_security" => {
+                let off = match value.map(|v| (same_value("on", v), same_value("off", v))) {
                     None | Some((true, _)) => false,
                     Some((_, true)) => true,
                     _ => return Err(sql_err("22023", format!("parameter \"{key}\" requires a Boolean value"))),
                 };
+                *(if key == "row_security" { &mut self.rows_off } else { &mut self.unchecked_bodies }) = off;
             }
             "TimeZone" => self.zone = value.map_or(Ok(None), SessionZone::find)?,
             "synchronous_commit" => self.sync_commit = value.map(|v| sync_commit(key, v)).transpose()?,
@@ -454,7 +455,7 @@ impl Settings {
 
     /// Role, z którymi działają instrukcje.
     pub(crate) fn identity(&self) -> Identity {
-        self.acting.as_ref().map_or(Identity::ADMIN, |a| a.identity())
+        Identity { rows_off: self.rows_off, ..self.acting.as_ref().map_or(Identity::ADMIN, |a| a.identity()) }
     }
 
     /// Te same ustawienia w funkcji `SECURITY DEFINER`: `"$user"` na ścieżce znaczy w niej schemat właściciela.

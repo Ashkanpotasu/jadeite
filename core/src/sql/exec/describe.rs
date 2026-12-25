@@ -416,6 +416,7 @@ fn change<P: PageRead>(
         } else {
             target.filters(user)
         };
+        let filter = target.secured(&plain, Some(if op == view::Op::Delete { PolicyCommand::Delete } else { PolicyCommand::Update }), filter)?;
         drop(session);
         let verb = if op == view::Op::Delete { "Delete" } else { "Update" };
         let source = from.as_ref().map(|f| &*f.plan);
@@ -468,6 +469,7 @@ fn merge<P: PageRead>(p: &mut P, env: Env, m: &Merge) -> Result<Vec<ColumnInfo>>
     let columns = Returning::beside(&Binder { tables: &shown, merge_action: Some(width + source_width), ..both }, &target, &m.returning, source_width + 1)?.columns;
     if noting(env) {
         let (filter, rest) = target.filters(None);
+        let filter = target.secured(&plain, None, filter)?;
         drop(session);
         let cx = env.cx(Source::Borrowed(p));
         let by_source = m.clauses.iter().any(|c| c.kind == MergeWhen::NotMatchedBySource);

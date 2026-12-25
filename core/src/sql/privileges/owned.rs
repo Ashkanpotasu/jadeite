@@ -5,7 +5,7 @@ use super::super::ast::{Name, ObjectName, RoleSpec};
 use super::super::exec::Env;
 use super::super::roles::change::{forget_grantor, resolve};
 use super::super::roles::{CREATEDB, SUPERUSER};
-use super::super::{ddl, routine, temp, view};
+use super::super::{ddl, policy, routine, temp, view};
 use super::change::{List, check_set_role, hand_over, known};
 use super::*;
 use crate::pager::WriteView;
@@ -73,6 +73,7 @@ pub fn drop(w: &mut WriteView, env: Env, from: &[RoleSpec], cascade: bool) -> Re
     }
     defaults::forget(w, &roles, &ids)?;
     forget_grantor(w, env, &ids)?;
+    policy::forget(w, &roles, &access, &ids)?;
 
     // baza zostaje, tak jak schemat tymczasowy: po nim sprząta jego sesja
     let mut owned: Vec<Vec<u8>> = access.0.iter().filter(|(_, a)| ids.contains(&a.owner)).map(|(k, _)| k.clone()).collect();
@@ -108,7 +109,7 @@ fn others(w: &mut WriteView, owned: &[Vec<u8>]) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for entry in Iter::new(Source::Borrowed(&mut *w), Root::Catalog, Bound::Unbounded, Bound::Unbounded) {
         let (k, v) = entry?;
-        if catalog::kind_of_key(&k).is_some() && !owned.contains(&k) {
+        if (catalog::kind_of_key(&k).is_some() || catalog::table_of_policy(&k).is_some()) && !owned.contains(&k) {
             entries.push((k, v));
         }
     }
@@ -117,7 +118,7 @@ fn others(w: &mut WriteView, owned: &[Vec<u8>]) -> Result<Vec<Entry>> {
         // zapytanie widoku zmaterializowanego to osobny wpis; właściciela ma jego tabela
         let twin = match catalog::kind_of_key(&k) {
             Some(Kind::View) => name_of(&k).map(|(s, n)| catalog::table_key(&s, &n))?,
-            _ => Vec::new(),
+            _ => catalog::table_of_policy(&k).unwrap_or_default(), // polityki znikają ze swoją tabelą
         };
         if !owned.contains(&twin) {
             let what = catalog::describe_key(&mut *w, &k)?;

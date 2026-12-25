@@ -543,6 +543,9 @@ fn load(w: &mut WriteView, env: Env, c: &Copy, reading: &mut u64) -> Result<u64>
     let b = env.binder(&session);
     let target = Target::new(Relation::Table(t.clone()), &b, view::Op::Insert)?;
     target.may_insert(&targets)?;
+    if target.rules().is_some() {
+        return Err(sql_err("0A000", "COPY FROM not supported with row-level security").with_hint("Use INSERT statements instead."));
+    }
     let has_default = |c: usize| {
         let col = &t.columns[c];
         col.sequence.is_some() || col.default.is_some() || matches!(col.ty, DataType::Domain(_))

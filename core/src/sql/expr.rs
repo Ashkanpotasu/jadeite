@@ -1132,6 +1132,10 @@ pub trait Lookup {
     fn view(&self, _name: &ObjectName) -> Result<Option<Arc<View>>> {
         Ok(None)
     }
+    /// Polityki tabeli według nazw.
+    fn policies(&self, _table: &Table) -> Result<Arc<[View]>> {
+        Ok(Arc::default())
+    }
     /// Zbieranie nazw przy `CREATE VIEW`.
     fn recorder(&self) -> Option<&Recorder> {
         None
@@ -1198,6 +1202,10 @@ impl Lookup for Session<'_> {
         let mut p = self.pager.borrow_mut();
         let known = (self.objects.roles(&mut **p, self.private)?, self.objects.access(&mut **p, self.private)?);
         Directory::load(&mut **p, ask, known, self.search_path).map(Arc::new)
+    }
+
+    fn policies(&self, t: &Table) -> Result<Arc<[View]>> {
+        self.objects.policies(&mut **self.pager.borrow_mut(), self.private, &t.schema, &t.name)
     }
 
     fn view_owner(&self, view: &View) -> Result<u32> {
@@ -1790,7 +1798,7 @@ impl<'a> Binder<'a> {
             ("current_user" | "current_role" | "user", 0) => self.role_call(RoleFn::CurrentUser, Vec::new()),
             ("session_user", 0) => self.role_call(RoleFn::SessionUser, Vec::new()),
             ("system_user", 0) => self.role_call(RoleFn::SystemUser, Vec::new()),
-            (n, count) if n == "pg_has_role" && matches!(count, 2 | 3) || Ask::named(n).is_some_and(|a| count.wrapping_sub(a.arguments()) <= 1) => {
+            (n, count) if n == "pg_has_role" && matches!(count, 2 | 3) || Ask::named(n).is_some_and(|a| a.takes(count)) => {
                 let args = decay_args(bound);
                 if !routine::fits(&[DataType::Text; 4][..args.len()], &args) {
                     return Err(missing());

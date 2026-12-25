@@ -54,6 +54,7 @@ mod orderedset;
 mod parser;
 mod plan;
 mod plpgsql;
+mod policy;
 mod privileges;
 mod range;
 mod rangefn;
@@ -522,6 +523,8 @@ impl Shared {
             Statement::DropOwned { roles, .. } => roles.iter().filter_map(name).collect(),
             Statement::Owner { to, .. } if !unused => name(to).into_iter().collect(),
             Statement::AlterTable { actions, .. } if !unused => actions.iter().filter_map(|a| if let Alter::Owner(r) = a { name(r) } else { None }).collect(),
+            Statement::CreatePolicy(c) => c.roles.iter().flatten().filter_map(name).collect(),
+            Statement::AlterPolicy(c) => c.roles.iter().flatten().flatten().filter_map(name).collect(),
             Statement::SetRole { role: Some(r), .. } => vec![r.text.clone()],
             _ => Vec::new(),
         };

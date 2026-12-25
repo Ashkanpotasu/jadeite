@@ -1,6 +1,7 @@
 //! Drzewo składni (AST) – wynik parsera. Jeszcze bez wiedzy o tabelach i typach;
 //! nazwy rozwiązuje `bind`.
 
+use super::catalog::PolicyCommand;
 use super::types::DataType;
 
 /// Nazwa z pozycją w tekście SQL (do komunikatów o błędach).
@@ -165,6 +166,7 @@ pub enum CommentOn {
     Collation(ObjectName),
     Routine(FunctionRef, RoutineKind),
     Role(RoleSpec),
+    Policy(Name, ObjectName),
 }
 
 /// Rola w instrukcji: nazwa albo `CURRENT_USER`/`CURRENT_ROLE` i `SESSION_USER`.
@@ -637,6 +639,10 @@ pub enum Statement {
     /// `CALL [schemat.]nazwa([arg, ...])`.
     Call { name: ObjectName, args: Vec<Expr>, variadic: bool },
     CreateTrigger(Box<CreateTrigger>),
+    CreatePolicy(Box<CreatePolicy>),
+    AlterPolicy(Box<AlterPolicy>),
+    RenamePolicy { name: Name, table: ObjectName, to: Name },
+    DropPolicy { name: Name, table: ObjectName, if_exists: bool },
     /// `DROP TRIGGER [IF EXISTS] nazwa ON tabela [CASCADE | RESTRICT]`.
     DropTrigger { name: Name, table: ObjectName, if_exists: bool, cascade: bool },
     /// `ALTER TRIGGER nazwa ON tabela RENAME TO nowa_nazwa`.
@@ -900,6 +906,8 @@ pub enum Alter {
     NoEffect { column: Option<Name>, index: Option<Name> },
     /// `OWNER TO`
     Owner(RoleSpec),
+    /// `ENABLE | DISABLE | FORCE | NO FORCE ROW LEVEL SECURITY`
+    RowSecurity { force: bool, on: bool },
     DropColumn { name: Name, if_exists: bool, cascade: bool },
     DropConstraint { name: Name, if_exists: bool, cascade: bool },
     Type { column: Name, ty: TypeName, collation: Option<ObjectName>, using: Option<Expr> },
@@ -1756,4 +1764,27 @@ pub enum Volatility {
 pub struct FunctionRef {
     pub name: ObjectName,
     pub args: Option<Vec<TypeName>>,
+}
+
+/// `CREATE POLICY` (0.13.0, 25a4). Wyrażenia zostają tekstem, bo tak trafiają do katalogu.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreatePolicy {
+    pub name: Name,
+    pub table: ObjectName,
+    pub permissive: bool,
+    pub command: PolicyCommand,
+    /// `None` na liście = `PUBLIC`.
+    pub roles: Vec<Option<RoleSpec>>,
+    pub using: Option<String>,
+    pub check: Option<String>,
+}
+
+/// `ALTER POLICY`: `None` = bez zmian.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterPolicy {
+    pub name: Name,
+    pub table: ObjectName,
+    pub roles: Option<Vec<Option<RoleSpec>>>,
+    pub using: Option<String>,
+    pub check: Option<String>,
 }

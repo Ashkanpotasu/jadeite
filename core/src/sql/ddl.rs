@@ -398,6 +398,7 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
                 catalog::register_index(w, new_s, &ix.name, &t.name)?;
             }
             catalog::delete_table_entry(w, old_s, &t.name)?;
+            catalog::move_policies(w, [old_s, &t.name], [new_s, &t.name])?;
             t.schema = new_s.clone();
             catalog::save_table(w, &t)?;
         } else if changed {
@@ -507,6 +508,7 @@ fn move_table_schema(w: &mut WriteView, env: Env, t: &mut Table, new_schema: &Na
         f.schema = target.clone();
     }
     catalog::delete_table_entry(w, &old_schema, &rel)?;
+    catalog::move_policies(w, [&old_schema, &rel], [&target, &rel])?;
     privileges::moved(w, &catalog::table_key(&old_schema, &rel), &catalog::table_key(&target, &rel))?;
     t.schema = target.clone();
     catalog::save_table(w, t)?;
@@ -1895,6 +1897,10 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             if let Some(d) = env.deferred {
                 crate::cache::lock(d).rename_constraint(&t.schema, &t.name, &old.text, &new.text);
             }
+        }
+        Alter::RowSecurity { force, on } => {
+            env.check_unused(w, &t.schema, &t.name, "alter table")?;
+            *(if *force { &mut t.force_security } else { &mut t.row_security }) = *on;
         }
         Alter::Trigger { target, enable } => {
             env.check_unused(w, &t.schema, &t.name, "alter table")?;
@@ -3435,7 +3441,7 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[ObjectName], if_exis
         let target = coll.name.as_str();
         let matches_col = |c: &Column| c.collation_name.as_deref() == Some(target) && c.collation_schema.as_deref().unwrap_or("public") == target_schema;
         let matches_ix = |c: &Option<(String, String)>| c.as_ref().is_some_and(|(s, nm)| s == target_schema && nm == target);
-        let dep_views: Vec<_> = catalog::load_all_views(&mut *w)?
+        let dep_views: Vec<_> = catalog::load_queries(&mut *w)?
             .into_iter()
             .filter(|v| select_uses_collation(&v.query, target_schema, target))
             .collect();
@@ -3475,6 +3481,9 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[ObjectName], if_exis
 fn drop_whole_view(w: &mut WriteView, env: Env, schema: &str, name: &str, materialized: bool) -> Result<()> {
     if catalog::load_view(&mut *w, schema, name)?.is_none() {
         return Ok(()); // zniknął razem z innym
+    }
+    if schema.is_empty() {
+        return catalog::drop_view(w, schema, name); // polityka: nic od niej nie zależy
     }
     let target = ObjectName::qualified(Name { text: schema.to_string(), pos: 0 }, Name { text: name.to_string(), pos: 0 });
     view::drop_views(w, env, &[target], true, true, materialized)
@@ -4290,7 +4299,7 @@ pub(super) fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usi
         types.domains.into_iter().filter(|d| d.id != id && raw_user_type_id_of(d.base_type) == Some(id)).collect();
     let on_attribute = |a: &Attribute| raw_user_type_id_of(a.ty) == Some(id);
     let dep_composites: Vec<CompositeDef> = types.composites.into_iter().filter(|c| c.attributes.iter().any(on_attribute)).collect();
-    let dep_views: Vec<_> = catalog::load_all_views(&mut *w)?
+    let dep_views: Vec<_> = catalog::load_queries(&mut *w)?
         .into_iter()
         .filter(|v| {
             v.columns.iter().any(|c| raw_user_type_id_of(c.data_type) == Some(id))

@@ -29,7 +29,10 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `SECURITY DEFINER` functions and procedures run with the privileges of their owner. `information_schema.routines.security_type` shows which they are.
   - `CREATE VIEW ... WITH (security_invoker = true)`: the view reads its tables with the privileges of whoever asks.
   - `REASSIGN OWNED BY anna TO ben` and `DROP OWNED BY anna [CASCADE]` hand over or remove everything a role owns, so that the role itself can be dropped.
-  - Row-level security is not there yet (`0A000`).
+- **Row-level security**, with the rules of PostgreSQL 19: `CREATE | ALTER | DROP POLICY`, `ALTER TABLE ... ENABLE | DISABLE | FORCE | NO FORCE ROW LEVEL SECURITY` and `COMMENT ON POLICY`. After `CREATE POLICY own ON note USING (who = current_user)` every role sees and changes only its own notes.
+  - `FOR SELECT | INSERT | UPDATE | DELETE | ALL`, `TO role`, `AS PERMISSIVE | RESTRICTIVE`, `USING` and `WITH CHECK`, also with subqueries on other tables. Policies that read each other in a circle give `42P17`.
+  - Policies are checked by every statement, also `RETURNING`, `ON CONFLICT`, `MERGE`, `FOR UPDATE`, views (with the rights of the view's owner, or of the caller with `security_invoker`) and functions. They run before the conditions of the query, so a function in `WHERE` never sees a hidden row.
+  - The administrator, roles with `BYPASSRLS` and, without `FORCE`, the owner of the table are not limited. `SET row_security = off` turns a silently shortened result into an error, and `row_security_active('note')` tells whether you are limited.
 - `ALTER FUNCTION | PROCEDURE | ROUTINE` changes `IMMUTABLE | STABLE | VOLATILE`, `STRICT` and `SECURITY` without repeating the body. Indexes that use the function are rebuilt when its results may change.
 - `ALTER VIEW ... SET (...)` and `RESET (...)` for `check_option` and `security_invoker`.
 - `information_schema.enabled_roles`, `applicable_roles` and `administrable_role_authorizations`.
@@ -39,10 +42,11 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - `OWNER TO` takes effect. While the database has no roles it stays what it was in 0.12.0, a warning, so migrations and dumps with `OWNER TO postgres` still run. Once there is a role, an unknown name is an error (`42704`).
 - `importDump` and `RUNSCRIPT` execute `GRANT` and `REVOKE` when the role exists in the database; the others are still skipped and listed.
 - `security_invoker` and `SECURITY DEFINER` take effect; until 0.12.0 they were accepted and ignored.
-- `importDump` executes `ALTER DEFAULT PRIVILEGES` when the roles exist in the database.
+- `importDump` executes `ALTER DEFAULT PRIVILEGES` when the roles exist in the database, and creates row-level security policies. A policy for a role that does not exist is skipped and listed; the table stays protected.
 
 ### Fixed
 
+- `CREATE PROCEDURE ... STRICT` or `IMMUTABLE` gave the error code `42601` instead of `42P13`.
 - `DROP TABLE a, b` could fail (`42P01`) when a column of one table took its numbers from a sequence owned by the other.
 - `DROP SCHEMA ... CASCADE` could fail when a composite type was used by another one or by a table in a different schema.
 - `ALTER AGGREGATE ... SET SCHEMA` for one of several aggregates with the same name could leave it unable to find its own functions.

@@ -21,6 +21,8 @@ pub enum Ask {
     Function,
     Database,
     Type,
+    /// `row_security_active(tabela)`: czy polityki ograniczają rolę, która pyta.
+    RowSecurity,
 }
 
 impl Ask {
@@ -34,13 +36,23 @@ impl Ask {
             "has_function_privilege" => Ask::Function,
             "has_database_privilege" => Ask::Database,
             "has_type_privilege" => Ask::Type,
+            "row_security_active" => Ask::RowSecurity,
             _ => return None,
         })
     }
 
     /// Liczba argumentów bez roli.
     pub fn arguments(self) -> usize {
-        if self == Ask::Column { 3 } else { 2 }
+        match self {
+            Ask::RowSecurity => 1,
+            Ask::Column => 3,
+            _ => 2,
+        }
+    }
+
+    /// Czy funkcja przyjmuje tyle argumentów? Rola na początku jest nieobowiązkowa.
+    pub fn takes(self, count: usize) -> bool {
+        count == self.arguments() || self != Ask::RowSecurity && count == self.arguments() + 1
     }
 
     /// Prawa, o które wolno pytać.
@@ -53,6 +65,7 @@ impl Ask {
             Ask::Function => EXECUTE,
             Ask::Database => Kind::Database.all(),
             Ask::Type => USAGE,
+            Ask::RowSecurity => 0,
         }
     }
 }
@@ -67,6 +80,8 @@ pub struct Directory {
     path: Vec<String>,
     schemas: Vec<String>,
     relations: BTreeMap<Pair, (Object, Vec<String>)>,
+    /// Klucze tabel z włączonymi politykami i to, czy dotyczą także właściciela.
+    secured: BTreeMap<Vec<u8>, bool>,
     /// Schemat, nazwa i typy argumentów (same opisy funkcji trzymałyby wyrażenia, a z nimi ten spis).
     functions: Vec<(String, String, Vec<DataType>, Object)>,
     types: BTreeMap<Pair, (DataType, Object)>,
@@ -76,7 +91,7 @@ impl Directory {
     pub fn load(p: &mut dyn PageRead, ask: Ask, known: Known, path: &[String]) -> Result<Directory> {
         let mut d = Directory { roles: known.0, access: known.1, path: path.to_vec(), schemas: catalog::load_schemas(&mut *p)?, ..Directory::default() };
         match ask {
-            Ask::Table | Ask::Column | Ask::AnyColumn | Ask::Sequence => {
+            Ask::Table | Ask::Column | Ask::AnyColumn | Ask::Sequence | Ask::RowSecurity => {
                 for s in catalog::load_sequences(&mut *p)? {
                     d.relations.insert((s.schema.clone(), s.name.clone()), (Object::sequence(&s.schema, &s.name), Vec::new()));
                 }
@@ -86,6 +101,9 @@ impl Directory {
                 }
                 for t in catalog::load_all_unbound(&mut *p)? {
                     let columns = t.columns.iter().map(|c| c.name.clone()).collect();
+                    if t.row_security {
+                        d.secured.insert(Object::table(&t).key, t.force_security);
+                    }
                     d.relations.insert((t.schema.clone(), t.name.clone()), (Object::table(&t), columns));
                 }
             }
@@ -163,10 +181,15 @@ impl Directory {
             Some(n) => self.roles.by_name(n).map(|r| r.id).ok_or_else(|| super::super::roles::unknown(n))?,
         };
         let name = args[0].as_str();
+        if ask == Ask::RowSecurity {
+            let o = self.relation(name)?.0;
+            let limited = |force: &bool| !self.roles.has(who, super::super::roles::BYPASSRLS) && (*force || !self.access.owns(&self.roles, who, &o));
+            return Ok(self.secured.get(&o.key).is_some_and(limited));
+        }
         let mut column = None;
         // `None` = obiekt wbudowany, z którego może korzystać każdy, ale nikt nie nadaje do niego praw
         let object = match ask {
-            Ask::Table | Ask::AnyColumn => Some(self.relation(name)?.0),
+            Ask::Table | Ask::AnyColumn | Ask::RowSecurity => Some(self.relation(name)?.0),
             Ask::Column => {
                 let (o, columns) = self.relation(name)?;
                 let c = &args[1];

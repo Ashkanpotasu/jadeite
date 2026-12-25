@@ -389,6 +389,15 @@ impl<'a> Cx<'a> {
     fn holds(&self, filter: Option<&Bound>, row: &[Value]) -> Result<bool> {
         interrupt::check()?;
         Ok(match filter {
+            // po pierwszej niespełnionej części (także NULL) następnych nie wolno liczyć: przed nimi stoją warunki polityk (`policy.rs`)
+            Some(Bound::And(parts)) => {
+                for p in parts {
+                    if eval_bool(p, row, Some(self))? != Some(true) {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
             Some(f) => eval_bool(f, row, Some(self))? == Some(true),
             None => true,
         })

@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use super::ast::{Alter, CheckOption, From, Name, ObjectName, Select, Statement, TRIG_DELETE, TRIG_INSERT, TRIG_UPDATE, TriggerTiming, ViewChange, ViewOptions};
 use super::routine::{self, Notice};
-use super::catalog::{self, Column, Dependency, Table, View, display_object};
+use super::catalog::{self, Column, Dependency, PolicyName, Table, View, display_object};
 use super::collation::{Derivation, NamedCollation};
 use super::exec::{ColumnInfo, Env, failing_row, set_detail};
 use super::expand;
@@ -27,6 +27,7 @@ use super::types::Value;
 use super::zone;
 use super::lexer::{Tok, Token, tokenize};
 use super::parser::{parse, quote_ident};
+use super::policy::Rules;
 use super::privileges::{self, Object, Writes};
 use super::plan::{self, NodeKind};
 use super::types::DataType;
@@ -562,10 +563,10 @@ fn depends_on(w: &mut WriteView, deps: &[Dependency], schema: &str, name: &str) 
     Ok(false)
 }
 
-/// Widoki zależne od relacji `(schema, relation)` (od kolumny `column`), a potem od nich – w kolejności, w jakiej
+/// Widoki i polityki zależne od relacji `(schema, relation)` (od kolumny `column`), a potem od nich – w kolejności, w jakiej
 /// trzeba je usuwać (najpierw najdalsze).
 fn dependents(w: &mut WriteView, schema: &str, relation: &str, column: Option<&str>) -> Result<Vec<(RelKey, RelKey)>> {
-    let views = catalog::load_all_views(&mut *w)?;
+    let views = catalog::load_queries(&mut *w)?;
     // (widok, od czego zależy)
     let mut out: Vec<(RelKey, RelKey)> = Vec::new();
     let mut todo = vec![((schema.to_string(), relation.to_string()), column)];
@@ -584,6 +585,7 @@ fn dependents(w: &mut WriteView, schema: &str, relation: &str, column: Option<&s
 /// Kogo opisuje nazwa w komunikacie: „table t”, „view v” albo „materialized view m”.
 fn kind(w: &mut WriteView, schema: &str, name: &str) -> Result<&'static str> {
     Ok(match catalog::load_view(&mut *w, schema, name)? {
+        Some(v) if v.policy.is_some() => "policy",
         Some(v) if v.materialized => "materialized view",
         Some(_) => "view",
         None => "table",
@@ -618,7 +620,10 @@ pub fn before_drop(w: &mut WriteView, env: Env, schema: &str, relation: &str, co
         let kind = kind(w, schema, relation)?;
         routine::before_relation_drop(w, env, schema, relation, kind, cascade)?;
     }
-    let list: Vec<_> = dependents(w, schema, relation, column)?.into_iter().filter(|(v, _)| !going.contains(v)).collect();
+    // polityki usuwanej tabeli znikają razem z nią
+    let own = |s: &str, t: &str| (column.is_none() && s == schema && t == relation) || going.iter().any(|(gs, gt)| gs == s && gt == t);
+    let goes = |v: &RelKey| going.contains(v) || PolicyName::of(&v.0, &v.1).is_some_and(|p| own(p.schema, p.table));
+    let list: Vec<_> = dependents(w, schema, relation, column)?.into_iter().filter(|(v, _)| !goes(v)).collect();
     if list.is_empty() {
         return Ok(());
     }
@@ -649,6 +654,12 @@ fn drop_relation(w: &mut WriteView, schema: &str, name: &str) -> Result<()> {
 /// `ALTER COLUMN ... TYPE` kolumny używanej przez widok – w PostgreSQL błąd.
 pub fn before_type_change(w: &mut WriteView, schema: &str, table: &str, column: &str) -> Result<()> {
     let Some(((vs, vn), _)) = dependents(w, schema, table, Some(column))?.into_iter().next() else { return Ok(()) };
+    if let Some(p) = PolicyName::of(&vs, &vn) {
+        let mut e = sql_err("0A000", "cannot alter type of a column used in a policy definition");
+        let on = display_object(p.schema, p.table);
+        set_detail(&mut e, format!("policy {} on table {on} depends on column \"{column}\"", quote_ident(p.policy)));
+        return Err(e);
+    }
     let mut e = sql_err("0A000", "cannot alter type of a column used by a view or rule");
     set_detail(&mut e, format!("rule _RETURN on {} {} depends on column \"{column}\"", kind(w, &vs, &vn)?, display_object(&vs, &vn)));
     Err(e)
@@ -656,7 +667,7 @@ pub fn before_type_change(w: &mut WriteView, schema: &str, table: &str, column: 
 
 /// Poprawia teksty i zależności widoków przed zmianą nazwy relacji (`column = None`) albo jej kolumny.
 pub fn before_rename(w: &mut WriteView, env: Env, schema: &str, relation: &str, column: Option<&str>, new: &str) -> Result<()> {
-    let views = catalog::load_all_views(&mut *w)?;
+    let views = catalog::load_queries(&mut *w)?;
     for v in views.iter().filter(|v| v.uses(schema, relation, column)) {
         let _guard = privileges::trusted();
         let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
@@ -746,7 +757,7 @@ fn field_by_name(tokens: &[Token], name: &str, rec: &Recorder) -> bool {
 
 /// Poprawia teksty i zależności widoków przed przeniesieniem relacji `(old_schema, relation)` do `new_schema`.
 pub fn before_set_schema(w: &mut WriteView, env: Env, old_schema: &str, relation: &str, new_schema: &str) -> Result<()> {
-    let views = catalog::load_all_views(&mut *w)?;
+    let views = catalog::load_queries(&mut *w)?;
     for v in views.iter().filter(|v| v.uses(old_schema, relation, None)) {
         let _guard = privileges::trusted();
         let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
@@ -777,7 +788,7 @@ pub fn before_set_schema(w: &mut WriteView, env: Env, old_schema: &str, relation
 /// Poprawia teksty i zależności widoków przed zmianą nazwy schematu `old_schema` → `new_schema`.
 /// Wołać, zanim obiekty zostaną przeniesione pod nową nazwę schematu (gdy `v.query` wciąż się planuje).
 pub fn before_schema_rename(w: &mut WriteView, env: Env, old_schema: &str, new_schema: &str) -> Result<()> {
-    let views = catalog::load_all_views(&mut *w)?;
+    let views = catalog::load_queries(&mut *w)?;
     for v in &views {
         let _guard = privileges::trusted();
         let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
@@ -831,7 +842,7 @@ pub fn before_schema_rename(w: &mut WriteView, env: Env, old_schema: &str, new_s
 /// Poprawia w widokach wywołania funkcji, która zaraz zmieni schemat albo nazwę (`[schemat, nazwa]`). Wynik widoku ma się nie
 /// zmienić, więc gdy nazwa funkcji była nazwą kolumny albo tabeli w FROM, dopisujemy ją jako alias.
 pub fn before_function_move(w: &mut WriteView, env: Env, from: [&str; 2], to: [&str; 2]) -> Result<()> {
-    let views = catalog::load_all_views(&mut *w)?;
+    let views = catalog::load_queries(&mut *w)?;
     for v in &views {
         let _guard = privileges::trusted();
         let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
@@ -899,7 +910,7 @@ pub fn before_type_rename(w: &mut WriteView, env: Env, schema: &str, old_name: &
 }
 
 fn rewrite_type_refs(w: &mut WriteView, env: Env, old_schema: &str, old_name: &str, new_schema: &str, new_name: &str) -> Result<()> {
-    let views = catalog::load_all_views(&mut *w)?;
+    let views = catalog::load_queries(&mut *w)?;
     for v in &views {
         let _guard = privileges::trusted();
         let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
@@ -928,7 +939,7 @@ fn rewrite_type_refs(w: &mut WriteView, env: Env, old_schema: &str, old_name: &s
 
 /// Poprawia odwołania do przenoszonego sortowania w tekstach widoków.
 pub fn before_collation_set_schema(w: &mut WriteView, env: Env, old_schema: &str, name: &str, new_schema: &str) -> Result<()> {
-    let views = catalog::load_all_views(&mut *w)?;
+    let views = catalog::load_queries(&mut *w)?;
     for v in &views {
         let _guard = privileges::trusted();
         let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
@@ -1084,8 +1095,14 @@ pub fn check(p: &mut dyn crate::pager::PageRead) -> Result<()> {
             return Err(Error::Corruption(format!("materialized view \"{}\" has no query", display_object(&t.schema, &t.name))));
         }
     }
-    for v in &views {
+    let policies = catalog::load_all_policies(&mut *p)?;
+    for v in views.iter().chain(&policies) {
         let vshown = display_object(&v.schema, &v.name);
+        if let Some(p) = v.policy_name()
+            && !tables.iter().any(|t| t.schema == p.schema && t.name == p.table && t.materialized.is_none())
+        {
+            return Err(Error::Corruption(format!("policy {vshown} belongs to a missing table")));
+        }
         if v.materialized {
             let t = tables.iter().find(|t| t.schema == v.schema && t.name == v.name && t.materialized.is_some());
             let t = t.ok_or_else(|| Error::Corruption(format!("materialized view \"{vshown}\" has no table")))?;
@@ -1183,6 +1200,8 @@ pub struct Writable {
     pub instead: Option<NodeKind>,
     /// Uprawnienia właścicieli widoków do relacji pod nimi: kolumna relacji → miejsce w wierszu rozszerzonym.
     writes: Vec<(Writes, Vec<usize>)>,
+    /// Polityki tabeli, które obowiązują właściciela najgłębszego widoku.
+    pub rules: Option<Rules>,
 }
 
 /// Z czego czyta zapytanie widoku.
@@ -1198,6 +1217,7 @@ struct Level {
     derivs: Vec<Derivation>,
     filter: Option<Bound>,
     writes: Option<Writes>,
+    rules: Option<Rules>,
 }
 
 /// Wiąże zapytanie widoku, jeśli da się przez nie zmieniać dane; `Ok(Err(powód))` = nie da się (powód jak w PostgreSQL).
@@ -1247,6 +1267,10 @@ fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Resu
         Base::View(v) => Object::view(v),
     };
     let writes = Writes::of(session, object, &shape)?;
+    let rules = match &base {
+        Base::Table(t) => Rules::of(session, t)?,
+        Base::View(_) => None,
+    };
     let shape = privileges::readable(session, object, shape, false)?;
     let visible = r.alias.as_deref().unwrap_or(&r.name.name.text);
     let tables = [ScopeTable { schema: r.alias.is_none().then_some(shape.schema.as_str()), visible, table: &shape, offset: 0, row: TableRow::Rows }];
@@ -1269,7 +1293,7 @@ fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Resu
     }
     let b = Binder { aggregates: None, srfs: Err(expand::NOT_HERE), ..b };
     let filter = q.filter.as_ref().map(|f| b.boolean(f, "WHERE")).transpose()?;
-    Ok(Ok(Level { base, items, derivs, filter, writes }))
+    Ok(Ok(Level { base, items, derivs, filter, writes, rules }))
 }
 
 /// Jak traktować wyzwalacze `INSTEAD OF`.
@@ -1314,7 +1338,7 @@ fn resolve(b: &Binder, v: &View, op: Op, instead: Instead, above: bool, depth: u
     let cascaded = v.options.check == Some(CheckOption::Cascaded) || above;
     let mut w = match level.base {
         Base::Table(t) => {
-            Writable { map: (0..t.columns.len()).collect(), shape: t.clone(), table: t, computed: vec![], origin: vec![], filter: vec![], checks: vec![], instead: None, writes: vec![] }
+            Writable { map: (0..t.columns.len()).collect(), shape: t.clone(), table: t, computed: vec![], origin: vec![], filter: vec![], checks: vec![], instead: None, writes: vec![], rules: level.rules }
         }
         Base::View(inner) => resolve(b, &inner, op, instead, cascaded, depth + 1)?,
     };
@@ -1357,7 +1381,7 @@ fn triggered(b: &Binder, v: &View) -> Result<Writable> {
     let (shape, kind) = cx.view(v, &v.name, 0)?;
     let table = Arc::new(Table { schema: v.schema.clone(), triggers: v.triggers.clone(), ..(*shape).clone() });
     let map = (0..table.columns.len()).collect();
-    Ok(Writable { shape: table.clone(), table, map, computed: vec![], origin: vec![], filter: vec![], checks: vec![], instead: Some(kind), writes: vec![] })
+    Ok(Writable { shape: table.clone(), table, map, computed: vec![], origin: vec![], filter: vec![], checks: vec![], instead: Some(kind), writes: vec![], rules: None })
 }
 
 /// Widok jako cel INSERT, UPDATE albo DELETE; błąd 55000, gdy nie da się przez niego zmieniać danych. `merge` = zdarzenia z MERGE.

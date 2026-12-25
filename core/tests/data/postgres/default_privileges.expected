@@ -1,0 +1,125 @@
+CREATE ROLE jd_own;	
+CREATE ROLE jd_ann;	
+CREATE ROLE jd_bob;	
+CREATE ROLE jd_new;	
+CREATE SCHEMA app;	
+ALTER SCHEMA app OWNER TO jd_own;	
+CREATE SCHEMA other;	
+ALTER SCHEMA other OWNER TO jd_own;	
+GRANT USAGE ON SCHEMA app, other TO PUBLIC;	
+CREATE TABLE app.before (id int);	
+ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO jd_ann;	
+ALTER DEFAULT PRIVILEGES IN SCHEMA app GRANT INSERT, UPDATE ON TABLES TO jd_ann WITH GRANT OPTION;	
+ALTER DEFAULT PRIVILEGES FOR ROLE jd_own GRANT USAGE ON SEQUENCES TO jd_bob;	
+ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;	
+ALTER DEFAULT PRIVILEGES IN SCHEMA app GRANT EXECUTE ON ROUTINES TO jd_bob;	
+ALTER DEFAULT PRIVILEGES REVOKE USAGE ON TYPES FROM PUBLIC;	
+CREATE TABLE app.t (id serial PRIMARY KEY, a int);	
+CREATE TABLE other.t (id int);	
+CREATE VIEW app.v AS SELECT id FROM app.t;	
+CREATE FUNCTION app.f() RETURNS int LANGUAGE sql AS 'SELECT 1';	
+CREATE FUNCTION other.f() RETURNS int LANGUAGE sql AS 'SELECT 1';	
+CREATE TYPE app.mood AS ENUM ('ok');	
+INSERT INTO app.t (a) VALUES (1), (2);	
+SELECT has_table_privilege('jd_ann', 'app.before', 'SELECT'), has_table_privilege('jd_ann', 'app.t', 'SELECT'), has_table_privilege('jd_ann', 'app.t', 'INSERT WITH GRANT OPTION');	f|t|t
+SELECT has_table_privilege('jd_ann', 'other.t', 'SELECT'), has_table_privilege('jd_ann', 'other.t', 'INSERT');	t|f
+SELECT has_table_privilege('jd_ann', 'app.v', 'SELECT'), has_table_privilege('jd_ann', 'app.v', 'UPDATE');	t|t
+SELECT has_sequence_privilege('jd_bob', 'app.t_id_seq', 'USAGE'), has_sequence_privilege('jd_ann', 'app.t_id_seq', 'USAGE');	t|f
+SELECT has_function_privilege('jd_bob', 'app.f()', 'EXECUTE'), has_function_privilege('jd_ann', 'app.f()', 'EXECUTE'), has_function_privilege('jd_bob', 'other.f()', 'EXECUTE');	t|f|f
+SELECT has_type_privilege('jd_bob', 'app.mood', 'USAGE'), has_type_privilege('jd_own', 'app.mood', 'USAGE');	f|t
+ALTER DEFAULT PRIVILEGES GRANT SELECT (id) ON TABLES TO jd_ann;	ERROR 0LP01
+ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON TABLES TO jd_ann;	ERROR 0LP01
+ALTER DEFAULT PRIVILEGES GRANT SELECT ON FUNCTIONS TO jd_ann;	ERROR 0LP01
+ALTER DEFAULT PRIVILEGES GRANT CREATE ON SEQUENCES TO jd_ann;	ERROR 0LP01
+ALTER DEFAULT PRIVILEGES GRANT SELECT ON TYPES TO jd_ann;	ERROR 0LP01
+ALTER DEFAULT PRIVILEGES GRANT SELECT ON SCHEMAS TO jd_ann;	ERROR 0LP01
+ALTER DEFAULT PRIVILEGES IN SCHEMA app GRANT USAGE ON SCHEMAS TO jd_ann;	ERROR 0LP01
+ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC WITH GRANT OPTION;	ERROR 0LP01
+ALTER DEFAULT PRIVILEGES FOR ROLE jd_nope GRANT SELECT ON TABLES TO jd_ann;	ERROR 42704
+ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO jd_nope;	ERROR 42704
+ALTER DEFAULT PRIVILEGES IN SCHEMA nope GRANT SELECT ON TABLES TO jd_ann;	ERROR 3F000
+ALTER DEFAULT PRIVILEGES GRANT nope ON TABLES TO jd_ann;	ERROR 42601
+ALTER DEFAULT PRIVILEGES FOR ROLE jd_own FOR ROLE jd_ann GRANT SELECT ON TABLES TO jd_ann;	ERROR 42601
+ALTER DEFAULT PRIVILEGES GRANT SELECT ON PROCEDURES TO jd_ann;	ERROR 42601
+ALTER DEFAULT PRIVILEGES FOR ROLE jd_own GRANT SELECT ON TABLES TO jd_ann;	ERROR 42501
+DROP ROLE jd_own;	ERROR 2BP01
+DROP ROLE jd_bob;	ERROR 2BP01
+CREATE TABLE app.secret (id int PRIMARY KEY, a text);	
+REVOKE ALL ON app.secret FROM jd_ann;	
+INSERT INTO app.secret VALUES (1, 'x');	
+CREATE FUNCTION app.inv() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM app.secret';	
+CREATE FUNCTION app.def() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT count(*) FROM app.secret';	
+CREATE FUNCTION app.who() RETURNS text LANGUAGE sql EXTERNAL SECURITY DEFINER AS 'SELECT current_user::text';	
+CREATE FUNCTION app.nested() RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN app.inv(); END $$;	
+CREATE PROCEDURE app.add(i int) LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN INSERT INTO app.secret VALUES (i, current_user); END $$;	
+CREATE PROCEDURE app.done() LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN COMMIT; END $$;	
+GRANT EXECUTE ON ALL ROUTINES IN SCHEMA app TO jd_ann;	
+SELECT app.inv();	ERROR 42501
+SELECT app.def();	1
+SELECT app.who(), current_user;	jd_own|jd_ann
+SELECT app.nested();	1
+CALL app.add(2);	
+CALL app.done();	ERROR 2D000
+SELECT * FROM app.secret;	ERROR 42501
+ALTER FUNCTION app.def() SECURITY INVOKER;	ERROR 42501
+SELECT * FROM app.secret ORDER BY id;	1|x\n2|jd_own
+ALTER FUNCTION app.inv() SECURITY DEFINER;	
+ALTER FUNCTION app.def() SECURITY INVOKER STABLE STRICT COST 10;	
+ALTER ROUTINE app.who IMMUTABLE;	
+ALTER FUNCTION app.inv() SECURITY DEFINER SECURITY INVOKER;	ERROR 42601
+ALTER FUNCTION app.inv() ROWS 10;	ERROR 22023
+ALTER FUNCTION app.nope() STABLE;	ERROR 42883
+ALTER PROCEDURE app.add(int) STRICT;	ERROR 42P13
+ALTER ROUTINE app.add(int) IMMUTABLE;	ERROR 42P13
+ALTER PROCEDURE app.add(int) SECURITY INVOKER;	
+CREATE FUNCTION app.two() RETURNS int LANGUAGE sql SECURITY DEFINER SECURITY INVOKER AS 'SELECT 1';	ERROR 42601
+SELECT app.inv();	2
+SELECT app.def();	ERROR 42501
+CALL app.add(3);	ERROR 42501
+SELECT routine_name, security_type, is_deterministic, is_null_call FROM information_schema.routines WHERE specific_schema = 'app' ORDER BY routine_name;	add|INVOKER|NO|<NULL>\ndef|INVOKER|NO|YES\ndone|DEFINER|NO|<NULL>\nf|INVOKER|NO|NO\ninv|DEFINER|NO|NO\nnested|DEFINER|NO|NO\nwho|DEFINER|YES|NO
+CREATE VIEW app.vd AS SELECT id, a FROM app.secret WHERE id > 0;	
+CREATE VIEW app.vi WITH (security_invoker) AS SELECT id, a FROM app.secret WHERE id > 0;	
+CREATE VIEW app.over AS SELECT * FROM app.vi;	
+GRANT ALL ON app.vd, app.vi, app.over TO jd_ann;	
+SELECT count(*) FROM app.vd;	2
+SELECT count(*) FROM app.vi;	ERROR 42501
+SELECT count(*) FROM app.over;	ERROR 42501
+INSERT INTO app.vd VALUES (10, 'd');	
+INSERT INTO app.vi VALUES (11, 'i');	ERROR 42501
+UPDATE app.over SET a = 'z';	ERROR 42501
+DELETE FROM app.vi;	ERROR 42501
+GRANT SELECT ON app.secret TO jd_ann;	
+SELECT count(*) FROM app.vi;	3
+SELECT count(*) FROM app.over;	3
+UPDATE app.over SET a = 'z';	ERROR 42501
+ALTER VIEW app.vi SET (security_invoker = false);	ERROR 42501
+REVOKE SELECT ON app.secret FROM jd_ann;	
+ALTER VIEW app.vi SET (security_invoker = false, check_option = local);	
+SELECT count(*) FROM app.vi;	3
+INSERT INTO app.vi VALUES (-1, 'i');	ERROR 44000
+ALTER VIEW app.vi SET (security_invoker = on);	
+ALTER VIEW app.vi RESET (security_invoker, check_option);	
+ALTER VIEW app.vi SET (security_invoker = maybe);	ERROR 22023
+ALTER VIEW app.vi SET (security_invoker = true, security_invoker = false);	ERROR 22023
+ALTER VIEW app.vi SET (nope = true);	ERROR 22023
+ALTER VIEW app.vi SET (check_option = global);	ERROR 22023
+ALTER VIEW app.nope SET (security_invoker);	ERROR 42P01
+CREATE VIEW app.grouped AS SELECT count(*) AS n FROM app.secret;	
+ALTER VIEW app.grouped SET (check_option = local);	ERROR 0A000
+CREATE VIEW app.bad WITH (security_invoker = 2) AS SELECT 1 AS a;	ERROR 22023
+REASSIGN OWNED BY jd_own TO jd_ann;	ERROR 42501
+DROP OWNED BY jd_own;	ERROR 42501
+REASSIGN OWNED BY jd_nope TO jd_new;	ERROR 42704
+REASSIGN OWNED BY jd_own TO jd_nope;	ERROR 42704
+DROP OWNED BY jd_nope;	ERROR 42704
+REASSIGN OWNED BY jd_own TO jd_new;	
+DROP OWNED BY jd_own;	
+DROP ROLE jd_own;	
+SELECT has_table_privilege('jd_new', 'app.t', 'DELETE'), has_table_privilege('jd_ann', 'app.t', 'INSERT');	t|t
+CREATE TABLE app.mine (id int REFERENCES app.t, m app.mood);	
+DROP OWNED BY jd_new;	ERROR 2BP01
+SELECT count(*) FROM app.t;	2
+DROP OWNED BY jd_new CASCADE;	
+SELECT count(*) FROM information_schema.tables WHERE table_schema IN ('app', 'other');	0
+DROP OWNED BY jd_new, jd_ann, jd_bob;	
+DROP ROLE jd_new, jd_ann, jd_bob;	

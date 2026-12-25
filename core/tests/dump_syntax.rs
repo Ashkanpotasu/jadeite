@@ -108,8 +108,7 @@ fn clauses_without_effect_warn_and_check_names() {
         // zabezpieczeń nie wolno pominąć po cichu
         ("GRANT SELECT ON t TO jan", "42704"),
         ("REVOKE ALL ON SCHEMA nope FROM PUBLIC", "3F000"),
-        ("CREATE POLICY p ON t USING (true)", "0A000"),
-        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "0A000"),
+        ("CREATE POLICY p ON t TO jan USING (true)", "42704"),
     ] {
         fails(&s, sql, want);
     }

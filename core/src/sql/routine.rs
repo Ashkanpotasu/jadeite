@@ -603,7 +603,7 @@ const DIRECT: &[&str] = &[
     "bit_count", "get_bit", "set_bit", "pg_typeof", "statement_timestamp", "enum_first", "enum_last", "enum_range", "grouping",
     "current_user", "current_role", "user", "session_user", "system_user", "pg_has_role",
     "has_table_privilege", "has_column_privilege", "has_any_column_privilege", "has_schema_privilege", "has_sequence_privilege",
-    "has_function_privilege", "has_database_privilege", "has_type_privilege",
+    "has_function_privilege", "has_database_privilege", "has_type_privilege", "row_security_active",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -2110,6 +2110,7 @@ pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exis
 pub(super) enum Dependent {
     /// Kolumna generowana, której wyrażenie woła funkcję.
     Generated { schema: String, table: String, column: String },
+    /// Widok albo (przy pustym schemacie) polityka dostępu do wierszy.
     View { schema: String, name: String, materialized: bool },
     Default { schema: String, table: String, column: String },
     Check { schema: String, table: String, name: String },
@@ -2126,6 +2127,7 @@ pub(super) enum Dependent {
 impl std::fmt::Display for Dependent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Dependent::View { schema, name, .. } if schema.is_empty() => write!(f, "policy {}", catalog::display_object(schema, name)),
             Dependent::View { schema, name, materialized: false } => write!(f, "view {}", catalog::display_object(schema, name)),
             Dependent::View { schema, name, materialized: true } => write!(f, "materialized view {}", catalog::display_object(schema, name)),
             Dependent::Generated { schema, table, column } => write!(f, "column {column} of table {}", catalog::display_object(schema, table)),
@@ -2173,7 +2175,7 @@ pub(super) fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Ve
     let env = Env { private: true, ctes: None, params: &[], ..env };
     let signature = f.qualified_signature();
     let mut out = Vec::new();
-    for v in catalog::load_all_views(&mut *w)? {
+    for v in catalog::load_queries(&mut *w)? {
         if view::plan_recorded(w, env, &v.query)?.2.functions().contains(&signature) {
             out.push(Dependent::View { schema: v.schema, name: v.name, materialized: v.materialized });
             continue; // wyzwalacze znikną razem z widokiem
@@ -2306,6 +2308,10 @@ pub(super) fn drop_list(w: &mut WriteView, env: Env, list: &[Dependent]) -> Resu
         if let Dependent::View { schema, name, materialized } = d
             && catalog::load_view(&mut *w, schema, name)?.is_some()
         {
+            if schema.is_empty() {
+                catalog::drop_view(w, schema, name)?; // polityka
+                continue;
+            }
             let target = ObjectName::qualified(Name { text: schema.clone(), pos: 0 }, Name { text: name.clone(), pos: 0 });
             view::drop_views(w, env, &[target], true, true, *materialized)?;
         }

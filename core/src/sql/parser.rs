@@ -121,18 +121,21 @@ pub struct PlanKey {
     pub search_path: Arc<[String]>,
     /// Bieżąca rola: uprawnienia są sprawdzane przy budowie planu.
     pub role: u32,
+    pub rows_off: bool,
     /// `None` = NULL.
     pub types: Vec<Option<DataType>>,
 }
 
 impl PlanKey {
     pub fn new(schema_version: u64, zone: &Option<Arc<SessionZone>>, search_path: &Arc<[String]>, params: &[Value]) -> PlanKey {
-        PlanKey { schema_version, zone: zone.clone(), search_path: search_path.clone(), role: super::roles::acting().current, types: params.iter().map(Value::data_type).collect() }
+        let super::roles::Identity { current: role, rows_off, .. } = super::roles::acting();
+        PlanKey { schema_version, zone: zone.clone(), search_path: search_path.clone(), role, rows_off, types: params.iter().map(Value::data_type).collect() }
     }
 
     pub fn fits(&self, schema_version: u64, zone: &Option<Arc<SessionZone>>, search_path: &[String], params: &[Value]) -> bool {
+        let who = super::roles::acting();
         self.schema_version == schema_version
-            && self.role == super::roles::acting().current
+            && (self.role, self.rows_off) == (who.current, who.rows_off)
             && self.zone == *zone
             && (std::ptr::eq(&*self.search_path, search_path) || *self.search_path == *search_path)
             && self.types.iter().copied().eq(params.iter().map(Value::data_type))
@@ -1413,6 +1416,9 @@ impl<'a> Parser<'a> {
                 self.create_trigger()
             }
             "drop" if self.is_kw_at(1, "trigger") => self.drop_trigger(),
+            "create" if self.is_kw_at(1, "policy") => self.create_policy(),
+            "alter" if self.is_kw_at(1, "policy") => self.alter_policy(),
+            "drop" if self.is_kw_at(1, "policy") => self.drop_policy(),
             "alter" if self.is_kw_at(1, "trigger") => self.alter_trigger(),
             "drop" if self.is_kw_at(1, "function") || self.is_kw_at(1, "procedure") || self.is_kw_at(1, "routine") => {
                 let kind = match self.peek_at(1) {
@@ -2089,7 +2095,12 @@ impl<'a> Parser<'a> {
             }
             "aggregate" => CommentOn::Routine(self.aggregate_ref()?, RoutineKind::Aggregate),
             "role" => CommentOn::Role(self.role_spec()?),
-            "access" | "cast" | "conversion" | "database" | "event" | "foreign" | "language" | "large" | "operator" | "policy"
+            "policy" => {
+                let name = self.name()?;
+                self.expect_kw("on")?;
+                CommentOn::Policy(name, self.object_name()?)
+            }
+            "access" | "cast" | "conversion" | "database" | "event" | "foreign" | "language" | "large" | "operator"
             | "procedural" | "property" | "publication" | "rule" | "server" | "statistics" | "subscription" | "tablespace" | "text" | "transform" => {
                 return Err(sql_err_at("0A000", format!("COMMENT ON {} is not supported", kind.to_uppercase()), pos));
             }
@@ -3378,7 +3389,7 @@ impl<'a> Parser<'a> {
         let once = |repeated: bool| if repeated { Err(sql_err_at("42601", "conflicting or redundant options", pos)) } else { Ok(()) };
         let Tok::Word(word) = self.peek().clone() else { return Ok(false) };
         if is_proc && ["immutable", "stable", "volatile", "strict", "called", "returns"].contains(&word.as_str()) {
-            return Err(sql_err_at("42601", "invalid attribute in procedure definition", pos));
+            return Err(sql_err_at("42P13", "invalid attribute in procedure definition", pos));
         }
         match word.as_str() {
             "immutable" | "stable" | "volatile" => {
@@ -4330,6 +4341,12 @@ impl<'a> Parser<'a> {
                 true => Alter::DropConstraint { name, if_exists, cascade },
                 false => Alter::DropColumn { name, if_exists, cascade },
             });
+        }
+        for (words, force, on) in [(&["enable"][..], false, true), (&["disable"], false, false), (&["force"], true, true), (&["no", "force"], true, false)] {
+            if words.iter().chain(&["row", "level", "security"]).enumerate().all(|(i, w)| self.is_kw_at(i, w)) {
+                self.i += words.len() + 3;
+                return Ok(Alter::RowSecurity { force, on });
+            }
         }
         if self.eat_kw("enable") {
             if self.eat_kw("replica") || self.eat_kw("always") {

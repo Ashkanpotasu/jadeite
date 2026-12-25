@@ -1,6 +1,7 @@
 package io.github.ashkanpotasu.jadeite;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -190,6 +191,52 @@ class RoleTest {
             s.execute("RESET ROLE");
             s.execute("DROP OWNED BY anna");
             s.execute("DROP ROLE anna");
+        }
+    }
+    /** Polityki wierszy działają na każdej drodze sterownika: zwykłe i przygotowane instrukcje, wsad, klucze generowane, {@code FOR UPDATE}. */
+    @Test
+    void rowSecurity() throws SQLException {
+        try (Connection c = DriverManager.getConnection("jdbc:jadeite:mem:"); Statement s = c.createStatement()) {
+            s.execute("CREATE ROLE anna");
+            s.execute("CREATE TABLE note (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, who text DEFAULT current_user, body text)");
+            s.execute("INSERT INTO note (who, body) VALUES ('anna', 'a'), ('jan', 'b')");
+            s.execute("GRANT ALL ON note TO anna");
+            s.execute("CREATE POLICY own ON note USING (who = current_user)");
+            s.execute("ALTER TABLE note ENABLE ROW LEVEL SECURITY");
+            assertEquals("2", one(c, "SELECT count(*) FROM note"));
+            s.execute("SET ROLE anna");
+            assertEquals("1", one(c, "SELECT count(*) FROM note"));
+            try (var p = c.prepareStatement("INSERT INTO note (who, body) VALUES (?, ?)")) {
+                for (String who : new String[] {"anna", "anna", "jan"}) {
+                    p.setString(1, who);
+                    p.setString(2, "x");
+                    p.addBatch();
+                }
+                c.setAutoCommit(false);
+                var e = assertThrows(BatchUpdateException.class, p::executeBatch);
+                assertEquals("42501", e.getSQLState());
+                c.rollback();
+                c.setAutoCommit(true);
+                p.setString(1, "jan");
+                refused(p::executeUpdate);
+            }
+            try (var p = c.prepareStatement("INSERT INTO note (body) VALUES (?)", Statement.RETURN_GENERATED_KEYS)) {
+                p.setString(1, "new");
+                assertEquals(1, p.executeUpdate());
+                assertTrue(p.getGeneratedKeys().next());
+            }
+            c.setAutoCommit(false);
+            try (var rows = s.executeQuery("SELECT id FROM note ORDER BY id FOR UPDATE")) {
+                assertTrue(rows.next());
+                assertEquals(1, rows.getInt(1));
+                assertTrue(rows.next());
+                assertFalse(rows.next());
+            }
+            assertEquals(2, s.executeUpdate("UPDATE note SET body = 'z'"));
+            c.commit();
+            c.setAutoCommit(true);
+            s.execute("RESET ROLE");
+            assertEquals("b", one(c, "SELECT body FROM note WHERE who = 'jan'"));
         }
     }
 }

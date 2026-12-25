@@ -103,8 +103,8 @@ ALTER DEFAULT PRIVILEGES FOR ROLE app IN SCHEMA public GRANT SELECT ON TABLES TO
 "#;
 
 fn check_dump(db: &Db, r: &Imported) {
-    assert_eq!((r.rows, r.skipped_count), (3, 4));
-    assert!(skipped(r)[0].ends_with(": ALTER TABLE public.note ENABLE ROW LEVEL SECURITY [00000]"), "{:?}", skipped(r));
+    assert_eq!((r.rows, r.skipped_count), (3, 2));
+    assert!(skipped(r)[0].contains(": GRANT SELECT ON TABLE public.note TO reader"), "{:?}", skipped(r));
     let s = db.session();
     assert_eq!(all(&s, "SELECT * FROM note ORDER BY id"), "1|NULL|first; line; 2|1|tab\there, backslash \\ and zażółć; 3|1|$$ ' \" -- /*");
     assert_eq!(all(&s, "SELECT next_label(7), total(1), nextval('note_id_seq')"), "no; 7|103|4");

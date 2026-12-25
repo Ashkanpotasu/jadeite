@@ -164,6 +164,7 @@ pub fn set(w: &mut WriteView, env: Env, on: &CommentOn, text: Option<&str>) -> R
             def.comment = text;
             catalog::save_collation(w, &def)
         }
+        CommentOn::Policy(name, table) => super::policy::comment(w, env, name, table, text),
         CommentOn::Role(role) => super::roles::change::comment(w, env, role, text),
         CommentOn::Routine(target, kind) => {
             let mut f = routine::resolve_target(w, env, target, *kind)?.ok_or_else(|| routine::missing(target, *kind))?;
@@ -201,7 +202,7 @@ fn found(w: &mut WriteView, env: Env, on: &CommentOn) -> Result<()> {
         }
         CommentOn::Routine(target, kind) => routine::resolve_target(w, env, target, *kind)?.map(drop).ok_or_else(|| routine::missing(target, *kind)),
         // te miejsca mają tylko komentarze
-        CommentOn::Column(..) | CommentOn::Constraint(..) | CommentOn::Trigger(..) | CommentOn::DomainConstraint(..) | CommentOn::Role(_) => Ok(()),
+        CommentOn::Column(..) | CommentOn::Constraint(..) | CommentOn::Trigger(..) | CommentOn::DomainConstraint(..) | CommentOn::Role(_) | CommentOn::Policy(..) => Ok(()),
     }
 }
 

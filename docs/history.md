@@ -1782,3 +1782,13 @@ Pierwszy z pięciu kroków uprawnień. Decyzje właściciela: role leżą w plik
 - **`REASSIGN OWNED`, `DROP OWNED`**: `DROP OWNED` zawsze usuwa tak jak `CASCADE`, a bez tego słowa porównuje potem katalog i cofa się, gdy ucierpiało coś cudzego. Dzięki temu kolejność obiektów nie ma znaczenia.
 - Znalezione testem losowym (błędy także w 0.12.0): `DROP TABLE a, b` przy wspólnej sekwencji, usuwanie typów złożonych w złej kolejności, przeniesiony wariant agregatu tracił swoje funkcje. Długi test uszkodzeń znalazł panikę przy pustym kluczu wpisów ról i uprawnień.
 - Testy: model losowych `ALTER DEFAULT PRIVILEGES`, widok `security_invoker` w modelu uprawnień, na koniec każdej rundy `schema_changes.rs` przekazanie i usunięcie wszystkiego razem z rolami, plik `format29_defaults.jdt`, sonda `default_privileges.sql`.
+
+## 25a4: polityki wierszy, RLS (25 grudnia 2026)
+
+- **Zapis**: polityka to widok z dwiema kolumnami (`USING`, `WITH CHECK`) pod własnym kluczem katalogu, więc zależności, zmiana nazw i `CASCADE` działają tym samym kodem co dla widoków. Włączenie i `FORCE` to bajt flag w opisie tabeli (wersja 14).
+- **Odczyt**: warunki polityk są dokładane przed warunki zapytania przy wiązaniu, osobno dla każdej tabeli w FROM. Kolejność ma znaczenie: funkcja użytkownika w `WHERE` nie może zobaczyć ukrytego wiersza.
+- **Zapis wierszy**: `RowChecks` w `exec.rs` sprawdza nowy i stary wiersz po wyzwalaczach `BEFORE`, a przed ograniczeniami tabeli. Czy liczą się też polityki `SELECT`, zależy od tego, czy instrukcja czyta kolumny celu (`Denied::read`). Szybkie drogi zapisu są wtedy pomijane.
+- **Sprawdzenie z PostgreSQL**: jego własny zestaw testów RLS (1 300 instrukcji, uruchomiony jednorazowo, z komunikatami `NOTICE` z każdej polityki) daje te same wyniki poza rzeczami, których nie mamy (dziedziczenie, partycje, `DO SELECT`, kursory SQL). Znalazł dwa błędy: warunek `ON CONFLICT ... WHERE`
+  był liczony przed politykami, a `ON CONFLICT ON CONSTRAINT` nie liczyło się jako odczyt.
+- Decyzja: polityka dla nieznanej roli w zrzucie jest pomijana z informacją, a tabela zostaje zabezpieczona (nikt poza właścicielem nic nie widzi).
+- Testy: `tests/row_security.rs` (losowe polityki i instrukcje wobec reguł policzonych drugi raz, 120 tys. rund), polityki w `schema_changes.rs` i `corruption.rs`, plik `format29_policies.jdt`, długi łańcuch polityk na małym stosie, sonda `row_security.sql`, JDBC.

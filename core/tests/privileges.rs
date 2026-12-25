@@ -439,7 +439,7 @@ fn definer_functions_work_as_their_owner() {
     assert!(refused(&admin, "SELECT def()").starts_with("42501"));
     assert!(refused(&s, "ALTER FUNCTION def2() SECURITY INVOKER").starts_with("42501"));
     for (sql, want) in [
-        ("ALTER PROCEDURE add(int) STRICT", "42601"),
+        ("ALTER PROCEDURE add(int) STRICT", "42P13"),
         ("ALTER ROUTINE add(int) STRICT", "42P13"),
         ("ALTER FUNCTION def() SECURITY DEFINER SECURITY INVOKER", "42601"),
         ("ALTER FUNCTION nope() STABLE", "42883"),

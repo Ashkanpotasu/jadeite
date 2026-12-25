@@ -259,6 +259,7 @@ impl Rules<'_, '_> {
                 | Alter::RenameColumn(..)
                 | Alter::RenameConstraint(..)
                 | Alter::Constraint { .. }
+                | Alter::RowSecurity { .. }
                 | Alter::Trigger { .. } => {}
             }
         }
@@ -308,7 +309,7 @@ impl Rules<'_, '_> {
     fn comment(&mut self, on: &CommentOn) -> Result<()> {
         match on {
             CommentOn::Table(n) | CommentOn::View(n) | CommentOn::MatView(n) | CommentOn::Index(n) | CommentOn::Sequence(n) => self.alter(n),
-            CommentOn::Column(n, _) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) => self.own_relation(n),
+            CommentOn::Column(n, _) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) | CommentOn::Policy(_, n) => self.own_relation(n),
             CommentOn::Type(n) | CommentOn::Domain(n) | CommentOn::DomainConstraint(_, n) => self.own_type(n),
             CommentOn::Schema(n) => self.schema(n)?.map_or(Ok(()), |o| self.own(&o)),
             CommentOn::Collation(n) => {
@@ -499,6 +500,10 @@ impl Rules<'_, '_> {
                 }
             }
             Statement::DropTrigger { table, .. } => self.own_relation(table),
+            Statement::CreatePolicy(c) => self.alter(&c.table),
+            Statement::AlterPolicy(c) => self.alter(&c.table),
+            Statement::RenamePolicy { table, .. } => self.alter(table),
+            Statement::DropPolicy { table, .. } => self.own_relation(table),
             Statement::AlterTriggerRename { table, .. } => self.alter(table),
         }
     }
