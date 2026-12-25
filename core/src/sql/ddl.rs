@@ -1317,11 +1317,14 @@ fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Nam
             set_detail(&mut e, detail);
             return Err(e);
         }
-        if (a.is_int() && b.is_int()) || (a.is_string() && b.is_string()) || a.storage_type().general() == b.storage_type().general() {
+        let base = a.storage_type().general();
+        // jak w PostgreSQL: domena nad ENUM-em nie łączy się z samym ENUM-em, choć przy zakresach i tablicach może
+        let same = base == b.storage_type().general() && (a == b || !matches!(base, DataType::Enum(_)));
+        if (a.is_int() && b.is_int()) || (a.is_string() && b.is_string()) || same {
             continue;
         }
         // różne rodzaje liczb i czasu PostgreSQL porównuje; u nas mają inny zapis w indeksie
-        let code = if a.comparable(b) { "0A000" } else { "42804" };
+        let code = if a.comparable(b) && !matches!(base, DataType::Enum(_)) { "0A000" } else { "42804" };
         let mut e = sql_err_at(code, format!("foreign key constraint \"{name}\" cannot be implemented"), r.table.pos());
         let (ca, cb) = (&t.columns[c].name, &parent.columns[p].name);
         set_detail(&mut e, format!("Key columns \"{ca}\" and \"{cb}\" are of incompatible types: {} and {}.", a.shown(), b.shown()));

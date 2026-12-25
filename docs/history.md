@@ -1732,7 +1732,7 @@ Wersja 0.11.0 odmawia otwarcia formatu 28, a niezgodne wersje serwera i sterowni
 - przeglądanie tabeli porcjami (budowa indeksu, sprawdzanie ograniczeń) kręciło się bez końca, gdy w uszkodzonym drzewie klucze się cofały, a powtórzony wiersz wywoływał panikę; teraz oba przypadki to zgłoszone uszkodzenie (`sql::next_rows`, `ddl::fill_index`);
 - w PL/pgSQL `e.x` przy zmiennej typu `ENUM` znaczyło samą zmienną `e`, więc `SELECT e.x FROM t e` po cichu dawało złą wartość, a `e.x := ...` zmieniało `e`. Przy czytaniu treści funkcji nie wiadomo jeszcze, czym jest typ użytkownika, i nikt nie sprawdzał tego później;
 - `NEW.adres.ulica := ...` (przypisanie w głąb zmiennej) było błędem składni;
-- klucz obcy między domeną nad `ENUM`-em, zakresem albo tablicą a jej typem bazowym był odrzucany;
+- klucz obcy między domeną nad zakresem albo tablicą a jej typem bazowym był odrzucany (przy `ENUM` PostgreSQL też odrzuca, więc tak zostaje);
 - komunikaty pisały `enum`, `domain` i `composite` zamiast nazwy typu, a `<< ANY (...)` dawało błąd składni zamiast `0A000`.
 
 Długie przebiegi testów losowych (uszkodzone pliki, fuzzing, losowe zmiany schematu, porównanie dostępów, wykluczenia, zakresy, kolejność wątków) po poprawkach przechodzą. Zależności Rusta bez nowszych wersji, `cargo audit` bez uwag.

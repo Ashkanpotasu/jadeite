@@ -47,7 +47,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - A literal can follow a type with a precision: `timetz(0) '10:00:00.5+02'`, `numeric(5, 2) '1.555'`. `time` and `timetz` literals can start with `T`, and `timetz` and `time` can be added and subtracted, as in PostgreSQL.
 - `CAST('2026-07-01 10:00' AS time)` reads the time from a text with a date, and a time zone offset in a literal can have seconds (`+01:24:00`), as in PostgreSQL.
 - A correlated subquery can read the common column of a `FULL JOIN ... USING` in the outer query.
-- A foreign key can connect a domain over an enum, array, range or other type with a column of the base type.
+- A foreign key can connect a domain over an array, range or composite type with a column of the base type.
 
 ### Fixed
 

@@ -21,14 +21,14 @@ sekcję oraz `git status`/`git log`.
 
 Stan (24 grudnia 2026): 0.10.0 opublikowane w Maven Central, 0.11.0 otagowane (`v0.11.0`, commit `863269b`), publikacja czekała na CI (sprawdź w Maven Central). Wersje w repozytorium podbite do `0.12.0-SNAPSHOT` (Java)
 i `0.12.0` (crate-y), format 28, protokół 26. Kroki 0.12.0 (24a–24h) gotowe, wydanie najwcześniej w styczniu 2027 (decyzja właściciela); następne kroki 25a–25e po jego zgodzie.
-**Praca nocna Claude Code (zgoda właściciela, 25 grudnia 2026, tylko na kroki 24b–24h w tej jednej sesji):** wolno samemu robić commity i `git push` na `main` oraz pobierać i zatwierdzać `.expected` z CI. Bez tagów, wydań, force push i nowych zależności. Inne decyzje: wybrać zgodnie z PostgreSQL i zapisać tutaj, w „Decyzje z nocy”.
-**Decyzje z nocy:**
+**Decyzje z nocy** (25 grudnia 2026; Claude wybrał je sam za zgodą właściciela, właściciel może je zmienić przed wydaniem 0.12.0; zgoda na samodzielne commity już wygasła):
 - 24b: typy złożone można zagnieżdżać do 24 poziomów i 10 000 atrybutów razem (PostgreSQL nie ma takiego limitu); `ADD`/`DROP ATTRIBUTE` jest odrzucane (2BP01), gdy przestałby działać widok albo zapisane wyrażenie; `INSERT INTO t (kolumna.pole)` → 0A000.
 - 24c: własnych zakresów (`CREATE TYPE ... AS RANGE`) nie ma (0A000), tylko 6 wbudowanych; granice bez `infinity`, bo nasze daty jej nie znają (zamiast niej brak granicy).
 - 24d: indeks `gist` tylko dla zakresów i zwykłych typów (bez `tsvector` i geometrii); klasy z `btree_gist` są wbudowane, więc nie trzeba rozszerzenia (w PostgreSQL trzeba); `WITHOUT OVERLAPS` i `PERIOD` → 0A000.
 - 24e: powiadomienia tylko w obrębie procesu (albo serwera), w pamięci; ponad 64 MiB nieodebranych dla jednej sesji → `NOTIFY` daje 54000; bez numeru nadawcy (`pg_backend_pid` nie ma).
 - 24f: `<<`, `<<=` itd. na adresach nie używają indeksu (brak klasy `gist` dla `inet`); operator inny niż porównanie nie działa z `ANY`/`ALL`; `getColumnType` dla `timetz` to `TIME_WITH_TIMEZONE`, jak u nas przy `timestamptz` (pgjdbc: `TIME`); `macaddr` nie ma.
 - 24g: typy znane PostgreSQL, a u nas nie (`xml`, `macaddr`, `anyelement`...), dają 0A000 zamiast 42704; klasy z `btree_gin` są wbudowane (jak `btree_gist`); agregaty z `ORDER BY` w argumentach, `HYPOTHETICAL` i z `anyelement` → 0A000, nazwy wbudowanej funkcji nie można przeciążyć, `RENAME` nie ma; opcje dla równoległości i ruchomych okien przyjmowane bez skutku.
+- 24h: klucz obcy domena–`ENUM` → 42804 (tak robi PostgreSQL), domena–zakres i domena–tablica działają.
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania; 0.9.0, 0.10.0 i 0.11.0 je wykorzystały. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
