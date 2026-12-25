@@ -6020,6 +6020,13 @@ fn deepest_inputs_fit_on_a_small_stack() {
         queries.push(format!("CREATE FUNCTION heavy_{name}(n integer) RETURNS {} LANGUAGE {language} AS '{body}'", if language == "sql" { "integer" } else { "void" }));
         queries.push(format!("CREATE FUNCTION {name}(n integer) RETURNS integer LANGUAGE plpgsql AS 'BEGIN IF n = 0 THEN PERFORM heavy_{name}(1); RETURN 0; END IF; RETURN {name}(n - 1); END'"));
     }
+    // partycje partycji, do granicy poziomów, z najgłębszym wyrażeniem w kluczu i wyzwalaczem
+    queries.push("CREATE TABLE z0 (a int, b text) PARTITION BY RANGE (a)".into());
+    for i in 1..31 {
+        let key = if i < 30 { format!(" PARTITION BY RANGE ({})", if i % 2 == 0 { "a".to_string() } else { nest(94, "coalesce(", "a", ", 1)") }) } else { String::new() };
+        queries.push(format!("CREATE TABLE z{i} PARTITION OF z{} DEFAULT{key}", i - 1));
+    }
+    queries.extend(["CREATE INDEX zi ON z0 (a)", "INSERT INTO z0 VALUES (1, 'x')", "UPDATE z0 SET a = 2", "SELECT * FROM z0 WHERE a = 2", "ALTER TABLE z0 ADD c int", "DROP TABLE z0"].map(String::from));
     // wywołanie w głębi innego wyrażenia: stos sprzed funkcji też się liczy
     let outside = format!("SELECT {}", nest(94, "coalesce(", "wide_chain(1)", ", 1)"));
     queries.push("CREATE TABLE trig_t (id INT PRIMARY KEY)".into());

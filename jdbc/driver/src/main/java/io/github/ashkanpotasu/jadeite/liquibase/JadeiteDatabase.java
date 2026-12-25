@@ -1,9 +1,13 @@
 package io.github.ashkanpotasu.jadeite.liquibase;
 
+import liquibase.CatalogAndSchema;
 import liquibase.database.DatabaseConnection;
 import liquibase.database.core.AbstractPostgresDatabase;
+import liquibase.database.jvm.JdbcConnection;
 import liquibase.exception.DatabaseException;
+import liquibase.exception.LiquibaseException;
 import liquibase.precondition.PreconditionFactory;
+import liquibase.snapshot.SnapshotControl;
 import liquibase.structure.DatabaseObject;
 import liquibase.structure.core.Table;
 
@@ -37,6 +41,27 @@ public final class JadeiteDatabase extends AbstractPostgresDatabase {
     @Override
     public boolean isCorrectDatabaseImplementation(DatabaseConnection conn) throws DatabaseException {
         return PRODUCT_NAME.equalsIgnoreCase(conn.getDatabaseProductName());
+    }
+
+    /** {@link CatalogQueries#withPartitioned} */
+    @Override
+    public void setConnection(DatabaseConnection conn) {
+        boolean jdbc = conn instanceof JdbcConnection;
+        super.setConnection(jdbc ? new JdbcConnection(CatalogQueries.withPartitioned(((JdbcConnection) conn).getUnderlyingConnection())) : conn);
+    }
+
+    /** {@link Support#dropPartitioned} */
+    @Override
+    public void dropDatabaseObjects(CatalogAndSchema schema) throws LiquibaseException {
+        Support.dropPartitioned(this, schema, table -> true);
+        super.dropDatabaseObjects(schema);
+    }
+
+    /** To samo z filtrem obiektów ({@code excludeObjects}). */
+    @Override
+    public void dropDatabaseObjects(CatalogAndSchema schema, SnapshotControl control) throws LiquibaseException {
+        Support.dropPartitioned(this, schema, table -> control == null || control.shouldInclude(table));
+        super.dropDatabaseObjects(schema, control);
     }
 
     @Override

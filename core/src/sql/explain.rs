@@ -338,8 +338,9 @@ pub fn change(c: Change, cx: &Cx) -> Result<u32> {
     line(&mut out, 0, format!("{} on {}", c.verb, c.table), id);
     match c.target {
         Target::Table(t, filter) => {
-            let (text, rows) = describe_table(t, filter, None, Wanted::default(), cx)?;
+            let (text, rows, leaves) = describe_table(t, filter, None, Wanted::default(), cx)?;
             out.push(Line { depth: 1, text, rows, id: Some(scan), details: Vec::new() });
+            out.extend(leaves.into_iter().map(|(text, rows)| Line { depth: 2, text, rows, id: None, details: Vec::new() }));
             describe_subqueries(filter, 1, cx, &mut out)?;
         }
         Target::Keys(t, name) => line(&mut out, 1, by_key(t, &name), scan),
@@ -369,14 +370,20 @@ fn by_key(t: &Table, name: &str) -> String {
 /// `MERGE` wybiera sposób odczytu celu dopiero wtedy, gdy zna wiersze źródła, więc poprawia opis: szukał po kluczu `key` albo
 /// czytał tabelę jak zwykłe zapytanie z warunkiem `filter`.
 pub fn found_by(scan: u32, t: &Arc<Table>, key: Option<&str>, filter: Option<&Bound>, cx: &Cx) -> Result<()> {
-    let (text, rows) = match key {
-        Some(name) => (by_key(t, name), None),
+    let (text, rows, leaves) = match key {
+        Some(name) => (by_key(t, name), None, Vec::new()),
         None => describe_table(t, filter, None, Wanted::default(), cx)?,
     };
     with(|r| {
         let current = r.current;
-        if let Some(l) = r.sections[current].1.iter_mut().find(|l| l.id == Some(scan)) {
-            (l.text, l.rows) = (text, rows);
+        let lines = &mut r.sections[current].1;
+        if let Some(i) = lines.iter().position(|l| l.id == Some(scan)) {
+            (lines[i].text, lines[i].rows) = (text, rows);
+            if t.is_partitioned() {
+                let depth = lines[i].depth + 1;
+                let old = lines[i + 1..].iter().take_while(|l| l.id.is_none() && l.depth == depth && l.text.contains(" Scan")).count();
+                lines.splice(i + 1..i + 1 + old, leaves.into_iter().map(|(text, rows)| Line { depth, text, rows, id: None, details: Vec::new() }));
+            }
         }
     });
     Ok(())
@@ -506,8 +513,9 @@ fn describe_subqueries<'b>(exprs: impl IntoIterator<Item = &'b Bound>, depth: us
 fn describe_node(n: &Node, depth: usize, joined: Option<&[usize]>, hint: Wanted, cx: &Cx, out: &mut Lines) -> Result<()> {
     match &n.kind {
         NodeKind::Table(t) => {
-            let (text, rows) = describe_table(t, n.filter.as_ref(), joined, hint, cx)?;
+            let (text, rows, leaves) = describe_table(t, n.filter.as_ref(), joined, hint, cx)?;
             out.push(Line { depth, text, rows, id: Some(n.id), details: Vec::new() });
+            out.extend(leaves.into_iter().map(|(text, rows)| Line { depth: depth + 1, text, rows, id: None, details: Vec::new() }));
         }
         NodeKind::Rows(rows) => {
             let name = with(|r| r.named.iter().find(|(at, _)| *at == Arc::as_ptr(rows) as usize).map(|(_, name)| name.clone())).flatten();
@@ -569,8 +577,10 @@ fn describe_node(n: &Node, depth: usize, joined: Option<&[usize]>, hint: Wanted,
     describe_subqueries(&n.filter, depth, cx, out)
 }
 
-/// Sposób odczytu tabeli i szacowana liczba wierszy.
-fn describe_table(t: &Arc<Table>, filter: Option<&Bound>, joined: Option<&[usize]>, hint: Wanted, cx: &Cx) -> Result<(String, Option<f64>)> {
+/// Sposób odczytu tabeli, szacowana liczba wierszy i to samo dla każdej czytanej partycji.
+type Described = (String, Option<f64>, Vec<(String, Option<f64>)>);
+
+fn describe_table(t: &Arc<Table>, filter: Option<&Bound>, joined: Option<&[usize]>, hint: Wanted, cx: &Cx) -> Result<Described> {
     // wartości z lewej strony JOIN-a lub z zapytania zewnętrznego poznamy dopiero w trakcie
     let mut later = joined.map(<[usize]>::to_vec).unwrap_or_default();
     let mut parts = Vec::new();
@@ -585,13 +595,26 @@ fn describe_table(t: &Arc<Table>, filter: Option<&Bound>, joined: Option<&[usize
         }
     }
     if let Some((name, unique)) = lookup_path(t, &later) {
-        return Ok((by_key(t, name), unique.then_some(1.0)));
+        return Ok((by_key(t, name), unique.then_some(1.0), Vec::new()));
     }
     let Choice { access, reverse, .. } = cx.choose(t, filter, hint)?;
+    if let Access::Parts { list, order } = &access {
+        let leaves = t.loaded_leaves()?;
+        let one = |(i, a, reverse): &(usize, Access, bool)| describe_access(leaves.leaf(*i)?, a, *reverse, cx);
+        let inner = list.iter().map(one).collect::<Result<Vec<_>>>()?;
+        let name = if order.is_empty() { "Append" } else { "Merge Append" };
+        let rows = inner.iter().filter_map(|l| l.1).fold(0.0, |all, n| all + n); // `sum` z pustej listy daje -0
+        return Ok((format!("{name} on {}", t.name), Some(rows), inner));
+    }
+    let (text, rows) = describe_access(t, &access, reverse, cx)?;
+    Ok((text, rows, Vec::new()))
+}
+
+fn describe_access(t: &Table, access: &Access, reverse: bool, cx: &Cx) -> Result<(String, Option<f64>)> {
     let back = if reverse { " Backward" } else { "" };
-    let rows = estimate(t, &access, &cx.estimates, &mut *cx.source.borrow_mut())?.round();
+    let rows = estimate(t, access, &cx.estimates, &mut *cx.source.borrow_mut())?.round();
     let whole = || Ok::<_, crate::error::Error>(estimate(t, &Access::Range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded), &cx.estimates, &mut *cx.source.borrow_mut())?.round());
-    let text = match &access {
+    let text = match access {
         Access::Index { index, .. } => format!("Index Scan{back} using {} on {}", t.indexes[*index].name, t.name),
         Access::Gin { index, .. } => format!("Bitmap Index Scan using {} on {}", t.indexes[*index].name, t.name),
         Access::Hnsw { index, .. } => format!("Index Scan using {} on {}", t.indexes[*index].name, t.name),

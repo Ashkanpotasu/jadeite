@@ -33,6 +33,7 @@ does not support gives an error, usually `0A000` (feature not supported). See th
 | Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW`: `search_path` (0.10.0), `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0) and the `hnsw.*` parameters; your own parameters (`SET app.user = 'anna'`), `set_config` and `current_setting` (0.11.0) |
 | Roles (0.13.0) | `CREATE` / `ALTER` / `DROP ROLE`, `GRANT role TO role`, `SET ROLE`, `SET SESSION AUTHORIZATION`, `current_user`, `session_user`, `pg_has_role` |
 | Privileges (0.13.0) | `GRANT` / `REVOKE` on tables, columns, sequences, functions, types, schemas and the database, `WITH GRANT OPTION`, `PUBLIC`, `OWNER TO`, `ALTER DEFAULT PRIVILEGES`, `SECURITY DEFINER`, `security_invoker` views, `REASSIGN OWNED`, `DROP OWNED`, `has_table_privilege(...)` and similar functions, `information_schema.table_privileges`; see [Roles and privileges](#roles-and-privileges) |
+| Partitioned tables (0.13.0) | `PARTITION BY RANGE` / `LIST` / `HASH`, `PARTITION OF`, `DEFAULT` partitions, several levels, `ATTACH` / `DETACH PARTITION`; see [Partitioned tables](#partitioned-tables) |
 | Row-level security (0.13.0) | `CREATE` / `ALTER` / `DROP POLICY` (`FOR`, `TO`, `AS RESTRICTIVE`, `USING`, `WITH CHECK`), `ENABLE` / `FORCE ROW LEVEL SECURITY`, `BYPASSRLS`, `row_security`, `row_security_active(...)`; see [Row-level security](#row-level-security) |
 | Scrollable results | JDBC `TYPE_SCROLL_INSENSITIVE` (0.10.0) |
 | Metadata | `information_schema` across all schemas (tables, columns, constraints, sequences, views, routines, triggers, collations...); JDBC `DatabaseMetaData` includes `getFunctions`, `getFunctionColumns`, `getProcedures`, `getProcedureColumns` (0.9.0) and schema-aware `getIndexInfo` / key metadata (0.10.0) |
@@ -129,6 +130,27 @@ UPDATE note SET owner = 'ben';                        -- 42501: she may not give
 - Rows must pass at least one ordinary policy and all `RESTRICTIVE` ones. A table with row-level security and no policy shows nothing.
 - An application that logs in once can use its own setting instead of roles: `USING (tenant = current_setting('app.tenant')::int)`, after `SET ROLE app` and `SET app.tenant = '7'`.
 - The administrator, roles with `BYPASSRLS` and the owner of the table see everything; `FORCE ROW LEVEL SECURITY` includes the owner.
+
+### Partitioned tables
+
+Since 0.13.0. One large table is kept as several smaller ones, for example one per month:
+
+```sql
+CREATE TABLE event (id bigint GENERATED ALWAYS AS IDENTITY, at date NOT NULL, body text, PRIMARY KEY (id, at))
+    PARTITION BY RANGE (at);
+CREATE TABLE event_2026_01 PARTITION OF event FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');
+CREATE TABLE event_2026_02 PARTITION OF event FOR VALUES FROM ('2026-02-01') TO ('2026-03-01');
+CREATE TABLE event_other PARTITION OF event DEFAULT;
+
+INSERT INTO event (at, body) VALUES ('2026-02-10', 'hello');       -- goes to event_2026_02
+SELECT * FROM event WHERE at >= '2026-02-01' AND at < '2026-03-01'; -- reads event_2026_02 only
+DROP TABLE event_2026_01;                                           -- removes a month at once
+```
+
+- The application uses `event` like any other table. Use partitions when you regularly delete old data or when most queries need only one part of a very large table; for a small table they only add work.
+- `LIST` is for values such as countries or tenants, `HASH` spreads rows evenly. A partition can be partitioned again.
+- A primary key or unique constraint must contain the partition key, as in PostgreSQL.
+- `ALTER TABLE event DETACH PARTITION event_2026_01` turns a partition into an ordinary table without copying rows, and `ATTACH PARTITION` does the opposite after checking them.
 
 ### Temporary tables
 

@@ -37,6 +37,8 @@ use crate::page::{PageId, put_u64};
 use crate::pager::{PageRead, PageWrite, WriteView, freelist_pages};
 use crate::rowlock;
 
+pub mod partitions;
+
 /// Limit PostgreSQL.
 pub(super) const MAX_COLUMNS: usize = 1600;
 
@@ -376,6 +378,7 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
     for mut t in tables {
         let in_old = t.schema == *old_s;
         let mut changed = move_collations(&mut t, &to_new);
+        changed |= partitions::schema_renamed(&mut t, old_s, new_s);
         for f in &mut t.foreign {
             if f.schema == *old_s {
                 f.schema = new_s.clone();
@@ -512,6 +515,7 @@ fn move_table_schema(w: &mut WriteView, env: Env, t: &mut Table, new_schema: &Na
     privileges::moved(w, &catalog::table_key(&old_schema, &rel), &catalog::table_key(&target, &rel))?;
     t.schema = target.clone();
     catalog::save_table(w, t)?;
+    partitions::relinked(w, (&old_schema, &rel), t)?;
     if t.materialized.is_some()
         && let Some(mut v) = catalog::load_view(&mut *w, &old_schema, &rel)?
     {
@@ -872,6 +876,9 @@ pub fn join_names(columns: &[Column], key: &[usize], sep: &str) -> String {
 
 /// Wiersze tabeli po kolei, czytane porcjami – `f` może w tym czasie zmieniać inne drzewa.
 fn scan_rows(w: &mut WriteView, t: &Table, mut f: impl FnMut(&mut WriteView, &[u8], Vec<Value>) -> Result<()>) -> Result<()> {
+    if t.is_partitioned() {
+        return Ok(()); // wiersze są w partycjach, a te przechodzą tę samą zmianę osobno
+    }
     let mut after = None;
     while let Some(batch) = super::next_rows(w, t, &mut after)? {
         for (k, v) in &batch {
@@ -883,7 +890,7 @@ fn scan_rows(w: &mut WriteView, t: &Table, mut f: impl FnMut(&mut WriteView, &[u
 }
 
 fn is_empty(w: &mut WriteView, t: &Table) -> Result<bool> {
-    Ok(BTree::new(w, t.tree()).last_key()?.is_none())
+    Ok(t.is_partitioned() || BTree::new(w, t.tree()).last_key()?.is_none())
 }
 
 fn contains_nulls(t: &Table, c: usize) -> Error {
@@ -1069,6 +1076,7 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
     if c.columns.len() > MAX_COLUMNS {
         return Err(sql_err("54011", format!("tables can have at most {MAX_COLUMNS} columns")));
     }
+    let slot = c.partition_of.as_ref().map(|of| partitions::place_for(w, env, &schema, &c.name.name, of)).transpose()?;
     let mut columns: Vec<Column> = Vec::with_capacity(c.columns.len());
     let twice = |columns: &[Column], name: &str, pos: usize| match columns.iter().any(|x| x.name == name) {
         true => Err(sql_err_at("42701", format!("column \"{name}\" specified more than once"), pos)),
@@ -1076,7 +1084,10 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
     };
     let mut primary_key = c.primary_key.clone();
     let (mut checks, mut indexes, mut key_comments) = (Vec::new(), Vec::new(), [None, None]);
-    for i in 0..=c.columns.len() {
+    if let Some(slot) = &slot {
+        columns = partitions::columns(w, env, &slot.parent, (&schema, table), &c.columns)?;
+    }
+    for i in 0..=if slot.is_some() { 0 } else { c.columns.len() } {
         for l in c.like.iter().filter(|l| l.at == i) {
             let pos = l.source.pos();
             let copied = like::copy(w, env, l, &schema, table, columns.len())?;
@@ -1094,7 +1105,7 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
                 key_comments = k.comments;
             }
         }
-        if let Some(col) = c.columns.get(i) {
+        if let Some(col) = c.columns.get(i).filter(|_| slot.is_none()) {
             twice(&columns, &col.name.text, col.name.pos)?;
             columns.push(new_column(w, env, &schema, table, col)?);
         }
@@ -1121,12 +1132,18 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
     }
     (0..t.columns.len()).filter(|&c| t.columns[c].generated).try_for_each(|c| check_generated(w, &t, c))?;
     t.bind_virtuals(Some(&CatalogCollations::with_schema(w, &schema)))?;
+    if let Some(by) = &c.partition_by {
+        partitions::split(w, env, &mut t, by)?;
+    }
     for (check, pos) in checks {
         let name = Name { text: check.name.clone(), pos };
         add_check(w, env, &mut t, Some(&name), &[], (check.expr, check.text), zone::Literals::Utc, true)?;
         t.checks.iter_mut().filter(|c| c.name == check.name).for_each(|c| c.comment = check.comment.clone());
     }
     add_constraints(w, env, &mut t, c, true)?;
+    if let Some(slot) = slot {
+        return partitions::finish(w, env, &mut t, slot);
+    }
     if indexes.is_empty() {
         return Ok(());
     }
@@ -1169,7 +1186,7 @@ fn add_check(
         _ => t.name.clone(),
     };
     let name = constraint_name(t, name, reserved, &base, "check")?;
-    let check = Check { name, expr, text, not_valid: !validate, comment: None };
+    let check = Check { name, expr, text, not_valid: !validate, comment: None, origin: catalog::Origin::Own };
     if validate {
         check_rows(w, env, t, &check, bound)?;
     }
@@ -1359,7 +1376,8 @@ fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Nam
     if target.len() != columns.len() {
         return Err(sql_err_at("42830", "number of referencing and referenced columns for foreign key disagree", r.table.pos()));
     }
-    if parent.unique_key(&target).is_none() {
+    let usable = parent.unique_key(&target).is_some_and(|(_, ix, _)| parent.is_complete(ix.map_or(&parent.pk_name, |ix| &ix.name)));
+    if !usable {
         let same = |ix: &Index| ix.columns.len() == target.len() && target.iter().all(|c| ix.columns.contains(c));
         if parent.indexes.iter().any(|ix| ix.defer != Deferral::Never && same(ix)) {
             let msg = format!("cannot use a deferrable unique constraint for referenced table \"{}\"", parent.name);
@@ -1408,6 +1426,7 @@ fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Nam
         defer: r.defer,
         not_valid: !validate,
         comment: None,
+        inherited: false,
     };
     if validate {
         check_references(w, t, &parent, &f)?;
@@ -1439,14 +1458,25 @@ pub fn drop_tables(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists:
         if t.materialized.is_some() {
             return Err(view::not_a(&n.name, "table").with_hint("Use DROP MATERIALIZED VIEW to remove a materialized view."));
         }
-        if !targets.iter().any(|x| x.same_as(&t.schema, &t.name)) {
-            targets.push((*t).clone());
+        // partycje znikają razem z tabelą, bez CASCADE
+        for t in std::iter::once((*t).clone()).chain(partitions::descendants(w, &t)?) {
+            if !targets.iter().any(|x| x.same_as(&t.schema, &t.name)) {
+                targets.push(t);
+            }
         }
     }
+    targets.sort_by_key(|t| std::cmp::Reverse(t.above.len()));
+    partitions::check_removable(w, &targets.iter().collect::<Vec<_>>())?;
     let going: Vec<(String, String)> = targets.iter().map(|t| (t.schema.clone(), t.name.clone())).collect();
     for t in &targets {
         env.check_unused(w, &t.schema, &t.name, "DROP TABLE")?;
         rowlock::table(t.id, &t.name)?;
+    }
+    // Polityka może czytać inną tabelę z listy. Szukanie zależności wiąże wszystkie zapisane teksty, więc polityki znikają pierwsze.
+    for (schema, name) in &going {
+        for v in catalog::load_policies(&mut *w, schema, name)? {
+            catalog::drop_view(w, &v.schema, &v.name)?;
+        }
     }
     for (schema, name) in &going {
         // kaskada poprzedniej tabeli mogła zmienić tę (np. usunąć domenę jednej z kolumn), więc opis jest czytany od nowa
@@ -1480,6 +1510,7 @@ pub fn drop_tables(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists:
             routine::drop_list(w, env, &others)?;
         }
         let Some(t) = &catalog::load(&mut *w, schema, name)? else { continue };
+        partitions::forget(w, t)?;
         catalog::drop_table(w, t)?;
     }
     Ok(())
@@ -1488,9 +1519,10 @@ pub fn drop_tables(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists:
 /// `TRUNCATE`: opróżnia tabele bez czytania wierszy (jak `DELETE` bez `WHERE`, ale też z kluczami obcymi:
 /// tabela wskazywana przez inną tabelę spoza listy to błąd, a z `CASCADE` ta tabela też jest czyszczona).
 /// Jak w PostgreSQL nie uruchamia akcji kluczy obcych (`ON DELETE`) i nie zwraca liczby wierszy.
-pub fn truncate(w: &mut WriteView, env: Env, names: &[ObjectName], restart: bool, cascade: bool) -> Result<()> {
+pub fn truncate(w: &mut WriteView, env: Env, names: &[ObjectName], only: &[usize], restart: bool, cascade: bool) -> Result<()> {
     let mut tables: Vec<Table> = Vec::new();
-    for n in names {
+    let mut named = HashSet::new();
+    for (i, n) in names.iter().enumerate() {
         let Some(t) = env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), n)? else {
             if env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), n)?.is_some() {
                 return Err(view::not_a(&n.name, "table"));
@@ -1500,30 +1532,44 @@ pub fn truncate(w: &mut WriteView, env: Env, names: &[ObjectName], restart: bool
         if t.materialized.is_some() {
             return Err(view::not_a(&n.name, "table"));
         }
-        if !tables.iter().any(|x| x.same_as(&t.schema, &t.name)) {
-            tables.push((*t).clone());
+        if t.is_partitioned() && only.contains(&i) {
+            return Err(sql_err_at("42809", "cannot truncate only a partitioned table", n.pos())
+                .with_hint("Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly."));
+        }
+        named.insert(t.id);
+        for t in std::iter::once((*t).clone()).chain(partitions::descendants(w, &t)?) {
+            if !tables.iter().any(|x| x.same_as(&t.schema, &t.name)) {
+                tables.push(t);
+            }
         }
     }
+    let family: HashSet<u32> = tables.iter().map(|t| t.id).collect();
     let all = catalog::load_all(&mut *w)?;
     // dopisuje tabele wskazujące, aż lista przestanie rosnąć (kaskada przez kilka poziomów)
     let mut i = 0;
     while i < tables.len() {
-        let (ts, tn) = (tables[i].schema.clone(), tables[i].name.clone());
+        // na wiersze partycji wskazują też klucze do tabel nad nią
+        let mut targets = vec![(tables[i].schema.clone(), tables[i].name.clone())];
+        targets.extend(tables[i].above.iter().map(|a| (a.schema.clone(), a.name.clone())));
+        let points = |t: &Table| t.foreign.iter().find(|f| targets.iter().any(|(s, n)| f.schema == *s && f.table == *n)).map(|f| f.table.clone());
         for other in &all {
-            if tables.iter().any(|x| x.same_as(&other.schema, &other.name)) || !other.foreign.iter().any(|f| f.schema == ts && f.table == tn) {
+            if tables.iter().any(|x| x.same_as(&other.schema, &other.name)) {
                 continue;
             }
+            let Some(tn) = points(other) else { continue };
             if !cascade {
                 let mut e = sql_err("0A000", "cannot truncate a table referenced in a foreign key constraint");
                 set_detail(&mut e, format!("Table \"{}\" references \"{}\".", other.name, tn));
                 return Err(e);
             }
-            tables.push(other.clone());
+            tables.extend(catalog::load(&mut *w, &other.schema, &other.name)?);
         }
         i += 1;
     }
     for t in &tables {
-        if !env.shared.objects.allows(&mut *w, env.private, || Object::table(t), privileges::TRUNCATE)? {
+        // partycje nazwanej tabeli obejmuje prawo do niej
+        let covered = family.contains(&t.id) && !named.contains(&t.id);
+        if !covered && !env.shared.objects.allows(&mut *w, env.private, || Object::table(t), privileges::TRUNCATE)? {
             return Err(privileges::denied(&Object::table(t)));
         }
         if restart {
@@ -1538,10 +1584,12 @@ pub fn truncate(w: &mut WriteView, env: Env, names: &[ObjectName], restart: bool
         trigger::fire_before_statement(w, env, t, Event::Truncate, &[])?;
     }
     for t in &tables {
-        for ix in &t.indexes {
-            catalog::clear_index_storage(&mut *w, ix)?;
+        if !t.is_partitioned() {
+            for ix in &t.indexes {
+                catalog::clear_index_storage(&mut *w, ix)?;
+            }
+            BTree::new(&mut *w, t.tree()).clear()?;
         }
-        BTree::new(&mut *w, t.tree()).clear()?;
         if restart {
             for seq in t.columns.iter().filter_map(|c| c.sequence.as_deref()) {
                 if let Some(seq) = env.shared.objects.sequence_in(w, true, &t.schema, seq)? {
@@ -1558,7 +1606,7 @@ pub fn truncate(w: &mut WriteView, env: Env, names: &[ObjectName], restart: bool
 
 // ---------------------------------------------------------------- ALTER TABLE
 
-pub fn alter_table(w: &mut WriteView, env: Env, name: &ObjectName, if_exists: bool, actions: &[Alter]) -> Result<()> {
+pub fn alter_table(w: &mut WriteView, env: Env, name: &ObjectName, if_exists: bool, only: bool, actions: &[Alter]) -> Result<()> {
     if actions.iter().all(|a| matches!(a, Alter::NoEffect { column: None, index: None } | Alter::Owner(_))) {
         super::comment::require_relation(w, env, name, if_exists)?;
         let owners = actions.iter().filter_map(|a| if let Alter::Owner(to) = a { Some(to) } else { None });
@@ -1598,7 +1646,7 @@ pub fn alter_table(w: &mut WriteView, env: Env, name: &ObjectName, if_exists: bo
             _ => Err(view::not_a(&name.name, "table")),
         };
     }
-    actions.iter().try_for_each(|a| alter(w, env, &mut t, a))
+    actions.iter().try_for_each(|a| partitions::alter_family(w, env, &mut t, a, only))
 }
 
 /// Zmiana nazwy widoku zmaterializowanego, jego kolumny albo schematu: tabela jak zwykła, potem wpis widoku.
@@ -1647,6 +1695,8 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             return privileges::change::set_relation_owner(w, env, &ObjectName::qualified(n(&t.schema), n(&t.name)), false, to);
         }
         // opcje ma tylko zwykły widok, a ten nie ma opisu tabeli
+        // partycje dołącza i odłącza `partitions::alter_family`
+        Alter::Attach { .. } | Alter::Detach(_) => return Err(sql_err("XX000", "unexpected change of partitions")),
         Alter::ViewOptions(_) => return Err(sql_err("42809", format!("\"{}\" is not a view", t.name))),
         Alter::Validate(name) => return validate_constraint(w, env, t, name),
         Alter::Add { if_not_exists, element, not_valid } => {
@@ -1678,6 +1728,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 }
                 let mut new = t.clone();
                 (new.primary_key, new.pk_name) = new_primary_key(w, &t.schema, &t.name, &mut new.columns, pk)?;
+                partitions::check_covers(&new, "PRIMARY KEY", &new.primary_key, &[])?;
                 catalog::register_index(w, &t.schema, &new.pk_name, &t.name)?;
                 rebuild(w, env, t, new, |_, row| Ok(row.to_vec()))?;
             }
@@ -1708,7 +1759,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 rebuild(w, env, t, new, |_, row| Ok(row.to_vec()))?;
             } else {
                 if let Some(ix) = t.indexes.iter().find(|ix| ix.name == name.text) {
-                    destroy_index(w, &t.schema, ix)?;
+                    destroy_index(w, t, ix)?;
                 }
                 *t = new;
             }
@@ -1846,6 +1897,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 f.table = new.text.clone();
             }
             catalog::rename_table(w, t, &new.text)?;
+            partitions::relinked(w, (&schema, &old), t)?;
             if let Some(d) = env.deferred {
                 crate::cache::lock(d).rename_table(&schema, &old, &new.text);
             }
@@ -1890,6 +1942,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 catalog::unregister_index(w, &t.schema, n)?;
                 catalog::register_index(w, &t.schema, &new.text, &t.name)?;
                 *n = new.text.clone();
+                partitions::index_renamed(w, t, &old.text, &new.text)?;
             }
             let names = t.checks.iter_mut().map(|c| &mut c.name).chain(t.foreign.iter_mut().map(|f| &mut f.name));
             names.filter(|n| **n == old.text).for_each(|n| *n = new.text.clone());
@@ -1931,6 +1984,10 @@ fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: 
     let zoned = |t: &mut Table| t.indexes.iter_mut().flat_map(|ix| ix.exprs_mut()).filter(|e| e.zone == Dependence::Session).count();
     if zoned(&mut new) > zoned(&mut t.clone()) {
         return Err(sql_err("42P17", "functions in index expression must be marked IMMUTABLE"));
+    }
+    if new.is_partitioned() {
+        *t = new;
+        return Ok(());
     }
     new.root = BTree::create(w)?;
     for ix in &mut new.indexes {
@@ -2079,12 +2136,22 @@ pub(super) fn drop_column(w: &mut WriteView, env: Env, t: &mut Table, mut c: usi
         drop_column(w, env, t, g, true)?;
         c -= usize::from(g < c);
     }
+    partitions::check_key_column(t, c, "drop")?;
     let name = t.columns[c].name.clone();
     drop_owned_sequence(w, env, t, c, cascade)?;
     // razem z sekwencją mogły zniknąć inne kolumny tej tabeli (domena z `nextval`)
     let Some(c) = t.column(&name) else { return Ok(()) };
     let mut new = t.clone();
     let gone = new.columns.remove(c);
+    if let Some(s) = &new.scheme {
+        let mut s = super::partition::Scheme::clone(s);
+        for k in &mut s.keys {
+            if let Part::Column(x) = &mut k.part {
+                *x -= usize::from(*x > c);
+            }
+        }
+        new.scheme = Some(Arc::new(s));
+    }
     new.foreign.retain(|f| !f.columns.contains(&c));
     new.checks.retain(|check| {
         let mut uses = false;
@@ -2153,6 +2220,7 @@ fn wider_text(from: DataType, to: DataType) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataType, enum_def: Option<Arc<EnumDef>>, collation: Option<&ObjectName>, using: Option<&Expr>) -> Result<()> {
+    partitions::check_key_column(t, c, "alter")?;
     let old = t.columns[c].clone();
     if old.generated && using.is_some() {
         return Err(sql_err("42611", "cannot specify USING when altering type of generated column")
@@ -2244,7 +2312,10 @@ fn change_type(w: &mut WriteView, env: Env, t: &mut Table, c: usize, ty: DataTyp
 fn drop_owned_sequence(w: &mut WriteView, env: Env, t: &mut Table, c: usize, cascade: bool) -> Result<()> {
     let Some(name) = t.columns[c].sequence.take() else { return Ok(()) };
     let own = t.columns[c].name.clone();
-    let others = sequence_dependents(w, &t.schema, &name, &|table, column| t.same_as(table.0, table.1) && column == own)?;
+    // partycje biorą numery z tej samej sekwencji i zaraz stracą tę samą kolumnę
+    let family: Vec<_> = partitions::descendants(w, t)?.into_iter().map(|t| (t.schema, t.name)).collect();
+    let ours = |table: (&str, &str)| t.same_as(table.0, table.1) || family.iter().any(|f| (f.0.as_str(), f.1.as_str()) == table);
+    let others = sequence_dependents(w, &t.schema, &name, &|table, column| ours(table) && column == own)?;
     if !cascade && let Some(d) = others.first() {
         return Err(sql_err("2BP01", format!("cannot drop column {own} of table {} because other objects depend on it", t.name))
             .with_detail(format!("{d} depends on sequence {}", catalog::display_object(&t.schema, &name)))
@@ -2294,6 +2365,16 @@ fn rename_in_checks(w: &mut WriteView, t: &mut Table, old: &str, new: &str, tabl
     for e in t.indexes.iter_mut().flat_map(Index::exprs_mut) {
         e.text = rename_in_expr(&e.text, old, new, table)?;
         e.expr = parse_expr(&e.text)?;
+    }
+    if let Some(s) = &t.scheme {
+        let mut s = super::partition::Scheme::clone(s);
+        for k in &mut s.keys {
+            if let Part::Expr(e) = &mut k.part {
+                e.text = rename_in_expr(&e.text, old, new, table)?;
+                e.expr = parse_expr(&e.text)?;
+            }
+        }
+        t.scheme = Some(Arc::new(s));
     }
     if !table {
         for tr in &mut t.triggers {
@@ -2359,6 +2440,7 @@ fn duplicated(t: &Table, index: &str, columns: &[usize], row: &[Value]) -> Error
 
 /// Buduje indeks z istniejących wierszy i dopisuje go do opisu tabeli (bez zapisu opisu).
 fn build_index(w: &mut WriteView, env: Env, t: &mut Table, mut ix: Index) -> Result<()> {
+    partitions::check_index(t, &ix)?;
     catalog::register_index(w, &t.schema, &ix.name, &t.name)?;
     fill_index(w, env, t, &mut ix)?;
     t.indexes.push(ix);
@@ -2393,6 +2475,8 @@ pub(super) fn resolve_index_owner(w: &mut WriteView, env: Env, name: &ObjectName
 /// to sama tabela – nie ma osobnego drzewa do przebudowania.
 pub fn reindex(w: &mut WriteView, env: Env, what: &Reindex) -> Result<()> {
     let missing = |n: &ObjectName| sql_err_at("42P01", format!("relation \"{}\" does not exist", n.name.text), n.pos());
+    // pusta nazwa = wszystkie indeksy tabeli
+    let whole = |list: Vec<Table>| list.into_iter().map(|t| (t, String::new())).collect::<Vec<_>>();
     let tables = match what {
         Reindex::Index(n) => {
             let Some((s, owner)) = resolve_index_owner(w, env, n)? else {
@@ -2400,10 +2484,13 @@ pub fn reindex(w: &mut WriteView, env: Env, what: &Reindex) -> Result<()> {
                     || env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), n)?.is_some();
                 return Err(if other { view::not_a(&n.name, "index") } else { missing(n) });
             };
-            vec![catalog::load(&mut *w, &s, &owner)?.ok_or_else(|| Error::Corruption(format!("index without table \"{s}.{owner}\"")))?]
+            let t = catalog::load(&mut *w, &s, &owner)?.ok_or_else(|| Error::Corruption(format!("index without table \"{s}.{owner}\"")))?;
+            let mut list = partitions::index_family(w, &t, &n.name.text)?;
+            list.push((t, n.name.text.clone()));
+            list
         }
         Reindex::Table(n) => match env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), n)? {
-            Some(t) => vec![(*t).clone()],
+            Some(t) => whole(std::iter::once((*t).clone()).chain(partitions::descendants(w, &t)?).collect()),
             None => {
                 let other = env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), n)?.is_some()
                     || resolve_index_owner(w, env, n)?.is_some();
@@ -2414,16 +2501,16 @@ pub fn reindex(w: &mut WriteView, env: Env, what: &Reindex) -> Result<()> {
             if !catalog::schema_exists(&mut *w, &s.text)? {
                 return Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", s.text), s.pos));
             }
-            catalog::load_tables_in(&mut *w, &s.text)?
+            whole(catalog::load_tables_in(&mut *w, &s.text)?)
         }
         Reindex::Everything { system: true } => Vec::new(),
-        Reindex::Everything { system: false } => catalog::load_all(w)?,
+        Reindex::Everything { system: false } => whole(catalog::load_all(w)?),
     };
-    for mut t in tables {
+    for (mut t, name) in tables {
         env.check_idle(w, &t.schema, &t.name, "REINDEX")?;
         let mut changed = false;
         for i in 0..t.indexes.len() {
-            if matches!(what, Reindex::Index(n) if n.name.text != t.indexes[i].name) {
+            if !name.is_empty() && name != t.indexes[i].name {
                 continue;
             }
             rebuild_index(w, env, &mut t, i)?;
@@ -2439,6 +2526,9 @@ pub fn reindex(w: &mut WriteView, env: Env, what: &Reindex) -> Result<()> {
 /// Buduje indeks numer `i` od nowa (bez zapisu opisu tabeli).
 pub(super) fn rebuild_index(w: &mut WriteView, env: Env, t: &mut Table, i: usize) -> Result<()> {
     let mut ix = t.indexes[i].clone();
+    if t.is_partitioned() {
+        return Ok(()); // drzewa mają indeksy partycji
+    }
     // najpierw usuwamy stare drzewo: nowe zajmie jego strony
     catalog::destroy_index_storage(&mut *w, &ix)?;
     ix.compact = ix.is_btree();
@@ -2449,6 +2539,10 @@ pub(super) fn rebuild_index(w: &mut WriteView, env: Env, t: &mut Table, i: usize
 
 /// Nowe drzewo indeksu z istniejących wierszy tabeli.
 fn fill_index(w: &mut WriteView, env: Env, t: &Table, ix: &mut Index) -> Result<()> {
+    if t.is_partitioned() {
+        ix.root = 0;
+        return Ok(());
+    }
     ix.root = catalog::create_index_storage(w, ix)?;
     let ix = &*ix;
     if ix.hnsw.is_some() {
@@ -2497,9 +2591,11 @@ fn check_duplicates(w: &mut WriteView, env: Env, t: &Table, ix: &Index) -> Resul
     })
 }
 
-pub(super) fn destroy_index(w: &mut WriteView, schema: &str, ix: &Index) -> Result<()> {
-    catalog::destroy_index_storage(&mut *w, ix)?;
-    catalog::unregister_index(w, schema, &ix.name)
+pub(super) fn destroy_index(w: &mut WriteView, t: &Table, ix: &Index) -> Result<()> {
+    if !t.is_partitioned() {
+        catalog::destroy_index_storage(&mut *w, ix)?;
+    }
+    catalog::unregister_index(w, &t.schema, &ix.name)
 }
 
 /// Treść `CREATE INDEX` poza nazwą i tabelą.
@@ -2699,7 +2795,7 @@ fn exclusion_op(method: AccessMethod, ty: DataType, (op, pos): (BinOp, usize)) -
     Err(sql_err_at("42809", msg, pos).with_detail("The exclusion operator must be related to the index operator class for the constraint."))
 }
 
-pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exists: bool, table: &ObjectName, def: IndexDef) -> Result<()> {
+pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exists: bool, table: &ObjectName, only: bool, def: IndexDef) -> Result<()> {
     let Some(t_arc) = env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), table)? else {
         if env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), table)?.is_some() {
             let mut e = sql_err_at("42809", format!("cannot create index on relation \"{}\"", table.name.text), table.pos());
@@ -2720,8 +2816,10 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
         Some(n) => n.text.clone(),
         None => pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, labels.join("_")), "idx")?,
     };
+    let old = t.clone();
     build_index(w, env, &mut t, ix)?;
-    catalog::save_table(w, &t)
+    catalog::save_table(w, &t)?;
+    if only { Ok(()) } else { partitions::index_added(w, env, &old, &t) }
 }
 
 /// Opis indeksu bez nazwy i drzewa, już sprawdzony, oraz nazwy części (do nazwy wymyślanej jak w PostgreSQL).
@@ -2887,10 +2985,13 @@ pub fn drop_index(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: bool) 
         return Err(sql_err_at("2BP01", msg, n.pos()).with_hint(hint));
     };
     env.check_idle(w, &s, &owner, "DROP INDEX")?;
+    partitions::refuse_index_drop(&t, &n.name.text, n.pos())?;
+    let old = t.clone();
     let ix = t.indexes.remove(i);
     release_referrers(w, env, &mut t, false, &format!("index {}", n.name.text))?;
-    destroy_index(w, &s, &ix)?;
-    catalog::save_table(w, &t)
+    destroy_index(w, &t, &ix)?;
+    catalog::save_table(w, &t)?;
+    partitions::index_dropped(w, env, &old, &n.name.text)
 }
 
 /// `ALTER INDEX ... RENAME TO`. Nazwa indeksu klucza głównego i UNIQUE to nazwa ograniczenia, więc zmienia się razem z nią.
@@ -2919,7 +3020,8 @@ pub fn rename_index(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: bool
     catalog::unregister_index(w, &s, &n.name.text)?;
     catalog::register_index(w, &s, &new.text, &t.name)?;
     ix.name = new.text.clone();
-    catalog::save_table(w, &t)
+    catalog::save_table(w, &t)?;
+    partitions::index_renamed(w, &t, &n.name.text, &new.text)
 }
 
 /// `cascade` usuwa też wartości domyślne, które biorą numery z sekwencji (także SERIAL). Kolumna IDENTITY nie może
@@ -3089,9 +3191,8 @@ pub fn vacuum(w: &mut WriteView, env: Env, what: &Vacuum) -> Result<()> {
         for n in &what.tables {
             match env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), n)? {
                 Some(t) => {
-                    if seen.insert((t.schema.clone(), t.name.clone())) {
-                        tables.push((*t).clone());
-                    }
+                    let family = std::iter::once((*t).clone()).chain(partitions::descendants(w, &t)?);
+                    tables.extend(family.filter(|t| seen.insert(t.id)));
                 }
                 None => {
                     let other = env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), n)?.is_some()
@@ -3118,7 +3219,7 @@ pub fn vacuum(w: &mut WriteView, env: Env, what: &Vacuum) -> Result<()> {
     }
     let mut any_changed = false;
     // Faza 1: logiczne pakowanie liści B+drzew i przebudowa grafów HNSW z pustymi miejscami.
-    for mut t in tables {
+    for mut t in tables.into_iter().filter(|t| !t.is_partitioned()) {
         if BTree::new(&mut *w, t.tree()).compact()? {
             any_changed = true;
         }
@@ -3174,7 +3275,7 @@ pub fn vacuum(w: &mut WriteView, env: Env, what: &Vacuum) -> Result<()> {
             low_free.sort_unstable();
             let mut low_idx = 0usize;
 
-            let all_tables = catalog::load_all(w)?;
+            let all_tables = catalog::load_all(w)?.into_iter().filter(|t| !t.is_partitioned());
             let mut dirty_tables = Vec::new();
             for mut t in all_tables {
                 let mut t_dirty = false;
@@ -3241,7 +3342,7 @@ pub fn vacuum(w: &mut WriteView, env: Env, what: &Vacuum) -> Result<()> {
                 btree::remap_pages(&mut *w, kv_root, &remap, false)?;
                 btree::remap_pages(&mut *w, cat_root, &remap, false)?;
                 let all_tables = catalog::load_all(w)?;
-                for t in &all_tables {
+                for t in all_tables.iter().filter(|t| !t.is_partitioned()) {
                     btree::remap_pages(&mut *w, t.root, &remap, false)?;
                     for ix in &t.indexes {
                         if ix.hnsw.is_some() {
@@ -3503,6 +3604,14 @@ fn drop_columns(
     for m in tables.iter().filter(|t| t.materialized.is_some() && t.columns.iter().any(column)) {
         drop_whole_view(w, env, &m.schema, &m.name, true)?;
     }
+    // kolumny z klucza podziału nie da się usunąć osobno, więc jak w PostgreSQL znika cała tabela
+    for t in tables {
+        let keyed = |s: &super::partition::Scheme| (0..t.columns.len()).any(|c| column(&t.columns[c]) && s.uses_column(t, c));
+        if t.scheme.as_ref().is_some_and(|s| keyed(s)) && catalog::load_one(&mut *w, &t.schema, &t.name)?.is_some() {
+            let name = |text: &str| Name { text: text.to_string(), pos: 0 };
+            drop_tables(w, env, &[ObjectName::qualified(name(&t.schema), name(&t.name))], true, true)?;
+        }
+    }
     for old in tables {
         // kaskada poprzedniej tabeli mogła zmienić albo usunąć tę, więc opis trzeba wczytać od nowa
         let Some(mut t) = catalog::load(&mut *w, &old.schema, &old.name)? else { continue };
@@ -3515,6 +3624,10 @@ fn drop_columns(
             // mogła zniknąć razem z kolumną, z której była liczona
             if t.columns.get(c).is_some_and(column) {
                 let name = t.columns[c].name.clone();
+                if t.is_partitioned() || t.parent.is_some() {
+                    partitions::cascade_column(w, env, &mut t, &name)?;
+                    continue;
+                }
                 view::before_drop(w, env, &t.schema, &t.name, Some(&name), true, &[])?;
                 drop_column(w, env, &mut t, c, true)?;
             }
@@ -3522,7 +3635,7 @@ fn drop_columns(
         for i in (0..t.indexes.len()).rev() {
             if index(&t.indexes[i]) {
                 let ix = t.indexes.remove(i);
-                destroy_index(w, &t.schema, &ix)?;
+                destroy_index(w, &t, &ix)?;
             }
         }
         catalog::save_table(w, &t)?;

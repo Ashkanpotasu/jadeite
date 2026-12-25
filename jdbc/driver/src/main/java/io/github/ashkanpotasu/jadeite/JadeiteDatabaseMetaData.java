@@ -194,7 +194,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
     // ---- tabele, kolumny, klucze ----
 
     /** Rodzaje tabel jak w pgjdbc, w kolejności alfabetycznej. */
-    private static final String[] TABLE_TYPES = {"MATERIALIZED VIEW", "TABLE", "TEMPORARY TABLE", "TEMPORARY VIEW", "VIEW"};
+    private static final String[] TABLE_TYPES = {"MATERIALIZED VIEW", "PARTITIONED TABLE", "TABLE", "TEMPORARY TABLE", "TEMPORARY VIEW", "VIEW"};
 
     @Override
     public ResultSet getTables(String catalog, String schemaPattern, String tableNamePattern, String[] types) throws SQLException {

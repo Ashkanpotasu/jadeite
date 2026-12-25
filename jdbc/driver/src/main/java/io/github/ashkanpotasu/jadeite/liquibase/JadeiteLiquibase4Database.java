@@ -1,10 +1,13 @@
 package io.github.ashkanpotasu.jadeite.liquibase;
 
+import liquibase.CatalogAndSchema;
 import liquibase.database.DatabaseConnection;
 import liquibase.database.core.PostgresDatabase;
 import liquibase.database.jvm.JdbcConnection;
 import liquibase.exception.DatabaseException;
+import liquibase.exception.LiquibaseException;
 import liquibase.precondition.PreconditionFactory;
+import liquibase.snapshot.SnapshotControl;
 
 /**
  * Obsługa Jadeite w Liquibase 4 (Spring Boot 3). Liquibase 4 nie ma wspólnej klasy dla rodziny PostgreSQL: składnię SQL
@@ -33,6 +36,20 @@ public final class JadeiteLiquibase4Database extends PostgresDatabase {
     public void setConnection(DatabaseConnection conn) {
         boolean jdbc = conn instanceof JdbcConnection;
         super.setConnection(jdbc ? new JdbcConnection(CatalogQueries.translate(((JdbcConnection) conn).getUnderlyingConnection())) : conn);
+    }
+
+    /** {@link Support#dropPartitioned} */
+    @Override
+    public void dropDatabaseObjects(CatalogAndSchema schema) throws LiquibaseException {
+        Support.dropPartitioned(this, schema, table -> true);
+        super.dropDatabaseObjects(schema);
+    }
+
+    /** To samo z filtrem obiektów ({@code excludeObjects}). W 4.9 tej metody jeszcze nie ma. */
+    @Override
+    public void dropDatabaseObjects(CatalogAndSchema schema, SnapshotControl control) throws LiquibaseException {
+        Support.dropPartitioned(this, schema, table -> control == null || control.shouldInclude(table));
+        super.dropDatabaseObjects(schema, control);
     }
 
     @Override

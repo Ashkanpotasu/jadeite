@@ -2349,6 +2349,14 @@ pub(super) fn drop_list(w: &mut WriteView, env: Env, list: &[Dependent]) -> Resu
         if parts.is_empty() {
             continue;
         }
+        let family = t.is_partitioned() || t.parent.is_some();
+        if family {
+            // poprzednia tabela z listy mogła zmienić całą rodzinę
+            match catalog::load(&mut *w, &t.schema, &t.name)? {
+                Some(now) => t = now,
+                None => continue,
+            }
+        }
         env.check_unused(w, &t.schema, &t.name, "ALTER TABLE")?;
         let mut gone = Vec::new();
         for d in parts {
@@ -2364,7 +2372,8 @@ pub(super) fn drop_list(w: &mut WriteView, env: Env, list: &[Dependent]) -> Resu
                 Dependent::Trigger { name, .. } => t.triggers.retain(|tr| tr.name != *name),
                 Dependent::Index { name, .. } => {
                     if let Some(i) = t.indexes.iter().position(|ix| ix.name == *name) {
-                        super::ddl::destroy_index(w, &t.schema, &t.indexes.remove(i))?;
+                        let ix = t.indexes.remove(i);
+                        super::ddl::destroy_index(w, &t, &ix)?;
                     }
                 }
             }
@@ -2374,7 +2383,9 @@ pub(super) fn drop_list(w: &mut WriteView, env: Env, list: &[Dependent]) -> Resu
             t.bind_indexes(Some(&CatalogCollations::with_schema(w, &t.schema)))?;
         }
         for name in gone {
-            if let Some(c) = t.column(name) {
+            if family {
+                super::ddl::partitions::cascade_column(w, env, &mut t, name)?;
+            } else if let Some(c) = t.column(name) {
                 view::before_drop(w, env, &t.schema, &t.name, Some(name), true, &[])?;
                 super::ddl::drop_column(w, env, &mut t, c, true)?;
             }

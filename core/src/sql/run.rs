@@ -7,10 +7,10 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use super::access::{self, Access, Choice, Cursor, Estimates, Wanted, choose_access, conjuncts, equality_access};
+use super::access::{self, Choice, Cursor, Estimates, Place, Wanted, choose_access, conjuncts, equality_access};
 use super::order;
 use super::ast::{BinOp, JoinKind, SetKind};
-use super::catalog::Table;
+use super::catalog::{Part, Table};
 use super::interval::Interval;
 use super::codec::{ALL_COLUMNS, Columns, decode_columns, decode_row, push_nullable, push_nullable_collated, row_key};
 use super::collation::Collation;
@@ -224,7 +224,11 @@ impl<'a> Cx<'a> {
             return Ok(None);
         }
         let keyed = |e: &Bound| match e {
-            Bound::Column(c) => t.primary_key.contains(c) || t.indexes.iter().any(|ix| ix.columns.contains(c)),
+            Bound::Column(c) => {
+                t.primary_key.contains(c)
+                    || t.indexes.iter().any(|ix| ix.columns.contains(c))
+                    || t.scheme.as_ref().is_some_and(|s| s.keys.iter().any(|k| matches!(k.part, Part::Column(x) if x == *c)))
+            }
             _ => false,
         };
         let mut parts = Vec::new();
@@ -329,7 +333,7 @@ impl<'a> Cx<'a> {
         let mut cursor = Cursor::new(t, self.choose(t, filter, Wanted::default())?.access, false);
         let mut out = Vec::new();
         while let Some(((key, raw), row)) =
-            self.next_entry(&mut cursor, t, filter, |k, v| Ok(((k.to_vec(), v.to_vec()), decode_columns(t, k, v, columns)?)))?
+            self.next_entry(&mut cursor, t, filter, |p, k, v| Ok(((p.key(k), v.to_vec()), decode_columns(p.table, k, v, columns)?)))?
         {
             out.push((key, raw, row));
         }
@@ -344,11 +348,11 @@ impl<'a> Cx<'a> {
 
     /// Następny wiersz spełniający warunek, z wypełnionymi kolumnami `columns` (muszą obejmować kolumny warunku).
     fn next_row(&self, cursor: &mut Cursor, t: &Table, filter: Option<&Bound>, columns: Columns) -> Result<Option<Vec<Value>>> {
-        Ok(self.next_entry(cursor, t, filter, |k, v| Ok(((), decode_columns(t, k, v, columns)?)))?.map(|(_, row)| row))
+        Ok(self.next_entry(cursor, t, filter, |p, k, v| Ok(((), decode_columns(p.table, k, v, columns)?)))?.map(|(_, row)| row))
     }
 
     fn next_keyed_row(&self, cursor: &mut Cursor, t: &Table, filter: Option<&Bound>) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
-        self.next_entry(cursor, t, filter, |k, v| Ok((k.to_vec(), decode_row(t, k, v)?)))
+        self.next_entry(cursor, t, filter, |p, k, v| Ok((p.key(k), decode_row(p.table, k, v)?)))
     }
 
     #[inline]
@@ -357,7 +361,7 @@ impl<'a> Cx<'a> {
         cursor: &mut Cursor,
         t: &Table,
         filter: Option<&Bound>,
-        decode: impl Fn(&[u8], &[u8]) -> Result<(R, Vec<Value>)>,
+        decode: impl Fn(Place, &[u8], &[u8]) -> Result<(R, Vec<Value>)>,
     ) -> Result<Option<(R, Vec<Value>)>> {
         loop {
             let Some(found) = cursor.next_with(t, &mut *self.source.borrow_mut(), &decode)? else { return Ok(None) };
@@ -424,7 +428,7 @@ impl<'a> Cx<'a> {
     pub fn key_budget(&self, t: &Table, filter: Option<&Bound>) -> Result<f64> {
         let access = self.choose(t, filter, Wanted::default())?.access;
         let rows = access::estimate(t, &access, &self.estimates, &mut *self.source.borrow_mut())?;
-        Ok(if matches!(access, Access::Index { .. } | Access::Gin { .. }) { rows } else { rows / access::LOOKUP_COST })
+        Ok(if access.by_index() { rows } else { rows / access::LOOKUP_COST })
     }
 
     /// Węzeł `n` będzie czytany od początku.
@@ -1148,7 +1152,7 @@ fn lookup(j: &Join, t: &Table, key: Vec<Value>, columns: Columns, cx: &Cx) -> Re
     let Some(access) = equality_access(t, &Bound::And(parts), Some(cx))? else { return Ok(None) };
     let mut cursor = Cursor::new(t, access, false);
     let (mut out, mut size) = (Vec::new(), 0);
-    let decode = |k: &[u8], v: &[u8]| Ok((k.len() + v.len(), decode_columns(t, k, v, columns)?));
+    let decode = |p: Place, k: &[u8], v: &[u8]| Ok((k.len() + v.len(), decode_columns(p.table, k, v, columns)?));
     while let Some((n, row)) = cx.next_entry(&mut cursor, t, j.right.filter.as_ref(), decode)? {
         size += n;
         out.push(row);

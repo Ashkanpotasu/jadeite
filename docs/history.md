@@ -1800,3 +1800,13 @@ Pierwszy z pięciu kroków uprawnień. Decyzje właściciela: role leżą w plik
 - **Serwer**: bez `serverPassword`, a z `user`, klient loguje się rolą przy otwieraniu bazy. Przed zalogowaniem wolno mu wysłać tylko tę jedną, małą ramkę, a zła próba kończy połączenie i opóźnia następne. Rola nie tworzy baz i nie zmienia ustawień wspólnych.
 - Decyzje (Claude, do przejrzenia): hasło szyfrowania przy logowaniu rolą ma nowy klucz `databasePassword`; na serwerze bez hasła podanie istniejącej roli wymaga jej hasła, a każda inna nazwa (np. `sa` ze Springa) daje administratora jak dotąd; `backupTo`, `changePassword`, `checkpoint` i `stopKeepAlive` po `SET ROLE` też wymagają administratora.
 - Testy: `tests/roles.rs`, `tests/script.rs` (`pg_dumpall`), Java `RoleLoginTest` (także podrobiony klient), a testy Springa `TcpLiquibaseTest` i `TcpHibernateDdlTest` działają teraz na zwykłej roli.
+
+## 25b: partycje (25 grudnia 2026)
+
+- **Zapis**: każda partycja to zwykła tabela z własnym drzewem i indeksami; tabela główna trzyma tylko definicje i listę partycji z granicami. Dzięki temu `DETACH` i `ATTACH` nie przepisują danych, a usunięcie starego miesiąca to `DROP TABLE` (opis tabeli w wersji 15, format 29).
+- **Odczyt**: zapytanie czyta tylko partycje, które mogą mieć pasujące wiersze (`chosen_leaves`, też dla `IN` i `OR`), wybrane przy każdym wykonaniu, więc plan z pamięci dalej działa. W każdej partycji osobno wybierany jest indeks.
+- **Zapis wierszy**: `exec/spots.rs` znajduje partycję, a przy `UPDATE` klucza przenosi wiersz. Kolejność wyzwalaczy, warunków i kody błędów jak w PostgreSQL.
+- **Zmiany tabeli głównej** (`ALTER TABLE`, indeksy, wyzwalacze, klucze obce) idą przez całą rodzinę, a przy każdej rzeczy zapisane jest, czy pochodzi z góry; dlatego partycji nie można zabrać odziedziczonej kolumny, a po `DETACH` zostaje kompletną tabelą.
+- Znalezione testami losowymi: klucz partycji z typem złożonym zapisywał uszkodzony wpis katalogu (teraz 0A000), `DROP OWNED` potykał się o polityki czytające inną usuwaną tabelę, `EXPLAIN` pokazywał `rows=-0`.
+- Narzędzia: Flyway `clean` usuwa wszystkie tabele jedną instrukcją, Liquibase `dropAll` najpierw tabele partycjonowane razem z partycjami (inaczej próbował usunąć partycję, której już nie było).
+- Testy: `tests/partitions.rs` (tabela partycjonowana wobec zwykłej z tymi samymi danymi), losowe partycje w `write_paths.rs`, `differential.rs` i `schema_changes.rs`, psucie stron, plik `format29_partitions.jdt`, sonda `partitions.sql`, wczytanie zrzutu z partycjami, Java `PartitionTest`.

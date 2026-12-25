@@ -271,6 +271,27 @@ impl Numeric {
         if n.scale() > MAX_SCALE { n.round(MAX_SCALE) } else { Ok(n) }
     }
 
+    /// Zapis jak w PostgreSQL: grupy po 4 cyfry (bez zer na początku i końcu) i waga pierwszej z nich; `None` = zero.
+    pub(crate) fn base_10000(&self) -> Option<(i32, Vec<i16>)> {
+        if self.is_zero() {
+            return None;
+        }
+        let text = digits_text(&self.coef);
+        // wyrównanie do przecinka: tyle zer z obu stron, żeby grupy zaczynały się przy nim
+        let after = self.scale().next_multiple_of(4);
+        let text = format!("{text}{:0<1$}", "", after - self.scale());
+        let text = format!("{text:0>0$}", text.len().next_multiple_of(4).max(after));
+        let mut groups: Vec<i16> = text.as_bytes().chunks(4).map(|g| g.iter().fold(0, |n, b| n * 10 + i16::from(b - b'0'))).collect();
+        let mut weight = groups.len() as i32 - (after / 4) as i32 - 1;
+        let zeros = groups.iter().take_while(|g| **g == 0).count();
+        groups.drain(..zeros);
+        weight -= zeros as i32;
+        while groups.last() == Some(&0) {
+            groups.pop();
+        }
+        Some((weight, groups))
+    }
+
     /// Skala ilorazu w PostgreSQL: co najmniej 16 cyfr znaczących, liczonych grupami po 4.
     fn div_scale(&self, o: &Numeric) -> usize {
         let group = |n: &Numeric| {

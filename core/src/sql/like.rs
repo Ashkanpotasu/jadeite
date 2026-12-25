@@ -32,20 +32,20 @@ pub struct Copied {
 }
 
 /// Miejsce, do którego trafiają wyrażenia wzoru.
-struct Move<'a> {
-    from: &'a Table,
-    schema: &'a str,
-    table: &'a str,
+pub struct Move<'a> {
+    pub from: &'a Table,
+    pub schema: &'a str,
+    pub table: &'a str,
 }
 
 impl Move<'_> {
-    fn expr(&self, w: &mut WriteView, text: &str) -> Result<(Expr, String)> {
+    pub fn expr(&self, w: &mut WriteView, text: &str) -> Result<(Expr, String)> {
         let text = rename_in_expr(text, &self.from.name, self.table, true)?;
         let text = names::reanchored(w, &self.from.schema, self.schema, &text)?.unwrap_or(text);
         Ok((parse_expr(&text)?, text))
     }
 
-    fn index_expr(&self, w: &mut WriteView, e: &IndexExpr) -> Result<Box<IndexExpr>> {
+    pub fn index_expr(&self, w: &mut WriteView, e: &IndexExpr) -> Result<Box<IndexExpr>> {
         let (expr, text) = self.expr(w, &e.text)?;
         Ok(IndexExpr::new(text, expr))
     }
@@ -101,7 +101,7 @@ pub fn copy(w: &mut WriteView, env: Env, like: &Like, schema: &str, table: &str,
     let mut checks = Vec::new();
     for c in from.checks.iter().filter(|_| like.constraints) {
         let (expr, text) = to.expr(w, &c.text)?;
-        checks.push(Check { name: c.name.clone(), expr, text, not_valid: false, comment: keep(&c.comment) });
+        checks.push(Check { name: c.name.clone(), expr, text, not_valid: false, comment: keep(&c.comment), origin: super::catalog::Origin::Own });
     }
     let (mut key, mut indexes) = (None, Vec::new());
     if like.indexes {

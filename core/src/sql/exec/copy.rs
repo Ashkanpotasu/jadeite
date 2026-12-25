@@ -116,7 +116,7 @@ pub(crate) fn copy_piece<T>(before: u64, more: bool, f: impl FnOnce() -> T) -> (
 /// Czy wynik nie zależy od podziału danych: wyzwalacze i klucz obcy do tej samej tabeli czekają na koniec instrukcji.
 fn can_split(t: &Table, o: &CopyOptions) -> bool {
     let own = |f: &catalog::ForeignKey| f.table == t.name && f.schema == t.schema;
-    o.format == CopyFormat::Text && matches!(o.header, CopyHeader::Lines(0)) && o.on_error == CopyOnError::Stop && t.triggers.is_empty() && !t.foreign.iter().any(own)
+    o.format == CopyFormat::Text && matches!(o.header, CopyHeader::Lines(0)) && o.on_error == CopyOnError::Stop && t.triggers.is_empty() && t.leaves.as_ref().is_none_or(|l| l.list.iter().all(|t| t.triggers.is_empty())) && !t.foreign.iter().any(own)
 }
 
 /// Otwiera plik do czytania. Plików samej bazy nie czytamy jako danych.
@@ -730,33 +730,19 @@ struct Writer<'t> {
     t: &'t Arc<Table>,
     omitted: &'t [(usize, Bound)],
     calls_default: bool,
-    checks: Checks,
-    generated: Generated,
-    before: Option<RowRunner>,
-    after: bool,
-    next_id: u64,
+    spots: Spots<'t>,
     encoded: Vec<u8>,
     /// Wiersze dla kluczy obcych i wyzwalaczy `AFTER`; puste, gdy tabela ich nie ma.
-    written: Vec<Vec<Value>>,
+    written: Vec<Change>,
+    keeps: bool,
 }
 
 impl<'t> Writer<'t> {
     fn new(w: &mut WriteView, env: Env, t: &'t Arc<Table>, omitted: &'t [(usize, Bound)]) -> Result<Writer<'t>> {
-        let checks = bind_checks(w, t, env)?;
-        let generated = bind_generated(w, t, env)?;
         trigger::fire_before_statement(w, env, t, Event::Insert, &[])?;
-        Ok(Writer {
-            t,
-            omitted,
-            calls_default: omitted.iter().any(|o| routine::is_used(&o.1)),
-            checks,
-            generated,
-            before: RowRunner::prepare(w, env, t, TriggerTiming::Before, Event::Insert, &[])?,
-            after: trigger::has_after_row(t, Event::Insert, &[]),
-            next_id: if t.primary_key.is_empty() { next_row_id(&mut BTree::new(&mut *w, t.tree()))? } else { 0 },
-            encoded: Vec::new(),
-            written: Vec::new(),
-        })
+        let spots = Spots::new(t, &[], false)?;
+        let calls_default = omitted.iter().any(|o| routine::is_used(&o.1));
+        Ok(Writer { t, omitted, calls_default, keeps: spots.has_effects(), spots, encoded: Vec::new(), written: Vec::new() })
     }
 
     /// Wartości domyślne kolumn, których nie ma w danych.
@@ -770,32 +756,18 @@ impl<'t> Writer<'t> {
 
     /// `false` = wiersz pominął wyzwalacz.
     fn write(&mut self, w: &mut WriteView, env: Env, mut row: Vec<Value>) -> Result<bool> {
-        let t = self.t;
-        if let Some(b) = &self.before {
-            let Some(new) = b.fire(w, env, t, None, Some(row))? else { return Ok(false) };
-            row = new;
+        let mut at = self.spots.route(&row)?;
+        if self.spots.has_triggers(at)? {
+            let Some(new) = self.spots.enter(w, env, row)? else { return Ok(false) };
+            (at, row) = new;
         }
-        self.generated.fill(w, env, &mut row, None)?;
-        check_row(w, env, t, &self.checks, &row)?;
-        let key = if t.primary_key.is_empty() {
-            // wyzwalacz albo funkcja mogły same wstawić wiersz do tej tabeli
-            if self.before.is_some() || self.calls_default || self.checks.calls || self.generated.calls {
-                self.next_id = next_row_id(&mut BTree::new(&mut *w, t.tree()))?.max(self.next_id);
-            }
-            self.next_id += 1;
-            (self.next_id - 1).to_be_bytes().to_vec()
-        } else {
-            checked_key(t, &row)?
-        };
-        self.encoded.clear();
-        encode_row_into(&mut self.encoded, t, &row);
-        if !BTree::new(&mut *w, t.tree()).insert_new(&key, &self.encoded)? {
-            return Err(duplicate(t, &t.pk_name, &t.primary_key, &row));
-        }
-        t.indexes.iter().try_for_each(|ix| add_index_entry(w, env, t, ix, &key, &row))?;
-        env.touch(t, &key);
-        if self.after || t.checks_writes() {
-            self.written.push(row);
+        let spot = self.spots.at(w, env, at)?;
+        spot.generated.fill(w, env, &mut row, None)?;
+        spot.check(w, env, &row)?;
+        let key = spot.new_key(w, &row, self.calls_default)?;
+        spot.put(w, env, &key, &row, &mut self.encoded)?;
+        if self.keeps {
+            self.written.push(Change::at(at, None, Some(row)));
         }
         Ok(true)
     }
@@ -803,13 +775,7 @@ impl<'t> Writer<'t> {
     fn finish(self, w: &mut WriteView, env: Env) -> Result<()> {
         let t = self.t;
         let mut effects = Effects::default();
-        if t.checks_writes() && !self.written.is_empty() {
-            effects.written(t, self.written.iter().map(|new| (None, new.as_slice())));
-        }
-        if self.after {
-            let none = Arc::default();
-            self.written.into_iter().for_each(|new| effects.push_after_row(t.clone(), Event::Insert, &none, None, Some(new)));
-        }
+        self.spots.settle(w, env, self.written, &mut effects)?;
         effects.end_statement(t, Event::Insert, &[]);
         if effects.is_empty() { Ok(()) } else { env.settle(w, effects) }
     }

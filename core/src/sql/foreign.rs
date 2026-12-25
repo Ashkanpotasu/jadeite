@@ -16,7 +16,7 @@ use super::catalog::{self, ForeignKey, Index, Table};
 use super::codec::{index_prefix, index_target, push_key_collated, push_part};
 use super::collation::Collation;
 use super::access::equality_access;
-use super::exec::{self, Env, Moment, bind_checks, bind_generated, default_expr, delete_one_row, delete_rows, duplicate, key_text, matching_up_to, set_detail, update_one_row, update_rows};
+use super::exec::{self, Change, Env, Moment, Spots, bind_checks, bind_generated, default_expr, delete_one_row, delete_rows, duplicate, key_text, matching_up_to, set_detail, update_one_row, update_rows};
 use super::privileges;
 use super::routine;
 use super::run::{group_key, group_key_with};
@@ -99,9 +99,21 @@ pub fn parent_exists<P: PageRead>(p: P, parent: &Table, f: &ForeignKey, key: &[V
     Ok(parent_row(p, parent, f, key)?.is_some())
 }
 
-/// Klucz wiersza w tabeli docelowej o tym kluczu obcym.
-fn parent_row<P: PageRead>(p: P, parent: &Table, f: &ForeignKey, key: &[Value]) -> Result<Option<Vec<u8>>> {
+/// Tabela (albo partycja), w której leży wiersz o tym kluczu obcym, i klucz tego wiersza.
+pub fn parent_row<'t, P: PageRead>(p: P, parent: &'t Table, f: &ForeignKey, key: &[Value]) -> Result<Option<(&'t Table, Vec<u8>)>> {
     let target = parent.positions(&f.target)?;
+    if parent.is_partitioned() {
+        // unikalność obejmuje kolumny podziału, więc sam klucz wyznacza partycję
+        let mut row = vec![Value::Null; parent.columns.len()];
+        for (&c, v) in target.iter().zip(key) {
+            row[c] = cast(v.clone(), parent.columns[c].ty, false)?;
+        }
+        let leaves = parent.loaded_leaves()?;
+        return match leaves.find(&row)? {
+            Some(i) => parent_row(p, leaves.leaf(i)?, f, key),
+            None => Ok(None),
+        };
+    }
     let (root, index, order) = parent
         .unique_key(&target)
         .ok_or_else(|| Error::Corruption(format!("foreign key \"{}\" points to columns that are not unique", f.name)))?;
@@ -113,10 +125,16 @@ fn parent_row<P: PageRead>(p: P, parent: &Table, f: &ForeignKey, key: &[Value]) 
         }
     }
     let Some(value) = BTree::new(p, root).get(&k)? else { return Ok(None) };
-    Ok(Some(match index {
+    Ok(Some((parent, match index {
         Some(ix) => index_target(parent, ix, &k, &value)?.as_slice().to_vec(),
         None => k,
-    }))
+    })))
+}
+
+/// Czy na tabelę (albo na tabelę partycjonowaną, do której należy) wskazuje klucz obcy?
+pub fn is_referenced<P: PageRead>(p: &mut P, env: Env, t: &Table) -> Result<bool> {
+    let mut names = std::iter::once((&t.schema, &t.name)).chain(t.above.iter().map(|a| (&a.schema, &a.name)));
+    names.try_fold(false, |found, (schema, name)| Ok(found || !env.shared.objects.referrers(p, env.private, schema, name)?.is_empty()))
 }
 
 /// Sortowania kolumn wskazujących. Gdy któreś jest niedeterministyczne, obie strony klucza obcego mają to samo (`ddl`);
@@ -261,8 +279,54 @@ impl Effects {
         t: &Table,
         rows: impl Iterator<Item = (&'r [Value], Option<&'r [Value]>)> + Clone,
     ) -> Result<()> {
-        for child in env.shared.objects.referrers(w, env.private, &t.schema, &t.name)?.iter() {
-            for (i, f) in child.foreign.iter().enumerate().filter(|(_, f)| f.schema == t.schema && f.table == t.name) {
+        self.gone(w, env, t, (&t.schema, &t.name), rows.clone())?;
+        t.above.iter().try_for_each(|a| self.gone(w, env, t, (&a.schema, &a.name), rows.clone()))
+    }
+
+    /// Wiersze przeszły z partycji `t` do innych partycji tabeli `top`. Dla kluczy obcych do samej partycji to usunięcie, a dla kluczy do
+    /// całej tabeli – zmiana, jak w PostgreSQL.
+    pub fn moved<'r>(
+        &mut self,
+        w: &mut WriteView,
+        env: Env,
+        t: &Table,
+        top: &Table,
+        rows: impl Iterator<Item = (&'r [Value], Option<&'r [Value]>)> + Clone,
+    ) -> Result<()> {
+        if rows.clone().next().is_none() {
+            return Ok(());
+        }
+        self.gone(w, env, t, (&t.schema, &t.name), rows.clone().map(|(old, _)| (old, None)))?;
+        for a in t.above.iter().take_while(|a| a.id != top.id) {
+            if !env.shared.objects.referrers(w, env.private, &a.schema, &a.name)?.is_empty() {
+                let msg = "cannot move tuple across partitions when a non-root ancestor of the source partition is directly referenced in a foreign key";
+                return Err(sql_err("0A000", msg).with_detail(format!("A foreign key points to ancestor \"{}\" but not the root ancestor \"{}\".", a.name, top.name)));
+            }
+        }
+        t.above.iter().skip_while(|a| a.id != top.id).try_for_each(|a| self.gone(w, env, t, (&a.schema, &a.name), rows.clone()))
+    }
+
+    /// Zmiany kluczy z kilku partycji są jedną kaskadą: gdy dwa wiersze zamieniają się kluczami, druga nie może ruszyć wierszy,
+    /// które przestawiła pierwsza.
+    fn cascade_later(&mut self, child: Arc<Table>, foreign: usize, keys: Vec<(Vec<Value>, Option<Vec<Value>>)>) {
+        let deleted = |keys: &[(_, Option<_>)]| keys.iter().all(|k| k.1.is_none());
+        match self.cascades.iter_mut().find(|c| c.child.id == child.id && c.foreign == foreign && deleted(&c.keys) == deleted(&keys)) {
+            Some(c) => c.keys.extend(keys),
+            None => self.cascades.push(Cascade { child, foreign, keys }),
+        }
+    }
+
+    /// Skutki dla kluczy obcych wskazujących na tabelę `(schemat, nazwa)`: samą `t` albo jedną z tych, których jest partycją.
+    fn gone<'r>(
+        &mut self,
+        w: &mut WriteView,
+        env: Env,
+        t: &Table,
+        (schema, name): (&str, &str),
+        rows: impl Iterator<Item = (&'r [Value], Option<&'r [Value]>)> + Clone,
+    ) -> Result<()> {
+        for child in env.shared.objects.referrers(w, env.private, schema, name)?.iter() {
+            for (i, f) in child.foreign.iter().enumerate().filter(|(_, f)| f.schema == schema && f.table == name) {
                 let target = t.positions(&f.target)?;
                 let mut keys = Vec::new();
                 for (old, new) in rows.clone() {
@@ -287,7 +351,7 @@ impl Effects {
                             return Err(still_referenced(&child, f, &key_of(row, &f.columns).unwrap_or_default()));
                         }
                     }
-                    _ => self.cascades.push(Cascade { child, foreign: i, keys }),
+                    _ => self.cascade_later(child, i, keys),
                 }
             }
         }
@@ -334,6 +398,13 @@ impl Effects {
         Ok(())
     }
 
+    /// Wiersze, których nie dał ruszyć wyzwalacz, nadal wskazują na klucze, które zniknęły.
+    fn check_skipped(&mut self, c: &Cascade, keys: Vec<Vec<Value>>) {
+        if !keys.is_empty() {
+            self.checks.push(KeyCheck { table: c.child.clone(), constraint: Constraint::Foreign(c.foreign), keys, cause: Cause::ParentChanged });
+        }
+    }
+
     fn cascade_rows(&mut self, w: &mut WriteView, env: Env, c: Cascade) -> Result<()> {
         let f = &c.child.foreign[c.foreign];
         let deleted = c.keys.iter().all(|k| k.1.is_none());
@@ -343,6 +414,18 @@ impl Effects {
             return Ok(());
         }
         let action = if deleted { f.on_delete } else { f.on_update };
+        if deleted && action == Action::Cascade && c.child.is_partitioned() {
+            let mut spots = Spots::new(&c.child, &[], false)?;
+            let (mut changes, mut skipped) = (Vec::with_capacity(rows.len()), Vec::new());
+            for (key, row) in rows {
+                match spots.delete(w, env, &key, &row)? {
+                    Some(at) => changes.push(Change::at(at, Some(row), None)),
+                    None => skipped.extend(key_of(&row, &f.columns)),
+                }
+            }
+            self.check_skipped(&c, skipped);
+            return spots.settle(w, env, changes, self);
+        }
         if deleted && action == Action::Cascade {
             let after = trigger::has_after_row(&c.child, Event::Delete, &[]);
             let none = Arc::default();
@@ -411,6 +494,27 @@ impl Effects {
             }
             generated.fill(w, env, &mut new, Some(&touched))?;
             changes.push((key, old, new));
+        }
+        if c.child.is_partitioned() {
+            let mut spots = Spots::new(&c.child, &touched, false)?;
+            let (mut done, mut skipped) = (Vec::with_capacity(changes.len()), Vec::new());
+            if spots.row_by_row() {
+                for (key, old, new) in changes {
+                    match spots.change(w, env, &mut None, &[], &key, &old, new)? {
+                        Some(change) => done.push(Change { old: Some(old), ..change }),
+                        None => skipped.extend(key_of(&old, &f.columns)),
+                    }
+                }
+            } else {
+                done = spots.update(w, env, changes)?;
+            }
+            self.check_skipped(&c, skipped);
+            // jak niżej: wartość domyślna albo wyzwalacz mogły zostawić klucz, który właśnie zniknął
+            let keys: Vec<_> = done.iter().filter_map(|d| key_of(d.new.as_deref()?, &f.columns)).collect();
+            if !keys.is_empty() {
+                self.checks.push(KeyCheck { table: c.child.clone(), constraint: Constraint::Foreign(c.foreign), keys, cause: Cause::Written });
+            }
+            return spots.settle(w, env, done, self);
         }
         let after = trigger::has_after_row(&c.child, Event::Update, &touched);
         let columns = Arc::from(touched.as_slice());
@@ -488,7 +592,7 @@ impl KeyCheck {
             }
             match parent_row(&mut *w, &parent, f, key)? {
                 // wiersz nadrzędny nie może zniknąć ani zmienić klucza, dopóki ktoś inny ma na nim FOR UPDATE (jak FOR KEY SHARE w PostgreSQL)
-                Some(row) => rowlock::write(parent.id, &parent.name, &row, Mode::KeyShare)?,
+                Some((t, row)) => rowlock::write(t.id, &t.name, &row, Mode::KeyShare)?,
                 None => missing.push(key),
             }
         }

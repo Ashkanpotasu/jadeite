@@ -1,13 +1,20 @@
 package io.github.ashkanpotasu.jadeite.liquibase;
 
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Predicate;
 
+import liquibase.CatalogAndSchema;
 import liquibase.database.Database;
 import liquibase.database.DatabaseConnection;
 import liquibase.database.jvm.JdbcConnection;
 import liquibase.exception.DatabaseException;
+import liquibase.structure.core.Table;
 
 /**
  * Wspólna część {@link JadeiteDatabase} (Liquibase 5) i {@link JadeiteLiquibase4Database}. Nie odwołuje się do żadnej z tych
@@ -78,6 +85,39 @@ final class Support {
             return schema != null ? schema : "public";
         } catch (SQLException e) {
             return "public";
+        }
+    }
+
+    /**
+     * Usuwa tabele partycjonowane razem z ich partycjami. {@code dropAll} usuwa każdą tabelę osobną instrukcją, więc gdyby najpierw
+     * zniknęła główna, następna próbowałaby usunąć partycję, której już nie ma.
+     */
+    static void dropPartitioned(Database database, CatalogAndSchema where, Predicate<Table> wanted) throws DatabaseException {
+        if (!(database.getConnection() instanceof JdbcConnection jdbc)) {
+            return;
+        }
+        String schema = where.customize(database).getSchemaName();
+        schema = schema != null ? schema : database.getDefaultSchemaName();
+        Connection connection = jdbc.getUnderlyingConnection();
+        try (Statement s = connection.createStatement()) {
+            List<String> names = new ArrayList<>();
+            try (ResultSet rs = connection.getMetaData().getTables(null, schema, "%", new String[] {"PARTITIONED TABLE"})) {
+                while (rs.next()) {
+                    String name = rs.getString("TABLE_NAME");
+                    // w nazwie schematu może być znak wzorca
+                    if (rs.getString("TABLE_SCHEM").equals(schema) && wanted.test(new Table(null, schema, name))) {
+                        names.add(name);
+                    }
+                }
+            }
+            for (String name : names) {
+                s.execute("DROP TABLE IF EXISTS " + database.escapeTableName(null, schema, name) + " CASCADE");
+            }
+            if (!connection.getAutoCommit()) {
+                connection.commit(); // reszta dropAll zaczyna od wycofania transakcji
+            }
+        } catch (SQLException e) {
+            throw new DatabaseException(e);
         }
     }
 

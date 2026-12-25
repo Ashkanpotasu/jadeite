@@ -38,6 +38,12 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `FOR SELECT | INSERT | UPDATE | DELETE | ALL`, `TO role`, `AS PERMISSIVE | RESTRICTIVE`, `USING` and `WITH CHECK`, also with subqueries on other tables. Policies that read each other in a circle give `42P17`.
   - Policies are checked by every statement, also `RETURNING`, `ON CONFLICT`, `MERGE`, `FOR UPDATE`, views (with the rights of the view's owner, or of the caller with `security_invoker`) and functions. They run before the conditions of the query, so a function in `WHERE` never sees a hidden row.
   - The administrator, roles with `BYPASSRLS` and, without `FORCE`, the owner of the table are not limited. `SET row_security = off` turns a silently shortened result into an error, and `row_security_active('note')` tells whether you are limited.
+- **Partitioned tables**, with the rules of PostgreSQL 19: `PARTITION BY RANGE | LIST | HASH`, `CREATE TABLE ... PARTITION OF`, `DEFAULT` partitions, partitions of partitions, `ATTACH PARTITION`, `DETACH PARTITION` and `ALTER INDEX ... ATTACH PARTITION`.
+  - A query reads only the partitions that can hold matching rows, also with parameters; `EXPLAIN` shows which. Dropping an old month is one `DROP TABLE` instead of a long `DELETE`.
+  - Rows go to the right partition by themselves, and an `UPDATE` of the partition key moves them. A row without a partition gives `23514`.
+  - Primary keys, unique constraints, indexes, foreign keys in both directions, triggers, identity columns, `MERGE`, `ON CONFLICT`, `COPY` and row-level security work on the whole table.
+  - Columns, indexes, constraints and triggers added to the partitioned table appear in its partitions. `ONLY` limits a statement to the table itself.
+  - `importDump` loads partitioned tables from `pg_dump`. JDBC `getTables` lists them with the type `PARTITIONED TABLE`, like pgjdbc. Flyway `clean` and Liquibase `dropAll` remove them.
 - `ALTER FUNCTION | PROCEDURE | ROUTINE` changes `IMMUTABLE | STABLE | VOLATILE`, `STRICT` and `SECURITY` without repeating the body. Indexes that use the function are rebuilt when its results may change.
 - `ALTER VIEW ... SET (...)` and `RESET (...)` for `check_option` and `security_invoker`.
 - `information_schema.enabled_roles`, `applicable_roles` and `administrable_role_authorizations`.

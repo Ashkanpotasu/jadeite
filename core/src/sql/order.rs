@@ -146,7 +146,7 @@ pub fn size(node: &Node, cx: &Cx) -> Result<(f64, f64, f64)> {
             let all = estimate(t, &Access::Range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded), &cx.estimates, source)?.max(1.0);
             // warunek, który wybrał klucz lub indeks, jest już policzony
             let rows = if read < all { read } else { all * part };
-            let cost = if matches!(access, Access::Index { .. } | Access::Gin { .. } | Access::Hnsw { .. }) { LOOKUP_COST } else { 1.0 };
+            let cost = if access.by_index() { LOOKUP_COST } else { 1.0 };
             (read * cost, rows.min(all), all)
         }
         NodeKind::Rows(rows) => (rows.len() as f64, rows.len() as f64 * part, rows.len() as f64),
@@ -334,7 +334,7 @@ fn ordered(leaves: &[Leaf], conditions: &[Condition], goal: Wanted, part: f64, c
         if !choice.sorted {
             return Ok(None);
         }
-        let each = if matches!(choice.access, Access::Index { .. }) { LOOKUP_COST } else { 1.0 };
+        let each = if choice.access.by_index() { LOOKUP_COST } else { 1.0 };
         let read = estimate(t, &choice.access, &cx.estimates, &mut *cx.source.borrow_mut())? * each;
         let joins = cost(leaves, conditions, &picked) - leaf.read;
         return Ok(Some((picked, (read + joins) * share)));

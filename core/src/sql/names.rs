@@ -259,6 +259,20 @@ pub(super) fn dependents(w: &mut WriteView, kind: Kind, schema: &str, name: &str
     Ok(out)
 }
 
+/// Czy tekst używa funkcji, typu, sortowania albo sekwencji utworzonych przez użytkownika?
+pub fn uses_objects(w: &mut WriteView, env: Env, schema: &str, text: &str) -> Result<bool> {
+    for f in find(text)? {
+        let found = match &f.schema {
+            Some(s) => exists(w, s, &f)?,
+            None => resolve(w, env.search_path(), &f)?.or(resolve(w, &stored_path(schema), &f)?).is_some(),
+        };
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Tekst wyrażenia ze schematami przy nazwach spoza schematu `schema`. `None` = bez zmian.
 pub fn anchor(w: &mut WriteView, env: Env, schema: &str, text: &str) -> Result<Option<String>> {
     anchor_from(w, env.search_path(), schema, text)

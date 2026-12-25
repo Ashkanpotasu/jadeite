@@ -5,6 +5,7 @@
 use std::cell::OnceCell;
 use std::sync::Arc;
 
+use super::ddl::partitions;
 use super::ast::{CreateTrigger, Deferral, Expr, Name, ObjectName, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming};
 use super::catalog::{self, CatalogCollations, Table, Trigger, View};
 use super::exec::Env;
@@ -83,6 +84,17 @@ pub fn matching_statement_names<'a>(t: &'a Table, timing: TriggerTiming, event: 
 /// Czy po zapisie potrzebne są stare i nowe wiersze: dla wyzwalacza `AFTER ... FOR EACH ROW` albo tabel przejściowych?
 pub fn has_after_row(t: &Table, event: Event, updated_cols: &[usize]) -> bool {
     t.triggers.iter().any(|tr| has_transitions(tr, event) || matches_event(tr, TriggerTiming::After, TriggerLevel::Row, event, updated_cols))
+}
+
+/// Czy tabela ma wyzwalacz `BEFORE ... FOR EACH ROW` dla zdarzenia, obojętne przy których kolumnach?
+pub fn has_before_row(t: &Table, event: Event) -> bool {
+    let hit = |tr: &Trigger| !tr.disabled && tr.timing == TriggerTiming::Before && tr.level == TriggerLevel::Row && tr.events & event.bit() != 0;
+    t.triggers.iter().any(hit)
+}
+
+/// Czy któryś wyzwalacz pyta o zmienione wiersze (`REFERENCING`)?
+pub fn has_transition_tables(t: &Table, event: Event) -> bool {
+    t.triggers.iter().any(|tr| has_transitions(tr, event))
 }
 
 fn has_transitions(tr: &Trigger, event: Event) -> bool {
@@ -325,6 +337,14 @@ impl Owner {
         }
     }
 
+    /// Tabela, której wyzwalacze wierszowe mają kopie w partycjach.
+    fn partitioned(&self) -> Option<Table> {
+        match self {
+            Owner::Table(t) if t.is_partitioned() => Some((**t).clone()),
+            _ => None,
+        }
+    }
+
     fn save(mut self, w: &mut WriteView) -> Result<()> {
         self.triggers().sort_by(|a, b| a.name.cmp(&b.name));
         match self {
@@ -348,6 +368,17 @@ impl Owner {
                 return wrong("view", "Triggers on views cannot have transition tables.");
             }
             _ => {}
+        }
+        if let Owner::Table(t) = self
+            && c.level == TriggerLevel::Row
+            && (c.old_table.is_some() || c.new_table.is_some())
+        {
+            if t.is_partitioned() {
+                return wrong("partitioned table", "ROW triggers with transition tables are not supported on partitioned tables.");
+            }
+            if t.parent.is_some() {
+                return no("ROW triggers with transition tables are not supported on partitions");
+            }
         }
         if c.level == TriggerLevel::Row && c.events & TRIG_TRUNCATE != 0 {
             return no("TRUNCATE FOR EACH ROW triggers are not supported");
@@ -389,6 +420,7 @@ pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<
             return Err(sql_err_at("42710", msg, c.name.pos));
         }
     }
+    refuse_inherited(&mut owner, &c.name, "0A000", "replace")?;
     let shape = owner.shape()?;
     let mut cols = Vec::with_capacity(c.columns.len());
     for col in &c.columns {
@@ -428,13 +460,38 @@ pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<
         function: f.name().to_string(),
         args: c.args.clone(),
         disabled: false,
+        inherited: false,
         comment: existing.and_then(|i| owner.triggers()[i].comment.clone()),
     };
     match existing {
         Some(i) => owner.triggers()[i] = tr,
         None => owner.triggers().push(tr),
     }
-    owner.save(w)
+    let table = owner.partitioned();
+    owner.save(w)?;
+    match table {
+        Some(t) => partitions::pass_trigger(w, env, &t, &c.name.text),
+        None => Ok(()),
+    }
+}
+
+/// Wyzwalacz partycji, który pochodzi z tabeli nadrzędnej, zmienia się tylko razem z nią.
+fn refuse_inherited(owner: &mut Owner, name: &Name, code: &'static str, verb: &str) -> Result<()> {
+    if !owner.triggers().iter().any(|tr| tr.inherited && tr.name == name.text) {
+        return Ok(());
+    }
+    let Owner::Table(t) = owner else { return Ok(()) };
+    let parent = t.parent.as_ref().map_or("", |p| &p.1);
+    let what = format!("trigger {} on table {}", name.text, t.name);
+    let msg = match verb {
+        "drop" => format!("cannot drop {what} because trigger {} on table {parent} requires it", name.text),
+        _ => format!("cannot {verb} trigger \"{}\" on table \"{}\"", name.text, t.name),
+    };
+    let hint = match verb {
+        "drop" => format!("You can drop trigger {} on table {parent} instead.", name.text),
+        _ => format!("{} the trigger on the partitioned table \"{parent}\" instead.", if verb == "rename" { "Rename" } else { "Replace" }),
+    };
+    Err(sql_err_at(code, msg, name.pos).with_hint(hint))
 }
 
 fn no_trigger(name: &Name, relation: &str) -> Error {
@@ -458,8 +515,14 @@ pub fn drop_trigger(w: &mut WriteView, env: Env, name: &Name, table: &ObjectName
     let Some(i) = owner.triggers().iter().position(|tr| tr.name == name.text) else {
         return if if_exists { Ok(()) } else { Err(no_trigger(name, owner.name())) };
     };
+    refuse_inherited(&mut owner, name, "2BP01", "drop")?;
+    let table = owner.partitioned();
     owner.triggers().remove(i);
-    owner.save(w)
+    owner.save(w)?;
+    match table {
+        Some(t) => partitions::lose_trigger(w, env, &t, &name.text),
+        None => Ok(()),
+    }
 }
 
 pub fn alter_trigger_rename(w: &mut WriteView, env: Env, name: &Name, table: &ObjectName, new_name: &Name) -> Result<()> {
@@ -475,10 +538,15 @@ pub fn alter_trigger_rename(w: &mut WriteView, env: Env, name: &Name, table: &Ob
         let msg = format!("trigger \"{}\" for relation \"{}\" already exists", new_name.text, owner.name());
         return Err(sql_err_at("42710", msg, new_name.pos));
     }
+    refuse_inherited(&mut owner, name, "0A000", "rename")?;
     let schema = owner.schema().to_string();
     let rel = owner.name().to_string();
     owner.triggers()[i].name = new_name.text.clone();
+    let table = owner.partitioned();
     owner.save(w)?;
+    if let Some(t) = table {
+        partitions::rename_trigger(w, env, &t, &name.text, &new_name.text)?;
+    }
     if let Some(d) = env.deferred {
         lock(d).rename_constraint(&schema, &rel, &name.text, &new_name.text);
     }
@@ -676,6 +744,9 @@ fn fire_matching_statement(
 /// Uruchamia pasujące wyzwalacze `AFTER ... FOR EACH ROW` dla jednego zapisanego wiersza; odkładane trafiają do `env.deferred`.
 pub fn fire_after_row(w: &mut WriteView, env: Env, item: &AfterRow, transitions: &Transitions) -> Result<()> {
     let t = &item.table;
+    if t.is_partitioned() {
+        return Ok(()); // wyzwalacze wierszowe mają partycje; ten wpis niesie wiersze dla tabel przejściowych
+    }
     let mut buf = Vec::new();
     for tr in t.triggers.iter().filter(|tr| matches_event(tr, TriggerTiming::After, TriggerLevel::Row, item.event, &item.updated_cols)) {
         if let Some((expr, _)) = &tr.when {

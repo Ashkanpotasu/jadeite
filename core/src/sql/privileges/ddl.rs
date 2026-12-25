@@ -21,6 +21,7 @@ pub fn may_remove(stmt: &Statement) -> bool {
             | Statement::Comment { .. }
             | Statement::CreateTable(_)
             | Statement::CreateIndex { .. }
+            | Statement::AttachIndex { .. }
             | Statement::CreateSequence { .. }
             | Statement::CreateSchema { .. }
             | Statement::CreateRole { .. }
@@ -225,7 +226,11 @@ impl Rules<'_, '_> {
     }
 
     fn table_elements(&mut self, c: &CreateTable) -> Result<()> {
-        self.columns(&c.columns)?;
+        if let Some(of) = &c.partition_of {
+            self.alter(&of.parent)?; // typy kolumn są z tabeli nadrzędnej
+        } else {
+            self.columns(&c.columns)?;
+        }
         for l in &c.like {
             if let Some(f) = self.relation(&l.source)? {
                 self.need(&f.object, SELECT)?;
@@ -260,7 +265,9 @@ impl Rules<'_, '_> {
                 | Alter::RenameConstraint(..)
                 | Alter::Constraint { .. }
                 | Alter::RowSecurity { .. }
-                | Alter::Trigger { .. } => {}
+                | Alter::Trigger { .. }
+                | Alter::Detach(_) => {}
+                Alter::Attach { name, .. } => self.alter(name)?,
             }
         }
         Ok(())
@@ -457,6 +464,10 @@ impl Rules<'_, '_> {
             Statement::AlterSequence { name, .. } => self.alter(name),
             Statement::CreateSequence { .. } => Ok(()),
             Statement::RenameIndex { name, .. } => self.rename(name),
+            Statement::AttachIndex { name, partition } => {
+                self.alter(name)?;
+                self.alter(partition)
+            }
             Statement::CreateIndex { table, .. } => self.rename(table),
             Statement::RefreshMatView { name, .. } => self.maintain(name),
             Statement::Reindex(Reindex::Index(n) | Reindex::Table(n)) => self.maintain(n),

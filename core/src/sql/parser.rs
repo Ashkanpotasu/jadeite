@@ -1054,14 +1054,29 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn table_ref(&mut self) -> Result<TableRef> {
-        self.reject(&["only", "lateral"])?;
+    /// `[ONLY] nazwa [*]` albo `ONLY (nazwa)`; `*` znaczy to samo co brak ONLY.
+    fn only_table(&mut self) -> Result<(ObjectName, bool)> {
+        if !self.eat_kw("only") {
+            let name = self.object_name()?;
+            self.eat_op("*");
+            return Ok((name, false));
+        }
+        let parens = self.eat_op("(");
         let name = self.object_name()?;
+        if parens {
+            self.expect_op(")")?;
+        }
+        Ok((name, true))
+    }
+
+    fn table_ref(&mut self) -> Result<TableRef> {
+        self.reject(&["lateral"])?;
+        let (name, only) = self.only_table()?;
         let alias = match self.eat_kw("as") {
             true => Some(self.name()?.text),
             false => self.alias(&["set", "values", "overriding", "default"])?,
         };
-        Ok(TableRef { name, alias })
+        Ok(TableRef { name, alias, only })
     }
 
     /// Typ kolumny albo rzutowania; `typ[]`, `typ[n][]`, `typ ARRAY`, `typ ARRAY[n]` to tablica (rozmiary
@@ -2450,7 +2465,7 @@ impl<'a> Parser<'a> {
         let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
         let name = if self.is_kw("on") { None } else { Some(self.name()?) };
         self.expect_kw("on")?;
-        let table = self.object_name()?;
+        let (table, only) = self.only_table()?;
         let mut method = AccessMethod::BTree;
         let mut hash = None;
         if self.eat_kw("using") {
@@ -2509,7 +2524,7 @@ impl<'a> Parser<'a> {
             }
             false => None,
         };
-        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, include, nulls_equal, opclasses, collations, with, predicate })
+        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, only, method, parts, options, include, nulls_equal, opclasses, collations, with, predicate })
     }
 
     /// Części klucza indeksu; przy `EXCLUDE` każda ma za sobą `WITH operator`.
@@ -2718,11 +2733,25 @@ impl<'a> Parser<'a> {
         self.i += 2 + self.temp_words(1);
         let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
         let name = self.object_name()?;
-        self.reject(&["of", "partition"])?;
-        if !self.is_op("(") || self.bare_names() {
+        self.reject(&["of"])?;
+        let parent = if self.eat_kws(&["partition", "of"]) { Some(self.object_name()?) } else { None };
+        if parent.is_none() && (!self.is_op("(") || self.bare_names()) {
             return self.create_table_as(name, if_not_exists, temporary);
         }
-        let mut t = CreateTable { name, if_not_exists, temporary, on_commit: None, columns: Vec::new(), like: vec![], primary_key: None, unique: vec![], exclude: vec![], checks: vec![], foreign: vec![] };
+        let mut t = CreateTable { if_not_exists, temporary, ..CreateTable::new(name) };
+        if let Some(parent) = parent {
+            if self.eat_op("(") {
+                self.comma_list(|p| p.partition_element(&mut t))?;
+                self.expect_op(")")?;
+            }
+            let (bounds, pos) = self.partition_bounds()?;
+            t.partition_of = Some(PartitionOf { parent, bounds, pos });
+            t.partition_by = self.partition_by()?;
+            self.table_storage()?;
+            t.on_commit = self.on_commit()?;
+            self.tablespace()?;
+            return Ok(Statement::CreateTable(t));
+        }
         self.expect_op("(")?;
         if !self.is_op(")") {
             self.comma_list(|p| match p.eat_kw("like") {
@@ -2732,11 +2761,123 @@ impl<'a> Parser<'a> {
             })?;
         }
         self.expect_op(")")?;
-        self.reject(&["inherits", "partition"])?;
+        self.reject(&["inherits"])?;
+        t.partition_by = self.partition_by()?;
         self.table_storage()?;
         t.on_commit = self.on_commit()?;
         self.tablespace()?;
         Ok(Statement::CreateTable(t))
+    }
+
+    /// `PARTITION BY { RANGE | LIST | HASH } (część, ...)`
+    fn partition_by(&mut self) -> Result<Option<PartitionBy>> {
+        let pos = self.pos();
+        if !self.eat_kws(&["partition", "by"]) {
+            return Ok(None);
+        }
+        let kind = self.name()?;
+        let strategy = match kind.text.as_str() {
+            "range" => Strategy::Range,
+            "list" => Strategy::List,
+            "hash" => Strategy::Hash,
+            other => return Err(sql_err_at("22023", format!("unrecognized partitioning strategy \"{other}\""), kind.pos)),
+        };
+        self.expect_op("(")?;
+        let start = self.pos();
+        let keys = self.index_keys(None)?;
+        if keys.options.iter().any(|o| *o != (false, false)) {
+            return Err(sql_err_at("42601", "syntax error: ASC, DESC and NULLS are not allowed in a partition key", start));
+        }
+        self.expect_op(")")?;
+        Ok(Some(PartitionBy { strategy, keys, pos }))
+    }
+
+    /// `FOR VALUES ...` albo `DEFAULT` i miejsce w tekście.
+    fn partition_bounds(&mut self) -> Result<(BoundSpec, usize)> {
+        let start = self.pos();
+        if self.eat_kw("default") {
+            return Ok((BoundSpec::Default, start));
+        }
+        self.expect_kw("for")?;
+        self.expect_kw("values")?;
+        let pos = self.pos();
+        if self.eat_kw("in") {
+            self.expect_op("(")?;
+            let list = self.comma_list(|p| p.without_subqueries("partition bound", Self::expr))?;
+            self.expect_op(")")?;
+            return Ok((BoundSpec::In(list), pos));
+        }
+        if self.eat_kw("from") {
+            let from = self.range_limits()?;
+            self.expect_kw("to")?;
+            return Ok((BoundSpec::Range(from, self.range_limits()?), pos));
+        }
+        self.expect_kw("with")?;
+        self.expect_op("(")?;
+        let (mut modulus, mut remainder) = (None, None);
+        self.comma_list(|p| {
+            let n = p.name()?;
+            let place = match n.text.as_str() {
+                "modulus" => &mut modulus,
+                "remainder" => &mut remainder,
+                other => return Err(sql_err_at("42601", format!("unrecognized hash partition bound specification \"{other}\""), n.pos)),
+            };
+            let Tok::Number(v) = p.peek().clone() else { return Err(p.unexpected()) };
+            let v = v.parse().map_err(|_| p.unexpected())?;
+            p.advance();
+            match place.replace(v) {
+                Some(_) => Err(sql_err_at("42701", format!("{} for hash partition provided more than once", n.text), n.pos)),
+                None => Ok(()),
+            }
+        })?;
+        self.expect_op(")")?;
+        match (modulus, remainder) {
+            (Some(modulus), Some(remainder)) => Ok((BoundSpec::Hash { modulus, remainder }, pos)),
+            (None, _) => Err(sql_err("42601", "modulus for hash partition must be specified")),
+            _ => Err(sql_err("42601", "remainder for hash partition must be specified")),
+        }
+    }
+
+    fn range_limits(&mut self) -> Result<Vec<RangeLimit>> {
+        self.expect_op("(")?;
+        let list = self.comma_list(|p| {
+            // same słowa, bez dalszego ciągu wyrażenia
+            let alone = matches!(p.peek_at(1), Tok::Op("," | ")"));
+            Ok(if alone && p.eat_kw("minvalue") {
+                RangeLimit::Min
+            } else if alone && p.eat_kw("maxvalue") {
+                RangeLimit::Max
+            } else {
+                RangeLimit::Value(p.without_subqueries("partition bound", Self::expr)?)
+            })
+        })?;
+        self.expect_op(")")?;
+        Ok(list)
+    }
+
+    /// W `PARTITION OF tabela (...)`: ograniczenie tabeli albo `kolumna [WITH OPTIONS] ograniczenia`, bez typu.
+    fn partition_element(&mut self, t: &mut CreateTable) -> Result<()> {
+        let table_level = ["constraint", "primary", "unique", "foreign", "check"].into_iter().any(|k| self.is_kw(k))
+            || (self.is_kw("exclude") && (self.is_kw_at(1, "using") || matches!(self.peek_at(1), Tok::Op("("))));
+        if table_level {
+            return self.element(t).map(drop);
+        }
+        let name = self.name()?;
+        self.eat_kws(&["with", "options"]);
+        let col = ColumnSpec::new(name, TypeName::Builtin(DataType::Integer));
+        self.column_constraints(t, col)?;
+        let c = &t.columns[t.columns.len() - 1];
+        let (name, pos) = (&c.name.text, c.name.pos);
+        if c.collation.is_some() {
+            return Err(sql_err_at("42601", "syntax error: COLLATE is not allowed for a column of a partition", pos));
+        }
+        if c.sequence.is_some() {
+            return Err(sql_err_at("0A000", "identity columns are not supported on partitions", pos));
+        }
+        if c.generated {
+            return Err(sql_err_at("0A000", format!("a generation expression for column \"{name}\" of a partition is not supported yet"), pos));
+        }
+        Ok(())
     }
 
     /// `LIKE wzór [{ INCLUDING | EXCLUDING } co ...]` (słowo LIKE już przeczytane)
@@ -2848,7 +2989,12 @@ impl<'a> Parser<'a> {
             }
             None => (self.type_name()?, None),
         };
-        let mut col = ColumnSpec { name: name.clone(), ty, collation: None, not_null: serial.is_some(), default: None, generated: false, is_virtual: false, sequence };
+        self.column_constraints(t, ColumnSpec { not_null: serial.is_some(), sequence, ..ColumnSpec::new(name, ty) })
+    }
+
+    /// Ograniczenia za nazwą i typem kolumny; dopisuje ją do tabeli.
+    fn column_constraints(&mut self, t: &mut CreateTable, mut col: ColumnSpec) -> Result<()> {
+        let name = col.name.clone();
         let mut generated = None;
         let mut nullable = false;
         loop {
@@ -4175,6 +4321,9 @@ impl<'a> Parser<'a> {
         if quiet || self.storage_action(INDEX_PARAMETERS)? {
             return Ok(Statement::NoEffect { on: Some(CommentOn::Index(name)), if_exists });
         }
+        if self.eat_kws(&["attach", "partition"]) {
+            return Ok(Statement::AttachIndex { name, partition: self.object_name()? });
+        }
         if !self.eat_kw("rename") {
             return Err(self.unsupported("this form of ALTER INDEX"));
         }
@@ -4200,10 +4349,9 @@ impl<'a> Parser<'a> {
     fn alter_table(&mut self) -> Result<Statement> {
         self.i += 2;
         let if_exists = self.eat_kws(&["if", "exists"]);
-        self.eat_kw("only"); // nie ma dziedziczenia tabel, więc ONLY nic nie zmienia
-        let name = self.object_name()?;
+        let (name, only) = self.only_table()?;
         if self.eat_kws(&["set", "schema"]) {
-            return Ok(Statement::AlterTable { name, if_exists, actions: vec![Alter::SetSchema(self.name()?)] });
+            return Ok(Statement::AlterTable { name, if_exists, only, actions: vec![Alter::SetSchema(self.name()?)] });
         }
         if self.eat_kw("rename") {
             let constraint = self.eat_kw("constraint");
@@ -4218,10 +4366,10 @@ impl<'a> Parser<'a> {
                 let new = self.name()?;
                 if constraint { Alter::RenameConstraint(old, new) } else { Alter::RenameColumn(old, new) }
             };
-            return Ok(Statement::AlterTable { name, if_exists, actions: vec![action] });
+            return Ok(Statement::AlterTable { name, if_exists, only, actions: vec![action] });
         }
         let actions = self.comma_list(|p| p.alter_action(&name))?;
-        Ok(Statement::AlterTable { name, if_exists, actions })
+        Ok(Statement::AlterTable { name, if_exists, only, actions })
     }
 
     fn unsigned(&mut self, what: &str) -> Result<()> {
@@ -4303,31 +4451,30 @@ impl<'a> Parser<'a> {
         if let Some(a) = self.quiet_action()? {
             return Ok(a);
         }
+        if self.eat_kws(&["attach", "partition"]) {
+            let name = self.object_name()?;
+            let (bounds, pos) = self.partition_bounds()?;
+            return Ok(Alter::Attach { name, bounds, pos });
+        }
+        if self.eat_kws(&["detach", "partition"]) {
+            let name = self.object_name()?;
+            // inni i tak widzą stan sprzed zmiany, więc te słowa niczego nie zmieniają
+            let _ = self.eat_kw("concurrently") || self.eat_kw("finalize");
+            return Ok(Alter::Detach(name));
+        }
         if self.eat_kws(&["validate", "constraint"]) {
             return Ok(Alter::Validate(self.name()?));
         }
         if self.eat_kw("add") {
             let column = self.eat_kw("column");
             let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
-            let mut element = CreateTable {
-                name: table.clone(),
-                if_not_exists: false,
-                temporary: false,
-                on_commit: None,
-                columns: vec![],
-                like: vec![],
-                primary_key: None,
-                unique: vec![],
-                exclude: vec![],
-                checks: vec![],
-                foreign: vec![],
-            };
+            let mut element = CreateTable::new(table.clone());
             let pos = self.pos();
             let not_valid = self.element(&mut element)?;
             if element.columns.is_empty() && (column || if_not_exists) {
                 return Err(sql_err_at("42601", "syntax error: expected a column definition", pos));
             }
-            return Ok(Alter::Add { if_not_exists, element, not_valid });
+            return Ok(Alter::Add { if_not_exists, element: Box::new(element), not_valid });
         }
         if self.eat_kw("drop") {
             let constraint = self.eat_kw("constraint");
@@ -4821,14 +4968,12 @@ impl<'a> Parser<'a> {
     fn merge(&mut self) -> Result<Merge> {
         self.advance();
         self.expect_kw("into")?;
-        self.eat_kw("only");
-        let name = self.object_name()?;
-        self.eat_op("*");
+        let (name, only) = self.only_table()?;
         let alias = match self.eat_kw("as") {
             true => Some(self.name()?.text),
             false => self.alias(&["using"])?,
         };
-        let table = TableRef { name, alias };
+        let table = TableRef { name, alias, only };
         self.expect_kw("using")?;
         let (source, _) = self.table_item()?;
         self.expect_kw("on")?;
@@ -4904,20 +5049,20 @@ impl<'a> Parser<'a> {
     fn truncate(&mut self) -> Result<Statement> {
         self.advance();
         self.eat_kw("table");
-        let names = self.comma_list(|p| {
-            p.eat_kw("only");
-            let name = p.object_name()?;
-            if p.is_op("*") {
-                p.advance();
-            }
-            Ok(name)
-        })?;
+        let mut only = Vec::new();
+        let list = self.comma_list(Self::only_table)?;
+        let names = list.into_iter().enumerate();
+        let names = names.map(|(i, (name, alone))| {
+            only.extend(alone.then_some(i));
+            name
+        });
+        let names = names.collect();
         let restart = self.eat_kws(&["restart", "identity"]);
         if !restart {
             self.eat_kws(&["continue", "identity"]);
         }
         let cascade = self.cascade();
-        Ok(Statement::Truncate { names, restart, cascade })
+        Ok(Statement::Truncate { names, only, restart, cascade })
     }
 
     fn where_clause(&mut self) -> Result<Option<Expr>> {
@@ -5116,10 +5261,8 @@ impl<'a> Parser<'a> {
     fn whole_table(&mut self) -> Result<Select> {
         let pos = self.pos();
         self.advance();
-        self.eat_kw("only");
-        let name = self.object_name()?;
-        self.eat_op("*");
-        let table = TableRef { name, alias: None };
+        let (name, only) = self.only_table()?;
+        let table = TableRef { name, alias: None, only };
         if !table.system() {
             self.tables.push(table.name.name.text.clone());
         }
@@ -5403,7 +5546,7 @@ impl<'a> Parser<'a> {
             self.advance();
             lateral = true;
         }
-        self.reject(&["lateral", "only"])?;
+        self.reject(&["lateral"])?;
         if self.is_kw("rows") && self.is_kw_at(1, "from") && matches!(self.peek_at(2), Tok::Op("(")) {
             self.i += 2;
             return self.function_item(None);

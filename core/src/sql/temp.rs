@@ -306,7 +306,7 @@ pub(super) fn finish(w: &mut WriteView, env: Env) -> Result<()> {
         }
         for t in tables.iter().filter(cleared) {
             // pustej tabeli nie ruszamy: transakcja, która jej nie dotknęła, nie ma czego zapisywać
-            if super::next_rows(w, t, &mut None)?.is_some() {
+            if !t.is_partitioned() && super::next_rows(w, t, &mut None)?.is_some() {
                 t.indexes.iter().try_for_each(|ix| catalog::clear_index_storage(&mut *w, ix))?;
                 BTree::new(&mut *w, t.tree()).clear()?;
             }

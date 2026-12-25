@@ -3,12 +3,8 @@ package io.github.ashkanpotasu.jadeite.flyway;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import org.flywaydb.core.api.FlywayException;
+import java.util.stream.Collectors;
 import org.flywaydb.core.internal.database.base.Schema;
 import org.flywaydb.core.internal.database.base.Table;
 import org.flywaydb.core.internal.jdbc.JdbcTemplate;
@@ -102,34 +98,9 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
         List<String> tables = jdbcTemplate.queryForStringList(
                 "SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_type = 'BASE TABLE'"
                         + " ORDER BY table_name", name);
-        Map<String, Set<String>> referencedBy = new HashMap<>();
-        for (var row : jdbcTemplate.queryForList("SELECT fk.table_name AS child, pk.table_name AS parent"
-                + " FROM information_schema.referential_constraints rc"
-                + " JOIN information_schema.key_column_usage fk ON fk.constraint_name = rc.constraint_name"
-                + "  AND fk.constraint_schema = rc.constraint_schema"
-                + " JOIN information_schema.key_column_usage pk ON pk.constraint_name = rc.unique_constraint_name"
-                + "  AND pk.constraint_schema = rc.unique_constraint_schema"
-                + " WHERE rc.constraint_schema = ? AND fk.table_schema = ? AND pk.table_schema = ?", name, name, name)) {
-            if (!row.get("child").equals(row.get("parent"))) {
-                referencedBy.computeIfAbsent(row.get("parent"), k -> new HashSet<>()).add(row.get("child"));
-            }
-        }
-        List<String> order = new ArrayList<>();
-        Set<String> done = new HashSet<>();
-        while (order.size() < tables.size()) {
-            int before = order.size();
-            for (String t : tables) {
-                if (!done.contains(t) && done.containsAll(referencedBy.getOrDefault(t, Set.of()))) {
-                    order.add(t);
-                    done.add(t);
-                }
-            }
-            if (order.size() == before) {
-                throw new FlywayException("Cannot clean schema \"" + name + "\": foreign keys form a cycle");
-            }
-        }
-        for (String t : order) {
-            jdbcTemplate.execute("DROP TABLE " + database.quote(name, t));
+        // jedną instrukcją: klucze obce między nimi i kolejność partycji nie mają wtedy znaczenia
+        if (!tables.isEmpty()) {
+            jdbcTemplate.execute(tables.stream().map(t -> database.quote(name, t)).collect(Collectors.joining(", ", "DROP TABLE ", "")));
         }
         for (String s : jdbcTemplate.queryForStringList(
                 "SELECT sequence_name FROM information_schema.sequences WHERE sequence_schema = ?", name)) {

@@ -454,6 +454,27 @@ fn random_query(rng: &mut Rng) -> String {
     }
 }
 
+/// Partycje tabeli `t` z losowymi granicami na kolumnach `keys` (każda z listą wartości), na końcu domyślna. Nachodzące granice odpadają.
+fn random_partitions(db: &Db, rng: &mut Rng, t: &str, strategy: &str, keys: &[&[&str]]) {
+    if strategy == "HASH" {
+        for i in 0..3 {
+            db.execute(&format!("CREATE TABLE {t}_{i} PARTITION OF {t} FOR VALUES WITH (MODULUS 3, REMAINDER {i})"), &[]).unwrap();
+        }
+        return;
+    }
+    for i in 0..5 {
+        let limits = |rng: &mut Rng, end: &str| keys.iter().map(|k| if rng.below(6) == 0 { end.to_string() } else { rng.pick(k).to_string() }).collect::<Vec<_>>().join(", ");
+        let bounds = match strategy {
+            "LIST" => format!("IN ({})", (0..1 + rng.below(3)).map(|_| rng.pick(keys[0])).collect::<Vec<_>>().join(", ")),
+            _ => format!("FROM ({}) TO ({})", limits(rng, "MINVALUE"), limits(rng, "MAXVALUE")),
+        };
+        if let Err(e) = db.execute(&format!("CREATE TABLE {t}_{i} PARTITION OF {t} FOR VALUES {bounds}"), &[]) {
+            assert!(["22", "42"].iter().any(|c| e.sqlstate().starts_with(c)), "{bounds}: {} {e}", e.sqlstate());
+        }
+    }
+    db.execute(&format!("CREATE TABLE {t}_rest PARTITION OF {t} DEFAULT"), &[]).unwrap();
+}
+
 #[test]
 fn random_queries_match_tables_without_indexes() {
     let (rounds, seed) = rounds(2, 6);
@@ -466,7 +487,19 @@ fn random_queries_match_tables_without_indexes() {
             db.execute(&sql, &[]).unwrap();
         }
         let cols: Vec<String> = COLS.iter().map(|c| format!("{} {}", c.name, c.ty)).collect();
-        db.execute(&format!("CREATE TABLE ti (id INT PRIMARY KEY, {})", cols.join(", ")), &[]).unwrap();
+        // co druga runda: tabela z indeksami jest też podzielona na partycje
+        let split = rng.below(2) == 0;
+        if split {
+            let strategy = rng.pick(&["LIST", "RANGE", "RANGE", "HASH"]);
+            let count = if strategy == "LIST" { 1 } else { 1 + rng.below(2) };
+            let keys: Vec<&Col> = (0..count).map(|_| &COLS[rng.below(COLS.len())]).collect();
+            let names: Vec<&str> = keys.iter().map(|c| c.name).collect();
+            db.execute(&format!("CREATE TABLE ti (id INT NOT NULL, {}) PARTITION BY {strategy} ({})", cols.join(", "), names.join(", ")), &[]).unwrap();
+            db.execute("CREATE INDEX ON ti (id)", &[]).unwrap();
+            random_partitions(&db, &mut rng, "ti", strategy, &keys.iter().map(|c| c.values).collect::<Vec<_>>());
+        } else {
+            db.execute(&format!("CREATE TABLE ti (id INT PRIMARY KEY, {})", cols.join(", ")), &[]).unwrap();
+        }
         // Przy ponad 64 kolumnach zapytanie czyta zawsze wszystkie, więc porównanie sprawdza też pomijanie niepotrzebnych.
         let filler: String = (0..65).map(|i| format!(", f{i} INT")).collect();
         db.execute(&format!("CREATE TABLE tn (id INT, {}{filler})", cols.join(", ")), &[]).unwrap();
@@ -484,7 +517,7 @@ fn random_queries_match_tables_without_indexes() {
                 parts.insert(id, "id");
             }
             let key: Vec<String> = parts.iter().map(|c| format!("{c}{}{}{}", if matches!(*c, "s" | "sc" | "sp" | "c") { rng.pick(&["", " COLLATE ci", " COLLATE \"C\"", " COLLATE \"pl-x-icu\""]) } else { "" }, rng.pick(&["", " DESC"]), rng.pick(&["", "", " NULLS FIRST", " NULLS LAST"]))).collect();
-            let unique = if parts.contains(&"id") { rng.pick(&["", "UNIQUE "]) } else { "" };
+            let unique = if !split && parts.contains(&"id") { rng.pick(&["", "UNIQUE "]) } else { "" };
             let sql = format!("CREATE {unique}INDEX ON ti ({}){}", key.join(", "), rng.pick(&["", "", " INCLUDE (s, n)"]));
             db.execute(&sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
@@ -499,7 +532,18 @@ fn random_queries_match_tables_without_indexes() {
             db.execute(&format!("CREATE VIEW {v} AS SELECT * FROM {t} WHERE a IS NOT NULL OR s > 'a'"), &[]).unwrap();
         }
         let coll = rng.pick(&["", " COLLATE ci", " COLLATE \"pl-x-icu\""]);
-        db.execute(&format!("CREATE TABLE pi (x INT, y TEXT{coll}, z INT, PRIMARY KEY (x, y))"), &[]).unwrap();
+        let (by, keys): (&str, &[&[&str]]) = match rng.below(5) {
+            0 => ("LIST (x)", &[&["1", "2", "0", "7"]]),
+            1 => ("RANGE (x, y)", &[&["-1", "2", "5"], &["'a'", "'b'", "'żółw'"]]),
+            2 => ("RANGE (y)", &[&["''", "'ab'", "'B'"]]),
+            3 => ("HASH (x, y)", &[]),
+            _ => ("", &[]),
+        };
+        let clause = if by.is_empty() { String::new() } else { format!(" PARTITION BY {by}") };
+        db.execute(&format!("CREATE TABLE pi (x INT, y TEXT{coll}, z INT, PRIMARY KEY (x, y)){clause}"), &[]).unwrap();
+        if !by.is_empty() {
+            random_partitions(&db, &mut rng, "pi", by.split(' ').next().unwrap(), keys);
+        }
         db.execute(&format!("CREATE TABLE pn (x INT, y TEXT{coll}, z INT)"), &[]).unwrap();
         if rng.below(2) == 0 {
             let key = rng.pick(&["z", "y DESC", "z, y DESC", "x DESC, z", "y, x", "y DESC, z, x DESC"]);

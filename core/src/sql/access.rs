@@ -7,9 +7,9 @@ use std::cmp::Ordering;
 use std::ops::Bound as Range;
 
 use super::arrayfn::ArrayFn;
-use super::ast::BinOp;
+use super::ast::{BinOp, Strategy};
 use super::catalog::{Index, KeyOpt, Part, Table};
-use super::codec::{VALUES, index_target, push_key_collated, push_part};
+use super::codec::{VALUES, decode_row, index_target, push_key_collated, push_part};
 use super::collation::Collation;
 use super::expr::{Bound, LikeExpr, Subqueries, cmp_with, eval};
 use super::gin::{self, Ops, Plan};
@@ -21,7 +21,9 @@ use super::settings;
 use super::zone;
 use super::jsonfn::JsonOp;
 use super::tsfn::TsFn;
+use super::partition::{Bounds, Key, Leaves, Level, Limit, Scheme, Step, joined_key};
 use super::plan::SortKey;
+use super::run::compare_keys;
 use super::types::{DataType, Value, cast};
 use crate::btree::{BTree, Near, Root, Scan, prefix_end};
 use crate::error::{Error, Result};
@@ -42,6 +44,144 @@ pub enum Access {
     Gin { index: usize, plan: Box<Plan> },
     /// Najbliżsi sąsiedzi `query` z indeksu HNSW, od najbliższego (wynik przybliżony, jak w pgvector).
     Hnsw { index: usize, query: Box<Value>, settings: settings::Hnsw },
+    /// Tabela partycjonowana: numer partycji ([`Leaves::list`]), sposób jej odczytu i czy od końca. Z niepustym `order` wiersze partycji
+    /// (każda jest już w tej kolejności) są łączone w jeden posortowany ciąg.
+    Parts { list: Vec<(usize, Access, bool)>, order: Vec<SortKey> },
+}
+
+impl Access {
+    /// Czy każdy wiersz kosztuje osobne szukanie przez indeks?
+    pub fn by_index(&self) -> bool {
+        match self {
+            Access::Index { .. } | Access::Gin { .. } | Access::Hnsw { .. } => true,
+            Access::Parts { list, .. } => list.iter().any(|p| p.1.by_index()),
+            _ => false,
+        }
+    }
+}
+
+/// Partycje z danymi, w których mogą być wiersze spełniające warunki.
+fn chosen_leaves(leaves: &Leaves, parts: &[&Bound], cx: Subqueries) -> Result<Vec<usize>> {
+    fn walk(level: &Level, parts: &[&Bound], cx: Subqueries, out: &mut Vec<usize>) -> Result<()> {
+        let kept = kept_children(&level.scheme, parts, cx)?;
+        for (step, _) in level.steps.iter().zip(kept).filter(|(_, kept)| *kept) {
+            match step {
+                Step::Leaf(i) => out.push(*i),
+                Step::Down(next) => walk(next, parts, cx, out)?,
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(leaves.top(), parts, cx, &mut out)?;
+    // OR: partycja zostaje, gdy pasuje do którejś części; błąd stałej zgłosi dopiero wiersz, który do niej dojdzie
+    for list in parts.iter().filter_map(|p| if let Bound::Or(list) = p { Some(list) } else { None }).filter(|l| l.len() <= MAX_ARMS) {
+        if out.len() <= 1 {
+            break;
+        }
+        let one = |arm: &Bound| {
+            let mut parts = Vec::new();
+            conjuncts(arm, &mut parts);
+            chosen_leaves(leaves, &parts, cx)
+        };
+        if let Ok(arms) = list.iter().map(one).collect::<Result<Vec<_>>>() {
+            out.retain(|i| arms.iter().any(|a| a.contains(i)));
+        }
+    }
+    Ok(out)
+}
+
+/// Dłuższe warunki OR i tak zwykle czytają większość partycji.
+const MAX_ARMS: usize = 32;
+
+/// Które partycje jednego poziomu trzeba przeczytać. Wynik może być za szeroki, nigdy za wąski.
+fn kept_children(s: &Scheme, parts: &[&Bound], cx: Subqueries) -> Result<Vec<bool>> {
+    /// Tyle kombinacji wartości sprawdzamy po kolei; przy większej liczbie i tak czytamy większość partycji.
+    const MAX_COMBINATIONS: usize = 256;
+    let none = || Ok(vec![false; s.children.len()]);
+    let mut kept = vec![true; s.children.len()];
+    let mut exact = vec![Vec::new()];
+    for (n, key) in s.keys.iter().enumerate() {
+        if let Part::Expr(e) = &key.part
+            && !e.valid_here()
+        {
+            exact.clear();
+            continue;
+        }
+        let Some(limits) = Limits::of(parts, &|e| is_part(&key.part, e), key.ty, &key.coll, cx)? else { return none() };
+        let equal = match &limits.equal {
+            Some(v) => Some(vec![v.clone()]),
+            None => listed(parts, key, cx)?,
+        };
+        if n == 0 && s.strategy != Strategy::Hash {
+            for (k, c) in kept.iter_mut().zip(&s.children) {
+                *k = limits.may_meet(&c.bounds, key, s.keys.len() == 1);
+            }
+        }
+        match equal {
+            Some(values) if exact.len() * values.len() <= MAX_COMBINATIONS => {
+                exact = exact.iter().flat_map(|e| values.iter().map(|v| [&e[..], std::slice::from_ref(v)].concat())).collect();
+            }
+            _ => exact.clear(),
+        }
+    }
+    // cały klucz podziału jest znany, więc wiadomo dokładnie, gdzie leży każda kombinacja; pusta lista zostaje przy `exact.clear()`
+    if exact.first().is_some_and(|e| e.len() == s.keys.len()) {
+        kept = vec![false; s.children.len()];
+        for i in exact.iter().filter_map(|e| s.find(e)) {
+            kept[i] = true;
+        }
+    }
+    for p in parts {
+        let Bound::Or(list) = p else { continue };
+        let mut any = vec![false; s.children.len()];
+        for e in list {
+            let mut own = Vec::new();
+            conjuncts(e, &mut own);
+            any.iter_mut().zip(kept_children(s, &own, cx)?).for_each(|(a, k)| *a |= k);
+        }
+        kept.iter_mut().zip(any).for_each(|(k, a)| *k &= a);
+    }
+    Ok(kept)
+}
+
+/// Wartości z `klucz IN (stałe)`, bez NULL-i.
+fn listed(parts: &[&Bound], key: &Key, cx: Subqueries) -> Result<Option<Vec<Value>>> {
+    for p in parts {
+        let Bound::In(i) = p else { continue };
+        if i.not || !is_part(&key.part, &i.expr) || !fits(BinOp::Eq, &i.collation, &key.coll) {
+            continue;
+        }
+        if let Some(mut values) = i.list.iter().map(|e| key_value(e, key.ty, cx)).collect::<Result<Option<Vec<_>>>>()? {
+            values.retain(|v| !v.is_null());
+            if !values.is_empty() {
+                return Ok(Some(values));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Odczyt tabeli partycjonowanej: każda partycja, która może mieć pasujące wiersze, ma własny sposób dostępu.
+fn choose_parts(leaves: &Leaves, filter: Option<&Bound>, wanted: Wanted, cx: Subqueries, memo: &Estimates, source: &mut impl PageRead) -> Result<Choice> {
+    let mut parts = Vec::new();
+    filter.iter().for_each(|f| conjuncts(f, &mut parts));
+    let chosen = chosen_leaves(leaves, &parts, cx)?;
+    let mut choose = |wanted: Wanted| {
+        let one = |&i: &usize| choose_plain(leaves.leaf(i)?, filter, wanted, cx, memo, source).map(|c| (i, c));
+        chosen.iter().map(one).collect::<Result<Vec<_>>>()
+    };
+    // wyrażenie z funkcją użytkownika wymaga bazy, a tej przy łączeniu wierszy nie ma
+    let simple = !wanted.order.iter().any(|k| k.expr.has_subquery());
+    let wanted = if simple { wanted } else { Wanted { order: &[], ..wanted } };
+    let mut list = choose(wanted)?;
+    let sorted = !wanted.order.is_empty() && list.iter().all(|(_, c)| c.sorted);
+    if !sorted && list.iter().any(|(_, c)| c.sorted) {
+        list = choose(Wanted { order: &[], rows: None, ..wanted })?;
+    }
+    let order = if sorted && list.len() > 1 { wanted.order.to_vec() } else { Vec::new() };
+    let list = list.into_iter().map(|(i, c)| (i, c.access, c.reverse)).collect();
+    Ok(Choice { access: Access::Parts { list, order }, fixed: 0, reverse: false, sorted })
 }
 
 /// Rozbija warunek na części połączone AND.
@@ -96,6 +236,38 @@ struct Limits {
 }
 
 impl Limits {
+    /// Czy wartość pierwszej części klucza podziału, która spełnia warunek, może leżeć w partycji o tych granicach? `single` = klucz ma jedną część.
+    fn may_meet(&self, bounds: &Bounds, key: &Key, single: bool) -> bool {
+        let cmp = |a: &Value, b: &Value| key.coll.compare_value(a, b);
+        let equal = self.equal.as_ref().map(|v| (true, v));
+        let lower = equal.or(self.lower.as_ref().map(|(i, v)| (*i, v)));
+        let upper = equal.or(self.upper.as_ref().map(|(i, v)| (*i, v)));
+        if lower.is_none() && upper.is_none() {
+            return true;
+        }
+        match bounds {
+            Bounds::List(values) => values.iter().filter(|v| !v.is_null()).any(|v| {
+                lower.is_none_or(|(i, l)| cmp(v, l) == Ordering::Greater || i && cmp(v, l) == Ordering::Equal)
+                    && upper.is_none_or(|(i, u)| cmp(v, u) == Ordering::Less || i && cmp(v, u) == Ordering::Equal)
+            }),
+            Bounds::Range(from, to) => {
+                let starts = match (upper, from.first()) {
+                    (Some((i, u)), Some(Limit::Value(f))) => cmp(f, u) == Ordering::Less || i && cmp(f, u) == Ordering::Equal,
+                    (_, Some(Limit::Max)) => false,
+                    _ => true,
+                };
+                let ends = match (lower, to.first()) {
+                    // przy kilku częściach wartość równa górnej granicy może jeszcze należeć do partycji
+                    (Some((i, l)), Some(Limit::Value(t))) => cmp(l, t) == Ordering::Less || i && !single && cmp(l, t) == Ordering::Equal,
+                    (_, Some(Limit::Min)) => false,
+                    _ => true,
+                };
+                starts && ends
+            }
+            Bounds::Default | Bounds::Hash { .. } => true,
+        }
+    }
+
     /// Granice dla wyrażenia rozpoznawanego przez `is_col` (kolumna albo wyrażenie indeksu).
     /// `None` = warunek nigdy nie jest prawdą (porównanie z NULL). `coll` = sortowanie, w którym leżą klucze.
     fn of(parts: &[&Bound], is_col: &dyn Fn(&Bound) -> bool, ty: DataType, coll: &Collation, cx: Subqueries) -> Result<Option<Limits>> {
@@ -769,17 +941,30 @@ impl Choice {
 pub fn equality_access(table: &Table, filter: &Bound, cx: Subqueries) -> Result<Option<Access>> {
     let mut parts = Vec::new();
     conjuncts(filter, &mut parts);
-    let primary = choose_primary(table, &parts, cx)?;
+    equality_of(table, &parts, cx)
+}
+
+fn equality_of(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Option<Access>> {
+    if table.scheme.is_some() {
+        let leaves = table.loaded_leaves()?;
+        let one = |i| Ok(equality_of(leaves.leaf(i)?, parts, cx)?.map(|a| (i, a, false)));
+        let list = chosen_leaves(leaves, parts, cx)?.into_iter().map(one).collect::<Result<Option<Vec<_>>>>()?;
+        return Ok(list.map(|list| Access::Parts { list, order: Vec::new() }));
+    }
+    let primary = choose_primary(table, parts, cx)?;
     if !primary.is_scan() {
         return Ok(Some(primary.access));
     }
-    let best = candidates(table, &parts, false, cx)?.into_iter().rev().max_by_key(|c| c.fixed * 2 + usize::from(c.exact()));
+    let best = candidates(table, parts, false, cx)?.into_iter().rev().max_by_key(|c| c.fixed * 2 + usize::from(c.exact()));
     Ok(best.map(|c| c.access))
 }
 
 /// Którędy szukać wierszy po równości: klucz główny (`Some(None)`) albo indeks o podanym numerze. `parts` to warunki
 /// dla jednej, przykładowej wartości; wygrywa droga z najmniejszą liczbą wierszy. `None` = zostaje cała tabela.
 pub fn best_lookup(table: &Table, parts: &[&Bound], cx: Subqueries, memo: &Estimates, source: &mut impl PageRead) -> Result<Option<Option<usize>>> {
+    if table.scheme.is_some() {
+        return Ok(equality_of(table, parts, cx)?.map(|_| None));
+    }
     let mut best = None;
     for via in std::iter::once(None).chain((0..table.indexes.len()).map(Some)) {
         let Some(access) = lookup(table, parts, via, cx)? else { continue };
@@ -793,6 +978,9 @@ pub fn best_lookup(table: &Table, parts: &[&Bound], cx: Subqueries, memo: &Estim
 
 /// Dostęp przez równość wskazaną drogą (patrz [`best_lookup`]).
 pub fn lookup(table: &Table, parts: &[&Bound], via: Option<usize>, cx: Subqueries) -> Result<Option<Access>> {
+    if table.scheme.is_some() {
+        return equality_of(table, parts, cx); // każda partycja wybiera swoją drogę
+    }
     Ok(match via {
         None => Some(choose_primary(table, parts, cx)?).filter(|c| !c.is_scan()).map(|c| c.access),
         Some(i) => candidates_of(table, &table.indexes[i..=i], i, parts, false, cx)?.pop().map(|c| c.access),
@@ -809,6 +997,13 @@ pub const SORT_COST: f64 = 3.0;
 /// Najtańszy dostęp dla warunku. Liczby wierszy są szacowane na żywo z drzew ([`estimate`]),
 /// więc zawsze odpowiadają bieżącym danym i wartościom parametrów.
 pub fn choose_access(table: &Table, filter: Option<&Bound>, wanted: Wanted, cx: Subqueries, memo: &Estimates, source: &mut impl PageRead) -> Result<Choice> {
+    if table.scheme.is_some() {
+        return choose_parts(table.loaded_leaves()?, filter, wanted, cx, memo, source);
+    }
+    choose_plain(table, filter, wanted, cx, memo, source)
+}
+
+fn choose_plain(table: &Table, filter: Option<&Bound>, wanted: Wanted, cx: Subqueries, memo: &Estimates, source: &mut impl PageRead) -> Result<Choice> {
     let mut parts = Vec::new();
     if let Some(f) = filter {
         conjuncts(f, &mut parts);
@@ -929,7 +1124,7 @@ fn direction(t: &Table, c: &Choice, order: &[SortKey]) -> Option<bool> {
             (&ix.parts[..], &ix.options[..], ranges.len() <= 1)
         }
         Access::Points(keys) => (&[][..], &[][..], keys.len() <= 1),
-        Access::Gin { .. } | Access::Hnsw { .. } => (&[][..], &[][..], false),
+        Access::Gin { .. } | Access::Hnsw { .. } | Access::Parts { .. } => (&[][..], &[][..], false),
         Access::Range(..) => (&[][..], &[][..], true),
     };
     let primary: Vec<Part> = t.primary_key.iter().map(|&c| Part::Column(c)).collect();
@@ -1003,7 +1198,20 @@ pub fn estimate(table: &Table, access: &Access, memo: &Estimates, source: &mut i
             Range::Unbounded => None,
         }
     }
+    if let (Some(_), Access::Range(..)) = (&table.scheme, access) {
+        // cała tabela partycjonowana
+        let leaves = table.loaded_leaves()?;
+        return leaves.list.iter().map(|t| memo.get(t.tree(), &[], None, source)).sum();
+    }
     match access {
+        Access::Parts { list, .. } => {
+            let leaves = table.loaded_leaves()?;
+            let mut rows = 0.0;
+            for (i, a, _) in list {
+                rows += estimate(leaves.leaf(*i)?, a, memo, source)?;
+            }
+            Ok(rows)
+        }
         Access::Points(keys) => Ok(keys.len() as f64),
         Access::Range(start, to) => {
             let start = match start {
@@ -1136,6 +1344,70 @@ pub enum Cursor {
     Gin { index: usize, plan: Option<Box<Plan>>, keys: std::vec::IntoIter<Vec<u8>>, reverse: bool },
     /// Skan indeksu HNSW – zaczyna się przy pierwszym odczycie (`query` znika).
     Hnsw { index: usize, query: Option<(Box<Value>, settings::Hnsw)>, search: Option<Box<hnsw::Search>> },
+    /// Partycje jedna po drugiej; `current` = czytana teraz.
+    Parts { list: std::vec::IntoIter<(usize, Access, bool)>, current: Option<(usize, Box<Cursor>)> },
+    /// Partycje, z których każda jest posortowana, łączone w jeden ciąg.
+    Merge(Box<Merge>),
+}
+
+/// Wiersz z tabeli, którą czyta kursor: jej opis (przy partycjach – opis partycji) i numer partycji.
+#[derive(Clone, Copy)]
+pub struct Place<'t> {
+    pub table: &'t Table,
+    pub leaf: Option<usize>,
+}
+
+impl Place<'_> {
+    /// Klucz wiersza dla wołającego, który widzi całą tabelę ([`joined_key`]).
+    pub fn key(&self, key: &[u8]) -> Vec<u8> {
+        match self.leaf {
+            None => key.to_vec(),
+            Some(i) => joined_key(i as u32, key),
+        }
+    }
+}
+
+/// Wiersz z partycji: numer liścia, klucz i zapisana wartość.
+type Found = (usize, Vec<u8>, Vec<u8>);
+
+pub struct Merge {
+    order: Vec<SortKey>,
+    /// Jeszcze nieotwarte.
+    waiting: Vec<(usize, Access, bool)>,
+    /// Następny wiersz każdej partycji, od ostatniego w kolejności.
+    heads: Vec<Head>,
+}
+
+struct Head {
+    leaf: usize,
+    cursor: Cursor,
+    key: Vec<u8>,
+    value: Vec<u8>,
+    sort: Vec<Value>,
+}
+
+impl Merge {
+    /// Czyta następny wiersz partycji i wstawia ją na jego miejsce.
+    fn advance(&mut self, leaves: &Leaves, leaf: usize, mut cursor: Cursor, source: &mut impl PageRead) -> Result<()> {
+        let table = leaves.leaf(leaf)?;
+        let Some((key, value)) = cursor.next_plain(table, source, |k, v| Ok((k.to_vec(), v.to_vec())))? else { return Ok(()) };
+        let row = decode_row(table, &key, &value)?;
+        let sort = self.order.iter().map(|k| Ok(eval(&k.expr, &row, None)?.into_owned())).collect::<Result<Vec<_>>>()?;
+        let later = |h: &Head| compare_keys(&self.order, &h.sort, &sort).then(h.leaf.cmp(&leaf)) == Ordering::Greater;
+        let at = self.heads.partition_point(later);
+        self.heads.insert(at, Head { leaf, cursor, key, value, sort });
+        Ok(())
+    }
+
+    fn next(&mut self, leaves: &Leaves, source: &mut impl PageRead) -> Result<Option<Found>> {
+        for (i, access, reverse) in std::mem::take(&mut self.waiting) {
+            let cursor = Cursor::new(leaves.leaf(i)?, access, reverse);
+            self.advance(leaves, i, cursor, source)?;
+        }
+        let Some(Head { leaf, cursor, key, value, .. }) = self.heads.pop() else { return Ok(None) };
+        self.advance(leaves, leaf, cursor, source)?;
+        Ok(Some((leaf, key, value)))
+    }
 }
 
 fn scan(root: Root, start: Range<Vec<u8>>, end: Range<Vec<u8>>, reverse: bool) -> Box<Scan> {
@@ -1160,6 +1432,8 @@ impl Cursor {
                 Cursor::Index { index, exact, ranges: ranges.into_iter(), scan: None, reverse, near: Near::default() }
             }
             Access::Gin { index, plan } => Cursor::Gin { index, plan: Some(plan), keys: Vec::new().into_iter(), reverse },
+            Access::Parts { list, order } if order.is_empty() => Cursor::Parts { list: list.into_iter(), current: None },
+            Access::Parts { list, order } => Cursor::Merge(Box::new(Merge { order, waiting: list, heads: Vec::new() })),
             Access::Hnsw { index, query, settings } => Cursor::Hnsw { index, query: Some((query, settings)), search: None },
         }
     }
@@ -1169,15 +1443,50 @@ impl Cursor {
         matches!(self, Cursor::Points(_) | Cursor::Index { exact: true, .. })
     }
 
-    /// Czyta kolejny wpis tabeli i przekazuje `(klucz, wartość)` do `f`. Gdy wartość mieści się
+    /// Czyta kolejny wpis tabeli i przekazuje `(miejsce, klucz, wartość)` do `f`. Gdy wartość mieści się
     /// na stronie liścia (bez kompresji i łańcucha przepełnienia), `f` dostaje wycinki bez alokacji.
+    #[inline]
     pub fn next_with<R>(
+        &mut self,
+        table: &Table,
+        source: &mut impl PageRead,
+        f: impl Fn(Place, &[u8], &[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        if table.scheme.is_none() {
+            return self.next_plain(table, source, |k, v| f(Place { table, leaf: None }, k, v));
+        }
+        self.next_part(table, source, f)
+    }
+
+    fn next_part<R>(&mut self, table: &Table, source: &mut impl PageRead, f: impl Fn(Place, &[u8], &[u8]) -> Result<R>) -> Result<Option<R>> {
+        let leaves = table.loaded_leaves()?;
+        match self {
+            Cursor::Parts { list, current } => loop {
+                if let Some((i, cursor)) = current {
+                    let place = Place { table: leaves.leaf(*i)?, leaf: Some(*i) };
+                    if let Some(r) = cursor.next_plain(place.table, source, |k, v| f(place, k, v))? {
+                        return Ok(Some(r));
+                    }
+                }
+                let Some((i, access, reverse)) = list.next() else { return Ok(None) };
+                *current = Some((i, Box::new(Cursor::new(leaves.leaf(i)?, access, reverse))));
+            },
+            Cursor::Merge(m) => match m.next(leaves, source)? {
+                Some((i, k, v)) => f(Place { table: leaves.leaf(i)?, leaf: Some(i) }, &k, &v).map(Some),
+                None => Ok(None),
+            },
+            _ => Err(Error::Corruption(format!("table \"{}\" is read without its partitions", table.name))),
+        }
+    }
+
+    fn next_plain<R>(
         &mut self,
         table: &Table,
         source: &mut impl PageRead,
         f: impl FnOnce(&[u8], &[u8]) -> Result<R>,
     ) -> Result<Option<R>> {
         match self {
+            Cursor::Parts { .. } | Cursor::Merge(_) => Err(Error::Corruption(format!("table \"{}\" has no partitions", table.name))),
             Cursor::Points(keys) => {
                 let mut f = Some(f);
                 for k in keys.by_ref() {

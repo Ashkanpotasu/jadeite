@@ -619,7 +619,11 @@ impl<'a> Context<'a> {
         } else if let Some((table, kind)) = if t.qualified() { None } else { self.cte(&t.name.name)? } {
             (None, table, kind)
         } else {
-            let (rel_schema, rel_name, table, kind) = match self.session.table(&t.name) {
+            let found = match self.session.table(&t.name) {
+                Ok(table) if t.only && table.is_partitioned() => Ok(Arc::new(table.alone())),
+                found => found,
+            };
+            let (rel_schema, rel_name, table, kind) = match found {
                 // jak w PostgreSQL: widok bez danych można wymienić w innym widoku, ale nie czytać
                 Ok(table) if table.materialized == Some(false) && self.session.recorder().is_none() => {
                     let msg = format!("materialized view \"{}\" has not been populated", table.name);

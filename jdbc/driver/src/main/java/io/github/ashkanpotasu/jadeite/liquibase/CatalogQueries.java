@@ -4,6 +4,7 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
 
@@ -25,6 +26,23 @@ final class CatalogQueries {
             }
             Object result = call(connection, method, args);
             return method.getName().equals("createStatement") ? translate((Statement) result) : result;
+        });
+    }
+
+    /** Liquibase 5 pyta o tabele partycjonowane tylko prawdziwy PostgreSQL, a u nas o samo {@code TABLE}; dokładamy je do odpowiedzi. */
+    static Connection withPartitioned(Connection connection) {
+        return proxy(Connection.class, (proxy, method, args) -> {
+            Object result = call(connection, method, args);
+            return method.getName().equals("getMetaData") ? withPartitioned((DatabaseMetaData) result) : result;
+        });
+    }
+
+    private static DatabaseMetaData withPartitioned(DatabaseMetaData data) {
+        return proxy(DatabaseMetaData.class, (proxy, method, args) -> {
+            if (method.getName().equals("getTables") && args[3] instanceof String[] types && types.length == 1 && types[0].equals("TABLE")) {
+                args[3] = new String[] {"TABLE", "PARTITIONED TABLE"};
+            }
+            return call(data, method, args);
         });
     }
 

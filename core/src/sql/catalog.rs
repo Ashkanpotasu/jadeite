@@ -54,19 +54,20 @@ use crate::sync::{Arc, Mutex, RwLock};
 
 use super::aggregate::{Definition, Step};
 use super::routine::{self, Function, Header, Param};
-use super::ast::{ArgMode, Language, ObjectName, OnCommit, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions, ViewOptions};
+use super::ast::{ArgMode, Language, ObjectName, OnCommit, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, Strategy, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions, ViewOptions};
 use super::privileges::{self, AccessMap, Kind, Object};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
 use super::composite::{self, Attribute, CompositeDef};
 use super::domain::{self, DomainCheck, DomainDef, DomainMap, MAX_DOMAIN_DEPTH};
 use super::enum_type::{EnumDef, EnumLabel, EnumMap};
 use super::exec::ColumnInfo;
-use super::codec::{Reader, key_is_lossless, put_varint};
+use super::codec::{Reader, key_is_lossless, put_value, put_varint};
 use super::expr::{Binder, Bound as BoundExpr, Lookup, ScopeTable, TableRow, Subqueries, eval_bool};
 use super::gin::Ops;
 use super::gist;
 use super::hnsw;
 use super::parser::parse_expr;
+use super::partition::{Above, Bounds, Child, Key, Leaves, Level, Limit, MAX_LEVELS, Scheme, Step as Below, matching_index};
 use super::record::Shape;
 use super::roles::Roles;
 use super::interval::IntervalFields;
@@ -218,7 +219,8 @@ const SECURITY_INVOKER: u8 = 8;
 /// Wersja 12 (też format 27) ma za nimi ograniczenia CHECK i klucze obce, których stare wiersze nie są sprawdzone (`NOT VALID`).
 /// Wersja 13 (format 28) ma za nimi indeksy zakresów i operatory ograniczeń `EXCLUDE`.
 /// Wersja 14 (format 29) ma na końcu bajt flag: [`ROW_SECURITY`], [`FORCE_ROW_SECURITY`].
-const TABLE_VERSION: u8 = 14;
+/// Wersja 15 (też format 29) ma za nim partycje ([`put_partitions`]).
+const TABLE_VERSION: u8 = 15;
 const ROW_SECURITY: u8 = 1;
 const FORCE_ROW_SECURITY: u8 = 2;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
@@ -376,6 +378,8 @@ pub struct Index {
     pub comment: Comment,
     /// Komentarz ograniczenia UNIQUE, które ma ten indeks.
     pub constraint_comment: Comment,
+    /// Indeks partycji: nazwa indeksu tabeli nadrzędnej, którego jest częścią (w jej schemacie).
+    pub parent: Option<String>,
 }
 
 impl Index {
@@ -458,6 +462,7 @@ impl Index {
             calls: false,
             comment: None,
             constraint_comment: None,
+            parent: None,
         };
         ix.refresh();
         ix
@@ -745,7 +750,7 @@ pub fn bind_index_expr(
 }
 
 /// Typ użytkownika (`ENUM`, domena) albo tablica takich?
-fn is_user_type(ty: DataType) -> bool {
+pub fn is_user_type(ty: DataType) -> bool {
     let user = |t| matches!(t, DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_));
     user(ty) || ty.element().is_some_and(user)
 }
@@ -809,6 +814,17 @@ pub fn bind_generated(t: &Table, c: usize, stored: bool, lookup: Option<&dyn Loo
     Ok(bound)
 }
 
+/// Skąd partycja ma warunek CHECK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Origin {
+    #[default]
+    Own,
+    /// Z tabeli nadrzędnej.
+    Parent,
+    /// Miała taki sam własny, zanim została dołączona: zostanie, gdy tabela nadrzędna swój straci.
+    Both,
+}
+
 #[derive(Debug, Clone)]
 pub struct Check {
     pub name: String,
@@ -817,6 +833,7 @@ pub struct Check {
     /// Dodane z `NOT VALID`: wiersze sprzed ograniczenia mogą go nie spełniać.
     pub not_valid: bool,
     pub comment: Comment,
+    pub origin: Origin,
 }
 
 #[derive(Debug, Clone)]
@@ -833,6 +850,8 @@ pub struct ForeignKey {
     /// Jak w [`Check`].
     pub not_valid: bool,
     pub comment: Comment,
+    /// Kopia klucza tabeli nadrzędnej (w partycji).
+    pub inherited: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -857,6 +876,8 @@ pub struct Trigger {
     /// Wyłączony przez `ALTER TABLE ... DISABLE TRIGGER`.
     pub disabled: bool,
     pub comment: Comment,
+    /// Kopia wyzwalacza tabeli nadrzędnej (w partycji).
+    pub inherited: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -896,12 +917,23 @@ pub struct Table {
     pub row_security: bool,
     /// `FORCE ROW LEVEL SECURITY`: polityki dotyczą też właściciela.
     pub force_security: bool,
+    /// Tabela partycjonowana ([`super::partition`]): podział. Nie ma wtedy własnych stron (`root` = 0, także w indeksach).
+    pub scheme: Option<Arc<Scheme>>,
+    /// Jej partycje z danymi. Są tylko w opisie z [`load`], nie z [`load_all`]: bez nich odczyt i zapis kończą się błędem.
+    pub leaves: Option<Arc<Leaves>>,
+    /// Partycja: schemat i nazwa tabeli nadrzędnej.
+    pub parent: Option<Box<(String, String)>>,
+    /// Partycja: tabele nad nią, od najbliższej (też tylko z [`load`]).
+    pub above: Arc<[Above]>,
+    /// Partycja: nazwa klucza głównego tabeli nadrzędnej, którego częścią jest jej klucz.
+    pub pk_parent: Option<String>,
 }
 
 impl Table {
     /// Wiąże wyrażenia indeksów z (być może zmienionymi) kolumnami tabeli.
     pub fn bind_indexes(&mut self, lookup: Option<&dyn Lookup>) -> Result<()> {
         self.bind_virtuals(lookup)?;
+        self.bind_scheme(lookup)?;
         let mut bound = Vec::new();
         for ix in &self.indexes {
             for p in &ix.parts {
@@ -986,6 +1018,37 @@ impl Table {
         Ok(())
     }
 
+    /// Wiąże klucz podziału na partycje i układa je według granic.
+    fn bind_scheme(&mut self, lookup: Option<&dyn Lookup>) -> Result<()> {
+        let Some(scheme) = &self.scheme else { return Ok(()) };
+        let mut s = Scheme::clone(scheme);
+        for k in &mut s.keys {
+            let derivation = match &mut k.part {
+                Part::Column(c) => self.columns[*c].derivation(),
+                Part::Expr(e) => {
+                    (e.bound, e.ty, e.derivation, e.zone) = bind_index_expr(self, &e.expr, false, true, lookup)?;
+                    e.derivation.clone()
+                }
+            };
+            k.coll = match (&k.collation, lookup) {
+                (None, _) => derivation.resolve("partition expression")?,
+                (Some((schema, name)), Some(l)) => {
+                    let part = |text: &String| Name { text: text.clone(), pos: 0 };
+                    l.collation(&ObjectName::qualified(part(schema), part(name)))?.collation
+                }
+                (Some((_, name)), None) => {
+                    collation::builtin(name)?.ok_or_else(|| Error::Corruption(format!("unknown collation \"{name}\" in catalog")))?.collation
+                }
+            };
+        }
+        s.arrange();
+        if !s.is_sound() {
+            return Err(Error::Corruption(format!("malformed partitions of table \"{}\"", self.name)));
+        }
+        self.scheme = Some(Arc::new(s));
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: u32,
@@ -1014,16 +1077,41 @@ impl Table {
     ) -> Table {
         checks.sort_by(|a, b| a.name.cmp(&b.name));
         let (stored, foreign, triggers) = (vec![], vec![], vec![]);
-        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows, comment: None, pk_comments: [None, None], virtuals: Arc::default(), computes: false, denied: None, row_security: false, force_security: false };
+        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows, comment: None, pk_comments: [None, None], virtuals: Arc::default(), computes: false, denied: None, row_security: false, force_security: false, scheme: None, leaves: None, parent: None, above: Arc::default(), pk_parent: None };
         t.layout();
         t
     }
 
     /// Usuwa klucz główny z opisu (razem z jego komentarzami).
     pub fn clear_primary_key(&mut self) {
+        self.pk_parent = None;
         self.primary_key.clear();
         self.pk_name.clear();
         self.pk_comments = [None, None];
+    }
+
+    pub fn is_partitioned(&self) -> bool {
+        self.scheme.is_some()
+    }
+
+    /// Partycje z danymi; opis bez nich ([`load_all`]) nie nadaje się do odczytu ani zapisu wierszy.
+    pub fn loaded_leaves(&self) -> Result<&Leaves> {
+        self.leaves.as_deref().ok_or_else(|| Error::Corruption(format!("partitions of table \"{}\" are not loaded", self.name)))
+    }
+
+    /// Opis dla `ONLY`: tabela partycjonowana bez partycji nie ma żadnego wiersza.
+    pub fn alone(&self) -> Table {
+        let empty = |s: &Arc<Scheme>| Arc::new(Leaves::none(&self.name, s));
+        Table { leaves: self.scheme.as_ref().map(empty), ..self.clone() }
+    }
+
+    /// Czy indeks (albo klucz główny) obejmuje wszystkie wiersze? Po `ALTER TABLE ONLY ... ADD CONSTRAINT` i `CREATE INDEX ... ON ONLY`
+    /// tabela partycjonowana ma sam opis, dopóki każda partycja nie dostanie swojego odpowiednika.
+    pub fn is_complete(&self, index: &str) -> bool {
+        match &self.leaves {
+            Some(l) => l.list.iter().all(|leaf| matching_index(self, leaf, index).is_some()),
+            None => !self.is_partitioned(),
+        }
     }
 
     /// Czy to ta sama tabela (`(schemat, nazwa)`).
@@ -1087,7 +1175,11 @@ impl Table {
     /// Opis dla tabeli, której wiersza może nie być (strona uzupełniana NULL-ami w złączeniu, `old` w RETURNING). Kolumny wirtualne liczy
     /// wtedy odczyt wiersza, a nie wyrażenie nad złączeniem: inaczej `coalesce(a, 0)` dałoby 0 zamiast NULL dla wiersza, którego nie ma.
     pub fn computing(&self) -> Table {
-        Table { computes: true, ..self.clone() }
+        let leaves = match &self.leaves {
+            Some(l) if self.has_virtual() => Some(Arc::new(l.computing())),
+            l => l.clone(),
+        };
+        Table { computes: true, leaves, ..self.clone() }
     }
 
     /// Czy rola, która wiąże instrukcję, może czytać kolumnę `i`?
@@ -1639,7 +1731,168 @@ fn encode_table(t: &Table) -> Vec<u8> {
         out.extend(ix.exclude.iter().map(|o| o.code()));
     }
     out.push(if t.row_security { ROW_SECURITY } else { 0 } | if t.force_security { FORCE_ROW_SECURITY } else { 0 });
+    put_partitions(&mut out, t);
     out
+}
+
+const PARTITIONED: u8 = 1;
+const PARTITION: u8 = 2;
+const STRATEGIES: [Strategy; 3] = [Strategy::Range, Strategy::List, Strategy::Hash];
+
+/// `[flagi u8: 1 = partycjonowana, 2 = partycja]`, a za nimi:
+/// - partycjonowana: `[rodzaj u8: 1 RANGE, 2 LIST, 3 HASH][liczba części]`, na część `[numer kolumny + 1] | [0][tekst]`, `[typ]`,
+///   `[0] | [1][schemat][nazwa]` sortowania; `[liczba partycji]`, na każdą `[schemat][nazwa][granice]`: `0` DEFAULT, `1` LIST `[liczba]` × (`0` NULL |
+///   `1` + wartość jak w kolumnie), `2` RANGE: dolna i górna, każda część `0` MINVALUE | `1` + wartość | `2` MAXVALUE, `3` HASH `[moduł u32][reszta u32]`;
+/// - partycja: `[schemat][nazwa]` tabeli nadrzędnej, `[nazwa jej klucza głównego albo pusty tekst]`, `[liczba]` × `[rodzaj u8 jak w komentarzach][numer]`
+///   tego, co pochodzi z niej; przy indeksie jeszcze `[nazwa jej indeksu]`, a przy CHECK `[1 = warunek jest też własny]`.
+fn put_partitions(out: &mut Vec<u8>, t: &Table) {
+    out.push(if t.scheme.is_some() { PARTITIONED } else { 0 } | if t.parent.is_some() { PARTITION } else { 0 });
+    if let Some(s) = &t.scheme {
+        out.push(STRATEGIES.iter().position(|x| *x == s.strategy).unwrap_or(0) as u8 + 1);
+        put_varint(out, s.keys.len() as u64);
+        for k in &s.keys {
+            match &k.part {
+                Part::Column(c) => put_varint(out, *c as u64 + 1),
+                Part::Expr(e) => {
+                    out.push(0);
+                    put_str(out, &e.text);
+                }
+            }
+            put_type(out, k.ty);
+            out.push(u8::from(k.collation.is_some()));
+            if let Some((schema, name)) = &k.collation {
+                put_str(out, schema);
+                put_str(out, name);
+            }
+        }
+        put_varint(out, s.children.len() as u64);
+        for c in &s.children {
+            put_str(out, &c.schema);
+            put_str(out, &c.name);
+            put_bounds(out, &c.bounds);
+        }
+    }
+    let Some(parent) = &t.parent else { return };
+    put_str(out, &parent.0);
+    put_str(out, &parent.1);
+    put_str(out, t.pk_parent.as_deref().unwrap_or_default());
+    let indexes = t.indexes.iter().enumerate().filter(|(_, ix)| ix.parent.is_some()).map(|(i, _)| (ON_INDEX, i));
+    let checks = t.checks.iter().enumerate().filter(|(_, c)| c.origin != Origin::Own).map(|(i, _)| (ON_CHECK, i));
+    let foreign = t.foreign.iter().enumerate().filter(|(_, f)| f.inherited).map(|(i, _)| (ON_FOREIGN, i));
+    let triggers = t.triggers.iter().enumerate().filter(|(_, tr)| tr.inherited).map(|(i, _)| (ON_TRIGGER, i));
+    let marks: Vec<_> = indexes.chain(checks).chain(foreign).chain(triggers).collect();
+    put_varint(out, marks.len() as u64);
+    for (kind, i) in marks {
+        out.push(kind);
+        put_varint(out, i as u64);
+        match kind {
+            ON_INDEX => put_str(out, t.indexes[i].parent.as_deref().unwrap_or_default()),
+            ON_CHECK => out.push(u8::from(t.checks[i].origin == Origin::Both)),
+            _ => {}
+        }
+    }
+}
+
+fn put_bounds(out: &mut Vec<u8>, b: &Bounds) {
+    match b {
+        Bounds::Default => out.push(0),
+        Bounds::List(values) => {
+            out.push(1);
+            put_varint(out, values.len() as u64);
+            for v in values {
+                out.push(u8::from(!v.is_null()));
+                put_value(out, v);
+            }
+        }
+        Bounds::Range(from, to) => {
+            out.push(2);
+            for l in from.iter().chain(to) {
+                match l {
+                    Limit::Min => out.push(0),
+                    Limit::Value(v) => {
+                        out.push(1);
+                        put_value(out, v);
+                    }
+                    Limit::Max => out.push(2),
+                }
+            }
+        }
+        Bounds::Hash { modulus, remainder } => {
+            out.push(3);
+            out.extend(modulus.to_le_bytes());
+            out.extend(remainder.to_le_bytes());
+        }
+    }
+}
+
+/// Podział zapisany przez [`put_partitions`]; części klucza wiąże dopiero [`Table::bind_indexes`].
+fn read_scheme(r: &mut Reader, columns: &[Column], lookup: Option<&dyn Lookup>, corrupt: &dyn Fn() -> Error) -> Result<Scheme> {
+    let strategy = *usize::from(r.u8()?).checked_sub(1).and_then(|i| STRATEGIES.get(i)).ok_or_else(corrupt)?;
+    let mut keys = Vec::new();
+    let mut enums = Vec::new();
+    for _ in 0..r.len()? {
+        let part = match r.len()? {
+            0 => {
+                let text = r.string()?;
+                Part::Expr(IndexExpr::new(text.clone(), parse_expr(&text).map_err(|_| corrupt())?))
+            }
+            n if n <= columns.len() => Part::Column(n - 1),
+            _ => return Err(corrupt()),
+        };
+        let ty = read_type(r).ok_or_else(corrupt)?;
+        enums.push(match (ty, lookup) {
+            (DataType::Enum(id), Some(l)) => Some(l.enum_by_id(id)?.ok_or_else(corrupt)?),
+            (DataType::Domain(_) | DataType::Composite(_), _) => return Err(corrupt()),
+            _ => None,
+        });
+        let collation = match r.u8()? {
+            0 => None,
+            1 => Some((r.string()?, r.string()?)),
+            _ => return Err(corrupt()),
+        };
+        keys.push(Key { part, ty, collation, coll: Collation::default() });
+    }
+    if keys.is_empty() || keys.len() > super::partition::MAX_KEYS {
+        return Err(corrupt());
+    }
+    let limits = |r: &mut Reader| -> Result<Vec<Limit>> {
+        let limit = |(k, def): (&Key, &Option<Arc<EnumDef>>)| match r.u8()? {
+            0 => Ok(Limit::Min),
+            1 => Ok(Limit::Value(r.value_with(k.ty, def.as_ref())?)),
+            2 => Ok(Limit::Max),
+            _ => Err(corrupt()),
+        };
+        keys.iter().zip(&enums).map(limit).collect()
+    };
+    let mut children = Vec::new();
+    for _ in 0..r.len()? {
+        let (schema, name) = (r.string()?, r.string()?);
+        let bounds = match r.u8()? {
+            0 => Bounds::Default,
+            1 => {
+                let mut values = Vec::new();
+                for _ in 0..r.len()? {
+                    values.push(match r.u8()? {
+                        0 => Value::Null,
+                        1 => r.value_with(keys[0].ty, enums[0].as_ref())?,
+                        _ => return Err(corrupt()),
+                    });
+                }
+                Bounds::List(values)
+            }
+            2 => {
+                let from = limits(r)?;
+                Bounds::Range(from, limits(r)?)
+            }
+            3 => Bounds::Hash { modulus: u32::from_le_bytes(r.array()?), remainder: u32::from_le_bytes(r.array()?) },
+            _ => return Err(corrupt()),
+        };
+        if name.is_empty() || children.iter().any(|c: &Child| c.schema == schema && c.name == name) {
+            return Err(corrupt());
+        }
+        children.push(Child { schema, name, bounds });
+    }
+    Ok(Scheme::new(strategy, keys, children))
 }
 
 /// Lista komentarzy na końcu opisu: `(rodzaj, numer, komentarz)`, bez pustych.
@@ -1824,6 +2077,7 @@ fn read_triggers(r: &mut Reader, width: usize, view: bool, corrupt: &dyn Fn() ->
             args,
             disabled: has(64),
             comment: None,
+            inherited: false,
         });
     }
     triggers.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2058,7 +2312,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
         }
         for _ in 0..r.len()? {
             let (name, text) = (r.string()?, r.string()?);
-            checks.push(Check { name, expr: parse_expr(&text).map_err(|_| corrupt())?, text, not_valid: false, comment: None });
+            checks.push(Check { name, expr: parse_expr(&text).map_err(|_| corrupt())?, text, not_valid: false, comment: None, origin: Origin::Own });
         }
     }
     if version >= 3 {
@@ -2067,7 +2321,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             let target = columns.iter().map(|_| r.string()).collect::<Result<_>>()?;
             let mut action = || ACTIONS.get(usize::from(r.u8()?)).copied().ok_or_else(corrupt);
             let (on_delete, on_update) = (action()?, action()?);
-            foreign.push(ForeignKey { name, columns, schema: DEFAULT_SCHEMA.to_string(), table, target, on_delete, on_update, defer: Deferral::Never, not_valid: false, comment: None });
+            foreign.push(ForeignKey { name, columns, schema: DEFAULT_SCHEMA.to_string(), table, target, on_delete, on_update, defer: Deferral::Never, not_valid: false, comment: None, inherited: false });
         }
     }
     let kind = if version < 5 { 0 } else { r.u8()? };
@@ -2209,6 +2463,42 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
     if security & !(ROW_SECURITY | FORCE_ROW_SECURITY) != 0 || materialized.is_some() && security != 0 {
         return Err(corrupt());
     }
+    let family = if version >= 15 { r.u8()? } else { 0 };
+    if family & !(PARTITIONED | PARTITION) != 0 || materialized.is_some() && family != 0 {
+        return Err(corrupt());
+    }
+    let scheme = if family & PARTITIONED != 0 { Some(Arc::new(read_scheme(&mut r, &columns, lookup, &corrupt)?)) } else { None };
+    if (root == 0) != scheme.is_some() || indexes.iter().any(|ix| (ix.root == 0) != scheme.is_some()) {
+        return Err(corrupt());
+    }
+    let (mut parent, mut pk_parent) = (None, None);
+    if family & PARTITION != 0 {
+        let above = (r.string()?, r.string()?);
+        let pk = r.string()?;
+        if above.1.is_empty() || !pk.is_empty() && primary_key.is_empty() {
+            return Err(corrupt());
+        }
+        (parent, pk_parent) = (Some(Box::new(above)), Some(pk).filter(|p| !p.is_empty()));
+        for _ in 0..r.len()? {
+            let (kind, i) = (r.u8()?, r.len()?);
+            let again = match kind {
+                ON_INDEX => {
+                    let name = r.string()?;
+                    indexes.get_mut(i).filter(|_| !name.is_empty()).ok_or_else(corrupt)?.parent.replace(name).is_some()
+                }
+                ON_CHECK => {
+                    let origin = if r.u8()? == 0 { Origin::Parent } else { Origin::Both };
+                    std::mem::replace(&mut checks.get_mut(i).ok_or_else(corrupt)?.origin, origin) != Origin::Own
+                }
+                ON_FOREIGN => std::mem::replace(&mut foreign.get_mut(i).ok_or_else(corrupt)?.inherited, true),
+                ON_TRIGGER => std::mem::replace(&mut triggers.get_mut(i).ok_or_else(corrupt)?.inherited, true),
+                _ => true,
+            };
+            if again {
+                return Err(corrupt());
+            }
+        }
+    }
     r.finish()?;
     // sortowania kolumn rozwiązujemy po wczytaniu wersji 9 (z pełnym schematem)
     for c in &mut columns {
@@ -2247,6 +2537,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
     t.pk_comments = pk_comments;
     t.row_security = security & ROW_SECURITY != 0;
     t.force_security = security & FORCE_ROW_SECURITY != 0;
+    (t.scheme, t.parent, t.pk_parent) = (scheme, parent, pk_parent);
     Ok(t)
 }
 
@@ -2261,10 +2552,70 @@ fn decode_bound(schema: &str, name: &str, data: &[u8], lookup: &dyn Lookup) -> R
     Ok(t)
 }
 
+/// Tabela razem z partycjami, a dla partycji – z podziałem tabel nad nią.
 pub fn load<P: PageRead>(mut pager: P, schema: &str, name: &str) -> Result<Option<Table>> {
+    let Some(mut t) = load_one(&mut pager, schema, name)? else { return Ok(None) };
+    if t.parent.is_some() || t.scheme.is_some() {
+        join_family(&mut pager, &mut t)?;
+    }
+    Ok(Some(t))
+}
+
+/// Jak [`load`], ale sam opis tej tabeli.
+pub fn load_one<P: PageRead>(mut pager: P, schema: &str, name: &str) -> Result<Option<Table>> {
     let data = BTree::new(&mut pager, Root::Catalog).get(&obj_key(TABLE_TAG, schema, name))?;
     let lookup = CatalogCollations::with_schema(&mut pager, schema);
     data.map(|d| decode_bound(schema, name, &d, &lookup)).transpose()
+}
+
+/// Uzupełnia [`Table::above`] i [`Table::leaves`].
+pub fn join_family(pager: &mut dyn PageRead, t: &mut Table) -> Result<()> {
+    let mut above = Vec::new();
+    let mut next = t.parent.clone().map(|p| (p, t.schema.clone(), t.name.clone()));
+    while let Some((p, schema, name)) = next {
+        let broken = || Error::Corruption(format!("table \"{name}\" is not a partition of \"{}\"", p.1));
+        let up = load_one(&mut *pager, &p.0, &p.1)?.ok_or_else(broken)?;
+        above.push(step_above(&up, &schema, &name).filter(|_| above.len() < MAX_LEVELS).ok_or_else(broken)?);
+        next = up.parent.clone().map(|p| (p, up.schema, up.name));
+    }
+    t.above = above.into();
+    if t.scheme.is_some() {
+        let mut list = Vec::new();
+        let top = level(pager, t, &mut list)?;
+        t.leaves = Some(Arc::new(Leaves::new(list, top)));
+    }
+    Ok(())
+}
+
+fn step_above(t: &Table, schema: &str, name: &str) -> Option<Above> {
+    let scheme = t.scheme.clone()?;
+    let at = scheme.child(schema, name)?;
+    let own = t.indexes.iter().map(|ix| (ix.name.clone(), ix.parent.clone()));
+    let indexes = own.chain((!t.primary_key.is_empty()).then(|| (t.pk_name.clone(), t.pk_parent.clone()))).collect();
+    Some(Above { id: t.id, schema: t.schema.clone(), name: t.name.clone(), scheme, at, indexes })
+}
+
+/// Partycje tabeli `t`; te z danymi trafiają do `list`.
+fn level(pager: &mut dyn PageRead, t: &Table, list: &mut Vec<Arc<Table>>) -> Result<Level> {
+    let scheme = t.scheme.clone().ok_or_else(|| Error::Corruption(format!("table \"{}\" has no partitions", t.name)))?;
+    let mut steps = Vec::with_capacity(scheme.children.len());
+    for c in &scheme.children {
+        let broken = || Error::Corruption(format!("table \"{}\" is not a partition of \"{}\"", c.name, t.name));
+        let mut child = load_one(&mut *pager, &c.schema, &c.name)?.ok_or_else(broken)?;
+        let linked = child.parent.as_ref().is_some_and(|p| t.same_as(&p.0, &p.1));
+        let same = child.columns.len() == t.columns.len() && child.columns.iter().zip(&t.columns).all(|(a, b)| a.ty == b.ty);
+        if !linked || !same || t.above.len() >= MAX_LEVELS {
+            return Err(broken());
+        }
+        child.above = step_above(t, &c.schema, &c.name).into_iter().chain(t.above.iter().cloned()).collect();
+        steps.push(if child.scheme.is_some() {
+            Below::Down(Box::new(level(&mut *pager, &child, list)?))
+        } else {
+            list.push(Arc::new(child));
+            Below::Leaf(list.len() - 1)
+        });
+    }
+    Ok(Level { name: t.name.clone(), scheme, steps })
 }
 
 /// Wszystkie tabele ze wszystkich schematów, w kolejności `(schemat, nazwa)`.
@@ -2432,9 +2783,13 @@ pub fn clear_index_storage<P: PageWrite>(pager: P, ix: &Index) -> Result<()> {
 }
 
 pub fn drop_table<P: PageWrite>(pager: &mut P, t: &Table) -> Result<()> {
-    BTree::new(&mut *pager, t.tree()).destroy()?;
+    if !t.is_partitioned() {
+        BTree::new(&mut *pager, t.tree()).destroy()?;
+    }
     for ix in &t.indexes {
-        destroy_index_storage(&mut *pager, ix)?;
+        if !t.is_partitioned() {
+            destroy_index_storage(&mut *pager, ix)?;
+        }
         unregister_index(pager, &t.schema, &ix.name)?;
     }
     unregister_index(pager, &t.schema, &t.pk_name)?;
@@ -4295,8 +4650,13 @@ impl Objects {
             return Ok(r);
         }
         let mut lists: HashMap<(String, String), Vec<Arc<Table>>> = HashMap::new();
-        for t in load_all(p)?.into_iter().map(Arc::new) {
-            for f in &t.foreign {
+        for mut t in load_all(p)? {
+            if !t.foreign.is_empty() && (t.scheme.is_some() || t.parent.is_some()) {
+                join_family(p, &mut t)?;
+            }
+            let t = Arc::new(t);
+            // klucz odziedziczony przez partycję sprawdza tabela, od której pochodzi
+            for f in t.foreign.iter().filter(|f| !f.inherited) {
                 let list = lists.entry((f.schema.clone(), f.table.clone())).or_default();
                 if !list.iter().any(|x| Arc::ptr_eq(x, &t)) {
                     list.push(t.clone());

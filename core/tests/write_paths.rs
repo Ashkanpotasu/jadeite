@@ -87,6 +87,35 @@ fn schema(rng: &mut Rng) -> Vec<String> {
     out
 }
 
+/// Dzieli tabelę na partycje, jeśli jej ograniczenia na to pozwalają (każde unikalne musi zawierać klucz podziału).
+fn partition(rng: &mut Rng, schema: &mut Vec<String>) -> bool {
+    let at = schema.iter().position(|s| s.starts_with("CREATE TABLE t ")).unwrap();
+    let (by, bounds) = match rng.next(4) {
+        0 => ("RANGE (id)", ["FROM (MINVALUE) TO (3)", "FROM (3) TO (6)"]),
+        1 => ("LIST (id)", ["IN (1, 2, 5)", "IN (3, 6)"]),
+        2 => ("RANGE (a, id)", ["FROM (MINVALUE, 0) TO (2, 3)", "FROM (2, 3) TO (3, MAXVALUE)"]),
+        _ => ("HASH (id)", ["WITH (MODULUS 2, REMAINDER 0)", "WITH (MODULUS 2, REMAINDER 1)"]),
+    };
+    let mut new = schema.clone();
+    new[at] += &format!(" PARTITION BY {by}");
+    let mut parts = vec![format!("CREATE TABLE t1 PARTITION OF t FOR VALUES {}", bounds[0]), format!("CREATE TABLE t2 PARTITION OF t FOR VALUES {}", bounds[1])];
+    if !by.starts_with("HASH") {
+        parts.push("CREATE TABLE t3 PARTITION OF t DEFAULT".into());
+    }
+    // partycje przed indeksami i wyzwalaczami albo po nich
+    let place = if rng.chance(2) { at + 1 } else { new.len() };
+    new.splice(place..place, parts);
+    let db = Db::memory().unwrap();
+    for sql in &new {
+        if let Err(e) = db.execute(sql, &[]) {
+            assert_eq!(e.sqlstate(), "0A000", "{sql}: {e}");
+            return false;
+        }
+    }
+    *schema = new;
+    true
+}
+
 /// Wartość kolumny jako literał SQL.
 fn value(rng: &mut Rng, column: &str) -> &'static str {
     match column {
@@ -218,10 +247,13 @@ fn every_write_path_gives_the_same_result() {
     let env = |name: &str| std::env::var(name).ok().map(|v| v.parse::<u64>().expect("a number"));
     let first = env("JADEITE_PATHS_SEED").unwrap_or(1);
     let rounds = env("JADEITE_PATHS_ROUNDS").unwrap_or(if cfg!(debug_assertions) { 60 } else { 500 });
-    let (mut good, mut bad) = (0, 0);
+    let (mut good, mut bad, mut split) = (0, 0, 0);
     for seed in first..first + rounds {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let schema = schema(&mut rng);
+        let mut schema = schema(&mut rng);
+        if rng.chance(2) && partition(&mut rng, &mut schema) {
+            split += 1;
+        }
         let start: Vec<Row> = (0..rng.next(6)).map(|_| row(&mut rng)).collect();
         let new: Vec<Row> = (0..if rng.chance(2) { 1 } else { 1 + rng.next(4) }).map(|_| row(&mut rng)).collect();
         let (id, from) = (rng.pick(&["1", "2", "3", "5"]), usize::from(!rng.chance(4)));
@@ -250,6 +282,8 @@ fn every_write_path_gives_the_same_result() {
             }
         }
     }
+    println!("{split} partitioned tables");
+    assert!(split > 0 || rounds < 50, "no partitioned table was tried");
     println!("{good} successful changes, {bad} refused");
     assert!(good > rounds / 3 && bad > rounds / 3, "{good} successful, {bad} refused: the test is not balanced");
 }

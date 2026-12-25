@@ -52,6 +52,7 @@ mod numeric;
 mod order;
 mod orderedset;
 mod parser;
+mod partition;
 mod plan;
 mod plpgsql;
 mod policy;
@@ -924,7 +925,11 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
             return Err(Error::Corruption(format!("collation \"{}\" belongs to missing schema \"{}\"", c.name, c.schema)));
         }
     }
-    let tables = catalog::load_all(&mut pager)?;
+    let mut tables = catalog::load_all(&mut pager)?;
+    for t in tables.iter_mut().filter(|t| t.is_partitioned() || t.parent.is_some()) {
+        catalog::join_family(&mut pager, t)?;
+        partition::check_family(t).map_err(Error::Corruption)?;
+    }
     for t in &tables {
         if !schema_set.contains(t.schema.as_str()) {
             return Err(Error::Corruption(format!("table \"{}\" belongs to missing schema \"{}\"", t.name, t.schema)));
@@ -954,7 +959,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
     view::check(&mut pager)?;
     routine::check(&mut pager)?;
     trigger::check(&mut pager, &tables)?;
-    for t in &tables {
+    for t in tables.iter().filter(|t| !t.is_partitioned()) {
         BTree::new(&mut pager, t.tree()).check(&mut c)?;
         for ix in t.indexes.iter().filter(|ix| ix.hnsw.is_none()) {
             BTree::new(&mut pager, Root::Fixed(ix.root)).check(&mut c)?;
@@ -973,6 +978,9 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
                 let row = codec::decode_row(t, &k, &v)?;
                 if t.columns.iter().zip(&row).any(|(c, v)| c.is_virtual && !v.is_null()) {
                     return Err(Error::Corruption(format!("a row of table \"{}\" stores a value of a virtual column", t.name)));
+                }
+                if !t.above.is_empty() && !partition::fits(t, &row)? {
+                    return Err(Error::Corruption(format!("a row does not belong to partition \"{}\"", t.name)));
                 }
                 foreign_keys.extend(t.foreign.iter().filter(|f| !f.not_valid).filter_map(|f| Some((f, foreign::key_of(&row, &f.columns)?))));
                 for (ix, list) in t.indexes.iter().zip(&mut entries) {

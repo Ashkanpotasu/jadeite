@@ -251,7 +251,7 @@ ImportResult result = jc.importDump(Path.of("dump.sql"));
 System.out.println(result.rows() + " rows, " + result.skippedCount() + " statements skipped");
 ```
 
-- By default it is all or nothing: the first error undoes the whole file, and the message names the line. If the dump uses something Jadeite does not have (partitions, extensions), add `--continue-on-error`, or `true` as the second argument of `importDump`.
+- By default it is all or nothing: the first error undoes the whole file, and the message names the line. If the dump uses something Jadeite does not have (extensions, for example), add `--continue-on-error`, or `true` as the second argument of `importDump`.
   The statements that failed are skipped and listed with their lines and reasons (at most the first 1,000; `skippedCount` counts all of them).
 - `GRANT` and `REVOKE` are executed for roles that exist in the database (0.13.0) and skipped for the others. `pg_dump` does not write the roles themselves. To keep the privileges, first load the roles with their passwords: `pg_dumpall --globals-only > roles.sql`. Row-level security policies are created too.
 - Only the plain format works. Convert an archive (`pg_dump -Fc`) first: `pg_restore -f dump.sql archive`. Dump without `--create`.

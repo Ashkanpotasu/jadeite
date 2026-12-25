@@ -127,7 +127,7 @@ class DriverTest {
             assertEquals(List.of("public|book_count|MATERIALIZED VIEW", "public|Author|TABLE", "public|book|TABLE",
                     "public|note1|TABLE", "public|note_x|TABLE", "public|cheap_book|VIEW"),
                     rows(m.getTables(null, null, "%", null), "TABLE_SCHEM", "TABLE_NAME", "TABLE_TYPE"));
-            assertEquals(List.of("MATERIALIZED VIEW", "TABLE", "TEMPORARY TABLE", "TEMPORARY VIEW", "VIEW"), rows(m.getTableTypes(), "TABLE_TYPE"));
+            assertEquals(List.of("MATERIALIZED VIEW", "PARTITIONED TABLE", "TABLE", "TEMPORARY TABLE", "TEMPORARY VIEW", "VIEW"), rows(m.getTableTypes(), "TABLE_TYPE"));
             assertEquals(List.of("book_count"), rows(m.getTables(null, null, "%", new String[] {"MATERIALIZED VIEW"}), "TABLE_NAME"));
             assertEquals(List.of("n|-5"), rows(m.getColumns(null, null, "book_count", null), "COLUMN_NAME", "DATA_TYPE"));
             // zwykłe zapytanie do information_schema – jak w PostgreSQL bez widoków zmaterializowanych

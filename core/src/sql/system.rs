@@ -581,7 +581,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
             }
             for t in &tables {
                 if name == "tables" {
-                    rows.push([&full(&t.schema, &t.name)[..], &[text(kind(&t.schema, "BASE TABLE")), yes(true), yes(false)]].concat());
+                    rows.push([&full(&t.schema, &t.name)[..], &[text(kind(&t.schema, if catalog_scope && t.is_partitioned() { "PARTITIONED TABLE" } else { "BASE TABLE" })), yes(true), yes(false)]].concat());
                     continue;
                 }
                 for c in constraints(t) {

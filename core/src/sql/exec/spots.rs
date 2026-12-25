@@ -1,0 +1,366 @@
+//! Miejsca, do których trafiają zmieniane wiersze (0.13.0, 25b): sama tabela albo partycje, wybierane osobno dla każdego wiersza.
+//!
+//! Instrukcja działa na tabeli z polecenia ([`Target`]), a ograniczenia, indeksy, wyzwalacze i numery wierszy należą do [`Spot`]. Klucze
+//! wierszy przeczytanych przez tabelę partycjonowaną mają na początku numer partycji ([`partition::joined_key`]).
+
+use super::*;
+use crate::sql::ast::TriggerTiming;
+use crate::sql::partition::{self, LeafIndex, Leaves, joined_key, split_key};
+
+/// Tabela z danymi i to, co trzeba policzyć przed zapisaniem w niej wiersza.
+pub(in crate::sql) struct Spot {
+    pub t: Arc<Table>,
+    pub checks: Checks,
+    pub generated: Generated,
+    /// Wyzwalacze `BEFORE ... FOR EACH ROW`: INSERT, UPDATE, DELETE; zewnętrzne `None` = jeszcze nieprzygotowane.
+    before: [Option<Option<RowRunner>>; 3],
+    arbiters: Option<Vec<Arbiter>>,
+    /// Instrukcja zapisuje wprost do tej tabeli, więc jeśli to partycja, trzeba sprawdzić jej granice.
+    direct: bool,
+    /// Ostatni ukryty numer wiersza.
+    last_id: Option<u64>,
+}
+
+pub(in crate::sql) struct Spots<'a> {
+    top: &'a Arc<Table>,
+    leaves: Option<&'a Leaves>,
+    /// Kolumny zmieniane przez UPDATE.
+    columns: &'a [usize],
+    instead: bool,
+    list: Vec<Option<Box<Spot>>>,
+}
+
+/// Zapisana zmiana jednego wiersza. Różne miejsca = wiersz przeszedł do innej partycji.
+pub(in crate::sql) struct Change {
+    pub from: usize,
+    pub to: usize,
+    pub old: Option<Vec<Value>>,
+    pub new: Option<Vec<Value>>,
+}
+
+impl Change {
+    pub fn at(i: usize, old: Option<Vec<Value>>, new: Option<Vec<Value>>) -> Change {
+        Change { from: i, to: i, old, new }
+    }
+}
+
+fn slot(event: Event) -> usize {
+    match event {
+        Event::Insert => 0,
+        Event::Update => 1,
+        _ => 2,
+    }
+}
+
+/// Czy zapis przez tabelę partycjonowaną uruchomi w którejś partycji wyzwalacz `BEFORE ... FOR EACH ROW`?
+fn fires_before(l: &Leaves) -> bool {
+    let row = |t: &Table, e| trigger::has_before_row(t, e);
+    l.list.iter().any(|t| !t.triggers.is_empty() && [Event::Insert, Event::Update, Event::Delete].into_iter().any(|e| row(t, e)))
+}
+
+impl<'a> Spots<'a> {
+    pub fn new(top: &'a Arc<Table>, columns: &'a [usize], instead: bool) -> Result<Spots<'a>> {
+        let leaves = if top.is_partitioned() { Some(top.loaded_leaves()?) } else { None };
+        let mut list = Vec::new();
+        list.resize_with(leaves.map_or(1, |l| l.list.len()), || None);
+        Ok(Spots { top, leaves, columns, instead, list })
+    }
+
+    /// Czy UPDATE musi iść wiersz po wierszu, bo między wierszami działają wyzwalacze?
+    pub fn row_by_row(&self) -> bool {
+        self.leaves.is_some_and(fires_before)
+    }
+
+    /// Czy wstawione wiersze trzeba zapamiętać do końca instrukcji ([`Spots::settle`])?
+    pub fn has_effects(&self) -> bool {
+        let needs = |t: &Table| t.checks_writes() || t.triggers.iter().any(|tr| !tr.disabled);
+        needs(self.top) || self.leaves.is_some_and(|l| l.list.iter().any(|t| needs(t)))
+    }
+
+    /// Czy wstawienie wiersza w miejscu `i` uruchomi coś przed zapisem ([`Spots::enter`])?
+    pub fn has_triggers(&self, i: usize) -> Result<bool> {
+        let t = self.table(i)?;
+        Ok(self.instead || !t.triggers.is_empty() && trigger::has_before_row(t, Event::Insert))
+    }
+
+    fn table(&self, i: usize) -> Result<&'a Arc<Table>> {
+        self.leaves.map_or(Ok(self.top), |l| l.leaf(i))
+    }
+
+    /// Miejsce o numerze `i`.
+    pub fn at(&mut self, w: &mut WriteView, env: Env, i: usize) -> Result<&mut Spot> {
+        let t = self.table(i)?;
+        let place = &mut self.list[i];
+        if place.is_none() {
+            let (checks, generated) = (bind_checks(w, t, env)?, bind_generated(w, t, env)?);
+            *place = Some(Box::new(Spot { t: t.clone(), checks, generated, before: [None, None, None], arbiters: None, direct: self.leaves.is_none(), last_id: None }));
+        }
+        Ok(place.as_mut().expect("miejsce wpisane wyżej"))
+    }
+
+    /// Miejsce dla nowego wiersza.
+    pub fn route(&self, row: &[Value]) -> Result<usize> {
+        let Some(l) = self.leaves else { return Ok(0) };
+        // partycja, która sama jest podzielona: wiersz spoza niej nie ma czego szukać na niższych poziomach
+        partition::check_place(self.top, row)?;
+        l.route(self.top, row)
+    }
+
+    /// Miejsce i klucz przeczytanego wiersza.
+    pub fn split<'k>(&self, key: &'k [u8]) -> Result<(usize, &'k [u8])> {
+        if self.leaves.is_none() { Ok((0, key)) } else { split_key(key) }
+    }
+
+    /// Klucz, pod którym widzi ten wiersz cała instrukcja.
+    pub fn whole_key(&self, i: usize, key: Vec<u8>) -> Vec<u8> {
+        if self.leaves.is_none() { key } else { joined_key(i as u32, &key) }
+    }
+
+    /// Uruchamia wyzwalacze wierszowe `BEFORE` (albo `INSTEAD OF`). `None` = pomiń wiersz.
+    pub fn fire(&mut self, w: &mut WriteView, env: Env, i: usize, event: Event, old: Option<&[Value]>, new: Option<Vec<Value>>) -> Result<Option<Vec<Value>>> {
+        let t = self.table(i)?;
+        if t.triggers.is_empty() {
+            return Ok(Some(new.unwrap_or_default()));
+        }
+        let (instead, columns) = (self.instead, if event == Event::Update { self.columns } else { &[] });
+        let place = self.at(w, env, i)?;
+        let runner = &mut place.before[slot(event)];
+        if runner.is_none() {
+            let timing = if instead { TriggerTiming::InsteadOf } else { TriggerTiming::Before };
+            *runner = Some(RowRunner::prepare(w, env, t, timing, event, columns)?);
+        }
+        match runner.as_ref().and_then(Option::as_ref) {
+            Some(r) => r.fire(w, env, t, old, new),
+            None => Ok(Some(new.unwrap_or_default())),
+        }
+    }
+
+    /// Miejsce nowego wiersza i sam wiersz po wyzwalaczach `BEFORE INSERT`.
+    pub fn enter(&mut self, w: &mut WriteView, env: Env, row: Vec<Value>) -> Result<Option<(usize, Vec<Value>)>> {
+        let i = self.route(&row)?;
+        let Some(row) = self.fire(w, env, i, Event::Insert, None, Some(row))? else { return Ok(None) };
+        if self.leaves.is_some() && !self.table(i)?.triggers.is_empty() && !partition::fits(self.table(i)?, &row)? {
+            let t = self.table(i)?;
+            return Err(sql_err("0A000", "moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported")
+                .with_detail(format!("Before executing the triggers, the row was to be in partition \"{}.{}\".", t.schema, t.name)));
+        }
+        Ok(Some((i, row)))
+    }
+
+    /// Ograniczenia, które obsługuje `ON CONFLICT`, w miejscu `i`.
+    pub(super) fn arbiters(&mut self, w: &mut WriteView, env: Env, i: usize, c: &BoundConflict) -> Result<&[Arbiter]> {
+        let (top, parted) = (self.top, self.leaves.is_some());
+        let place = self.at(w, env, i)?;
+        if place.arbiters.is_none() {
+            place.arbiters = Some(if !parted {
+                c.arbiters.clone()
+            } else if c.any {
+                all_arbiters(&place.t)?
+            } else {
+                let own = |a: &Arbiter| {
+                    let name = match a {
+                        Arbiter::PrimaryKey => &top.pk_name,
+                        Arbiter::Index(i) => &top.indexes[*i].name,
+                    };
+                    partition::matching_index(top, &place.t, name).map(|x| match x {
+                        LeafIndex::Primary => Arbiter::PrimaryKey,
+                        LeafIndex::Index(i) => Arbiter::Index(i),
+                    })
+                };
+                c.arbiters.iter().filter_map(own).collect()
+            });
+        }
+        Ok(place.arbiters.as_deref().unwrap_or_default())
+    }
+
+    /// Zapisuje nową wersję wiersza po kolei tak jak PostgreSQL: wyzwalacze, kolumny generowane, polityki, ograniczenia, a gdy wiersz
+    /// należy już do innej partycji – usunięcie i wstawienie. `None` = wiersz pominął wyzwalacz; `new` = `None` w wyniku: wiersz zniknął,
+    /// bo wyzwalacz `BEFORE INSERT` nie wpuścił go do nowej partycji.
+    #[allow(clippy::too_many_arguments)]
+    pub fn change(
+        &mut self,
+        w: &mut WriteView,
+        env: Env,
+        read: &mut Option<&mut dyn PageRead>,
+        checks: &[policy::Check],
+        key: &[u8],
+        old: &[Value],
+        proposed: Vec<Value>,
+    ) -> Result<Option<Change>> {
+        let (i, key) = self.split(key)?;
+        let Some(mut new) = self.fire(w, env, i, Event::Update, Some(old), Some(proposed))? else { return Ok(None) };
+        let top = self.top;
+        let place = self.at(w, env, i)?;
+        place.generated.fill(w, env, &mut new, None)?;
+        enforce(w, read, env, top, checks, Subject::New, &new)?;
+        if self.instead {
+            return Ok(Some(Change::at(i, None, Some(new))));
+        }
+        let to = self.route(&new)?;
+        if to == i {
+            let place = self.at(w, env, i)?;
+            let new_key = update_one_row(w, env, &place.t, &place.checks, key, old, &new)?;
+            env.touch(&place.t, key);
+            env.touch(&place.t, &new_key);
+            return Ok(Some(Change::at(i, None, Some(new))));
+        }
+        if self.fire(w, env, i, Event::Delete, Some(old), None)?.is_none() {
+            return Ok(None);
+        }
+        delete_one_row(w, env, self.table(i)?, key, old)?;
+        let Some(mut new) = self.fire(w, env, to, Event::Insert, None, Some(new))? else {
+            return Ok(Some(Change { from: i, to, old: None, new: None }));
+        };
+        let place = self.at(w, env, to)?;
+        place.generated.fill(w, env, &mut new, None)?;
+        enforce(w, read, env, top, checks, Subject::New, &new)?;
+        place.insert(w, env, &new, true)?;
+        Ok(Some(Change { from: i, to, old: None, new: Some(new) }))
+    }
+
+    /// Usuwa wiersz celu; `None`, gdy pominął go wyzwalacz.
+    pub fn delete(&mut self, w: &mut WriteView, env: Env, key: &[u8], old: &[Value]) -> Result<Option<usize>> {
+        let (i, key) = self.split(key)?;
+        if self.fire(w, env, i, Event::Delete, Some(old), None)?.is_none() {
+            return Ok(None);
+        }
+        if !self.instead {
+            delete_one_row(w, env, self.table(i)?, key, old)?;
+        }
+        Ok(Some(i))
+    }
+
+    /// UPDATE tabeli partycjonowanej bez wyzwalaczy `BEFORE`, w trzech etapach: znikają wiersze, które zmieniają partycję, potem zmieniają
+    /// się pozostałe, a na końcu wchodzą przeniesione. Dzięki temu wiersze jednej instrukcji nie zderzają się ze sobą, jak w [`update_rows`].
+    pub fn update(&mut self, w: &mut WriteView, env: Env, rows: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)>) -> Result<Vec<Change>> {
+        let mut places = Vec::with_capacity(rows.len());
+        for (key, _, new) in &rows {
+            places.push((split_key(key)?.0, self.route(new)?));
+        }
+        let rows: Vec<_> = rows.into_iter().map(|(mut key, old, new)| (key.split_off(size_of::<u32>()), old, new)).collect();
+        for ((from, to), (key, old, _)) in places.iter().zip(&rows) {
+            if from != to {
+                delete_one_row(w, env, self.table(*from)?, key, old)?;
+            }
+        }
+        for i in 0..self.list.len() {
+            let here = || places.iter().zip(&rows).filter(move |(p, _)| **p == (i, i)).map(|(_, r)| r);
+            if here().next().is_some() {
+                let columns = self.columns;
+                let place = self.at(w, env, i)?;
+                rewrite_rows(w, env, &place.t, &place.checks, columns, here())?;
+            }
+        }
+        for ((from, to), (_, _, new)) in places.iter().zip(&rows) {
+            if from != to {
+                self.at(w, env, *to)?.insert(w, env, new, false)?;
+            }
+        }
+        Ok(places.into_iter().zip(rows).map(|((from, to), (_, old, new))| Change { from, to, old: Some(old), new: Some(new) }).collect())
+    }
+
+    /// Skutki zapisanych zmian: klucze obce, sprawdzenia odłożone do końca i wyzwalacze `AFTER`.
+    pub fn settle(self, w: &mut WriteView, env: Env, changes: Vec<Change>, effects: &mut Effects) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let columns: Arc<[usize]> = Arc::from(self.columns);
+        let events = [(Event::Insert, &[][..]), (Event::Update, &columns[..]), (Event::Delete, &[][..])];
+        let after = |t: &Table| events.map(|(e, c)| trigger::has_after_row(t, e, c));
+        // wiersze, o które pytają tabele przejściowe w wyzwalaczach samej tabeli partycjonowanej
+        let watched = if self.leaves.is_some() { events.map(|(e, _)| trigger::has_transition_tables(self.top, e)) } else { [false; 3] };
+        let mut fires = vec![[false; 3]; self.list.len()];
+        for (i, fires) in fires.iter_mut().enumerate() {
+            let here = |c: &&Change| c.from == i || c.to == i;
+            if !changes.iter().any(|c| here(&c)) {
+                continue;
+            }
+            let t = self.table(i)?;
+            *fires = after(t);
+            if t.checks_writes() {
+                let written = changes.iter().filter(|c| c.to == i).filter_map(|c| {
+                    let new = c.new.as_deref()?;
+                    Some((c.old.as_deref().filter(|_| c.from == i), new))
+                });
+                effects.written(t, written);
+            }
+            let updated = changes.iter().filter(|c| c.from == i && c.to == i).filter_map(|c| Some((c.old.as_deref()?, Some(c.new.as_deref()?))));
+            effects.removed(w, env, t, updated)?;
+            let moved = changes.iter().filter(|c| c.from == i && c.to != i).filter_map(|c| Some((c.old.as_deref()?, Some(c.new.as_deref()?))));
+            effects.moved(w, env, t, self.top, moved)?;
+            let deleted = changes.iter().filter(|c| c.from == i && c.new.is_none()).filter_map(|c| Some((c.old.as_deref()?, None)));
+            effects.removed(w, env, t, deleted)?;
+        }
+        if !fires.iter().flatten().chain(&watched).any(|&f| f) {
+            return Ok(());
+        }
+        let none: Arc<[usize]> = Arc::default();
+        for Change { from, to, old, new } in changes {
+            let event = match (&old, &new) {
+                (None, _) => Event::Insert,
+                (_, None) => Event::Delete,
+                _ => Event::Update,
+            };
+            let columns = if event == Event::Update { &columns } else { &none };
+            if watched[slot(event)] {
+                effects.push_after_row(self.top.clone(), event, columns, old.clone(), new.clone());
+            }
+            if from == to || new.is_none() {
+                if fires[from][slot(event)] {
+                    effects.push_after_row(self.table(from)?.clone(), event, columns, old, new);
+                }
+                continue;
+            }
+            // przejście do innej partycji to dla wyzwalaczy wierszowych usunięcie i wstawienie, jak w PostgreSQL
+            if fires[from][slot(Event::Delete)] {
+                effects.push_after_row(self.table(from)?.clone(), Event::Delete, &none, old, None);
+            }
+            if fires[to][slot(Event::Insert)] {
+                effects.push_after_row(self.table(to)?.clone(), Event::Insert, &none, None, new);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Spot {
+    /// Klucz nowego wiersza. `renumber`: wyzwalacz albo funkcja mogły same wstawić wiersz do tej tabeli.
+    pub fn new_key(&mut self, w: &mut WriteView, row: &[Value], renumber: bool) -> Result<Vec<u8>> {
+        if !self.t.primary_key.is_empty() {
+            return checked_key(&self.t, row);
+        }
+        let renumber = renumber || self.checks.calls || self.generated.calls || matches!(self.before[0], Some(Some(_)));
+        let next = match self.last_id {
+            Some(id) if !renumber => id + 1,
+            last => next_row_id(&mut BTree::new(&mut *w, self.t.tree()))?.max(last.map_or(0, |id| id + 1)),
+        };
+        self.last_id = Some(next);
+        Ok(next.to_be_bytes().to_vec())
+    }
+
+    /// Zapisuje nowy wiersz pod gotowym kluczem. `encoded` = bufor wspólny dla wierszy jednej instrukcji.
+    pub fn put(&self, w: &mut WriteView, env: Env, key: &[u8], row: &[Value], encoded: &mut Vec<u8>) -> Result<()> {
+        let t = &self.t;
+        encoded.clear();
+        encode_row_into(encoded, t, row);
+        if !BTree::new(&mut *w, t.tree()).insert_new(key, encoded)? {
+            return Err(duplicate(t, &t.pk_name, &t.primary_key, row));
+        }
+        t.indexes.iter().try_for_each(|ix| add_index_entry(w, env, t, ix, key, row))?;
+        env.touch(t, key);
+        Ok(())
+    }
+
+    /// Ograniczenia nowego wiersza.
+    pub fn check(&self, w: &mut WriteView, env: Env, row: &[Value]) -> Result<()> {
+        check_row(w, env, &self.t, &self.checks, row)?;
+        if self.direct { partition::check_place(&self.t, row) } else { Ok(()) }
+    }
+
+    /// Sprawdza ograniczenia i zapisuje wiersz.
+    pub fn insert(&mut self, w: &mut WriteView, env: Env, row: &[Value], renumber: bool) -> Result<()> {
+        self.check(w, env, row)?;
+        let key = self.new_key(w, row, renumber)?;
+        self.put(w, env, &key, row, &mut Vec::new())
+    }
+}

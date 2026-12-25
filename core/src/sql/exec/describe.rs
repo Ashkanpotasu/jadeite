@@ -343,7 +343,7 @@ fn values(b: &Binder, shape: &Table, targets: &[usize], paths: &[Vec<Subscript>]
 }
 
 fn insert<P: PageRead>(p: &mut P, env: Env, ins: &Insert) -> Result<Vec<ColumnInfo>> {
-    let relation = env.relation(p, &ins.table.name)?;
+    let relation = env.named(p, &ins.table)?;
     let session = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let b = env.binder(&session);
     let target = Target::new(relation, &b, view::Op::Insert)?;
@@ -381,7 +381,7 @@ fn change<P: PageRead>(
     filter: Option<&Expr>,
     returning: &crate::sql::ast::Returning,
 ) -> Result<Vec<ColumnInfo>> {
-    let relation = env.relation(p, &table.name)?;
+    let relation = env.named(p, table)?;
     if noting(env)
         && op == view::Op::Delete
         && from.is_none()
@@ -429,7 +429,7 @@ fn change<P: PageRead>(
 }
 
 fn merge<P: PageRead>(p: &mut P, env: Env, m: &Merge) -> Result<Vec<ColumnInfo>> {
-    let relation = env.relation(p, &m.table.name)?;
+    let relation = env.named(p, &m.table)?;
     let session = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let plain = env.binder(&session);
     let target = Target::for_merge(relation, &plain, m)?;

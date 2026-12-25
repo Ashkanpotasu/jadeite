@@ -578,7 +578,8 @@ pub enum Statement {
     DropView { names: Vec<ObjectName>, if_exists: bool, cascade: bool, materialized: bool },
     /// `ALTER [MATERIALIZED] VIEW ... RENAME [COLUMN] ...` lub `SET SCHEMA`.
     AlterView { name: ObjectName, if_exists: bool, action: Alter, materialized: bool },
-    AlterTable { name: ObjectName, if_exists: bool, actions: Vec<Alter> },
+    /// `only` = `ALTER TABLE ONLY`: bez partycji.
+    AlterTable { name: ObjectName, if_exists: bool, only: bool, actions: Vec<Alter> },
     AlterSequence { name: ObjectName, if_exists: bool, increment: Option<i64>, restart: Option<Option<i64>>, owned_by: Option<OwnedBy> },
     Insert(Insert),
     Select(Box<Select>),
@@ -590,7 +591,8 @@ pub enum Statement {
     /// `WITH ... INSERT | UPDATE | DELETE | MERGE`; z `list` używane są tylko `with` i `recursive`.
     With { list: Box<Select>, body: Box<Statement> },
     /// `TRUNCATE [TABLE] [ONLY] nazwa [*], ... [RESTART | CONTINUE IDENTITY] [CASCADE | RESTRICT]`.
-    Truncate { names: Vec<ObjectName>, restart: bool, cascade: bool },
+    /// `only` = numery nazw z ONLY.
+    Truncate { names: Vec<ObjectName>, only: Vec<usize>, restart: bool, cascade: bool },
     CreateSequence { name: ObjectName, if_not_exists: bool, temporary: bool, options: SequenceOptions, owned_by: OwnedBy },
     DropSequence { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     CreateIndex {
@@ -598,6 +600,8 @@ pub enum Statement {
         if_not_exists: bool,
         unique: bool,
         table: ObjectName,
+        /// `ON ONLY`: bez indeksów w partycjach.
+        only: bool,
         /// `USING ...`
         method: AccessMethod,
         parts: Vec<IndexPart>,
@@ -619,6 +623,8 @@ pub enum Statement {
     DropIndex { names: Vec<ObjectName>, if_exists: bool },
     /// `ALTER INDEX ... RENAME TO`.
     RenameIndex { name: ObjectName, if_exists: bool, new: Name },
+    /// `ALTER INDEX nazwa ATTACH PARTITION indeks`.
+    AttachIndex { name: ObjectName, partition: ObjectName },
     CreateCollation {
         name: ObjectName,
         if_not_exists: bool,
@@ -772,6 +778,46 @@ pub enum Identity {
     ByDefault,
 }
 
+/// Rodzaj podziału na partycje.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Strategy {
+    Range,
+    List,
+    Hash,
+}
+
+/// `PARTITION BY rodzaj (część [COLLATE ...] [klasa], ...)`
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartitionBy {
+    pub strategy: Strategy,
+    pub keys: IndexKeys,
+    pub pos: usize,
+}
+
+/// Granice partycji tak, jak zapisano w SQL.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundSpec {
+    Default,
+    In(Vec<Expr>),
+    Range(Vec<RangeLimit>, Vec<RangeLimit>),
+    Hash { modulus: i64, remainder: i64 },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RangeLimit {
+    Min,
+    Max,
+    Value(Expr),
+}
+
+/// `PARTITION OF tabela granice`; `pos` = miejsce granic w tekście.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartitionOf {
+    pub parent: ObjectName,
+    pub bounds: BoundSpec,
+    pub pos: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateTable {
     pub name: ObjectName,
@@ -788,6 +834,30 @@ pub struct CreateTable {
     /// Nazwa (jeśli podano), warunek i jego tekst.
     pub checks: Vec<(Option<Name>, Expr, String)>,
     pub foreign: Vec<(Option<Name>, References)>,
+    pub partition_by: Option<PartitionBy>,
+    /// Typy w [`CreateTable::columns`] nic wtedy nie znaczą: są takie jak w tabeli nadrzędnej.
+    pub partition_of: Option<PartitionOf>,
+}
+
+impl CreateTable {
+    /// Tabela bez kolumn i ograniczeń.
+    pub fn new(name: ObjectName) -> CreateTable {
+        CreateTable {
+            name,
+            if_not_exists: false,
+            temporary: false,
+            on_commit: None,
+            columns: Vec::new(),
+            like: Vec::new(),
+            primary_key: None,
+            unique: Vec::new(),
+            exclude: Vec::new(),
+            checks: Vec::new(),
+            foreign: Vec::new(),
+            partition_by: None,
+            partition_of: None,
+        }
+    }
 }
 
 /// Ograniczenie UNIQUE tabeli albo kolumny.
@@ -899,7 +969,7 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Alter {
     /// Element jak w CREATE TABLE: kolumna (z ograniczeniami) albo samo ograniczenie.
-    Add { if_not_exists: bool, element: CreateTable, not_valid: bool },
+    Add { if_not_exists: bool, element: Box<CreateTable>, not_valid: bool },
     /// `VALIDATE CONSTRAINT`
     Validate(Name),
     /// Zmiana bez skutku; kolumna albo indeks muszą istnieć.
@@ -932,6 +1002,10 @@ pub enum Alter {
     Constraint { name: Name, defer: Deferral },
     /// `ENABLE | DISABLE TRIGGER { name | ALL | USER }`.
     Trigger { target: TriggerTarget, enable: bool },
+    /// `ATTACH PARTITION nazwa granice`; `pos` = miejsce granic.
+    Attach { name: ObjectName, bounds: BoundSpec, pos: usize },
+    /// `DETACH PARTITION nazwa [CONCURRENTLY | FINALIZE]`.
+    Detach(ObjectName),
 }
 
 /// `OWNED BY tabela.kolumna`; `None` = `NONE`.
@@ -958,6 +1032,12 @@ pub struct ColumnSpec {
     pub is_virtual: bool,
     /// `None` w parze = SERIAL (zwykła wartość domyślna z własnej sekwencji).
     pub sequence: Option<(Option<Identity>, SequenceOptions)>,
+}
+
+impl ColumnSpec {
+    pub fn new(name: Name, ty: TypeName) -> ColumnSpec {
+        ColumnSpec { name, ty, collation: None, not_null: false, default: None, generated: false, is_virtual: false, sequence: None }
+    }
 }
 
 /// Opcje widoku z `WITH (...)`.
@@ -988,6 +1068,8 @@ pub enum CheckOption {
 pub struct TableRef {
     pub name: ObjectName,
     pub alias: Option<String>,
+    /// `ONLY`: bez wierszy z partycji.
+    pub only: bool,
 }
 
 impl TableRef {

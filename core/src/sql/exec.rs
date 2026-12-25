@@ -2,6 +2,7 @@
 
 mod copy;
 mod describe;
+mod spots;
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -30,6 +31,7 @@ use super::policy::{self, Rules, Subject};
 use super::privileges::{self, Object, Writes};
 use super::roles;
 use super::routine::{self, Host, InUse};
+use super::partition;
 use super::plan::{self, Context, bind_items_with_derivations};
 use super::run::{Cx, KeyedRow, Query, bucket, column_set, mark, project};
 use super::sets::Ctes;
@@ -46,6 +48,7 @@ use crate::rowlock::{self, Mode};
 
 pub(crate) use copy::{copy_piece, copy_to, open_script};
 pub use describe::{Description, Open, Settled};
+pub(super) use spots::{Change, Spots};
 pub(super) use describe::{describe, expected_type, infer, preferred_moment, unset};
 
 // ---------------------------------------------------------------- wynik zapytania
@@ -266,6 +269,7 @@ impl<'a> Env<'a> {
     /// Czy ten wiersz zmieniła już inna zmiana danych z tej samej instrukcji?
     fn is_touched(&self, t: &Table, key: &[u8]) -> bool {
         self.changes.is_some_and(|c| {
+            let Ok((t, key)) = partition::place(t, key) else { return false };
             c.touched.borrow().get(&(t.schema.clone(), t.name.clone())).is_some_and(|keys| keys.contains(key))
         })
     }
@@ -367,6 +371,14 @@ impl<'a> Env<'a> {
     }
 
     /// Tabela albo widok zmieniany instrukcją INSERT, UPDATE lub DELETE.
+    /// Cel z instrukcji, z uwzględnieniem `ONLY`.
+    fn named<P: PageRead>(&self, p: &mut P, t: &TableRef) -> Result<Relation> {
+        Ok(match self.relation(p, &t.name)? {
+            Relation::Table(found) if t.only && found.is_partitioned() => Relation::Table(Arc::new(found.alone())),
+            r => r,
+        })
+    }
+
     fn relation<P: PageRead>(&self, p: &mut P, name: &ObjectName) -> Result<Relation> {
         if name.schema.is_none() && self.ctes.is_some_and(|c| c.is_transition(&name.name.text)) {
             let msg = format!("relation \"{}\" cannot be the target of a modifying statement", name.name.text);
@@ -1372,8 +1384,8 @@ fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<
         Statement::DropTable { names, if_exists, cascade } => {
             ddl::drop_tables(w, env, names, *if_exists, *cascade)?;
         }
-        Statement::AlterTable { name, if_exists, actions } => {
-            ddl::alter_table(w, env, name, *if_exists, actions)?;
+        Statement::AlterTable { name, if_exists, only, actions } => {
+            ddl::alter_table(w, env, name, *if_exists, *only, actions)?;
         }
         Statement::CreateView { name, or_replace, temporary, columns, query: _, text, options } => {
             view::create_view(w, env, name, *or_replace, *temporary, columns, text, *options)?;
@@ -1412,10 +1424,11 @@ fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<
         Statement::DropSequence { names, if_exists, cascade } => {
             names.iter().try_for_each(|n| ddl::drop_sequence(w, env, n, *if_exists, *cascade))?;
         }
-        Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, include, nulls_equal, opclasses, collations, with, predicate } => {
+        Statement::CreateIndex { name, if_not_exists, unique, table, only, method, parts, options, include, nulls_equal, opclasses, collations, with, predicate } => {
             let def = ddl::IndexDef { unique: *unique, method: *method, parts, options, include, nulls_equal: *nulls_equal, opclasses, collations, with, predicate: predicate.as_ref(), exclude: &[] };
-            ddl::create_index(w, env, name.as_ref(), *if_not_exists, table, def)?;
+            ddl::create_index(w, env, name.as_ref(), *if_not_exists, table, *only, def)?;
         }
+        Statement::AttachIndex { name, partition } => ddl::partitions::attach_index(w, env, name, partition)?,
         Statement::RenameIndex { name, if_exists, new } => ddl::rename_index(w, env, name, *if_exists, new)?,
         Statement::DropIndex { names, if_exists } => names.iter().try_for_each(|n| ddl::drop_index(w, env, n, *if_exists))?,
         Statement::CreateCollation { name, if_not_exists, from, options } => {
@@ -1449,8 +1462,8 @@ fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<
             return data_change(w, env, stmt, &mut None);
         }
         Statement::With { list, body } => return with_changes(w, env, list, Some(body)),
-        Statement::Truncate { names, restart, cascade } => {
-            ddl::truncate(w, env, names, *restart, *cascade)?;
+        Statement::Truncate { names, only, restart, cascade } => {
+            ddl::truncate(w, env, names, only, *restart, *cascade)?;
         }
         Statement::Explain(..) => return Err(sql_err("XX000", "nested EXPLAIN")), // parser na to nie pozwala
         Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } | Statement::SetRole { .. } => return Err(super::settings::no_session()),
@@ -1542,7 +1555,7 @@ pub(super) fn set_detail(e: &mut Error, detail: String) {
 
 /// `Key (a, b)=(1, x)`
 /// Wartość klucza w opisie błędu (NULL małymi literami, jak w PostgreSQL).
-fn shown(v: &Value) -> String {
+pub fn shown(v: &Value) -> String {
     if v.is_null() { "null".into() } else { v.to_string() }
 }
 
@@ -2129,6 +2142,8 @@ enum Arbiter {
 
 struct BoundConflict {
     arbiters: Vec<Arbiter>,
+    /// `ON CONFLICT` bez wskazania ograniczenia: wszystkie unikalne.
+    any: bool,
     action: BoundConflictAction,
 }
 
@@ -2156,6 +2171,23 @@ fn no_arbiter() -> Error {
     sql_err("55000", "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters")
 }
 
+/// Ograniczenia tabeli dla `ON CONFLICT DO NOTHING` bez wskazania.
+fn all_arbiters(t: &Table) -> Result<Vec<Arbiter>> {
+    let mut out = Vec::new();
+    if !t.primary_key.is_empty() {
+        out.push(Arbiter::PrimaryKey);
+    }
+    for (i, ix) in t.indexes.iter().enumerate() {
+        if ix.defer != Deferral::Never {
+            return Err(no_arbiter());
+        }
+        if ix.unique && ix.is_btree() || !ix.exclude.is_empty() {
+            out.push(Arbiter::Index(i));
+        }
+    }
+    Ok(out)
+}
+
 /// Wiąże klauzulę `ON CONFLICT`: wyznacza pasujące indeksy/ograniczenia (arbitrów) oraz akcję DO NOTHING / DO UPDATE.
 fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Result<BoundConflict> {
     let t = &target.table;
@@ -2164,21 +2196,7 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
     let single = scope(vis, shape);
     let tb = Binder { tables: &single, ..*b };
     let arbiters = match &oc.target {
-        None => {
-            let mut out = Vec::new();
-            if !t.primary_key.is_empty() {
-                out.push(Arbiter::PrimaryKey);
-            }
-            for (i, ix) in t.indexes.iter().enumerate() {
-                if ix.defer != Deferral::Never {
-                    return Err(no_arbiter());
-                }
-                if ix.unique && ix.is_btree() || !ix.exclude.is_empty() {
-                    out.push(Arbiter::Index(i));
-                }
-            }
-            out
-        }
+        None => all_arbiters(t)?,
         Some(ConflictTarget::Constraint(name)) => {
             // jak w PostgreSQL wskazanie ograniczenia czyta jego kolumny
             let key = t.indexes.iter().find(|ix| ix.constraint && ix.name == name.text).map_or(&t.primary_key, |ix| &ix.columns);
@@ -2231,6 +2249,7 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
                 .transpose()?;
             let mut out = Vec::new();
             if !t.primary_key.is_empty()
+                && t.is_complete(&t.pk_name)
                 && t.primary_key.iter().all(|&c| {
                     bound_parts
                         .iter()
@@ -2242,7 +2261,7 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
                 out.push(Arbiter::PrimaryKey);
             }
             for (i, ix) in t.indexes.iter().enumerate() {
-                if !ix.is_unique() || !ix.is_btree() {
+                if !ix.is_unique() || !ix.is_btree() || !t.is_complete(&ix.name) {
                     continue;
                 }
                 if !access::predicate_matches(ix, bound_pred.as_ref()) {
@@ -2294,7 +2313,7 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
             BoundConflictAction::Update { set, filter, view_base, view_rest }
         }
     };
-    Ok(BoundConflict { arbiters, action })
+    Ok(BoundConflict { arbiters, any: oc.target.is_none(), action })
 }
 
 /// Szuka istniejącego wiersza kolidującego z jednym z arbitrów `ON CONFLICT`.
@@ -2365,6 +2384,7 @@ fn check_unmodified(w: &mut WriteView, env: Env, t: &Table, key: &[u8], old: &[V
     if !env.private && !w.has_private_schema() && !env.shared.objects.has_writing_objects(w, false)? {
         return Ok(());
     }
+    let (t, key) = partition::place(t, key)?;
     let now = BTree::new(&mut *w, t.tree()).get(key)?;
     let same = match now {
         Some(bytes) => encode_row(t, &decode_row(t, key, &bytes)?) == encode_row(t, old),
@@ -2389,6 +2409,7 @@ pub(super) fn update_one_row(
     new: &[Value],
 ) -> Result<Vec<u8>> {
     check_unmodified(w, env, t, key, old, "updated")?;
+    partition::check_place(t, new)?;
     check_row(w, env, t, checks, new)?;
     let new_key = if t.primary_key.is_empty() { key.to_vec() } else { checked_key(t, new)? };
     let key_changed = new_key != key
@@ -2412,7 +2433,7 @@ pub(super) fn update_one_row(
 }
 
 fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
-    let relation = env.relation(w, &ins.table.name)?;
+    let relation = env.named(w, &ins.table)?;
     let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let b = env.binder(&session);
     let target = Target::new(relation, &b, view::Op::Insert)?;
@@ -2492,8 +2513,6 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         let values = query.is_none().then_some(rows.len());
         target.note(&env.cx_rw(read, w), Noted { verb: "Insert", source: query.as_ref().map(|q| &q.0), values, exprs, ..Noted::default() })?;
     }
-    let checks = bind_checks(w, &t, env)?;
-    let generated = bind_generated(w, &t, env)?;
     let instead = target.instead().is_some();
     let mut upd_cols: Vec<usize> = match &conflict {
         Some(BoundConflict { action: BoundConflictAction::Update { set, .. }, .. }) => set.iter().map(|s| s.0).collect(),
@@ -2502,23 +2521,13 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     t.add_generated(&mut upd_cols);
     let track_affected = matches!(conflict, Some(BoundConflict { action: BoundConflictAction::Update { .. }, .. }));
     let has_triggers = t.triggers.iter().any(|tr| !tr.disabled);
-    let (before_ins, before_upd, after_ins, after_upd) = if has_triggers {
+    if has_triggers {
         trigger::fire_before_statement(w, env, &t, Event::Insert, &[])?;
         if track_affected {
             trigger::fire_before_statement(w, env, &t, Event::Update, &upd_cols)?;
         }
-        let bi = target.runner(w, env, Event::Insert, &[])?;
-        let bu = if track_affected {
-            target.runner(w, env, Event::Update, &upd_cols)?
-        } else {
-            None
-        };
-        let ai = trigger::has_after_row(&t, Event::Insert, &[]);
-        let au = track_affected && trigger::has_after_row(&t, Event::Update, &upd_cols);
-        (bi, bu, ai, au)
-    } else {
-        (None, None, false, false)
-    };
+    }
+    let mut spots = Spots::new(&t, &upd_cols, instead)?;
     let rows_volatile = calls_writer(w, env, rows.iter().flatten().chain(limits.exprs()), query.is_some() || instead)?;
     let mut own = late_snapshot(w, read, target.has_subquery() || limits.has_subquery() || conflict.as_ref().is_some_and(BoundConflict::has_subquery) || rows_volatile)?;
     let read = &mut read_from(&mut own, read);
@@ -2537,16 +2546,14 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         }
     }
     let mut count = 0u64;
-    let mut next_id = if t.primary_key.is_empty() && !instead { next_row_id(&mut BTree::new(&mut *w, t.tree()))? } else { 0 };
+    // funkcja z DEFAULT może sama wstawić wiersz do tej tabeli
     let calls_default = omitted.iter().any(|o| routine::is_used(&o.1));
-    // wyzwalacz albo funkcja z DEFAULT mogą same wstawić wiersz do tej tabeli
-    let renumber = before_ins.is_some() || calls_default;
     let mut row = vec![Value::Null; t.columns.len()];
     let mut encoded = Vec::new();
-    // (stary wiersz dla DO UPDATE, nowy wiersz) – do weryfikacji kluczy obcych i wyzwalaczy AFTER po całej instrukcji
-    let mut written: Vec<(Option<Vec<Value>>, Vec<Value>)> = Vec::new();
+    // do weryfikacji kluczy obcych i wyzwalaczy AFTER po całej instrukcji
+    let mut written: Vec<Change> = Vec::new();
     let mut affected: HashSet<Vec<u8>> = HashSet::new();
-    let need_fk = t.checks_writes() || track_affected || after_ins || after_upd;
+    let need_fk = track_affected || spots.has_effects();
     for exprs in rows {
         for (&c, e) in targets.iter().zip(exprs) {
             row[c] = match e {
@@ -2564,9 +2571,10 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
                 row[*c] = eval(e, &[], None)?.into_owned();
             }
         }
-        if let Some(bi) = &before_ins {
-            let Some(new_row) = bi.fire(w, env, &t, None, Some(row.clone()))? else { continue };
-            row = new_row;
+        let at = spots.route(&row)?;
+        if spots.has_triggers(at)? {
+            let Some(new_row) = spots.enter(w, env, row.clone())? else { continue };
+            row = new_row.1;
         }
         if let (Some(v), true) = (&target.view, instead) {
             let cx = env.cx_rw(read, w);
@@ -2576,24 +2584,24 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
             count += 1;
             continue;
         }
-        generated.fill(w, env, &mut row, None)?;
+        let spot = spots.at(w, env, at)?;
+        spot.generated.fill(w, env, &mut row, None)?;
         enforce(w, read, env, &t, &limits.insert, Subject::New, &row)?;
-        check_row(w, env, &t, &checks, &row)?;
-        let key = if t.primary_key.is_empty() {
-            if renumber {
-                next_id = next_row_id(&mut BTree::new(&mut *w, t.tree()))?.max(next_id);
+        spot.check(w, env, &row)?;
+        let key = spot.new_key(w, &row, calls_default)?;
+        let found = match &conflict {
+            None => None,
+            Some(oc) => {
+                let leaf = spot.t.clone();
+                let arbiters = spots.arbiters(w, env, at, oc)?;
+                find_conflict(w, env, &leaf, arbiters, &key, &row)?.map(|found| (oc, found))
             }
-            next_id += 1;
-            (next_id - 1).to_be_bytes().to_vec()
-        } else {
-            checked_key(&t, &row)?
         };
-        if let Some(oc) = &conflict
-            && let Some((existing_key, existing_row)) = find_conflict(w, env, &t, &oc.arbiters, &key, &row)?
-        {
+        if let Some((oc, (existing_key, existing_row))) = found {
             match &oc.action {
                 BoundConflictAction::Nothing => continue,
                 BoundConflictAction::Update { set, filter, view_base, view_rest } => {
+                    let existing_key = spots.whole_key(at, existing_key);
                     if affected.contains(&existing_key) || env.is_touched(&t, &existing_key) {
                         return Err(sql_err("21000", "ON CONFLICT DO UPDATE command cannot affect row a second time")
                             .with_hint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values."));
@@ -2641,18 +2649,20 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
                     if !matches {
                         continue;
                     }
-                    let mut new_row = match &before_upd {
-                        Some(bu) => match bu.fire(w, env, &t, Some(&existing_row), Some(new_row))? {
-                            Some(r) => r,
-                            None => continue,
-                        },
-                        None => new_row,
-                    };
-                    generated.fill(w, env, &mut new_row, None)?;
+                    let Some(mut new_row) = spots.fire(w, env, at, Event::Update, Some(&existing_row), Some(new_row))? else { continue };
+                    let spot = spots.at(w, env, at)?;
+                    spot.generated.fill(w, env, &mut new_row, None)?;
                     enforce(w, read, env, &t, &limits.update, Subject::New, &new_row)?;
-                    let new_key = update_one_row(w, env, &t, &checks, &existing_key, &existing_row, &new_row)?;
-                    env.touch(&t, &existing_key);
-                    env.touch(&t, &new_key);
+                    let place = (spot.t.clone(), partition::place(&t, &existing_key)?.1);
+                    if spots.route(&new_row)? != at {
+                        return Err(sql_err("0A000", "invalid ON UPDATE specification")
+                            .with_detail("The result tuple would appear in a different partition than the original tuple."));
+                    }
+                    let spot = spots.at(w, env, at)?;
+                    let new_key = update_one_row(w, env, &spot.t, &spot.checks, place.1, &existing_row, &new_row)?;
+                    env.touch(&place.0, place.1);
+                    env.touch(&place.0, &new_key);
+                    let new_key = spots.whole_key(at, new_key);
                     affected.remove(&existing_key);
                     affected.insert(new_key);
                     match &target.view {
@@ -2666,22 +2676,15 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
                     }
                     count += 1;
                     if need_fk {
-                        written.push((Some(existing_row), new_row));
+                        written.push(Change::at(at, Some(existing_row), Some(new_row)));
                     }
                     continue;
                 }
             }
         }
-        // jak `insert_row`, tylko bez alokacji na wiersz: kodowanie trafia do wspólnego bufora
-        encoded.clear();
-        encode_row_into(&mut encoded, &t, &row);
-        if !BTree::new(&mut *w, t.tree()).insert_new(&key, &encoded)? {
-            return Err(duplicate(&t, &t.pk_name, &t.primary_key, &row));
-        }
-        t.indexes.iter().try_for_each(|ix| add_index_entry(w, env, &t, ix, &key, &row))?;
-        env.touch(&t, &key);
+        spots.at(w, env, at)?.put(w, env, &key, &row, &mut encoded)?;
         if track_affected {
-            affected.insert(key);
+            affected.insert(spots.whole_key(at, key));
         }
         match &target.view {
             None => returning.add(&row, None, Some(&row))?,
@@ -2695,34 +2698,11 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         }
         count += 1;
         if need_fk {
-            written.push((None, row.clone()));
+            written.push(Change::at(at, None, Some(row.clone())));
         }
     }
     let mut effects = Effects::default();
-    if !written.is_empty() {
-        if t.checks_writes() {
-            effects.written(&t, written.iter().map(|(old, new)| (old.as_deref(), new.as_slice())));
-        }
-        if track_affected {
-            let updated: Vec<_> = written
-                .iter()
-                .filter_map(|(old, new)| old.as_deref().map(|o| (o, Some(new.as_slice()))))
-                .collect();
-            if !updated.is_empty() {
-                effects.removed(w, env, &t, updated.into_iter())?;
-            }
-        }
-        if after_ins || after_upd {
-            let (none, upd_cols) = (Arc::default(), Arc::from(upd_cols.as_slice()));
-            for (old, new) in &written {
-                match old {
-                    None if after_ins => effects.push_after_row(t.clone(), Event::Insert, &none, None, Some(new.clone())),
-                    Some(o) if after_upd => effects.push_after_row(t.clone(), Event::Update, &upd_cols, Some(o.clone()), Some(new.clone())),
-                    _ => {}
-                }
-            }
-        }
-    }
+    spots.settle(w, env, written, &mut effects)?;
     if has_triggers {
         if track_affected {
             effects.end_statement(&t, Event::Update, &upd_cols);
@@ -2808,21 +2788,36 @@ pub(super) fn update_rows(
     rows: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)>,
     effects: &mut Effects,
 ) -> Result<()> {
+    let checks = bind_checks(w, t, env)?;
+    rewrite_rows(w, env, t, &checks, set, rows.iter())?;
+    effects.written(t, rows.iter().map(|(_, old, new)| (Some(old.as_slice()), new.as_slice())));
+    effects.removed(w, env, t, rows.iter().map(|(_, old, new)| (old.as_slice(), Some(new.as_slice()))))
+}
+
+/// [`update_rows`] bez skutków dla kluczy obcych.
+fn rewrite_rows<'r>(
+    w: &mut WriteView,
+    env: Env,
+    t: &Table,
+    checks: &Checks,
+    set: &[usize],
+    rows: impl Iterator<Item = &'r (Vec<u8>, Vec<Value>, Vec<Value>)> + Clone,
+) -> Result<()> {
     let affected: Vec<usize> = (0..t.indexes.len()).filter(|&i| t.indexes[i].depends_on(set)).collect();
     // SET nie rusza kolumn klucza głównego: klucz z definicji się nie zmienia, nie ma go po co liczyć na nowo
     let pk_touched = !t.primary_key.is_empty() && set.iter().any(|c| t.primary_key.contains(c));
-    let checks = bind_checks(w, t, env)?;
     if rowlock::active() {
         // zmiana kolumny klucza (głównego albo unikalnego, na który mogą wskazywać klucze obce) to mocniejsza blokada
         let key = |c: &usize| t.primary_key.contains(c) || t.indexes.iter().any(|ix| ix.unique && ix.columns.contains(c));
         let mode = if set.iter().any(key) { Mode::Update } else { Mode::NoKeyUpdate };
-        rows.iter().try_for_each(|(key, _, _)| rowlock::write(t.id, &t.name, key, mode))?;
+        rows.clone().try_for_each(|(key, _, _)| rowlock::write(t.id, &t.name, key, mode))?;
     }
     let mut moved = Vec::new();
     let mut entries = Vec::new();
     let mut encoded = Vec::new();
-    for (key, old, new) in &rows {
-        check_row(w, env, t, &checks, new)?;
+    for (key, old, new) in rows {
+        partition::check_place(t, new)?;
+        check_row(w, env, t, checks, new)?;
         let new_key = if pk_touched { Some(checked_key(t, new)?) } else { None };
         env.touch(t, key);
         if new_key.as_ref().is_some_and(|nk| nk != key) {
@@ -2853,8 +2848,7 @@ pub(super) fn update_rows(
     for (key, row, changed) in &entries {
         changed.iter().try_for_each(|&i| add_index_entry(w, env, t, &t.indexes[i], key, row))?;
     }
-    effects.written(t, rows.iter().map(|(_, old, new)| (Some(old.as_slice()), new.as_slice())));
-    effects.removed(w, env, t, rows.iter().map(|(_, old, new)| (old.as_slice(), Some(new.as_slice()))))
+    Ok(())
 }
 
 /// Lista SET: zmieniane kolumny tabeli i wyrażenia z ich nowymi wartościami. Na końcu kolumn, już bez wyrażeń, stoją zależne kolumny
@@ -2873,7 +2867,7 @@ fn keeps_old(w: &mut WriteView, env: Env, t: &Table, set: &[usize]) -> Result<bo
     Ok(set.iter().any(|c| t.primary_key.contains(c))
         || t.indexes.iter().any(|ix| ix.depends_on(set))
         || t.checks_writes() // porównuje stary klucz z nowym
-        || !env.shared.objects.referrers(w, env.private, &t.schema, &t.name)?.is_empty())
+        || foreign::is_referenced(w, env, t)?)
 }
 
 /// Jak [`add_index_entry`], ale dla zwykłego indeksu B+drzewa bez funkcji i GIN/HNSW używa podanych buforów `idx_key`/`idx_val`
@@ -3048,9 +3042,9 @@ pub struct InsertPlan {
 }
 
 fn shared_insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Option<InsertPlan>> {
-    let Relation::Table(t) = env.relation(w, &ins.table.name)? else { return Ok(None) };
-    // plan z pamięci nie pyta o uprawnienia do kolumn ani nie ukrywa szczegółów błędów
-    if t.triggers.iter().any(|tr| !tr.disabled) || env.limited(w, &t)? || !env.shared.objects.allows(w, false, || Object::table(&t), privileges::SELECT | privileges::INSERT)? {
+    let Relation::Table(t) = env.named(w, &ins.table)? else { return Ok(None) };
+    // plan z pamięci nie pyta o uprawnienia do kolumn ani nie ukrywa szczegółów błędów; nie zna też partycji
+    if t.is_partitioned() || t.parent.is_some() || t.triggers.iter().any(|tr| !tr.disabled) || env.limited(w, &t)? || !env.shared.objects.allows(w, false, || Object::table(&t), privileges::SELECT | privileges::INSERT)? {
         return Ok(None);
     }
     if ins.rows.is_empty() || !ins.paths.is_empty() {
@@ -3120,9 +3114,9 @@ fn shared_insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Option<Ins
 }
 
 fn shared_modify(w: &mut WriteView, env: Env, table: &TableRef, update: Option<&Update>, filter: Option<&Expr>) -> Result<Option<ChangeKind>> {
-    let Relation::Table(t) = env.relation(w, &table.name)? else { return Ok(None) };
+    let Relation::Table(t) = env.named(w, table)? else { return Ok(None) };
     let right = if update.is_some() { privileges::UPDATE } else { privileges::DELETE };
-    if t.triggers.iter().any(|tr| !tr.disabled) || env.limited(w, &t)? || !env.shared.objects.allows(w, false, || Object::table(&t), privileges::SELECT | right)? {
+    if t.is_partitioned() || t.parent.is_some() || t.triggers.iter().any(|tr| !tr.disabled) || env.limited(w, &t)? || !env.shared.objects.allows(w, false, || Object::table(&t), privileges::SELECT | right)? {
         return Ok(None);
     }
     let target = Target::plain(t.clone());
@@ -3468,7 +3462,7 @@ fn change(w: &mut WriteView, env: Env, c: &SharedChange) -> Result<Outcome> {
 }
 
 fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
-    let relation = env.relation(w, &u.table.name)?;
+    let relation = env.named(w, &u.table)?;
     let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let plain = env.binder(&session);
     let target = Target::new(relation, &plain, view::Op::Update)?;
@@ -3521,8 +3515,8 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
         Some(f) => Some(Pairs::new(materialize(w, &mut read_from(&mut own_eval, read), env, f)?, rest.as_ref(), target.extended_width())),
         None => None,
     };
-    let before_upd = target.runner(w, env, Event::Update, &columns)?;
-    if let Some(bu) = before_upd {
+    let mut spots = Spots::new(&t, &columns, instead)?;
+    if spots.row_by_row() || !t.is_partitioned() && target.runner(w, env, Event::Update, &columns)?.is_some() {
         let mut candidates = Vec::new();
         {
             let read_eval = &mut read_from(&mut own_eval, read);
@@ -3566,25 +3560,21 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
             }
         }
         drop(own_eval);
-        let checks = bind_checks(w, &t, env)?;
         let mut own = late_snapshot(w, read, target.has_subquery() || limits.has_subquery())?;
         let read = &mut read_from(&mut own, read);
-        let mut written: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+        let mut written: Vec<Change> = Vec::new();
         let mut count = 0u64;
         for (key, old, proposed, side) in candidates {
-            let Some(mut new) = bu.fire(w, env, &t, Some(&old), Some(proposed))? else { continue };
-            generated.fill(w, env, &mut new, None)?;
-            enforce(w, read, env, &t, &limits.update, Subject::New, &new)?;
-            if !instead {
-                let new_key = update_one_row(w, env, &t, &checks, &key, &old, &new)?;
-                env.touch(&t, &key);
-                env.touch(&t, &new_key);
-            }
+            let Some(change) = spots.change(w, env, read, &limits.update, &key, &old, proposed)? else { continue };
+            let Some(new) = &change.new else {
+                written.push(Change { old: Some(old), ..change });
+                continue;
+            };
             match &target.view {
                 Some(v) => {
                     let cx = env.cx_rw(read, w);
-                    let extended = v.extend(&new, Some(&cx))?;
-                    v.check(&extended, &new, Some(&cx))?;
+                    let extended = v.extend(new, Some(&cx))?;
+                    v.check(&extended, new, Some(&cx))?;
                     if !returning.items.is_empty() {
                         let before = v.extend(&old, Some(&cx))?;
                         returning.add(&[&extended[..], &side].concat(), Some(&before), Some(&extended))?;
@@ -3592,25 +3582,17 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
                 }
                 None => {
                     if !returning.items.is_empty() {
-                        returning.add(&[&new[..], &side].concat(), Some(&old), Some(&new))?;
+                        returning.add(&[&new[..], &side].concat(), Some(&old), Some(new))?;
                     }
                 }
             }
             count += 1;
             if !instead {
-                written.push((old, new));
+                written.push(Change { old: Some(old), ..change });
             }
         }
         let mut effects = Effects::default();
-        if !written.is_empty() {
-            effects.written(&t, written.iter().map(|(old, new)| (Some(old.as_slice()), new.as_slice())));
-            effects.removed(w, env, &t, written.iter().map(|(old, new)| (old.as_slice(), Some(new.as_slice()))))?;
-            if after_row {
-                for (old, new) in written {
-                    effects.push_after_row(t.clone(), Event::Update, &after_columns, Some(old), Some(new));
-                }
-            }
-        }
+        spots.settle(w, env, written, &mut effects)?;
         effects.end_statement(&t, Event::Update, &columns);
         if !effects.is_empty() {
             env.settle(w, effects)?;
@@ -3686,15 +3668,20 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
     let mut own = late_snapshot(w, read, !checked.is_empty() && target.has_subquery())?;
     let read = &mut read_from(&mut own, read);
     let mut effects = Effects::default();
-    if after_row {
-        for (_, old, new) in &rows {
-            effects.push_after_row(t.clone(), Event::Update, &after_columns, Some(old.clone()), Some(new.clone()));
-        }
-    }
     if eval_volatile {
         rows.iter().try_for_each(|(key, old, _)| check_unmodified(w, env, &t, key, old, "updated"))?;
     }
-    update_rows(w, env, &t, &columns, rows, &mut effects)?;
+    if t.is_partitioned() {
+        let changes = spots.update(w, env, rows)?;
+        spots.settle(w, env, changes, &mut effects)?;
+    } else {
+        if after_row {
+            for (_, old, new) in &rows {
+                effects.push_after_row(t.clone(), Event::Update, &after_columns, Some(old.clone()), Some(new.clone()));
+            }
+        }
+        update_rows(w, env, &t, &columns, rows, &mut effects)?;
+    }
     if let Some(v) = &target.view {
         let cx = env.cx_rw(read, w);
         for row in &checked {
@@ -3714,7 +3701,8 @@ fn clears<'r, P: PageRead>(p: &mut P, env: Env, relation: &'r Relation) -> Resul
         && env.changes.is_none()
         && !t.triggers.iter().any(|tr| !tr.disabled)
         && !env.limited(p, t)?
-        && env.shared.objects.referrers(p, env.private, &t.schema, &t.name)?.is_empty()
+        && !t.is_partitioned()
+        && !foreign::is_referenced(p, env, t)?
     {
         return Ok(Some(t));
     }
@@ -3727,7 +3715,7 @@ fn note_clear(cx: &Cx, t: &Table) -> Result<()> {
 }
 
 fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, filter: Option<&Expr>, returning: &super::ast::Returning, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
-    let relation = env.relation(w, &table.name)?;
+    let relation = env.named(w, table)?;
     if using.is_none()
         && filter.is_none()
         && returning.is_empty()
@@ -3785,8 +3773,8 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
     let after_row = trigger::has_after_row(&t, Event::Delete, &[]);
     let no_columns = Arc::default();
     let instead = target.instead().is_some();
-    let before_del = target.runner(w, env, Event::Delete, &[])?;
-    if let Some(bd) = before_del {
+    if t.is_partitioned() || target.runner(w, env, Event::Delete, &[])?.is_some() {
+        let mut spots = Spots::new(&t, &[], instead)?;
         let eval_volatile = calls_writer(w, env, filter.iter().chain(&rest), from.is_some() || instead || target.has_subquery())?;
         let mut own_eval = late_snapshot(w, read, eval_volatile)?;
         let candidates: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)> = {
@@ -3841,27 +3829,17 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
         let mut deleted = Vec::new();
         let mut count = 0u64;
         for (key, row, ret) in candidates {
-            if bd.fire(w, env, &t, Some(&row), None)?.is_none() {
-                continue;
-            }
+            let Some(at) = spots.delete(w, env, &key, &row)? else { continue };
             if !returning.items.is_empty() {
                 returning.add(&ret, Some(&ret), None)?;
             }
             count += 1;
             if !instead {
-                delete_one_row(w, env, &t, &key, &row)?;
-                deleted.push(row);
+                deleted.push(Change::at(at, Some(row), None));
             }
         }
         let mut effects = Effects::default();
-        if !deleted.is_empty() {
-            effects.removed(w, env, &t, deleted.iter().map(|r| (r.as_slice(), None)))?;
-            if after_row {
-                for row in deleted {
-                    effects.push_after_row(t.clone(), Event::Delete, &no_columns, Some(row), None);
-                }
-            }
-        }
+        spots.settle(w, env, deleted, &mut effects)?;
         effects.end_statement(&t, Event::Delete, &[]);
         if !effects.is_empty() {
             env.settle(w, effects)?;
@@ -4251,7 +4229,7 @@ fn merge_twice() -> Error {
 }
 
 fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
-    let relation = env.relation(w, &m.table.name)?;
+    let relation = env.named(w, &m.table)?;
     let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let plain = env.binder(&session);
     let target = Target::for_merge(relation, &plain, m)?;
@@ -4409,8 +4387,6 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
         let exprs = view_rest.iter().chain([&on]).chain(clauses.iter().flat_map(BoundMergeClause::exprs)).collect();
         target.note(&cx, Noted { verb: "Merge", reads: true, filter: view_base.as_ref(), key, source: Some(&from.plan), exprs, ..Noted::default() })?;
     }
-    let checks = bind_checks(w, &t, env)?;
-    let generated = bind_generated(w, &t, env)?;
     let has_ins = clauses.iter().any(|cl| matches!(cl.action, BoundMergeAction::Insert { .. }));
     let has_del = clauses.iter().any(|cl| matches!(cl.action, BoundMergeAction::Delete));
     let mut upd_cols = Vec::new();
@@ -4476,24 +4452,11 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
 
     let mut matched_by_source = vec![false; target_rows.len()];
     let mut affected = vec![false; target_rows.len()];
-    let mut next_id = if t.primary_key.is_empty() && !instead { next_row_id(&mut BTree::new(&mut *w, t.tree()))? } else { 0 };
-    let mut written: Vec<(_, _)> = Vec::new();
+    let mut written: Vec<Change> = Vec::new();
     let mut count = 0u64;
     let mut merged = [0u64; 3]; // wstawione, zmienione, usunięte
-    let after_ins = has_ins && trigger::has_after_row(&t, Event::Insert, &[]);
-    let after_del = has_del && trigger::has_after_row(&t, Event::Delete, &[]);
-    let after_any_upd = has_upd && trigger::has_after_row(&t, Event::Update, &upd_cols);
-    let before_ins = target.runner(w, env, Event::Insert, &[])?;
-    let before_del = target.runner(w, env, Event::Delete, &[])?;
-    let before_upd: Vec<Option<RowRunner>> = clauses
-        .iter()
-        .map(|cl| match &cl.action {
-            BoundMergeAction::Update(_) => target.runner(w, env, Event::Update, &upd_cols),
-            _ => Ok(None),
-        })
-        .collect::<Result<_>>()?;
+    let mut spots = Spots::new(&t, &upd_cols, instead)?;
     let calls_default = clauses.iter().any(|c| matches!(&c.action, BoundMergeAction::Insert { values, omitted, .. } if values.iter().chain(omitted.iter().map(|o| &o.1)).any(routine::is_used)));
-    let renumber = before_ins.is_some() || calls_default;
 
     // 2. Złączenie: dla każdego wiersza źródła dopasowujemy wiersze celu
     for src in &source.rows {
@@ -4548,15 +4511,8 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         return Err(merge_twice());
                     }
                     let (ref key, ref old) = target_rows[ti];
-                    if let Some(bd) = &before_del
-                        && bd.fire(w, env, &t, Some(old), None)?.is_none()
-                    {
-                        continue;
-                    }
-                    if !instead {
-                        affected[ti] = true;
-                        delete_one_row(w, env, &t, key, old)?;
-                    }
+                    let Some(at) = spots.delete(w, env, key, old)? else { continue };
+                    affected[ti] = !instead;
                     if !returning.items.is_empty() {
                         let mut ret = Vec::with_capacity(ext + source_width + 1);
                         ret.extend_from_slice(&target_exts[ti]);
@@ -4565,7 +4521,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         returning.add(&ret, Some(&target_exts[ti]), None)?;
                     }
                     if !instead {
-                        written.push((Some(old.clone()), None));
+                        written.push(Change::at(at, Some(old.clone()), None));
                     }
                     count += 1;
                     merged[2] += 1;
@@ -4584,27 +4540,18 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         }
                         new
                     };
-                    let mut new = match &before_upd[idx] {
-                        Some(bu) => match bu.fire(w, env, &t, Some(old), Some(new))? {
-                            Some(r) => r,
-                            None => continue,
-                        },
-                        None => new,
+                    let Some(change) = spots.change(w, env, read, &limits.update, key, old, new)? else { continue };
+                    affected[ti] = !instead;
+                    let Some(new) = &change.new else {
+                        written.push(Change { old: Some(old.clone()), ..change });
+                        continue;
                     };
-                    generated.fill(w, env, &mut new, None)?;
-                    enforce(w, read, env, &t, &limits.update, Subject::New, &new)?;
-                    if !instead {
-                        affected[ti] = true;
-                        let new_key = update_one_row(w, env, &t, &checks, key, old, &new)?;
-                        env.touch(&t, key);
-                        env.touch(&t, &new_key);
-                    }
                     let new_ext = match &target.view {
                         None => Cow::Borrowed(new.as_slice()),
                         Some(v) => {
                             let cx = env.cx_rw(read, w);
-                            let extended = v.extend(&new, Some(&cx))?;
-                            v.check(&extended, &new, Some(&cx))?;
+                            let extended = v.extend(new, Some(&cx))?;
+                            v.check(&extended, new, Some(&cx))?;
                             extended
                         }
                     };
@@ -4616,7 +4563,8 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         returning.add(&ret, Some(&target_exts[ti]), Some(&new_ext))?;
                     }
                     if !instead {
-                        written.push((Some(old.clone()), Some(new)));
+                        drop(new_ext);
+                        written.push(Change { old: Some(old.clone()), ..change });
                     }
                     count += 1;
                     merged[1] += 1;
@@ -4656,28 +4604,12 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     }
                     row
                 };
-                let mut new = match &before_ins {
-                    Some(bi) => match bi.fire(w, env, &t, None, Some(new))? {
-                        Some(r) => r,
-                        None => continue,
-                    },
-                    None => new,
-                };
-                generated.fill(w, env, &mut new, None)?;
+                let Some((at, mut new)) = spots.enter(w, env, new)? else { continue };
+                let spot = spots.at(w, env, at)?;
+                spot.generated.fill(w, env, &mut new, None)?;
                 enforce(w, read, env, &t, &limits.insert, Subject::New, &new)?;
                 if !instead {
-                    check_row(w, env, &t, &checks, &new)?;
-                    let key = if t.primary_key.is_empty() {
-                        if renumber {
-                            next_id = next_row_id(&mut BTree::new(&mut *w, t.tree()))?.max(next_id);
-                        }
-                        next_id += 1;
-                        (next_id - 1).to_be_bytes().to_vec()
-                    } else {
-                        checked_key(&t, &new)?
-                    };
-                    insert_row(w, env, &t, &key, &new)?;
-                    env.touch(&t, &key);
+                    spot.insert(w, env, &new, calls_default)?;
                 }
                 let new_ext = match &target.view {
                     None => Cow::Borrowed(new.as_slice()),
@@ -4696,7 +4628,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     returning.add(&ret, None, Some(&new_ext))?;
                 }
                 if !instead {
-                    written.push((None, Some(new)));
+                    written.push(Change::at(at, None, Some(new)));
                 }
                 count += 1;
                 merged[0] += 1;
@@ -4735,14 +4667,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                 _ if env.is_touched(&t, key) => return Err(merge_twice()),
                 BoundMergeAction::Delete => {
                     enforce(w, read, env, &t, &limits.old_delete, Subject::Target, old)?;
-                    if let Some(bd) = &before_del
-                        && bd.fire(w, env, &t, Some(old), None)?.is_none()
-                    {
-                        continue;
-                    }
-                    if !instead {
-                        delete_one_row(w, env, &t, key, old)?;
-                    }
+                    let Some(at) = spots.delete(w, env, key, old)? else { continue };
                     if !returning.items.is_empty() {
                         let mut ret = Vec::with_capacity(ext + source_width + 1);
                         ret.extend_from_slice(&target_exts[ti]);
@@ -4751,7 +4676,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         returning.add(&ret, Some(&target_exts[ti]), None)?;
                     }
                     if !instead {
-                        written.push((Some(old.clone()), None));
+                        written.push(Change::at(at, Some(old.clone()), None));
                     }
                     count += 1;
                     merged[2] += 1;
@@ -4766,26 +4691,17 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         }
                         new
                     };
-                    let mut new = match &before_upd[idx] {
-                        Some(bu) => match bu.fire(w, env, &t, Some(old), Some(new))? {
-                            Some(r) => r,
-                            None => continue,
-                        },
-                        None => new,
+                    let Some(change) = spots.change(w, env, read, &limits.update, key, old, new)? else { continue };
+                    let Some(new) = &change.new else {
+                        written.push(Change { old: Some(old.clone()), ..change });
+                        continue;
                     };
-                    generated.fill(w, env, &mut new, None)?;
-                    enforce(w, read, env, &t, &limits.update, Subject::New, &new)?;
-                    if !instead {
-                        let new_key = update_one_row(w, env, &t, &checks, key, old, &new)?;
-                        env.touch(&t, key);
-                        env.touch(&t, &new_key);
-                    }
                     let new_ext = match &target.view {
                         None => Cow::Borrowed(new.as_slice()),
                         Some(v) => {
                             let cx = env.cx_rw(read, w);
-                            let extended = v.extend(&new, Some(&cx))?;
-                            v.check(&extended, &new, Some(&cx))?;
+                            let extended = v.extend(new, Some(&cx))?;
+                            v.check(&extended, new, Some(&cx))?;
                             extended
                         }
                     };
@@ -4797,7 +4713,8 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         returning.add(&ret, Some(&target_exts[ti]), Some(&new_ext))?;
                     }
                     if !instead {
-                        written.push((Some(old.clone()), Some(new)));
+                        drop(new_ext);
+                        written.push(Change { old: Some(old.clone()), ..change });
                     }
                     count += 1;
                     merged[1] += 1;
@@ -4809,52 +4726,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
 
     // 4. Rozliczenie kluczy obcych i wyzwalaczy AFTER dla wszystkich wstawień, zmian i usunięć
     let mut effects = Effects::default();
-    if !written.is_empty() {
-        if t.checks_writes() {
-            effects.written(
-                &t,
-                written.iter().filter_map(|(old, new)| new.as_deref().map(|n| (old.as_deref(), n))),
-            );
-        }
-        // `Effects::removed` wymaga jednorodnych wywołań (osobno UPDATE dla ON UPDATE, osobno DELETE dla ON DELETE)
-        let updated: Vec<_> = written
-            .iter()
-            .filter_map(|(old, new)| match (old.as_deref(), new.as_deref()) {
-                (Some(o), Some(n)) => Some((o, Some(n))),
-                _ => None,
-            })
-            .collect();
-        if !updated.is_empty() {
-            effects.removed(w, env, &t, updated.into_iter())?;
-        }
-        let deleted: Vec<_> = written
-            .iter()
-            .filter_map(|(old, new)| match (old.as_deref(), new.as_deref()) {
-                (Some(o), None) => Some((o, None)),
-                _ => None,
-            })
-            .collect();
-        if !deleted.is_empty() {
-            effects.removed(w, env, &t, deleted.into_iter())?;
-        }
-        if after_ins || after_del || after_any_upd {
-            let (none, upd_cols) = (Arc::default(), Arc::from(upd_cols.as_slice()));
-            for (old, new) in &written {
-                match (old, new) {
-                    (None, Some(n)) if after_ins => {
-                        effects.push_after_row(t.clone(), Event::Insert, &none, None, Some(n.clone()));
-                    }
-                    (Some(o), None) if after_del => {
-                        effects.push_after_row(t.clone(), Event::Delete, &none, Some(o.clone()), None);
-                    }
-                    (Some(o), Some(n)) if after_any_upd => {
-                        effects.push_after_row(t.clone(), Event::Update, &upd_cols, Some(o.clone()), Some(n.clone()));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
+    spots.settle(w, env, written, &mut effects)?;
     // kolejność jak w PostgreSQL (`fireASTriggers`)
     if has_del {
         effects.end_statement(&t, Event::Delete, &[]);
