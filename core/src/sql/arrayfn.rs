@@ -528,7 +528,7 @@ fn quantify_test(op: BinOp, all: bool, left: Typed, right: Typed) -> Result<Type
     let Some(elem) = (if let Ty::Is(t) = right.1 { t.element() } else { None }) else {
         return Err(sql_err("42809", "op ANY/ALL (array) requires array on right side"));
     };
-    let (test, left) = Quantifier::new(op, all, left, elem, right.2)?;
+    let (test, left) = Quantifier::new(op, all, left, elem, right.2, true)?;
     Ok(call_with(ArrayFn::QuantifiedTest(test), vec![left, right.0], DataType::Boolean, Collation::default(), Derivation::None))
 }
 

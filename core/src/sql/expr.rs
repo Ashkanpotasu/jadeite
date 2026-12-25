@@ -189,13 +189,17 @@ pub struct Quantifier {
 }
 
 impl Quantifier {
-    /// Warunek i lewa strona do policzenia. `elem` i `deriv` opisują wartości z prawej strony.
-    pub fn new(op: BinOp, all: bool, left: Typed, elem: DataType, deriv: Derivation) -> Result<(Quantifier, Bound)> {
+    /// Warunek i lewa strona do policzenia. `elem` i `deriv` opisują wartości z prawej strony, a `array` mówi, czy to tablica, czy
+    /// podzapytanie (PostgreSQL ma dla nich różne błędy).
+    pub fn new(op: BinOp, all: bool, left: Typed, elem: DataType, deriv: Derivation, array: bool) -> Result<(Quantifier, Bound)> {
         // literał bez typu zostaje w warunku, bo typ nadaje mu dopiero operator
         let x = if left.1 == Ty::Unknown { left.0.clone() } else { Bound::Column(0) };
         let (test, ty, _) = binary(op, (x, left.1, left.2), (Bound::Column(1), Ty::Is(elem), deriv))?;
         if ty != Ty::Is(DataType::Boolean) {
-            return Err(sql_err("42809", "op ANY/ALL (array) requires operator to yield boolean"));
+            return Err(match array {
+                true => sql_err("42809", "op ANY/ALL (array) requires operator to yield boolean"),
+                false => sql_err("42804", format!("row comparison operator must yield type boolean, not type {}", ty.name())),
+            });
         }
         Ok((Quantifier { test: Box::new(test), all }, left.0))
     }
@@ -1518,7 +1522,7 @@ impl<'a> Binder<'a> {
             Expr::Quantified { expr, op, all, select, pos } => {
                 let (plan, ty, right_deriv) = at(self.subquery(select, true), *pos)?;
                 if !op.compares() {
-                    let (test, expr) = at(Quantifier::new(*op, *all, self.bind(expr)?, ty, right_deriv), *pos)?;
+                    let (test, expr) = at(Quantifier::new(*op, *all, self.bind(expr)?, ty, right_deriv, false), *pos)?;
                     return Ok(typed(Bound::Subquery(Box::new(Subquery::new(SubqueryKind::Test { expr, test }, plan))), BOOL));
                 }
                 // sama zgodność typów; wartości podzapytania poznamy przy wykonaniu

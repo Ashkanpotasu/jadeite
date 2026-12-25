@@ -36,6 +36,7 @@ fn arrays_on_the_right() {
         ("SELECT int4range(1,5) @> ANY (ARRAY[7,3]), int4range(1,5) && ALL ('{\"[8,9)\",\"[3,4)\"}'::int4range[])", "true|false"),
         ("SELECT to_tsvector('simple', 'cats') @@ ANY (ARRAY['dog'::tsquery, 'cats'])", "true"),
         ("SELECT 5 + ANY (ARRAY[1, 5])", "42809 op ANY/ALL (array) requires operator to yield boolean"),
+        ("SELECT 5 + ANY (SELECT 1)", "42804 row comparison operator must yield type boolean, not type integer"),
         ("SELECT 5 ~ ANY (ARRAY[1, 5])", "42883 operator does not exist: integer ~ integer"),
         ("SELECT 'a' LIKE ANY ('x'::text)", "42809 op ANY/ALL (array) requires array on right side"),
         ("SELECT 'a' LIKE ANY (ARRAY['a']) ESCAPE 'x'", "42601 syntax error at or near \"'x'\""),

@@ -1,0 +1,45 @@
+'abc' LIKE ANY (ARRAY['x%', 'a%'])	t
+'abc' LIKE ALL (ARRAY['x%', 'a%'])	f
+'abc' NOT LIKE ALL ('{x%,y%}')	t
+'abc' NOT LIKE ANY ('{a%,b%}')	t
+'ABC' ILIKE ANY ('{a%,NULL}')	t
+'ABC' ILIKE SOME ('{b%,NULL}')	<NULL>
+'ABC' NOT ILIKE ALL ('{b%,NULL}')	<NULL>
+'a' LIKE ANY ('{}')	f
+'a' LIKE ALL ('{}')	t
+'a' LIKE ANY (NULL::text[])	<NULL>
+NULL LIKE ANY ('{a}')	<NULL>
+'abc' LIKE ANY (SELECT 'a%')	t
+'abc' LIKE ALL (SELECT x FROM (VALUES ('a%'), (NULL)) v(x))	<NULL>
+'abc' NOT LIKE ALL (SELECT 'b%' WHERE false)	t
+'abc' ~ ANY (ARRAY['^x', 'c$'])	t
+'abc' !~ ALL (ARRAY['^x'])	t
+'abc' ~* ANY ('{B}')	t
+'abc' ^@ ANY ('{b,ab}')	t
+'abc' ~ ANY (SELECT '^' || chr(96 + i) FROM generate_series(1, 3) i)	t
+inet '10.0.0.1' << ANY (ARRAY[cidr '10.0.0.0/8', '11.0.0.0/8'])	t
+inet '10.0.0.1' << ANY ('{11.0.0.0/8}')	f
+'{"a":1}'::jsonb ? ANY ('{b,a}')	t
+'{"a":1}'::jsonb @> ANY ('{"{\"a\":1}"}')	t
+'{"a":1}'::jsonb @> ALL (ARRAY['{}', '{"b":1}']::jsonb[])	f
+int4range(1,5) @> ANY (ARRAY[7,3])	t
+int4range(1,5) && ANY (ARRAY['[8,9)', '[3,4)']::int4range[])	t
+to_tsvector('simple', 'cats') @@ ANY (ARRAY['dog'::tsquery, 'cats'])	t
+ARRAY[1,2] @> ANY (ARRAY[ARRAY[1], ARRAY[2]])	ERROR 42883
+5 + ANY (ARRAY[1, 5])	ERROR 42809
+5 + ANY (SELECT 1)	ERROR 42804
+5 ~ ANY (ARRAY[1, 5])	ERROR 42883
+'a' ~ ANY (ARRAY[1, 5])	ERROR 42883
+'a' LIKE ANY ('x'::text)	ERROR 42809
+'a' LIKE ANY (ARRAY['a']) ESCAPE 'x'	ERROR 42601
+'a' SIMILAR TO ANY (ARRAY['a'])	ERROR 42601
+'abc' ~ ANY (ARRAY['('])	ERROR 2201B
+(1, 2) LIKE ANY (ARRAY['a'])	ERROR 42883
+'abc' ~~ 'a%'	t
+'abc' !~~ 'a%'	f
+'ABC' ~~* 'a%'	t
+'ABC' !~~* 'a%'	f
+'x' OPERATOR(pg_catalog.~~) 'x'	t
+'x' ~~ ANY ('{x}')	t
+1 ~~ 2	ERROR 42883
+1 ^@ 'a'	ERROR 42883
