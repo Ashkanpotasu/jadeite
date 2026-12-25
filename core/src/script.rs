@@ -258,6 +258,7 @@ impl Loader {
     }
 
     fn advance(&mut self, tx: &mut Transaction<'_>, end: bool) -> Result<()> {
+        let _script = sql::in_script();
         if self.settings.is_none() {
             self.settings = Some(tx.scope.mark());
             self.check_kind()?;
@@ -866,8 +867,6 @@ fn kind(sql: &str) -> Kind {
             let what = word(0).to_uppercase();
             Kind::Refused(sql_err("0A000", format!("{what} is not supported in a script, which is loaded in one transaction")))
         }
-        // `GRANT rola TO rola` to zwykła instrukcja; `ON` mają tylko uprawnienia do obiektów
-        ("grant" | "revoke", _) if !words.iter().any(|w| w == "on") => Kind::Ordinary,
         ("grant" | "revoke", _) => Kind::Roles,
         ("alter", _) if words.windows(2).any(|w| w[0] == "owner" && w[1] == "to") => Kind::Roles,
         ("set", "session") if word(2) == "authorization" => Kind::Roles,

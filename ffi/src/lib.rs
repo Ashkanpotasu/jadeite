@@ -30,7 +30,7 @@ use wire::{In, Out, Params, sql_error};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Wersja protokołu między tą biblioteką a `Engine.PROTOCOL`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 26;
+pub const PROTOCOL: u32 = 27;
 
 /// Flaga `jd_execute`: zapytanie o metadane (protokół 10).
 const CATALOG: u32 = 1;
@@ -325,7 +325,7 @@ pub unsafe extern "C" fn jd_free(ptr: *mut u8, len: usize) {
     });
 }
 
-/// Otwiera połączenie. Odpowiedź: `[uchwyt u64]`.
+/// Otwiera połączenie. Odpowiedź: `[uchwyt u64][nazwa zalogowanej roli]`.
 ///
 /// # Safety
 /// Wskaźniki z długościami opisują bufory ważne przez czas wywołania; `out_len` wskazuje `size_t`.
@@ -334,13 +334,14 @@ pub unsafe extern "C" fn jd_open(path: *const u8, path_len: usize, settings: *co
     reply(out_len, |out| {
         // SAFETY: jak w opisie funkcji
         let path = unsafe { text(path, path_len)? };
-        let mut settings = Settings::decode(unsafe { bytes(settings, settings_len) })?;
+        let settings = Settings::decode(unsafe { bytes(settings, settings_len) })?;
         if path.is_empty() {
             return Err(sql_error("08001", "the JDBC URL has no database path (expected jdbc:jadeite:<path>)"));
         }
-        let server_dir = settings.server_dir.take();
-        let db = conn::open(path, settings)?;
-        out.u64(register(Handle::Conn(Arc::new(Mutex::new(Conn::new(db, server_dir))), Arc::default())));
+        let c = conn::connect(path, settings)?;
+        let user = c.user().unwrap_or_default();
+        out.u64(register(Handle::Conn(Arc::new(Mutex::new(c)), Arc::default())));
+        out.str(&user);
         Ok(())
     })
 }
@@ -685,7 +686,7 @@ pub unsafe extern "C" fn jd_backup(
             _ => return Err(sql_error("08P01", "invalid message from the JDBC driver: backup mode")),
         };
         let c = self::conn(conn)?;
-        let db = lock(&c).db_arc();
+        let db = lock(&c).administered("back up the database")?;
         db.backup_with(path, BackupOptions { encryption })
     })
 }
@@ -700,7 +701,7 @@ pub unsafe extern "C" fn jd_change_password(conn: u64, password: *const u8, pass
         // SAFETY: jak w opisie funkcji
         let password = unsafe { text(password, password_len)? };
         let c = self::conn(conn)?;
-        let db = lock(&c).db_arc();
+        let db = lock(&c).administered("change the database password")?;
         conn::change_password(&db, password)
     })
 }
@@ -713,7 +714,7 @@ pub unsafe extern "C" fn jd_change_password(conn: u64, password: *const u8, pass
 pub unsafe extern "C" fn jd_checkpoint(conn: u64, out_len: *mut usize) -> *mut u8 {
     reply(out_len, |_| {
         let c = self::conn(conn)?;
-        let db = lock(&c).db_arc();
+        let db = lock(&c).administered("run a checkpoint")?;
         db.checkpoint()
     })
 }
@@ -726,7 +727,7 @@ pub unsafe extern "C" fn jd_checkpoint(conn: u64, out_len: *mut usize) -> *mut u
 pub unsafe extern "C" fn jd_stop_keep_alive(conn: u64, out_len: *mut usize) -> *mut u8 {
     reply(out_len, |_| {
         let c = self::conn(conn)?;
-        let db = lock(&c).db_arc();
+        let db = lock(&c).administered("stop keepAlive")?;
         conn::stop_keep_alive(&db)
     })
 }
@@ -1051,7 +1052,7 @@ mod tests {
             })
         };
         let path = temp("entry");
-        let c = u64::from_le_bytes(at(1, 0, path.to_str().unwrap().as_bytes(), NO_PARAMS, 0, 0).unwrap().try_into().unwrap());
+        let c = u64::from_le_bytes(at(1, 0, path.to_str().unwrap().as_bytes(), NO_PARAMS, 0, 0).unwrap()[..8].try_into().unwrap());
         at(3, c, b"CREATE TABLE t (id INT PRIMARY KEY)", NO_PARAMS, 10, 0).unwrap();
         assert_eq!(at(16, c, &[], &[], 0, 0).unwrap(), 2u64.to_le_bytes()); // numer ostatniej transakcji: utworzenie pliku i tabeli
         assert_eq!(at(15, c, &[], &[], 0, 0).unwrap()[..4], [1, 0, 0, 0]); // jeden indeks: klucz główny

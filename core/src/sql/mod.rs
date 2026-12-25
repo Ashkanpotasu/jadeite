@@ -61,7 +61,8 @@ mod rangefn;
 mod record;
 mod routine;
 mod roles;
-pub(crate) use roles::RoleSource;
+pub(crate) use roles::{Logins, RoleSource, change::in_script, wrong_login};
+pub(crate) use encode::plain_base64 as decode_base64;
 mod rowcmp;
 mod run;
 mod seqmem;
@@ -502,6 +503,19 @@ impl Shared {
         RoleSource { objects: &self.objects, pager }
     }
 
+    /// Loguje rolę: sprawdza hasło i nadaje sesji jej ustawienia.
+    pub(crate) fn log_in(&self, p: &mut dyn PageRead, logins: &Arc<roles::Logins>, session: &SessionHandle, name: &str, password: &str) -> Result<()> {
+        let all = self.objects.roles(p, false)?;
+        let access = self.objects.access(p, false)?;
+        let (role, seat) = roles::log_in(&all, &access, logins, name, password, now())?;
+        session.log_in(role, seat);
+        Ok(())
+    }
+
+    pub(crate) fn has_role(&self, p: &mut dyn PageRead, name: &str) -> Result<bool> {
+        Ok(self.objects.roles(p, false)?.by_name(name).is_some())
+    }
+
     /// Instrukcje, które sięgają do plików i nie przechodzą przez executor (`BACKUP TO`, `RUNSCRIPT`): tylko administrator.
     pub(crate) fn check_file(&self, p: &mut dyn PageRead, private: bool, settings: &Settings, what: &str) -> Result<()> {
         let _acting = roles::enter(settings.identity());
@@ -525,6 +539,8 @@ impl Shared {
             Statement::AlterTable { actions, .. } if !unused => actions.iter().filter_map(|a| if let Alter::Owner(r) = a { name(r) } else { None }).collect(),
             Statement::CreatePolicy(c) => c.roles.iter().flatten().filter_map(name).collect(),
             Statement::AlterPolicy(c) => c.roles.iter().flatten().flatten().filter_map(name).collect(),
+            // gotowych ról PostgreSQL (`pg_read_all_data`) tu nie ma; brak innej roli jest błędem skryptu
+            Statement::GrantRole { roles, .. } => roles.iter().filter_map(name).filter(|n| n.starts_with("pg_")).collect(),
             Statement::SetRole { role: Some(r), .. } => vec![r.text.clone()],
             _ => Vec::new(),
         };

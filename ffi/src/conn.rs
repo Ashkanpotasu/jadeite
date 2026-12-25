@@ -191,6 +191,10 @@ impl Conn {
     /// `server_dir`: katalog serwera, poza którym `BACKUP TO` nie może pisać.
     pub fn new(db: Arc<Db>, server_dir: Option<PathBuf>) -> Conn {
         let session = db.session().handle().clone();
+        Conn::with_session(db, session, server_dir)
+    }
+
+    fn with_session(db: Arc<Db>, session: SessionHandle, server_dir: Option<PathBuf>) -> Conn {
         if let Some(dir) = server_dir {
             session.confine_to(dir);
         }
@@ -290,6 +294,18 @@ impl Conn {
     /// Baza dla długich operacji (kopia zapasowa) wykonywanych bez blokady połączenia.
     pub fn db_arc(&self) -> Arc<Db> {
         self.db.0.clone()
+    }
+
+    /// Baza dla czynności, którą wolno wykonać tylko administratorowi (`what` jak w SQL).
+    pub fn administered(&self, what: &str) -> Result<Arc<Db>, Error> {
+        self.db.attach(&self.session).check_superuser(what)?;
+        Ok(self.db_arc())
+    }
+
+    /// Nazwa roli, do której należy sesja.
+    pub fn user(&self) -> Result<String, Error> {
+        let row = self.db.attach(&self.session).query("SELECT session_user", &[])?.next().transpose()?;
+        Ok(row.and_then(|r| r[0].as_str().map(String::from)).unwrap_or_default())
     }
 
     /// Czy trwa transakcja (jest pisarz, snapshot, savepoint albo błąd czekający na rollback). Savepoint sprzed
@@ -703,13 +719,27 @@ fn buffered(rows: Rows<'_>) -> Result<Outcome, Error> {
 }
 
 /// Ustawienia połączenia z adresu JDBC i `Properties` (klucze sprawdza sterownik w Javie).
+#[derive(Clone)]
 pub struct Settings {
     pub options: Options,
+    /// Hasło szyfrowania bazy (`databasePassword` albo `password`), a przy logowaniu rolą `password` jest hasłem tej roli.
     password: Option<Zeroizing<String>>,
+    database_password: Option<Zeroizing<String>>,
+    login: Option<Login>,
+    /// Pierwsze ustawienie, które dotyczy całej bazy, a nie tylko tego połączenia.
+    shared: Option<String>,
     /// `keepAlive=true`: nazwana baza w pamięci żyje do końca procesu albo [`stop_keep_alive`], nie do zamknięcia ostatniego połączenia.
     keep_alive: bool,
     /// `serverDir`: dodaje go tylko `JadeiteServer` (z adresu JDBC nie przejdzie).
     pub server_dir: Option<PathBuf>,
+}
+
+/// Rola, którą chce się zalogować klient serwera; dodaje ją tylko `JadeiteServer`.
+#[derive(Clone)]
+struct Login {
+    role: String,
+    /// Serwer bez hasła: kto nie podaje istniejącej roli, jest administratorem, jak dawniej.
+    optional: bool,
 }
 
 impl Settings {
@@ -720,10 +750,17 @@ impl Settings {
         let mut password = None;
         let mut keep_alive = false;
         let mut server_dir = None;
+        let (mut database_password, mut login, mut optional, mut shared) = (None, None, false, None);
         for _ in 0..r.u32()? {
             let (key, value) = (r.str()?, r.str()?);
             let bad = || sql_error("22023", format!("invalid value for connection property {key}: \"{value}\""));
+            if !matches!(key, "password" | "databasePassword" | "login" | "loginOptional" | "serverDir") {
+                shared.get_or_insert_with(|| key.to_string());
+            }
             match key {
+                "databasePassword" => database_password = Some(Zeroizing::new(value.to_string())).filter(|p| !p.is_empty()),
+                "login" => login = Some(value.to_string()),
+                "loginOptional" => optional = true,
                 "password" if !value.is_empty() => password = Some(Zeroizing::new(value.to_string())),
                 "password" => password = None,
                 "cachePages" => options.cache_pages = value.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?,
@@ -746,8 +783,15 @@ impl Settings {
         if !r.is_empty() {
             return Err(sql_error("08P01", "invalid message from the JDBC driver: trailing bytes"));
         }
-        options.password = password.as_ref().map(|p| p.as_str().into());
-        Ok(Settings { options, password, keep_alive, server_dir })
+        let login = login.map(|role| Login { role, optional });
+        Ok(Settings { options, password, database_password, login, shared, keep_alive, server_dir })
+    }
+
+    /// To samo z ustalonym hasłem szyfrowania.
+    fn encrypted_with(mut self, password: Option<Zeroizing<String>>) -> Settings {
+        self.options.password = password.as_ref().map(|p| p.as_str().into());
+        self.password = password;
+        self
     }
 }
 
@@ -785,8 +829,66 @@ fn file_key(path: &Path) -> Result<PathBuf, Error> {
     Ok(parent.join(name))
 }
 
+/// Otwiera połączenie: administratora albo zalogowanej roli.
+pub fn connect(path: &str, mut settings: Settings) -> Result<Conn, Error> {
+    let dir = settings.server_dir.take();
+    let own = settings.password.take();
+    let encryption = settings.database_password.take();
+    let Some(login) = settings.login.take() else {
+        return Ok(Conn::new(open(path, settings.encrypted_with(encryption.or(own)))?, dir));
+    };
+    let secret = own.as_ref().map_or("", |p| p.as_str());
+    if login.optional {
+        // nie wiadomo, czym jest `password`, dopóki nie wiadomo, czy jest taka rola
+        let first = open(path, settings.clone().encrypted_with(encryption.clone().or(own.clone())));
+        let db = match first {
+            Err(e) if encryption.is_none() && own.is_some() => {
+                let db = open(path, settings.encrypted_with(None)).ok();
+                db.and_then(|db| if db.has_role(&login.role).unwrap_or(false) { Some(db) } else { release(db); None }).ok_or(e)?
+            }
+            r => r?,
+        };
+        return match db.has_role(&login.role) {
+            Ok(false) => Ok(Conn::new(db, dir)),
+            Ok(true) => log_in(db, &login.role, secret, dir),
+            Err(e) => {
+                release(db);
+                Err(e)
+            }
+        };
+    }
+    if let Some(key) = &settings.shared {
+        return Err(sql_error("42501", format!("connection property {key} can only be set by the server administrator")));
+    }
+    if !exists(path)? {
+        // o tym, że bazy nie ma, dowie się tylko ktoś z hasłem serwera
+        return Err(jadeite::refuse_login(&login.role, secret));
+    }
+    log_in(open(path, settings.encrypted_with(encryption))?, &login.role, secret, dir)
+}
+
+fn log_in(db: Arc<Db>, role: &str, password: &str, dir: Option<PathBuf>) -> Result<Conn, Error> {
+    let session = db.login(role, password).map(|s| s.handle().clone());
+    match session {
+        Ok(session) => Ok(Conn::with_session(db, session, dir)),
+        Err(e) => {
+            release(db);
+            Err(e)
+        }
+    }
+}
+
+/// Czy jest już taka baza? Zalogowanie się rolą nigdy żadnej nie tworzy.
+fn exists(path: &str) -> Result<bool, Error> {
+    let Some(name) = path.strip_prefix(MEMORY) else {
+        return Ok(std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0));
+    };
+    let open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(open.as_ref().and_then(|o| o.get(&Key::Memory(name.into()))).is_some_and(|o| o.db.strong_count() > 0))
+}
+
 /// Otwiera bazę z adresu JDBC (ścieżka pliku albo `mem:[nazwa]`) albo zwraca już otwartą w tym procesie.
-pub fn open(path: &str, settings: Settings) -> Result<Arc<Db>, Error> {
+fn open(path: &str, settings: Settings) -> Result<Arc<Db>, Error> {
     let invalid = |message: &str| Err(sql_error("22023", message));
     let key = match path.strip_prefix(MEMORY) {
         Some(name) => {

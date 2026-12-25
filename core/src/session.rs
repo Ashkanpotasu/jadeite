@@ -59,11 +59,43 @@ impl Db {
         self.attach(&handle)
     }
 
+    /// Sesja roli `role` z `CREATE ROLE ... LOGIN PASSWORD '...'`: ma tylko jej uprawnienia, a jej ustawieniami domyślnymi są te z
+    /// `ALTER ROLE ... SET`. Błędy jak w PostgreSQL: złe hasło, minione `VALID UNTIL` albo nieznana rola → `28P01`, rola bez `LOGIN` → `28000`,
+    /// pełny `CONNECTION LIMIT` → `53300`, brak prawa `CONNECT` do bazy → `42501`. Trwa ok. 0,1 s, bo tyle ma kosztować zgadywanie hasła.
+    ///
+    /// To ochrona przed błędem i przed użytkownikiem aplikacji, nie przed samą aplikacją: kto ma w ręku [`Db`], może wziąć [`Db::session`].
+    ///
+    /// ```
+    /// let db = jadeite::Db::memory()?;
+    /// db.execute("CREATE ROLE anna LOGIN PASSWORD 'secret'", &[])?;
+    /// let s = db.login("anna", "secret")?;
+    /// assert_eq!(s.query("SELECT current_user", &[])?.next().unwrap()?[0], "anna".into());
+    /// assert_eq!(db.login("anna", "wrong").err().unwrap().sqlstate(), "28P01");
+    /// # Ok::<(), jadeite::Error>(())
+    /// ```
+    pub fn login(&self, role: &str, password: &str) -> Result<Session<'_>> {
+        let s = self.session();
+        self.sql.log_in(&mut self.pager.snapshot().view(), &self.logins, &s.handle, role, password)?;
+        Ok(s)
+    }
+
+    /// Czy jest taka rola? (Serwer bez hasła wpuszcza administratora, ale nie pod nazwą istniejącej roli.)
+    #[doc(hidden)]
+    pub fn has_role(&self, name: &str) -> Result<bool> {
+        self.sql.has_role(&mut self.pager.snapshot().view(), name)
+    }
+
     /// Sesja o istniejących ustawieniach (sterownik JDBC: uchwyt żyje w połączeniu, a `Db` w `Arc`).
     #[doc(hidden)]
     pub fn attach(&self, handle: &SessionHandle) -> Session<'_> {
         Session { handle: handle.clone(), db: Tidy(self) }
     }
+}
+
+/// Odmowa logowania do bazy, której nie ma: taka sama i tak samo długa jak przy złym haśle.
+#[doc(hidden)]
+pub fn refuse_login(role: &str, password: &str) -> Error {
+    crate::crypto::PasswordHash::verify(None, password).err().unwrap_or_else(|| sql::wrong_login(role))
 }
 
 impl<'db> Session<'db> {
@@ -75,7 +107,7 @@ impl<'db> Session<'db> {
             return Ok(0);
         }
         if let Some(path) = p.backup_target(params)? {
-            self.db.sql.check_file(&mut self.db.pager.snapshot().view(), false, &self.handle.current(), "back up the database")?;
+            self.check_superuser("back up the database")?;
             let path = match self.handle.directory() {
                 Some(directory) => backup::confine(&directory, Path::new(&path))?,
                 None => path.into(),
@@ -225,6 +257,12 @@ impl<'db> Session<'db> {
     /// Jak [`Db::describe`].
     pub fn describe(&self, sql: &str) -> Result<StatementInfo> {
         self.db.describe(sql)
+    }
+
+    /// To, co wolno tylko administratorowi, a czego nie robi SQL (kopia, hasło bazy, checkpoint z JDBC): `what` = np. "back up the database".
+    #[doc(hidden)]
+    pub fn check_superuser(&self, what: &str) -> Result<()> {
+        self.db.sql.check_file(&mut self.db.pager.snapshot().view(), false, &self.handle.current(), what)
     }
 
     /// Uchwyt ustawień (sterownik JDBC trzyma go w połączeniu).

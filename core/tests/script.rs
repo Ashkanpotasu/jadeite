@@ -452,3 +452,65 @@ fn damaged_scripts_never_panic() {
         }
     }
 }
+
+/// Role z `pg_dumpall --globals-only`, a potem baza z `pg_dump`: hasła, członkostwa, ustawienia, właściciele i uprawnienia.
+#[test]
+fn roles_from_pg_dumpall() {
+    const GLOBALS: &str = r#"--
+-- PostgreSQL database cluster dump
+--
+
+\restrict abc
+
+SET default_transaction_read_only = off;
+
+SET client_encoding = 'UTF8';
+SET standard_conforming_strings = on;
+
+--
+-- Roles
+--
+
+CREATE ROLE app;
+ALTER ROLE app WITH NOSUPERUSER INHERIT NOCREATEROLE NOCREATEDB LOGIN NOREPLICATION NOBYPASSRLS PASSWORD 'SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU=';
+CREATE ROLE postgres;
+ALTER ROLE postgres WITH SUPERUSER INHERIT CREATEROLE CREATEDB LOGIN REPLICATION BYPASSRLS CONNECTION LIMIT 5 VALID UNTIL '2099-01-01 00:00:00+00';
+CREATE ROLE staff;
+ALTER ROLE staff WITH NOSUPERUSER INHERIT NOCREATEROLE NOCREATEDB NOLOGIN NOREPLICATION NOBYPASSRLS;
+COMMENT ON ROLE staff IS 'ludzie';
+
+--
+-- User Configurations
+--
+
+--
+-- User Config "app"
+--
+
+ALTER ROLE app SET "TimeZone" TO 'Europe/Warsaw';
+ALTER ROLE app SET search_path TO 'public', 'x';
+
+
+--
+-- Role memberships
+--
+
+GRANT staff TO app WITH ADMIN OPTION, INHERIT TRUE GRANTED BY postgres;
+GRANT pg_read_all_data TO app WITH INHERIT TRUE GRANTED BY postgres;
+
+
+\unrestrict abc
+"#;
+    let db = Db::memory().unwrap();
+    let r = load(&db, GLOBALS).unwrap();
+    assert_eq!(skipped(&r), ["41: GRANT pg_read_all_data TO app WITH INHERIT TRUE GRANTED BY postgres [00000]"]);
+    let s = db.session();
+    assert_eq!(all(&s, "SELECT pg_has_role('app', 'staff', 'usage with admin option'), pg_has_role('app', 'postgres', 'member')"), "true|false");
+    load(&db, "CREATE TABLE public.note (id integer, body text);\nALTER TABLE public.note OWNER TO postgres;\nCOPY public.note (id, body) FROM stdin;\n1\ta\n\\.\n\
+        ALTER TABLE public.note ENABLE ROW LEVEL SECURITY;\nCREATE POLICY small ON public.note FOR SELECT TO staff USING ((id < 5));\n\
+        GRANT SELECT ON TABLE public.note TO staff;\n").unwrap();
+    let app = db.login("app", "pencil").unwrap();
+    assert_eq!(all(&app, "SELECT current_setting('TimeZone'), current_setting('search_path'), (SELECT string_agg(body, ',') FROM note)"), "Europe/Warsaw|public, x|a");
+    assert_eq!(app.execute("DELETE FROM note", &[]).unwrap_err().sqlstate(), "42501");
+    assert_eq!(db.login("postgres", "").err().unwrap().sqlstate(), "28P01"); // bez hasła nikt się nie zaloguje
+}

@@ -10,7 +10,7 @@ use crate::rowlock::{self, Locks};
 
 use super::ast::{SetArg, Statement};
 use super::exec::{ColumnInfo, Rows};
-use super::roles::{self, Acting, Identity, RoleSource};
+use super::roles::{self, Acting, Identity, RoleSource, Seat};
 use super::routine;
 use super::temp::{Temp, TempPath};
 use super::types::{DataType, Value};
@@ -23,6 +23,9 @@ pub(crate) fn default_search_path() -> &'static Arc<[String]> {
     static DEFAULT: OnceLock<Arc<[String]>> = OnceLock::new();
     DEFAULT.get_or_init(|| Arc::from(["$user".to_string(), "public".to_string()]))
 }
+
+/// Nazwy i wartości z `ALTER ROLE ... SET`.
+type Defaults = Arc<[(String, Vec<SetArg>)]>;
 
 /// Wartości parametrów jednej sesji (albo transakcji – `SET LOCAL`).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -44,8 +47,10 @@ pub struct Settings {
     rows_off: bool,
     /// Własne parametry aplikacji (`SET app.user = 'jan'`) i `application_name`.
     own: Option<Arc<BTreeMap<String, String>>>,
-    /// Role z `SET ROLE` i `SET SESSION AUTHORIZATION`; `None` = administrator.
+    /// Rola, która się zalogowała, i role z `SET ROLE` i `SET SESSION AUTHORIZATION`; `None` = administrator.
     acting: Option<Arc<Acting>>,
+    /// Ustawienia z `ALTER ROLE ... SET` zalogowanej roli: do nich, a nie do zwykłych domyślnych, wraca `RESET`.
+    defaults: Option<Defaults>,
     /// Ścieżka z nazwą roli zamiast `"$user"`; `None` = jak w [`listed`](Settings::listed).
     own_path: Option<Arc<[String]>>,
 }
@@ -100,6 +105,7 @@ const FIXED: &[(&str, &str, Other)] = &[
     ("default_table_access_method", "heap", Other::Ignore),
     ("default_tablespace", "", Other::Ignore),
     ("default_toast_compression", "lz4", Other::Ignore),
+    ("default_transaction_read_only", "off", Other::Refuse),
     ("default_with_oids", "off", Other::Refuse),
     ("effective_cache_size", "0", Other::Ignore),
     ("effective_io_concurrency", "0", Other::Ignore),
@@ -372,6 +378,12 @@ impl Settings {
 
     /// `SET nazwa = wartości` (pusta lista = `DEFAULT`). Przy błędzie nic się nie zmienia.
     pub(crate) fn set(&mut self, name: &str, values: &[SetArg]) -> Result<()> {
+        if values.is_empty()
+            && let Some(own) = self.defaults.clone()
+            && let Some((_, values)) = own.iter().find(|(n, v)| n.eq_ignore_ascii_case(name) && !v.is_empty())
+        {
+            return self.set(name, values);
+        }
         let key = match lookup(name)? {
             Known::Ours(n) => n,
             Known::Fixed(&(name, fixed, other)) => {
@@ -438,8 +450,24 @@ impl Settings {
     /// `RESET ALL`.
     pub(crate) fn reset_all(&mut self) {
         // ról `RESET ALL` nie zmienia, jak w PostgreSQL
-        *self = Settings { temp: self.temp.take(), directory: self.directory.take(), acting: self.acting.take(), ..Settings::default() };
+        *self = Settings { temp: self.temp.take(), directory: self.directory.take(), acting: self.acting.take(), ..Settings::default() }.with_defaults(self.defaults.take());
         self.refresh_path();
+    }
+
+    /// Ustawienia zalogowanej roli. Zła wartość (np. nieznany już parametr) nie blokuje logowania, tylko nie działa, jak w PostgreSQL.
+    fn with_defaults(mut self, defaults: Option<Defaults>) -> Settings {
+        for (name, values) in defaults.iter().flat_map(|d| d.iter()) {
+            let _ = self.set(name, values);
+        }
+        self.defaults = defaults;
+        self
+    }
+
+    /// Sesja, w której zalogowała się ta rola.
+    fn log_in(&mut self, role: &roles::Role) {
+        self.act_as(Some(Acting { login: Some((role.id, role.name.clone())), ..Acting::default() }));
+        let list = role.settings.iter().map(|(n, values)| (n.clone(), values.iter().cloned().map(SetArg::String).collect()));
+        *self = std::mem::take(self).with_defaults(Some(list.collect()));
     }
 
     /// Liczy ścieżki od nowa po zmianie `search_path` albo roli.
@@ -461,8 +489,8 @@ impl Settings {
     /// Te same ustawienia w funkcji `SECURITY DEFINER`: `"$user"` na ścieżce znaczy w niej schemat właściciela.
     pub(crate) fn for_definer(&self, id: u32, name: &str) -> Settings {
         let mut s = self.clone();
-        let session = self.acting.as_ref().and_then(|a| a.session.clone());
-        s.act_as(Some(Acting { session, role: Some((id, name.into())) }));
+        let (login, session) = self.acting.as_ref().map(|a| (a.login.clone(), a.session.clone())).unwrap_or_default();
+        s.act_as(Some(Acting { login, session, role: Some((id, name.into())) }));
         s
     }
 
@@ -490,6 +518,8 @@ pub(crate) fn no_session() -> Error {
 struct State {
     session: Settings,
     block: Option<Block>,
+    /// Miejsce zalogowanej roli w jej limicie połączeń.
+    seat: Option<Seat>,
 }
 
 /// Ustawienia w trakcie transakcji: stan sprzed niej (do przywrócenia przy rollbacku) i `SET LOCAL`.
@@ -536,7 +566,7 @@ impl Default for SessionHandle {
     fn default() -> SessionHandle {
         let session = Settings::of_session();
         let temp = session.temp_handle();
-        let state = Arc::new(Mutex::new(State { session, block: None }));
+        let state = Arc::new(Mutex::new(State { session, block: None, seat: None }));
         if let Some(t) = temp {
             let _ = t.control.set(Control { state: Arc::downgrade(&state), sync: OnceLock::new() });
         }
@@ -553,6 +583,13 @@ impl SessionHandle {
     #[doc(hidden)]
     pub fn confine_to(&self, directory: PathBuf) {
         self.state().session.directory = Some(directory.into());
+    }
+
+    /// Od teraz to sesja tej roli.
+    pub(crate) fn log_in(&self, role: &roles::Role, seat: Seat) {
+        let mut st = self.state();
+        st.session.log_in(role);
+        st.seat = Some(seat);
     }
 
     pub(crate) fn directory(&self) -> Option<Arc<Path>> {

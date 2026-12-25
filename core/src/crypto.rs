@@ -134,10 +134,12 @@ fn stretch(password: &[u8], salt: &[u8], [m, t, p]: [u32; 3]) -> Result<Zeroizin
 
 /// Skrót hasła roli: z niego hasła nie da się odczytać, można tylko sprawdzić, czy podane jest dobre.
 #[derive(Clone, PartialEq)]
-pub struct PasswordHash {
-    cost: [u32; 3],
-    salt: [u8; 16],
-    hash: [u8; 32],
+pub enum PasswordHash {
+    /// Nasz: Argon2id.
+    Argon { cost: [u32; 3], salt: [u8; 16], hash: [u8; 32] },
+    /// Z PostgreSQL (`SCRAM-SHA-256$przebiegi:sól$StoredKey:ServerKey`), żeby role z `pg_dumpall` zachowały hasła. Drugi klucz służy tylko
+    /// protokołowi PostgreSQL, więc go nie przechowujemy.
+    Scram { iterations: u32, salt: Box<[u8]>, stored: [u8; 32] },
 }
 
 impl std::fmt::Debug for PasswordHash {
@@ -146,23 +148,121 @@ impl std::fmt::Debug for PasswordHash {
     }
 }
 
-impl PasswordHash {
-    /// Rozmiar zapisu w katalogu.
-    pub const SIZE: usize = 60;
+/// Najwięcej przebiegów skrótu z PostgreSQL (domyślnie 4096), żeby jedno logowanie nie trwało minutami.
+const MAX_ITERATIONS: u32 = 10_000_000;
 
+fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut block = Zeroizing::new([0u8; 64]);
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let round = |pad: u8, parts: &[&[u8]]| -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(Zeroizing::new(block.map(|b| b ^ pad)).as_slice());
+        parts.iter().for_each(|p| h.update(p));
+        h.finalize().into()
+    };
+    round(0x5c, &[&round(0x36, parts)])
+}
+
+/// `StoredKey` z RFC 5802: skrót klucza policzonego z hasła przez PBKDF2.
+fn scram_key(password: &str, salt: &[u8], iterations: u32) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    // SASLprep w tym, co zmienia zwykłe hasła
+    let password = Zeroizing::new(icu_normalizer::ComposingNormalizerBorrowed::new_nfkc().normalize(password).into_owned());
+    let mut last = hmac(password.as_bytes(), &[salt, &1u32.to_be_bytes()]);
+    let mut salted = Zeroizing::new(last);
+    for _ in 1..iterations {
+        last = hmac(password.as_bytes(), &[&last]);
+        salted.iter_mut().zip(last).for_each(|(a, b)| *a ^= b);
+    }
+    Sha256::digest(hmac(&*salted, &[b"Client Key"])).into()
+}
+
+/// Porównanie, którego czas nie zdradza, ile bajtów się zgadza.
+fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    std::hint::black_box(a.iter().zip(b).fold(0, |d, (a, b)| d | (a ^ b))) == 0
+}
+
+impl PasswordHash {
     pub fn new(password: &str) -> Result<PasswordHash> {
         let salt = random()?;
-        Ok(PasswordHash { cost: COST, salt, hash: *stretch(password.as_bytes(), &salt, COST)? })
+        Ok(PasswordHash::Argon { cost: COST, salt, hash: *stretch(password.as_bytes(), &salt, COST)? })
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let cost = self.cost.iter().flat_map(|n| n.to_le_bytes());
-        cost.chain(self.salt).chain(self.hash).collect()
+    /// Skrót przepisany z PostgreSQL; `None` = to nie jest poprawny zapis.
+    pub fn from_postgres(text: &str) -> Option<PasswordHash> {
+        let (cost, keys) = text.strip_prefix("SCRAM-SHA-256$")?.split_once('$')?;
+        let ((iterations, salt), (stored, server)) = (cost.split_once(':')?, keys.split_once(':')?);
+        let bytes = |s: &str| crate::sql::decode_base64(s);
+        let iterations = iterations.parse().ok().filter(|n| (1..=MAX_ITERATIONS).contains(n))?;
+        let (salt, stored, server) = (bytes(salt)?, bytes(stored)?, bytes(server)?);
+        if salt.is_empty() || salt.len() > 255 || server.len() != 32 {
+            return None;
+        }
+        Some(PasswordHash::Scram { iterations, salt: salt.into(), stored: stored.try_into().ok()? })
     }
 
-    pub fn from_bytes(b: &[u8; PasswordHash::SIZE]) -> Option<PasswordHash> {
-        let cost = [0, 4, 8].map(|i| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]));
-        Some(PasswordHash { cost, salt: b[12..28].try_into().ok()?, hash: b[28..].try_into().ok()? })
+    /// Czy to jest to hasło? Celowo trwa ok. 0,1 s i zajmuje 64 MiB, więc hasła sprawdza się po jednym. Bez skrótu (nie ma takiej roli albo jej
+    /// hasła) liczy tyle samo, żeby czas odpowiedzi nie zdradzał, które role istnieją.
+    pub fn verify(hash: Option<&PasswordHash>, password: &str) -> Result<bool> {
+        static TURN: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(match hash {
+            Some(PasswordHash::Argon { cost, salt, hash }) => same(&*stretch(password.as_bytes(), salt, *cost)?, hash),
+            Some(PasswordHash::Scram { iterations, salt, stored }) => same(&scram_key(password, salt, *iterations), stored),
+            None => {
+                stretch(password.as_bytes(), &[0; 16], COST)?;
+                false
+            }
+        })
+    }
+
+    /// Zapis w katalogu: `1` + koszt, sól i wynik Argon2id (60 B) albo `2` + `[przebiegi u32 LE][długość soli u8][sól][StoredKey 32 B]`.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            PasswordHash::Argon { cost, salt, hash } => {
+                out.push(1);
+                cost.iter().for_each(|n| out.extend(n.to_le_bytes()));
+                out.extend(salt);
+                out.extend(hash);
+            }
+            PasswordHash::Scram { iterations, salt, stored } => {
+                out.push(2);
+                out.extend(iterations.to_le_bytes());
+                out.push(salt.len() as u8);
+                out.extend(&**salt);
+                out.extend(stored);
+            }
+        }
+    }
+
+    /// Odczyt zapisu rodzaju `kind`; bajty podaje `take`.
+    pub fn decode<'a>(kind: u8, mut take: impl FnMut(usize) -> Result<&'a [u8]>) -> Result<PasswordHash> {
+        fn array<const N: usize>(b: &[u8]) -> Result<[u8; N]> {
+            b.try_into().map_err(|_| Error::Corruption("malformed password in the catalog".into()))
+        }
+        match kind {
+            1 => {
+                let mut cost = [0; 3];
+                for n in &mut cost {
+                    *n = u32::from_le_bytes(array(take(4)?)?);
+                }
+                Ok(PasswordHash::Argon { cost, salt: array(take(16)?)?, hash: array(take(32)?)? })
+            }
+            2 => {
+                let iterations = u32::from_le_bytes(array(take(4)?)?);
+                let salt = usize::from(take(1)?.first().copied().unwrap_or(0));
+                if !(1..=MAX_ITERATIONS).contains(&iterations) || salt == 0 {
+                    return Err(Error::Corruption("malformed password in the catalog".into()));
+                }
+                Ok(PasswordHash::Scram { iterations, salt: take(salt)?.into(), stored: array(take(32)?)? })
+            }
+            _ => Err(Error::Corruption("malformed password in the catalog".into())),
+        }
     }
 }
 
@@ -334,6 +434,29 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Przykład z RFC 7677 (hasło `pencil`) i zapis w katalogu obu rodzajów skrótu.
+    #[test]
+    fn password_hashes_verify_and_round_trip() {
+        let text = "SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU=";
+        let scram = PasswordHash::from_postgres(text).unwrap();
+        for (hash, good) in [(scram, "pencil"), (PasswordHash::new("zażółć").unwrap(), "zażółć")] {
+            assert!(PasswordHash::verify(Some(&hash), good).unwrap());
+            assert!(!PasswordHash::verify(Some(&hash), "Pencil").unwrap());
+            let mut out = Vec::new();
+            hash.encode(&mut out);
+            let read = |data: &'_ [u8]| {
+                let mut rest = &data[1..];
+                PasswordHash::decode(data[0], |n| rest.split_off(..n).ok_or_else(|| Error::Corruption(String::new())))
+            };
+            assert!(read(&out).unwrap() == hash);
+            (1..out.len()).for_each(|n| assert!(read(&out[..n]).is_err()));
+        }
+        assert!(!PasswordHash::verify(None, "").unwrap());
+        for bad in ["SCRAM-SHA-256$0:YQ==$YQ==:YQ==", "SCRAM-SHA-256$4096:YQ==$YQ==:YQ==", "SCRAM-SHA-256$", "pencil"] {
+            assert!(PasswordHash::from_postgres(bad).is_none(), "{bad}");
+        }
+    }
 
     /// Wektory testowe ze specyfikacji (<https://c2sp.org/XAES-256-GCM>), po jednym dla każdej
     /// wartości najwyższego bitu przy liczeniu `k1`.

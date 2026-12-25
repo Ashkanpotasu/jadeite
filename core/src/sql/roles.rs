@@ -6,7 +6,7 @@
 //! ```text
 //! klucz [12] nazwa                                → [wersja u8 = 1][numer u32 LE][cechy varint (`SUPERUSER`...)]
 //!   [limit połączeń + 1 varint, 0 = bez][0 albo 1 + ważna do (µs) i64 LE]
-//!   [0 albo 1 + skrót hasła: pamięć, przebiegi, wątki u32 LE, sól 16 B, wynik 32 B]
+//!   [0 = bez hasła albo skrót: 1 = Argon2id + pamięć, przebiegi, wątki u32 LE, sól 16 B, wynik 32 B, 2 = z PostgreSQL, `PasswordHash::encode`]
 //!   [liczba ustawień varint] i na każde [nazwa][liczba wartości varint][wartości...], [komentarz, pusty = brak]
 //! klucz [13] rola u32 BE, członek u32 BE, nadał u32 BE → [flagi u8: 1 ADMIN, 2 INHERIT, 4 SET]
 //! ```
@@ -14,6 +14,7 @@
 pub mod change;
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use super::ast::Name;
@@ -21,12 +22,13 @@ use super::catalog::{Comment, Objects, put_str};
 use super::codec::{Reader, put_varint};
 use super::expr::{Subqueries, eval};
 use super::privileges::ask::{Ask, Directory};
+use super::privileges::{AccessMap, CONNECT, Object};
 use super::types::Value;
 use crate::btree::{BTree, Iter, Root, Source, prefix_end};
 use crate::crypto::PasswordHash;
 use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::{PageRead, PageWrite};
-use crate::sync::Arc;
+use crate::sync::{Arc, Mutex};
 
 const ROLE_TAG: u8 = 12;
 const MEMBER_TAG: u8 = 13;
@@ -54,28 +56,33 @@ pub struct Identity {
     pub current: u32,
     /// `row_security = off`: zapytanie, które polityka by ograniczyła, jest błędem.
     pub rows_off: bool,
+    /// Rola, która się zalogowała ([`Db::login`](crate::Db::login)).
+    pub login: Option<u32>,
 }
 
 impl Identity {
-    pub const ADMIN: Identity = Identity { session: ADMIN, current: ADMIN, rows_off: false };
+    pub const ADMIN: Identity = Identity { session: ADMIN, current: ADMIN, rows_off: false, login: None };
 }
 
 /// Role wybrane w sesji, razem z nazwami podanymi przy wyborze (`SHOW role`).
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Acting {
+    /// Rola, która się zalogowała; `None` = sesja administratora.
+    pub login: Option<(u32, String)>,
     pub session: Option<(u32, String)>,
     pub role: Option<(u32, String)>,
 }
 
 impl Acting {
     pub fn identity(&self) -> Identity {
-        let session = self.session.as_ref().map_or(ADMIN, |r| r.0);
-        Identity { session, current: self.role.as_ref().map_or(session, |r| r.0), rows_off: false }
+        let login = self.login.as_ref().map(|r| r.0);
+        let session = self.session.as_ref().map(|r| r.0).or(login).unwrap_or(ADMIN);
+        Identity { session, current: self.role.as_ref().map_or(session, |r| r.0), rows_off: false, login }
     }
 
     /// Nazwa bieżącej roli, gdy nie jest nią administrator (dla `"$user"` na ścieżce).
     pub fn name(&self) -> Option<&str> {
-        self.role.as_ref().or(self.session.as_ref()).filter(|r| r.0 != ADMIN).map(|r| r.1.as_str())
+        self.role.as_ref().or(self.session.as_ref()).or(self.login.as_ref()).filter(|r| r.0 != ADMIN).map(|r| r.1.as_str())
     }
 }
 
@@ -265,10 +272,7 @@ fn encode(r: &Role) -> Vec<u8> {
         None => out.push(0),
     }
     match &r.password {
-        Some(p) => {
-            out.push(1);
-            out.extend(p.to_bytes());
-        }
+        Some(p) => p.encode(&mut out),
         None => out.push(0),
     }
     put_varint(&mut out, r.settings.len() as u64);
@@ -290,7 +294,10 @@ fn decode(name: &str, data: &[u8]) -> Result<Role> {
     let flags = u8::try_from(r.varint()?).ok().filter(|f| f & 0x80 == 0).ok_or_else(|| malformed(name))?;
     let connections = r.varint()?.checked_sub(1).map(u32::try_from).transpose().map_err(|_| malformed(name))?;
     let valid_until = if r.bool()? { Some(i64::from_le_bytes(r.array()?)) } else { None };
-    let password = if r.bool()? { Some(PasswordHash::from_bytes(&r.array()?).ok_or_else(|| malformed(name))?) } else { None };
+    let password = match r.u8()? {
+        0 => None,
+        kind => Some(PasswordHash::decode(kind, |n| r.bytes(n))?),
+    };
     let mut settings = Vec::new();
     for _ in 0..r.len()? {
         let key = r.string()?;
@@ -386,19 +393,83 @@ pub fn choose(roles: &Roles, now: Option<&Acting>, session: bool, name: Option<&
     let missing = |n: &Name| sql_err_at("22023", format!("role \"{}\" does not exist", n.text), n.pos);
     let chosen = name.map(|n| roles.by_name(&n.text).ok_or_else(|| missing(n))).transpose()?;
     let kept = now.and_then(|a| a.session.clone());
+    let login = now.and_then(|a| a.login.clone());
     let new = if session {
-        // zmienić ją może tylko ten, kto połączył się jako administrator, a połączenie bez serwera zawsze nim jest
-        Acting { session: chosen.map(|r| (r.id, r.name.clone())), role: None }
+        // liczy się to, kto się zalogował, a nie obecna rola; połączenie bez serwera należy zawsze do administratora
+        let who = login.as_ref().map_or(ADMIN, |r| r.0);
+        if let Some(r) = chosen
+            && r.id != who
+            && !roles.is_superuser(who)
+        {
+            return Err(sql_err("42501", format!("permission denied to set session authorization \"{}\"", r.name)));
+        }
+        Acting { login, session: chosen.map(|r| (r.id, r.name.clone())), role: None }
     } else {
-        let who = kept.as_ref().map_or(ADMIN, |r| r.0);
+        let who = kept.as_ref().or(login.as_ref()).map_or(ADMIN, |r| r.0);
         if let Some(r) = chosen
             && !roles.can(who, r.id, Via::Set)
         {
             return Err(sql_err("42501", format!("permission denied to set role \"{}\"", r.name)));
         }
-        Acting { session: kept, role: chosen.map(|r| (r.id, r.name.clone())) }
+        Acting { login, session: kept, role: chosen.map(|r| (r.id, r.name.clone())) }
     };
-    Ok((new.session.is_some() || new.role.is_some()).then_some(new))
+    Ok((new != Acting::default()).then_some(new))
+}
+
+// ---------------------------------------------------------------- logowanie
+
+/// Ile sesji ma teraz każda rola (`CONNECTION LIMIT`).
+#[derive(Debug, Default)]
+pub(crate) struct Logins(Mutex<BTreeMap<u32, u32>>);
+
+/// Miejsce zajęte przez zalogowaną sesję.
+#[derive(Debug)]
+pub(crate) struct Seat(Arc<Logins>, u32);
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut open = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = open.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.1);
+            }
+        }
+    }
+}
+
+pub(crate) fn wrong_login(name: &str) -> Error {
+    sql_err("28P01", format!("password authentication failed for user \"{name}\""))
+}
+
+/// Sprawdza, czy ta osoba może się zalogować, w kolejności PostgreSQL: hasło, `LOGIN`, `CONNECTION LIMIT`, `CONNECT`. Kto nie zna hasła, nie
+/// dowie się niczego więcej.
+pub(crate) fn log_in<'r>(roles: &'r Roles, access: &AccessMap, logins: &Arc<Logins>, name: &str, password: &str, now: i64) -> Result<(&'r Role, Seat)> {
+    let role = roles.by_name(name);
+    let known = PasswordHash::verify(role.and_then(|r| r.password.as_ref()), password)?;
+    let Some(role) = role.filter(|r| known && r.valid_until.is_none_or(|t| now < t)) else {
+        return Err(wrong_login(name));
+    };
+    if role.flags & LOGIN == 0 {
+        return Err(sql_err("28000", format!("role \"{name}\" is not permitted to log in")));
+    }
+    {
+        let mut open = logins.0.lock().unwrap_or_else(|e| e.into_inner());
+        let used = open.entry(role.id).or_default();
+        if role.flags & SUPERUSER == 0 && role.connections.is_some_and(|limit| *used >= limit) {
+            if *used == 0 {
+                open.remove(&role.id); // limit 0
+            }
+            return Err(sql_err("53300", format!("too many connections for role \"{name}\"")));
+        }
+        *used += 1;
+    }
+    let seat = Seat(logins.clone(), role.id);
+    let database = Object::database();
+    if access.rights(roles, role.id, &database) & CONNECT == 0 {
+        return Err(sql_err("42501", format!("permission denied for database \"{}\"", database.name)).with_detail("User does not have CONNECT privilege."));
+    }
+    Ok((role, seat))
 }
 
 // ---------------------------------------------------------------- funkcje
@@ -437,7 +508,10 @@ impl RoleCall {
         match self.f {
             RoleFn::CurrentUser => return name(acting().current),
             RoleFn::SessionUser => return name(acting().session),
-            RoleFn::SystemUser => return Ok(Value::Null),
+            RoleFn::SystemUser => {
+                let who = acting().login.map(|id| self.roles.name_of(id)).transpose()?;
+                return Ok(who.map_or(Value::Null, |n| Value::Text(format!("password:{n}"))));
+            }
             RoleFn::HasRole | RoleFn::HasPrivilege(_) => {}
         }
         let mut args = Vec::with_capacity(3);

@@ -6,12 +6,12 @@ import org.springframework.test.context.DynamicPropertySource;
 
 /**
  * Te same scenariusze co {@link HibernateDdlTest} (Hibernate {@code create-drop}), ale baza w pamięci
- * serwera TCP – pula połączeń trzyma ją przy życiu.
+ * serwera TCP, a aplikacja loguje się zwykłą rolą.
  */
 @SpringBootTest(properties = {"spring.flyway.enabled=false", "spring.jpa.hibernate.ddl-auto=create-drop"})
 class TcpHibernateDdlTest extends LibraryScenarios {
     @DynamicPropertySource
     static void database(DynamicPropertyRegistry registry) {
-        registry.add("spring.datasource.url", () -> TcpServer.url("mem:hibernate-tcp"));
+        TcpServer.asRole(registry, TcpServer.url("mem:hibernate-tcp;keepAlive=true"));
     }
 }

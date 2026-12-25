@@ -44,12 +44,13 @@ final class RemoteEngine implements Engine {
 
     /**
      * Łączy się i uzgadnia wersję protokołu (jak kontrola {@code jd_protocol} w trybie wbudowanym).
+     * {@code user}: rola bazy; liczy się tylko bez {@code serverPassword}, a jej hasło idzie dopiero w {@link #open}.
      * {@code tls}: certyfikat serwera sprawdzany z {@code trustStore} (null = domyślny zaufane CA Javy)
      * i musi pasować do adresu (weryfikacja nazwy hosta, SAN w certyfikacie).
      * {@code socketTimeout}: limit odczytu w milisekundach (0 = bez limitu, jak socketTimeout w pgjdbc);
      * przekroczenie zrywa połączenie (08006).
      */
-    RemoteEngine(String host, int port, String serverPassword, boolean tls, String trustStore, String trustStorePassword,
+    RemoteEngine(String host, int port, String serverPassword, String user, boolean tls, String trustStore, String trustStorePassword,
             int socketTimeout) throws SQLException {
         this.host = host;
         this.port = port;
@@ -59,7 +60,8 @@ final class RemoteEngine implements Engine {
         try {
             in = new BufferedInputStream(socket.getInputStream());
             out = new BufferedOutputStream(socket.getOutputStream());
-            cancelKey = request(new Wire.Writer().u8(HANDSHAKE).u32(PROTOCOL).str(serverPassword == null ? "" : serverPassword)).rest();
+            cancelKey = request(new Wire.Writer().u8(HANDSHAKE).u32(PROTOCOL).str(serverPassword == null ? "" : serverPassword)
+                    .str(user == null ? "" : user)).rest();
             socket.setSoTimeout(socketTimeout);
         } catch (IOException e) {
             dispose();
@@ -115,8 +117,8 @@ final class RemoteEngine implements Engine {
     }
 
     @Override
-    public long open(String path, byte[] settings) throws SQLException {
-        return request(new Wire.Writer().u8(OPEN).str(path).bytes(settings)).readLong();
+    public Opened open(String path, byte[] settings) throws SQLException {
+        return Opened.read(request(new Wire.Writer().u8(OPEN).str(path).bytes(settings)));
     }
 
     @Override

@@ -1792,3 +1792,11 @@ Pierwszy z pięciu kroków uprawnień. Decyzje właściciela: role leżą w plik
   był liczony przed politykami, a `ON CONFLICT ON CONSTRAINT` nie liczyło się jako odczyt.
 - Decyzja: polityka dla nieznanej roli w zrzucie jest pomijana z informacją, a tabela zostaje zabezpieczona (nikt poza właścicielem nic nie widzi).
 - Testy: `tests/row_security.rs` (losowe polityki i instrukcje wobec reguł policzonych drugi raz, 120 tys. rund), polityki w `schema_changes.rs` i `corruption.rs`, plik `format29_policies.jdt`, długi łańcuch polityk na małym stosie, sonda `row_security.sql`, JDBC.
+
+## 25a5: logowanie rolą (25 grudnia 2026)
+
+- **Rdzeń**: `Db::login(rola, hasło)` daje sesję roli. Kolejność sprawdzeń jak w PostgreSQL (hasło, `LOGIN`, limit połączeń, `CONNECT`), a nieznana rola liczy ten sam skrót co znana, więc czas odpowiedzi nie zdradza, które role istnieją. Hasła sprawdza się po jednym, bo każde zajmuje 64 MiB.
+- **Hasła z PostgreSQL**: `SCRAM-SHA-256$...` jest przyjmowany i zapisywany (drugi rodzaj skrótu w opisie roli), więc role z `pg_dumpall --globals-only` zachowują hasła. MD5 nadal `0A000`. W skrypcie `GRANTED BY postgres` znaczy naszego administratora.
+- **Serwer**: bez `serverPassword`, a z `user`, klient loguje się rolą przy otwieraniu bazy. Przed zalogowaniem wolno mu wysłać tylko tę jedną, małą ramkę, a zła próba kończy połączenie i opóźnia następne. Rola nie tworzy baz i nie zmienia ustawień wspólnych.
+- Decyzje (Claude, do przejrzenia): hasło szyfrowania przy logowaniu rolą ma nowy klucz `databasePassword`; na serwerze bez hasła podanie istniejącej roli wymaga jej hasła, a każda inna nazwa (np. `sa` ze Springa) daje administratora jak dotąd; `backupTo`, `changePassword`, `checkpoint` i `stopKeepAlive` po `SET ROLE` też wymagają administratora.
+- Testy: `tests/roles.rs`, `tests/script.rs` (`pg_dumpall`), Java `RoleLoginTest` (także podrobiony klient), a testy Springa `TcpLiquibaseTest` i `TcpHibernateDdlTest` działają teraz na zwykłej roli.

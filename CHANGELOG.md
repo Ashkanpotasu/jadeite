@@ -16,7 +16,12 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `SET ROLE anna` and `SET SESSION AUTHORIZATION anna` change who runs the following statements, also with `LOCAL`. `RESET ROLE` returns to the previous user.
   - `current_user`, `session_user`, `current_role`, `user` and `pg_has_role(...)` work, for example `created_by text DEFAULT current_user`.
   - `"$user"` in `search_path` is the schema named after the current role. For the administrator it still means nothing.
-  - Roles are stored in the database file; passwords only as Argon2id hashes. Every connection is the administrator, `jadeite`, until it runs `SET ROLE`.
+  - Roles are stored in the database file; passwords only as Argon2id hashes. An embedded connection is the administrator, `jadeite`, until it runs `SET ROLE`.
+- **Log in as a role** in server mode: with `user=anna;password=...` instead of `serverPassword` the connection has only the privileges of `anna`. The server password still gives full rights.
+  - `LOGIN`, `VALID UNTIL`, `CONNECTION LIMIT`, `GRANT CONNECT ON DATABASE` and `ALTER ROLE ... SET` work as in PostgreSQL, with the same error codes. In Rust: `Db::login("anna", "secret")`.
+  - The new key `databasePassword` is the encryption password when `password` belongs to a role. A role cannot create databases or change settings shared by all connections (`sync`, `cachePages`...).
+  - On a server without a password everybody is still the administrator, except under the name of an existing role, which needs its password.
+  - Passwords hashed by PostgreSQL (`SCRAM-SHA-256$...`) are accepted, so `importDump` can load the roles written by `pg_dumpall --globals-only`.
 - **Owners and privileges**, checked in every statement as in PostgreSQL. The administrator may do everything; after `SET ROLE anna` only what `anna` may do is allowed, otherwise the error is `42501`.
   - `GRANT` and `REVOKE` on tables, columns (`GRANT SELECT (id, name) ON person TO anna`), sequences, functions, types, schemas, the database and `ALL TABLES IN SCHEMA`, with `WITH GRANT OPTION`, `GRANTED BY` (any role whose privileges you have, as in PostgreSQL 19), `CASCADE` and `PUBLIC`.
   - `OWNER TO` for tables, views, sequences, functions, types, domains, collations and schemas, and `CREATE SCHEMA ... AUTHORIZATION`. Whoever creates an object owns it, and only its owner may change or drop it.
@@ -41,6 +46,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 - `OWNER TO` takes effect. While the database has no roles it stays what it was in 0.12.0, a warning, so migrations and dumps with `OWNER TO postgres` still run. Once there is a role, an unknown name is an error (`42704`).
 - `importDump` and `RUNSCRIPT` execute `GRANT` and `REVOKE` when the role exists in the database; the others are still skipped and listed.
+- JDBC `getUserName()` returns the user of the connection, `jadeite` for the administrator, instead of an empty text. Flyway writes it to `installed_by`.
+- `backupTo`, `changePassword`, `checkpoint` and `stopKeepAlive` need the administrator, like `BACKUP TO`; after `SET ROLE anna` they give `42501`.
 - `security_invoker` and `SECURITY DEFINER` take effect; until 0.12.0 they were accepted and ignored.
 - `importDump` executes `ALTER DEFAULT PRIVILEGES` when the roles exist in the database, and creates row-level security policies. A policy for a role that does not exist is skipped and listed; the table stays protected.
 

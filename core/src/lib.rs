@@ -79,6 +79,8 @@ pub use script::Loader;
 pub use notify::Notification;
 pub use session::Session;
 #[doc(hidden)]
+pub use session::refuse_login;
+#[doc(hidden)]
 pub use interrupt::{Interrupt, check_interrupt};
 #[doc(hidden)]
 pub use sql::{Description, Notice, Mailbox, Open, Prepared, RowsEnums, RowsZone, Settled, SessionHandle, SettingsMark, catalog_scope, collect_notices, parse_jsonpath, value_offset};
@@ -201,6 +203,8 @@ pub struct Db {
     locks: Arc<rowlock::Locks>,
     /// `LISTEN`/`NOTIFY`: kto czego słucha.
     hub: Arc<notify::Hub>,
+    /// Zalogowane sesje ról.
+    logins: Arc<sql::Logins>,
 }
 
 impl Db {
@@ -254,7 +258,7 @@ impl Db {
     pub(crate) fn open_storage(db: Box<dyn Storage>, wal: Box<dyn Storage>, options: Options) -> Result<Db> {
         let pager = Pager::open(db, wal, &options)?;
         let locks = Arc::new(rowlock::Locks::new(pager.holder(), pager.busy_timeout()));
-        let db = Db { pager, sql: sql::Shared::default(), locks, hub: Arc::default() };
+        let db = Db { pager, sql: sql::Shared::default(), locks, hub: Arc::default(), logins: Arc::default() };
         db.bury_orphans();
         Ok(db)
     }

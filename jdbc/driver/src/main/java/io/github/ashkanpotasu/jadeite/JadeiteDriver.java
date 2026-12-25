@@ -26,6 +26,7 @@ import java.util.logging.Logger;
  * Klucze (wielkość liter bez znaczenia):
  * <ul>
  *   <li>{@code password} – hasło; nowa baza z hasłem jest szyfrowana,</li>
+ *   <li>{@code databasePassword} – to samo; potrzebne tylko, gdy {@code password} jest hasłem roli (niżej),</li>
  *   <li>{@code sync} – {@code full} (domyślnie: fsync przy każdym commicie) albo {@code normal},</li>
  *   <li>{@code busyTimeout} – ile milisekund czekać na zakończenie cudzej transakcji piszącej (domyślnie 10000),</li>
  *   <li>{@code cachePages} – rozmiar cache w stronach po 4 KiB (domyślnie 4096 = 16 MiB),</li>
@@ -35,7 +36,8 @@ import java.util.logging.Logger;
  *       (wcześniej: {@link JadeiteConnection#stopKeepAlive}).</li>
  * </ul>
  * Te same klucze można podać w {@link Properties} (adres ma pierwszeństwo); nieznane klucze z
- * {@code Properties}, np. {@code user}, są pomijane, a nieznane w adresie dają błąd (literówka). Baza w pamięci
+ * {@code Properties} są pomijane, a nieznane w adresie dają błąd (literówka). {@code user} bez serwera nic nie znaczy: połączenie należy do
+ * administratora, a rolę wybiera {@code SET ROLE}. Baza w pamięci
  * nie przyjmuje {@code password} ani {@code walArchive} (błąd 22023).
  *
  * <p>Wszystkie połączenia do jednego pliku w tym procesie dzielą jedną otwartą bazę; ustawienia poza
@@ -48,6 +50,10 @@ import java.util.logging.Logger;
  * {@code sslTrustStore}/{@code sslTrustStorePassword} – magazyn zaufanych certyfikatów (domyślnie: CA Javy);
  * certyfikat musi pasować do adresu (SAN), {@code socketTimeout} – limit odczytu w ms (0 = bez limitu, jak w pgjdbc).
  * W trybie wbudowanym te klucze dają błąd.
+ *
+ * <p>Kto poda serwerowi {@code user} i {@code password} zamiast {@code serverPassword}, loguje się rolą bazy
+ * ({@code CREATE ROLE anna LOGIN PASSWORD '...'}) i ma tylko jej uprawnienia. Nie utworzy bazy ani nie zmieni ustawień wspólnych dla
+ * wszystkich połączeń ({@code sync}, {@code cachePages}...).
  */
 public final class JadeiteDriver implements Driver {
     static final String PREFIX = "jdbc:jadeite:";
@@ -55,6 +61,7 @@ public final class JadeiteDriver implements Driver {
 
     private static final Map<String, String> KEYS = Map.of(
             "password", "password",
+            "databasepassword", "databasePassword",
             "sync", "sync",
             "busytimeout", "busyTimeout",
             "cachepages", "cachePages",
@@ -68,7 +75,8 @@ public final class JadeiteDriver implements Driver {
             "tls", "tls",
             "ssltruststore", "sslTrustStore",
             "ssltruststorepassword", "sslTrustStorePassword",
-            "sockettimeout", "socketTimeout");
+            "sockettimeout", "socketTimeout",
+            "user", "user");
 
     static {
         try {
@@ -134,11 +142,12 @@ public final class JadeiteDriver implements Driver {
         if (path.regionMatches(true, 0, "tcp://", 0, 6)) {
             return connectTcp(path, encoded, client);
         }
+        client.remove("user"); // bez serwera zawsze administrator
         if (!client.isEmpty()) {
             throw new SQLNonTransientConnectionException(
                     "setting " + client.keySet().iterator().next() + " applies only to tcp:// connections", "08001");
         }
-        long handle;
+        Engine.Opened handle;
         Engine engine = LocalEngine.INSTANCE;
         try {
             handle = engine.open(path, encoded);
@@ -194,9 +203,9 @@ public final class JadeiteDriver implements Driver {
         if (host.isEmpty()) {
             throw new SQLNonTransientConnectionException("the JDBC URL has no server host", "08001");
         }
-        RemoteEngine engine = new RemoteEngine(host, port, client.get("serverPassword"), tls, trustStore, trustStorePassword,
+        RemoteEngine engine = new RemoteEngine(host, port, client.get("serverPassword"), client.get("user"), tls, trustStore, trustStorePassword,
                 socketTimeout);
-        long handle;
+        Engine.Opened handle;
         try {
             handle = engine.open(dbPath, settings);
         } catch (SQLException | RuntimeException e) {
@@ -292,6 +301,8 @@ public final class JadeiteDriver implements Driver {
                 {"compression", "Compress large values (default true)"},
                 {"walArchive", "Existing directory for archived WAL segments (point-in-time recovery)"},
                 {"keepAlive", "Keep a named in-memory database (jdbc:jadeite:mem:<name>) until the JVM exits (default false)"},
+                {"databasePassword", "Encryption password of the database, when password is the password of a role"},
+                {"user", "Role to log in as (tcp:// connections without serverPassword); otherwise ignored"},
                 {"serverPassword", "Password of the JadeiteServer (tcp:// connections)"},
                 {"tls", "Connect with TLS (tcp:// connections, default false)"},
                 {"sslTrustStore", "Truststore (PKCS12/JKS) with the server certificate; default: the JVM's trusted CAs"},

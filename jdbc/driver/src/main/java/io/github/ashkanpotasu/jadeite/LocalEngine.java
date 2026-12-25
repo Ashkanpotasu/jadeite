@@ -11,7 +11,7 @@ final class LocalEngine implements Engine {
     private LocalEngine() {}
 
     @Override
-    public long open(String path, byte[] settings) throws SQLException {
+    public Opened open(String path, byte[] settings) throws SQLException {
         return Native.open(path, settings);
     }
 

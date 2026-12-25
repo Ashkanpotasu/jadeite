@@ -53,6 +53,7 @@ public final class JadeiteConnection implements Connection {
     private final Engine engine;
     private final long handle;
     private final String url;
+    private final String user;
     private final Cleaner.Cleanable cleanable;
     private final Set<JadeiteStatement> statements = Collections.synchronizedSet(new HashSet<>());
     private volatile boolean closed;
@@ -78,9 +79,10 @@ public final class JadeiteConnection implements Connection {
         }
     }
 
-    JadeiteConnection(Engine engine, long handle, String url) {
+    JadeiteConnection(Engine engine, Engine.Opened opened, String url) {
         this.engine = engine;
-        this.handle = handle;
+        this.handle = opened.handle();
+        this.user = opened.user();
         this.url = url;
         this.cleanable = CLEANER.register(this, new Closer(engine, handle));
     }
@@ -96,6 +98,11 @@ public final class JadeiteConnection implements Connection {
 
     String url() {
         return url;
+    }
+
+    /** Rola, do której należy połączenie. */
+    String user() {
+        return user;
     }
 
     void checkOpen() throws SQLException {

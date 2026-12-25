@@ -375,7 +375,7 @@ class ServerTest {
             raw.setSoTimeout(5_000);
             OutputStream out = raw.getOutputStream();
             InputStream in = raw.getInputStream();
-            sendRawFrame(out, new Wire.Writer().u8(Engine.HANDSHAKE).u32(Engine.PROTOCOL).str("").toArray());
+            sendRawFrame(out, new Wire.Writer().u8(Engine.HANDSHAKE).u32(Engine.PROTOCOL).str("").str("").toArray());
             assertEquals(0, new Wire.Reader(readRawFrame(in)).readByte());
             byte[] forged = new Wire.Writer().u32(1).str("serverDir").str(dir.getParent().toString()).toArray();
             sendRawFrame(out, new Wire.Writer().u8(Engine.OPEN).str("app.jdt").bytes(forged).toArray());
@@ -519,7 +519,7 @@ class ServerTest {
                 s.setSoTimeout(10_000);
                 OutputStream out = s.getOutputStream();
                 if (loggedIn) { // przed powitaniem obowiązuje dużo mniejszy limit ramki
-                    sendRawFrame(out, new Wire.Writer().u8(Engine.HANDSHAKE).u32(Engine.PROTOCOL).str("").toArray());
+                    sendRawFrame(out, new Wire.Writer().u8(Engine.HANDSHAKE).u32(Engine.PROTOCOL).str("").str("").toArray());
                     assertEquals(0, new Wire.Reader(readRawFrame(s.getInputStream())).readByte());
                 }
                 sendTruncatedHugeFrame(s, out);
@@ -647,7 +647,7 @@ class ServerTest {
                     OutputStream out = raw.getOutputStream();
                     InputStream in = raw.getInputStream();
                     // handshake: [type=HANDSHAKE][protocol][password=""]
-                    sendRawFrame(out, new Wire.Writer().u8(Engine.HANDSHAKE).u32(Engine.PROTOCOL).str("").toArray());
+                    sendRawFrame(out, new Wire.Writer().u8(Engine.HANDSHAKE).u32(Engine.PROTOCOL).str("").str("").toArray());
                     Wire.Reader ok = new Wire.Reader(readRawFrame(in));
                     assertEquals(0, ok.readByte());
                     // CLOSE na uchwycie ofiary (bez własnego OPEN) → 08003
@@ -703,7 +703,7 @@ class ServerTest {
             raw.setSoTimeout(5_000);
             OutputStream out = raw.getOutputStream();
             InputStream in = raw.getInputStream();
-            sendRawFrame(out, new Wire.Writer().u8(Engine.HANDSHAKE).u32(Engine.PROTOCOL).str("").toArray());
+            sendRawFrame(out, new Wire.Writer().u8(Engine.HANDSHAKE).u32(Engine.PROTOCOL).str("").str("").toArray());
             assertEquals(0, new Wire.Reader(readRawFrame(in)).readByte());
             // 9-bajtowa ramka OPEN z zadeklarowaną długością stringa = Integer.MAX_VALUE
             sendRawFrame(out, new Wire.Writer().u8(Engine.OPEN).u32(Integer.MAX_VALUE).u32(0).toArray());

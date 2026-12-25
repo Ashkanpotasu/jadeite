@@ -275,3 +275,102 @@ fn format29_file_opens() {
     assert_eq!(one(&db.session(), "SELECT pg_has_role('ola', 'next', 'USAGE'), pg_has_role('next', 'ola', 'USAGE')"), "true|false");
     db.check_integrity().unwrap();
 }
+
+/// Logowanie rolą: hasło, `LOGIN`, `VALID UNTIL`, limit połączeń, prawo `CONNECT` i ustawienia roli.
+#[test]
+fn login_gives_the_rights_and_settings_of_the_role() {
+    let db = Db::memory().unwrap();
+    let admin = db.session();
+    let run = |sql: &str| admin.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let refused = |name: &str, password: &str| db.login(name, password).err().map(|e| e.sqlstate());
+    // hasło w postaci z PostgreSQL liczy się najszybciej, więc większość prób go używa
+    const PENCIL: &str = "SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU=";
+    run("CREATE ROLE anna LOGIN PASSWORD 'secret' CONNECTION LIMIT 1");
+    run(&format!("CREATE ROLE eva LOGIN PASSWORD '{PENCIL}'"));
+    run("CREATE ROLE staff");
+    run("GRANT staff TO eva");
+    run("CREATE TABLE note (id int)");
+    run("GRANT SELECT ON note TO staff");
+    run("CREATE SCHEMA eva AUTHORIZATION eva");
+    run("ALTER ROLE eva SET TimeZone = 'Europe/Warsaw'");
+    run("ALTER ROLE eva SET app.tenant = '7'");
+
+    let anna = db.login("anna", "secret").unwrap();
+    assert_eq!(refused("anna", "secret"), Some("53300"));
+    assert_eq!(refused("anna", "Secret"), Some("28P01"));
+    assert_eq!(anna.query("SELECT * FROM note", &[]).err().unwrap().sqlstate(), "42501");
+    drop(anna);
+    let anna = db.login("anna", "secret").unwrap();
+    drop(anna.clone());
+    assert_eq!(refused("anna", "secret"), Some("53300")); // sesja żyje, póki żyje jej kopia
+    drop(anna);
+    assert_eq!(refused("nobody", "secret"), Some("28P01"));
+    assert_eq!(refused("staff", ""), Some("28P01"));
+
+    let eva = db.login("eva", "pencil").unwrap();
+    let one = |sql: &str| eva.query(sql, &[]).unwrap().next().unwrap().unwrap()[0].to_string();
+    assert_eq!(one("SELECT concat_ws(',', current_user, session_user, system_user, current_schema())"), "eva,eva,password:eva,eva");
+    assert_eq!(one("SHOW TimeZone") + &one("SHOW app.tenant"), "Europe/Warsaw7");
+    // RESET wraca do ustawień roli, nie do zwykłych domyślnych
+    for reset in ["RESET ALL", "SET TimeZone = DEFAULT", "RESET TimeZone"] {
+        eva.execute("SET TIME ZONE 'UTC'", &[]).unwrap();
+        assert_eq!(one("SHOW TimeZone"), "UTC");
+        eva.execute(reset, &[]).unwrap();
+        assert_eq!(one("SHOW TimeZone"), "Europe/Warsaw", "{reset}");
+    }
+    assert_eq!(one("SELECT count(*) FROM note"), "0");
+    let code = |sql: &str| eva.execute(sql, &[]).err().map(|e| e.sqlstate());
+    assert_eq!(code("SET ROLE anna"), Some("42501"));
+    assert_eq!(code("SET ROLE jadeite"), Some("42501"));
+    assert_eq!(code("SET SESSION AUTHORIZATION jadeite"), Some("42501"));
+    assert_eq!(code("SET SESSION AUTHORIZATION eva"), None);
+    assert_eq!(code("SET ROLE staff"), None);
+    assert_eq!(one("SELECT current_user || session_user"), "staffeva");
+    assert_eq!(code("RESET ROLE"), None);
+    assert_eq!(code("RESET SESSION AUTHORIZATION"), None);
+    assert_eq!(one("SELECT current_user"), "eva");
+    assert_eq!(code("DROP ROLE staff"), Some("42501"));
+
+    // administrator z hasłem może wszystko i wraca do siebie
+    run(&format!("CREATE ROLE boss SUPERUSER LOGIN PASSWORD '{PENCIL}' CONNECTION LIMIT 0"));
+    let boss = db.login("boss", "pencil").unwrap();
+    boss.execute("SET SESSION AUTHORIZATION eva", &[]).unwrap();
+    assert_eq!(boss.query("SELECT current_user", &[]).unwrap().next().unwrap().unwrap()[0], "eva".into());
+    boss.execute("RESET SESSION AUTHORIZATION", &[]).unwrap();
+    assert_eq!(boss.query("SELECT current_user", &[]).unwrap().next().unwrap().unwrap()[0], "boss".into());
+
+    for (change, state) in [
+        ("ALTER ROLE eva VALID UNTIL '2001-01-01'", Some("28P01")),
+        ("ALTER ROLE eva VALID UNTIL 'infinity' NOLOGIN", Some("28000")),
+        ("ALTER ROLE eva LOGIN", None),
+        ("REVOKE CONNECT ON DATABASE jadeite FROM PUBLIC", Some("42501")),
+        ("GRANT CONNECT ON DATABASE jadeite TO staff", None),
+        ("ALTER ROLE eva PASSWORD NULL", Some("28P01")),
+    ] {
+        run(change);
+        assert_eq!(refused("eva", "pencil"), state, "{change}");
+    }
+    // rola usunięta w trakcie sesji traci wszystko
+    run("DROP SCHEMA eva");
+    run("DROP ROLE eva");
+    assert!(eva.query("SELECT * FROM note", &[]).is_err());
+}
+
+/// Hasło przeniesione z PostgreSQL przeżywa zapis w pliku.
+#[test]
+fn postgres_password_is_kept_in_the_file() {
+    let path = std::env::temp_dir().join(format!("jadeite-scram-{}.jdt", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let db = Db::open(&path).unwrap();
+        db.execute("CREATE ROLE a LOGIN PASSWORD 'SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU='", &[]).unwrap();
+        assert_eq!(db.execute("CREATE ROLE b PASSWORD 'md5c4ca4238a0b923820dcc509a6f75849b'", &[]).unwrap_err().sqlstate(), "0A000");
+    }
+    let db = Db::open(&path).unwrap();
+    assert!(db.login("a", "pencil").is_ok());
+    assert!(db.login("a", "SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==").is_err());
+    db.check_integrity().unwrap();
+    drop(db);
+    let _ = std::fs::remove_file(path.with_extension("jdt-wal"));
+    std::fs::remove_file(&path).unwrap();
+}

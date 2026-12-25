@@ -101,7 +101,7 @@ RESET ROLE;
 ```
 
 - A connection starts as the administrator (`jadeite`), who may do everything. Privileges are checked after `SET ROLE`.
-- `RESET ROLE` gives the administrator's rights back, so `SET ROLE` protects against mistakes in your own statements, not against somebody who can run any SQL on the same connection. There is no login as a role yet.
+- `RESET ROLE` gives the administrator's rights back, so `SET ROLE` protects against mistakes in your own statements, not against somebody who can run any SQL on the same connection. To protect the data from the application itself, run a [server](getting-started.md#log-in-as-a-role) and let the application log in as a role.
 - A role without `GRANT ... ON` can only use the schema `public`, call functions and use types. The privileges are stored in the database file.
 - A view reads its tables with the privileges of its owner: give a role the view and it sees only those rows and columns.
   With `CREATE VIEW ... WITH (security_invoker = true)` the view reads with the privileges of whoever asks.

@@ -1,6 +1,7 @@
 //! Instrukcje zmieniające role: `CREATE`/`ALTER`/`DROP ROLE`, `GRANT rola TO rola`, `REVOKE`. Kto może co zrobić, mówią reguły PostgreSQL 16+:
 //! sama cecha `CREATEROLE` nie wystarcza, trzeba jeszcze mieć daną rolę z prawem nadawania (`ADMIN`).
 
+use std::cell::Cell;
 use super::super::ast::{Name, RoleChange, RoleGrant, RoleOption, RoleSpec, SetArg};
 use super::super::catalog::{self, Comment};
 use super::super::exec::Env;
@@ -70,10 +71,11 @@ fn apply(r: &mut Role, options: &[RoleOption]) -> Result<()> {
                 r.password = None;
             }
             RoleOption::Password(Some(p)) => {
-                if p.starts_with("SCRAM-SHA-256$") || p.len() == 35 && p.starts_with("md5") {
-                    return Err(sql_err("0A000", "a password hashed by PostgreSQL cannot be used").with_hint("Set the password again as plain text."));
+                let digest = p.strip_prefix("md5").is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+                if digest {
+                    return Err(sql_err("0A000", "a password hashed with MD5 cannot be used").with_hint("Set the password again as plain text."));
                 }
-                r.password = Some(PasswordHash::new(p)?);
+                r.password = Some(PasswordHash::from_postgres(p).map_or_else(|| PasswordHash::new(p), Ok)?);
             }
             RoleOption::ValidUntil(t) if t.trim().eq_ignore_ascii_case("infinity") => r.valid_until = None,
             RoleOption::ValidUntil(t) => {
@@ -306,6 +308,26 @@ fn may_grant(all: &Roles, me: u32, role: u32, grant: bool) -> Result<()> {
     Ok(())
 }
 
+thread_local! {
+    static IN_SCRIPT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Koniec wczytywania kawałka skryptu.
+pub struct Script(bool);
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        IN_SCRIPT.set(self.0);
+    }
+}
+
+/// W skrypcie `GRANTED BY` administratora spoza tej bazy znaczy naszego: `pg_dumpall` zapisuje tak role nadane przez `postgres`, który u nas jest
+/// zwykłą rolą z `SUPERUSER`.
+#[must_use]
+pub fn in_script() -> Script {
+    Script(IN_SCRIPT.replace(true))
+}
+
 /// Rola wpisana jako nadająca. Administrator nadaje zawsze w imieniu [`ADMIN`], więc jego nadania nie znikają razem z nim.
 fn grantor(all: &Roles, me: u32, role: u32, by: Option<&RoleSpec>, grant: bool) -> Result<u32> {
     let Some(by) = by else {
@@ -326,6 +348,9 @@ fn grantor(all: &Roles, me: u32, role: u32, by: Option<&RoleSpec>, grant: bool) 
     let what = format!("grant privileges as role \"{}\"", by.name);
     if !all.can(me, by.id, Via::Usage) {
         return Err(denied(&what, format!("Only roles with privileges of role \"{}\" may grant privileges as this role.", by.name)));
+    }
+    if IN_SCRIPT.get() && all.is_superuser(by.id) {
+        return Ok(ADMIN);
     }
     if by.id != ADMIN && all.best_admin(by.id, role) != Some(by.id) {
         return Err(denied(&what, format!("The grantor must have the \"ADMIN\" option on role \"{}\".", all.name_of(role)?)));

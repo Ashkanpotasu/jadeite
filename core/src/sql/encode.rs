@@ -106,6 +106,11 @@ pub fn decode(text: &str, format: &str) -> Result<Vec<u8>> {
     }
 }
 
+/// Zwykłe `base64`, bez opisu błędu.
+pub fn plain_base64(text: &str) -> Option<Vec<u8>> {
+    base64(text, false).ok()
+}
+
 fn invalid(c: char, name: &str) -> Error {
     sql_err("22023", format!("invalid symbol \"{c}\" found while decoding {name} sequence"))
 }

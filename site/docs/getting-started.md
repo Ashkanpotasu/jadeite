@@ -253,7 +253,7 @@ System.out.println(result.rows() + " rows, " + result.skippedCount() + " stateme
 
 - By default it is all or nothing: the first error undoes the whole file, and the message names the line. If the dump uses something Jadeite does not have (partitions, extensions), add `--continue-on-error`, or `true` as the second argument of `importDump`.
   The statements that failed are skipped and listed with their lines and reasons (at most the first 1,000; `skippedCount` counts all of them).
-- `GRANT` and `REVOKE` are executed for roles that exist in the database (0.13.0) and skipped for the others. `pg_dump` does not write the roles themselves, so create them first if you want to keep the privileges. Row-level security policies are created too.
+- `GRANT` and `REVOKE` are executed for roles that exist in the database (0.13.0) and skipped for the others. `pg_dump` does not write the roles themselves. To keep the privileges, first load the roles with their passwords: `pg_dumpall --globals-only > roles.sql`. Row-level security policies are created too.
 - Only the plain format works. Convert an archive (`pg_dump -Fc`) first: `pg_restore -f dump.sql archive`. Dump without `--create`.
 - `-` instead of the file name reads standard input: `pg_dump mydb | java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteImport app.jdt -`.
 - Instead of the database file you can give a full URL (`jdbc:jadeite:tcp://...`). Passwords come from the variables `JADEITE_PASSWORD` (database) and `JADEITE_SERVER_PASSWORD` (server), or `--password` asks for the database password.
@@ -312,6 +312,30 @@ The client verifies the certificate chain against the truststore (without `sslTr
 and the hostname, so the certificate needs a SAN for the address. A wrong server password gives `28000` and triggers
 exponential backoff for subsequent attempts from the same address (0.5.0).
 `password` in the URL remains the database encryption password, separate from `serverPassword`.
+
+### Log in as a role
+
+The server password gives full rights. Since 0.13.0 an application can have less: create a role once, as the administrator,
+
+```sql
+CREATE ROLE shop LOGIN PASSWORD 'shop secret';
+GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO shop;
+```
+
+and give the application its name and password instead of `serverPassword`:
+
+```properties
+spring.datasource.url=jdbc:jadeite:tcp://localhost:9137/app.jdt;tls=true;sslTrustStore=trust.p12;sslTrustStorePassword=changeit
+spring.datasource.username=shop
+spring.datasource.password=shop secret
+```
+
+- `password` is then the password of the role. For an encrypted database add `databasePassword`, the encryption password.
+- The database must already exist, and `sync`, `cachePages`, `busyTimeout`, `compression`, `walArchive` and `keepAlive` are errors here: they apply to all connections, so only the administrator sets them. The first connection decides, so open the database as the administrator first if you need them.
+- To migrate with Flyway or Liquibase as an ordinary role, let it create objects: `GRANT CREATE ON SCHEMA public TO migrator`. `ALTER DEFAULT PRIVILEGES` run by that role gives the application access to new tables.
+- A wrong name or password gives `28P01`. Checking a password takes about 0.1 s on purpose, so use a connection pool.
+- A server without a password treats everybody as the administrator, except under the name of an existing role.
+- Without a server (`jdbc:jadeite:app.jdt`) the `user` is ignored: whoever can open the file can read all of it.
 
 ## Rust
 

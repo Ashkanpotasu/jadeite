@@ -754,7 +754,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public String getUserName() {
-        return ""; // baza wbudowana nie ma użytkowników
+        return connection.user();
     }
 
     @Override

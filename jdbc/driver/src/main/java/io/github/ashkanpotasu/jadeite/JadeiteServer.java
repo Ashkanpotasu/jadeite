@@ -70,6 +70,10 @@ import javax.net.ssl.SSLContext;
  * z certyfikatem serwera) i hasła; klient podaje je w adresie ({@code serverPassword}, {@code tls=true},
  * {@code sslTrustStore}). Hasło porównujemy w czasie stałym ({@link MessageDigest#isEqual}).
  *
+ * <p>Hasło serwera daje pełne prawa. Kto go nie poda, może zalogować się rolą bazy ({@code CREATE ROLE ... LOGIN PASSWORD}) i ma wtedy tylko
+ * jej uprawnienia; rolę i jej hasło sprawdza rdzeń przy otwieraniu bazy, a klient do tego czasu nie może niczego innego. Na serwerze bez hasła
+ * administratorem jest każdy, kto nie poda istniejącej roli.
+ *
  * <p>Ścieżki baz są względem katalogu {@code --dir} i nie mogą z niego wychodzić; {@code mem:nazwa} działa jak
  * w trybie wbudowanym, tylko w procesie serwera (połączenia z tą samą nazwą widzą jedną bazę). Jeden socket =
  * jedno połączenie JDBC = jeden uchwyt silnika; po rozłączeniu klienta serwer zamyka jego uchwyty (trwająca
@@ -94,6 +98,10 @@ public final class JadeiteServer implements AutoCloseable {
 
     /** Ustawienie otwarcia z katalogiem serwera; zna je tylko rdzeń, sterownik nie przyjmie go w adresie. */
     private static final String SERVER_DIR = "serverDir";
+
+    /** Ustawienia otwarcia z rolą do zalogowania; jak {@link #SERVER_DIR}, dodaje je tylko serwer. */
+    private static final String LOGIN = "login";
+    private static final String LOGIN_OPTIONAL = "loginOptional";
 
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -526,17 +534,23 @@ public final class JadeiteServer implements AutoCloseable {
      * Ustawienia otwarcia: katalog serwera dla {@code BACKUP TO} (sprawdza go rdzeń, bo ścieżka jest w SQL); {@code walArchive} też ograniczamy do katalogu serwera i tworzymy go
      * (rdzeń wymaga istniejącego).
      */
-    private byte[] confineSettings(byte[] settings, String dbPath) throws SQLException {
+    private byte[] confineSettings(byte[] settings, String dbPath, String role) throws SQLException {
         Wire.Reader in = new Wire.Reader(settings);
         int n = in.readInt();
         if (n < 0 || n > in.remaining()) {
             throw new IllegalArgumentException("invalid settings count " + n);
         }
-        Wire.Writer out = new Wire.Writer().u32(n + 1).str(SERVER_DIR).str(baseDir.toString());
+        Wire.Writer out = new Wire.Writer().u32(n + 1 + (role == null ? 0 : password == null ? 2 : 1)).str(SERVER_DIR).str(baseDir.toString());
+        if (role != null) {
+            out.str(LOGIN).str(role);
+            if (password == null) {
+                out.str(LOGIN_OPTIONAL).str("true");
+            }
+        }
         for (int i = 0; i < n; i++) {
             String key = in.readString();
             String value = in.readString();
-            if (key.equals(SERVER_DIR)) { // podrobiony klient próbuje podać własny katalog
+            if (key.equals(SERVER_DIR) || key.equals(LOGIN) || key.equals(LOGIN_OPTIONAL)) { // podrobiony klient
                 throw new SQLException("unknown connection property " + key, "22023");
             }
             if (key.equals("walArchive") && !value.isEmpty()) {
@@ -572,6 +586,7 @@ public final class JadeiteServer implements AutoCloseable {
         final Thread thread;
         private InputStream in;
         private OutputStream out;
+        private String role; // rola do zalogowania przy otwieraniu bazy; null = administrator
         private volatile long conn; // 0 = jeszcze nie otwarto; czytane też przez cancel()
         private final byte[] cancelKey = new byte[CANCEL_KEY];
         private final Set<Long> cursors = ConcurrentHashMap.newKeySet(); // czytane też z trackedCursors()
@@ -604,7 +619,7 @@ public final class JadeiteServer implements AutoCloseable {
                 in = new BufferedInputStream(socket.getInputStream());
                 out = new BufferedOutputStream(socket.getOutputStream());
                 authDelay(socket);
-                if (!handshake()) {
+                if (!handshake() || role != null && password != null && !login()) {
                     return;
                 }
                 socket.setSoTimeout(0);
@@ -659,12 +674,17 @@ public final class JadeiteServer implements AutoCloseable {
                             + version + " (the driver and the server come from different versions)", "08001");
                 }
                 String given = r.readString();
-                if (password != null && !MessageDigest.isEqual(
-                        password.getBytes(StandardCharsets.UTF_8), given.getBytes(StandardCharsets.UTF_8))) {
+                String user = r.readString();
+                boolean administrator = password != null && MessageDigest.isEqual(
+                        password.getBytes(StandardCharsets.UTF_8), given.getBytes(StandardCharsets.UTF_8));
+                if (!administrator && given.isEmpty() && !user.isEmpty()) {
+                    role = user; // hasło roli leży w bazie, więc sprawdzi je dopiero jej otwarcie
+                } else if (!administrator && password != null) {
                     authFailed(socket);
                     throw new SQLException("invalid server password", "28000");
+                } else {
+                    authFailures.remove(socket.getInetAddress()); // sukces czyści licznik prób
                 }
-                authFailures.remove(socket.getInetAddress()); // sukces czyści licznik prób
             } catch (SQLException e) {
                 error = e;
             } catch (RuntimeException e) {
@@ -672,6 +692,34 @@ public final class JadeiteServer implements AutoCloseable {
             }
             writeFrame(error == null ? new Wire.Writer().u8(0).raw(cancelKey).toArray() : new Wire.Writer().error(error).toArray());
             return error == null;
+        }
+
+        /**
+         * Logowanie rolą: jedyną dozwoloną ramką jest {@link Engine#OPEN}, z limitem rozmiaru i czasu jak w handshake, a po nieudanej próbie
+         * połączenie się kończy (następna próba poczeka w {@link #authDelay}).
+         */
+        private boolean login() throws IOException {
+            byte[] frame = readFrame(MAX_HANDSHAKE_FRAME, System.nanoTime() + HANDSHAKE_TIMEOUT_MS * 1_000_000L);
+            if (frame == null) {
+                return false;
+            }
+            byte[] reply;
+            try {
+                if (frame[0] != OPEN) {
+                    throw new SQLException("log in first", "28000");
+                }
+                reply = dispatch(frame);
+                authFailures.remove(socket.getInetAddress());
+            } catch (SQLException e) {
+                if ("28P01".equals(e.getSQLState())) {
+                    authFailed(socket);
+                }
+                reply = new Wire.Writer().error(e).toArray();
+            } catch (RuntimeException e) {
+                reply = new Wire.Writer().error(new SQLException("invalid message from the JDBC driver: " + e, "08P01")).toArray();
+            }
+            writeFrame(reply);
+            return conn != 0;
         }
 
         private long requireConn(long c) throws SQLException {
@@ -699,9 +747,10 @@ public final class JadeiteServer implements AutoCloseable {
                     }
                     String path = r.readString();
                     String resolved = resolve(path);
-                    byte[] settings = confineSettings(r.readBytes(), path);
-                    conn = Native.open(resolved, settings);
-                    w.u64(conn);
+                    byte[] settings = confineSettings(r.readBytes(), path, role);
+                    Engine.Opened opened = Native.open(resolved, settings);
+                    conn = opened.handle();
+                    w.u64(conn).str(opened.user());
                 }
                 case CLOSE -> {
                     long c = requireConn(r.readLong());

@@ -112,7 +112,7 @@ class AuditTest {
             Thread server = new Thread(() -> {
                 try (Socket s = fake.accept()) {
                     // odpowiada na powitanie i otwarcie, a potem milczy
-                    for (byte[] reply : new byte[][] {new byte[17], new byte[] {0, 1, 0, 0, 0, 0, 0, 0, 0}}) {
+                    for (byte[] reply : new byte[][] {new byte[17], new byte[] {0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}) {
                         int length = Integer.reverseBytes(new java.io.DataInputStream(s.getInputStream()).readInt());
                         s.getInputStream().readNBytes(length);
                         s.getOutputStream().write(new byte[] {(byte) reply.length, 0, 0, 0});
@@ -319,7 +319,7 @@ class AuditTest {
     @Test
     void failedCleanUpDoesNotHideTheError() throws SQLException {
         JadeiteConnection real = memory().unwrap(JadeiteConnection.class);
-        JadeiteConnection c = new JadeiteConnection(withoutRollback(real.engine()), real.handle(), "jdbc:jadeite:mem:");
+        JadeiteConnection c = new JadeiteConnection(withoutRollback(real.engine()), new Engine.Opened(real.handle(), "jadeite"), "jdbc:jadeite:mem:");
         try (real; Statement s = c.createStatement()) {
             SQLException e = assertThrows(SQLException.class, () -> s.execute("SELECT 1; SELECT 1 / 0"));
             assertEquals("22012", e.getSQLState());

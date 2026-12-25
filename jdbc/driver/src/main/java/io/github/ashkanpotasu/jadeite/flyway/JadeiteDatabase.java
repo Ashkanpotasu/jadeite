@@ -39,8 +39,8 @@ final class JadeiteDatabase extends Database<JadeiteConnection> {
     }
 
     @Override
-    protected String doGetCurrentUser() {
-        return ""; // baza wbudowana nie ma użytkowników
+    protected String doGetCurrentUser() throws java.sql.SQLException {
+        return getMainConnection().getJdbcTemplate().queryForString("SELECT current_user");
     }
 
     @Override

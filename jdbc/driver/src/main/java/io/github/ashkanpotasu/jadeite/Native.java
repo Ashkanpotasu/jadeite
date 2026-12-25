@@ -85,8 +85,8 @@ final class Native {
         return call(function, handle, NONE, NONE, 0, 0, 0, 0);
     }
 
-    static long open(String path, byte[] settings) throws SQLException {
-        return call(OPEN, 0, utf8(path), settings, 0, 0, 0, 0).readLong();
+    static Engine.Opened open(String path, byte[] settings) throws SQLException {
+        return Engine.Opened.read(call(OPEN, 0, utf8(path), settings, 0, 0, 0, 0));
     }
 
     static void close(long conn) throws SQLException {
