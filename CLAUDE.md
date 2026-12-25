@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (24 grudnia 2026): 0.10.0 opublikowane w Maven Central, 0.11.0 otagowane (`v0.11.0`, commit `863269b`), publikacja czekała na CI (sprawdź w Maven Central). Wersje w repozytorium podbite do `0.12.0-SNAPSHOT` (Java)
-i `0.12.0` (crate-y), format 28, protokół 26. Kroki 0.12.0 (24a–24h) gotowe, wydanie najwcześniej w styczniu 2027 (decyzja właściciela); następne kroki 25a–25e po jego zgodzie.
+Stan (25 grudnia 2026): 0.11.0 opublikowane w Maven Central. Wersje w repozytorium: `0.12.0-SNAPSHOT` (Java) i `0.12.0` (crate-y), format 28, protokół 26. Kroki 0.12.0 (24a–24h) gotowe, 0.12.0 przygotowane do wydania
+(tag stawia właściciel; w `CHANGELOG.md` popraw datę, jeśli wyjdzie innego dnia). Następne kroki 25a–25e po jego zgodzie; propozycję opisu wariantów 25a właściciel na razie odłożył.
 **Decyzje z nocy** (Claude wybrał je sam, właściciel przejrzał i zatwierdził 25 grudnia 2026; kazał dorobić tylko trzy braki: `INSERT` do części kolumny, dowolny operator z `ANY`/`ALL`, `RENAME` funkcji i agregatów; zrobione tego samego dnia. Zgoda na samodzielne commity wygasła):
 - 24b: typy złożone można zagnieżdżać do 24 poziomów i 10 000 atrybutów razem (PostgreSQL nie ma takiego limitu); `ADD`/`DROP ATTRIBUTE` jest odrzucane (2BP01), gdy przestałby działać widok albo zapisane wyrażenie.
 - 24c: własnych zakresów (`CREATE TYPE ... AS RANGE`) nie ma (0A000), tylko 6 wbudowanych; granice bez `infinity`, bo nasze daty jej nie znają (zamiast niej brak granicy).
@@ -29,7 +29,7 @@ i `0.12.0` (crate-y), format 28, protokół 26. Kroki 0.12.0 (24a–24h) gotowe,
 - 24f: `<<`, `<<=` itd. na adresach nie używają indeksu (brak klasy `gist` dla `inet`); `getColumnType` dla `timetz` to `TIME_WITH_TIMEZONE`, jak u nas przy `timestamptz` (pgjdbc: `TIME`); `macaddr` nie ma.
 - 24g: typy znane PostgreSQL, a u nas nie (`xml`, `macaddr`, `anyelement`...), dają 0A000 zamiast 42704; klasy z `btree_gin` są wbudowane (jak `btree_gist`); agregaty z `ORDER BY` w argumentach, `HYPOTHETICAL` i z `anyelement` → 0A000, nazwy wbudowanej funkcji nie można przeciążyć; opcje dla równoległości i ruchomych okien przyjmowane bez skutku.
 - 24h: klucz obcy domena–`ENUM` → 42804 (tak robi PostgreSQL), domena–zakres i domena–tablica działają.
-**Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania; 0.9.0, 0.10.0 i 0.11.0 je wykorzystały. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
+**Wydania** (właściciel): nie proponuj wydania po każdym kroku, zbieraj zmiany; o wydaniu decyduje właściciel (0.12.0 zlecił 25 grudnia 2026, mimo wcześniejszego planu na styczeń). Limit Maven Central: `RELEASING.md`.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
 - tutaj: stan, obowiązujące decyzje, format pliku, ważne cechy działania, ograniczenia;
@@ -119,6 +119,7 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 | 0.9.0 (21 grudnia 2026) | `BACKUP TO`, Spring Boot bez `driver-class-name`, funkcje SQL i PL/pgSQL, procedury i `DO`, JDBC `CallableStatement`, wyzwalacze (`BEFORE`/`AFTER`/`INSTEAD OF`/`CONSTRAINT`/`TRUNCATE`/`ENABLE`/`DISABLE`), `SIMILAR TO ... ESCAPE`, pełne `regexp_instr`, szybszy zapis masowy i UPDATE po kluczu (format 24, protokół 22) |
 | 0.10.0 (23 grudnia 2026) | wiele schematów, `ENUM` i domeny, tabele tymczasowe, kolumny generowane, `COMMENT ON`, `EXPLAIN ANALYZE`, `CREATE TABLE AS`, `DISTINCT ON`, `PRIMARY KEY DEFERRABLE`, kilka instrukcji w wywołaniu JDBC, przewijany wynik, Spring Data JDBC, Quarkus, Micronaut, jOOQ z generatorem, fuzzing i testy deterministyczne (format 26, protokół 24) |
 | 0.11.0 (24 grudnia 2026) | ok. 90 funkcji, blokady doradcze, zestawy grupowania i `WITHIN GROUP`, `RETURNING old/new`, `CREATE TABLE (LIKE)`, `NULLS NOT DISTINCT`, wiersz jako wartość, SQL/JSON, `COPY`, wczytywanie `pg_dump`, szybsze trwałe commity i sprawiedliwsza kolejka przy zapisie z wielu wątków (format 27, protokół 25) |
+| 0.12.0 (25 grudnia 2026) | typy złożone, zakresy, `EXCLUDE` i `gist`, `inet`/`cidr`/`timetz`, `LISTEN`/`NOTIFY`, `CREATE AGGREGATE`, kolumny `VIRTUAL`, GIN na kilku kolumnach, dowolny operator z `ANY`/`ALL`, `RENAME` funkcji (format 28, protokół 26) |
 
 ### Kroki wersji 0.6.0 i 0.7.0
 
@@ -128,7 +129,7 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 
 Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`), ✅ 19g `SET synchronous_commit`, krotka równa podzapytaniu, `prepareCall` dla zwykłego SQL, ✅ 19h Java 17 i 21 (JNI), ✅ 19i Spring Boot 2.7 (Hibernate 5.6, Flyway 8.5 i 9, Liquibase 4.9), ✅ 19j szybsze commity, wyszukiwanie klucza i planowanie JOIN-ów, ✅ 19k krótkie klucze w nowych indeksach (format 22), ✅ 19l `REINDEX` i `ALTER COLUMN ... RESTART` (z próby aplikacji właściciela), ✅ 19m próba przejścia z 0.6.0 i dokumenty do wydania.
 
-Przed każdym wydaniem: próba przejścia z poprzedniej wersji (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w nowej; przebieg w `docs/history.md`, 19m, 20l, 21k, 22j i 23j), `cargo update`,
+Przed każdym wydaniem: próba przejścia z poprzedniej wersji (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w nowej; przebieg w `docs/history.md`, 19m, 20l, 21k, 22j, 23j i 24h), `cargo update`,
 nowe dane stref (`jiff-tzdb`), `cargo audit`.
 
 ### Plan 0.8.0 (decyzja właściciela, 18 grudnia 2026): codzienny SQL i porządek w pliku
@@ -193,7 +194,7 @@ Pierwszy krok podbija wersje w repozytorium na `0.10.0-SNAPSHOT` (pom-y) i `0.10
 
 ### Plan 0.12.0 (decyzja właściciela, 24 grudnia 2026): nowe typy danych i powiadomienia
 
-Format pliku rośnie do 28 (zgoda właściciela). Wydanie najwcześniej w styczniu 2027.
+Format pliku rośnie do 28 (zgoda właściciela).
 Decyzje właściciela (25 grudnia 2026): nowe typy w JDBC jak w pgjdbc (tekst PostgreSQL z `getString`/`getObject`, `timetz` też jako `OffsetTime`), a typ złożony dodatkowo jako `java.sql.Struct`; powiadomienia przez metodę `JadeiteConnection.getNotifications(limit czasu)` jak w pgjdbc, bez wątków i słuchaczy.
 
 1. ✅ **24a** Kolumny generowane `VIRTUAL`, domyślny rodzaj w nowym PostgreSQL (format 28; 24 grudnia 2026).
@@ -239,7 +240,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 - **Testy zgodności:** wyniki `*.expected` liczy zadanie CI `postgres` na PostgreSQL 19 z pgvector; lokalnie nie ma PostgreSQL ani Dockera.
   Nowy plik `.sql` bez `.expected` powoduje czerwone CI: właściciel pobiera wtedy artefakt `postgres-expected` i zatwierdza wynik.
 
-## Stan obecny (fazy 1–9; wydania 0.1.0–0.11.0)
+## Stan obecny (fazy 1–9; wydania 0.1.0–0.12.0)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 
@@ -1102,6 +1103,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Typ z tekstem zależnym od strefy musi widzieć `zone::holds_moment`.
 - **Adresy i `timetz` (0.12.0, 24f)**: `time` i `timetz` mogą być równe, więc `run::bucket` haszuje `time` jak `timetz` ze strefą sesji; nowe miejsce haszujące wartości różnych typów musi robić to samo. Tekst adresu do wyświetlenia daje `Display`, a rzutowanie na `text` `Inet::full_text` (zawsze z maską).
 - **GIN na kilku częściach (24g)**: `Index.gin` to lista klas, po jednej na część (pusta = nie GIN). Term jest nadzbiorem (tekst obcięty do 200 B), a plan `And` może pominąć częsty warunek, więc wiersz zawsze sprawdza cały WHERE.
+  Krótkie listy termów (`SHORT_LIST`) AND czyta bez szacowania, bo szacunek kosztuje tyle co ich odczyt (bez tego dwa rzadkie słowa były o 15% wolniejsze).
 - **Nazwa typu w komunikacie (24h)**: `DataType::shown()` albo `Ty::name()`, nigdy `base_name()`, bo ta dla typu użytkownika daje `enum`/`domain`/`composite`.
 - **Czytanie tabeli porcjami (24h)**: tylko przez `sql::next_rows`, które sprawdza, że klucze rosną; bez tego uszkodzone drzewo zapętla.
 - **Części kolumn w `INSERT` (0.12.0, `Insert::paths`)**: gdy `paths` nie jest puste, ta sama kolumna może wystąpić na liście kilka razy; wartości całych kolumn składa `exec::whole_columns`, a potem `distinct` usuwa powtórzenia z listy celów. Plan `INSERT` z pamięci takich instrukcji nie obejmuje. Wcześniej przypisaną wartość pola wyjmuje
@@ -1380,6 +1382,7 @@ Pełna historia pomiarów: [`docs/benchmarks.md`](docs/benchmarks.md), aktualne 
 - Krótkie przebiegi („get 64 KiB”, pełny skan z filtrem, `generate_series`, `WITH RECURSIVE`, odczyt skompresowanych wartości) skaczą do ±30%
   między kompilacjami tego samego kodu. Podejrzany wynik sprawdź w osobnej pętli na kilka sekund, zanim uznasz go za regresję.
 - `Value` ma mieć 32 B, `Bound` 40 B; nie powiększaj `State`, `Query` ani `Accumulator` – rzadkie warianty w `Box`.
+- Sterownik mierz z JAR-a, nie z `target/classes`: z katalogu Java nie widzi `META-INF/versions/22` i idzie przez JNI, co udaje zwolnienie o 5–10%.
 - `jdbc/benchmark` nie obejmuje wszystkiego: przed wydaniem porównaj też `core/examples/bench.rs` z poprzednią wersją (w 20l wykrył, że `ORDER BY ... DESC LIMIT` zwolniło o 18% po 20i).
 - Optymalizacje zawsze mierz i zapisuj nowe wyniki w `docs/benchmarks.md`, a gdy zmieniają podawane liczby, także na stronie; w README tylko, gdy zmienia się wiersz jego krótkiej tabeli.
 

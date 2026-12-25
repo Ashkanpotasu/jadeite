@@ -1748,3 +1748,8 @@ Właściciel przejrzał siedem decyzji z nocy, zatwierdził je i kazał dorobić
 - **`ALTER FUNCTION | PROCEDURE | ROUTINE | AGGREGATE ... RENAME TO`**: tą samą drogą co `SET SCHEMA`. Widok zachowuje nazwy kolumn, bo stara nazwa funkcji zostaje w nim jako alias. Odrzucane tylko, gdy widok używa funkcji w `ROWS FROM`.
 
 Testy: `tests/quantified.rs` (także losowe porównanie z warunkami zapisanymi osobno), `parts_of_a_column_are_inserted`, `renamed_function_is_followed`, `renaming`, nowe instrukcje w `schema_changes.rs` (6 ziaren po 900 rund).
+
+## Przygotowanie wydania 0.12.0 (25 grudnia 2026)
+
+Próba przejścia z 0.11.0 powtórzona na końcowym kodzie: 7392 linie wyników takie same (baza zwykła, zaszyfrowana i „po awarii”), odtwarzanie z kopii i archiwum działa, a 0.11.0 odrzuca format 28 czytelnym błędem. Zależności: tylko `cc` (narzędzie budowania), `cargo audit` bez uwag.
+Pomiary znalazły jedno zwolnienie (dwa rzadkie słowa w GIN, poprawione; test `rare_and_common_words_together`). Liczby: koniec `benchmarks.md`.

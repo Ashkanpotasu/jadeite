@@ -249,3 +249,39 @@ fn format28_file_opens() {
         let _ = std::fs::remove_file(p);
     }
 }
+
+/// Warunki z AND o bardzo różnej częstości: krótkie listy są czytane od razu, długie szacowane albo pomijane. Wynik nie może od tego zależeć.
+#[test]
+fn rare_and_common_words_together() {
+    let db = Db::memory().unwrap();
+    db.execute("CREATE TABLE t (id int PRIMARY KEY, tags text[])", &[]).unwrap();
+    // słowo `wN` ma co N-ty wiersz: od wszystkich 6000 do jednego; listy po 255, 256 i 257 wierszy leżą na granicy
+    let steps = [1, 2, 7, 23, 60, 600, 6000];
+    let words: Vec<String> = steps.iter().map(|n| format!("CASE WHEN g % {n} = 0 THEN 'w{n}' END")).collect();
+    db.execute(
+        &format!(
+            "INSERT INTO t SELECT g, ARRAY[{}, CASE WHEN g <= 255 THEN 'a' END, CASE WHEN g <= 256 THEN 'b' END, CASE WHEN g <= 257 THEN 'c' END] \
+             FROM generate_series(1, 6000) g",
+            words.join(", ")
+        ),
+        &[],
+    )
+    .unwrap();
+    db.execute("CREATE TABLE plain AS SELECT * FROM t", &[]).unwrap();
+    db.execute("CREATE INDEX ON t USING gin (tags)", &[]).unwrap();
+    let mut names: Vec<String> = steps.iter().map(|n| format!("w{n}")).collect();
+    names.extend(["a", "b", "c", "none"].map(String::from));
+    let ids = |table: &str, condition: &str| -> Vec<String> {
+        let sql = format!("SELECT id FROM {table} WHERE {condition} ORDER BY id");
+        db.query(&sql, &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect()
+    };
+    for x in &names {
+        for y in &names {
+            for z in &names {
+                let condition = format!("tags @> ARRAY['{x}', '{y}'] AND tags && ARRAY['{z}', 'w600']");
+                assert_eq!(ids("t", &condition), ids("plain", &condition), "{condition}");
+            }
+        }
+    }
+    db.check_integrity().unwrap();
+}

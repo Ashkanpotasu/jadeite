@@ -32,7 +32,7 @@ Java 17 or newer, on Linux, macOS or Windows (x64 and arm64):
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.11.0</version>
+    <version>0.12.0</version>
 </dependency>
 ```
 
@@ -67,7 +67,7 @@ The crate is not on crates.io yet:
 
 ```toml
 [dependencies]
-jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.11.0" }
+jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.12.0" }
 ```
 
 ```rust
@@ -86,7 +86,7 @@ See the [Rust guide](https://ashkanpotasu.github.io/jadeite/rust/) for transacti
 - **PostgreSQL SQL:** joins, window functions, recursive and data-modifying `WITH`, `MERGE`, `ON CONFLICT`, views, foreign keys,
   schemas, enums, domains and composite types, generated columns, temporary tables, partial and expression indexes, `EXPLAIN ANALYZE`, `information_schema`.
 - **Functions, procedures and triggers** in SQL and PL/pgSQL.
-- **PostgreSQL types:** arrays, `jsonb` with GIN indexes and SQL/JSON path, intervals, time zones, ICU collations.
+- **PostgreSQL types:** arrays, `jsonb` with GIN indexes and SQL/JSON path, ranges with `EXCLUDE` constraints, network addresses, intervals, time zones, ICU collations.
 - **Full-text search** in 31 languages, and **vector search** compatible with pgvector, including HNSW indexes.
 - **ACID transactions:** write-ahead log, MVCC readers that never wait, savepoints, row locks.
 - **Encryption** of the database and its log (XAES-256-GCM, password through Argon2id).
@@ -109,15 +109,15 @@ See [all limitations](https://ashkanpotasu.github.io/jadeite/limitations/).
 
 ## Performance
 
-The same JDBC code on 1 million rows, Jadeite 0.11.0 on a MacBook Air (Apple M5), operations per second:
+The same JDBC code on 1 million rows, Jadeite 0.12.0 on a MacBook Air (Apple M5), operations per second:
 
 | Operation | Jadeite | H2 | SQLite |
 |---|---|---|---|
-| Bulk insert, 2 indexes | **762,000** | 129,000 | 564,000 |
-| Select by primary key | **727,000** | 395,000 | 484,000 |
-| Update by primary key | **992,000** | 156,000 | 899,000 |
-| Join and group by, rows | **5,880,000** | 4,410,000 | 2,380,000 |
-| Insert, commit per row, not waiting for the disk | 91,900 | **115,000** | 22,800 |
+| Bulk insert, 2 indexes | **814,000** | 134,000 | 590,000 |
+| Select by primary key | **759,000** | 439,000 | 501,000 |
+| Update by primary key | **1,020,000** | 161,000 | 954,000 |
+| Join and group by, rows | **6,230,000** | 4,820,000 | 2,670,000 |
+| Insert, commit per row, not waiting for the disk | 93,900 | **114,000** | 23,500 |
 
 This is one machine and a synthetic workload written by the author of Jadeite. The
 [full comparison](https://ashkanpotasu.github.io/jadeite/comparison/#benchmark) has all results, the settings and how to run it.

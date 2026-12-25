@@ -566,21 +566,31 @@ pub fn estimate(plan: &Plan, root: u64, source: &mut impl PageRead) -> Result<f6
 /// częsty warunek (`tenant = 5`) obok rzadkiego (`tags @> '{x}'`) taniej sprawdzić na samych wierszach.
 const ENTRIES_PER_ROW: f64 = 8.0;
 
+/// Lista wierszy jednego termu, którą przy AND czytamy bez wcześniejszego szacowania.
+const SHORT_LIST: usize = 256;
+
+/// Klucze wierszy z termem, rosnąco; `None`, gdy jest ich więcej niż `limit`.
+fn fetch_term(t: &[u8], limit: usize, root: u64, source: &mut impl PageRead) -> Result<Option<Vec<Vec<u8>>>> {
+    let mut scan = Scan::new(Root::Fixed(root), Range::Included(t.to_vec()), prefix_end(t));
+    let mut keys = Vec::new();
+    while let Some(e) = scan.next_entry(source, |k, _| {
+        Ok(k.get(t.len()..).ok_or_else(|| Error::Corruption("malformed GIN index entry".into()))?.to_vec())
+    }) {
+        if keys.len() == limit {
+            return Ok(None);
+        }
+        keys.push(e?);
+    }
+    Ok(Some(keys))
+}
+
 /// Klucze wierszy z planu, rosnąco, bez powtórzeń. `parts` = wpisy zaczynają się numerem części.
 pub fn fetch(plan: &Plan, parts: bool, root: u64, source: &mut impl PageRead) -> Result<Vec<Vec<u8>>> {
     let corrupt = || Error::Corruption("malformed GIN index entry".into());
     Ok(match plan {
         Plan::All => return Err(Error::Corruption("GIN plan without terms".into())),
         Plan::Empty => Vec::new(),
-        Plan::Term(t) => {
-            let (start, end) = term_range(plan);
-            let mut scan = Scan::new(Root::Fixed(root), Range::Included(start), end);
-            let mut keys = Vec::new();
-            while let Some(e) = scan.next_entry(source, |k, _| Ok(k.get(t.len()..).ok_or_else(corrupt)?.to_vec())) {
-                keys.push(e?);
-            }
-            keys
-        }
+        Plan::Term(t) => fetch_term(t, usize::MAX, root, source)?.unwrap_or_default(),
         Plan::Prefix(_) | Plan::Between(..) => {
             let skip = usize::from(parts);
             let (start, end) = term_range(plan);
@@ -599,8 +609,27 @@ pub fn fetch(plan: &Plan, parts: bool, root: u64, source: &mut impl PageRead) ->
         Plan::Spans(q) => q.fetch(root, source)?,
         Plan::And(list) => {
             let mut result: Option<Vec<Vec<u8>>> = None;
-            // od najrzadszego
-            let mut list = list.iter().map(|p| Ok((estimate(p, root, source)?, p))).collect::<Result<Vec<_>>>()?;
+            // krótkie listy od razu, bo szacowanie kosztuje tyle co ich odczyt
+            let mut rest = Vec::new();
+            for p in list {
+                let Plan::Term(t) = p else {
+                    rest.push(p);
+                    continue;
+                };
+                let limit = result.as_ref().map_or(SHORT_LIST, |r| r.len() * ENTRIES_PER_ROW as usize);
+                match (fetch_term(t, limit, root, source)?, result.take()) {
+                    (Some(keys), None) => result = Some(keys),
+                    (Some(keys), Some(have)) => result = Some(intersect(have, keys)),
+                    // za długa, żeby pomogła znalezionym już wierszom
+                    (None, Some(have)) => result = Some(have),
+                    (None, None) => rest.push(p),
+                }
+                if result.as_ref().is_some_and(Vec::is_empty) {
+                    return Ok(Vec::new());
+                }
+            }
+            // reszta od najrzadszego
+            let mut list = rest.into_iter().map(|p| Ok((estimate(p, root, source)?, p))).collect::<Result<Vec<_>>>()?;
             list.sort_by(|a, b| a.0.total_cmp(&b.0));
             for (cost, p) in list {
                 if result.as_ref().is_some_and(|r| cost > r.len() as f64 * ENTRIES_PER_ROW) {

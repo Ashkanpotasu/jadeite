@@ -49,7 +49,7 @@ Tabela przeniesiona z `README.md` 22 grudnia 2026. Liczby pochodzą z różnych 
 | SQL: INSERT / DELETE `vector(128)` z indeksem HNSW | ~1 200 / ~500 |
 | SQL autocommit INSERT: baza w pamięci / plik `Normal` / plik `Full` | ~580 000 / ~139 000 / ~260 |
 
-Liczby przez JDBC: tabela z ostatniego wydania niżej (23j) i `site/docs/comparison.md`.
+Liczby przez JDBC: tabela z ostatniego wydania na końcu pliku i `site/docs/comparison.md`.
 
 ## Historia pomiarów
 
@@ -950,3 +950,32 @@ Wyniki macOS z GitHuba różnią się między przebiegami nawet 3-krotnie, więc
 | delete po kluczu, 1 transakcja | **257 575/s (7%)** | 54 850/s (8%) | 219 950/s (3%) |
 | insert, commit co wiersz | 91 906/s (1%) | **114 581/s (17%)** | 22 822/s (3%) |
 | insert, trwały commit co wiersz | 249/s (1%) | – | 254/s (1%) |
+
+## Pomiar przed wydaniem 0.12.0 (25 grudnia 2026)
+
+**Silnik wobec 0.11.0** (`examples/bench.rs`, macOS arm64, 5 przebiegów na przemian, mediany, obie wersje z LTO): ok. 50 operacji mieści się między −5% a +4%. Dwie sprawdzone w dłuższej pętli: GROUP BY na 100 grupach jest wolniejsze o ok. 3%, JOIN przez tablicę skrótów bez zmian.
+
+Prawdziwe zwolnienie było jedno: dwa rzadkie słowa w indeksie GIN (`v @@ 'a & b'`), 7,8 → 9,0 µs na zapytanie. Od 24g odczyt szacował najpierw każdą listę, żeby zacząć od najrzadszej, a szacunek kosztuje tyle co przeczytanie krótkiej listy. Teraz listy do 256 wpisów są czytane od razu (`gin::SHORT_LIST`), a szacowane
+tylko dłuższe: 8,0 µs.
+
+**Przez JDBC wobec 0.11.0** (JAR z Maven Central i nowy, na przemian, mediany z 3 przebiegów): różnice do ok. 2%, JOIN + GROUP BY szybsze o 5%.
+
+**Pułapka:** sterownik uruchomiony z katalogu `target/classes` zamiast z JAR-a idzie przez JNI, bo Java czyta `META-INF/versions/22` (FFM) tylko z JAR-a. Wygląda to jak zwolnienie o 5–10% (ok. 0,1 µs na instrukcję). Mierz zawsze na JAR-ze.
+
+`jdbc/benchmark` (Java 25.0.5.1+2-LTS, 1 mln wierszy, 5 rund na przemian, mediany, w nawiasie rozrzut):
+
+| Operacja | Jadeite 0.12.0 | H2 2.6.260 | SQLite 3.55.0.0 |
+|---|---|---|---|
+| zapis masowy, 2 indeksy | 813 817/s (1%) | 133 647/s (12%) | 590 000/s (2%) |
+| rozmiar pliku | 151 MiB | 1876 MiB | 136 MiB |
+| select po kluczu | 758 829/s (3%) | 438 587/s (20%) | 501 138/s (2%) |
+| select po indeksie UNIQUE (tekst) | 494 728/s (2%) | 266 609/s (9%) | 365 748/s (1%) |
+| zakres indeksu, 20 wierszy + JOIN | 83 452/s (4%) | 1 318/s (7%) | 76 498/s (1%) |
+| odczyt wszystkich wierszy | 5 206 496/s (1%) | 2 109 914/s (14%) | 2 429 804/s (2%) |
+| GROUP BY, 1000 grup | 8 157 940/s (3%) | 4 478 779/s (25%) | 2 704 567/s (1%) |
+| JOIN + GROUP BY | 6 229 316/s (1%) | 4 816 378/s (6%) | 2 665 606/s (0%) |
+| select po kluczu, 8 wątków | 3 253 784/s (2%) | 1 517 587/s (5%) | 897 573/s (2%) |
+| update po kluczu, 1 transakcja | 1 020 084/s (5%) | 161 110/s (13%) | 953 793/s (1%) |
+| delete po kluczu, 1 transakcja | 278 596/s (2%) | 57 061/s (5%) | 232 077/s (4%) |
+| insert, commit co wiersz | 93 903/s (2%) | 113 934/s (12%) | 23 537/s (1%) |
+| insert, trwały commit co wiersz | 250/s (1%) | – | 255/s (1%) |

@@ -15,7 +15,7 @@ same way in tests and in embedded deployments.
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.11.0</version>
+    <version>0.12.0</version>
 </dependency>
 ```
 
@@ -74,8 +74,8 @@ spring.datasource.url=jdbc:jadeite:./data/app.jdt
 
 !!! info "Project status"
 
-    Version **0.11.0** is the latest in Maven Central. It adds `COPY` and loading of `pg_dump` files, SQL/JSON (`JSON_TABLE`, `JSON_VALUE`), `ROLLUP` and `GROUPING SETS`,
-    `RETURNING old.*, new.*`, rows as values, about 90 more PostgreSQL functions, advisory locks, and faster durable commits from several threads.
+    Version **0.12.0** is the latest in Maven Central. It adds composite types, ranges and multiranges with `EXCLUDE` constraints and GiST indexes, `inet`, `cidr` and `timetz`,
+    `LISTEN` / `NOTIFY`, your own aggregates, `VIRTUAL` generated columns, and GIN indexes on several columns.
     See the [changelog](changelog.md).
 
 Jadeite is open source under the [Apache License 2.0](https://github.com/Ashkanpotasu/jadeite/blob/main/LICENSE).
