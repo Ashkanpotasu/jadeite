@@ -31,7 +31,8 @@ does not support gives an error, usually `0A000` (feature not supported). See th
 | Schemas | Multiple schemas (0.10.0): `CREATE` / `ALTER RENAME` / `DROP SCHEMA [IF EXISTS] [CASCADE \| RESTRICT]` (including `public`), `ALTER ... SET SCHEMA`, `SET [LOCAL] search_path`, `current_schema()`, `current_schemas(bool)`, qualified `schema.object` names everywhere, schema pinning in views, JDBC `Connection.setSchema`/`getSchema`, Flyway and Liquibase multi-schema support |
 | Comments | `COMMENT ON TABLE`, `COLUMN`, `VIEW`, `INDEX`, `FUNCTION`, `SCHEMA`, `TYPE` and more (0.10.0); returned in `REMARKS` by JDBC `DatabaseMetaData`, set by Hibernate `@Comment` and Liquibase `remarks` |
 | Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW`: `search_path` (0.10.0), `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0) and the `hnsw.*` parameters; your own parameters (`SET app.user = 'anna'`), `set_config` and `current_setting` (0.11.0) |
-| Roles (0.13.0) | `CREATE` / `ALTER` / `DROP ROLE`, `GRANT role TO role`, `SET ROLE`, `SET SESSION AUTHORIZATION`, `current_user`, `session_user`, `pg_has_role`; roles do not restrict access yet (see [limitations](limitations.md)) |
+| Roles (0.13.0) | `CREATE` / `ALTER` / `DROP ROLE`, `GRANT role TO role`, `SET ROLE`, `SET SESSION AUTHORIZATION`, `current_user`, `session_user`, `pg_has_role` |
+| Privileges (0.13.0) | `GRANT` / `REVOKE` on tables, columns, sequences, functions, types, schemas and the database, `WITH GRANT OPTION`, `PUBLIC`, `OWNER TO`, `has_table_privilege(...)` and similar functions, `information_schema.table_privileges`; see [Roles and privileges](#roles-and-privileges) |
 | Scrollable results | JDBC `TYPE_SCROLL_INSENSITIVE` (0.10.0) |
 | Metadata | `information_schema` across all schemas (tables, columns, constraints, sequences, views, routines, triggers, collations...); JDBC `DatabaseMetaData` includes `getFunctions`, `getFunctionColumns`, `getProcedures`, `getProcedureColumns` (0.9.0) and schema-aware `getIndexInfo` / key metadata (0.10.0) |
 | Errors | SQLSTATE codes as in PostgreSQL (`23505`, `23503`, `42P01`, `25P02`...), with `Where:` line context for functions and triggers (0.9.0) |
@@ -81,7 +82,28 @@ RUNSCRIPT FROM '/data/dump.sql' (CONTINUE_ON_ERROR);
 - Loads a plain-format `pg_dump` file, with its `COPY ... FROM stdin` data, or any other SQL script. From Java use `importDump`, from a terminal `JadeiteImport`: see [Getting started](getting-started.md#moving-a-postgresql-database-into-jadeite).
 - Everything is one transaction: an error undoes the whole file and names its line (`script line 120`). With `CONTINUE_ON_ERROR` failing statements are skipped instead, and each one leaves a warning.
 - The result is the number of inserted, updated and deleted rows. `SET` commands in the script do not change your session.
-- `GRANT`, `REVOKE`, row-level security, publications and planner statistics are skipped with a warning, because Jadeite has none of them.
+- Row-level security, publications and planner statistics are skipped with a warning, because Jadeite has none of them. So are `GRANT` and `REVOKE` for roles that do not exist in the database: create the roles first to keep the privileges.
+
+### Roles and privileges
+
+Since 0.13.0, with the rules of PostgreSQL:
+
+```sql
+CREATE ROLE clerk;
+GRANT SELECT, INSERT ON invoice TO clerk;
+GRANT SELECT (id, name) ON customer TO clerk;   -- only these two columns
+
+SET ROLE clerk;
+SELECT id, name FROM customer;                  -- works
+SELECT * FROM customer;                         -- 42501: permission denied for table customer
+RESET ROLE;
+```
+
+- A connection starts as the administrator (`jadeite`), who may do everything. Privileges are checked after `SET ROLE`.
+- `RESET ROLE` gives the administrator's rights back, so `SET ROLE` protects against mistakes in your own statements, not against somebody who can run any SQL on the same connection. There is no login as a role yet.
+- A role without `GRANT ... ON` can only use the schema `public`, call functions and use types. The privileges are stored in the database file.
+- A view reads its tables with the privileges of its owner: give a role the view and it sees only those rows and columns.
+- Without `SET ROLE` nothing changes: a database without roles works as before.
 
 ### Temporary tables
 

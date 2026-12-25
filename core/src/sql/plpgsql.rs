@@ -20,6 +20,7 @@ use super::zone;
 use super::foreign;
 use super::format::piece;
 use super::parser::{self, Parsed, PlanKey};
+use super::privileges;
 use super::plan::{self, Context, SelectPlan};
 use super::routine::{self, CallArgs, Conflict, Function, Host, InUse, Names, Notice, check_depth, check_stack};
 use super::record;
@@ -1496,6 +1497,7 @@ impl Run<'_> {
                         let expr = super::parser::parse_expr(&def_sql)?;
                         let _literals = zone::literals(zone::Literals::Utc);
                         let bound = {
+                            let _guard = privileges::stored();
                             let mut source = self.cx.source.borrow_mut();
                             let session = Session::new(&mut *source, &self.host.shared.objects, self.private, false)
                                 .with_search_path(self.cx.settings.search_path())
@@ -2453,6 +2455,7 @@ impl Run<'_> {
             let mut source = self.cx.source.borrow_mut();
             let session = Session::new(&mut *source, &self.host.shared.objects, self.private, false).with_search_path(self.cx.settings.search_path());
             let now = OnceCell::from(*self.now.get_or_init(super::now));
+            privileges::check_execute(&session, &chosen.func)?;
             chosen.bind(&Binder::plain(&[], &now, Some(&session)), call.args)?
         };
         self.cx.start(Vec::new());

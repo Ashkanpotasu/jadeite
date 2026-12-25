@@ -20,6 +20,7 @@ use super::ast::Name;
 use super::catalog::{Comment, Objects, put_str};
 use super::codec::{Reader, put_varint};
 use super::expr::{Subqueries, eval};
+use super::privileges::ask::{Ask, Directory};
 use super::types::Value;
 use crate::btree::{BTree, Iter, Root, Source, prefix_end};
 use crate::crypto::PasswordHash;
@@ -408,6 +409,8 @@ pub enum RoleFn {
     SystemUser,
     /// `pg_has_role([kto,] rola, co)`.
     HasRole,
+    /// `has_table_privilege([kto,] tabela, co)` i podobne.
+    HasPrivilege(Ask),
 }
 
 /// Wywołanie, które pyta o role. Role pochodzą z tej samej wersji schematu co plan; kto działa, wiadomo dopiero przy wykonaniu.
@@ -416,6 +419,8 @@ pub struct RoleCall {
     pub f: RoleFn,
     pub args: Vec<super::expr::Bound>,
     pub roles: Arc<Roles>,
+    /// Tylko dla [`RoleFn::HasPrivilege`].
+    pub directory: Option<Arc<Directory>>,
 }
 
 impl PartialEq for RoleCall {
@@ -431,7 +436,7 @@ impl RoleCall {
             RoleFn::CurrentUser => return name(acting().current),
             RoleFn::SessionUser => return name(acting().session),
             RoleFn::SystemUser => return Ok(Value::Null),
-            RoleFn::HasRole => {}
+            RoleFn::HasRole | RoleFn::HasPrivilege(_) => {}
         }
         let mut args = Vec::with_capacity(3);
         for a in &self.args {
@@ -439,6 +444,10 @@ impl RoleCall {
                 Some(s) => args.push(s.to_string()),
                 None => return Ok(Value::Null),
             }
+        }
+        if let (RoleFn::HasPrivilege(ask), Some(d)) = (self.f, &self.directory) {
+            let (who, rest) = args.split_at(args.len() - ask.arguments());
+            return d.answer(ask, who.first().map(String::as_str), rest).map(Value::Boolean);
         }
         let find = |n: &str| self.roles.by_name(n).map(|r| r.id).ok_or_else(|| unknown(n));
         let who = if args.len() == 3 { find(&args[0])? } else { acting().current };

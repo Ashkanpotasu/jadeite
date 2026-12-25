@@ -926,6 +926,21 @@ impl<'db> Transaction<'db> {
         self.query(sql, params).map(|_| 0)
     }
 
+    /// Dlaczego skrypt ma pominąć tę instrukcję o właścicielu albo uprawnieniach (`None` = wykonać): brak roli albo rodzaj obiektu,
+    /// którego nie mamy (`GRANT ... ON LANGUAGE`).
+    pub(crate) fn unusable_roles(&mut self, sql: &str) -> Result<Option<String>> {
+        let db = self.db;
+        self.sql(|view, _, _| {
+            let private = view.schema_changed();
+            match db.sql.missing_role(view, private, sql) {
+                Ok(role) => Ok(role.map(|r| format!("role \"{r}\" does not exist in this database"))),
+                Err(Error::Sql(e)) if e.code == "0A000" => Ok(Some(e.message)),
+                Err(Error::Sql(_)) => Ok(None), // ten sam błąd zgłosi wykonanie
+                Err(e) => Err(e),
+            }
+        })
+    }
+
     /// Przygotowuje instrukcję dla wsadu JDBC: `Some(p)` tylko dla zwykłej zmiany danych/DDL (bez `SELECT`, `CALL`,
     /// `SAVEPOINT`, `SET`, `VACUUM`, `BACKUP`).
     #[doc(hidden)]

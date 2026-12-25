@@ -244,6 +244,20 @@ const CHANGES: &[&str] = &[
     "UPDATE {t} SET {c} = {x}",
     "DELETE FROM {t} WHERE {b}",
     "REFRESH MATERIALIZED VIEW {v}",
+    "GRANT SELECT, UPDATE ({c}), INSERT (id, {c}) ON {r} TO other",
+    "GRANT ALL ON {t}, {v} TO other WITH GRANT OPTION",
+    "REVOKE ALL ON {r} FROM other, PUBLIC",
+    "GRANT SELECT ON ALL TABLES IN SCHEMA {s} TO PUBLIC",
+    "GRANT CREATE, USAGE ON SCHEMA {s} TO other",
+    "REVOKE EXECUTE ON FUNCTION {f}(int) FROM PUBLIC",
+    "REVOKE USAGE ON TYPE {e}, {o}, {d} FROM PUBLIC",
+    "GRANT USAGE ON SEQUENCE {q} TO other",
+    "ALTER TABLE {t} OWNER TO other",
+    "ALTER FUNCTION {f}(int) OWNER TO other",
+    "ALTER TYPE {e} OWNER TO other",
+    "ALTER DOMAIN {d} OWNER TO other",
+    "ALTER SEQUENCE {q} OWNER TO other",
+    "ALTER SCHEMA {s} OWNER TO other",
     "SET search_path = {s}, public",
     "SET search_path = {s}",
     "RESET search_path",
@@ -358,6 +372,10 @@ fn dump(db: &Db, s: &Session) -> Result<String, String> {
         ("domains", "domain_schema, domain_name, domain_default, data_type"),
         ("sequences", "sequence_schema, sequence_name"),
         ("routines", "routine_schema, routine_name, specific_name, data_type"),
+        ("table_privileges", "grantor, grantee, table_schema, table_name, privilege_type, is_grantable"),
+        ("column_privileges", "grantor, grantee, table_schema, table_name, column_name, privilege_type"),
+        ("usage_privileges", "grantee, object_schema, object_name, object_type"),
+        ("routine_privileges", "grantee, specific_schema, specific_name"),
         ("triggers", "trigger_schema, trigger_name, event_manipulation, event_object_table, action_condition, action_statement"),
     ] {
         let rows = s.query(&format!("SELECT {columns} FROM information_schema.{table}"), &[]).map_err(|e| format!("{table}: {e}"))?;
@@ -424,6 +442,12 @@ fn options() -> Options {
     Options { sync: SyncMode::Normal, ..Options::default() }
 }
 
+fn act(s: &Session, owner: bool) {
+    if owner {
+        s.execute("SET ROLE dev", &[]).unwrap();
+    }
+}
+
 fn round(seed: u64) -> Result<usize, String> {
     let path: PathBuf = std::env::temp_dir().join(format!("jadeite-ddl-{}-{seed}.jdt", std::process::id()));
     let wal = path.with_extension("jdt-wal");
@@ -434,14 +458,25 @@ fn round(seed: u64) -> Result<usize, String> {
     clean();
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut db = Db::open_with(&path, options()).unwrap();
-    for sql in SETUP {
-        db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    // co druga runda: wszystko należy do zwykłej roli i to ona pracuje, więc odmowa dostępu jest błędem silnika
+    let owner = seed.is_multiple_of(2);
+    let roles = ["CREATE ROLE other", "CREATE ROLE dev", "GRANT CREATE ON DATABASE jadeite TO dev", "ALTER SCHEMA public OWNER TO dev"];
+    {
+        let s = db.session();
+        for sql in roles {
+            s.execute(sql, &[]).unwrap();
+        }
+        act(&s, owner);
+        for sql in SETUP {
+            s.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
     }
     let mut history: Vec<String> = Vec::new();
     let mut done = 0;
     for _ in 0..3 {
         {
             let s = db.session();
+            act(&s, owner);
             let mut before = dump(&db, &s)?;
             for _ in 0..25 {
                 let template = rng.pick(CHANGES);
@@ -464,6 +499,12 @@ fn round(seed: u64) -> Result<usize, String> {
                 {
                     return fail(format!("{} {e}", e.sqlstate()));
                 }
+                if let Err(e) = &result
+                    && owner && e.sqlstate() == "42501"
+                    && !sql.contains("OWNER TO")
+                {
+                    return fail(format!("the owner is refused: {e}"));
+                }
                 let after = match dump(&db, &s) {
                     Ok(d) => d,
                     Err(e) => return fail(e),
@@ -484,10 +525,15 @@ fn round(seed: u64) -> Result<usize, String> {
                 before = after;
             }
         }
-        let before = dump(&db, &db.session())?;
+        let own = |db: &Db| {
+            let s = db.session();
+            act(&s, owner);
+            dump(db, &s)
+        };
+        let before = own(&db)?;
         db.close().unwrap();
         db = Db::open_with(&path, options()).map_err(|e| format!("reopen: {e}\n  history:\n    {}", history.join(";\n    ")))?;
-        let after = dump(&db, &db.session()).map_err(|e| format!("after reopening: {e}\n  history:\n    {}", history.join(";\n    ")))?;
+        let after = own(&db).map_err(|e| format!("after reopening: {e}\n  history:\n    {}", history.join(";\n    ")))?;
         if before != after {
             return Err(format!("reopening changed the database:\n{}\n  history:\n    {}", difference(&before, &after), history.join(";\n    ")));
         }

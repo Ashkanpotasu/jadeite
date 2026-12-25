@@ -175,6 +175,35 @@ pub enum RoleSpec {
     Session,
 }
 
+/// `GRANT` i `REVOKE` na obiektach (0.13.0, 25a2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Privileges {
+    pub grant: bool,
+    /// `None` = `ALL [PRIVILEGES]`; za nazwą kolumny (puste = cały obiekt).
+    pub list: Vec<(Option<Name>, Vec<Name>)>,
+    pub on: GrantOn,
+    /// `None` = `PUBLIC`.
+    pub roles: Vec<Option<RoleSpec>>,
+    /// `WITH GRANT OPTION` albo `GRANT OPTION FOR`.
+    pub option: bool,
+    pub by: Option<RoleSpec>,
+    pub cascade: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum GrantOn {
+    Relations(Vec<ObjectName>),
+    Sequences(Vec<ObjectName>),
+    Routines(Vec<FunctionRef>, RoutineKind),
+    Types(Vec<ObjectName>),
+    Domains(Vec<ObjectName>),
+    Schemas(Vec<Name>),
+    Databases(Vec<Name>),
+    AllTables(Vec<Name>),
+    AllSequences(Vec<Name>),
+    AllRoutines(Vec<Name>, RoutineKind),
+}
+
 /// Opcja `CREATE ROLE` i `ALTER ROLE`.
 #[derive(Clone, PartialEq)]
 pub enum RoleOption {
@@ -465,6 +494,10 @@ pub enum Statement {
     /// `GRANT rola, ... TO rola, ...`.
     GrantRole { roles: Vec<RoleSpec>, members: Vec<RoleSpec>, options: RoleGrant, by: Option<RoleSpec> },
     RevokeRole { roles: Vec<RoleSpec>, members: Vec<RoleSpec>, option: Option<RoleGrant>, by: Option<RoleSpec>, cascade: bool },
+    /// `GRANT`/`REVOKE ... ON obiekt`.
+    Privileges(Box<Privileges>),
+    /// `ALTER ... OWNER TO` (dla `ALTER TABLE`: [`Alter::Owner`]).
+    Owner { on: CommentOn, if_exists: bool, to: RoleSpec },
     Listen(String),
     /// `None` = `UNLISTEN *`.
     Unlisten(Option<String>),
@@ -473,7 +506,8 @@ pub enum Statement {
     Savepoint(crate::sql::SavepointCommand),
     /// `SET CONSTRAINTS`; `None` = ALL.
     SetConstraints { names: Option<Vec<ObjectName>>, deferred: bool },
-    CreateSchema { name: Name, if_not_exists: bool },
+    /// Bez nazwy (`None`) schemat nazywa się jak jego właściciel.
+    CreateSchema { name: Option<Name>, if_not_exists: bool, owner: Option<RoleSpec> },
     DropSchema { names: Vec<Name>, if_exists: bool, cascade: bool },
     AlterSchemaRename { name: Name, new_name: Name },
     SetSchema { kind: SchemaObjKind, name: ObjectName, args: Option<Vec<TypeName>>, if_exists: bool, schema: Name },
@@ -481,7 +515,7 @@ pub enum Statement {
     RenameRoutine { target: FunctionRef, kind: RoutineKind, to: Name },
     /// Rozszerzenie wbudowane (`vector`, `plpgsql`): instrukcja nic nie robi.
     CreateExtension,
-    /// Instrukcja, która w Jadeite nic nie zmienia (np. `OWNER TO`): sprawdza tylko, czy obiekt istnieje.
+    /// Instrukcja, która w Jadeite nic nie zmienia (np. `SET LOGGED`): sprawdza tylko, czy obiekt istnieje.
     NoEffect { on: Option<CommentOn>, if_exists: bool },
     CreateTableAs(Box<CreateTableAs>),
     /// `COMMENT ON ... IS`: `None` (także pusty tekst) usuwa komentarz.
@@ -834,6 +868,8 @@ pub enum Alter {
     Validate(Name),
     /// Zmiana bez skutku; kolumna albo indeks muszą istnieć.
     NoEffect { column: Option<Name>, index: Option<Name> },
+    /// `OWNER TO`
+    Owner(RoleSpec),
     DropColumn { name: Name, if_exists: bool, cascade: bool },
     DropConstraint { name: Name, if_exists: bool, cascade: bool },
     Type { column: Name, ty: TypeName, collation: Option<ObjectName>, using: Option<Expr> },

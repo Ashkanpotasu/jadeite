@@ -7,6 +7,7 @@ use super::ast::{Action, ArgMode, CheckOption, Deferral, Identity, Language, Ret
 use super::catalog::{self, Column, Table, Types};
 use super::expr::{Binder, Session};
 use super::interval::IntervalFields;
+use super::privileges::{self, Kind, Object, lists};
 use super::roles::Via;
 use super::temp;
 use super::types::{DataType, Value};
@@ -16,11 +17,11 @@ use crate::pager::PageRead;
 /// Nazwa bazy: plik zawiera zawsze jedną.
 pub const CATALOG: &str = "jadeite";
 
-fn text(s: impl Into<String>) -> Value {
+pub(super) fn text(s: impl Into<String>) -> Value {
     Value::Text(s.into())
 }
 
-fn yes(b: bool) -> Value {
+pub(super) fn yes(b: bool) -> Value {
     text(if b { "YES" } else { "NO" })
 }
 
@@ -29,7 +30,7 @@ fn int(n: Option<u32>) -> Value {
 }
 
 /// Pełna nazwa obiektu: trzy kolumny (baza, schemat, nazwa).
-fn full(schema: &str, name: &str) -> [Value; 3] {
+pub(super) fn full(schema: &str, name: &str) -> [Value; 3] {
     [text(CATALOG), text(schema), text(name)]
 }
 
@@ -193,7 +194,10 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
         "triggered_update_columns" => {
             "trigger_catalog trigger_schema trigger_name event_object_catalog event_object_schema event_object_table event_object_column"
         }
-        _ => return Ok(None),
+        _ => match lists::columns(name) {
+            Some(c) => c,
+            None => return Ok(None),
+        },
     };
     let column = |c: &str| Column::plain(c.trim_start_matches('#').into(), if c.starts_with('#') { DataType::Integer } else { DataType::Text });
     let columns = columns.split_whitespace().map(column).collect();
@@ -227,6 +231,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
         // wiązanie widoku może sięgnąć do `information_schema` (podzapytanie w WHERE) – bez tej blokady rekurencja bez końca
         "tables" | "columns" | "views" if !views.is_empty() && !BINDING.get() => {
             BINDING.set(true);
+            let _guard = privileges::trusted();
             let objects = catalog::Objects::default();
             let session = Session::new(&mut *p, &objects, true, false).with_search_path(search_path);
             let now = OnceCell::new();
@@ -247,20 +252,23 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
     let columns_of = |i: usize| updatable.get(i).and_then(Option::as_ref);
     let find = |schema: &str, name: &str| tables.iter().find(|t| t.schema == schema && t.name == name);
     let mut rows: Vec<Vec<Value>> = Vec::new();
+    let seen = lists::Seen::load(p)?;
     match name {
+        _ if lists::columns(name).is_some() => rows = seen.privileges(p, name, &tables, &views, search_path)?,
         "schemata" => {
-            rows.push(vec![text(CATALOG), text("information_schema"), text(CATALOG)]);
-            for s in catalog::load_schemas(p)?.into_iter().filter(|s| visible(s)) {
-                rows.push(vec![text(CATALOG), text(s), text(CATALOG)]);
+            rows.push(vec![text(CATALOG), text("information_schema"), text(seen.roles.name_of(super::roles::ADMIN)?)]);
+            for s in catalog::load_schemas(p)?.into_iter().filter(|s| visible(s) && (catalog_scope || seen.schema(s))) {
+                let owner = seen.owner(&Object::schema(&s))?;
+                rows.push(vec![text(CATALOG), text(s), owner]);
             }
         }
         "enabled_roles" => {
-            let roles = super::roles::load(p)?;
+            let roles = &seen.roles;
             let me = super::roles::acting().current;
             rows.extend(roles.list.iter().filter(|r| roles.can(me, r.id, Via::Usage)).map(|r| vec![text(&r.name)]));
         }
         "applicable_roles" | "administrable_role_authorizations" => {
-            let roles = super::roles::load(p)?;
+            let roles = &seen.roles;
             let me = super::roles::acting().current;
             for g in roles.memberships.iter().filter(|g| roles.can(me, g.member, Via::Usage) && (g.admin || name == "applicable_roles")) {
                 let row = vec![text(roles.name_of(g.member)?), text(roles.name_of(g.role)?), yes(g.admin)];
@@ -616,7 +624,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
                                 rows.push([&id[..], &full(&p.schema, key), &rest, table].concat());
                             }
                         }
-                        "check_constraints" if c.kind == "CHECK" => {
+                        "check_constraints" if c.kind == "CHECK" && (catalog_scope || seen.owns(&Object::table(t))) => {
                             let clause = t.checks.iter().find(|x| x.name == c.name).map_or("", |x| &x.text);
                             rows.push([&id[..], &[text(format!("({clause})"))]].concat());
                         }
@@ -626,13 +634,18 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
             }
             // za ograniczeniami tabel: na tej kolejności polega generator jOOQ (`JadeiteDatabase.loadCheckConstraints`)
             if name == "check_constraints" {
-                for d in domains {
+                let owned = |d: &&super::domain::DomainDef| catalog_scope || seen.owns(&Object::type_at(Kind::Domain, &d.schema, &d.name));
+                for d in domains.iter().filter(owned) {
                     for chk in &d.checks {
                         rows.push([&full(&d.schema, &chk.name)[..], &[text(format!("({})", chk.expr))]].concat());
                     }
                 }
             }
         }
+    }
+    // sterownik JDBC pokazuje w metadanych wszystko, tak jak pgjdbc, które czyta `pg_class`
+    if !catalog_scope {
+        seen.filter(p, name, &views, domains, &mut rows)?;
     }
     Ok(Some((view, rows)))
 }

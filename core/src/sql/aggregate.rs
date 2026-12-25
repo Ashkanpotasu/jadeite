@@ -13,6 +13,7 @@ use super::collation::{Collation, Derivation};
 use super::exec::{Env, set_detail};
 use super::expr::{self, AggKind, Aggregate, Binder, Bound, Session, Ty, Typed, coerce, typed};
 use super::plan::SortKey;
+use super::privileges;
 use super::parser::{self, Parsed, quote_ident};
 use super::record::{Field, RecordOp, Shape};
 use super::routine::{self, Conflict, Function, MAX_ARGS, Names, Param};
@@ -108,6 +109,7 @@ impl Names for StepRow {
 
 fn bind_step(b: &Binder, schema: &str, step: &Step, row: Vec<(DataType, Derivation)>) -> Result<Typed> {
     let row = StepRow(row);
+    let _guard = privileges::trusted(); // prawo jest do agregatu, nie do jego kroków
     let _literals = zone::literals(zone::Literals::Utc);
     let bind = || expr::in_schema(b.session, schema, || Binder { vars: Some(&row), ..Binder::plain(&[], b.now, b.session) }.bind(step.expr()?));
     // miejsca w tekście kroku nie są miejscami w zapytaniu widoku
@@ -447,8 +449,12 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateAggregate) -> Result<()> {
     // jak przy funkcji: lepiej pasujący wariant po cichu zmieniłby znaczenie zapisanych wywołań
     let shadows = schema != catalog::DEFAULT_SCHEMA && !catalog::load_functions(&mut *w, catalog::DEFAULT_SCHEMA, &name.name.text)?.is_empty();
     let captures = old.is_none() && (!variants.is_empty() || shadows);
+    let created = old.is_none();
     new.comment = old.and_then(|o| o.comment);
     catalog::save_function(w, &new)?;
+    if created {
+        privileges::created(w, &catalog::function_key(&new))?;
+    }
     let mut initial = None;
     {
         let session = Session::new(&mut *w, &env.shared.objects, true, false);

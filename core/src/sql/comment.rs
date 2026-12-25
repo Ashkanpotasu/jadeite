@@ -173,11 +173,11 @@ pub fn set(w: &mut WriteView, env: Env, on: &CommentOn, text: Option<&str>) -> R
     }
 }
 
-/// Czy obiekt instrukcji bez skutku (`OWNER TO`) istnieje? `if_exists`: brak nie jest błędem.
-pub fn require(w: &mut WriteView, env: Env, on: &CommentOn, if_exists: bool) -> Result<()> {
+/// Czy obiekt instrukcji istnieje? Z `if_exists` jego brak nie jest błędem.
+pub fn require(w: &mut WriteView, env: Env, on: &CommentOn, if_exists: bool) -> Result<bool> {
     match found(w, env, on) {
-        Err(Error::Sql(e)) if if_exists && matches!(e.code, "42P01" | "42704" | "42883" | "3F000") => Ok(()),
-        r => r,
+        Err(Error::Sql(e)) if if_exists && matches!(e.code, "42P01" | "42704" | "42883" | "3F000") => Ok(false),
+        r => r.map(|()| true),
     }
 }
 
@@ -214,10 +214,10 @@ fn composite(w: &mut WriteView, env: Env, n: &ObjectName) -> Result<Option<UserT
 }
 
 /// `ALTER TABLE nazwa OWNER TO`: tak samo działa dla widoków, indeksów i sekwencji.
-pub fn require_relation(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: bool) -> Result<()> {
+pub fn require_relation(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: bool) -> Result<bool> {
     match relation(w, env, n) {
-        Err(Error::Sql(e)) if if_exists && matches!(e.code, "42P01" | "3F000") => Ok(()),
-        r => r.map(drop),
+        Err(Error::Sql(e)) if if_exists && matches!(e.code, "42P01" | "3F000") => Ok(false),
+        r => r.map(|_| true),
     }
 }
 

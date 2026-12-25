@@ -58,6 +58,8 @@ fn current_user_follows_the_session() {
         "CREATE FUNCTION me() RETURNS text LANGUAGE sql AS 'SELECT current_user || ''/'' || session_user'",
         "CREATE FUNCTION mark() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.via := current_user; RETURN NEW; END'",
         "CREATE TRIGGER t BEFORE INSERT ON note FOR EACH ROW EXECUTE FUNCTION mark()",
+        "GRANT INSERT ON note TO ola",
+        "GRANT SELECT ON mine TO ola",
     ]);
     ola.execute("SET ROLE ola", &[]).unwrap();
     // te same teksty z obu sesji, żeby plany z pamięci były wspólne
@@ -149,6 +151,7 @@ fn user_schema_on_the_search_path() {
         "CREATE ROLE ola", "CREATE SCHEMA ola", "CREATE SCHEMA jadeite",
         "CREATE TABLE ola.t (a int)", "CREATE TABLE public.t (a int)",
         "INSERT INTO ola.t VALUES (1)", "INSERT INTO public.t VALUES (2)",
+        "GRANT ALL ON SCHEMA ola TO ola", "GRANT SELECT ON ola.t, public.t TO ola",
     ]);
     assert_eq!(one(&s, "SELECT a, current_schema() FROM t"), "2|public");
     run(&s, &["SET ROLE ola"]);
@@ -262,7 +265,7 @@ fn format29_file_opens() {
     db.check_integrity().unwrap();
     let s = db.session();
     assert_eq!(one(&s, "SELECT grantee, role_name, is_grantable FROM information_schema.applicable_roles ORDER BY 1, 2"), "ola|boss|YES;ola|readers|NO");
-    run(&s, &["SET ROLE ola", "INSERT INTO t DEFAULT VALUES", "RESET ROLE"]);
+    run(&s, &["GRANT INSERT ON t TO ola", "SET ROLE ola", "INSERT INTO t DEFAULT VALUES", "RESET ROLE"]);
     assert_eq!(one(&s, "SELECT who FROM t"), "ola");
     // numery nowych ról nie wracają do starych
     run(&s, &["CREATE ROLE next", "GRANT next TO readers", "DROP ROLE boss"]);

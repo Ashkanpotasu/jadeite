@@ -14,6 +14,8 @@ use super::exec::{Env, replace_rows, set_detail};
 use super::routine::InUse;
 use super::expr::Session;
 use super::plan;
+use super::privileges::Object;
+use super::roles;
 use super::run::Query;
 use super::types::Value;
 use super::view;
@@ -102,7 +104,11 @@ pub fn refresh(w: &mut WriteView, env: Env, name: &ObjectName, concurrently: boo
     }
     let v = catalog::load_view(&mut *w, &schema, &rel)?.filter(|v| v.materialized);
     let v = v.ok_or_else(|| Error::Corruption(format!("materialized view \"{rel}\" has no query")))?;
+    // zapytanie działa w imieniu właściciela widoku, także gdy odświeża ktoś inny
+    let owner = env.shared.objects.owner(&mut *w, env.private, || Object::view(&v))?;
+    let acting = roles::enter(roles::Identity { current: owner, ..roles::acting() });
     let rows = if data { rows(w, env, &v, env.private)? } else { Vec::new() };
+    drop(acting);
     let mut t = catalog::load(&mut *w, &schema, &rel)?
         .filter(|x| x.materialized.is_some())
         .ok_or_else(|| sql_err_at("42P01", format!("relation \"{}\" does not exist", name.name.text), name.pos()))?;

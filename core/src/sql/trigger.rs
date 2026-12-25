@@ -11,6 +11,7 @@ use super::exec::Env;
 use super::expr::{Binder, Bound, Lookup, ScopeTable, Session, TableRow, eval_bool};
 use super::names;
 use super::plpgsql::{Shape, TriggerMeta};
+use super::privileges;
 use super::routine::{self, Function, Host, InUse};
 use super::sets::{Ctes, derived_with};
 use super::types::Value;
@@ -517,6 +518,7 @@ impl RowRunner {
                 Some((expr, _)) => {
                     let allow_old = tr.events & TRIG_INSERT == 0;
                     let allow_new = tr.events & TRIG_DELETE == 0;
+                    let _guard = privileges::trusted();
                     let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
                     let bound = bind_when(t, TriggerLevel::Row, tr.events, expr, env.now, &lookup)?;
                     Some((bound, allow_old, allow_new))
@@ -646,6 +648,7 @@ fn fire_matching_statement(
     let shape = Arc::new(t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect());
     for tr in matching {
         if let Some((expr, _)) = &tr.when {
+            let _guard = privileges::trusted();
             let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
             let bound = bind_when(t, TriggerLevel::Statement, tr.events, expr, env.now, &lookup)?;
             if when_holds(w, env, &bound, &[])? != Some(true) {
@@ -678,6 +681,7 @@ pub fn fire_after_row(w: &mut WriteView, env: Env, item: &AfterRow, transitions:
         if let Some((expr, _)) = &tr.when {
             let allow_old = tr.events & TRIG_INSERT == 0;
             let allow_new = tr.events & TRIG_DELETE == 0;
+            let _guard = privileges::trusted();
             let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
             let bound = bind_when(t, TriggerLevel::Row, tr.events, expr, env.now, &lookup)?;
             let row = when_row(allow_old, allow_new, item.old.as_deref(), item.new.as_deref(), &mut buf);

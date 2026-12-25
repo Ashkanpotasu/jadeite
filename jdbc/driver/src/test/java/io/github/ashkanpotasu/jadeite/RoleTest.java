@@ -4,11 +4,18 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.file.Path;
+import java.sql.BatchUpdateException;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.api.io.TempDir;
 
 /** Role (0.13.0, 25a1) przez JDBC: {@code SET ROLE} w obu trybach zatwierdzania i osobno w każdym połączeniu. */
 class RoleTest {
@@ -26,6 +33,7 @@ class RoleTest {
                 Statement s = a.createStatement()) {
             s.execute("CREATE ROLE anna");
             s.execute("CREATE TABLE note (id int PRIMARY KEY, who text DEFAULT current_user)");
+            s.execute("GRANT INSERT ON note TO anna");
             s.execute("SET ROLE anna");
             assertEquals("anna", one(a, "SELECT current_user"));
             assertEquals("jadeite", one(b, "SELECT current_user"));
@@ -41,6 +49,91 @@ class RoleTest {
             assertEquals("anna:3,jadeite:3", one(b, "SELECT string_agg(who || ':' || n, ',' ORDER BY who) FROM (SELECT who, count(*) AS n FROM note GROUP BY who) x"));
             s.execute("RESET ROLE");
             assertEquals("jadeite", one(a, "SELECT current_user"));
+        }
+    }
+
+    /** Uprawnienia (25a2) obowiązują każdą drogę wykonania w JDBC, w procesie i przez TCP. */
+    @Test
+    void privilegesAreChecked(@TempDir Path dir) throws Exception {
+        try (Connection c = DriverManager.getConnection("jdbc:jadeite:mem:")) {
+            checkPrivileges(c);
+        }
+        JadeiteServer server = new JadeiteServer(0, dir);
+        server.start();
+        try (Connection c = DriverManager.getConnection("jdbc:jadeite:tcp://127.0.0.1:" + server.port() + "/p.jdt")) {
+            checkPrivileges(c);
+        } finally {
+            server.stop();
+        }
+    }
+
+    private static void refused(Executable what) {
+        SQLException e = assertThrows(SQLException.class, what);
+        assertEquals("42501", (e instanceof BatchUpdateException b ? b.getNextException() == null ? b : b.getNextException() : e).getSQLState(), e.getMessage());
+    }
+
+    /** Wiersze metadanych poza uprawnieniami roli {@code without}. */
+    private static String rows(ResultSet r, String a, String b, String c, String without) throws SQLException {
+        List<String> out = new ArrayList<>();
+        try (r) {
+            while (r.next()) {
+                assertEquals("jadeite", r.getString("GRANTOR"));
+                if (!r.getString("GRANTEE").equals(without)) {
+                    out.add(r.getString(a) + ":" + r.getString(b) + ":" + r.getString(c));
+                }
+            }
+        }
+        return String.join(",", out);
+    }
+
+    private static void checkPrivileges(Connection c) throws SQLException {
+        try (Statement s = c.createStatement()) {
+            s.execute("CREATE ROLE anna");
+            s.execute("CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, a int, b int)");
+            s.execute("CREATE PROCEDURE p() LANGUAGE sql AS 'DELETE FROM t'");
+            s.execute("GRANT INSERT (a), SELECT (id, a) ON t TO anna");
+            s.execute("GRANT DELETE ON t TO PUBLIC");
+            var meta = c.getMetaData();
+            assertEquals("DELETE:PUBLIC:NO", rows(meta.getTablePrivileges(null, "public", "t"), "PRIVILEGE", "GRANTEE", "IS_GRANTABLE", "jadeite"));
+            assertEquals("a:INSERT:anna,a:SELECT:anna,id:SELECT:anna", rows(meta.getColumnPrivileges(null, "public", "t", "%"), "COLUMN_NAME", "PRIVILEGE", "GRANTEE", "jadeite"));
+            s.execute("REVOKE DELETE ON t FROM PUBLIC");
+            s.execute("SET ROLE anna");
+            try (var p = c.prepareStatement("INSERT INTO t (a) VALUES (?)", Statement.RETURN_GENERATED_KEYS)) {
+                p.setInt(1, 5);
+                refused(p::executeUpdate); // RETURNING * czyta też kolumnę b
+            }
+            try (var p = c.prepareStatement("INSERT INTO t (a) VALUES (?)", new String[] {"id"})) {
+                p.setInt(1, 5);
+                assertEquals(1, p.executeUpdate());
+            }
+            for (String column : new String[] {"a", "b"}) {
+                try (var p = c.prepareStatement("INSERT INTO t (" + column + ") VALUES (?)")) {
+                    for (int i = 0; i < 3; i++) {
+                        p.setInt(1, i);
+                        p.addBatch();
+                    }
+                    if (column.equals("a")) {
+                        assertEquals(3, p.executeBatch().length);
+                    } else {
+                        refused(p::executeBatch);
+                    }
+                }
+            }
+            assertEquals("4", one(c, "SELECT count(*) FROM t"));
+            refused(() -> one(c, "SELECT b FROM t"));
+            refused(() -> s.execute("CALL p()"));
+            c.setAutoCommit(false);
+            refused(() -> one(c, "SELECT id FROM t FOR UPDATE"));
+            c.rollback();
+            refused(() -> s.executeUpdate("DELETE FROM t"));
+            c.rollback();
+            s.execute("SET ROLE none");
+            s.execute("GRANT DELETE ON t TO anna");
+            s.execute("SET ROLE anna"); // uprawnienie z tej samej, niezatwierdzonej transakcji
+            assertEquals(4, s.executeUpdate("DELETE FROM t"));
+            c.rollback();
+            c.setAutoCommit(true);
+            assertEquals("4", one(c, "SELECT count(*) FROM t"));
         }
     }
 

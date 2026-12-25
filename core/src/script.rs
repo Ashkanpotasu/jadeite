@@ -129,7 +129,13 @@ impl Transaction<'_> {
 
     /// `RUNSCRIPT FROM 'plik'`: liczba zmienionych wierszy, a pominięte instrukcje jako ostrzeżenia.
     pub(crate) fn run_script(&mut self, p: &Prepared, params: &[Value]) -> Result<u64> {
-        let directory = self.scope.current().directory;
+        let db = self.db;
+        let settings = self.scope.current();
+        self.sql(|view, _, _| {
+            let private = view.schema_changed();
+            db.sql.check_file(view, private, &settings, "run a script from a file")
+        })?;
+        let directory = settings.directory;
         let (file, continue_on_error) = p.open_script(params, directory.as_deref()).inspect_err(|_| self.fail())?;
         let report = self.import_dump(file, ImportOptions { continue_on_error })?;
         for s in &report.skipped {
@@ -529,6 +535,12 @@ impl Loader {
                 return Ok(());
             }
             Kind::Refused(e) => return self.refused(e, &sql, line),
+            Kind::Roles => {
+                if let Some(reason) = tx.unusable_roles(&sql)? {
+                    self.skipped(line, &sql, "00000", reason);
+                    return Ok(());
+                }
+            }
             Kind::Copy => {
                 self.save(tx, true)?;
                 self.copy = Some(CopyIn {
@@ -823,10 +835,14 @@ enum Kind {
     Nothing,
     /// Nie ma w Jadeite odpowiednika, a nie zmienia danych.
     Skip(&'static str),
+    /// Właściciel albo uprawnienia: pomijane, gdy roli nie ma w tej bazie.
+    Roles,
     Refused(Error),
 }
 
-const PERMISSIONS: &str = "Jadeite does not check privileges yet";
+const POLICIES: &str = "Jadeite does not support row-level security yet";
+const DEFAULTS: &str = "Jadeite does not support default privileges yet";
+const LABELS: &str = "Jadeite does not support security labels";
 const REPLICATION: &str = "Jadeite has no logical replication";
 const STATISTICS: &str = "Jadeite keeps no planner statistics";
 
@@ -835,7 +851,7 @@ fn kind(sql: &str) -> Kind {
     let first = first_word(sql);
     const WATCHED: &[&str] = &[
         "abort", "alter", "analyze", "begin", "comment", "commit", "copy", "create", "drop", "end", "grant", "release", "revoke", "rollback",
-        "runscript", "savepoint", "security", "select", "start", "vacuum",
+        "runscript", "savepoint", "security", "select", "set", "start", "vacuum",
     ];
     if !WATCHED.iter().any(|w| first.eq_ignore_ascii_case(w)) {
         return Kind::Ordinary;
@@ -854,11 +870,14 @@ fn kind(sql: &str) -> Kind {
         }
         // `GRANT rola TO rola` to zwykła instrukcja; `ON` mają tylko uprawnienia do obiektów
         ("grant" | "revoke", _) if !words.iter().any(|w| w == "on") => Kind::Ordinary,
-        ("grant" | "revoke", _) | ("security", "label") => Kind::Skip(PERMISSIONS),
-        ("alter", "default") if is(&["alter", "default", "privileges"]) => Kind::Skip(PERMISSIONS),
-        ("alter" | "create" | "drop", "policy") => Kind::Skip(PERMISSIONS),
-        ("alter", "table") if words.ends_with(&["row", "level", "security"].map(String::from)) => Kind::Skip(PERMISSIONS),
-        ("comment", "on") if word(2) == "policy" => Kind::Skip(PERMISSIONS),
+        ("grant" | "revoke", _) => Kind::Roles,
+        ("alter", _) if words.windows(2).any(|w| w[0] == "owner" && w[1] == "to") => Kind::Roles,
+        ("set", "session") if word(2) == "authorization" => Kind::Roles,
+        ("security", "label") => Kind::Skip(LABELS),
+        ("alter", "default") if is(&["alter", "default", "privileges"]) => Kind::Skip(DEFAULTS),
+        ("alter" | "create" | "drop", "policy") => Kind::Skip(POLICIES),
+        ("alter", "table") if words.ends_with(&["row", "level", "security"].map(String::from)) => Kind::Skip(POLICIES),
+        ("comment", "on") if word(2) == "policy" => Kind::Skip(POLICIES),
         ("alter" | "create" | "drop", "publication" | "subscription") => Kind::Skip(REPLICATION),
         ("comment", "on") if matches!(word(2), "publication" | "subscription") => Kind::Skip(REPLICATION),
         ("analyze" | "vacuum", _) | ("create" | "alter" | "drop", "statistics") => Kind::Skip(STATISTICS),

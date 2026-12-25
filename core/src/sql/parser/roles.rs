@@ -1,6 +1,6 @@
 //! `CREATE`/`ALTER`/`DROP ROLE | USER | GROUP`, `GRANT rola TO rola`, `REVOKE` i `SET ROLE` (0.13.0, 25a1).
 
-use super::super::ast::{RoleChange, RoleGrant, RoleOption, RoleSpec};
+use super::super::ast::{GrantOn, Privileges, RoleChange, RoleGrant, RoleOption, RoleSpec};
 use super::super::roles::{BYPASSRLS, CREATEDB, CREATEROLE, INHERIT, LOGIN, REPLICATION, SUPERUSER};
 use super::*;
 
@@ -215,10 +215,10 @@ impl Parser<'_> {
     pub(super) fn grant_or_revoke(&mut self, grant: bool) -> Result<Statement> {
         let end = |t: &Tok| matches!(t, Tok::Eof) || matches!(t, Tok::Word(w) if ["on", "to", "from"].contains(&w.as_str()));
         let n = (1..).find(|&n| end(self.peek_at(n))).unwrap_or(1);
-        if self.is_kw_at(n, "on") {
-            return Err(self.unsupported(if grant { "GRANT ... ON" } else { "REVOKE ... ON" }));
-        }
         self.advance();
+        if self.is_kw_at(n - 1, "on") {
+            return self.privileges(grant);
+        }
         let mut option = None;
         if !grant && self.is_kw_at(1, "option") && self.is_kw_at(2, "for") {
             let on = Some(true);
@@ -259,5 +259,101 @@ impl Parser<'_> {
         }
         let cascade = self.cascade();
         Ok(Statement::RevokeRole { roles, members, option, by, cascade })
+    }
+
+    /// `GRANT`/`REVOKE` na obiektach; pierwsze słowo jest już przeczytane.
+    fn privileges(&mut self, grant: bool) -> Result<Statement> {
+        let mut option = !grant && self.eat_kws(&["grant", "option", "for"]);
+        let list = self.comma_list(|p| {
+            let pos = p.pos();
+            let Tok::Word(w) = p.peek().clone() else { return Err(p.unexpected()) };
+            p.advance();
+            let name = if w == "all" {
+                p.eat_kw("privileges");
+                None
+            } else {
+                Some(Name { text: w, pos })
+            };
+            let mut columns = Vec::new();
+            if p.eat_op("(") {
+                columns = p.comma_list(Self::name)?;
+                p.expect_op(")")?;
+            }
+            Ok((name, columns))
+        })?;
+        self.expect_kw("on")?;
+        let on = self.grant_on()?;
+        self.expect_kw(if grant { "to" } else { "from" })?;
+        let roles = self.comma_list(|p| {
+            if p.is_kw("group") && matches!(p.peek_at(1), Tok::Word(_)) {
+                p.advance();
+            }
+            match p.eat_kw("public") {
+                true => Ok(None),
+                false => p.role_spec().map(Some),
+            }
+        })?;
+        option |= grant && self.eat_kws(&["with", "grant", "option"]);
+        let by = if self.eat_kws(&["granted", "by"]) { Some(self.role_spec()?) } else { None };
+        let cascade = !grant && self.cascade();
+        Ok(Statement::Privileges(Box::new(Privileges { grant, list, on, roles, option, by, cascade })))
+    }
+
+    fn grant_on(&mut self) -> Result<GrantOn> {
+        // samo słowo może też być nazwą tabeli: `GRANT SELECT ON type TO anna`
+        let word = match (self.peek(), self.peek_at(1)) {
+            (Tok::Word(w), Tok::Word(next)) if next != "to" && next != "from" => w.clone(),
+            (Tok::Word(w), Tok::Quoted(_)) => w.clone(),
+            _ => String::new(),
+        };
+        let routine = |w: &str| match w {
+            "function" | "functions" => Some(RoutineKind::Function),
+            "procedure" | "procedures" => Some(RoutineKind::Procedure),
+            "routine" | "routines" => Some(RoutineKind::Any),
+            _ => None,
+        };
+        if word == "all" {
+            self.advance();
+            let Tok::Word(what) = self.peek().clone() else { return Err(self.unexpected()) };
+            if what != "tables" && what != "sequences" && routine(&what).is_none() {
+                return Err(self.unexpected());
+            }
+            self.advance();
+            self.expect_kw("in")?;
+            self.expect_kw("schema")?;
+            let schemas = self.comma_list(Self::name)?;
+            return Ok(match what.as_str() {
+                "tables" => GrantOn::AllTables(schemas),
+                "sequences" => GrantOn::AllSequences(schemas),
+                w => GrantOn::AllRoutines(schemas, routine(w).unwrap_or(RoutineKind::Any)),
+            });
+        }
+        if let Some(kind) = routine(&word) {
+            self.advance();
+            let list = self.comma_list(|p| {
+                let name = p.object_name()?;
+                let args = match p.is_op("(") {
+                    true => Some(p.drop_args()?.into_iter().filter(|a| a.mode.is_input()).map(|a| a.ty).collect()),
+                    false => None,
+                };
+                Ok(FunctionRef { name, args })
+            })?;
+            return Ok(GrantOn::Routines(list, kind));
+        }
+        match word.as_str() {
+            "foreign" | "language" | "large" | "parameter" | "tablespace" | "property" => {
+                return Err(self.unsupported(&format!("GRANT ... ON {}", word.to_uppercase())));
+            }
+            "table" | "sequence" | "type" | "domain" | "schema" | "database" => self.advance(),
+            _ => {}
+        }
+        Ok(match word.as_str() {
+            "sequence" => GrantOn::Sequences(self.comma_list(Self::object_name)?),
+            "type" => GrantOn::Types(self.comma_list(Self::object_name)?),
+            "domain" => GrantOn::Domains(self.comma_list(Self::object_name)?),
+            "schema" => GrantOn::Schemas(self.comma_list(Self::name)?),
+            "database" => GrantOn::Databases(self.comma_list(Self::name)?),
+            _ => GrantOn::Relations(self.comma_list(Self::object_name)?),
+        })
     }
 }

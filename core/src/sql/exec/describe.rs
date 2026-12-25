@@ -388,12 +388,16 @@ fn change<P: PageRead>(
         && filter.is_none()
         && returning.is_empty()
         && let Some(t) = clears(p, env, &relation)?
+        && env.shared.objects.allows(p, env.private, || Object::table(t), privileges::DELETE)?
     {
         return note_clear(&env.cx(Source::Borrowed(p)), t).map(|()| Vec::new());
     }
     let session = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let plain = env.binder(&session);
     let target = Target::new(relation, &plain, op)?;
+    if op == view::Op::Delete {
+        target.may_delete()?;
+    }
     let mut from = from.map(|f| from_side(env, &session, f, visible(table), false)).transpose()?;
     let (tables, merged) = match &from {
         Some(f) => combined(&target, visible(table), f, target.shape().columns.len()),

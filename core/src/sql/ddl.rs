@@ -17,6 +17,8 @@ use super::plan::output_name;
 use super::routine::{self, Dependent, InUse};
 use super::expr::{Binder, Bound, ScopeTable, TableRow, Session, eval};
 use super::names::{self, Kind, Moves};
+use super::privileges::{self, Object};
+use super::roles;
 use super::foreign::{key_of, unique_key_of, missing_parent, parent_exists};
 use super::trigger::{self, Event, Transitions};
 use super::parser::{parse_expr, rename_in_expr};
@@ -52,7 +54,7 @@ fn check_user_schema(name: &Name) -> Result<()> {
     Ok(())
 }
 
-/// Sprawdza, czy schemat docelowy istnieje i nie jest zastrzeżony.
+/// Sprawdza, czy schemat docelowy istnieje, nie jest zastrzeżony i czy rola może w nim tworzyć.
 fn require_existing_schema(w: &mut WriteView, env: Env, name: &Name) -> Result<String> {
     if name.text == temp::ALIAS || temp::is_temp_schema(&name.text) {
         return Err(sql_err_at("0A000", "cannot move objects into or out of temporary schemas", name.pos));
@@ -61,6 +63,7 @@ fn require_existing_schema(w: &mut WriteView, env: Env, name: &Name) -> Result<S
     if !env.shared.objects.schema_exists(&mut *w, env.private, &name.text)? {
         return Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", name.text), name.pos));
     }
+    env.shared.objects.may_create(&mut *w, env.private, &name.text)?;
     Ok(name.text.clone())
 }
 
@@ -77,11 +80,26 @@ pub(super) fn target_schema(w: &mut WriteView, env: Env, name: &ObjectName) -> R
     }
 }
 
-/// `CREATE SCHEMA [IF NOT EXISTS] name`.
-pub fn create_schema(w: &mut WriteView, env: Env, name: &Name, if_not_exists: bool) -> Result<()> {
-    if name.text.starts_with("pg_") {
-        return Err(sql_err_at("42939", format!("unacceptable schema name \"{}\"", name.text), name.pos)
-            .with_detail("The prefix \"pg_\" is reserved for system schemas."));
+/// `CREATE SCHEMA [IF NOT EXISTS] [nazwa] [AUTHORIZATION rola]`.
+pub fn create_schema(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exists: bool, owner: Option<&RoleSpec>) -> Result<()> {
+    let roles = env.shared.objects.roles(w, env.private)?;
+    let me = roles::acting().current;
+    let owner = match owner {
+        Some(o) => privileges::change::new_owner(w, env, "AUTHORIZATION", o)?.ok_or(o),
+        None => Ok(me),
+    };
+    let name = match (name, &owner) {
+        (Some(n), _) => n.clone(),
+        (None, Ok(id)) => Name { text: roles.name_of(*id)?.to_string(), pos: 0 },
+        (None, Err(RoleSpec::Name(n))) => n.clone(),
+        (None, Err(_)) => return Err(sql_err("42601", "CREATE SCHEMA requires a name")),
+    };
+    let owner = owner.unwrap_or(me);
+    if owner != me {
+        privileges::change::check_set_role(&roles, owner)?;
+    }
+    if name.text != "information_schema" {
+        check_user_schema(&name)?;
     }
     if name.text == "information_schema" || env.shared.objects.schema_exists(&mut *w, env.private, &name.text)? {
         if if_not_exists {
@@ -89,7 +107,8 @@ pub fn create_schema(w: &mut WriteView, env: Env, name: &Name, if_not_exists: bo
         }
         return Err(sql_err_at("42P06", format!("schema \"{}\" already exists", name.text), name.pos));
     }
-    catalog::create_schema(w, &name.text)
+    catalog::create_schema(w, &name.text)?;
+    privileges::created_for(w, &catalog::schema_key(&name.text), owner)
 }
 
 /// `DROP SCHEMA [IF EXISTS] name [, ...] [CASCADE | RESTRICT]`.
@@ -378,6 +397,7 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
     if let Some(d) = env.deferred {
         crate::cache::lock(d).rename_schema(old_s, new_s);
     }
+    privileges::schema_renamed(w, old_s, new_s)?;
     catalog::drop_schema_entry(w, old_s)
 }
 
@@ -477,6 +497,7 @@ fn move_table_schema(w: &mut WriteView, env: Env, t: &mut Table, new_schema: &Na
         f.schema = target.clone();
     }
     catalog::delete_table_entry(w, &old_schema, &rel)?;
+    privileges::moved(w, &catalog::table_key(&old_schema, &rel), &catalog::table_key(&target, &rel))?;
     t.schema = target.clone();
     catalog::save_table(w, t)?;
     if t.materialized.is_some()
@@ -532,6 +553,7 @@ pub fn set_view_schema(w: &mut WriteView, env: Env, name: &ObjectName, if_exists
     let mut v = catalog::load_view(&mut *w, &v.schema, &v.name)?.ok_or_else(|| sql_err("XX000", "view disappeared"))?;
     let old_schema = v.schema.clone();
     catalog::drop_view(w, &old_schema, &v.name)?;
+    privileges::moved(w, &catalog::view_key(&old_schema, &v.name), &catalog::view_key(&target, &v.name))?;
     v.schema = target;
     catalog::save_view(w, &v)
 }
@@ -623,6 +645,7 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
             let tables = catalog::load_all_unbound(&mut *w)?;
             let catalog::Types { domains, composites, .. } = catalog::load_all_types(&mut *w)?;
             catalog::drop_collation(w, &old_schema, &coll.name)?;
+            privileges::moved(w, &catalog::collation_key(&old_schema, &coll.name), &catalog::collation_key(&target, &coll.name))?;
             def.schema = target.clone();
             catalog::save_collation(w, &def)?;
             let to = |schema: &str, name: &str| (schema == old_schema && name == coll.name).then(|| target.clone());
@@ -709,9 +732,11 @@ fn move_routine(w: &mut WriteView, env: Env, mut f: routine::Function, target: &
         return Err(refused(format!("other functions have the same name and {d} depends on it")));
     }
     catalog::drop_function(w, &f)?;
+    let old_key = catalog::function_key(&f);
     f.schema = target.to_string();
     f.vars.owner = new_name.to_string();
     catalog::save_function(w, &f)?;
+    privileges::moved(w, &old_key, &catalog::function_key(&f))?;
     // wyzwalacz woła zawsze wariant bez parametrów
     if f.vars.list.is_empty() {
         for mut t in catalog::load_all_unbound(&mut *w)? {
@@ -919,6 +944,7 @@ fn resolve_type_name(w: &mut WriteView, env: Env, ty: &TypeName) -> Result<(Data
 pub(super) fn own_sequence(w: &mut WriteView, env: Env, schema: &str, table: &str, column: &str, options: SequenceOptions) -> Result<String> {
     let seq = pick_name(w, schema, table, &format!("{table}_{column}"), "seq")?;
     catalog::create_sequence(w, &env.shared.objects, schema, &seq, options, true)?;
+    privileges::follow(w, &catalog::sequence_key(schema, &seq), &catalog::table_key(schema, table))?;
     Ok(seq)
 }
 
@@ -1480,6 +1506,12 @@ pub fn truncate(w: &mut WriteView, env: Env, names: &[ObjectName], restart: bool
         i += 1;
     }
     for t in &tables {
+        if !env.shared.objects.allows(&mut *w, env.private, || Object::table(t), privileges::TRUNCATE)? {
+            return Err(privileges::denied(&Object::table(t)));
+        }
+        if restart {
+            privileges::ddl::check_restart(w, env, t)?;
+        }
         env.check_unused(w, &t.schema, &t.name, "TRUNCATE")?;
         rowlock::table(t.id, &t.name)?;
     }
@@ -1510,8 +1542,10 @@ pub fn truncate(w: &mut WriteView, env: Env, names: &[ObjectName], restart: bool
 // ---------------------------------------------------------------- ALTER TABLE
 
 pub fn alter_table(w: &mut WriteView, env: Env, name: &ObjectName, if_exists: bool, actions: &[Alter]) -> Result<()> {
-    if actions.iter().all(|a| matches!(a, Alter::NoEffect { column: None, index: None })) {
-        return super::comment::require_relation(w, env, name, if_exists);
+    if actions.iter().all(|a| matches!(a, Alter::NoEffect { column: None, index: None } | Alter::Owner(_))) {
+        super::comment::require_relation(w, env, name, if_exists)?;
+        let owners = actions.iter().filter_map(|a| if let Alter::Owner(to) = a { Some(to) } else { None });
+        return owners.into_iter().try_for_each(|to| privileges::change::set_relation_owner(w, env, name, if_exists, to));
     }
     let found = match env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), name) {
         Ok(t) => t,
@@ -1590,6 +1624,10 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 return Err(sql_err_at("42704", format!("index \"{}\" for table \"{}\" does not exist", n.text, t.name), n.pos));
             }
             return Ok(());
+        }
+        Alter::Owner(to) => {
+            let n = |text: &str| Name { text: text.to_string(), pos: 0 };
+            return privileges::change::set_relation_owner(w, env, &ObjectName::qualified(n(&t.schema), n(&t.name)), false, to);
         }
         Alter::Validate(name) => return validate_constraint(w, env, t, name),
         Alter::Add { if_not_exists, element, not_valid } => {
@@ -1762,6 +1800,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 }
             };
             catalog::create_sequence(w, &env.shared.objects, &t.schema, &seq, options, true)?;
+            privileges::follow(w, &catalog::sequence_key(&t.schema, &seq), &catalog::table_key(&t.schema, &t.name))?;
             (t.columns[c].identity, t.columns[c].sequence) = (Some(*identity), Some(seq));
         }
         Alter::DropIdentity { column: name, if_exists } => {
@@ -1809,6 +1848,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             let name = t.name.clone();
             t.foreign.iter_mut().filter(|f| f.schema == schema && f.table == name).for_each(rename);
             update_referrers(w, &schema, &name, &schema, &name, rename)?;
+            privileges::column_renamed(w, &catalog::table_key(&schema, &name), &old.text, &new.text)?;
         }
         Alter::Constraint { name, defer } => {
             if !has_constraint(t, &name.text) {
@@ -2953,6 +2993,10 @@ pub fn own_by(w: &mut WriteView, env: Env, n: &ObjectName, owner: &OwnedBy) -> R
                 super::comment::require_relation(w, env, table, false)?;
                 return Err(sql_err_at("42809", format!("sequence cannot be owned by relation \"{}\"", table.name.text), table.pos()));
             };
+            let objects = &env.shared.objects;
+            if objects.owner(&mut *w, true, || Object::table(&t))? != objects.owner(&mut *w, true, || Object::sequence(&seq.schema, &seq.name))? {
+                return Err(sql_err_at("55000", "sequence must have same owner as table it is linked to", table.pos()));
+            }
             if t.schema != seq.schema {
                 return Err(other_schema(table.pos()));
             }
@@ -3039,6 +3083,16 @@ pub fn vacuum(w: &mut WriteView, env: Env, what: &Vacuum) -> Result<()> {
         }
     }
 
+    if privileges::reader().is_some() {
+        let mut allowed = Vec::with_capacity(tables.len());
+        for t in tables {
+            match env.shared.objects.allows(&mut *w, env.private, || Object::table(&t), privileges::MAINTAIN)? {
+                true => allowed.push(t),
+                false => routine::warn(format!("permission denied to vacuum \"{}\", skipping", t.name)),
+            }
+        }
+        tables = allowed;
+    }
     let mut any_changed = false;
     // Faza 1: logiczne pakowanie liści B+drzew i przebudowa grafów HNSW z pustymi miejscami.
     for mut t in tables {
@@ -3336,7 +3390,8 @@ pub fn create_collation(w: &mut WriteView, env: Env, name: &ObjectName, if_not_e
         CollationDef { schema, name: coll_name.clone(), provider, locale: loc, deterministic, comment: None }
     };
     def.compile()?;
-    catalog::save_collation(w, &def)
+    catalog::save_collation(w, &def)?;
+    privileges::created(w, &catalog::collation_key(&def.schema, &def.name))
 }
 
 pub fn drop_collation(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists: bool, cascade: bool) -> Result<()> {
@@ -3598,6 +3653,7 @@ pub fn create_type(w: &mut WriteView, env: Env, name: &ObjectName, labels: &[Str
         .collect();
     let def = EnumDef { id, schema, name: name.name.text.clone(), next_label_id, labels: built, comment: None };
     catalog::save_enum(w, &def)?;
+    privileges::created(w, &catalog::type_key(&def.schema, &def.name))?;
     refresh_enums(w, env)
 }
 
@@ -3772,7 +3828,9 @@ pub fn create_composite(w: &mut WriteView, env: Env, name: &ObjectName, specs: &
     }
     let id = catalog::alloc_type_id(w, &env.shared.objects)?;
     let next_number = attributes.len() as u32 + 1;
+    let key = catalog::type_key(&schema, &name.name.text);
     catalog::save_composite(w, &CompositeDef { id, schema, name: name.name.text.clone(), attributes, next_number, comment: None })?;
+    privileges::created(w, &key)?;
     refresh_types(w, env)
 }
 
@@ -3954,6 +4012,7 @@ pub fn create_domain(
         def.checks.push(DomainCheck { name: cname, expr: expr_sql, validated: true, comment: None });
     }
     catalog::save_domain(w, &def)?;
+    privileges::created(w, &catalog::type_key(&def.schema, &def.name))?;
     refresh_types(w, env)
 }
 

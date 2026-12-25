@@ -6,6 +6,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
 
 use super::access::conjuncts;
+use super::privileges::{self, Object};
 use super::routine::Names;
 use super::ast::*;
 use super::catalog::{Table, View};
@@ -531,6 +532,8 @@ pub(crate) struct Leaf<'s> {
     pub(crate) pos: usize,
     /// Co znaczy sama nazwa tego źródła.
     pub(crate) row: TableRow,
+    /// Tabela albo widok do sprawdzenia przy `FOR UPDATE`; `None`, gdy nikt nie pyta o uprawnienia.
+    pub(crate) object: Option<Object>,
 }
 
 impl Leaf<'_> {
@@ -541,7 +544,10 @@ impl Leaf<'_> {
             && t.has_virtual()
         {
             *t = Arc::new(t.computing());
-            self.table = t.clone();
+            self.table = match &self.table.denied {
+                None => t.clone(),
+                denied => Arc::new(Table { denied: denied.clone(), ..(**t).clone() }),
+            };
         }
     }
 }
@@ -593,6 +599,8 @@ impl<'a> Context<'a> {
 
     fn table<'s>(&self, t: &'s TableRef) -> Result<Leaf<'s>> {
         let visible = t.alias.as_deref().unwrap_or(&t.name.name.text);
+        let checks = privileges::reader().is_some();
+        let mut object = None;
         let (schema, table, kind) = if t.system() {
             let (table, rows) = self.session.system(&t.name.name)?;
             (t.alias.is_none().then(|| "information_schema".to_string()), Arc::new(table), NodeKind::Rows(Arc::new(rows)))
@@ -605,10 +613,21 @@ impl<'a> Context<'a> {
                     let msg = format!("materialized view \"{}\" has not been populated", table.name);
                     return Err(sql_err_at("55000", msg, t.name.pos()).with_hint("Use the REFRESH MATERIALIZED VIEW command."));
                 }
-                Ok(table) => (table.schema.clone(), table.name.clone(), table.clone(), NodeKind::Table(table)),
+                Ok(table) => {
+                    let mut shown = table.clone();
+                    if checks {
+                        object = Some(Object::table(&table));
+                        shown = privileges::readable(self.session, || Object::table(&table), shown, true)?;
+                    }
+                    (table.schema.clone(), table.name.clone(), shown, NodeKind::Table(table))
+                }
                 Err(Error::Sql(e)) if e.code == "42P01" => match self.session.view(&t.name)? {
                     Some(v) => {
-                        let (table, kind) = self.view(&v, visible, t.name.pos())?;
+                        let (mut table, kind) = self.view(&v, visible, t.name.pos())?;
+                        if checks {
+                            object = Some(Object::view(&v));
+                            table = privileges::readable(self.session, || Object::view(&v), table, true)?;
+                        }
                         (v.schema.clone(), v.name.clone(), table, kind)
                     }
                     None => return Err(Error::Sql(e)),
@@ -620,7 +639,7 @@ impl<'a> Context<'a> {
             }
             (t.alias.is_none().then_some(rel_schema), table, kind)
         };
-        Ok(Leaf { schema, visible, table, kind, pos: t.name.pos(), row: TableRow::Rows })
+        Ok(Leaf { schema, visible, table, kind, pos: t.name.pos(), row: TableRow::Rows, object })
     }
 
     /// Widok w FROM: jego zapytanie jak podzapytanie (bez dostępu do WITH i kolumn zapytania, które go czyta),
@@ -631,6 +650,7 @@ impl<'a> Context<'a> {
         }
         let cx = Context { outer: None, ctes: None, params: &[], level: self.level + 1, deepest: None, vars: None, ..*self };
         let _literals = zone::literals(zone::Literals::Utc);
+        let _guard = privileges::as_owner(self.session, v)?;
         let planned = match self.session.recorder() {
             Some(r) => r.nested(|| select(cx, &v.query, &[])),
             None => select(cx, &v.query, &[]),
@@ -698,7 +718,7 @@ impl<'a> Context<'a> {
                 } else {
                     NodeKind::Select(plan)
                 };
-                out.push(Leaf { schema: None, visible, table, kind, pos, row: TableRow::Rows });
+                out.push(Leaf { schema: None, visible, table, kind, pos, row: TableRow::Rows, object: None });
                 Ok(())
             }
             From::Function(f) => {
@@ -728,7 +748,7 @@ impl<'a> Context<'a> {
                 }
                 let pos = f.alias.as_ref().map_or(f.name.pos(), |a| a.pos);
                 let table = derived_with(visible, &f.columns, columns, &derivs, pos)?;
-                out.push(Leaf { schema: None, visible, table, kind: NodeKind::Function(Arc::new(scan)), pos, row });
+                out.push(Leaf { schema: None, visible, table, kind: NodeKind::Function(Arc::new(scan)), pos, row, object: None });
                 Ok(())
             }
         }
@@ -1086,6 +1106,7 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
             let leaf = cx.table(t)?;
             if !s.locks.is_empty() {
                 check_locks(&s.locks, &[(leaf.visible, &leaf.kind, false)])?;
+                may_lock(cx, &s.locks, std::slice::from_ref(&leaf))?;
             }
             let locking = lock_plan(&s.locks, &[(leaf.visible, &leaf.kind, 0)]);
             let node = Node { id: new_ids(1), width: leaf.table.columns.len(), filter: None, kind: leaf.kind };
@@ -1108,6 +1129,7 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
         nullable_sides(f, false, &mut nullable);
         let described: Vec<_> = leaves.iter().zip(nullable).map(|(l, n)| (l.visible, &l.kind, n)).collect();
         check_locks(&s.locks, &described)?;
+        may_lock(cx, &s.locks, &leaves)?;
     }
     let mut tables: Vec<ScopeTable> = Vec::with_capacity(leaves.len());
     let mut kinds = Vec::with_capacity(leaves.len());
@@ -1123,7 +1145,7 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
             lock_plan(&s.locks, &described)
         }
     };
-    for Leaf { schema, visible, table, kind, pos, row } in &mut leaves {
+    for Leaf { schema, visible, table, kind, pos, row, .. } in &mut leaves {
         if !visible.is_empty() && tables.iter().any(|t| t.visible == *visible) {
             return Err(sql_err_at("42712", format!("table name \"{visible}\" specified more than once"), *pos));
         }
@@ -1135,6 +1157,18 @@ pub fn body(cx: Context, s: &Select, targets: &[DataType]) -> Result<(SelectPlan
     let (mut plan, columns) = cx.select(s, targets, &tables, &merged, Some(node))?;
     plan.locking = locking;
     Ok((plan, columns))
+}
+
+/// `FOR UPDATE` i podobne wymagają prawa `UPDATE` do choć jednej kolumny blokowanej tabeli.
+fn may_lock(cx: Context, locks: &[Lock], leaves: &[Leaf]) -> Result<()> {
+    for l in leaves {
+        if let Some(o) = &l.object
+            && locks.iter().any(|k| k.of.is_empty() || k.of.iter().any(|n| n.text == l.visible))
+        {
+            privileges::check_any(cx.session, o, privileges::UPDATE)?;
+        }
+    }
+    Ok(())
 }
 
 /// Dla każdego liścia FROM (w kolejności `leaves`): czy leży po stronie uzupełnianej NULL-ami w złączeniu zewnętrznym.

@@ -41,7 +41,7 @@
 //! nie wymagają osobnej obsługi:
 //!   tabela (wersja 10), widok (4), domena (2): [liczba varint] i na komentarz [rodzaj u8 (`ON_*`)][numer varint][tekst];
 //!   sekwencja, enum i sortowanie (2), funkcja (3): [tekst, pusty = brak]; schemat: klucz [9] nazwa → [1][tekst, może być pusty]
-//! klucze [12] i [13]: role i członkostwa (format pliku 29), opisane w `roles.rs`
+//! klucze [12] i [13]: role i członkostwa (format pliku 29), opisane w `roles.rs`; [14]: właściciele i uprawnienia (`privileges.rs`)
 //! (nazwy i teksty: [długość varint][bajty UTF-8])
 //! ```
 //! Parametr typu: długość VARCHAR; NUMERIC: precyzja * 65536 + skala (0 = brak); czas: cyfry ułamka sekundy.
@@ -55,6 +55,7 @@ use crate::sync::{Arc, Mutex, RwLock};
 use super::aggregate::{Definition, Step};
 use super::routine::{self, Function, Header, Param};
 use super::ast::{ArgMode, Language, ObjectName, OnCommit, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
+use super::privileges::{self, AccessMap, Kind, Object};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
 use super::composite::{self, Attribute, CompositeDef};
 use super::domain::{self, DomainCheck, DomainDef, DomainMap, MAX_DOMAIN_DEPTH};
@@ -880,6 +881,8 @@ pub struct Table {
     pub virtuals: Arc<[(usize, BoundExpr)]>,
     /// Kopia opisu, przy której kolumny wirtualne liczy już odczyt wiersza ([`Table::computing`]).
     pub computes: bool,
+    /// Kolumny, których nie może czytać rola wiążąca instrukcję (0.13.0, 25a2). Tylko w opisie zrobionym na czas wiązania, nigdy w pamięci.
+    pub denied: Option<Arc<privileges::Denied>>,
 }
 
 impl Table {
@@ -998,7 +1001,7 @@ impl Table {
     ) -> Table {
         checks.sort_by(|a, b| a.name.cmp(&b.name));
         let (stored, foreign, triggers) = (vec![], vec![], vec![]);
-        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows, comment: None, pk_comments: [None, None], virtuals: Arc::default(), computes: false };
+        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows, comment: None, pk_comments: [None, None], virtuals: Arc::default(), computes: false, denied: None };
         t.layout();
         t
     }
@@ -1074,6 +1077,15 @@ impl Table {
         Table { computes: true, ..self.clone() }
     }
 
+    /// Czy rola, która wiąże instrukcję, może czytać kolumnę `i`?
+    #[inline]
+    pub fn may_read(&self, i: usize) -> Result<()> {
+        match &self.denied {
+            Some(d) if d.columns[i] => Err(privileges::denied(&d.object)),
+            _ => Ok(()),
+        }
+    }
+
     /// Pierwsza kolumna NOT NULL, która w tym wierszu ma NULL (wirtualne są tu liczone).
     pub fn null_violation(&self, row: &[Value]) -> Result<Option<usize>> {
         for (i, (c, v)) in self.columns.iter().zip(row).enumerate() {
@@ -1133,6 +1145,109 @@ fn obj_key(tag: u8, schema: &str, name: &str) -> Vec<u8> {
     k.push(0);
     k.extend_from_slice(name.as_bytes());
     k
+}
+
+pub(super) fn table_key(schema: &str, name: &str) -> Vec<u8> {
+    obj_key(TABLE_TAG, schema, name)
+}
+
+pub(super) fn view_key(schema: &str, name: &str) -> Vec<u8> {
+    obj_key(VIEW_TAG, schema, name)
+}
+
+pub(super) fn sequence_key(schema: &str, name: &str) -> Vec<u8> {
+    obj_key(SEQUENCE_TAG, schema, name)
+}
+
+pub(super) fn type_key(schema: &str, name: &str) -> Vec<u8> {
+    obj_key(TYPE_TAG, schema, name)
+}
+
+pub(super) fn collation_key(schema: &str, name: &str) -> Vec<u8> {
+    obj_key(COLLATION_TAG, schema, name)
+}
+
+pub(super) fn schema_key(name: &str) -> Vec<u8> {
+    [SCHEMA_MARKER, name.as_bytes()].concat()
+}
+
+/// Rodzaj obiektu, który ma właściciela i leży pod tym kluczem (odmian typu, funkcji i tabeli sam klucz nie rozróżnia).
+pub(super) fn kind_of_key(key: &[u8]) -> Option<Kind> {
+    if key.len() < 2 {
+        return None;
+    }
+    Some(match key[0] {
+        TABLE_TAG => Kind::Table,
+        VIEW_TAG => Kind::View,
+        SEQUENCE_TAG => Kind::Sequence,
+        FUNCTION_TAG => Kind::Function,
+        TYPE_TAG => Kind::Type,
+        COLLATION_TAG => Kind::Collation,
+        9 => Kind::Schema,
+        _ => return None,
+    })
+}
+
+/// Klucz tego samego obiektu po zmianie nazwy jego schematu; `None` = obiekt jest gdzie indziej.
+pub(super) fn key_in_schema(key: &[u8], old: &str, new: &str) -> Option<Vec<u8>> {
+    let tag = *key.first().filter(|t| **t != SCHEMA_MARKER[0])?;
+    let rest = key.strip_prefix(schema_prefix(tag, old).as_slice())?;
+    Some([&schema_prefix(tag, new), rest].concat())
+}
+
+/// Schemat obiektu spod tego klucza; `None` = to sam schemat albo baza.
+pub(super) fn schema_of_key(key: &[u8]) -> Option<&str> {
+    kind_of_key(key).filter(|k| *k != Kind::Schema)?;
+    split_key(key, key[0]).ok().map(|(schema, _)| schema)
+}
+
+/// Czy pod tym kluczem katalogu coś jest?
+pub(super) fn has_key<P: PageRead>(p: P, key: &[u8]) -> Result<bool> {
+    Ok(BTree::new(p, Root::Catalog).get(key)?.is_some())
+}
+
+/// Obiekt spod klucza opisany jak w PostgreSQL (`table t`, `function f(integer)`).
+pub(super) fn describe_key(p: &mut dyn PageRead, key: &[u8]) -> Result<String> {
+    let kind = kind_of_key(key);
+    Ok(match kind {
+        None => format!("database {}", super::system::CATALOG),
+        Some(Kind::Schema) => format!("schema {}", String::from_utf8_lossy(&key[1..])),
+        Some(Kind::Function) => {
+            let (schema, rest) = split_key(key, FUNCTION_TAG)?;
+            let name = rest.split(|b| *b == 0).next().unwrap_or_default();
+            let name = std::str::from_utf8(name).map_err(|_| Error::Corruption("invalid name in the catalog".into()))?;
+            let list = load_functions(&mut *p, schema, name)?;
+            let found = list.iter().find(|f| function_key(f) == key);
+            found.map_or_else(|| format!("function {name}"), |f| format!("{} {}", Object::function(f).kind.shown(), f.display_signature()))
+        }
+        Some(kind) => {
+            let (schema, name) = entry_pair(key, key[0])?;
+            let matview = kind == Kind::Table && has_key(&mut *p, &view_key(schema, name))?;
+            format!("{} {}", if matview { Kind::MatView.shown() } else { kind.shown() }, display_object(schema, name))
+        }
+    })
+}
+
+/// Nazwy kolumn relacji spod tego klucza (dla innych obiektów puste); `None` = nic tam nie ma.
+pub(super) fn columns_at(p: &mut dyn PageRead, key: &[u8]) -> Result<Option<Vec<String>>> {
+    if key[0] == SCHEMA_MARKER[0] {
+        let name = std::str::from_utf8(&key[1..]).map_err(|_| Error::Corruption("invalid schema name in the catalog".into()))?;
+        return Ok(schema_exists(p, name)?.then(Vec::new));
+    }
+    let Some(data) = BTree::new(&mut *p, Root::Catalog).get(key)? else { return Ok(None) };
+    Ok(match key[0] {
+        TABLE_TAG => {
+            let (schema, name) = entry_pair(key, TABLE_TAG)?;
+            // typy użytkownika z katalogu, bo mapy wątku mogą być teraz puste
+            let lookup = CatalogCollations::with_schema(&mut *p, schema);
+            Some(decode_table_in(schema, name, &data, Some(&lookup))?.columns.into_iter().map(|c| c.name).collect())
+        }
+        VIEW_TAG => {
+            let (schema, name) = entry_pair(key, VIEW_TAG)?;
+            load_view(p, schema, name)?.map(|v| v.columns.into_iter().map(|c| c.name).collect())
+        }
+        _ => Some(Vec::new()),
+    })
 }
 
 /// Prefiks `[tag] <schemat> \0` do skanowania obiektów jednego schematu.
@@ -2228,6 +2343,7 @@ pub fn delete_table_entry<P: PageWrite>(pager: &mut P, schema: &str, name: &str)
 /// Zapisuje tabelę pod nową nazwą w tym samym schemacie (musi być wolna). Klucze obce innych tabel zmienia wołający.
 pub fn rename_table<P: PageWrite>(pager: &mut P, t: &mut Table, name: &str) -> Result<()> {
     BTree::new(&mut *pager, Root::Catalog).delete(&obj_key(TABLE_TAG, &t.schema, &t.name))?;
+    privileges::moved(pager, &table_key(&t.schema, &t.name), &table_key(&t.schema, name))?;
     t.name = name.to_string();
     for ix in t.indexes.iter().map(|ix| &ix.name).chain(Some(&t.pk_name).filter(|n| !n.is_empty())) {
         register_index(pager, &t.schema, ix, name)?;
@@ -2251,6 +2367,7 @@ pub fn create<P: PageWrite>(
     }
     let t = Table::in_schema(id, root, schema.to_string(), name.to_string(), columns, primary_key, pk_name, vec![], vec![]);
     save_table(pager, &t)?;
+    privileges::created(pager, &table_key(schema, name))?;
     Ok(t)
 }
 
@@ -2418,7 +2535,8 @@ pub fn create_sequence<P: PageWrite>(
 ) -> Result<()> {
     let id = new_id(pager, objects)?;
     let state = Arc::new(Mutex::new(SequenceState { last: options.start, called: false }));
-    save_sequence_entry(pager, &Sequence { id, schema: schema.into(), name: name.into(), options, owned, comment: None, state })
+    save_sequence_entry(pager, &Sequence { id, schema: schema.into(), name: name.into(), options, owned, comment: None, state })?;
+    privileges::created(pager, &sequence_key(schema, name))
 }
 
 /// Zapisuje opis sekwencji (bez jej stanu).
@@ -2471,7 +2589,7 @@ pub fn move_sequence<P: PageWrite>(pager: &mut P, s: &Sequence, new_schema: &str
     cat.delete(&old_key)?;
     cat.insert(&obj_key(SEQUENCE_TAG, new_schema, &s.name), &data)?;
     pager.header_mut().schema_version += 1;
-    Ok(())
+    privileges::moved(pager, &old_key, &sequence_key(new_schema, &s.name))
 }
 
 /// Wszystkie sekwencje ze wszystkich schematów, w kolejności `(schemat, nazwa)`.
@@ -2842,7 +2960,7 @@ pub fn resolve_collation_in<P: PageRead>(mut pager: P, search: &[String], schema
 
 // ---------------------------------------------------------------- funkcje
 
-fn function_key(f: &Function) -> Vec<u8> {
+pub(super) fn function_key(f: &Function) -> Vec<u8> {
     let mut key = obj_key(FUNCTION_TAG, &f.schema, f.name());
     key.push(0);
     f.vars.list.iter().for_each(|(_, ty)| put_type(&mut key, *ty));
@@ -3154,6 +3272,7 @@ pub fn move_enum<P: PageWrite>(pager: &mut P, old: &EnumDef, new_schema: &str, n
     target.extend_from_slice(moved.name.as_bytes());
     cat.insert(&type_id_key(moved.id), &target)?;
     pager.header_mut().schema_version += 1;
+    privileges::moved(pager, &type_key(&old.schema, &old.name), &type_key(new_schema, new_name))?;
     Ok(moved)
 }
 
@@ -3355,6 +3474,7 @@ pub fn move_domain<P: PageWrite>(pager: &mut P, old: &DomainDef, new_schema: &st
     target.extend_from_slice(moved.name.as_bytes());
     cat.insert(&type_id_key(moved.id), &target)?;
     pager.header_mut().schema_version += 1;
+    privileges::moved(pager, &type_key(&old.schema, &old.name), &type_key(new_schema, new_name))?;
     Ok(moved)
 }
 
@@ -3455,7 +3575,8 @@ pub fn drop_composite<P: PageWrite>(pager: &mut P, def: &CompositeDef) -> Result
 
 pub fn move_composite<P: PageWrite>(pager: &mut P, old: &CompositeDef, schema: &str, name: &str) -> Result<()> {
     drop_composite(pager, old)?;
-    save_composite(pager, &CompositeDef { schema: schema.to_string(), name: name.to_string(), ..old.clone() })
+    save_composite(pager, &CompositeDef { schema: schema.to_string(), name: name.to_string(), ..old.clone() })?;
+    privileges::moved(pager, &type_key(&old.schema, &old.name), &type_key(schema, name))
 }
 
 pub fn load_type<P: PageRead>(mut pager: P, schema: &str, name: &str) -> Result<Option<UserType>> {
@@ -3580,6 +3701,8 @@ pub struct Objects {
     no_writing_version: AtomicU64,
     /// To samo dla typów użytkownika: pyta o nie każda instrukcja, a wspólna blokada `known` dławiłaby odczyty z wielu wątków.
     no_types_version: AtomicU64,
+    /// To samo dla wpisów o właścicielach i uprawnieniach.
+    no_access_version: AtomicU64,
 }
 
 impl Default for Objects {
@@ -3591,6 +3714,7 @@ impl Default for Objects {
             next_id: AtomicU32::default(),
             no_writing_version: AtomicU64::new(u64::MAX),
             no_types_version: AtomicU64::new(u64::MAX),
+            no_access_version: AtomicU64::new(u64::MAX),
         }
     }
 }
@@ -3683,6 +3807,7 @@ struct Known {
     /// Wszystkie domeny wg `type_id` (`Some(None)` = baza nie ma żadnych domen).
     domain_map: Option<Option<Arc<DomainMap>>>,
     roles: Option<Arc<Roles>>,
+    access: Option<Arc<AccessMap>>,
 }
 
 impl Objects {
@@ -3715,6 +3840,64 @@ impl Objects {
         Ok(all)
     }
 
+    /// Właściciele i uprawnienia, które ktoś zmienił.
+    pub fn access(&self, p: &mut dyn PageRead, private: bool) -> Result<Arc<AccessMap>> {
+        let (version, private) = (p.header().schema_version, private || p.has_private_schema());
+        if !private && let Some(a) = self.known(version, |k| k.access.clone()) {
+            return Ok(a);
+        }
+        let all = Arc::new(privileges::load(p)?);
+        if !private {
+            self.remember(version, |k| {
+                self.no_access_version.store(if all.0.is_empty() { version } else { u64::MAX }, Ordering::Relaxed);
+                k.access = Some(all.clone());
+            });
+        }
+        Ok(all)
+    }
+
+    /// Właściciel obiektu. Zwykła baza nie ma żadnych wpisów i wtedy nie bierzemy nawet blokady `known`.
+    pub fn owner(&self, p: &mut dyn PageRead, private: bool, o: impl FnOnce() -> Object) -> Result<u32> {
+        if !private && !p.has_private_schema() && self.no_access_version.load(Ordering::Relaxed) == p.header().schema_version {
+            return Ok(super::roles::ADMIN);
+        }
+        Ok(self.access(p, private)?.owner(&o()))
+    }
+
+    /// Czy bieżąca rola ma wszystkie te prawa do całego obiektu?
+    pub fn allows(&self, p: &mut dyn PageRead, private: bool, o: impl FnOnce() -> Object, rights: u16) -> Result<bool> {
+        let Some(who) = privileges::reader() else { return Ok(true) };
+        let (roles, access) = (self.roles(p, private)?, self.access(p, private)?);
+        Ok(access.rights(&roles, who, &o()) & rights == rights)
+    }
+
+    /// Czy bieżąca rola może używać nazw z tego schematu (`USAGE`)? Nieistniejący przechodzi: o nim mówi osobny błąd.
+    pub fn usable(&self, p: &mut dyn PageRead, private: bool, schema: &str) -> Result<bool> {
+        let Some(who) = privileges::namer() else { return Ok(true) };
+        self.has_on_schema(p, private, who, schema, privileges::USAGE)
+    }
+
+    pub fn has_on_schema(&self, p: &mut dyn PageRead, private: bool, who: u32, schema: &str, right: u16) -> Result<bool> {
+        if super::temp::is_temp_schema(schema) || !self.schema_exists(p, private, schema)? {
+            return Ok(true);
+        }
+        let (roles, access) = (self.roles(p, private)?, self.access(p, private)?);
+        Ok(access.rights(&roles, who, &Object::schema(schema)) & right != 0)
+    }
+
+    /// Bieżąca rola musi móc tworzyć w tym schemacie (`CREATE`).
+    pub fn may_create(&self, p: &mut dyn PageRead, private: bool, schema: &str) -> Result<()> {
+        match privileges::namer() {
+            Some(who) if !self.has_on_schema(p, private, who, schema, privileges::CREATE)? => Err(privileges::denied(&Object::schema(schema))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Schemat podany w nazwie wprost: bez `USAGE` to błąd, a nie pominięcie jak na `search_path`.
+    fn entered(&self, p: &mut dyn PageRead, private: bool, schema: &str) -> Result<()> {
+        if self.usable(p, private, schema)? { Ok(()) } else { Err(privileges::denied(&Object::schema(schema))) }
+    }
+
     pub fn schemas(&self, p: &mut dyn PageRead, private: bool) -> Result<Arc<HashSet<String>>> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
         if !private && let Some(s) = self.known(version, |k| k.schemas.clone()) {
@@ -3733,8 +3916,12 @@ impl Objects {
 
     pub fn current_schema(&self, p: &mut dyn PageRead, private: bool, search_path: &[String]) -> Result<Option<String>> {
         let schemas = self.schemas(p, private)?;
-        let listed = |(i, s): &(usize, &String)| s.as_str() != "$user" && schemas.contains(s.as_str()) && !super::temp::is_implicit(search_path, *i);
-        Ok(search_path.iter().enumerate().find(listed).map(|(_, s)| s.clone()))
+        for (i, s) in search_path.iter().enumerate() {
+            if s != "$user" && schemas.contains(s.as_str()) && !super::temp::is_implicit(search_path, i) && self.usable(p, private, s)? {
+                return Ok(Some(s.clone()));
+            }
+        }
+        Ok(None)
     }
 
     pub fn current_schemas(&self, p: &mut dyn PageRead, private: bool, search_path: &[String], include_implicit: bool) -> Result<Vec<String>> {
@@ -3755,7 +3942,7 @@ impl Objects {
                 if !out.iter().any(|x| x == "pg_catalog") {
                     out.push("pg_catalog".to_string());
                 }
-            } else if schemas.contains(s.as_str()) && !out.iter().any(|x| x == s) {
+            } else if schemas.contains(s.as_str()) && !out.iter().any(|x| x == s) && self.usable(p, private, s)? {
                 out.push(s.clone());
             }
         }
@@ -3782,7 +3969,8 @@ impl Objects {
             if s == "pg_catalog" || s == "information_schema" {
                 return Err(sql_err("42501", format!("permission denied for schema {s}")));
             }
-            if schemas.contains(s.as_str()) {
+            if schemas.contains(s.as_str()) && self.usable(p, private, s)? {
+                self.may_create(p, private, s)?;
                 return Ok(s.clone());
             }
         }
@@ -3808,10 +3996,13 @@ impl Objects {
         match super::temp::real(name.schema_str(), search_path) {
             Some("information_schema") => Ok(None),
             Some("pg_catalog") => Ok(None),
-            Some(s) => self.table_in(p, private, s, &name.name.text),
+            Some(s) => {
+                self.entered(p, private, s)?;
+                self.table_in(p, private, s, &name.name.text)
+            }
             None => {
                 for s in search_path {
-                    if super::temp::skipped(s) {
+                    if super::temp::skipped(s) || !self.usable(p, private, s)? {
                         continue;
                     }
                     if let Some(t) = self.table_in(p, private, s, &name.name.text)? {
@@ -3843,10 +4034,13 @@ impl Objects {
     pub fn resolve_view<P: PageRead>(&self, p: &mut P, private: bool, search_path: &[String], name: &ObjectName) -> Result<Option<Arc<View>>> {
         match super::temp::real(name.schema_str(), search_path) {
             Some("information_schema") | Some("pg_catalog") => Ok(None),
-            Some(s) => self.view_in(p, private, s, &name.name.text),
+            Some(s) => {
+                self.entered(p, private, s)?;
+                self.view_in(p, private, s, &name.name.text)
+            }
             None => {
                 for s in search_path {
-                    if super::temp::skipped(s) {
+                    if super::temp::skipped(s) || !self.usable(p, private, s)? {
                         continue;
                     }
                     if let Some(v) = self.view_in(p, private, s, &name.name.text)? {
@@ -3978,13 +4172,14 @@ impl Objects {
                 if !self.schema_exists(p, private, s)? {
                     return Err(sql_err("3F000", format!("schema \"{s}\" does not exist")));
                 }
+                self.entered(p, private, s)?;
                 self.functions_in(p, private, s, name)
             }
             None => {
                 let mut seen: Vec<Vec<DataType>> = Vec::new();
                 let mut out: Vec<Arc<Function>> = Vec::new();
                 for s in search_path {
-                    if super::temp::skipped(s) {
+                    if super::temp::skipped(s) || !self.usable(p, private, s)? {
                         continue;
                     }
                     let list = self.functions_in(p, private, s, name)?;
@@ -4026,6 +4221,7 @@ impl Objects {
                 if !self.schema_exists(p, private, s)? {
                     return Err(sql_err_at("3F000", format!("schema \"{s}\" does not exist"), name.pos()));
                 }
+                self.entered(p, private, s)?;
                 self.collation_in(p, private, s, &name.name.text)
             }
             None => {
@@ -4033,7 +4229,7 @@ impl Objects {
                     return Ok(Some(b));
                 }
                 for s in search_path {
-                    if super::temp::skipped(s) {
+                    if super::temp::skipped(s) || !self.usable(p, private, s)? {
                         continue;
                     }
                     if let Some(c) = self.collation_in(p, private, s, &name.name.text)? {
@@ -4065,10 +4261,13 @@ impl Objects {
     pub fn resolve_sequence(&self, p: &mut dyn PageRead, private: bool, search_path: &[String], schema: Option<&str>, name: &str) -> Result<Option<Arc<Sequence>>> {
         match super::temp::real(schema, search_path) {
             Some("pg_catalog") | Some("information_schema") => Ok(None),
-            Some(s) => self.sequence_in(p, private, s, name),
+            Some(s) => {
+                self.entered(p, private, s)?;
+                self.sequence_in(p, private, s, name)
+            }
             None => {
                 for s in search_path {
-                    if super::temp::skipped(s) {
+                    if super::temp::skipped(s) || !self.usable(p, private, s)? {
                         continue;
                     }
                     if let Some(seq) = self.sequence_in(p, private, s, name)? {
@@ -4132,10 +4331,13 @@ impl Objects {
     pub fn resolve_type(&self, p: &mut dyn PageRead, private: bool, search_path: &[String], name: &ObjectName) -> Result<Option<UserType>> {
         match super::temp::real(name.schema_str(), search_path) {
             Some("pg_catalog") | Some("information_schema") => Ok(None),
-            Some(s) => self.type_in(p, private, s, &name.name.text),
+            Some(s) => {
+                self.entered(p, private, s)?;
+                self.type_in(p, private, s, &name.name.text)
+            }
             None => {
                 for s in search_path {
-                    if super::temp::skipped(s) {
+                    if super::temp::skipped(s) || !self.usable(p, private, s)? {
                         continue;
                     }
                     if let Some(d) = self.type_in(p, private, s, &name.name.text)? {

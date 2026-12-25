@@ -19,6 +19,7 @@ use super::exec::{self, Env, set_detail};
 use super::expr::{self, Binder, Bound, RunSubquery, ScopeTable, TableRow, Session, Ty, Typed, coerce, typed};
 use super::foreign::Deferred;
 use super::parser::{self, Parsed, PlanKey, SharedPlan};
+use super::privileges;
 use super::plan::{self, Context};
 use super::plpgsql;
 use super::record::{self, Shape};
@@ -597,6 +598,8 @@ const DIRECT: &[&str] = &[
     "char_length", "character_length", "abs", "round", "nextval", "setval", "currval", "lastval", "mod", "width_bucket", "bit_length", "octet_length",
     "bit_count", "get_bit", "set_bit", "pg_typeof", "statement_timestamp", "enum_first", "enum_last", "enum_range", "grouping",
     "current_user", "current_role", "user", "session_user", "system_user", "pg_has_role",
+    "has_table_privilege", "has_column_privilege", "has_any_column_privilege", "has_schema_privilege", "has_sequence_privilege",
+    "has_function_privilege", "has_database_privilege", "has_type_privilege",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -882,7 +885,10 @@ impl Chosen {
                 _ if self.spread && p.mode == ArgMode::Variadic => {
                     super::arrayfn::build(list, p.ty.element().unwrap_or(p.ty), false).0
                 }
-                Some((value, _)) if list.is_empty() => convert(super::expr::in_schema(b.session, &self.func.schema, || default_value(b, value))?, p.ty)?,
+                Some((value, _)) if list.is_empty() => {
+                    let _guard = privileges::stored();
+                    convert(super::expr::in_schema(b.session, &self.func.schema, || default_value(b, value))?, p.ty)?
+                }
                 _ => list.pop().ok_or_else(|| sql_err("XX000", "missing function argument"))?,
             });
         }
@@ -914,7 +920,9 @@ pub fn bind_procedure(b: &Binder, name: &ObjectName, args: &[Expr], variadic: bo
     };
     let list = b.session.map_or_else(|| Ok(Arc::default()), |s| s.functions(name.schema_str(), &name.name.text))?;
     let call = b.call_args(args, variadic)?;
-    choose_procedure(&shown, &list, &call)?.bind(b, call.args)
+    let chosen = choose_procedure(&shown, &list, &call)?;
+    b.session.map_or(Ok(()), |s| privileges::check_execute(s, &chosen.func))?;
+    chosen.bind(b, call.args)
 }
 
 /// Wywołanie `func`, która zwraca jedną wartość.
@@ -1242,6 +1250,7 @@ impl<'a> Host<'a> {
         let base = self.base.unwrap_or_else(stack_base);
         check_stack(base)?;
         let _guard = Guard::new();
+        let _acting = privileges::guard(privileges::Guard::Acting);
         let now = *self.now.get_or_init(super::now);
         let link = self.link();
         let host = Host { tx_control: self.tx_control, in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, false) };
@@ -1263,6 +1272,7 @@ impl<'a> Host<'a> {
         let base = self.base.unwrap_or_else(stack_base);
         check_stack(base)?;
         let _guard = Guard::new();
+        let _acting = privileges::guard(privileges::Guard::Acting);
         let now = *self.now.get_or_init(super::now);
         let link = self.link();
         let host = Host { tx_control: self.tx_control, in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, false) };
@@ -1276,6 +1286,7 @@ impl<'a> Host<'a> {
         let base = self.base.unwrap_or_else(stack_base);
         check_stack(base)?;
         let _guard = Guard::new();
+        let _acting = privileges::guard(privileges::Guard::Acting);
         let now = *self.now.get_or_init(super::now);
         let ro = self.read_only_fn || f.volatility != Volatility::Volatile;
         let link = self.link();
@@ -1299,6 +1310,7 @@ impl<'a> Host<'a> {
         let base = self.base.unwrap_or_else(stack_base);
         check_stack(base)?;
         let _guard = Guard::new();
+        let _acting = privileges::guard(privileges::Guard::Acting);
         let now = *self.now.get_or_init(super::now);
         let ro = self.read_only_fn || f.volatility != Volatility::Volatile;
         let link = self.link();
@@ -1330,6 +1342,7 @@ impl<'a> Host<'a> {
         let base = self.base.unwrap_or_else(stack_base);
         check_stack(base)?;
         let _guard = Guard::new();
+        let _acting = privileges::guard(privileges::Guard::Acting);
         let now = *self.now.get_or_init(super::now);
         let ro = self.read_only_fn || f.volatility != Volatility::Volatile;
         let Code::PlPgSql(code) = &f.code else {
@@ -1775,7 +1788,11 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     let checked = c.inline || !env.settings.unchecked_bodies;
     // treść może wołać tę samą funkcję, więc najpierw zapis, potem sprawdzenie; błąd i tak cofa całą instrukcję
     catalog::save_function(w, &new)?;
+    if old.is_none() {
+        privileges::created(w, &catalog::function_key(&new))?;
+    }
     let _guard = Guard::new();
+    let _names = privileges::names();
     let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path());
     let env = Env { params: &[], ctes: None, ..env };
     check_defaults(&new, env, &session)?;
@@ -2091,6 +2108,7 @@ fn calls_function(e: &Bound, signature: &str) -> bool {
 
 /// Widoki i części tabel, które wołają funkcję.
 pub(super) fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Vec<Dependent>> {
+    let _guard = privileges::trusted();
     let env = Env { private: true, ctes: None, params: &[], ..env };
     let signature = f.qualified_signature();
     let mut out = Vec::new();

@@ -17,6 +17,7 @@ use super::codec::{index_prefix, index_target, push_key_collated, push_part};
 use super::collation::Collation;
 use super::access::equality_access;
 use super::exec::{self, Env, Moment, bind_checks, bind_generated, default_expr, delete_one_row, delete_rows, duplicate, key_text, matching_up_to, set_detail, update_one_row, update_rows};
+use super::privileges;
 use super::routine;
 use super::run::{group_key, group_key_with};
 use super::expr::{Binder, Bound, Session, eval};
@@ -375,6 +376,8 @@ impl Effects {
         }
         let mut defaults = Vec::new();
         if action == Action::SetDefault {
+            // kaskada to praca silnika, a nie zapis bieżącej roli
+            let _guard = privileges::trusted();
             let sequences = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
             let b = Binder::plain(&[], env.now, Some(&sequences));
             for &col in &f.columns {

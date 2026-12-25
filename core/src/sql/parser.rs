@@ -67,7 +67,6 @@ const FUTURE_TYPES: &[&str] = &[
 ];
 
 /// Dlaczego klauzula nic nie robi – druga część ostrzeżenia ([`Parser::ignore`]).
-const NO_ROLES: &str = "Jadeite does not check owners and privileges yet";
 const ONE_FILE: &str = "the whole database is one file";
 const OWN_STORAGE: &str = "Jadeite chooses how data is stored itself";
 const OWN_ESTIMATES: &str = "the planner reads estimates straight from the data";
@@ -81,10 +80,6 @@ const TABLE_PARAMETERS: &[&str] = &[
     "user_catalog_table", "vacuum_index_cleanup", "vacuum_max_eager_freeze_failure_rate", "vacuum_truncate",
 ];
 const INDEX_PARAMETERS: &[&str] = &["autosummarize", "buffering", "deduplicate_items", "fastupdate", "fillfactor", "gin_pending_list_limit", "pages_per_range"];
-
-fn no_effect(on: CommentOn) -> Statement {
-    Statement::NoEffect { on: Some(on), if_exists: false }
-}
 
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
 const FUTURE_STATEMENTS: &[&str] = &[
@@ -124,17 +119,20 @@ pub struct PlanKey {
     pub zone: Option<Arc<SessionZone>>,
     /// Ścieżka wyszukiwania schematów (`search_path`).
     pub search_path: Arc<[String]>,
+    /// Bieżąca rola: uprawnienia są sprawdzane przy budowie planu.
+    pub role: u32,
     /// `None` = NULL.
     pub types: Vec<Option<DataType>>,
 }
 
 impl PlanKey {
     pub fn new(schema_version: u64, zone: &Option<Arc<SessionZone>>, search_path: &Arc<[String]>, params: &[Value]) -> PlanKey {
-        PlanKey { schema_version, zone: zone.clone(), search_path: search_path.clone(), types: params.iter().map(Value::data_type).collect() }
+        PlanKey { schema_version, zone: zone.clone(), search_path: search_path.clone(), role: super::roles::acting().current, types: params.iter().map(Value::data_type).collect() }
     }
 
     pub fn fits(&self, schema_version: u64, zone: &Option<Arc<SessionZone>>, search_path: &[String], params: &[Value]) -> bool {
         self.schema_version == schema_version
+            && self.role == super::roles::acting().current
             && self.zone == *zone
             && (std::ptr::eq(&*self.search_path, search_path) || *self.search_path == *search_path)
             && self.types.iter().copied().eq(params.iter().map(Value::data_type))
@@ -739,6 +737,41 @@ pub fn parse_expr(sql: &str) -> Result<Expr> {
         return Err(p.unexpected());
     }
     Ok(e)
+}
+
+/// Cały tekst jako jedna rzecz: nazwa, typ albo funkcja z argumentami (dla `has_*_privilege`). Błąd nie ma miejsca w zapytaniu.
+fn parse_whole<T>(text: &str, part: impl FnOnce(&mut Parser) -> Result<T>) -> Result<T> {
+    let whole = || {
+        let mut p = Parser::new(text)?;
+        let out = part(&mut p)?;
+        if p.peek() == &Tok::Eof { Ok(out) } else { Err(p.unexpected()) }
+    };
+    whole().map_err(|mut e| {
+        if let Error::Sql(s) = &mut e {
+            s.position = None;
+        }
+        e
+    })
+}
+
+pub fn parse_name(text: &str) -> Result<ObjectName> {
+    parse_whole(text, |p| p.object_name()).map_err(|e| if e.sqlstate() == "42601" { sql_err("42602", "invalid name syntax") } else { e })
+}
+
+pub fn parse_type(text: &str) -> Result<TypeName> {
+    parse_whole(text, |p| p.type_name())
+}
+
+/// `nazwa(typ, ...)`.
+pub fn parse_signature(text: &str) -> Result<FunctionRef> {
+    if !text.contains('(') {
+        return Err(sql_err("22P02", "expected a left parenthesis"));
+    }
+    parse_whole(text, |p| {
+        let name = p.object_name()?;
+        let args = p.drop_args()?.into_iter().filter(|a| a.mode.is_input()).map(|a| a.ty).collect();
+        Ok(FunctionRef { name, args: Some(args) })
+    })
 }
 
 /// Nazwa w postaci, w jakiej można ją wpisać do tekstu SQL (w cudzysłowie, gdy trzeba).
@@ -1847,20 +1880,12 @@ impl<'a> Parser<'a> {
         self.i += 2;
         let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
         // bez nazwy schemat nazywa się jak jego właściciel
-        let mut name = if self.is_kw("authorization") { None } else { Some(self.name()?) };
-        if self.eat_kw("authorization") {
-            let role = self.role()?;
-            self.ignore("AUTHORIZATION", NO_ROLES);
-            if name.is_none() && ["current_user", "current_role", "session_user"].contains(&role.text.as_str()) {
-                return Err(self.unsupported("CREATE SCHEMA without a name"));
-            }
-            name.get_or_insert(role);
-        }
-        let name = name.expect("a name or AUTHORIZATION");
+        let name = if self.is_kw("authorization") { None } else { Some(self.name()?) };
+        let owner = if self.eat_kw("authorization") { Some(self.role_spec()?) } else { None };
         if self.peek() != &Tok::Eof && !self.is_op(";") {
             return Err(self.unsupported("CREATE SCHEMA with embedded statements"));
         }
-        Ok(Statement::CreateSchema { name, if_not_exists })
+        Ok(Statement::CreateSchema { name, if_not_exists, owner })
     }
 
     fn drop_schema(&mut self) -> Result<Statement> {
@@ -1878,29 +1903,15 @@ impl<'a> Parser<'a> {
             let new_name = self.name()?;
             return Ok(Statement::AlterSchemaRename { name, new_name });
         }
-        if self.owner_to()? {
-            return Ok(no_effect(CommentOn::Schema(name)));
+        if let Some(to) = self.owner_to()? {
+            return Ok(Statement::Owner { on: CommentOn::Schema(name), if_exists: false, to });
         }
         Err(self.unsupported("this form of ALTER SCHEMA"))
     }
 
-    /// `OWNER TO rola`: nie ma ról, więc właściciela nie ma gdzie zapisać.
-    fn owner_to(&mut self) -> Result<bool> {
-        if !self.eat_kws(&["owner", "to"]) {
-            return Ok(false);
-        }
-        self.role()?;
-        self.ignore("OWNER TO", NO_ROLES);
-        Ok(true)
-    }
-
-    /// Nazwa roli; `CURRENT_USER` i podobne są słowami zastrzeżonymi.
-    fn role(&mut self) -> Result<Name> {
-        let pos = self.pos();
-        match ["current_user", "current_role", "session_user"].into_iter().find(|k| self.eat_kw(k)) {
-            Some(k) => Ok(Name { text: k.into(), pos }),
-            None => self.name(),
-        }
+    /// `OWNER TO rola`
+    fn owner_to(&mut self) -> Result<Option<RoleSpec>> {
+        if self.eat_kws(&["owner", "to"]) { self.role_spec().map(Some) } else { Ok(None) }
     }
 
     /// `(nazwa [= wartość], ...)` przy tabeli, indeksie albo kolumnie: podpowiedzi dla sposobu zapisu w PostgreSQL. `known` = nazwy, które
@@ -2006,7 +2017,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("from")?;
         let table = self.object_name()?;
         self.ignore("CREATE STATISTICS", OWN_ESTIMATES);
-        Ok(no_effect(CommentOn::Table(table)))
+        Ok(Statement::NoEffect { on: Some(CommentOn::Table(table)), if_exists: false })
     }
 
     /// `COMMENT ON obiekt IS 'tekst' | NULL`.
@@ -2190,8 +2201,8 @@ impl<'a> Parser<'a> {
         } else if self.eat_kws(&["set", "schema"]) {
             let schema = self.name()?;
             Ok(Statement::SetSchema { kind: SchemaObjKind::Type, name, args: None, if_exists: false, schema })
-        } else if self.owner_to()? {
-            Ok(no_effect(CommentOn::Type(name)))
+        } else if let Some(to) = self.owner_to()? {
+            Ok(Statement::Owner { on: CommentOn::Type(name), if_exists: false, to })
         } else {
             Err(self.unsupported("this form of ALTER TYPE"))
         }
@@ -2316,8 +2327,8 @@ impl<'a> Parser<'a> {
             };
             let not_valid = self.eat_kws(&["not", "valid"]);
             AlterDomainAction::AddConstraint { constraint: DomainConstraint { name: cname, kind }, not_valid }
-        } else if self.owner_to()? {
-            return Ok(no_effect(CommentOn::Domain(name)));
+        } else if let Some(to) = self.owner_to()? {
+            return Ok(Statement::Owner { on: CommentOn::Domain(name), if_exists: false, to });
         } else {
             return Err(self.unsupported("this form of ALTER DOMAIN"));
         };
@@ -2340,8 +2351,8 @@ impl<'a> Parser<'a> {
             let schema = self.name()?;
             return Ok(Statement::SetSchema { kind: SchemaObjKind::Collation, name, args: None, if_exists, schema });
         }
-        if self.owner_to()? {
-            return Ok(Statement::NoEffect { on: Some(CommentOn::Collation(name)), if_exists });
+        if let Some(to) = self.owner_to()? {
+            return Ok(Statement::Owner { on: CommentOn::Collation(name), if_exists, to });
         }
         Err(self.unsupported("this form of ALTER COLLATION"))
     }
@@ -2380,8 +2391,8 @@ impl<'a> Parser<'a> {
         if !if_exists && self.eat_kws(&["rename", "to"]) {
             return Ok(Statement::RenameRoutine { target, kind, to: self.name()? });
         }
-        if self.owner_to()? {
-            return Ok(Statement::NoEffect { on: Some(CommentOn::Routine(target, kind)), if_exists });
+        if let Some(to) = self.owner_to()? {
+            return Ok(Statement::Owner { on: CommentOn::Routine(target, kind), if_exists, to });
         }
         Err(self.unsupported("this form of ALTER FUNCTION/PROCEDURE"))
     }
@@ -4063,7 +4074,9 @@ impl<'a> Parser<'a> {
                         }
                     });
                 }
-                "security_barrier" | "security_invoker" => self.ignore(&name.text, NO_ROLES),
+                "security_barrier" => self.ignore(&name.text, "conditions of a view are always checked by the same query"),
+                "security_invoker" if matches!(value.as_deref(), Some("false" | "off" | "0")) => {}
+                "security_invoker" => return Err(self.unsupported("security_invoker")),
                 other => return Err(sql_err("22023", format!("unrecognized parameter \"{other}\""))),
             }
             if !self.eat_op(",") {
@@ -4082,9 +4095,9 @@ impl<'a> Parser<'a> {
         if self.eat_kws(&["set", "schema"]) {
             return Ok(Statement::AlterView { name, if_exists, action: Alter::SetSchema(self.name()?), materialized });
         }
-        if self.owner_to()? {
+        if let Some(to) = self.owner_to()? {
             let on = if materialized { CommentOn::MatView(name) } else { CommentOn::View(name) };
-            return Ok(Statement::NoEffect { on: Some(on), if_exists });
+            return Ok(Statement::Owner { on, if_exists, to });
         }
         if !self.eat_kw("rename") {
             let what = if materialized { "this form of ALTER MATERIALIZED VIEW" } else { "this form of ALTER VIEW" };
@@ -4210,7 +4223,10 @@ impl<'a> Parser<'a> {
     /// Zmiany tabeli, które nie dotyczą danych ani wyników.
     fn quiet_action(&mut self) -> Result<Option<Alter>> {
         let mut index = None;
-        if self.owner_to()? || self.storage_action(TABLE_PARAMETERS)? || self.eat_kws(&["set", "logged"]) {
+        if let Some(to) = self.owner_to()? {
+            return Ok(Some(Alter::Owner(to)));
+        }
+        if self.storage_action(TABLE_PARAMETERS)? || self.eat_kws(&["set", "logged"]) {
         } else if self.eat_kws(&["set", "unlogged"]) {
             self.ignore("SET UNLOGGED", ALWAYS_LOGGED);
         } else if self.eat_kws(&["set", "without", "cluster"]) || self.eat_kws(&["set", "without", "oids"]) {
@@ -4423,7 +4439,10 @@ impl<'a> Parser<'a> {
             let schema = self.name()?;
             return Ok(Statement::SetSchema { kind: SchemaObjKind::Sequence, name, args: None, if_exists, schema });
         }
-        if self.owner_to()? || self.eat_kws(&["set", "logged"]) || self.eat_kws(&["set", "unlogged"]) {
+        if let Some(to) = self.owner_to()? {
+            return Ok(Statement::Owner { on: CommentOn::Sequence(name), if_exists, to });
+        }
+        if self.eat_kws(&["set", "logged"]) || self.eat_kws(&["set", "unlogged"]) {
             return Ok(Statement::NoEffect { on: Some(CommentOn::Sequence(name)), if_exists });
         }
         let (mut increment, mut restart, mut owned_by) = (None, None, None);

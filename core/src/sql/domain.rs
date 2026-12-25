@@ -16,6 +16,7 @@ use super::collation::{Collation, Derivation};
 use super::composite::Composite;
 use super::expr::{self, Binder, Bound, Lookup, ScopeTable, TableRow, Subqueries, eval};
 use super::parser;
+use super::privileges;
 use super::types::{DataType, Value};
 use super::zone;
 use crate::error::{Result, sql_err};
@@ -307,6 +308,7 @@ pub(crate) fn bind_check_expr(
     literals: zone::Literals,
 ) -> Result<Bound> {
     let e = parser::parse_expr(sql)?;
+    let _guard = privileges::stored();
     let _zone = zone::literals(literals);
     let value_ty = storage_type_in(current().as_deref(), def.root_type);
     let mut col = Column::plain("value".into(), value_ty);

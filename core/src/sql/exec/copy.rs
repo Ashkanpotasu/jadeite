@@ -519,7 +519,8 @@ pub(super) fn copy_from(w: &mut WriteView, env: Env, c: &Copy) -> Result<u64> {
     if result.is_err() {
         PIECE.set(Piece { failed: line, ..PIECE.get() });
     }
-    result
+    let CopyWhat::Table { name, .. } = &c.what else { return result };
+    result.map_err(|e| conceal(w, env, name, e))
 }
 
 /// `reading`: numer linii danych, przy której trwa praca (0 = poza danymi).
@@ -540,6 +541,8 @@ fn load(w: &mut WriteView, env: Env, c: &Copy, reading: &mut u64) -> Result<u64>
     let null = forced(o.force_null.as_ref(), "FORCE_NULL", &names, Some(&t))?;
     let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let b = env.binder(&session);
+    let target = Target::new(Relation::Table(t.clone()), &b, view::Op::Insert)?;
+    target.may_insert(&targets)?;
     let has_default = |c: usize| {
         let col = &t.columns[c];
         col.sequence.is_some() || col.default.is_some() || matches!(col.ty, DataType::Domain(_))
@@ -557,7 +560,7 @@ fn load(w: &mut WriteView, env: Env, c: &Copy, reading: &mut u64) -> Result<u64>
         });
     }
     let omitted: Vec<(usize, Bound)> = (0..t.columns.len()).filter(|c| !targets.contains(c)).map(|c| Ok((c, default_expr(&b, &t, c)?))).collect::<Result<_>>()?;
-    let tables = scope(&t.name, &t);
+    let tables = scope(&t.name, target.shape());
     let filter = c.filter.as_ref().map(|f| Binder { tables: &tables, ..env.binder(&session) }.boolean(f, "WHERE")).transpose()?;
     if let Some(f) = &filter {
         let mut read = Vec::new();

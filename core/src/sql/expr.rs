@@ -20,6 +20,7 @@ use super::builtin;
 use super::stats::Regression;
 use super::plan::{self, Context, SelectPlan, SortKey};
 use super::orderedset::{self, OrderedSet};
+use super::privileges::{self, ask::{Ask, Directory}};
 use super::record::{self, RecordOp, eval_record};
 use super::sqljson::{self, SqlJson};
 use super::rowcmp;
@@ -1112,6 +1113,18 @@ pub trait Lookup {
     fn roles(&self) -> Result<Arc<Roles>> {
         Ok(Arc::default())
     }
+    /// Role i uprawnienia do sprawdzania; `None` = tu nie ma czego sprawdzać.
+    fn access(&self) -> Result<Option<privileges::Known>> {
+        Ok(None)
+    }
+    /// Spis obiektów dla `has_*_privilege`.
+    fn directory(&self, _ask: Ask) -> Result<Arc<Directory>> {
+        Err(sql_err("0A000", "cannot ask about privileges in a stored expression"))
+    }
+    /// Właściciel widoku: jego uprawnieniami czyta się tabele z zapytania widoku.
+    fn view_owner(&self, _view: &View) -> Result<u32> {
+        Ok(super::roles::ADMIN)
+    }
     fn table(&self, name: &ObjectName) -> Result<Arc<Table>>;
     /// Tabela z `information_schema` i jej wiersze.
     fn system(&self, name: &Name) -> Result<(Table, Vec<Vec<Value>>)>;
@@ -1174,6 +1187,21 @@ impl Lookup for Session<'_> {
 
     fn roles(&self) -> Result<Arc<Roles>> {
         self.objects.roles(&mut **self.pager.borrow_mut(), self.private)
+    }
+
+    fn access(&self) -> Result<Option<privileges::Known>> {
+        let mut p = self.pager.borrow_mut();
+        Ok(Some((self.objects.roles(&mut **p, self.private)?, self.objects.access(&mut **p, self.private)?)))
+    }
+
+    fn directory(&self, ask: Ask) -> Result<Arc<Directory>> {
+        let mut p = self.pager.borrow_mut();
+        let known = (self.objects.roles(&mut **p, self.private)?, self.objects.access(&mut **p, self.private)?);
+        Directory::load(&mut **p, ask, known, self.search_path).map(Arc::new)
+    }
+
+    fn view_owner(&self, view: &View) -> Result<u32> {
+        self.objects.owner(&mut **self.pager.borrow_mut(), self.private, || privileges::Object::view(view))
     }
 
     fn swap_path(&self, schema: Option<&str>) -> Option<Vec<String>> {
@@ -1369,6 +1397,7 @@ impl ScopeTable<'_> {
     /// bo w wierszu kolumna wirtualna jest zawsze NULL-em.
     #[inline]
     pub fn value(&self, i: usize) -> Result<Bound> {
+        self.table.may_read(i)?;
         if self.table.columns[i].is_virtual && !self.table.computes { self.computed(i) } else { Ok(Bound::Column(self.offset + i)) }
     }
 
@@ -1464,7 +1493,10 @@ impl<'a> Binder<'a> {
     }
 
     fn sequence(&self, schema: Option<&str>, name: &str, func: &str) -> Result<SequenceRef> {
-        self.session.ok_or_else(|| sql_err("0A000", format!("cannot use {func}() here")))?.sequence(schema, name)
+        let session = self.session.ok_or_else(|| sql_err("0A000", format!("cannot use {func}() here")))?;
+        let s = session.sequence(schema, name)?;
+        privileges::check_sequence(session, &s.0, if func == "setval" { privileges::UPDATE } else { privileges::USAGE | privileges::UPDATE })?;
+        Ok(s)
     }
 
     pub fn collation(&self, name: &ObjectName) -> Result<NamedCollation> {
@@ -1758,13 +1790,13 @@ impl<'a> Binder<'a> {
             ("current_user" | "current_role" | "user", 0) => self.role_call(RoleFn::CurrentUser, Vec::new()),
             ("session_user", 0) => self.role_call(RoleFn::SessionUser, Vec::new()),
             ("system_user", 0) => self.role_call(RoleFn::SystemUser, Vec::new()),
-            ("pg_has_role", 2 | 3) => {
+            (n, count) if n == "pg_has_role" && matches!(count, 2 | 3) || Ask::named(n).is_some_and(|a| count.wrapping_sub(a.arguments()) <= 1) => {
                 let args = decay_args(bound);
-                if !routine::fits(&[DataType::Text; 3][..args.len()], &args) {
+                if !routine::fits(&[DataType::Text; 4][..args.len()], &args) {
                     return Err(missing());
                 }
                 let args = args.into_iter().map(|a| Ok(coerce(a, DataType::Text)?.0)).collect::<Result<_>>()?;
-                self.role_call(RoleFn::HasRole, args)
+                self.role_call(Ask::named(n).map_or(RoleFn::HasRole, RoleFn::HasPrivilege), args)
             }
             ("current_schemas", 1) => {
                 let (e, _, _) = coerce(bound.remove(0), DataType::Boolean)?;
@@ -1786,6 +1818,7 @@ impl<'a> Binder<'a> {
             ("gen_random_uuid" | "uuidv4" | "uuidv7", 0) => Ok(typed(Bound::RandomUuid(name == "uuidv7"), Ty::Is(DataType::Uuid))),
             ("pg_create_restore_point", 1) => {
                 let lookup = self.session.ok_or_else(|| sql_err("0A000", "cannot use pg_create_restore_point() here"))?;
+                privileges::check_superuser(lookup, name)?;
                 let (sink, n) = lookup.restore_points()?;
                 let (name, _, _) = coerce(bound.remove(0), DataType::Text)?;
                 let position = format!("{:X}/{:X}", n >> 32, n & 0xFFFF_FFFF);
@@ -1866,7 +1899,9 @@ impl<'a> Binder<'a> {
                     None => None,
                     Some((Bound::Const(Value::Text(s)), _, _)) => {
                         let (schema, seq) = parse_regclass(s)?;
-                        Some(session.known_sequence(schema.as_deref(), &seq)?)
+                        let s = session.known_sequence(schema.as_deref(), &seq)?;
+                        privileges::check_sequence(session, &s.0, privileges::USAGE | privileges::SELECT)?;
+                        Some(s)
                     }
                     Some(_) => return Err(sql_err("0A000", "currval() supports only a constant sequence name")),
                 };
@@ -1924,8 +1959,13 @@ impl<'a> Binder<'a> {
     #[inline(never)]
     fn role_call(&self, f: RoleFn, args: Vec<Bound>) -> Result<Typed> {
         let roles = self.session.map_or_else(|| Ok(Arc::default()), |s| s.roles())?;
-        let t = if f == RoleFn::HasRole { DataType::Boolean } else { DataType::Text };
-        Ok(typed(Bound::Role(Box::new(RoleCall { f, args, roles })), Ty::Is(t)))
+        let directory = match (f, self.session) {
+            (RoleFn::HasPrivilege(ask), Some(s)) => Some(s.directory(ask)?),
+            (RoleFn::HasPrivilege(_), None) => return Err(sql_err("0A000", "cannot ask about privileges here")),
+            _ => None,
+        };
+        let t = if matches!(f, RoleFn::HasRole | RoleFn::HasPrivilege(_)) { DataType::Boolean } else { DataType::Text };
+        Ok(typed(Bound::Role(Box::new(RoleCall { f, args, roles, directory })), Ty::Is(t)))
     }
 
     /// `Err(None)` = nie ma takiego wariantu.
@@ -1985,6 +2025,7 @@ impl<'a> Binder<'a> {
         if chosen.func.is_trigger() {
             return Err(sql_err("0A000", "trigger functions can only be called as triggers"));
         }
+        privileges::check_execute(session, &chosen.func)?;
         Ok(chosen)
     }
 

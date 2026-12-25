@@ -12,6 +12,7 @@ use crate::sync::{Arc, Mutex, OnceLock};
 use super::ast::{Name, ObjectName, OnCommit, Statement};
 use super::catalog::{self, Table};
 use super::exec::{Env, set_detail};
+use super::privileges::{self, Object};
 use super::settings::Settings;
 use super::{ddl, parser::Parsed};
 use crate::btree::BTree;
@@ -241,6 +242,9 @@ pub(super) fn relation_schema(w: &mut WriteView, env: Env, name: &ObjectName, te
         let Some(temp) = env.settings.temp() else {
             return Err(sql_err_at("0A000", "temporary objects require a session", name.pos()).with_hint("Execute the statement through Db::session()."));
         };
+        if !env.shared.objects.allows(&mut *w, env.private, Object::database, privileges::TEMP)? {
+            return Err(sql_err("42501", format!("permission denied to create temporary tables in database \"{}\"", super::system::CATALOG)));
+        }
         if !catalog::schema_exists(&mut *w, &temp.schema)? {
             catalog::create_schema(w, &temp.schema)?;
         }
@@ -310,6 +314,7 @@ pub(super) fn finish(w: &mut WriteView, env: Env) -> Result<()> {
         let gone: Vec<ObjectName> = tables.iter().filter(|t| t.on_commit == OnCommit::Drop).map(|t| qualified(s, &t.name)).collect();
         if !gone.is_empty() {
             ddl::drop_tables(w, env, &gone, true, true)?;
+            privileges::tidy(w)?;
         }
     }
     if w.schema_changed() || !temp.committed.load(Relaxed) {
@@ -334,6 +339,7 @@ pub(super) fn bury(w: &mut WriteView, env: Env, names: &[String]) -> Result<()> 
         if catalog::schema_exists(&mut *w, s)? {
             ddl::drop_schema_contents(w, env, s, 0)?;
             catalog::drop_schema_entry(w, s)?;
+            privileges::tidy(w)?;
         }
     }
     Ok(())

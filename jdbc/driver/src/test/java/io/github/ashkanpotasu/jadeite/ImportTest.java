@@ -84,9 +84,9 @@ class ImportTest {
             assertEquals(1, r.skippedCount());
             ImportResult.Skipped s = r.skipped().get(0);
             assertEquals(new ImportResult.Skipped(11, "GRANT SELECT ON TABLE public.osoba TO czytelnik", "00000",
-                    "Jadeite does not check privileges yet"), s);
+                    "role \"czytelnik\" does not exist in this database"), s);
             assertFalse(s.isError());
-            assertEquals("OWNER TO is ignored: Jadeite does not check owners and privileges yet", c.getWarnings().getMessage());
+            assertEquals("OWNER TO is ignored: role \"postgres\" does not exist", c.getWarnings().getMessage());
             assertNull(c.getWarnings().getNextWarning());
             assertTrue(c.getAutoCommit());
             assertEquals("Żaneta", one(c, "SELECT imie FROM osoba WHERE id = 1")); // search_path wrócił

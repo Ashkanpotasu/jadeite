@@ -238,6 +238,25 @@ pub fn drop(w: &mut WriteView, env: Env, specs: &[RoleSpec], if_exists: bool) ->
         }
     }
     let is_gone = |id: u32| gone.iter().any(|g| g.id == id);
+    for g in &gone {
+        let mut uses = Vec::new();
+        for (key, a) in &env.shared.objects.access(w, env.private)?.0 {
+            let named = |list: &[super::super::privileges::Grant]| list.iter().any(|x| x.grantee == g.id || x.grantor == g.id);
+            let what = catalog::describe_key(&mut *w, key)?;
+            if a.owner == g.id {
+                uses.push(format!("owner of {what}"));
+            } else if a.acl.as_deref().is_some_and(named) {
+                uses.push(format!("privileges for {what}"));
+            }
+            if a.owner != g.id {
+                uses.extend(a.columns.iter().filter(|c| named(c.1)).map(|c| format!("privileges for column {} of {what}", c.0)));
+            }
+        }
+        if !uses.is_empty() {
+            let message = format!("role \"{}\" cannot be dropped because some objects depend on it", g.name);
+            return Err(sql_err("2BP01", message).with_detail(uses.join("\n")));
+        }
+    }
     for g in &all.memberships {
         if is_gone(g.role) || is_gone(g.member) {
             remove_membership(w, g)?;

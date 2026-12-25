@@ -102,6 +102,16 @@ const SETUP: &[&str] = &[
     "CREATE USER anna PASSWORD 'x' VALID UNTIL '2030-01-01' IN ROLE staff",
     "ALTER ROLE anna SET search_path = aux, public",
     "COMMENT ON ROLE anna IS 'the first one'",
+    "GRANT SELECT (id, name), UPDATE (score) ON person TO staff WITH GRANT OPTION",
+    "GRANT ALL ON ALL TABLES IN SCHEMA aux TO anna",
+    "GRANT USAGE, CREATE ON SCHEMA aux TO PUBLIC",
+    "GRANT CREATE ON DATABASE jadeite TO staff",
+    "GRANT USAGE ON SEQUENCE ticket TO anna",
+    "GRANT SELECT ON grown, trip_v, booked TO anna",
+    "REVOKE EXECUTE ON FUNCTION score_of(bigint) FROM PUBLIC",
+    "ALTER TABLE booked OWNER TO staff",
+    "ALTER VIEW trip_v OWNER TO anna",
+    "ALTER TYPE mood OWNER TO staff",
     "COMMENT ON TABLE aux.note IS 'a note'",
     "COMMENT ON COLUMN aux.note.id IS 'number'",
     "COMMENT ON COLUMN person.email IS 'unique address'",
@@ -125,6 +135,11 @@ const QUERIES: &[&str] = &[
     "SELECT * FROM information_schema.applicable_roles",
     "SELECT current_user, pg_has_role('anna', 'staff', 'USAGE')",
     "SELECT id FROM person WHERE born > '2010-01-01'",
+    "SELECT * FROM information_schema.table_privileges",
+    "SELECT * FROM information_schema.column_privileges",
+    "SELECT * FROM information_schema.usage_privileges",
+    "SELECT * FROM information_schema.role_routine_grants",
+    "SELECT has_table_privilege('anna', 'booked', 'DELETE'), has_function_privilege('anna', 'score_of(bigint)', 'EXECUTE'), has_schema_privilege('anna', 'aux', 'CREATE')",
     "SELECT count(*), sum(score), avg(ratio), max(wake) FROM person GROUP BY code",
     "SELECT * FROM address a JOIN person p ON p.id = a.person_id WHERE a.city = 'c3'",
     "SELECT id FROM address WHERE tags @> '{\"k\": 3}'",
@@ -192,6 +207,12 @@ const WRITES: &[&str] = &[
     "DROP TRIGGER person_cap_score ON person",
     "DROP TABLE address",
     "DROP COLLATION ci CASCADE",
+    "GRANT SELECT (score) ON person TO anna",
+    "REVOKE ALL ON person FROM staff CASCADE",
+    "REVOKE ALL ON ALL TABLES IN SCHEMA aux FROM anna",
+    "ALTER SCHEMA aux OWNER TO staff",
+    "ALTER TABLE booked OWNER TO anna",
+    "DROP ROLE anna",
     "CREATE TABLE fresh (x INT PRIMARY KEY)",
     "INSERT INTO aux.note VALUES (99, 'extra')",
     "REINDEX SCHEMA aux",
@@ -340,6 +361,17 @@ fn exercise(path: &std::path::Path, rng: &mut Rng) {
             }
         }
     }
+    // to samo jako zwykła rola: większość to odmowy
+    let anna = db.session();
+    if anna.execute("SET ROLE anna", &[]).is_ok() {
+        for sql in QUERIES {
+            if let Ok(rows) = anna.query(sql, &[]) {
+                rows.take(1000).for_each(drop);
+            }
+        }
+        let _ = anna.execute(WRITES[rng.below(WRITES.len() as u64) as usize], &[]);
+    }
+    drop(anna);
     // kilka zapisów w losowej kolejności, potem odczyty jeszcze raz
     for _ in 0..4 {
         let sql = WRITES[rng.below(WRITES.len() as u64) as usize];

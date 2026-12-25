@@ -1763,3 +1763,13 @@ Pierwszy z pięciu kroków uprawnień. Decyzje właściciela: role leżą w plik
 - Format 29: dwa nowe rodzaje wpisów w katalogu. Hasła jako Argon2id, sprawdzać będzie je dopiero logowanie (25a5).
 - Znalezione przy okazji: wczytywanie skryptów pomijało każde `GRANT`, więc `GRANT rola TO rola` zniknęłoby po cichu; teraz pomijane jest tylko `GRANT ... ON`.
 - Testy: model losowego członkostwa, wspólne plany z dwóch sesji z różnymi rolami, plik `format29_roles.jdt`, psucie stron, przerywanie instrukcji, JDBC. Sonda `roles.sql` ma dyrektywę `-- role: nazwa`, bo każda linia to osobne połączenie.
+
+## 25a2: właściciele i uprawnienia (25 grudnia 2026)
+
+- `GRANT`/`REVOKE` na tabelach, kolumnach, sekwencjach, funkcjach, typach, schematach, bazie i `ALL ... IN SCHEMA`, z `WITH GRANT OPTION`, `GRANTED BY`, `CASCADE` i `PUBLIC`; `OWNER TO` i `CREATE SCHEMA ... AUTHORIZATION`; `has_*_privilege`; dziesięć widoków `information_schema`, a pozostałe pokazują roli tylko jej obiekty.
+- Uprawnienia są sprawdzane przy wiązaniu instrukcji, dla roli, która działa. Widok czyta tabele jako jego właściciel, funkcja działa jako wołający, a praca silnika (klucze obce, przebudowy, zapisane wyrażenia) nie pyta o nic.
+- Zapis w pliku: jeden rodzaj wpisu w katalogu (format 29, niewydany), tylko dla obiektów z innym właścicielem albo zmienionymi uprawnieniami, więc stare pliki i bazy bez ról nic nie tracą.
+- `OWNER TO postgres` w bazie bez ról zostaje ostrzeżeniem, żeby migracje i zrzuty dalej się wczytywały; skrypty wykonują `GRANT` dla znanych ról, resztę pomijają z informacją.
+- Pliki po stronie bazy (`COPY`, `BACKUP TO`, `RUNSCRIPT`) i punkty przywracania tylko dla administratorów. `DatabaseMetaData.getTablePrivileges` i `getColumnPrivileges` oddają nadania (wcześniej pusto).
+- Znalezione testem losowym: sprzątanie wpisów po `DROP` czytało opis tabeli bez typów użytkownika, więc tabela z kolumną `ENUM` i uprawnieniami wyglądała na uszkodzoną.
+- Testy: losowe nadania wobec modelu (ponad milion instrukcji), losowe zmiany schematu jako zwykły właściciel, wspólne plany z kilku ról, plik `format29_privileges.jdt`, psucie stron, JDBC w procesie i przez TCP; jednorazowo cały zestaw testów z wyłączonym skrótem dla administratora.

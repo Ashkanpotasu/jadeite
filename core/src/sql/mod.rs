@@ -54,6 +54,7 @@ mod orderedset;
 mod parser;
 mod plan;
 mod plpgsql;
+mod privileges;
 mod range;
 mod rangefn;
 mod record;
@@ -500,6 +501,30 @@ impl Shared {
         RoleSource { objects: &self.objects, pager }
     }
 
+    /// Instrukcje, które sięgają do plików i nie przechodzą przez executor (`BACKUP TO`, `RUNSCRIPT`): tylko administrator.
+    pub(crate) fn check_file(&self, p: &mut dyn PageRead, private: bool, settings: &Settings, what: &str) -> Result<()> {
+        let _acting = roles::enter(settings.identity());
+        privileges::ddl::check_file(&*self.objects.roles(p, private)?, what)
+    }
+
+    /// Pierwsza rola z `OWNER TO`, `GRANT ... ON` albo `SET SESSION AUTHORIZATION`, której nie ma w tej bazie (dla skryptów). `OWNER TO` w bazie
+    /// bez ról i tak jest tylko ostrzeżeniem.
+    pub(crate) fn missing_role(&self, p: &mut dyn PageRead, private: bool, sql: &str) -> Result<Option<String>> {
+        use ast::{Alter, RoleSpec, Statement};
+        let prepared = self.parse(sql)?;
+        let roles = self.objects.roles(p, private)?;
+        let unused = roles.list.len() == 1;
+        let name = |r: &RoleSpec| if let RoleSpec::Name(n) = r { Some(n.text.clone()) } else { None };
+        let names: Vec<String> = match &prepared.stmt {
+            Statement::Privileges(g) => g.roles.iter().flatten().chain(&g.by).filter_map(name).collect(),
+            Statement::Owner { to, .. } if !unused => name(to).into_iter().collect(),
+            Statement::AlterTable { actions, .. } if !unused => actions.iter().filter_map(|a| if let Alter::Owner(r) = a { name(r) } else { None }).collect(),
+            Statement::SetRole { role: Some(r), .. } => vec![r.text.clone()],
+            _ => Vec::new(),
+        };
+        Ok(names.into_iter().find(|n| roles.by_name(n).is_none()))
+    }
+
     /// Czy `SELECT` (także przez widoki lub inne funkcje) może wywołać funkcję, która zmienia dane lub sekwencje?
     pub fn calls_writer(&self, p: &mut dyn PageRead, private: bool, prepared: &Prepared) -> Result<bool> {
         self.stmt_calls_writer(p, private, &prepared.0.stmt)
@@ -591,6 +616,11 @@ impl Shared {
             return Err(sql_err("25006", msg));
         }
         temp::check_foreign(&mut source, &p.0, settings).map_err(|e| e.with_char_position(sql))?;
+        if let ast::Statement::Copy(c) = p.executed()
+            && c.file.is_some()
+        {
+            self.check_file(&mut source, false, settings, privileges::ddl::copy_file(c))?;
+        }
         let rows = match p.executed() {
             ast::Statement::Select(s) if s.with.iter().any(|c| c.dml.is_some()) => {
                 Err(sql_err("25006", "cannot change data in a read-only transaction"))
@@ -812,7 +842,9 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
     BTree::new(&mut pager, Root::Catalog).check(&mut c)?;
     let schemas = catalog::load_schemas(&mut pager)?;
     let schema_set: std::collections::HashSet<&str> = schemas.iter().map(String::as_str).collect();
-    roles::load(&mut pager)?.check()?;
+    let all_roles = roles::load(&mut pager)?;
+    all_roles.check()?;
+    privileges::load(&mut pager)?.check(&mut pager, &all_roles)?;
     let types = catalog::load_all_types(&mut pager)?;
     let catalog::Types { enums, domains, composites } = &types;
     let enum_map = (!enums.is_empty()).then(|| Arc::new(enums.iter().cloned().map(|d| (d.id, Arc::new(d))).collect::<enum_type::EnumMap>()));

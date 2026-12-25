@@ -42,14 +42,16 @@ fn clauses_without_effect_warn_and_check_names() {
     ] {
         ok(&s, sql);
     }
-    let owner = ["OWNER TO is ignored: Jadeite does not check owners and privileges yet"];
+    let owner = ["OWNER TO is ignored: role \"jan\" does not exist"];
     for what in [
         "SCHEMA app", "TYPE mood", "DOMAIN pos", "TABLE t", "TABLE ONLY public.t", "TABLE v", "TABLE m", "TABLE q", "VIEW v", "MATERIALIZED VIEW m",
-        "SEQUENCE q", "FUNCTION f(integer)", "FUNCTION f", "PROCEDURE p()", "ROUTINE f(int)", "COLLATION ci", "TABLE IF EXISTS nope", "SEQUENCE IF EXISTS nope",
+        "SEQUENCE q", "FUNCTION f(integer)", "FUNCTION f", "PROCEDURE p()", "ROUTINE f(int)", "COLLATION ci",
     ] {
         assert_eq!(warnings(&s, &format!("ALTER {what} OWNER TO jan")), owner, "{what}");
     }
-    assert_eq!(warnings(&s, "ALTER TABLE t OWNER TO CURRENT_USER"), owner);
+    for sql in ["ALTER TABLE t OWNER TO CURRENT_USER", "ALTER TABLE IF EXISTS nope OWNER TO jan", "ALTER SEQUENCE IF EXISTS nope OWNER TO jan"] {
+        assert!(warnings(&s, sql).is_empty(), "{sql}");
+    }
     for (what, want) in [
         ("SCHEMA nope", "3F000"), ("TYPE nope", "42704"), ("DOMAIN mood", "42809"), ("TABLE nope", "42P01"), ("VIEW t", "42809"), ("VIEW m", "42809"),
         ("MATERIALIZED VIEW t", "42809"), ("SEQUENCE t", "42809"), ("FUNCTION f(text)", "42883"), ("PROCEDURE f(int)", "42809"), ("COLLATION nope", "42704"),
@@ -104,8 +106,8 @@ fn clauses_without_effect_warn_and_check_names() {
         ("CREATE INDEX ON t (id text_pattern_ops)", "42804"),
         ("CREATE INDEX ON t (id nope_ops)", "42704"),
         // zabezpieczeń nie wolno pominąć po cichu
-        ("GRANT SELECT ON t TO jan", "0A000"),
-        ("REVOKE ALL ON SCHEMA public FROM PUBLIC", "0A000"),
+        ("GRANT SELECT ON t TO jan", "42704"),
+        ("REVOKE ALL ON SCHEMA nope FROM PUBLIC", "3F000"),
         ("CREATE POLICY p ON t USING (true)", "0A000"),
         ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "0A000"),
     ] {

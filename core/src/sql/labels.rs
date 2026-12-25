@@ -17,6 +17,7 @@ use super::exec::Env;
 use super::expr::{Binder, Lookup, ScopeTable, TableRow, Session};
 use super::lexer::{Tok, tokenize};
 use super::parser::{parse_expr, quote_ident};
+use super::privileges;
 use super::record::Record;
 use super::routine::Param;
 use super::types::{Value, parse_text};
@@ -252,6 +253,7 @@ pub fn verify(w: &mut WriteView, env: Env) -> Result<()> {
 fn apply(w: &mut WriteView, env: Env, r: &Rename) -> Result<()> {
     let env = Env { private: true, ctes: None, params: &[], ..env };
     let mut tables = Vec::new();
+    let _guard = privileges::trusted();
     for t in catalog::load_all_unbound(&mut *w)? {
         tables.extend(r.table(w, env, &t).map_err(|e| r.at(e, "table", &t.schema, &t.name))?);
     }

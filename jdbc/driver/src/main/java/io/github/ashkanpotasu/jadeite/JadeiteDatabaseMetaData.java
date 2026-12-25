@@ -586,19 +586,30 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
                 .like("fc.\"COLUMN_NAME\"", columnNamePattern).run("2, 3, 17, 15");
     }
 
-    // ---- puste: obiektów tego rodzaju nie ma ----
-
     @Override
     public ResultSet getColumnPrivileges(String catalog, String schema, String table, String columnNamePattern)
             throws SQLException {
-        return empty("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "COLUMN_NAME", "GRANTOR", "GRANTEE", "PRIVILEGE",
-                "IS_GRANTABLE");
+        return privileges("column_privileges", "column_name AS \"COLUMN_NAME\", ", catalog).eq("table_schema", schema).eq("table_name", table)
+                .like("column_name", columnNamePattern).run("4, 7, 6, 5");
     }
 
     @Override
     public ResultSet getTablePrivileges(String catalog, String schemaPattern, String tableNamePattern) throws SQLException {
-        return empty("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "GRANTOR", "GRANTEE", "PRIVILEGE", "IS_GRANTABLE");
+        return privileges("table_privileges", "", catalog).like("table_schema", schemaPattern).like("table_name", tableNamePattern)
+                .run("2, 3, 6, 5, 4");
     }
+
+    private Query privileges(String from, String column, String catalog) {
+        Query q = new Query("SELECT NULL::text AS \"TABLE_CAT\", table_schema AS \"TABLE_SCHEM\", table_name AS \"TABLE_NAME\", " + column
+                + "grantor AS \"GRANTOR\", grantee AS \"GRANTEE\", privilege_type AS \"PRIVILEGE\", is_grantable AS \"IS_GRANTABLE\""
+                + " FROM information_schema." + from + " WHERE true");
+        if (!catalogMatches(catalog)) {
+            q.and("false");
+        }
+        return q;
+    }
+
+    // ---- puste: obiektów tego rodzaju nie ma ----
 
     @Override
     public ResultSet getVersionColumns(String catalog, String schema, String table) throws SQLException {

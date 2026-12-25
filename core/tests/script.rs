@@ -337,13 +337,13 @@ fn large_tables_load_in_pieces() {
     assert_eq!(all(&db.session(), "SELECT n FROM log"), n.to_string());
 }
 
-/// Członkostwo w rolach jest wykonywane, a pomijane są tylko uprawnienia do obiektów.
+/// Role i uprawnienia są wykonywane, a pomijane tylko te, które mówią o nieznanej roli.
 #[test]
 fn roles_are_not_skipped() {
     let db = Db::memory().unwrap();
-    let r = load(&db, "CREATE ROLE a;\nCREATE ROLE b;\nGRANT a TO b;\nCREATE TABLE t (id int);\nGRANT SELECT ON t TO b;\nREVOKE ALL ON t FROM a;").unwrap();
-    assert_eq!((r.statements, r.skipped_count), (4, 2));
-    assert_eq!(all(&db.session(), "SELECT pg_has_role('b', 'a', 'MEMBER')"), "true");
+    let r = load(&db, "CREATE ROLE a;\nCREATE ROLE b;\nGRANT a TO b;\nCREATE TABLE t (id int);\nGRANT SELECT ON t TO b;\nREVOKE ALL ON t FROM a;\nGRANT SELECT ON t TO nobody;").unwrap();
+    assert_eq!((r.statements, r.skipped_count), (6, 1));
+    assert_eq!(all(&db.session(), "SELECT pg_has_role('b', 'a', 'MEMBER'), has_table_privilege('b', 't', 'SELECT')"), "true|true");
 }
 
 #[test]
@@ -358,7 +358,7 @@ fn runscript_reads_a_file() {
     let (n, notices) = collect_notices(|| s.execute(&format!("RUNSCRIPT FROM '{path}'"), &[]).unwrap());
     assert_eq!(n, 3);
     let messages: Vec<_> = notices.iter().map(|n| n.message.as_str()).collect();
-    assert!(messages.iter().any(|m| m.contains("skipped GRANT SELECT ON TABLE public.note TO reader: Jadeite does not check privileges yet")), "{messages:?}");
+    assert!(messages.iter().any(|m| m.contains("skipped GRANT SELECT ON TABLE public.note TO reader: role \"reader\" does not exist in this database")), "{messages:?}");
     let owner = messages.iter().filter(|m| m.contains("OWNER TO")).count();
     assert_eq!(owner, 1, "the same warning once: {messages:?}");
 

@@ -75,6 +75,7 @@ impl<'db> Session<'db> {
             return Ok(0);
         }
         if let Some(path) = p.backup_target(params)? {
+            self.db.sql.check_file(&mut self.db.pager.snapshot().view(), false, &self.handle.current(), "back up the database")?;
             let path = match self.handle.directory() {
                 Some(directory) => backup::confine(&directory, Path::new(&path))?,
                 None => path.into(),

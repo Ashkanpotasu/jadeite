@@ -17,8 +17,22 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `current_user`, `session_user`, `current_role`, `user` and `pg_has_role(...)` work, for example `created_by text DEFAULT current_user`.
   - `"$user"` in `search_path` is the schema named after the current role. For the administrator it still means nothing.
   - Roles are stored in the database file; passwords only as Argon2id hashes. Every connection is the administrator, `jadeite`, until it runs `SET ROLE`.
-  - Privileges on tables (`GRANT SELECT ON ...`) and row-level security are not checked yet, so roles do not restrict access so far.
+- **Owners and privileges**, checked in every statement as in PostgreSQL. The administrator may do everything; after `SET ROLE anna` only what `anna` may do is allowed, otherwise the error is `42501`.
+  - `GRANT` and `REVOKE` on tables, columns (`GRANT SELECT (id, name) ON person TO anna`), sequences, functions, types, schemas, the database and `ALL TABLES IN SCHEMA`, with `WITH GRANT OPTION`, `CASCADE` and `PUBLIC`.
+  - `OWNER TO` for tables, views, sequences, functions, types, domains, collations and schemas, and `CREATE SCHEMA ... AUTHORIZATION`. Whoever creates an object owns it, and only its owner may change or drop it.
+  - A view reads its tables with the privileges of its owner, so a role can be given the view and not the table. A function runs with the privileges of its caller.
+  - `COPY` and `BACKUP TO` with files on the database side, `RUNSCRIPT` and `pg_create_restore_point` need a superuser.
+  - `has_table_privilege`, `has_column_privilege`, `has_any_column_privilege`, `has_schema_privilege`, `has_sequence_privilege`, `has_function_privilege`, `has_type_privilege` and `has_database_privilege`.
+  - `information_schema.table_privileges`, `column_privileges`, `routine_privileges`, `usage_privileges`, `udt_privileges` and the `role_*_grants` views. The other views show a role only the objects it may use. JDBC `getTablePrivileges` and `getColumnPrivileges` return the grants.
+  - As in PostgreSQL, everyone may use the schema `public` but only its owner may create tables there: `GRANT CREATE ON SCHEMA public TO anna`.
+  - Row-level security, `ALTER DEFAULT PRIVILEGES` and `SECURITY DEFINER` are not there yet (`0A000`).
 - `information_schema.enabled_roles`, `applicable_roles` and `administrable_role_authorizations`.
+
+### Changed
+
+- `OWNER TO` takes effect. While the database has no roles it stays what it was in 0.12.0, a warning, so migrations and dumps with `OWNER TO postgres` still run. Once there is a role, an unknown name is an error (`42704`).
+- `importDump` and `RUNSCRIPT` execute `GRANT` and `REVOKE` when the role exists in the database; the others are still skipped and listed.
+- `CREATE VIEW ... WITH (security_invoker = true)` is an error (`0A000`) instead of a warning, because the view would read its tables with the wrong privileges.
 
 ## [0.12.0] – 2026-12-25
 

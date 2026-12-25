@@ -27,6 +27,7 @@ use super::types::Value;
 use super::zone;
 use super::lexer::{Tok, Token, tokenize};
 use super::parser::{parse, quote_ident};
+use super::privileges::{self, Object, Writes};
 use super::plan::{self, NodeKind};
 use super::types::DataType;
 use crate::error::{Error, Result, sql_err, sql_err_at};
@@ -385,6 +386,7 @@ pub(super) fn normalize(text: &str, rec: &Recorder) -> Result<String> {
 
 /// Planuje zapytanie widoku i zbiera, z czego korzysta.
 pub(super) fn plan_recorded(w: &mut WriteView, env: Env, query: &Select) -> Result<(Vec<ColumnInfo>, Vec<Derivation>, Recorder)> {
+    let _guard = privileges::names();
     let session = Session::new(w, &env.shared.objects, env.private, false)
         .with_search_path(env.search_path())
         .with_recorder();
@@ -475,10 +477,14 @@ pub fn create_view(
     let view = View::new(schema, rel.clone(), text, columns, deps, check, false).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
     let view = match &old {
         Some(old) => view.replacing(old),
-        None => view,
+        None => {
+            privileges::created(w, &catalog::view_key(&view.schema, &view.name))?;
+            view
+        }
     };
     if check.is_some() {
         // jak w PostgreSQL sprawdzany jest tylko ten poziom (widok pod spodem – dopiero przy zapisie)
+        let _guard = privileges::names();
         let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path());
         let b = Binder::plain(&[], env.now, Some(&session));
         if let Err(reason) = bind_level(&b, &view.query, true)? {
@@ -621,6 +627,7 @@ pub fn before_type_change(w: &mut WriteView, schema: &str, table: &str, column: 
 pub fn before_rename(w: &mut WriteView, env: Env, schema: &str, relation: &str, column: Option<&str>, new: &str) -> Result<()> {
     let views = catalog::load_all_views(&mut *w)?;
     for v in views.iter().filter(|v| v.uses(schema, relation, column)) {
+        let _guard = privileges::trusted();
         let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
         let _literals = zone::literals(zone::Literals::Utc);
         plan::select(env.context(&session), &v.query, &[])?;
@@ -710,6 +717,7 @@ fn field_by_name(tokens: &[Token], name: &str, rec: &Recorder) -> bool {
 pub fn before_set_schema(w: &mut WriteView, env: Env, old_schema: &str, relation: &str, new_schema: &str) -> Result<()> {
     let views = catalog::load_all_views(&mut *w)?;
     for v in views.iter().filter(|v| v.uses(old_schema, relation, None)) {
+        let _guard = privileges::trusted();
         let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
         let _literals = zone::literals(zone::Literals::Utc);
         plan::select(env.context(&session), &v.query, &[])?;
@@ -740,6 +748,7 @@ pub fn before_set_schema(w: &mut WriteView, env: Env, old_schema: &str, relation
 pub fn before_schema_rename(w: &mut WriteView, env: Env, old_schema: &str, new_schema: &str) -> Result<()> {
     let views = catalog::load_all_views(&mut *w)?;
     for v in &views {
+        let _guard = privileges::trusted();
         let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
         let _literals = zone::literals(zone::Literals::Utc);
         let Ok(_) = plan::select(env.context(&session), &v.query, &[]) else {
@@ -793,6 +802,7 @@ pub fn before_schema_rename(w: &mut WriteView, env: Env, old_schema: &str, new_s
 pub fn before_function_move(w: &mut WriteView, env: Env, from: [&str; 2], to: [&str; 2]) -> Result<()> {
     let views = catalog::load_all_views(&mut *w)?;
     for v in &views {
+        let _guard = privileges::trusted();
         let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
         let _literals = zone::literals(zone::Literals::Utc);
         if plan::select(env.context(&session), &v.query, &[]).is_err() {
@@ -860,6 +870,7 @@ pub fn before_type_rename(w: &mut WriteView, env: Env, schema: &str, old_name: &
 fn rewrite_type_refs(w: &mut WriteView, env: Env, old_schema: &str, old_name: &str, new_schema: &str, new_name: &str) -> Result<()> {
     let views = catalog::load_all_views(&mut *w)?;
     for v in &views {
+        let _guard = privileges::trusted();
         let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
         let _literals = zone::literals(zone::Literals::Utc);
         if plan::select(env.context(&session), &v.query, &[]).is_err() {
@@ -888,6 +899,7 @@ fn rewrite_type_refs(w: &mut WriteView, env: Env, old_schema: &str, old_name: &s
 pub fn before_collation_set_schema(w: &mut WriteView, env: Env, old_schema: &str, name: &str, new_schema: &str) -> Result<()> {
     let views = catalog::load_all_views(&mut *w)?;
     for v in &views {
+        let _guard = privileges::trusted();
         let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
         let _literals = zone::literals(zone::Literals::Utc);
         if plan::select(env.context(&session), &v.query, &[]).is_err() {
@@ -1001,6 +1013,7 @@ pub fn alter_view(
             before_rename(w, env, &v.schema, &v.name, None, &new.text)?;
             let v = catalog::load_view(&mut *w, &v.schema, &v.name)?.ok_or_else(|| sql_err("XX000", "view disappeared"))?;
             catalog::drop_view(w, &v.schema, &v.name)?;
+            privileges::moved(w, &catalog::view_key(&v.schema, &v.name), &catalog::view_key(&v.schema, &new.text))?;
             let renamed = View::new(v.schema.clone(), new.text.clone(), v.text.clone(), v.columns.clone(), v.deps.clone(), v.check, v.materialized)
                 .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
             catalog::save_view(w, &renamed.replacing(&v))
@@ -1020,7 +1033,8 @@ pub fn alter_view(
             columns[i].name = new.text.clone();
             let renamed = View::new(v.schema.clone(), v.name.clone(), v.text.clone(), columns, v.deps.clone(), v.check, v.materialized)
                 .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
-            catalog::save_view(w, &renamed.replacing(&v))
+            catalog::save_view(w, &renamed.replacing(&v))?;
+            privileges::column_renamed(w, &catalog::view_key(&v.schema, &v.name), &old.text, &new.text)
         }
     }
 }
@@ -1136,6 +1150,8 @@ pub struct Writable {
     /// Zapisy przejmują wyzwalacze `INSTEAD OF`: `table` to wtedy widok, który je ma (z jego kolumnami i wyzwalaczami, bez danych),
     /// a wiersze daje to zapytanie.
     pub instead: Option<NodeKind>,
+    /// Uprawnienia właścicieli widoków do relacji pod nimi: kolumna relacji → miejsce w wierszu rozszerzonym.
+    writes: Vec<(Writes, Vec<usize>)>,
 }
 
 /// Z czego czyta zapytanie widoku.
@@ -1150,6 +1166,7 @@ struct Level {
     items: Vec<Bound>,
     derivs: Vec<Derivation>,
     filter: Option<Bound>,
+    writes: Option<Writes>,
 }
 
 /// Wiąże zapytanie widoku, jeśli da się przez nie zmieniać dane; `Ok(Err(powód))` = nie da się (powód jak w PostgreSQL).
@@ -1194,6 +1211,12 @@ fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Resu
             (Base::Table(t), shape)
         }
     };
+    let object = || match &base {
+        Base::Table(t) => Object::table(t),
+        Base::View(v) => Object::view(v),
+    };
+    let writes = Writes::of(session, object, &shape)?;
+    let shape = privileges::readable(session, object, shape, false)?;
     let visible = r.alias.as_deref().unwrap_or(&r.name.name.text);
     let tables = [ScopeTable { schema: r.alias.is_none().then_some(shape.schema.as_str()), visible, table: &shape, offset: 0, row: TableRow::Rows }];
     let aggregates = RefCell::new(Vec::new());
@@ -1215,7 +1238,7 @@ fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Resu
     }
     let b = Binder { aggregates: None, srfs: Err(expand::NOT_HERE), ..b };
     let filter = q.filter.as_ref().map(|f| b.boolean(f, "WHERE")).transpose()?;
-    Ok(Ok(Level { base, items, derivs, filter }))
+    Ok(Ok(Level { base, items, derivs, filter, writes }))
 }
 
 /// Jak traktować wyzwalacze `INSTEAD OF`.
@@ -1247,6 +1270,7 @@ fn resolve(b: &Binder, v: &View, op: Op, instead: Instead, above: bool, depth: u
     }
     let level = {
         let _literals = zone::literals(zone::Literals::Utc);
+        let _guard = b.session.map(|s| privileges::as_owner(s, v)).transpose()?;
         bind_level(b, &v.query, op != Op::Delete)?
     };
     let level = level.map_err(|reason| {
@@ -1259,7 +1283,7 @@ fn resolve(b: &Binder, v: &View, op: Op, instead: Instead, above: bool, depth: u
     let cascaded = v.check == Some(CheckOption::Cascaded) || above;
     let mut w = match level.base {
         Base::Table(t) => {
-            Writable { map: (0..t.columns.len()).collect(), shape: t.clone(), table: t, computed: vec![], origin: vec![], filter: vec![], checks: vec![], instead: None }
+            Writable { map: (0..t.columns.len()).collect(), shape: t.clone(), table: t, computed: vec![], origin: vec![], filter: vec![], checks: vec![], instead: None, writes: vec![] }
         }
         Base::View(inner) => resolve(b, &inner, op, instead, cascaded, depth + 1)?,
     };
@@ -1270,6 +1294,9 @@ fn resolve(b: &Binder, v: &View, op: Op, instead: Instead, above: bool, depth: u
     let below = std::mem::take(&mut w.map);
     let table = w.table.clone();
     let remap = |e: &mut Bound| e.map_columns(0, &mut |c| expand(&table, below[c]));
+    if let Some(rights) = level.writes {
+        w.writes.push((rights, below.clone()));
+    }
     for (e, c) in level.items.into_iter().zip(&v.columns) {
         w.map.push(match e {
             Bound::Column(c) => below[c],
@@ -1299,7 +1326,7 @@ fn triggered(b: &Binder, v: &View) -> Result<Writable> {
     let (shape, kind) = cx.view(v, &v.name, 0)?;
     let table = Arc::new(Table { schema: v.schema.clone(), triggers: v.triggers.clone(), ..(*shape).clone() });
     let map = (0..table.columns.len()).collect();
-    Ok(Writable { shape: table.clone(), table, map, computed: vec![], origin: vec![], filter: vec![], checks: vec![], instead: Some(kind) })
+    Ok(Writable { shape: table.clone(), table, map, computed: vec![], origin: vec![], filter: vec![], checks: vec![], instead: Some(kind), writes: vec![] })
 }
 
 /// Widok jako cel INSERT, UPDATE albo DELETE; błąd 55000, gdy nie da się przez niego zmieniać danych. `merge` = zdarzenia z MERGE.
@@ -1310,6 +1337,7 @@ pub fn writable(b: &Binder, v: &View, op: Op, merge: Option<u8>) -> Result<Writa
 
 /// Czy przez widok da się zmieniać dane (`None` = nie) i które kolumny można zmieniać – dla `information_schema`.
 pub fn updatability(b: &Binder, v: &View) -> Result<Option<Vec<bool>>> {
+    let _guard = privileges::trusted();
     match resolve(b, v, Op::Delete, Instead::Ignore, false, 0) {
         Ok(w) => Ok(Some(w.map.iter().map(|&p| p < w.table.columns.len()).collect())),
         Err(e) if e.sqlstate() == "55000" => Ok(None),
@@ -1337,6 +1365,19 @@ impl Writable {
         let mut e = sql_err("0A000", format!("cannot {} column \"{column}\" of view \"{view}\"", op.on_column()));
         set_detail(&mut e, "View columns that are not columns of their base relation are not updatable.".into());
         Err(e)
+    }
+
+    /// Czy właściciele widoków mogą zapisać kolumnę tabeli pod kolumną widoku `i`?
+    pub fn may_write(&self, i: usize, right: u16) -> Result<()> {
+        self.writes.iter().try_for_each(|(w, below)| match below.iter().position(|&p| p == self.map[i]) {
+            Some(c) => w.column(c, right),
+            None => Ok(()),
+        })
+    }
+
+    /// To samo dla `DELETE` i dla `INSERT` bez kolumn.
+    pub fn may(&self, right: u16) -> Result<()> {
+        self.writes.iter().try_for_each(|(w, _)| if right == privileges::DELETE { w.whole(right) } else { w.any(right) })
     }
 
     /// Miejsce kolumny widoku `i` w wierszu rozszerzonym.

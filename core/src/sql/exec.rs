@@ -26,6 +26,7 @@ use super::explain;
 use super::expr::{Binder, Bound, Lookup, Merged, RunSubquery, ScopeTable, TableRow, Session, SharedRow, Subqueries, Subquery, SubqueryKind, Ty, assign, eval, eval_bool, in_schema, typed};
 use super::foreign::{self, Deferred, Effects};
 use super::parser::{ChangeKind, Parsed, PlanKey, SharedChange, SharedPlan};
+use super::privileges::{self, Object, Writes};
 use super::roles;
 use super::routine::{self, Host, InUse};
 use super::plan::{self, Context, bind_items_with_derivations};
@@ -415,6 +416,14 @@ struct Target {
     scan: Cell<u32>,
     /// Opisane w nim zapytanie widoku z `INSTEAD OF`, żeby wykonało się to samo.
     query: OnceCell<Arc<plan::SelectPlan>>,
+    /// Uprawnienia bieżącej roli; `None` = nie ma czego sprawdzać.
+    access: Option<Box<TargetAccess>>,
+}
+
+struct TargetAccess {
+    /// Kolumny celu z zaznaczonymi tymi, których nie wolno czytać.
+    shape: Arc<Table>,
+    writes: Writes,
 }
 
 /// Skąd zmiana danych bierze swoje wiersze (dla `EXPLAIN`).
@@ -478,13 +487,48 @@ impl Target {
     }
 
     fn resolve(r: Relation, b: &Binder, op: view::Op, merge: Option<u8>) -> Result<Target> {
-        Ok(match r {
-            Relation::Table(table) => Target { table, view: None, scan: Cell::new(0), query: OnceCell::new() },
+        let object = privileges::reader().is_some().then(|| match &r {
+            Relation::Table(t) => Object::table(t),
+            Relation::View(v) => Object::view(v),
+        });
+        let mut target = match r {
+            Relation::Table(table) => Target::plain(table),
             Relation::View(v) => {
                 let w = view::writable(b, &v, op, merge)?;
-                Target { table: w.table.clone(), view: Some(Box::new(w)), scan: Cell::new(0), query: OnceCell::new() }
+                let table = w.table.clone();
+                Target { view: Some(Box::new(w)), ..Target::plain(table) }
             }
-        })
+        };
+        if let (Some(o), Some(session)) = (object, b.session)
+            && let Some(writes) = Writes::of(session, || o.clone(), target.shape())?
+        {
+            let shape = target.view.as_ref().map_or(&target.table, |v| &v.shape).clone();
+            target.access = Some(Box::new(TargetAccess { shape: privileges::readable(session, || o, shape, false)?, writes }));
+        }
+        Ok(target)
+    }
+
+    fn plain(table: Arc<Table>) -> Target {
+        Target { table, view: None, scan: Cell::new(0), query: OnceCell::new(), access: None }
+    }
+
+    /// Czy rola może zapisać (`INSERT` albo `UPDATE`) widoczną kolumnę `c`? Przez widok potrzebne są też prawa jego właściciela.
+    fn may_write(&self, c: usize, right: u16) -> Result<()> {
+        self.access.as_ref().map_or(Ok(()), |a| a.writes.column(c, right))?;
+        self.view.as_ref().map_or(Ok(()), |v| v.may_write(c, right))
+    }
+
+    fn may_insert(&self, columns: &[usize]) -> Result<()> {
+        if columns.is_empty() {
+            self.access.as_ref().map_or(Ok(()), |a| a.writes.any(privileges::INSERT))?;
+            return self.view.as_ref().map_or(Ok(()), |v| v.may(privileges::INSERT));
+        }
+        columns.iter().try_for_each(|&c| self.may_write(c, privileges::INSERT))
+    }
+
+    fn may_delete(&self) -> Result<()> {
+        self.access.as_ref().map_or(Ok(()), |a| a.writes.whole(privileges::DELETE))?;
+        self.view.as_ref().map_or(Ok(()), |v| v.may(privileges::DELETE))
     }
 
     /// Zapytanie widoku z wyzwalaczami `INSTEAD OF`. Taki cel nie ma drzewa: wiersze daje zapytanie (z pustym kluczem), a zapis
@@ -544,7 +588,10 @@ impl Target {
 
     /// Kolumny widoczne dla instrukcji (z nimi wiąże się wyrażenia).
     fn shape(&self) -> &Table {
-        self.view.as_ref().map_or(&self.table, |v| &v.shape)
+        match &self.access {
+            Some(a) => &a.shape,
+            None => self.view.as_ref().map_or(&self.table, |v| &v.shape),
+        }
     }
 
     /// Widoczna kolumna → kolumna tabeli.
@@ -988,13 +1035,47 @@ fn data_change(w: &mut WriteView, env: Env, stmt: &Statement, read: &mut Option<
 }
 
 fn change_rows(w: &mut WriteView, env: Env, stmt: &Statement, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
-    match stmt {
-        Statement::Insert(i) => insert(w, env, i, read),
-        Statement::Update(u) => update(w, env, u, read),
-        Statement::Delete { table, using, filter, returning } => delete(w, env, table, using.as_ref(), filter.as_ref(), returning, read),
-        Statement::Merge(m) => merge(w, env, m, read),
-        _ => Err(sql_err("XX000", "not a data-modifying statement")),
+    let (done, table) = match stmt {
+        Statement::Insert(i) => (insert(w, env, i, read), &i.table),
+        Statement::Update(u) => (update(w, env, u, read), &u.table),
+        Statement::Delete { table, using, filter, returning } => (delete(w, env, table, using.as_ref(), filter.as_ref(), returning, read), table),
+        Statement::Merge(m) => (merge(w, env, m, read), &m.table),
+        _ => return Err(sql_err("XX000", "not a data-modifying statement")),
+    };
+    done.map_err(|e| conceal(w, env, &table.name, e))
+}
+
+/// Szczegóły błędu ograniczenia pokazują wartości wierszy, więc rola, która nie może czytać całej tabeli, ich nie dostaje.
+fn conceal(w: &mut WriteView, env: Env, name: &ObjectName, mut e: Error) -> Error {
+    if let Error::Sql(s) = &mut e
+        && s.detail.is_some()
+        && (s.code.starts_with("23") || s.code == "44000")
+        && privileges::reader().is_some()
+        && !readable_whole(w, env, name).unwrap_or(false)
+    {
+        s.detail = None;
     }
+    e
+}
+
+/// Czy bieżąca rola może czytać całą tabelę, a przy widoku każdą, z której on czyta (błąd pokazuje wiersz tabeli pod widokiem)?
+fn readable_whole(w: &mut WriteView, env: Env, name: &ObjectName) -> Result<bool> {
+    let mut left = vec![name.clone()];
+    while let Some(name) = left.pop() {
+        let found = {
+            let _guard = privileges::trusted();
+            env.relation(w, &name)?
+        };
+        match found {
+            Relation::Table(t) if !env.shared.objects.allows(w, env.private, || Object::table(&t), privileges::SELECT)? => return Ok(false),
+            Relation::Table(_) => {}
+            Relation::View(v) => {
+                let part = |text: &str| Name { text: text.to_string(), pos: 0 };
+                left.extend(v.deps.iter().map(|d| ObjectName::qualified(part(&d.schema), part(&d.relation))));
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Czy instrukcja czyta jakąś tabelę lub widok, choćby w podzapytaniu?
@@ -1113,6 +1194,16 @@ fn create_table_as(w: &mut WriteView, env: Env, p: &Parsed, c: &CreateTableAs) -
 
 /// `stmt` = instrukcja z `p`: cała albo ta spod `EXPLAIN ANALYZE`.
 fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<Outcome> {
+    let version = w.header().schema_version;
+    privileges::ddl::check(w, env, stmt)?;
+    let out = perform(w, env, p, stmt)?;
+    if w.header().schema_version != version && privileges::ddl::may_remove(stmt) {
+        privileges::tidy(w)?;
+    }
+    Ok(out)
+}
+
+fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<Outcome> {
     match stmt {
         Statement::Empty | Statement::CreateExtension => {}
         Statement::NoEffect { on, if_exists } => {
@@ -1125,7 +1216,9 @@ fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Re
         Statement::DropRole { roles, if_exists } => roles::change::drop(w, env, roles, *if_exists)?,
         Statement::GrantRole { roles, members, options, by } => roles::change::grant(w, env, roles, members, *options, by.as_ref())?,
         Statement::RevokeRole { roles, members, option, by, cascade } => roles::change::revoke(w, env, roles, members, *option, by.as_ref(), *cascade)?,
-        Statement::CreateSchema { name, if_not_exists } => ddl::create_schema(w, env, name, *if_not_exists)?,
+        Statement::Privileges(p) => privileges::change::run(w, env, p)?,
+        Statement::Owner { on, if_exists, to } => privileges::change::set_owner(w, env, on, *if_exists, to)?,
+        Statement::CreateSchema { name, if_not_exists, owner } => ddl::create_schema(w, env, name.as_ref(), *if_not_exists, owner.as_ref())?,
         Statement::DropSchema { names, if_exists, cascade } => ddl::drop_schema(w, env, names, *if_exists, *cascade)?,
         Statement::AlterSchemaRename { name, new_name } => ddl::alter_schema_rename(w, env, name, new_name)?,
         Statement::RenameRoutine { target, kind, to } => ddl::rename_routine(w, env, target, *kind, to)?,
@@ -1372,6 +1465,7 @@ pub(super) fn bind_generated(w: &mut WriteView, t: &Table, env: Env) -> Result<G
     if !t.has_generated() {
         return Ok(Generated::default());
     }
+    let _guard = privileges::trusted();
     let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
     let columns = (0..t.columns.len()).filter(|&c| t.columns[c].generated && !t.columns[c].is_virtual);
     let list: Vec<(usize, Bound)> = columns.map(|c| Ok((c, catalog::bind_generated(t, c, true, Some(&lookup))?))).collect::<Result<_>>()?;
@@ -1477,6 +1571,7 @@ pub(super) fn bind_checks(w: &mut WriteView, t: &Table, env: Env) -> Result<Chec
     if t.checks.is_empty() && !has_domain {
         return Ok(Checks::default());
     }
+    let _guard = privileges::trusted();
     let tables = scope(&t.name, t);
     let lookup = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path()).with_stored_path(&t.schema);
     let b = Binder { tables: &tables, ..Binder::plain(&[], env.now, Some(&lookup)) };
@@ -1737,6 +1832,8 @@ pub(super) fn default_expr(b: &Binder, t: &Table, c: usize) -> Result<Bound> {
     if col.generated {
         return Ok(Bound::Const(Value::Null)); // policzy ją `Generated`, gdy reszta wiersza będzie gotowa
     }
+    // numery `IDENTITY` nie wymagają praw do sekwencji, a `SERIAL` tak, jak w PostgreSQL
+    let _guard = if col.identity.is_some() { privileges::trusted() } else { privileges::stored() };
     match (&col.sequence, &col.default) {
         (Some(s), None) => b.next_value(Some(&t.schema), s, col.ty),
         (_, Some((e, _))) => {
@@ -1966,6 +2063,7 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
                 let mut e = match p {
                     IndexPart::Column(n) => {
                         let shown = target_column(shape, n)?;
+                        shape.may_read(shown)?;
                         Bound::Column(shown)
                     }
                     IndexPart::Expr { expr, .. } => tb.output(expr)?.0,
@@ -2193,6 +2291,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     }
     // od tej chwili kolumny tabeli; nazwy widoczne (widoku) zostają do komunikatów
     targets.truncate(given);
+    target.may_insert(&targets)?;
     let shown = target.view.is_some().then(|| targets.clone());
     if shown.is_some() {
         for i in 0..targets.len() {
@@ -2799,7 +2898,8 @@ pub struct InsertPlan {
 
 fn shared_insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Option<InsertPlan>> {
     let Relation::Table(t) = env.relation(w, &ins.table.name)? else { return Ok(None) };
-    if t.triggers.iter().any(|tr| !tr.disabled) {
+    // plan z pamięci nie pyta o uprawnienia do kolumn ani nie ukrywa szczegółów błędów
+    if t.triggers.iter().any(|tr| !tr.disabled) || !env.shared.objects.allows(w, false, || Object::table(&t), privileges::SELECT | privileges::INSERT)? {
         return Ok(None);
     }
     if ins.rows.is_empty() || !ins.paths.is_empty() {
@@ -2849,7 +2949,7 @@ fn shared_insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Option<Ins
         return Ok(None);
     }
     targets.extend(omitted.iter().map(|o| o.0));
-    let target = Target { table: t.clone(), view: None, scan: Cell::new(0), query: OnceCell::new() };
+    let target = Target::plain(t.clone());
     let Returning { items: returning, columns: returned, versions, .. } = Returning::new(&b, &target, visible(&ins.table), &ins.returning)?;
     if versions.is_some() || returning.iter().any(|e| e.has_subquery() || !is_pure_expr(e)) || session.volatile() {
         return Ok(None);
@@ -2870,10 +2970,11 @@ fn shared_insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Option<Ins
 
 fn shared_modify(w: &mut WriteView, env: Env, table: &TableRef, update: Option<&Update>, filter: Option<&Expr>) -> Result<Option<ChangeKind>> {
     let Relation::Table(t) = env.relation(w, &table.name)? else { return Ok(None) };
-    if t.triggers.iter().any(|tr| !tr.disabled) {
+    let right = if update.is_some() { privileges::UPDATE } else { privileges::DELETE };
+    if t.triggers.iter().any(|tr| !tr.disabled) || !env.shared.objects.allows(w, false, || Object::table(&t), privileges::SELECT | right)? {
         return Ok(None);
     }
-    let target = Target { table: t.clone(), view: None, scan: Cell::new(0), query: OnceCell::new() };
+    let target = Target::plain(t.clone());
     let session = Session::new(w, &env.shared.objects, false, true).with_search_path(env.search_path());
     let tables = scope(visible(table), &t);
     let b = Binder { tables: &tables, reusable: true, ..Binder::plain(env.params, env.now, Some(&session)) };
@@ -3474,6 +3575,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
         && filter.is_none()
         && returning.is_empty()
         && let Some(t) = clears(w, env, &relation)?
+        && env.shared.objects.allows(w, env.private, || Object::table(t), privileges::DELETE)?
     {
         rowlock::table(t.id, &t.name)?;
         if noting(env) {
@@ -3487,6 +3589,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
     let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let plain = env.binder(&session);
     let target = Target::new(relation, &plain, view::Op::Delete)?;
+    target.may_delete()?;
     let t = target.table.clone();
     let width = target.shape().columns.len();
     let mut from = match using {
@@ -3790,6 +3893,7 @@ fn bind_assignments(
     for (n, subs, e) in raw_set {
         let shown = target_column(shape, n)?;
         let c = target.column(shown, view::Op::Update)?;
+        target.may_write(shown, privileges::UPDATE)?;
         let ty = t.columns[c].ty;
         // `SET a[1] = x, a[2] = y` – kolejne przypisania do elementów tej samej kolumny działają po kolei (jak w PostgreSQL)
         let earlier = set.iter().position(|s| s.0 == c);
@@ -4031,7 +4135,10 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     .transpose()?;
                 let action = match &cl.action {
                     MergeAction::DoNothing => BoundMergeAction::DoNothing,
-                    MergeAction::Delete => BoundMergeAction::Delete,
+                    MergeAction::Delete => {
+                        target.may_delete()?;
+                        BoundMergeAction::Delete
+                    }
                     MergeAction::Update(raw) => {
                         BoundMergeAction::Update(bind_assignments(&comb_b, &plain, &target, raw, &|e| remap_target(&target, e, width))?)
                     }
@@ -4051,7 +4158,10 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     .transpose()?;
                 let action = match &cl.action {
                     MergeAction::DoNothing => BoundMergeAction::DoNothing,
-                    MergeAction::Delete => BoundMergeAction::Delete,
+                    MergeAction::Delete => {
+                        target.may_delete()?;
+                        BoundMergeAction::Delete
+                    }
                     MergeAction::Update(raw) => {
                         BoundMergeAction::Update(bind_assignments(&tgt_b, &plain, &target, raw, &|e| target.remap(e))?)
                     }
@@ -4077,6 +4187,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                             return Err(sql_err("42601", "INSERT has more target columns than expressions"));
                         }
                         targets.truncate(raw_vals.len());
+                        target.may_insert(&targets)?;
                         let shown = target.view.is_some().then(|| targets.clone());
                         if shown.is_some() {
                             for i in 0..targets.len() {
