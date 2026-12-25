@@ -18,7 +18,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `"$user"` in `search_path` is the schema named after the current role. For the administrator it still means nothing.
   - Roles are stored in the database file; passwords only as Argon2id hashes. Every connection is the administrator, `jadeite`, until it runs `SET ROLE`.
 - **Owners and privileges**, checked in every statement as in PostgreSQL. The administrator may do everything; after `SET ROLE anna` only what `anna` may do is allowed, otherwise the error is `42501`.
-  - `GRANT` and `REVOKE` on tables, columns (`GRANT SELECT (id, name) ON person TO anna`), sequences, functions, types, schemas, the database and `ALL TABLES IN SCHEMA`, with `WITH GRANT OPTION`, `CASCADE` and `PUBLIC`.
+  - `GRANT` and `REVOKE` on tables, columns (`GRANT SELECT (id, name) ON person TO anna`), sequences, functions, types, schemas, the database and `ALL TABLES IN SCHEMA`, with `WITH GRANT OPTION`, `GRANTED BY` (any role whose privileges you have, as in PostgreSQL 19), `CASCADE` and `PUBLIC`.
   - `OWNER TO` for tables, views, sequences, functions, types, domains, collations and schemas, and `CREATE SCHEMA ... AUTHORIZATION`. Whoever creates an object owns it, and only its owner may change or drop it.
   - A view reads its tables with the privileges of its owner, so a role can be given the view and not the table. A function runs with the privileges of its caller.
   - `COPY` and `BACKUP TO` with files on the database side, `RUNSCRIPT` and `pg_create_restore_point` need a superuser.

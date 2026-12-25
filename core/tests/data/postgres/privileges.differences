@@ -1,0 +1,2 @@
+# wiersze czytamy w kolejności klucza głównego, PostgreSQL w kolejności zapisu
+COPY t (id, a) TO STDOUT;	1\tzz\n2\tp\n3\t\\N\n5\tc

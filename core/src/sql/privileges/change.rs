@@ -89,16 +89,23 @@ impl List<'_> {
     }
 }
 
-/// W czyim imieniu nadaje bieżąca rola: właściciela, gdy ma jego prawa, a inaczej tej ze swoich ról, która może nadawać najwięcej.
-fn grantor(roles: &Roles, lists: &[&[Grant]], owner: u32, privs: u16) -> (u32, u16) {
+/// W czyim imieniu nadaje bieżąca rola i które prawa może nadać: dokładnie roli z `GRANTED BY`, a bez niej najbliższej ze swoich ról, która
+/// może nadać najwięcej (administrator zawsze jako właściciel).
+fn grantor(roles: &Roles, lists: &[&[Grant]], owner: u32, privs: u16, by: Option<u32>) -> (u32, u16) {
+    let direct = |role: u32| match role == owner {
+        true => privs,
+        false => lists.iter().flat_map(|l| l.iter()).filter(|g| g.grantee == role).fold(0, |p, g| p | g.options) & privs,
+    };
+    if let Some(by) = by {
+        return (by, direct(by));
+    }
     let me = acting().current;
-    let closure = closure(roles, me);
-    if roles.is_superuser(me) || closure.contains(&owner) {
+    if roles.is_superuser(me) {
         return (owner, privs);
     }
     let mut best = (me, 0u16);
-    for &role in &closure {
-        let may = lists.iter().flat_map(|l| l.iter()).filter(|g| g.grantee == role).fold(0, |p, g| p | g.options) & privs;
+    for role in closure(roles, me) {
+        let may = direct(role);
         if may.count_ones() > best.1.count_ones() {
             best = (role, may);
         }
@@ -278,6 +285,8 @@ struct Change<'a> {
     grantees: &'a [u32],
     object: &'a Object,
     column: Option<&'a str>,
+    /// Rola z `GRANTED BY`.
+    by: Option<u32>,
     /// `ALL`: brak części praw nie jest wart ostrzeżenia.
     all: bool,
     privs: u16,
@@ -297,11 +306,10 @@ impl Change<'_> {
         let whole = access.grants(self.object);
         let own = self.column.map(|c| access.columns.get(c).cloned().unwrap_or_default());
         let lists: Vec<&[Grant]> = own.iter().map(Vec::as_slice).chain([whole.as_slice()]).collect();
-        let (grantor, may) = grantor(roles, &lists, access.owner, self.privs);
+        let (grantor, may) = grantor(roles, &lists, access.owner, self.privs, self.by);
         if may == 0 {
-            let me = acting().current;
-            let rights = self.column.map_or_else(|| map.rights(roles, me, self.object), |c| map.column_rights(roles, me, self.object, c));
-            let options = lists.iter().flat_map(|l| l.iter()).any(|g| closure(roles, me).contains(&g.grantee) && g.options != 0);
+            let rights = self.column.map_or_else(|| map.rights(roles, grantor, self.object), |c| map.column_rights(roles, grantor, self.object, c));
+            let options = lists.iter().flat_map(|l| l.iter()).any(|g| closure(roles, grantor).contains(&g.grantee) && g.options != 0);
             if rights == 0 && !options {
                 return Err(match self.column {
                     _ if self.implied => return Ok(()),
@@ -348,11 +356,6 @@ impl Change<'_> {
 
 pub fn run(w: &mut WriteView, env: Env, s: &Privileges) -> Result<()> {
     let (roles, _) = known(w, env)?;
-    if let Some(by) = &s.by
-        && resolve(&roles, by)?.id != acting().current
-    {
-        return Err(sql_err("0A000", "grantor must be current user"));
-    }
     let targets = targets(w, env, &s.on)?;
     let mut grantees = Vec::new();
     for r in &s.roles {
@@ -394,6 +397,13 @@ pub fn run(w: &mut WriteView, env: Env, s: &Privileges) -> Result<()> {
 fn change(w: &mut WriteView, env: Env, s: &Privileges, t: &Target, whole: Option<u16>, columns: &[(u16, bool, &[Name])], grantees: &[u32]) -> Result<()> {
     let o = &t.object;
     let known = known(w, env)?;
+    let by = s.by.as_ref().map(|r| resolve(&known.0, r)).transpose()?;
+    if let Some(r) = by
+        && !known.0.can(acting().current, r.id, Via::Usage)
+    {
+        return Err(sql_err("42501", format!("must inherit privileges of role \"{}\"", r.name)));
+    }
+    let by = by.map(|r| r.id);
     let before = known.1.of(o);
     let mut access = before.clone();
     let mut privs = whole.unwrap_or(o.kind.all());
@@ -404,7 +414,7 @@ fn change(w: &mut WriteView, env: Env, s: &Privileges, t: &Target, whole: Option
         warn(format!("sequence \"{}\" only supports USAGE, SELECT, and UPDATE privileges", o.name));
         privs &= o.kind.all();
     }
-    let change = |column, all, privs, implied| Change { s, grantees, object: o, column, all, privs, implied };
+    let change = |column, all, privs, implied| Change { s, grantees, object: o, column, by, all, privs, implied };
     if privs != 0 {
         change(None, whole.is_none(), privs, false).apply(&known, &mut access)?;
     }

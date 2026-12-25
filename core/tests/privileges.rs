@@ -221,6 +221,32 @@ fn errors_do_not_show_unreadable_rows() {
     assert_eq!(detail(&ola, sql).as_deref(), Some("Failing row contains (20, z)."));
 }
 
+/// W czyim imieniu idzie nadanie: `GRANTED BY` bierze dokładnie wskazaną rolę, a bez niego własne prawo wygrywa z prawem właściciela.
+#[test]
+fn grants_come_from_the_right_role() {
+    let db = Db::memory().unwrap();
+    let admin = db.session();
+    run(&admin, &[
+        "CREATE ROLE own", "CREATE ROLE ola IN ROLE own", "CREATE ROLE jan", "CREATE ROLE x", "CREATE TABLE t (id int)", "ALTER TABLE t OWNER TO own",
+        "GRANT SELECT ON t TO ola WITH GRANT OPTION",
+    ]);
+    let ola = acting(&db, "ola");
+    let by = |s: &Session| one(s, "SELECT grantor, privilege_type FROM information_schema.table_privileges WHERE grantee = 'x' ORDER BY 1, 2");
+    run(&ola, &["GRANT SELECT ON t TO x"]);
+    assert_eq!(by(&admin), "ola|SELECT");
+    run(&ola, &["GRANT SELECT, INSERT ON t TO x GRANTED BY own"]);
+    assert_eq!(by(&admin), "ola|SELECT;own|INSERT;own|SELECT");
+    run(&admin, &["REVOKE SELECT ON t FROM x GRANTED BY ola", "REVOKE INSERT ON t FROM x"]);
+    assert_eq!(by(&admin), "own|SELECT");
+    let e = refused(&ola, "GRANT SELECT ON t TO x GRANTED BY jan");
+    assert!(e.starts_with("42501 must inherit privileges of role \"jan\""), "{e}");
+    // administrator może wskazać każdego, ale taki ktoś musi mieć prawo do tabeli
+    assert!(refused(&admin, "GRANT SELECT ON t TO x GRANTED BY jan").starts_with("42501 permission denied for table t"));
+    run(&admin, &["GRANT INSERT ON t TO jan", "GRANT SELECT ON t TO x GRANTED BY jan"]); // samo ostrzeżenie: nic nie nadano
+    assert_eq!(by(&admin), "own|SELECT");
+    db.check_integrity().unwrap();
+}
+
 struct Rng(u64);
 
 impl Rng {

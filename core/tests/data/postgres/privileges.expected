@@ -1,0 +1,315 @@
+CREATE ROLE jd_own;	
+CREATE ROLE jd_ann;	
+CREATE ROLE jd_bob;	
+CREATE ROLE jd_grp;	
+CREATE ROLE jd_none NOINHERIT;	
+GRANT jd_grp TO jd_bob;	
+GRANT jd_grp TO jd_none;	
+CREATE TABLE t (id int PRIMARY KEY, a text, b text);	
+INSERT INTO t VALUES (1, 'x', 'y'), (2, 'p', 'q');	
+CREATE TABLE plain (id int PRIMARY KEY, t_id int);	
+CREATE VIEW v AS SELECT id, a FROM t;	
+CREATE SEQUENCE q;	
+CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1';	
+CREATE FUNCTION peek() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM plain';	
+CREATE PROCEDURE p() LANGUAGE sql AS 'INSERT INTO plain VALUES (77, 1)';	
+CREATE TYPE mood AS ENUM ('ok', 'sad');	
+CREATE DOMAIN pos AS int CHECK (VALUE > 0);	
+CREATE SCHEMA app;	
+CREATE TABLE app.inner_t (id int);	
+SELECT * FROM t;	ERROR 42501
+SELECT 1 FROM t;	ERROR 42501
+SELECT count(*) FROM t;	ERROR 42501
+SELECT * FROM v;	ERROR 42501
+INSERT INTO t VALUES (3, 'n', 'm');	ERROR 42501
+INSERT INTO t DEFAULT VALUES;	ERROR 42501
+UPDATE t SET a = 'n';	ERROR 42501
+DELETE FROM t;	ERROR 42501
+TRUNCATE t;	ERROR 42501
+MERGE INTO t USING plain ON t.id = plain.id WHEN MATCHED THEN DELETE;	ERROR 42501
+COPY t TO STDOUT;	ERROR 42501
+SELECT nextval('q');	ERROR 42501
+SELECT f(1);	2
+SELECT peek();	ERROR 42501
+CALL p();	ERROR 42501
+SELECT 'ok'::mood;	ok
+SELECT * FROM app.inner_t;	ERROR 42501
+CREATE TABLE mine (id int);	ERROR 42501
+CREATE TABLE app.mine (id int);	ERROR 42501
+CREATE SCHEMA mine;	ERROR 42501
+CREATE TEMP TABLE mine (id int);	
+CREATE INDEX ti ON t (a);	ERROR 42501
+CREATE VIEW mine AS SELECT 1;	ERROR 42501
+CREATE FUNCTION mine() RETURNS int LANGUAGE sql AS 'SELECT 1';	ERROR 42501
+ALTER TABLE t ADD c int;	ERROR 42501
+ALTER TABLE t RENAME TO tt;	ERROR 42501
+ALTER TABLE t OWNER TO jd_ann;	ERROR 42501
+DROP TABLE t;	ERROR 42501
+DROP TABLE nope;	ERROR 42P01
+DROP TABLE IF EXISTS nope;	
+DROP VIEW v;	ERROR 42501
+DROP SEQUENCE q;	ERROR 42501
+DROP FUNCTION f(int);	ERROR 42501
+DROP TYPE mood;	ERROR 42501
+DROP DOMAIN pos;	ERROR 42501
+DROP SCHEMA app;	ERROR 42501
+ALTER SEQUENCE q RESTART;	ERROR 42501
+ALTER TYPE mood ADD VALUE 'meh';	ERROR 42501
+ALTER SCHEMA app RENAME TO app2;	ERROR 42501
+ALTER FUNCTION f(int) RENAME TO g;	ERROR 42501
+COMMENT ON TABLE t IS 'x';	ERROR 42501
+COMMENT ON SCHEMA app IS 'x';	ERROR 42501
+CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();	ERROR 42501
+GRANT SELECT ON t TO jd_bob;	ERROR 42501
+GRANT SELECT ON t TO jd_ann;	ERROR 42501
+REVOKE SELECT ON t FROM jd_bob;	ERROR 42501
+GRANT USAGE ON SCHEMA app TO jd_bob;	ERROR 42501
+GRANT SELECT (id, a), UPDATE (a), INSERT (id, b) ON t TO jd_ann;	
+SELECT id, a FROM t ORDER BY id;	1|x\n2|p
+SELECT * FROM t;	ERROR 42501
+SELECT t FROM t;	ERROR 42501
+SELECT count(*) FROM t;	2
+SELECT id FROM t WHERE b = 'y';	ERROR 42501
+SELECT id FROM t ORDER BY b;	ERROR 42501
+SELECT id FROM t GROUP BY id HAVING max(b) = 'y';	ERROR 42501
+SELECT x.id FROM t x JOIN t y ON x.id = y.id AND y.b = 'y';	ERROR 42501
+SELECT (SELECT b FROM t WHERE id = 1);	ERROR 42501
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t y WHERE y.a = t.a) ORDER BY id;	1\n2
+UPDATE t SET a = 'z' WHERE id = 1;	
+UPDATE t SET a = b WHERE id = 1;	ERROR 42501
+UPDATE t SET b = 'z';	ERROR 42501
+UPDATE t SET a = 'zz' WHERE id = 1 RETURNING id, a;	1|zz
+UPDATE t SET a = 'zz' WHERE id = 1 RETURNING *;	ERROR 42501
+INSERT INTO t (id, b) VALUES (3, 'n');	
+INSERT INTO t (id, a) VALUES (4, 'n');	ERROR 42501
+INSERT INTO t (id, b) VALUES (5, 'n') RETURNING id;	5
+INSERT INTO t (id, b) VALUES (6, 'n') RETURNING b;	ERROR 42501
+INSERT INTO t (id, b) VALUES (5, 'n') ON CONFLICT DO NOTHING;	
+INSERT INTO t (id, b) VALUES (5, 'n') ON CONFLICT (id) DO NOTHING;	
+INSERT INTO t (id, b) VALUES (5, 'n') ON CONFLICT (id) DO UPDATE SET a = 'c';	
+INSERT INTO t (id, b) VALUES (5, 'n') ON CONFLICT (id) DO UPDATE SET a = excluded.b;	ERROR 42501
+INSERT INTO t (id, b) VALUES (5, 'n') ON CONFLICT (id) DO UPDATE SET b = 'c';	ERROR 42501
+COPY t (id, a) TO STDOUT;	2\tp\n1\tzz\n3\t\\N\n5\tc
+COPY t (id, b) TO STDOUT;	ERROR 42501
+SELECT id FROM t WHERE id = 1 FOR UPDATE;	1
+SELECT id FROM t WHERE id = 1 FOR SHARE;	1
+SELECT * FROM t NATURAL JOIN (SELECT 1 AS id) s;	ERROR 42501
+SELECT x.* FROM (SELECT id, a FROM t) x ORDER BY id;	1|zz\n2|p\n3|<NULL>\n5|c
+SELECT id, a, b FROM t ORDER BY id;	1|zz|y\n2|p|q\n3|<NULL>|n\n5|c|n
+REVOKE SELECT (id) ON t FROM jd_ann;	
+SELECT id FROM t;	ERROR 42501
+SELECT a FROM t WHERE a = 'zz';	zz
+UPDATE t SET a = 'k' WHERE id = 1;	ERROR 42501
+UPDATE t SET a = 'k' WHERE a = 'zz';	
+UPDATE t SET a = 'k';	
+REVOKE ALL ON t FROM jd_ann;	
+SELECT a FROM t;	ERROR 42501
+GRANT SELECT ON t TO jd_grp;	
+SELECT id FROM t ORDER BY id;	1\n2\n3\n5
+SELECT id FROM t ORDER BY id;	ERROR 42501
+GRANT INSERT, DELETE ON t TO jd_bob;	
+INSERT INTO t VALUES (10, 'b', 'b');	
+DELETE FROM t WHERE id = 10;	
+UPDATE t SET a = 'q';	ERROR 42501
+SELECT id FROM t FOR UPDATE;	ERROR 42501
+TRUNCATE t;	ERROR 42501
+GRANT TRUNCATE ON plain TO PUBLIC;	
+TRUNCATE plain;	
+DELETE FROM plain;	ERROR 42501
+REVOKE TRUNCATE ON plain FROM PUBLIC;	
+GRANT DELETE ON plain TO jd_ann;	
+DELETE FROM plain;	
+DELETE FROM plain WHERE id = 1;	ERROR 42501
+DELETE FROM plain WHERE true;	
+DELETE FROM plain RETURNING 1;	
+DELETE FROM plain RETURNING id;	ERROR 42501
+GRANT SELECT, UPDATE ON v TO jd_ann;	
+SELECT * FROM v ORDER BY id;	1|k\n2|k\n3|k\n5|k
+UPDATE v SET a = 'via' WHERE id = 2;	
+DELETE FROM v;	ERROR 42501
+SELECT a FROM t;	ERROR 42501
+ALTER VIEW v OWNER TO jd_own;	
+SELECT * FROM v ORDER BY id;	ERROR 42501
+UPDATE v SET a = 'via' WHERE id = 2;	ERROR 42501
+GRANT SELECT ON t TO jd_own;	
+SELECT * FROM v ORDER BY id;	1|k\n2|via\n3|k\n5|k
+UPDATE v SET a = 'via' WHERE id = 2;	ERROR 42501
+SELECT * FROM v ORDER BY id;	1|k\n2|via\n3|k\n5|k
+ALTER VIEW v OWNER TO jd_missing;	ERROR 42704
+ALTER VIEW v OWNER TO current_user;	
+REVOKE EXECUTE ON FUNCTION f(int) FROM PUBLIC;	
+REVOKE EXECUTE ON FUNCTION f(text) FROM PUBLIC;	ERROR 42883
+REVOKE USAGE ON TYPE mood FROM PUBLIC;	
+REVOKE USAGE ON DOMAIN pos FROM PUBLIC;	
+GRANT USAGE ON SEQUENCE q TO jd_ann;	
+GRANT USAGE ON SCHEMA app TO jd_ann;	
+SELECT f(1);	ERROR 42501
+SELECT nextval('q');	1
+SELECT setval('q', 5);	ERROR 42501
+SELECT 'ok'::mood;	ok
+CREATE TEMP TABLE r (m mood);	ERROR 42501
+CREATE TEMP TABLE r (m pos);	ERROR 42501
+SELECT * FROM app.inner_t;	ERROR 42501
+CREATE TABLE app.mine (id int);	ERROR 42501
+SELECT 5::pos;	5
+GRANT CREATE ON SCHEMA app TO jd_ann;	
+GRANT SELECT ON app.inner_t TO jd_ann;	
+GRANT EXECUTE ON FUNCTION f TO jd_ann WITH GRANT OPTION;	
+CREATE TABLE app.mine (id serial PRIMARY KEY, n int GENERATED ALWAYS AS IDENTITY);	
+INSERT INTO app.mine DEFAULT VALUES;	
+SELECT * FROM app.mine;	1|1
+SELECT * FROM app.inner_t;	
+CREATE INDEX ON app.mine (n);	
+CREATE INDEX ON app.inner_t (id);	ERROR 42501
+CREATE TABLE app.ref (id int REFERENCES plain);	ERROR 42501
+GRANT EXECUTE ON FUNCTION f(int) TO jd_bob;	
+GRANT SELECT ON app.mine TO jd_bob;	
+ALTER TABLE app.mine ADD z int;	
+ALTER TABLE app.mine SET SCHEMA public;	ERROR 42501
+ALTER TABLE app.mine OWNER TO jd_bob;	ERROR 42501
+DROP TABLE app.inner_t;	ERROR 42501
+DROP SCHEMA app;	ERROR 42501
+SELECT f(2);	3
+SELECT * FROM app.mine;	ERROR 42501
+SELECT f(2);	3
+SELECT * FROM app.mine;	1|1|<NULL>
+GRANT USAGE ON SCHEMA app TO jd_bob;	
+GRANT REFERENCES (id) ON plain TO jd_ann;	
+CREATE TABLE app.ref (id int REFERENCES plain);	
+CREATE TABLE app.ref2 (id int REFERENCES t);	ERROR 42501
+DROP TABLE app.ref;	
+SELECT id, n, z FROM app.mine;	1|1|<NULL>
+DROP TABLE app.mine;	ERROR 42501
+INSERT INTO app.mine DEFAULT VALUES;	ERROR 42501
+GRANT INSERT, SELECT ON plain TO jd_ann;	
+ALTER TABLE plain ADD FOREIGN KEY (t_id) REFERENCES t ON DELETE CASCADE;	
+INSERT INTO plain VALUES (100, 1);	
+INSERT INTO plain VALUES (101, 999);	ERROR 23503
+DELETE FROM t WHERE id = 1;	
+SELECT * FROM plain;	
+GRANT SELECT ON plain TO jd_ann WITH GRANT OPTION;	
+GRANT SELECT ON plain TO jd_bob;	
+GRANT INSERT ON plain TO jd_bob;	
+GRANT SELECT, INSERT ON plain TO jd_bob;	
+GRANT ALL ON plain TO jd_bob;	
+GRANT SELECT ON plain TO jd_bob GRANTED BY jd_bob;	ERROR 42501
+SELECT grantor = current_user, grantee, privilege_type, is_grantable, with_hierarchy FROM information_schema.table_privileges WHERE table_name = 'plain' AND grantee LIKE 'jd%' ORDER BY 1, 2, 3;	f|jd_bob|SELECT|NO|YES\nt|jd_ann|DELETE|NO|NO\nt|jd_ann|INSERT|NO|NO\nt|jd_ann|SELECT|YES|YES
+REVOKE SELECT ON plain FROM jd_ann;	ERROR 2BP01
+REVOKE GRANT OPTION FOR SELECT ON plain FROM jd_ann;	ERROR 2BP01
+REVOKE GRANT OPTION FOR SELECT ON plain FROM jd_ann CASCADE;	
+SELECT grantee, privilege_type, is_grantable FROM information_schema.table_privileges WHERE table_name = 'plain' AND grantee LIKE 'jd%' ORDER BY 1, 2;	jd_ann|DELETE|NO\njd_ann|INSERT|NO\njd_ann|SELECT|NO
+GRANT SELECT ON plain TO PUBLIC WITH GRANT OPTION;	ERROR 0LP01
+GRANT SELECT ON plain TO jd_missing;	ERROR 42704
+GRANT SHINY ON plain TO jd_ann;	ERROR 42601
+GRANT USAGE ON plain TO jd_ann;	ERROR 0LP01
+GRANT EXECUTE ON plain TO jd_ann;	ERROR 0LP01
+GRANT SELECT ON SCHEMA app TO jd_ann;	ERROR 0LP01
+GRANT DELETE (id) ON plain TO jd_ann;	ERROR 0LP01
+GRANT SELECT (nope) ON plain TO jd_ann;	ERROR 42703
+GRANT SELECT ON nope TO jd_ann;	ERROR 42P01
+GRANT SELECT ON SEQUENCE plain TO jd_ann;	ERROR 42809
+GRANT SELECT ON TABLE q TO jd_ann;	
+GRANT USAGE ON TABLE q TO jd_ann;	
+GRANT EXECUTE ON FUNCTION p() TO jd_ann;	ERROR 42809
+GRANT EXECUTE ON PROCEDURE p() TO jd_ann;	
+GRANT EXECUTE ON ROUTINE p() TO jd_ann;	
+GRANT USAGE ON TYPE pos TO jd_ann;	
+GRANT USAGE ON DOMAIN mood TO jd_ann;	ERROR 42809
+GRANT USAGE ON SCHEMA nope TO jd_ann;	ERROR 3F000
+GRANT SELECT ON ALL TABLES IN SCHEMA app TO jd_none;	
+GRANT SELECT ON ALL TABLES IN SCHEMA nope TO jd_none;	ERROR 3F000
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO jd_none;	
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO jd_none;	
+GRANT SELECT ON plain, plain TO jd_none, jd_none;	
+SELECT has_table_privilege('jd_ann', 'plain', 'SELECT'), has_table_privilege('jd_ann', 'plain', 'insert'), has_table_privilege('jd_ann', 'plain', 'UPDATE, DELETE');	t|t|t
+SELECT has_table_privilege('jd_bob', 't', 'SELECT'), has_table_privilege('jd_none', 't', 'SELECT'), has_table_privilege('public', 't', 'SELECT');	t|f|f
+SELECT has_table_privilege('plain', 'SELECT WITH GRANT OPTION'), has_table_privilege('jd_ann', 'plain', 'SELECT WITH GRANT OPTION');	t|f
+SELECT has_table_privilege('jd_ann', 'plain', 'shiny');	ERROR 22023
+SELECT has_table_privilege('jd_ann', 'plain', 'USAGE');	ERROR 22023
+SELECT has_table_privilege('jd_ann', 'nope', 'SELECT');	ERROR 42P01
+SELECT has_table_privilege('jd_missing', 'plain', 'SELECT');	ERROR 42704
+SELECT has_table_privilege('jd_ann', NULL, 'SELECT');	<NULL>
+SELECT has_table_privilege('jd_ann', 'public.plain', ' select ,update ');	t
+SELECT has_table_privilege('jd_ann', 'q', 'SELECT');	t
+SELECT has_column_privilege('jd_ann', 't', 'a', 'SELECT'), has_column_privilege('jd_bob', 't', 'a', 'SELECT'), has_any_column_privilege('jd_ann', 't', 'SELECT');	f|t|f
+SELECT has_column_privilege('jd_ann', 't', 'nope', 'SELECT');	ERROR 42703
+SELECT has_column_privilege('jd_ann', 't', 'a', 'DELETE');	ERROR 22023
+SELECT has_schema_privilege('jd_ann', 'app', 'USAGE'), has_schema_privilege('jd_ann', 'app', 'CREATE'), has_schema_privilege('jd_bob', 'app', 'CREATE'), has_schema_privilege('jd_bob', 'public', 'USAGE'), has_schema_privilege('jd_bob', 'public', 'CREATE');	t|t|f|t|f
+SELECT has_schema_privilege('jd_ann', 'nope', 'USAGE');	ERROR 3F000
+SELECT has_schema_privilege('jd_ann', 'information_schema', 'USAGE'), has_schema_privilege('jd_ann', 'pg_catalog', 'CREATE');	t|f
+SELECT has_sequence_privilege('jd_ann', 'q', 'USAGE'), has_sequence_privilege('jd_ann', 'q', 'UPDATE'), has_sequence_privilege('jd_none', 'q', 'USAGE');	t|f|t
+SELECT has_sequence_privilege('jd_ann', 'plain', 'USAGE');	ERROR 42809
+SELECT has_function_privilege('jd_ann', 'f(int)', 'EXECUTE'), has_function_privilege('jd_own', 'f(integer)', 'EXECUTE'), has_function_privilege('jd_own', 'peek()', 'EXECUTE');	t|f|t
+SELECT has_function_privilege('jd_ann', 'f(text)', 'EXECUTE');	ERROR 42883
+SELECT has_function_privilege('jd_ann', 'f', 'EXECUTE');	ERROR 22P02
+SELECT has_function_privilege('jd_ann', 'lower(text)', 'EXECUTE');	t
+SELECT has_type_privilege('jd_ann', 'mood', 'USAGE'), has_type_privilege('jd_ann', 'pos', 'USAGE'), has_type_privilege('jd_ann', 'int', 'USAGE');	f|t|t
+SELECT has_type_privilege('jd_ann', 'nope', 'USAGE');	ERROR 42704
+SELECT has_database_privilege('jd_ann', current_database(), 'TEMP'), has_database_privilege('jd_ann', current_database(), 'CREATE'), has_database_privilege('jd_ann', current_database(), 'CONNECT');	t|f|t
+SELECT has_database_privilege('jd_ann', 'jd_nope', 'CONNECT');	ERROR 3D000
+SELECT pg_typeof(has_table_privilege('plain', 'SELECT'));	boolean
+SELECT has_table_privilege('plain');	ERROR 42883
+GRANT SELECT (a), UPDATE (b) ON t TO jd_ann;	
+SELECT grantee, column_name, privilege_type, is_grantable FROM information_schema.column_privileges WHERE table_name = 't' AND grantee LIKE 'jd%' ORDER BY 1, 2, 3;	jd_ann|a|SELECT|NO\njd_ann|b|UPDATE|NO\njd_bob|a|INSERT|NO\njd_bob|b|INSERT|NO\njd_bob|id|INSERT|NO\njd_grp|a|SELECT|NO\njd_grp|b|SELECT|NO\njd_grp|id|SELECT|NO\njd_own|a|SELECT|NO\njd_own|b|SELECT|NO\njd_own|id|SELECT|NO
+SELECT grantee, routine_name, privilege_type, is_grantable FROM information_schema.routine_privileges WHERE routine_schema = 'public' AND grantee <> current_user ORDER BY 2, 1;	jd_ann|f|EXECUTE|YES\njd_bob|f|EXECUTE|NO\njd_none|f|EXECUTE|NO\nPUBLIC|p|EXECUTE|NO\njd_ann|p|EXECUTE|NO\nPUBLIC|peek|EXECUTE|NO\njd_none|peek|EXECUTE|NO
+SELECT grantee, object_name, object_type, privilege_type, is_grantable FROM information_schema.usage_privileges WHERE object_schema = 'public' AND grantee <> current_user ORDER BY 2, 1;	jd_ann|pos|DOMAIN|USAGE|NO\njd_ann|q|SEQUENCE|USAGE|NO\njd_none|q|SEQUENCE|USAGE|NO
+SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema IN ('public', 'app') ORDER BY 1, 2;	app|inner_t\napp|mine\npublic|plain\npublic|t\npublic|v
+SELECT table_name, column_name FROM information_schema.columns WHERE table_schema IN ('public', 'app') ORDER BY 1, 2;	inner_t|id\nmine|id\nmine|n\nmine|z\nplain|id\nplain|t_id\nt|a\nt|b\nv|a\nv|id
+SELECT table_name, constraint_type FROM information_schema.table_constraints WHERE table_schema = 'public' AND constraint_type <> 'CHECK' ORDER BY 1, 2;	plain|FOREIGN KEY\nplain|PRIMARY KEY\nt|PRIMARY KEY
+SELECT table_name, view_definition IS NULL FROM information_schema.views WHERE table_schema = 'public';	v|t
+SELECT routine_name, routine_definition IS NULL FROM information_schema.routines WHERE routine_schema = 'public' ORDER BY 1;	f|t\np|t\npeek|t
+SELECT sequence_schema, sequence_name FROM information_schema.sequences ORDER BY 1, 2;	app|mine_id_seq\npublic|q
+SELECT domain_name FROM information_schema.domains WHERE domain_schema = 'public';	pos
+SELECT schema_name FROM information_schema.schemata WHERE schema_name IN ('public', 'app') ORDER BY 1;	app\npublic
+SELECT grantee, table_name, privilege_type FROM information_schema.role_table_grants WHERE table_schema = 'public' ORDER BY 1, 2, 3;	jd_ann|plain|DELETE\njd_ann|plain|INSERT\njd_ann|plain|SELECT\njd_ann|v|SELECT\njd_ann|v|UPDATE
+SELECT grantee, table_name, column_name, privilege_type FROM information_schema.role_column_grants WHERE table_schema = 'public' ORDER BY 1, 2, 3, 4;	jd_ann|plain|id|INSERT\njd_ann|plain|id|REFERENCES\njd_ann|plain|id|SELECT\njd_ann|plain|t_id|INSERT\njd_ann|plain|t_id|SELECT\njd_ann|t|a|SELECT\njd_ann|t|b|UPDATE\njd_ann|v|a|SELECT\njd_ann|v|a|UPDATE\njd_ann|v|id|SELECT\njd_ann|v|id|UPDATE
+SELECT table_name FROM information_schema.tables WHERE table_schema IN ('public', 'app') ORDER BY 1;	t
+ALTER TABLE plain OWNER TO jd_own;	
+SELECT grantee, privilege_type FROM information_schema.table_privileges WHERE table_name = 'plain' AND grantee = 'jd_own' ORDER BY 2;	jd_own|DELETE\njd_own|INSERT\njd_own|REFERENCES\njd_own|SELECT\njd_own|TRIGGER\njd_own|TRUNCATE\njd_own|UPDATE
+ALTER TABLE plain OWNER TO jd_missing;	ERROR 42704
+ALTER TABLE nope OWNER TO jd_own;	ERROR 42P01
+ALTER TABLE IF EXISTS nope OWNER TO jd_own;	
+ALTER FUNCTION f(int) OWNER TO jd_own;	
+ALTER SEQUENCE q OWNER TO jd_own;	
+ALTER TYPE mood OWNER TO jd_own;	
+ALTER DOMAIN pos OWNER TO jd_own;	
+ALTER SCHEMA app OWNER TO jd_own;	
+ALTER PROCEDURE p() OWNER TO jd_own;	
+SELECT schema_name, schema_owner FROM information_schema.schemata WHERE schema_name = 'app';	app|jd_own
+ALTER TABLE plain ADD extra int;	
+SELECT * FROM plain;	
+INSERT INTO plain (id, t_id) VALUES (1, 2);	
+REVOKE SELECT ON plain FROM jd_own;	
+SELECT * FROM plain;	ERROR 42501
+GRANT SELECT ON plain TO jd_own;	
+SELECT count(*) FROM plain;	1
+ALTER TABLE plain OWNER TO jd_ann;	ERROR 42501
+ALTER TABLE plain RENAME TO plain2;	ERROR 42501
+CREATE TABLE app.x (id int);	
+DROP TABLE app.inner_t;	
+ALTER TYPE mood ADD VALUE 'meh';	
+ALTER SEQUENCE q RESTART WITH 50;	
+SELECT nextval('q');	50
+DROP FUNCTION f(int);	
+ALTER SCHEMA app RENAME TO app2;	ERROR 42501
+DROP SCHEMA app CASCADE;	
+CREATE INDEX plain_t ON plain (t_id);	ERROR 42501
+SELECT grantee, privilege_type FROM information_schema.table_privileges WHERE table_name = 'plain' ORDER BY 1, 2;	jd_ann|DELETE\njd_ann|INSERT\njd_ann|SELECT\njd_none|SELECT\njd_own|DELETE\njd_own|INSERT\njd_own|REFERENCES\njd_own|SELECT\njd_own|TRIGGER\njd_own|TRUNCATE\njd_own|UPDATE
+CREATE SCHEMA AUTHORIZATION jd_ann;	
+CREATE SCHEMA named AUTHORIZATION jd_bob;	
+CREATE SCHEMA other AUTHORIZATION jd_missing;	ERROR 42704
+SELECT schema_name, schema_owner FROM information_schema.schemata WHERE schema_owner LIKE 'jd%' ORDER BY 1;	jd_ann|jd_ann\nnamed|jd_bob
+CREATE TABLE jd_ann.t (id int);	
+SELECT table_schema FROM information_schema.tables WHERE table_name = 't' ORDER BY 1;	jd_ann\npublic
+SELECT * FROM t;	
+CREATE TABLE named.t (id int);	ERROR 42501
+CREATE MATERIALIZED VIEW jd_ann.m AS SELECT 1 AS a;	
+REFRESH MATERIALIZED VIEW jd_ann.m;	
+DROP ROLE jd_ann;	ERROR 2BP01
+DROP ROLE jd_none;	ERROR 2BP01
+DROP SCHEMA jd_ann CASCADE;	
+DROP SCHEMA named CASCADE;	
+DROP SCHEMA public CASCADE;	
+CREATE SCHEMA public;	
+DROP ROLE jd_ann, jd_bob, jd_grp, jd_none, jd_own;	
+SELECT count(*) FROM information_schema.applicable_roles WHERE grantee LIKE 'jd%';	0
