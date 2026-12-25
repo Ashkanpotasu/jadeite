@@ -826,7 +826,7 @@ enum Kind {
     Refused(Error),
 }
 
-const PERMISSIONS: &str = "Jadeite has no roles and permissions";
+const PERMISSIONS: &str = "Jadeite does not check privileges yet";
 const REPLICATION: &str = "Jadeite has no logical replication";
 const STATISTICS: &str = "Jadeite keeps no planner statistics";
 
@@ -852,6 +852,8 @@ fn kind(sql: &str) -> Kind {
             let what = word(0).to_uppercase();
             Kind::Refused(sql_err("0A000", format!("{what} is not supported in a script, which is loaded in one transaction")))
         }
+        // `GRANT rola TO rola` to zwykła instrukcja; `ON` mają tylko uprawnienia do obiektów
+        ("grant" | "revoke", _) if !words.iter().any(|w| w == "on") => Kind::Ordinary,
         ("grant" | "revoke", _) | ("security", "label") => Kind::Skip(PERMISSIONS),
         ("alter", "default") if is(&["alter", "default", "privileges"]) => Kind::Skip(PERMISSIONS),
         ("alter" | "create" | "drop", "policy") => Kind::Skip(PERMISSIONS),

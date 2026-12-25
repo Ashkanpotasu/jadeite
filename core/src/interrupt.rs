@@ -172,6 +172,10 @@ mod tests {
         out += &comments.map(|r| format!("{:?}\n", r.unwrap().values())).collect::<String>();
         let tables = db.query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 1", &[]).unwrap();
         out += &tables.map(|r| format!("{:?}\n", r.unwrap().values())).collect::<String>();
+        for view in ["enabled_roles", "applicable_roles"] {
+            let roles = db.query(&format!("SELECT * FROM information_schema.{view}"), &[]).unwrap();
+            out += &roles.map(|r| format!("{:?}\n", r.unwrap().values())).collect::<String>();
+        }
         out + &format!("{:?}", db.indexes().unwrap())
     }
 
@@ -199,6 +203,9 @@ mod tests {
             "CREATE FUNCTION renamed(n int) RETURNS TABLE (c_id int, label text) LANGUAGE plpgsql AS 'BEGIN FOR c_id IN SELECT id FROM c WHERE id % 60 = n LOOP \
                  UPDATE t SET s = ''r'' || c_id WHERE id = c_id RETURNING s INTO label; RETURN NEXT; END LOOP; RETURN QUERY DELETE FROM c WHERE id % 60 = n RETURNING id, ''gone''::text; END'",
             "CREATE PROCEDURE counted(n int, OUT total bigint) LANGUAGE plpgsql AS 'BEGIN UPDATE t SET a = a + 1000000 WHERE id % 70 = n; SELECT count(*) INTO total FROM renamed(n); END'",
+            "CREATE ROLE staff",
+            "CREATE ROLE staff_admin",
+            "CREATE ROLE staff_admin2",
             "CREATE TABLE numbers (id TEXT PRIMARY KEY, n INT)",
             "INSERT INTO numbers VALUES ('inv', 0)",
             "CREATE FUNCTION next_no() RETURNS integer LANGUAGE sql AS 'UPDATE numbers SET n = n + 1 RETURNING n'",
@@ -245,6 +252,10 @@ mod tests {
             "INSERT INTO t (id, s) SELECT c_id + 60000, label FROM renamed(7) WHERE label <> 'gone'",
             "CALL counted(8, NULL)",
             "ALTER TABLE t ADD COLUMN later INT DEFAULT 3 CHECK (later > 0), ADD CONSTRAINT late_check CHECK (id > 0) NOT VALID, VALIDATE CONSTRAINT late_check",
+            "CREATE USER anna PASSWORD 'x' IN ROLE staff ADMIN staff_admin",
+            "GRANT anna, staff TO staff_admin2",
+            "REVOKE staff FROM anna, staff_admin2",
+            "DROP ROLE anna, staff, staff_admin2",
             "INSERT INTO inv (id) SELECT n FROM generate_series(1, 60) n",
             "UPDATE inv SET id = id + 5, no = DEFAULT WHERE id > 20",
             "ALTER TABLE inv ADD COLUMN extra INT DEFAULT next_no()",

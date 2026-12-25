@@ -1753,3 +1753,13 @@ Testy: `tests/quantified.rs` (także losowe porównanie z warunkami zapisanymi o
 
 Próba przejścia z 0.11.0 powtórzona na końcowym kodzie: 7392 linie wyników takie same (baza zwykła, zaszyfrowana i „po awarii”), odtwarzanie z kopii i archiwum działa, a 0.11.0 odrzuca format 28 czytelnym błędem. Zależności: tylko `cc` (narzędzie budowania), `cargo audit` bez uwag.
 Pomiary znalazły jedno zwolnienie (dwa rzadkie słowa w GIN, poprawione; test `rare_and_common_words_together`). Liczby: koniec `benchmarks.md`.
+
+## 25a1: role i członkostwo (25 grudnia 2026)
+
+Pierwszy z pięciu kroków uprawnień. Decyzje właściciela: role leżą w pliku bazy, połączenie bez serwera to administrator (uprawnienia włącza `SET ROLE`), po TCP hasło serwera daje pełne prawa, a zakres jest pełny jak w PostgreSQL.
+
+- `CREATE`/`ALTER`/`DROP ROLE | USER | GROUP`, `GRANT rola TO rola` z opcjami `ADMIN`, `INHERIT`, `SET` i `GRANTED BY`, `REVOKE` (także samej opcji, `CASCADE`), `COMMENT ON ROLE`; reguły z PostgreSQL 16+ (`CREATEROLE` nie wystarcza, potrzebne jest `ADMIN` na danej roli).
+- `SET [LOCAL] ROLE`, `SET SESSION AUTHORIZATION`, `RESET`, `SHOW role | session_authorization | is_superuser`; cofają się z transakcją i savepointem. `current_user`, `session_user`, `pg_has_role`, trzy widoki `information_schema`, `"$user"` na ścieżce.
+- Format 29: dwa nowe rodzaje wpisów w katalogu. Hasła jako Argon2id, sprawdzać będzie je dopiero logowanie (25a5).
+- Znalezione przy okazji: wczytywanie skryptów pomijało każde `GRANT`, więc `GRANT rola TO rola` zniknęłoby po cichu; teraz pomijane jest tylko `GRANT ... ON`.
+- Testy: model losowego członkostwa, wspólne plany z dwóch sesji z różnymi rolami, plik `format29_roles.jdt`, psucie stron, przerywanie instrukcji, JDBC. Sonda `roles.sql` ma dyrektywę `-- role: nazwa`, bo każda linia to osobne połączenie.

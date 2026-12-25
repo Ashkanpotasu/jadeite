@@ -26,6 +26,7 @@ use super::explain;
 use super::expr::{Binder, Bound, Lookup, Merged, RunSubquery, ScopeTable, TableRow, Session, SharedRow, Subqueries, Subquery, SubqueryKind, Ty, assign, eval, eval_bool, in_schema, typed};
 use super::foreign::{self, Deferred, Effects};
 use super::parser::{ChangeKind, Parsed, PlanKey, SharedChange, SharedPlan};
+use super::roles;
 use super::routine::{self, Host, InUse};
 use super::plan::{self, Context, bind_items_with_derivations};
 use super::run::{Cx, KeyedRow, Query, bucket, column_set, mark, project};
@@ -94,6 +95,8 @@ pub struct Rows<'a> {
     state: State<'a>,
     /// Strefa sesji, w której działa zapytanie (wiersze powstają dopiero przy czytaniu).
     zone: Option<Arc<SessionZone>>,
+    /// Role, z którymi działa instrukcja (`current_user` w wierszach czytanych później).
+    acting: roles::Identity,
     /// Mapa typów `ENUM` z chwili wykonania zapytania (do nazw kolumn i leniwego czytania).
     enums: Option<Arc<EnumMap>>,
     /// Mapa domen z chwili wykonania zapytania (do leniwego czytania i protokołu).
@@ -114,7 +117,7 @@ enum State<'a> {
 impl<'a> Rows<'a> {
     pub(crate) fn ready(columns: Arc<[ColumnInfo]>, rows: Vec<Vec<Value>>) -> Rows<'a> {
         let rows: Vec<Row> = rows.into_iter().map(|values| Row { columns: columns.clone(), values }).collect();
-        Rows { columns, state: State::Ready(rows.into_iter()), zone: None, enums: enum_type::current(), domains: domain::current(), seen: seqmem::Reading::NONE }
+        Rows { columns, state: State::Ready(rows.into_iter()), zone: None, acting: roles::acting(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::Reading::NONE }
     }
 
     /// Liczba wierszy gotowego wyniku.
@@ -170,9 +173,9 @@ impl<'a> Rows<'a> {
 
     /// Liczy wszystkie wiersze od razu i uwalnia źródło danych.
     pub(crate) fn into_ready<'b>(self) -> Result<Rows<'b>> {
-        let (columns, zone, enums, domains) = (self.columns.clone(), self.zone.clone(), self.enums.clone(), self.domains.clone());
+        let (columns, zone, acting, enums, domains) = (self.columns.clone(), self.zone.clone(), self.acting, self.enums.clone(), self.domains.clone());
         let rows: Vec<Row> = self.collect::<Result<_>>()?;
-        Ok(Rows { columns, state: State::Ready(rows.into_iter()), zone, enums, domains, seen: seqmem::Reading::NONE })
+        Ok(Rows { columns, state: State::Ready(rows.into_iter()), zone, acting, enums, domains, seen: seqmem::Reading::NONE })
     }
 }
 
@@ -187,6 +190,7 @@ impl Iterator for Rows<'_> {
                 super::routine::enter();
                 // UTC jest zwykle już ustawione, a zmiana strefy kosztuje
                 let _zone = (self.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&self.zone));
+                let _acting = roles::enter(self.acting);
                 let _enums = self.enums.as_ref().map(|_| enum_type::enter(self.enums.clone()));
                 let _domains = self.domains.as_ref().map(|_| domain::enter(self.domains.clone()));
                 let _seen = seqmem::Swapped::new(&mut self.seen.session);
@@ -809,7 +813,7 @@ pub(crate) fn select<'a>(mut source: Source<'a>, shared: &'a Shared, env: Env, p
     if p.reusable && !env.private && env.ctes.is_none() && env.vars.is_none() {
         let known = shared_plan(&mut source, env, p, s)?;
         let running = (cx(source, Cow::Owned(env.params.to_vec())), Query::new(known.plan.clone()));
-        return Ok((Rows { columns: known.columns.clone(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::Reading::current() }, Used::default()));
+        return Ok((Rows { columns: known.columns.clone(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), acting: roles::acting(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::Reading::current() }, Used::default()));
     }
     let session = Session::new(&mut source, &env.shared.objects, env.private, writer).with_search_path(env.search_path());
     let (session, points) = if writer { let (s, p) = session.with_points(); (s, Some(p)) } else { (session, None) };
@@ -817,7 +821,7 @@ pub(crate) fn select<'a>(mut source: Source<'a>, shared: &'a Shared, env: Env, p
     let sequences = session.into_used();
     let running = (cx(source, Cow::Borrowed(&[])), Query::new(Arc::new(plan)));
     note_query(env, &running)?;
-    Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::Reading::current() }, Used { sequences, points }))
+    Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), acting: roles::acting(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::Reading::current() }, Used { sequences, points }))
 }
 
 /// `WITH` ze zmianami danych: na liście (18c), jako główna instrukcja (`body`, 0.7.0) albo tu i tu. Jak w PostgreSQL
@@ -851,7 +855,7 @@ fn with_changes(w: &mut WriteView, env: Env, s: &Select, body: Option<&Statement
             };
             let running = (env.cx_rw(&mut read, w), Query::new(Arc::new(plan)));
             note_query(env, &running)?;
-            let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::Reading::current() }.into_ready()?;
+            let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), acting: roles::acting(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::Reading::current() }.into_ready()?;
             points = local_pts;
             Outcome { rows: Some(rows), ..Outcome::default() }
         }
@@ -1116,6 +1120,11 @@ fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Re
                 super::comment::require(w, env, on, *if_exists)?;
             }
         }
+        Statement::CreateRole { name, options } => roles::change::create(w, env, name, options)?,
+        Statement::AlterRole { role, change } => roles::change::alter(w, env, role, change)?,
+        Statement::DropRole { roles, if_exists } => roles::change::drop(w, env, roles, *if_exists)?,
+        Statement::GrantRole { roles, members, options, by } => roles::change::grant(w, env, roles, members, *options, by.as_ref())?,
+        Statement::RevokeRole { roles, members, option, by, cascade } => roles::change::revoke(w, env, roles, members, *option, by.as_ref(), *cascade)?,
         Statement::CreateSchema { name, if_not_exists } => ddl::create_schema(w, env, name, *if_not_exists)?,
         Statement::DropSchema { names, if_exists, cascade } => ddl::drop_schema(w, env, names, *if_exists, *cascade)?,
         Statement::AlterSchemaRename { name, new_name } => ddl::alter_schema_rename(w, env, name, new_name)?,
@@ -1212,7 +1221,7 @@ fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Re
             ddl::truncate(w, env, names, *restart, *cascade)?;
         }
         Statement::Explain(..) => return Err(sql_err("XX000", "nested EXPLAIN")), // parser na to nie pozwala
-        Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } => return Err(super::settings::no_session()),
+        Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } | Statement::SetRole { .. } => return Err(super::settings::no_session()),
         Statement::Listen(_) | Statement::Unlisten(_) | Statement::Notify { .. } => crate::notify::with_session("LISTEN/NOTIFY", |n| crate::notify::run(n, stmt))?,
         Statement::SetConstraints { names, deferred } => foreign::set_constraints(w, env, names.as_deref(), *deferred)?,
         Statement::Savepoint(c) => return Err(super::outside_transaction(c)),

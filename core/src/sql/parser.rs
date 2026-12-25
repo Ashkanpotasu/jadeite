@@ -67,7 +67,7 @@ const FUTURE_TYPES: &[&str] = &[
 ];
 
 /// Dlaczego klauzula nic nie robi – druga część ostrzeżenia ([`Parser::ignore`]).
-const NO_ROLES: &str = "Jadeite has no roles";
+const NO_ROLES: &str = "Jadeite does not check owners and privileges yet";
 const ONE_FILE: &str = "the whole database is one file";
 const OWN_STORAGE: &str = "Jadeite chooses how data is stored itself";
 const OWN_ESTIMATES: &str = "the planner reads estimates straight from the data";
@@ -89,7 +89,7 @@ fn no_effect(on: CommentOn) -> Statement {
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
 const FUTURE_STATEMENTS: &[&str] = &[
     "analyze", "begin", "checkpoint", "close", "cluster", "commit", "deallocate", "declare", "discard", "end", "execute", "fetch",
-    "grant", "lock", "move", "prepare", "release", "revoke", "rollback", "savepoint", "start",
+    "lock", "move", "prepare", "release", "rollback", "savepoint", "start",
     "vacuum",
 ];
 
@@ -771,6 +771,7 @@ pub fn rename_in_expr(text: &str, old: &str, new: &str, table: bool) -> Result<S
 
 mod copy;
 mod json;
+mod roles;
 pub mod plpgsql;
 
 struct Parser<'a> {
@@ -1450,6 +1451,8 @@ impl<'a> Parser<'a> {
                 self.eat_kw("restrict");
                 Ok(Statement::DropIndex { names, if_exists })
             }
+            "create" | "drop" | "alter" if ["role", "user", "group"].iter().any(|w| self.is_kw_at(1, w)) && !self.is_kw_at(2, "mapping") => self.role_statement(&word),
+            "grant" | "revoke" => self.grant_or_revoke(word == "grant"),
             "create" | "drop" | "alter" => {
                 let Tok::Word(what) = self.peek_at(1).clone() else {
                     self.advance();
@@ -1666,6 +1669,12 @@ impl<'a> Parser<'a> {
             if self.eat_kw("all") {
                 return Ok(Statement::Reset { name: None });
             }
+            if self.eat_kw("role") {
+                return Ok(Statement::SetRole { session: false, role: None, local: false });
+            }
+            if self.eat_kws(&["session", "authorization"]) || self.eat_kw("session_authorization") {
+                return Ok(Statement::SetRole { session: true, role: None, local: false });
+            }
             return Ok(Statement::Reset { name: Some(self.parameter_name()?) });
         }
         self.expect_kw("set")?;
@@ -1686,10 +1695,14 @@ impl<'a> Parser<'a> {
             self.advance();
             return Ok(Statement::Set { name: Name { text: "search_path".into(), pos }, values: vec![SetArg::String(s)], local });
         }
-        for special in [&["transaction"][..], &["session", "characteristics"], &["session", "authorization"], &["role"], &["names"]] {
+        for special in [&["transaction"][..], &["session", "characteristics"], &["names"]] {
             if special.iter().enumerate().all(|(n, kw)| self.is_kw_at(n, kw)) {
                 return Err(self.unsupported(&format!("SET {}", special.join(" ").to_uppercase())));
             }
+        }
+        let authorization = self.eat_kws(&["session", "authorization"]);
+        if authorization || self.is_kw("role") || self.is_kw("session_authorization") {
+            return self.set_role(authorization, local);
         }
         let name = self.parameter_name()?;
         if !self.eat_kw("to") {
@@ -2061,8 +2074,9 @@ impl<'a> Parser<'a> {
                 return Ok(Statement::NoEffect { on: None, if_exists: false });
             }
             "aggregate" => CommentOn::Routine(self.aggregate_ref()?, RoutineKind::Aggregate),
+            "role" => CommentOn::Role(self.role_spec()?),
             "access" | "cast" | "conversion" | "database" | "event" | "foreign" | "language" | "large" | "operator" | "policy"
-            | "procedural" | "property" | "publication" | "role" | "rule" | "server" | "statistics" | "subscription" | "tablespace" | "text" | "transform" => {
+            | "procedural" | "property" | "publication" | "rule" | "server" | "statistics" | "subscription" | "tablespace" | "text" | "transform" => {
                 return Err(sql_err_at("0A000", format!("COMMENT ON {} is not supported", kind.to_uppercase()), pos));
             }
             _ => {
@@ -6133,8 +6147,9 @@ impl<'a> Parser<'a> {
                     let (select, h) = self.subquery()?;
                     return Ok((Expr::ArraySelect(select, pos), self.check_height(h + 1)?));
                 }
-                "current_user" | "session_user" | "user" => {
-                    return Err(self.unsupported(&w.to_uppercase()));
+                "current_user" | "current_role" | "session_user" | "system_user" | "user" => {
+                    self.advance();
+                    return Ok((Expr::Call { schema: None, name: w.clone(), args: vec![], star: false, distinct: false, variadic: false, agg: None, pos }, 1));
                 }
                 "row" if matches!(self.peek_at(1), Tok::Op("(")) => {
                     self.i += 2;

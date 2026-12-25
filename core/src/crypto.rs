@@ -113,18 +113,57 @@ impl Xaes {
 
 /// Szyfr z klucza policzonego z hasła i parametrów zapisanych w bloku klucza.
 fn password_cipher(password: &Password, block: &PageBuf) -> Result<Xaes> {
-    let [m, t, p] = [32, 36, 40].map(|off| get_u32(block, off));
+    let key = stretch(password.0.as_bytes(), &block[48..64], [32, 36, 40].map(|off| get_u32(block, off)))?;
+    Ok(Xaes::new(&key))
+}
+
+/// Argon2id: 32 bajty z hasła i soli. `cost` jak w [`COST`].
+fn stretch(password: &[u8], salt: &[u8], [m, t, p]: [u32; 3]) -> Result<Zeroizing<[u8; 32]>> {
     // granice, żeby uszkodzony plik nie wymusił gigantycznej alokacji lub godzin liczenia
     let params = match (m, t, p) {
         (..=0x10_0000, ..=100, ..=64) => argon2::Params::new(m, t, p, Some(32)).ok(),
         _ => None,
     };
-    let params = params.ok_or_else(|| Error::Corruption("invalid password parameters in key block".into()))?;
-    let mut key = Zeroizing::new([0u8; 32]);
+    let params = params.ok_or_else(|| Error::Corruption("invalid password parameters".into()))?;
+    let mut out = Zeroizing::new([0u8; 32]);
     argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
-        .hash_password_into(password.0.as_bytes(), &block[48..64], &mut *key)
+        .hash_password_into(password, salt, &mut *out)
         .map_err(|e| Error::Io(std::io::Error::other(format!("password hashing failed: {e}"))))?;
-    Ok(Xaes::new(&key))
+    Ok(out)
+}
+
+/// Skrót hasła roli: z niego hasła nie da się odczytać, można tylko sprawdzić, czy podane jest dobre.
+#[derive(Clone, PartialEq)]
+pub struct PasswordHash {
+    cost: [u32; 3],
+    salt: [u8; 16],
+    hash: [u8; 32],
+}
+
+impl std::fmt::Debug for PasswordHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PasswordHash(***)")
+    }
+}
+
+impl PasswordHash {
+    /// Rozmiar zapisu w katalogu.
+    pub const SIZE: usize = 60;
+
+    pub fn new(password: &str) -> Result<PasswordHash> {
+        let salt = random()?;
+        Ok(PasswordHash { cost: COST, salt, hash: *stretch(password.as_bytes(), &salt, COST)? })
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let cost = self.cost.iter().flat_map(|n| n.to_le_bytes());
+        cost.chain(self.salt).chain(self.hash).collect()
+    }
+
+    pub fn from_bytes(b: &[u8; PasswordHash::SIZE]) -> Option<PasswordHash> {
+        let cost = [0, 4, 8].map(|i| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]));
+        Some(PasswordHash { cost, salt: b[12..28].try_into().ok()?, hash: b[28..].try_into().ok()? })
+    }
 }
 
 /// Klucz danych otwartej bazy.

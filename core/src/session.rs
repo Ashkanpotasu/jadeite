@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::{backup, rowlock};
-use crate::sql::{self, Prepared, SessionHandle, Settings};
+use crate::sql::{self, Prepared, RoleSource, SessionHandle, Settings};
 use crate::{Db, Error, Notification, ReadTransaction, Result, Rows, StatementInfo, SyncMode, Transaction, Value};
 
 /// Sesja: wykonuje SQL jak [`Db`], ale pamięta ustawienia zmienione przez `SET`
@@ -71,7 +71,7 @@ impl<'db> Session<'db> {
     pub fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
         let p = self.db.sql.prepare(sql, params)?;
         if p.is_session_command() && !p.is_select() {
-            p.session_command_in(&self.handle, self.db.pager.sync_mode())?;
+            self.command(&p)?;
             return Ok(0);
         }
         if let Some(path) = p.backup_target(params)? {
@@ -93,6 +93,12 @@ impl<'db> Session<'db> {
         result
     }
 
+    /// `SET`, `RESET`, `SHOW`, `LISTEN` i podobne.
+    fn command(&self, p: &Prepared) -> Result<Option<Rows<'static>>> {
+        let snap = self.db.pager.snapshot();
+        p.session_command_in(&self.handle, self.db.pager.sync_mode(), self.db.sql.role_source(&mut snap.view()))
+    }
+
     /// Jak [`Db::query`]; przyjmuje też `SHOW`.
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows<'db>> {
         let p = self.db.sql.prepare(sql, params)?;
@@ -100,7 +106,7 @@ impl<'db> Session<'db> {
             if !p.is_select() {
                 return Err(sql::no_rows());
             }
-            return p.session_command_in(&self.handle, self.db.pager.sync_mode())?.ok_or_else(sql::no_rows)?.into_ready();
+            return self.command(&p)?.ok_or_else(sql::no_rows)?.into_ready();
         }
         let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
         let result = self.db.query_prepared(&p, sql, params, &self.handle.current(), owner);
@@ -262,10 +268,10 @@ impl Scope {
         }
     }
 
-    pub(crate) fn command(&mut self, p: &Prepared, sync: SyncMode) -> Result<Option<Rows<'static>>> {
+    pub(crate) fn command(&mut self, p: &Prepared, sync: SyncMode, known: RoleSource) -> Result<Option<Rows<'static>>> {
         match self {
-            Scope::Detached(local) => p.session_command(None, Some(local), sync),
-            Scope::Session { handle, .. } => p.session_command_in(handle, sync),
+            Scope::Detached(local) => p.session_command(None, Some(local), sync, Some(known)),
+            Scope::Session { handle, .. } => p.session_command_in(handle, sync, known),
         }
     }
 

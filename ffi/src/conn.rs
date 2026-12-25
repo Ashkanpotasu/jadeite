@@ -417,7 +417,8 @@ impl Conn {
         }
         self.open_block();
         jadeite::check_interrupt()?; // anulowana w kolejce do połączenia albo między instrukcjami wsadu
-        if info.session {
+        // rola mogła powstać w tej transakcji, więc wybiera ją pisarz
+        if info.session && !(info.role && self.writer.is_some()) {
             return self.session_command(sql, params, info);
         }
         if let Some(w) = &mut self.writer {

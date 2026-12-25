@@ -80,33 +80,46 @@ fn differences(sql: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Ustawienia sesji z dyrektyw przed instrukcją.
+#[derive(Clone, Default)]
+struct Setup {
+    search_path: Option<String>,
+    role: Option<String>,
+}
+
 /// Wyrażenia albo instrukcje z pliku `.sql` (bez pustych linii i komentarzy), każde ze strefą i `search_path`
-/// z ostatnich linii `-- timezone: ...` oraz `-- search_path: ...`.
-fn expressions(sql: &Path) -> (bool, Vec<(String, Option<String>, String)>) {
+/// z ostatnich linii `-- timezone: ...` oraz `-- search_path: ...`; `-- role: ...` działa tak samo i trafia do `Setup`.
+fn expressions(sql: &Path) -> (bool, Vec<(String, Setup, String)>) {
     let content = std::fs::read_to_string(sql).unwrap();
     let statement_mode = content.lines().map(str::trim).find(|l| !l.is_empty()) == Some("-- mode: statements");
     let mut zone = "UTC".to_string();
-    let mut search_path = None;
+    let mut setup = Setup::default();
     let mut out = Vec::new();
     for line in content.lines().map(str::trim) {
         if let Some(z) = line.strip_prefix("-- timezone: ") {
             zone = z.to_string();
         } else if let Some(sp) = line.strip_prefix("-- search_path: ") {
             let sp = sp.trim();
-            search_path = (!sp.eq_ignore_ascii_case("default")).then(|| sp.to_string());
+            setup.search_path = (!sp.eq_ignore_ascii_case("default")).then(|| sp.to_string());
+        } else if let Some(role) = line.strip_prefix("-- role: ") {
+            setup.role = (role != "default").then(|| role.to_string());
         } else if !line.is_empty() && !line.starts_with("--") {
-            out.push((zone.clone(), search_path.clone(), line.to_string()));
+            out.push((zone.clone(), setup.clone(), line.to_string()));
         }
     }
     (statement_mode, out)
 }
 
-fn apply_session(session: &Session, zone: &str, search_path: Option<&str>) {
+fn apply_session(session: &Session, zone: &str, setup: &Setup) {
+    session.execute("RESET ROLE", &[]).unwrap();
     session.execute(&format!("SET TIME ZONE '{zone}'"), &[]).unwrap();
-    match search_path {
+    match &setup.search_path {
         Some(sp) => session.execute(&format!("SET search_path = {sp}"), &[]).unwrap(),
         None => session.execute("RESET search_path", &[]).unwrap(),
     };
+    if let Some(role) = &setup.role {
+        session.execute(&format!("SET ROLE {role}"), &[]).unwrap();
+    }
 }
 
 #[test]
@@ -144,9 +157,9 @@ fn compare_all() {
             eprintln!("{}: brak wyników z PostgreSQL – uruchom zadanie CI `postgres` (README.md)", sql.display());
             if statement_mode {
                 let probe = Db::memory().unwrap();
-                for (zone, search_path, stmt) in &ours {
+                for (zone, setup, stmt) in &ours {
                     let session = probe.session();
-                    apply_session(&session, zone, search_path.as_deref());
+                    apply_session(&session, zone, setup);
                     let _ = statement_result(&session, stmt);
                 }
             }
@@ -168,12 +181,12 @@ fn compare_all() {
         let probe = statement_mode.then(|| Db::memory().unwrap());
         let target = probe.as_ref().unwrap_or(&db);
         let mut session = target.session();
-        for ((zone, search_path, _), (expr, want)) in ours.iter().zip(pairs) {
+        for ((zone, setup, _), (expr, want)) in ours.iter().zip(pairs) {
             checked += 1;
             if statement_mode {
                 session = target.session(); // jak w `psql`: każda linia to nowe połączenie, więc bez cudzych tabel tymczasowych
             }
-            apply_session(&session, zone, search_path.as_deref());
+            apply_session(&session, zone, setup);
             let got = if statement_mode { statement_result(&session, expr) } else { result(&session, expr) };
             let ours = known.iter().find(|k| k.0 == expr).map(|k| k.1.as_str());
             if let Some(ours) = ours {

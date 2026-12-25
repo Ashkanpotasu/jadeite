@@ -42,7 +42,7 @@ fn clauses_without_effect_warn_and_check_names() {
     ] {
         ok(&s, sql);
     }
-    let owner = ["OWNER TO is ignored: Jadeite has no roles"];
+    let owner = ["OWNER TO is ignored: Jadeite does not check owners and privileges yet"];
     for what in [
         "SCHEMA app", "TYPE mood", "DOMAIN pos", "TABLE t", "TABLE ONLY public.t", "TABLE v", "TABLE m", "TABLE q", "VIEW v", "MATERIALIZED VIEW m",
         "SEQUENCE q", "FUNCTION f(integer)", "FUNCTION f", "PROCEDURE p()", "ROUTINE f(int)", "COLLATION ci", "TABLE IF EXISTS nope", "SEQUENCE IF EXISTS nope",

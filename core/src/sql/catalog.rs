@@ -41,6 +41,7 @@
 //! nie wymagają osobnej obsługi:
 //!   tabela (wersja 10), widok (4), domena (2): [liczba varint] i na komentarz [rodzaj u8 (`ON_*`)][numer varint][tekst];
 //!   sekwencja, enum i sortowanie (2), funkcja (3): [tekst, pusty = brak]; schemat: klucz [9] nazwa → [1][tekst, może być pusty]
+//! klucze [12] i [13]: role i członkostwa (format pliku 29), opisane w `roles.rs`
 //! (nazwy i teksty: [długość varint][bajty UTF-8])
 //! ```
 //! Parametr typu: długość VARCHAR; NUMERIC: precyzja * 65536 + skala (0 = brak); czas: cyfry ułamka sekundy.
@@ -66,6 +67,7 @@ use super::gist;
 use super::hnsw;
 use super::parser::parse_expr;
 use super::record::Shape;
+use super::roles::Roles;
 use super::interval::IntervalFields;
 use super::types::{DataType, Value};
 use super::zone::{self, Dependence, Literals};
@@ -683,6 +685,9 @@ impl Lookup for CatalogCollations<'_> {
             }
         }
     }
+    fn roles(&self) -> Result<Arc<Roles>> {
+        super::roles::load(&mut **self.pager.borrow_mut()).map(Arc::new)
+    }
     fn enum_by_id(&self, id: u32) -> Result<Option<Arc<EnumDef>>> {
         let mut p = self.pager.borrow_mut();
         load_enum_by_id(&mut **p, id).map(|o| o.map(Arc::new))
@@ -1258,7 +1263,7 @@ fn put_list(out: &mut Vec<u8>, list: &[usize]) {
     list.iter().for_each(|&c| put_varint(out, c as u64));
 }
 
-fn put_str(out: &mut Vec<u8>, s: &str) {
+pub(super) fn put_str(out: &mut Vec<u8>, s: &str) {
     put_varint(out, s.len() as u64);
     out.extend(s.as_bytes());
 }
@@ -2193,7 +2198,7 @@ pub fn type_name_taken<P: PageRead>(pager: P, schema: &str, name: &str) -> Resul
 
 /// Wolny numer obiektu. Numer nie wraca do obiegu w działającym procesie nawet po rollbacku –
 /// po nim rozpoznajemy stan sekwencji trzymany w pamięci.
-fn new_id<P: PageWrite>(pager: &mut P, objects: &Objects) -> Result<u32> {
+pub(super) fn new_id<P: PageWrite>(pager: &mut P, objects: &Objects) -> Result<u32> {
     let mut cat = BTree::new(pager, Root::Catalog);
     let saved = match cat.get(NEXT_ID)? {
         None => 1,
@@ -3677,6 +3682,7 @@ struct Known {
     enum_map: Option<Option<Arc<EnumMap>>>,
     /// Wszystkie domeny wg `type_id` (`Some(None)` = baza nie ma żadnych domen).
     domain_map: Option<Option<Arc<DomainMap>>>,
+    roles: Option<Arc<Roles>>,
 }
 
 impl Objects {
@@ -3694,6 +3700,19 @@ impl Objects {
             *k = Known { version, ..Known::default() };
         }
         put(&mut k);
+    }
+
+    /// Role i członkostwa.
+    pub fn roles(&self, p: &mut dyn PageRead, private: bool) -> Result<Arc<Roles>> {
+        let (version, private) = (p.header().schema_version, private || p.has_private_schema());
+        if !private && let Some(r) = self.known(version, |k| k.roles.clone()) {
+            return Ok(r);
+        }
+        let all = Arc::new(super::roles::load(p)?);
+        if !private {
+            self.remember(version, |k| k.roles = Some(all.clone()));
+        }
+        Ok(all)
     }
 
     pub fn schemas(&self, p: &mut dyn PageRead, private: bool) -> Result<Arc<HashSet<String>>> {

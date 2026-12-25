@@ -164,6 +164,7 @@ pub fn set(w: &mut WriteView, env: Env, on: &CommentOn, text: Option<&str>) -> R
             def.comment = text;
             catalog::save_collation(w, &def)
         }
+        CommentOn::Role(role) => super::roles::change::comment(w, env, role, text),
         CommentOn::Routine(target, kind) => {
             let mut f = routine::resolve_target(w, env, target, *kind)?.ok_or_else(|| routine::missing(target, *kind))?;
             f.comment = text;
@@ -200,7 +201,7 @@ fn found(w: &mut WriteView, env: Env, on: &CommentOn) -> Result<()> {
         }
         CommentOn::Routine(target, kind) => routine::resolve_target(w, env, target, *kind)?.map(drop).ok_or_else(|| routine::missing(target, *kind)),
         // te miejsca mają tylko komentarze
-        CommentOn::Column(..) | CommentOn::Constraint(..) | CommentOn::Trigger(..) | CommentOn::DomainConstraint(..) => Ok(()),
+        CommentOn::Column(..) | CommentOn::Constraint(..) | CommentOn::Trigger(..) | CommentOn::DomainConstraint(..) | CommentOn::Role(_) => Ok(()),
     }
 }
 
@@ -286,6 +287,9 @@ pub fn rows(p: &mut dyn PageRead, search_path: &[String]) -> Result<Vec<Vec<Valu
     };
     for s in catalog::load_schemas(p)? {
         add("SCHEMA", &s, &s, None, &catalog::schema_comment(&mut *p, &s)?);
+    }
+    for r in &super::roles::load(p)?.list {
+        add("ROLE", "", &r.name, None, &r.comment);
     }
     for t in catalog::load_all(p)? {
         let (s, n) = (t.schema.as_str(), t.name.as_str());

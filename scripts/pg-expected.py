@@ -14,10 +14,12 @@ def escape(s):
     return s.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
 
 
-def run(psql, sql, zone, search_path=None, statement_mode=False):
+def run(psql, sql, zone, search_path=None, statement_mode=False, role=None):
     # jedno wywołanie na wyrażenie/instrukcję: błąd nie przerywa reszty, a stan sesji nie przechodzi dalej
     cmd = sql if statement_mode else "SELECT " + sql
     extra = ["-c", f"SET search_path = {search_path}"] if search_path is not None else []
+    if role is not None:
+        extra += ["-c", f"SET ROLE {role}"]
     p = subprocess.run(
         psql + ["-X", "-A", "-t", "-q", "-v", "VERBOSITY=sqlstate", "-P", "null=<NULL>"] + extra + ["-c", cmd],
         capture_output=True, text=True, env=os.environ | ({"PGTZ": zone} if zone else {}),
@@ -66,18 +68,21 @@ def main():
             )
             target_psql = probe_psql_args(psql, probe_db)
         try:
-            lines, zone, search_path = [], None, None
+            lines, zone, search_path, role = [], None, None, None
             for expr in raw_lines:
                 if expr.startswith("-- timezone: "):
                     zone = expr.removeprefix("-- timezone: ")  # strefa sesji dla następnych wyrażeń
                 if expr.startswith("-- search_path: "):
                     value = expr.removeprefix("-- search_path: ").strip()
                     search_path = None if value.lower() == "default" else value
+                if expr.startswith("-- role: "):
+                    value = expr.removeprefix("-- role: ").strip()
+                    role = None if value.lower() == "default" else value
                 if not expr or expr.startswith("--"):
                     continue
                 if "\t" in expr:
                     sys.exit(f"{sql}: tabulator w wyrażeniu: {expr}")
-                lines.append(expr + "\t" + run(target_psql, expr, zone, search_path, statement_mode))
+                lines.append(expr + "\t" + run(target_psql, expr, zone, search_path, statement_mode, role))
             sql.with_suffix(".expected").write_text("\n".join(lines) + "\n", encoding="utf-8")
             print(f"{sql.with_suffix('.expected')}: {len(lines)} {'instrukcji' if statement_mode else 'wyrażeń'}")
         finally:

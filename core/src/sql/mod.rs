@@ -58,6 +58,8 @@ mod range;
 mod rangefn;
 mod record;
 mod routine;
+mod roles;
+pub(crate) use roles::RoleSource;
 mod rowcmp;
 mod run;
 mod seqmem;
@@ -190,6 +192,8 @@ pub struct StatementInfo {
     pub call: bool,
     /// `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT` – tylko w transakcji ([`Transaction::savepoint`](crate::Transaction::savepoint)).
     pub savepoint: Option<SavepointCommand>,
+    /// `SET ROLE` albo `SET SESSION AUTHORIZATION`: w trwającej transakcji piszącej wykonaj je w niej, bo może używać roli, którą utworzyła.
+    pub role: bool,
 }
 
 /// Opis indeksu ([`Db::indexes`](crate::Db::indexes)) – dla `DatabaseMetaData.getIndexInfo` w sterowniku JDBC.
@@ -320,7 +324,7 @@ impl Prepared {
 
     /// `SET`, `RESET` albo `SHOW`: zmienia lub czyta ustawienia sesji, bez dotykania bazy.
     pub fn is_session_command(&self) -> bool {
-        matches!(self.0.stmt, ast::Statement::Set { .. } | ast::Statement::Reset { .. } | ast::Statement::Show { .. }) || self.is_notification()
+        matches!(self.0.stmt, ast::Statement::Set { .. } | ast::Statement::Reset { .. } | ast::Statement::Show { .. } | ast::Statement::SetRole { .. }) || self.is_notification()
     }
 
     fn is_notification(&self) -> bool {
@@ -332,25 +336,31 @@ impl Prepared {
         self.0.notifies
     }
 
+    /// `SET ROLE` albo `SET SESSION AUTHORIZATION`? W transakcji piszącej musi widzieć role utworzone przed chwilą.
+    pub fn sets_role(&self) -> bool {
+        matches!(self.0.stmt, ast::Statement::SetRole { .. })
+    }
+
     /// Wykonuje `SET`/`RESET`/`SHOW` – patrz [`settings::command`].
-    pub fn session_command(
+    pub(crate) fn session_command(
         &self,
         session: Option<&mut Settings>,
         local: Option<&mut Option<Settings>>,
         sync: SyncMode,
+        known: Option<RoleSource>,
     ) -> Result<Option<Rows<'static>>> {
         if self.is_notification() {
             return Err(crate::notify::no_session("LISTEN/NOTIFY"));
         }
-        settings::command(&self.0.stmt, session, local, sync)
+        settings::command(&self.0.stmt, session, local, sync, known)
     }
 
     /// `SET`/`RESET`/`SHOW` w sesji o uchwycie `handle`.
-    pub fn session_command_in(&self, handle: &SessionHandle, sync: SyncMode) -> Result<Option<Rows<'static>>> {
+    pub(crate) fn session_command_in(&self, handle: &SessionHandle, sync: SyncMode, known: RoleSource) -> Result<Option<Rows<'static>>> {
         if self.is_notification() {
             return handle.notify(&self.0.stmt).map(|()| None);
         }
-        handle.command(&self.0.stmt, sync)
+        handle.command(&self.0.stmt, sync, known)
     }
 
     /// Czy instrukcja zwraca wiersze (SELECT albo zmiana z RETURNING).
@@ -485,6 +495,11 @@ fn executed(stmt: &ast::Statement) -> &ast::Statement {
 }
 
 impl Shared {
+    /// Role bazy dla `SET ROLE` i `SHOW`.
+    pub(crate) fn role_source<'a>(&'a self, pager: &'a mut dyn PageRead) -> RoleSource<'a> {
+        RoleSource { objects: &self.objects, pager }
+    }
+
     /// Czy `SELECT` (także przez widoki lub inne funkcje) może wywołać funkcję, która zmienia dane lub sekwencje?
     pub fn calls_writer(&self, p: &mut dyn PageRead, private: bool, prepared: &Prepared) -> Result<bool> {
         self.stmt_calls_writer(p, private, &prepared.0.stmt)
@@ -517,7 +532,7 @@ impl Shared {
         if !writes {
             writes = self.calls_writer(p, false, &prepared)?;
         }
-        Ok(StatementInfo { params: prepared.0.params, returns_rows: prepared.returns_rows(), writes, lock: prepared.lock(), session, constraints, backup: prepared.is_backup(), call: prepared.is_call(), savepoint })
+        Ok(StatementInfo { params: prepared.0.params, returns_rows: prepared.returns_rows(), writes, lock: prepared.lock(), session, constraints, backup: prepared.is_backup(), call: prepared.is_call(), savepoint, role: prepared.sets_role() })
     }
 
     pub fn prepare(&self, sql: &str, params: &[Value]) -> Result<Prepared> {
@@ -540,6 +555,9 @@ impl Shared {
             return Ok(p.clone());
         }
         let p = Arc::new(parser::parse(sql).map_err(|e| e.with_char_position(sql))?);
+        if matches!(p.stmt, ast::Statement::CreateRole { .. } | ast::Statement::AlterRole { .. }) {
+            return Ok(p); // tekst z hasłem nie zostaje w pamięci
+        }
         if known.is_some() {
             remember(&mut hot.write().unwrap_or_else(|e| e.into_inner()), HOT_STATEMENTS, sql, p.clone());
         } else {
@@ -562,6 +580,7 @@ impl Shared {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
+        let _acting = roles::enter(settings.identity());
         let _seen = seqmem::enter(settings);
         let (enums, domains) = self.objects.type_maps(&mut source, false)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
@@ -601,6 +620,7 @@ impl Shared {
         let clock = OnceCell::new();
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
+        let _acting = roles::enter(settings.identity());
         let (enums, domains) = self.objects.type_maps(p, private)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
         composite::check_params(params)?;
@@ -649,6 +669,7 @@ impl Shared {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
+        let _acting = roles::enter(settings.identity());
         let _seen = seqmem::enter(settings);
         let changed = w.schema_changed();
         let (enums, domains) = self.objects.type_maps(&mut *w, changed)?;
@@ -703,6 +724,7 @@ impl Shared {
     fn alone<T>(&self, w: &mut WriteView, settings: &Settings, clock: OnceCell<i64>, op: impl FnOnce(&mut WriteView, exec::Env) -> Result<T>) -> Result<T> {
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
+        let _acting = roles::enter(settings.identity());
         let _seen = seqmem::enter(settings);
         let changed = w.schema_changed();
         let (enums, domains) = self.objects.type_maps(&mut *w, changed)?;
@@ -790,6 +812,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
     BTree::new(&mut pager, Root::Catalog).check(&mut c)?;
     let schemas = catalog::load_schemas(&mut pager)?;
     let schema_set: std::collections::HashSet<&str> = schemas.iter().map(String::as_str).collect();
+    roles::load(&mut pager)?.check()?;
     let types = catalog::load_all_types(&mut pager)?;
     let catalog::Types { enums, domains, composites } = &types;
     let enum_map = (!enums.is_empty()).then(|| Arc::new(enums.iter().cloned().map(|d| (d.id, Arc::new(d))).collect::<enum_type::EnumMap>()));

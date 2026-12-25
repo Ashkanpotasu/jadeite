@@ -596,6 +596,7 @@ const DIRECT: &[&str] = &[
     "current_catalog", "current_database", "gen_random_uuid", "uuidv4", "uuidv7", "pg_create_restore_point", "coalesce", "nullif", "lower", "upper", "length",
     "char_length", "character_length", "abs", "round", "nextval", "setval", "currval", "lastval", "mod", "width_bucket", "bit_length", "octet_length",
     "bit_count", "get_bit", "set_bit", "pg_typeof", "statement_timestamp", "enum_first", "enum_last", "enum_range", "grouping",
+    "current_user", "current_role", "user", "session_user", "system_user", "pg_has_role",
 ];
 
 pub fn is_builtin(name: &str) -> bool {

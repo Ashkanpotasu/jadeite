@@ -44,6 +44,7 @@ use super::window::Window;
 use super::routine::{self, CallArgs, Conflict, Function, Names, UserCall};
 use super::types::{DataType, Value, can_cast, cast, float_overflow, int_value, out_of_range, parse_text, real};
 use crate::error::{Error, Result, sql_err, sql_err_at, no_match, unknown_type};
+use super::roles::{RoleCall, RoleFn, Roles};
 use crate::advisory::{Advisory, Key};
 use crate::pager::PageRead;
 
@@ -91,6 +92,8 @@ pub enum Bound {
     RestorePoint(Box<RestorePoint>),
     /// `pg_advisory_lock` i odmiany.
     Advisory(Box<AdvisoryCall>),
+    /// `current_user`, `pg_has_role` i podobne.
+    Role(Box<RoleCall>),
     /// Pary (warunek, wynik) i ELSE. Z `operand` zamiast warunków są wartości do porównania z nim.
     /// W `Box`, żeby nie powiększać każdego węzła wyrażenia.
     Case(Box<Case>),
@@ -529,6 +532,7 @@ impl Bound {
             Bound::Not(e) | Bound::Neg(_, e) | Bound::SetVal(_, e, _) => vec![e],
             Bound::RestorePoint(r) => vec![&mut r.name],
             Bound::Advisory(c) => c.args.iter_mut().collect(),
+            Bound::Role(c) => c.args.iter_mut().collect(),
             Bound::IsNull { expr, .. } | Bound::IsBool { expr, .. } | Bound::Cast { expr, .. } => vec![expr],
             Bound::Func(_, e, arg) => std::iter::once(&mut **e).chain(arg.as_deref_mut()).collect(),
             Bound::Compare(_, _, l, r) | Bound::Math(_, _, l, r) | Bound::Concat(l, r) | Bound::NullIf(l, r, _) => {
@@ -594,7 +598,8 @@ impl Bound {
     pub fn is_immutable(&self) -> bool {
         !self.is_volatile()
             && !self.any(&|e| {
-                matches!(e, Bound::Call(c) if c.stable)
+                matches!(e, Bound::Role(_))
+                    || matches!(e, Bound::Call(c) if c.stable)
                     || matches!(e, Bound::Ts(c) if c.stable)
                     || matches!(e, Bound::User(c) if c.func.volatility != Volatility::Immutable)
                     || matches!(e, Bound::DomainCheck(d) if d.checks.any(&|b| !b.is_immutable()))
@@ -1103,6 +1108,10 @@ pub trait Lookup {
     fn advisory(&self) -> Option<Arc<Advisory>> {
         None
     }
+    /// Role bazy; bez katalogu jest tylko administrator.
+    fn roles(&self) -> Result<Arc<Roles>> {
+        Ok(Arc::default())
+    }
     fn table(&self, name: &ObjectName) -> Result<Arc<Table>>;
     /// Tabela z `information_schema` i jej wiersze.
     fn system(&self, name: &Name) -> Result<(Table, Vec<Vec<Value>>)>;
@@ -1161,6 +1170,10 @@ pub trait Lookup {
 impl Lookup for Session<'_> {
     fn advisory(&self) -> Option<Arc<Advisory>> {
         Some(self.objects.advisory.clone())
+    }
+
+    fn roles(&self) -> Result<Arc<Roles>> {
+        self.objects.roles(&mut **self.pager.borrow_mut(), self.private)
     }
 
     fn swap_path(&self, schema: Option<&str>) -> Option<Vec<String>> {
@@ -1742,6 +1755,17 @@ impl<'a> Binder<'a> {
                 },
                 None => constant(Value::Text(super::catalog::DEFAULT_SCHEMA.into()), DataType::Text),
             },
+            ("current_user" | "current_role" | "user", 0) => self.role_call(RoleFn::CurrentUser, Vec::new()),
+            ("session_user", 0) => self.role_call(RoleFn::SessionUser, Vec::new()),
+            ("system_user", 0) => self.role_call(RoleFn::SystemUser, Vec::new()),
+            ("pg_has_role", 2 | 3) => {
+                let args = decay_args(bound);
+                if !routine::fits(&[DataType::Text; 3][..args.len()], &args) {
+                    return Err(missing());
+                }
+                let args = args.into_iter().map(|a| Ok(coerce(a, DataType::Text)?.0)).collect::<Result<_>>()?;
+                self.role_call(RoleFn::HasRole, args)
+            }
             ("current_schemas", 1) => {
                 let (e, _, _) = coerce(bound.remove(0), DataType::Boolean)?;
                 let include_implicit = match e {
@@ -1895,6 +1919,13 @@ impl<'a> Binder<'a> {
         let types: Vec<_> = args.iter().map(|a| a.1.name()).collect();
         let missing = format!("function {name}({}) does not exist or is not supported", types.join(", "));
         builtin::bind(name, args)?.ok_or_else(|| no_match(missing))
+    }
+
+    #[inline(never)]
+    fn role_call(&self, f: RoleFn, args: Vec<Bound>) -> Result<Typed> {
+        let roles = self.session.map_or_else(|| Ok(Arc::default()), |s| s.roles())?;
+        let t = if f == RoleFn::HasRole { DataType::Boolean } else { DataType::Text };
+        Ok(typed(Bound::Role(Box::new(RoleCall { f, args, roles })), Ty::Is(t)))
     }
 
     /// `Err(None)` = nie ma takiego wariantu.
@@ -3221,6 +3252,7 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
         Bound::RandomUuid(by_time) => Cow::Owned(Value::Uuid(if *by_time { uuid_by_time()? } else { random_uuid()? })),
         Bound::RestorePoint(r) => Cow::Owned(restore_point(r, row, cx)?),
         Bound::Advisory(c) => Cow::Owned(c.run(row, cx)?),
+        Bound::Role(c) => Cow::Owned(c.run(row, cx)?),
         Bound::Json(c) => Cow::Owned(jsonfn::eval_json(c, row, cx)?),
         Bound::Call(c) => Cow::Owned(func::eval_call(c, row, cx)?),
         Bound::Ts(c) => Cow::Owned(tsfn::eval_ts(c, row, cx)?),

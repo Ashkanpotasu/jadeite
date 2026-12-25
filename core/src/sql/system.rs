@@ -7,6 +7,7 @@ use super::ast::{Action, ArgMode, CheckOption, Deferral, Identity, Language, Ret
 use super::catalog::{self, Column, Table, Types};
 use super::expr::{Binder, Session};
 use super::interval::IntervalFields;
+use super::roles::Via;
 use super::temp;
 use super::types::{DataType, Value};
 use crate::error::Result;
@@ -126,6 +127,8 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
         }
         // nasza, tylko dla sterownika JDBC (`REMARKS`)
         "comments" if CATALOG_SCOPE.get() => "object_kind object_schema object_name part_name comment",
+        "enabled_roles" => "role_name",
+        "applicable_roles" | "administrable_role_authorizations" => "grantee role_name is_grantable",
         "collations" => "collation_catalog collation_schema collation_name pad_attribute",
         "attributes" => {
             "udt_catalog udt_schema udt_name attribute_name #ordinal_position attribute_default is_nullable data_type \
@@ -249,6 +252,22 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
             rows.push(vec![text(CATALOG), text("information_schema"), text(CATALOG)]);
             for s in catalog::load_schemas(p)?.into_iter().filter(|s| visible(s)) {
                 rows.push(vec![text(CATALOG), text(s), text(CATALOG)]);
+            }
+        }
+        "enabled_roles" => {
+            let roles = super::roles::load(p)?;
+            let me = super::roles::acting().current;
+            rows.extend(roles.list.iter().filter(|r| roles.can(me, r.id, Via::Usage)).map(|r| vec![text(&r.name)]));
+        }
+        "applicable_roles" | "administrable_role_authorizations" => {
+            let roles = super::roles::load(p)?;
+            let me = super::roles::acting().current;
+            for g in roles.memberships.iter().filter(|g| roles.can(me, g.member, Via::Usage) && (g.admin || name == "applicable_roles")) {
+                let row = vec![text(roles.name_of(g.member)?), text(roles.name_of(g.role)?), yes(g.admin)];
+                // tę samą rolę mogło nadać kilka osób
+                if !rows.contains(&row) {
+                    rows.push(row);
+                }
             }
         }
         "collations" => {

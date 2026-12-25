@@ -164,6 +164,58 @@ pub enum CommentOn {
     Domain(ObjectName),
     Collation(ObjectName),
     Routine(FunctionRef, RoutineKind),
+    Role(RoleSpec),
+}
+
+/// Rola w instrukcji: nazwa albo `CURRENT_USER`/`CURRENT_ROLE` i `SESSION_USER`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RoleSpec {
+    Name(Name),
+    Current,
+    Session,
+}
+
+/// Opcja `CREATE ROLE` i `ALTER ROLE`.
+#[derive(Clone, PartialEq)]
+pub enum RoleOption {
+    /// Cecha z `roles.rs` (`SUPERUSER`...) i jej nowa wartość.
+    Flag(u8, bool),
+    /// `CONNECTION LIMIT`; -1 = bez limitu.
+    Connections(i64),
+    /// `None` = `PASSWORD NULL`.
+    Password(Option<String>),
+    ValidUntil(String),
+    /// `IN ROLE`: nowa rola należy do tych ról.
+    In(Vec<RoleSpec>),
+    /// `ROLE`: te role należą do nowej.
+    Members(Vec<RoleSpec>),
+    /// `ADMIN`: to samo z prawem nadawania.
+    Admins(Vec<RoleSpec>),
+}
+
+impl std::fmt::Debug for RoleOption {
+    /// Bez wartości, bo opcją bywa hasło.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RoleOption")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RoleChange {
+    Options(Vec<RoleOption>),
+    Rename(Name),
+    /// `SET parametr`; pusta lista = `DEFAULT`, `None` = `FROM CURRENT`.
+    Set(Name, Option<Vec<SetArg>>),
+    /// `RESET parametr`; `None` = `ALL`.
+    Reset(Option<Name>),
+}
+
+/// Opcje `GRANT rola ... WITH`; przy `REVOKE ... OPTION FOR` odbierana opcja ma `Some`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RoleGrant {
+    pub admin: Option<bool>,
+    pub inherit: Option<bool>,
+    pub set: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -405,6 +457,14 @@ pub enum Statement {
     /// `RESET nazwa`; `None` = `RESET ALL`.
     Reset { name: Option<Name> },
     Show { name: Name },
+    /// `SET [LOCAL] ROLE` i `SET SESSION AUTHORIZATION` (`session`); `None` = `NONE`, `DEFAULT` albo `RESET`.
+    SetRole { session: bool, role: Option<Name>, local: bool },
+    CreateRole { name: Name, options: Vec<RoleOption> },
+    AlterRole { role: RoleSpec, change: RoleChange },
+    DropRole { roles: Vec<RoleSpec>, if_exists: bool },
+    /// `GRANT rola, ... TO rola, ...`.
+    GrantRole { roles: Vec<RoleSpec>, members: Vec<RoleSpec>, options: RoleGrant, by: Option<RoleSpec> },
+    RevokeRole { roles: Vec<RoleSpec>, members: Vec<RoleSpec>, option: Option<RoleGrant>, by: Option<RoleSpec>, cascade: bool },
     Listen(String),
     /// `None` = `UNLISTEN *`.
     Unlisten(Option<String>),

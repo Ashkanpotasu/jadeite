@@ -6,6 +6,20 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
+## [0.13.0] – unreleased
+
+**Upgrading from 0.12.0:** open the database with 0.13.0; no conversion is needed. Creating or altering schema objects upgrades the file to format 29, which 0.12.0 cannot open, so make a backup first.
+
+### Added
+
+- **Roles and membership**, with the rules of PostgreSQL 16 and later: `CREATE | ALTER | DROP ROLE` (also `USER` and `GROUP`), `GRANT role TO role WITH ADMIN | INHERIT | SET`, `REVOKE` and `COMMENT ON ROLE`.
+  - `SET ROLE anna` and `SET SESSION AUTHORIZATION anna` change who runs the following statements, also with `LOCAL`. `RESET ROLE` returns to the previous user.
+  - `current_user`, `session_user`, `current_role`, `user` and `pg_has_role(...)` work, for example `created_by text DEFAULT current_user`.
+  - `"$user"` in `search_path` is the schema named after the current role. For the administrator it still means nothing.
+  - Roles are stored in the database file; passwords only as Argon2id hashes. Every connection is the administrator, `jadeite`, until it runs `SET ROLE`.
+  - Privileges on tables (`GRANT SELECT ON ...`) and row-level security are not checked yet, so roles do not restrict access so far.
+- `information_schema.enabled_roles`, `applicable_roles` and `administrable_role_authorizations`.
+
 ## [0.12.0] – 2026-12-25
 
 **Upgrading from 0.11.0:** open the database with 0.12.0; no conversion is needed. Format 27 and older files remain readable, and creating or altering schema objects upgrades the file to format 28 (0.11.0 cannot open format 28, so make a backup first). In server mode, upgrade the server and the clients together (wire protocol is now 26).

@@ -10,6 +10,7 @@ use crate::rowlock::{self, Locks};
 
 use super::ast::{SetArg, Statement};
 use super::exec::{ColumnInfo, Rows};
+use super::roles::{self, Acting, Identity, RoleSource};
 use super::routine;
 use super::temp::{Temp, TempPath};
 use super::types::{DataType, Value};
@@ -41,6 +42,10 @@ pub struct Settings {
     pub(crate) unchecked_bodies: bool,
     /// Własne parametry aplikacji (`SET app.user = 'jan'`) i `application_name`.
     own: Option<Arc<BTreeMap<String, String>>>,
+    /// Role z `SET ROLE` i `SET SESSION AUTHORIZATION`; `None` = administrator.
+    acting: Option<Arc<Acting>>,
+    /// Ścieżka z nazwą roli zamiast `"$user"`; `None` = jak w [`listed`](Settings::listed).
+    own_path: Option<Arc<[String]>>,
 }
 
 /// Parametry `hnsw.*`.
@@ -313,7 +318,7 @@ impl Settings {
     }
 
     fn path(&self) -> &Arc<[String]> {
-        self.temp.as_ref().map_or_else(|| self.listed(), |t| t.path())
+        self.temp.as_ref().map_or_else(|| self.own_path.as_ref().unwrap_or_else(|| self.listed()), |t| t.path())
     }
 
     /// Tani uchwyt `Arc` do ścieżki wyszukiwania (dla kluczy pamięci planów).
@@ -328,6 +333,9 @@ impl Settings {
 
     /// Wartość parametru jako tekst (`SHOW`).
     pub(crate) fn show(&self, name: &str, sync: SyncMode) -> Result<String> {
+        if name.eq_ignore_ascii_case("role") {
+            return Ok(self.acting.as_ref().and_then(|a| a.role.as_ref()).map_or("none", |r| &r.1).into());
+        }
         let key = match lookup(name)? {
             Known::Ours(n) => n,
             Known::Fixed(f) => return Ok(f.1.into()),
@@ -389,7 +397,7 @@ impl Settings {
         };
         if key == "search_path" {
             self.search_path = parse_search_path(values)?;
-            self.temp = self.temp.take().map(|t| Arc::new(TempPath::new(t.temp.clone(), self.listed())));
+            self.refresh_path();
             return Ok(());
         }
         let default = Hnsw::default();
@@ -428,8 +436,38 @@ impl Settings {
 
     /// `RESET ALL`.
     pub(crate) fn reset_all(&mut self) {
-        let temp = self.temp.take().map(|t| Arc::new(TempPath::new(t.temp.clone(), default_search_path())));
-        *self = Settings { temp, directory: self.directory.take(), ..Settings::default() };
+        // ról `RESET ALL` nie zmienia, jak w PostgreSQL
+        *self = Settings { temp: self.temp.take(), directory: self.directory.take(), acting: self.acting.take(), ..Settings::default() };
+        self.refresh_path();
+    }
+
+    /// Liczy ścieżki od nowa po zmianie `search_path` albo roli.
+    fn refresh_path(&mut self) {
+        // schematu o nazwie administratora nie szukamy: jego `"$user"` nigdy nic tu nie znaczyło
+        let user = self.acting.as_ref().and_then(|a| a.name());
+        self.own_path = user.filter(|_| self.listed().iter().any(|s| s == "$user")).map(|user| {
+            self.listed().iter().map(|s| if s == "$user" { user.to_string() } else { s.clone() }).collect()
+        });
+        let path = self.own_path.as_ref().unwrap_or_else(|| self.listed());
+        self.temp = self.temp.as_ref().map(|t| Arc::new(TempPath::new(t.temp.clone(), path)));
+    }
+
+    /// Role, z którymi działają instrukcje.
+    pub(crate) fn identity(&self) -> Identity {
+        self.acting.as_ref().map_or(Identity::ADMIN, |a| a.identity())
+    }
+
+    fn act_as(&mut self, acting: Option<Acting>) {
+        self.acting = acting.map(Arc::new);
+        self.refresh_path();
+    }
+
+    /// Wartości parametru dla `ALTER ROLE ... SET ... FROM CURRENT`.
+    pub(crate) fn current_values(&self, name: &str) -> Result<Vec<String>> {
+        if name.eq_ignore_ascii_case("search_path") {
+            return Ok(self.listed().to_vec());
+        }
+        Ok(vec![self.show(name, SyncMode::Full)?])
     }
 }
 
@@ -636,12 +674,19 @@ impl SessionHandle {
         result
     }
 
+    /// Zwykły `SET` z funkcji `set_config`.
+    fn set(&self, stmt: &Statement, sync: SyncMode) -> Result<()> {
+        let mut st = self.state();
+        let State { session, block, .. } = &mut *st;
+        command(stmt, Some(session), block.as_mut().map(|b| &mut b.local), sync, None).map(drop)
+    }
+
     /// `SET`, `RESET` albo `SHOW` w tej sesji (w bloku, jeśli trwa).
-    pub(crate) fn command(&self, stmt: &Statement, sync: SyncMode) -> Result<Option<Rows<'static>>> {
+    pub(crate) fn command(&self, stmt: &Statement, sync: SyncMode, known: RoleSource) -> Result<Option<Rows<'static>>> {
         let mut st = self.state();
         let State { session, block, .. } = &mut *st;
         let local = block.as_mut().map(|b| &mut b.local);
-        command(stmt, Some(session), local, sync)
+        command(stmt, Some(session), local, sync, Some(known))
     }
 }
 
@@ -704,8 +749,11 @@ pub(crate) fn set_config(name: &str, value: Option<&str>, local: bool) -> Result
         Some(v) if known.name() == "search_path" => split_names(v)?,
         Some(v) => vec![SetArg::String(v.into())],
     };
+    if ["role", "session_authorization"].iter().any(|n| name.eq_ignore_ascii_case(n)) {
+        return Err(sql_err("0A000", format!("set_config() of \"{name}\" is not supported yet")).with_hint("Use SET ROLE or SET SESSION AUTHORIZATION."));
+    }
     let set = Statement::Set { name: super::ast::Name { text: name.into(), pos: 0 }, values: values.clone(), local };
-    handle.command(&set, sync)?;
+    handle.set(&set, sync)?;
     // poza transakcją zmiana lokalna już przepadła, ale wynikiem jest i tak nowa wartość
     let mut new = handle.current();
     if local {
@@ -765,13 +813,51 @@ pub(crate) fn command(
     session: Option<&mut Settings>,
     local: Option<&mut Option<Settings>>,
     sync: SyncMode,
+    mut known: Option<RoleSource>,
 ) -> Result<Option<Rows<'static>>> {
     let base = session.as_deref().cloned().unwrap_or_default();
     match stmt {
+        Statement::Show { name } if let Some(what) = ["session_authorization", "is_superuser"].into_iter().find(|n| name.text.eq_ignore_ascii_case(n)) => {
+            let who = local.and_then(|l| l.clone()).unwrap_or(base).identity();
+            let roles = known.as_mut().ok_or_else(no_session)?.roles()?;
+            let value = match what {
+                "is_superuser" => if roles.is_superuser(who.current) { "on" } else { "off" },
+                _ => roles.name_of(who.session)?,
+            };
+            let columns = [ColumnInfo { name: what.into(), data_type: DataType::Text }];
+            Ok(Some(Rows::ready(columns.into(), vec![vec![Value::Text(value.into())]])))
+        }
+        Statement::SetRole { session: authorization, role, local: only_here } => {
+            let roles = known.as_mut().ok_or_else(no_session)?.roles()?;
+            let effective = local.as_deref().and_then(|l| l.clone()).unwrap_or(base);
+            let new = roles::choose(&roles, effective.acting.as_deref(), *authorization, role.as_ref())?;
+            let within = |s: &Settings, acting: Option<Acting>| {
+                let mut s = s.clone();
+                s.act_as(acting);
+                s
+            };
+            if *only_here {
+                match local {
+                    Some(l) => *l = Some(within(&effective, new)),
+                    None if session.is_none() => return Err(no_session()),
+                    None => {} // poza transakcją nic nie zmienia
+                }
+                return Ok(None);
+            }
+            let session = session.ok_or_else(no_session)?;
+            if let Some(l) = local.and_then(Option::as_mut) {
+                l.act_as(new);
+                session.acting.clone_from(&l.acting);
+                session.refresh_path();
+            } else {
+                session.act_as(new);
+            }
+            Ok(None)
+        }
         Statement::Show { name } => {
             let current = local.and_then(|l| l.clone()).unwrap_or(base);
             let value = current.show(&name.text, sync)?;
-            let columns = [ColumnInfo { name: lookup(&name.text)?.name().into(), data_type: DataType::Text }];
+            let columns = [ColumnInfo { name: if name.text.eq_ignore_ascii_case("role") { "role".into() } else { lookup(&name.text)?.name().into() }, data_type: DataType::Text }];
             Ok(Some(Rows::ready(columns.into(), vec![vec![Value::Text(value)]])))
         }
         Statement::Set { name, values, local: true } => {

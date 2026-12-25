@@ -251,7 +251,7 @@ pub(super) fn statement<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> R
         Statement::Select(s) => select(p, env, s),
         Statement::Explain(_, inner) => statement(p, env, inner).map(|_| vec![explain_column()]),
         Statement::Show { .. } => {
-            let rows = crate::sql::settings::command(stmt, Some(&mut env.settings.clone()), None, crate::SyncMode::Full)?;
+            let rows = crate::sql::settings::command(stmt, Some(&mut env.settings.clone()), None, crate::SyncMode::Full, Some(env.shared.role_source(p)))?;
             Ok(rows.map_or_else(Vec::new, |r| r.columns().to_vec()))
         }
         Statement::Insert(i) => insert(p, env, i),

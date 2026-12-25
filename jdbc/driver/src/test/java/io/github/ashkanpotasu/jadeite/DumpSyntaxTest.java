@@ -54,7 +54,7 @@ class DumpSyntaxTest {
                 assertNull(s.getWarnings());
                 s.execute("ALTER TABLE public.t OWNER TO postgres");
                 SQLWarning w = s.getWarnings();
-                assertEquals("OWNER TO is ignored: Jadeite has no roles", w.getMessage());
+                assertEquals("OWNER TO is ignored: Jadeite does not check owners and privileges yet", w.getMessage());
                 assertEquals("01000", w.getSQLState());
                 assertNull(w.getNextWarning());
                 s.execute("SET statement_timeout = 5000");

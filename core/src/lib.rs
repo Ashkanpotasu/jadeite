@@ -413,7 +413,7 @@ impl Db {
     pub fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
         let p = self.sql.prepare(sql, params)?; // błąd składni bez czekania na pisarza
         if p.is_session_command() && !p.is_select() {
-            p.session_command(None, None, self.pager.sync_mode())?;
+            p.session_command(None, None, self.pager.sync_mode(), None)?;
         }
         if let Some(path) = p.backup_target(params)? {
             return self.backup_to(path).map(|()| 0);
@@ -455,7 +455,7 @@ impl Db {
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows<'_>> {
         let p = self.sql.prepare(sql, params)?;
         if p.is_session_command() {
-            return p.session_command(None, None, self.pager.sync_mode())?.ok_or_else(sql::no_rows)?.into_ready();
+            return p.session_command(None, None, self.pager.sync_mode(), None)?.ok_or_else(sql::no_rows)?.into_ready();
         }
         let rows = self.query_prepared(&p, sql, params, &Settings::default(), rowlock::new_owner())?;
         if p.notifies() { rows.into_ready() } else { Ok(rows) } // bez sesji to błąd, i to od razu
@@ -648,9 +648,11 @@ impl ReadTransaction<'_> {
             if !p.is_select() {
                 return Err(sql::no_rows());
             }
+            let view = &mut self.snap.view();
+            let known = self.db.sql.role_source(view);
             let rows = match &self.session {
-                Some(h) => p.session_command_in(h, self.db.pager.sync_mode())?,
-                None => p.session_command(None, None, self.db.pager.sync_mode())?,
+                Some(h) => p.session_command_in(h, self.db.pager.sync_mode(), known)?,
+                None => p.session_command(None, None, self.db.pager.sync_mode(), Some(known))?,
             };
             return rows.ok_or_else(sql::no_rows)?.into_ready();
         }
@@ -880,7 +882,7 @@ impl<'db> Transaction<'db> {
                 return Err(sql::backup_in_transaction());
             }
             if p.is_session_command() {
-                scope.command(&p, db.pager.sync_mode())?;
+                scope.command(&p, db.pager.sync_mode(), db.sql.role_source(view))?;
                 return Ok(0);
             }
             Ok(db.sql.run(view, &p, sql, params, Some(started), &scope.current(), Some(deferred), false)?.0)
@@ -909,7 +911,7 @@ impl<'db> Transaction<'db> {
                 return Err(sql::no_rows());
             }
             if p.is_session_command() {
-                return scope.command(&p, db.pager.sync_mode())?.ok_or_else(sql::no_rows);
+                return scope.command(&p, db.pager.sync_mode(), db.sql.role_source(view))?.ok_or_else(sql::no_rows);
             }
             db.sql.run(view, &p, sql, params, Some(started), &scope.current(), Some(deferred), false)?.1.ok_or_else(sql::no_rows)
         })

@@ -253,7 +253,7 @@ System.out.println(result.rows() + " rows, " + result.skippedCount() + " stateme
 
 - By default it is all or nothing: the first error undoes the whole file, and the message names the line. If the dump uses something Jadeite does not have (partitions, extensions), add `--continue-on-error`, or `true` as the second argument of `importDump`.
   The statements that failed are skipped and listed with their lines and reasons (at most the first 1,000; `skippedCount` counts all of them).
-- `GRANT`, `REVOKE` and row-level security are always skipped and listed, because Jadeite has no roles.
+- `GRANT`, `REVOKE` and row-level security are always skipped and listed, because Jadeite does not check privileges yet.
 - Only the plain format works. Convert an archive (`pg_dump -Fc`) first: `pg_restore -f dump.sql archive`. Dump without `--create`.
 - `-` instead of the file name reads standard input: `pg_dump mydb | java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteImport app.jdt -`.
 - Instead of the database file you can give a full URL (`jdbc:jadeite:tcp://...`). Passwords come from the variables `JADEITE_PASSWORD` (database) and `JADEITE_SERVER_PASSWORD` (server), or `--password` asks for the database password.
