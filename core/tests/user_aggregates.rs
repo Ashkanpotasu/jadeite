@@ -222,6 +222,25 @@ fn dependencies_and_names() {
     db.check_integrity().unwrap();
 }
 
+#[test]
+fn renaming() {
+    let db = sample();
+    run(&db, &[
+        "CREATE VIEW v AS SELECT total(n) FROM t",
+        "CREATE VIEW w AS SELECT g, total(n) OVER (ORDER BY g), total(n) OVER ()::text AS s FROM t",
+        "ALTER FUNCTION add(int, int) RENAME TO plus",
+        "ALTER AGGREGATE total(int) RENAME TO \"Suma\"",
+    ]);
+    assert_eq!(one(&db, "SELECT total FROM v"), "29");
+    assert_eq!(one(&db, "SELECT max(total), min(s) FROM w"), "29|29");
+    assert_eq!(one(&db, "SELECT \"Suma\"(n) FROM t"), "29");
+    assert_eq!(fails(&db, "SELECT total(n) FROM t"), "42883 function total(integer) does not exist or is not supported");
+    assert_eq!(fails(&db, "ALTER AGGREGATE \"Suma\"(int) RENAME TO total0"), "42723 function total0(integer) already exists in schema \"public\"");
+    assert_eq!(fails(&db, "ALTER AGGREGATE plus(int, int) RENAME TO x"), "42809 function plus(integer, integer) is not an aggregate");
+    assert_eq!(fails(&db, "ALTER AGGREGATE \"Suma\"(int) RENAME TO sum"), "0A000 cannot rename function Suma(integer) to \"sum\": built-in functions cannot be overloaded yet");
+    db.check_integrity().unwrap();
+}
+
 /// Wartość domyślna parametru ma własny tekst; jej pozycje nie mogą się pomylić z tekstem widoku.
 #[test]
 fn parameter_default_inside_a_view() {

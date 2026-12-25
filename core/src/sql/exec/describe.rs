@@ -43,6 +43,19 @@ pub(in crate::sql) fn infer(i: usize, ty: DataType) {
     });
 }
 
+/// Typ, który `bind` nada nieznanemu argumentowi (`x << ANY ('{...}')`: typ elementu zależy od operatora); `None`, gdy żadnego.
+pub(in crate::sql) fn expected_type(bind: impl FnOnce(Typed) -> Result<Typed>) -> Result<Option<DataType>> {
+    struct Restore(Option<Vec<Option<DataType>>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TYPES.set(self.0.take());
+        }
+    }
+    let _restore = Restore(TYPES.replace(Some(vec![None])));
+    bind(unset(0))?;
+    Ok(TYPES.with_borrow(|t| t.as_ref().and_then(|t| t[0])))
+}
+
 /// Opis instrukcji bez jej wykonania.
 #[derive(Debug, Clone)]
 pub struct Description {
@@ -314,9 +327,16 @@ fn with_list<P: PageRead>(p: &mut P, env: Env, scope: &Ctes, s: &Select) -> Resu
 }
 
 /// Wiersz wartości INSERT: każda przyjmuje typ swojej kolumny.
-fn values(b: &Binder, shape: &Table, targets: &[usize], row: &[Option<Expr>]) -> Result<Vec<Bound>> {
+fn values(b: &Binder, shape: &Table, targets: &[usize], paths: &[Vec<Subscript>], row: &[Option<Expr>]) -> Result<Vec<Bound>> {
     if row.len() > targets.len() {
         return Err(sql_err("42601", "INSERT has more expressions than target columns"));
+    }
+    if !paths.is_empty() {
+        let label = |i: usize| &*shape.columns[targets[i]].name;
+        return whole_columns(b, shape, &targets[..row.len()], paths, &label, &mut |i, name, ty| match &row[i] {
+            Some(e) => b.assign(e, name, ty),
+            None => Ok(Bound::Const(Value::Null)),
+        });
     }
     let given = row.iter().zip(targets).filter_map(|(e, &c)| e.as_ref().map(|e| (e, &shape.columns[c])));
     given.map(|(e, c)| b.assign(e, &c.name, c.ty)).collect()
@@ -328,15 +348,15 @@ fn insert<P: PageRead>(p: &mut P, env: Env, ins: &Insert) -> Result<Vec<ColumnIn
     let b = env.binder(&session);
     let target = Target::new(relation, &b, view::Op::Insert)?;
     let shape = target.shape();
-    let targets = insert_targets(shape, ins.columns.as_deref())?;
+    let targets = insert_targets(shape, ins.columns.as_deref(), &ins.paths)?;
     let query = match &ins.select {
         Some(s) => {
-            let types: Vec<DataType> = targets.iter().map(|&c| shape.columns[c].ty).collect();
+            let types: Vec<DataType> = targets.iter().enumerate().map(|(i, &c)| part_type(shape.columns[c].ty, part_of(&ins.paths, i))).collect();
             Some(plan::select(env.context(&session), s, &types)?.0)
         }
         None => None,
     };
-    let rows = ins.rows.iter().map(|row| values(&b, shape, &targets, row)).collect::<Result<Vec<_>>>()?;
+    let rows = ins.rows.iter().map(|row| values(&b, shape, &targets, &ins.paths, row)).collect::<Result<Vec<_>>>()?;
     if let Some(oc) = &ins.on_conflict {
         bind_conflict(&b, &target, visible(&ins.table), oc)?;
     }
@@ -433,8 +453,8 @@ fn merge<P: PageRead>(p: &mut P, env: Env, m: &Merge) -> Result<Vec<ColumnInfo>>
             MergeAction::Update(set) => {
                 exprs.extend(bind_assignments(b, &plain, &target, set, &|_| {})?.into_iter().map(|s| s.1));
             }
-            MergeAction::Insert { columns, values: row, .. } => {
-                exprs.extend(values(b, shape, &insert_targets(shape, columns.as_deref())?, row.as_deref().unwrap_or(&[]))?);
+            MergeAction::Insert { columns, paths, values: row, .. } => {
+                exprs.extend(values(b, shape, &insert_targets(shape, columns.as_deref(), paths)?, paths, row.as_deref().unwrap_or(&[]))?);
             }
         }
     }

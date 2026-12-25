@@ -653,82 +653,107 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
                 _ => unreachable!(),
             };
             let fref = FunctionRef { name: name.clone(), args: args.map(|a| a.to_vec()) };
-            let mut f = routine::resolve_target(w, env, &fref, rk)?.ok_or_else(|| {
-                sql_err_at("42883", format!("could not find a routine named \"{}\"", name.name.text), name.pos())
-            })?;
+            let f = find_routine(w, env, &fref, rk)?;
             if f.schema == target {
                 return Ok(());
             }
-            let existing = catalog::load_functions(&mut *w, &target, f.name())?;
-            if existing.iter().any(|x| x.types().eq(f.types())) {
-                return Err(sql_err_at("42723", format!("function {} already exists in schema \"{target}\"", f.signature()), new_schema.pos));
-            }
-            let old_schema = f.schema.clone();
-            let fname = f.name().to_string();
-            // w plikach sprzed 0.11.0 wywołanie funkcji z `public` bywa zapisane bez schematu, więc mogłaby je przejąć
-            let mut existing = existing;
-            if ![&target, &old_schema].iter().any(|s| *s == catalog::DEFAULT_SCHEMA) {
-                existing.extend(catalog::load_functions(&mut *w, catalog::DEFAULT_SCHEMA, &fname)?);
-            }
-            // kto woła którą z funkcji, które za chwilę będą wariantami tej samej nazwy
-            let mut users = Vec::new();
-            for g in existing.iter().chain((!existing.is_empty()).then_some(&f)) {
-                users.push(routine::dependents(w, env, g)?);
-            }
-            if catalog::load_functions(&mut *w, &old_schema, &fname)?.len() == 1 {
-                view::before_function_set_schema(w, env, &old_schema, &fname, &target)?;
-                names::moved(w, &Moves::one(Kind::Function, [&old_schema, &fname], [&target, &fname]))?;
-                f = catalog::load_functions(&mut *w, &old_schema, &fname)?.remove(0);
-            } else if let Some(d) = routine::first_dependent(w, env, &f)? {
-                // w tekście jest sama nazwa, więc nie widać, który z wariantów trzeba by poprawić
-                let msg = format!("cannot move function {} because other functions have the same name and {d} depends on it", f.display_signature());
-                return Err(sql_err_at("0A000", msg, name.pos()));
-            }
-            catalog::drop_function(w, &f)?;
-            f.schema = target.clone();
-            catalog::save_function(w, &f)?;
-            // wyzwalacz woła zawsze wariant bez parametrów
-            if f.vars.list.is_empty() {
-                for mut t in catalog::load_all_unbound(&mut *w)? {
-                    let mut changed = false;
-                    for tr in &mut t.triggers {
-                        if tr.function_schema == old_schema && tr.function == fname {
-                            tr.function_schema = target.clone();
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        catalog::save_table(w, &t)?;
-                    }
-                }
-                for mut v in catalog::load_all_views(&mut *w)? {
-                    let mut changed = false;
-                    for tr in &mut v.triggers {
-                        if tr.function_schema == old_schema && tr.function == fname {
-                            tr.function_schema = target.clone();
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        catalog::save_view(w, &v)?;
-                    }
-                }
-            }
-            // w tekstach jest sama nazwa, więc obok innego wariantu zapisane wywołanie mogłoby zmienić znaczenie albo stać się niejednoznaczne
-            for (g, before) in existing.iter().chain(std::iter::once(&f)).zip(users) {
-                let same = match routine::dependents(w, env, g) {
-                    Ok(after) => after == before,
-                    Err(Error::Sql(e)) if e.code == "42725" => false,
-                    Err(e) => return Err(e),
-                };
-                if !same {
-                    let msg = format!("cannot move function {} to schema \"{target}\" because it has another function with this name and existing objects use one of them", f.signature());
-                    return Err(sql_err_at("0A000", msg, name.pos()));
-                }
-            }
-            Ok(())
+            let new_name = f.name().to_string();
+            move_routine(w, env, f, &target, &new_name, new_schema.pos)
         }
     }
+}
+
+fn find_routine(w: &mut WriteView, env: Env, target: &FunctionRef, kind: RoutineKind) -> Result<routine::Function> {
+    let name = &target.name;
+    routine::resolve_target(w, env, target, kind)?
+        .ok_or_else(|| sql_err_at("42883", format!("could not find a routine named \"{}\"", name.name.text), name.pos()))
+}
+
+/// `ALTER FUNCTION | PROCEDURE | ROUTINE | AGGREGATE f RENAME TO g`.
+pub fn rename_routine(w: &mut WriteView, env: Env, target: &FunctionRef, kind: RoutineKind, to: &Name) -> Result<()> {
+    let f = find_routine(w, env, target, kind)?;
+    if routine::is_builtin(&to.text) && f.schema == catalog::DEFAULT_SCHEMA {
+        let msg = format!("cannot rename function {} to \"{}\": built-in functions cannot be overloaded yet", f.display_signature(), to.text);
+        return Err(sql_err_at("0A000", msg, to.pos));
+    }
+    let schema = f.schema.clone();
+    move_routine(w, env, f, &schema, &to.text, to.pos)
+}
+
+/// Przenosi funkcję do schematu `target` pod nazwę `new_name` i poprawia wszystkie zapisane teksty, które ją wołają.
+fn move_routine(w: &mut WriteView, env: Env, mut f: routine::Function, target: &str, new_name: &str, pos: usize) -> Result<()> {
+    let what = format!("cannot {} function {}", if f.name() == new_name { "move" } else { "rename" }, f.display_signature());
+    let refused = |why: String| sql_err_at("0A000", format!("{what} because {why}"), pos);
+    let mut existing = catalog::load_functions(&mut *w, target, new_name)?;
+    if existing.iter().any(|x| x.types().eq(f.types())) {
+        f.vars.owner = new_name.to_string();
+        return Err(sql_err_at("42723", format!("function {} already exists in schema \"{target}\"", f.signature()), pos));
+    }
+    let old_schema = f.schema.clone();
+    let fname = f.name().to_string();
+    // w plikach sprzed 0.11.0 wywołanie funkcji z `public` bywa zapisane bez schematu, więc mogłaby je przejąć
+    if ![target, &old_schema].contains(&catalog::DEFAULT_SCHEMA) {
+        existing.extend(catalog::load_functions(&mut *w, catalog::DEFAULT_SCHEMA, new_name)?);
+    }
+    // kto woła którą z funkcji, które za chwilę będą wariantami tej samej nazwy
+    let mut users = Vec::new();
+    for g in existing.iter().chain((!existing.is_empty()).then_some(&f)) {
+        users.push(routine::dependents(w, env, g)?);
+    }
+    if catalog::load_functions(&mut *w, &old_schema, &fname)?.len() == 1 {
+        view::before_function_move(w, env, [&old_schema, &fname], [target, new_name])?;
+        names::moved(w, &Moves::one(Kind::Function, [&old_schema, &fname], [target, new_name]))?;
+        f = catalog::load_functions(&mut *w, &old_schema, &fname)?.remove(0);
+    } else if let Some(d) = routine::first_dependent(w, env, &f)? {
+        // w tekście jest sama nazwa, więc nie widać, który z wariantów trzeba by poprawić
+        return Err(refused(format!("other functions have the same name and {d} depends on it")));
+    }
+    catalog::drop_function(w, &f)?;
+    f.schema = target.to_string();
+    f.vars.owner = new_name.to_string();
+    catalog::save_function(w, &f)?;
+    // wyzwalacz woła zawsze wariant bez parametrów
+    if f.vars.list.is_empty() {
+        for mut t in catalog::load_all_unbound(&mut *w)? {
+            let mut changed = false;
+            for tr in &mut t.triggers {
+                if tr.function_schema == old_schema && tr.function == fname {
+                    tr.function_schema = target.to_string();
+                    tr.function = new_name.to_string();
+                    changed = true;
+                }
+            }
+            if changed {
+                catalog::save_table(w, &t)?;
+            }
+        }
+        for mut v in catalog::load_all_views(&mut *w)? {
+            let mut changed = false;
+            for tr in &mut v.triggers {
+                if tr.function_schema == old_schema && tr.function == fname {
+                    tr.function_schema = target.to_string();
+                    tr.function = new_name.to_string();
+                    changed = true;
+                }
+            }
+            if changed {
+                catalog::save_view(w, &v)?;
+            }
+        }
+    }
+    // w tekstach jest sama nazwa, więc obok innego wariantu zapisane wywołanie mogłoby zmienić znaczenie albo stać się niejednoznaczne
+    for (g, before) in existing.iter().chain(std::iter::once(&f)).zip(users) {
+        let same = match routine::dependents(w, env, g) {
+            Ok(after) => after == before,
+            Err(Error::Sql(e)) if e.code == "42725" => false,
+            Err(e) => return Err(e),
+        };
+        if !same {
+            let why = format!("schema \"{target}\" has another function named \"{new_name}\" and existing objects use one of them");
+            return Err(refused(why));
+        }
+    }
+    Ok(())
 }
 
 /// `true`, gdy nazwa jest wolna w `schema`; zajęta to błąd albo (IF NOT EXISTS) `false`.

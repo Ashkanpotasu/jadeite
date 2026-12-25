@@ -1736,3 +1736,15 @@ Wersja 0.11.0 odmawia otwarcia formatu 28, a niezgodne wersje serwera i sterowni
 - komunikaty pisały `enum`, `domain` i `composite` zamiast nazwy typu, a `<< ANY (...)` dawało błąd składni zamiast `0A000`.
 
 Długie przebiegi testów losowych (uszkodzone pliki, fuzzing, losowe zmiany schematu, porównanie dostępów, wykluczenia, zakresy, kolejność wątków) po poprawkach przechodzą. Zależności Rusta bez nowszych wersji, `cargo audit` bez uwag.
+
+## Po 24h: trzy uzupełnienia po przeglądzie decyzji (25 grudnia 2026)
+
+Właściciel przejrzał siedem decyzji z nocy, zatwierdził je i kazał dorobić trzy braki:
+
+- **`INSERT INTO osoba (adres.miasto, adres.numer)`**: części jednej kolumny składają się w jedną wartość, zaczynając od NULL (nie od `DEFAULT`), jak w PostgreSQL. Działa też dla elementów tablic, w `MERGE`, `INSERT ... SELECT`, przez widoki i z parametrami. Przy okazji: przypisanie kilku pól
+  w głębi (`SET a.b.x = nextval('s'), a.b.y = 2`) liczyło pierwsze wyrażenie kilka razy, bo stara wartość była kopiowana do następnego przypisania; teraz wędruje do niego (`record::take_field`).
+- **Dowolny operator z `ANY`/`ALL`**: `LIKE ANY`, `~ ANY`, `@> ANY`, `<< ANY`... z tablicą i podzapytaniem. Typ elementów literału bez typu (`ip << ANY ('{10.0.0.0/8}')`) wynika z operatora: próbne wiązanie z nieznanym argumentem mówi, jakiego typu operator oczekuje (`describe::expected_type`).
+  Doszły operatory `~~`, `!~~`, `~~*`, `!~~*`, którymi `pg_dump` zapisuje `LIKE`.
+- **`ALTER FUNCTION | PROCEDURE | ROUTINE | AGGREGATE ... RENAME TO`**: tą samą drogą co `SET SCHEMA`. Widok zachowuje nazwy kolumn, bo stara nazwa funkcji zostaje w nim jako alias. Odrzucane tylko, gdy widok używa funkcji w `ROWS FROM`.
+
+Testy: `tests/quantified.rs` (także losowe porównanie z warunkami zapisanymi osobno), `parts_of_a_column_are_inserted`, `renamed_function_is_followed`, `renaming`, nowe instrukcje w `schema_changes.rs` (6 ziaren po 900 rund).

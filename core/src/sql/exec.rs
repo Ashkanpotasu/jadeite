@@ -43,7 +43,7 @@ use crate::rowlock::{self, Mode};
 
 pub(crate) use copy::{copy_piece, copy_to, open_script};
 pub use describe::{Description, Open, Settled};
-pub(super) use describe::{describe, infer, preferred_moment, unset};
+pub(super) use describe::{describe, expected_type, infer, preferred_moment, unset};
 
 // ---------------------------------------------------------------- wynik zapytania
 
@@ -1119,6 +1119,7 @@ fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Re
         Statement::CreateSchema { name, if_not_exists } => ddl::create_schema(w, env, name, *if_not_exists)?,
         Statement::DropSchema { names, if_exists, cascade } => ddl::drop_schema(w, env, names, *if_exists, *cascade)?,
         Statement::AlterSchemaRename { name, new_name } => ddl::alter_schema_rename(w, env, name, new_name)?,
+        Statement::RenameRoutine { target, kind, to } => ddl::rename_routine(w, env, target, *kind, to)?,
         Statement::SetSchema { kind, name, args, if_exists, schema } => ddl::set_schema(w, env, *kind, name, args.as_deref(), *if_exists, schema)?,
         Statement::Comment { on, text } => super::comment::set(w, env, on, text.as_deref())?,
         Statement::CreateType { name, labels } => ddl::create_type(w, env, name, labels)?,
@@ -1629,17 +1630,95 @@ fn target_column(t: &Table, n: &Name) -> Result<usize> {
 }
 
 /// Kolumny, do których wstawia INSERT (bez listy – wszystkie).
-fn insert_targets(shape: &Table, names: Option<&[Name]>) -> Result<Vec<usize>> {
+fn insert_targets(shape: &Table, names: Option<&[Name]>, paths: &[Vec<Subscript>]) -> Result<Vec<usize>> {
     let Some(names) = names else { return Ok((0..shape.columns.len()).collect()) };
     let mut out = Vec::with_capacity(names.len());
-    for n in names {
+    for (i, n) in names.iter().enumerate() {
         let c = target_column(shape, n)?;
-        if out.contains(&c) {
+        if is_repeated(&out, c, paths, i) {
             return Err(sql_err_at("42701", format!("column \"{}\" specified more than once", n.text), n.pos));
         }
         out.push(c);
     }
     Ok(out)
+}
+
+/// Która część kolumny jest `i`-tym celem INSERT-a; pusta = cała kolumna.
+fn part_of(paths: &[Vec<Subscript>], i: usize) -> &[Subscript] {
+    paths.get(i).map_or(&[], Vec::as_slice)
+}
+
+/// Czy `i`-ty cel (kolumna `c`) kłóci się z wcześniejszymi? Różne części jednej kolumny można podać osobno, jak w PostgreSQL.
+fn is_repeated(earlier: &[usize], c: usize, paths: &[Vec<Subscript>], i: usize) -> bool {
+    let whole = part_of(paths, i).is_empty();
+    earlier.iter().enumerate().any(|(j, &x)| x == c && (whole || part_of(paths, j).is_empty()))
+}
+
+/// Typ części kolumny typu `ty`; gdy takiej części nie ma, typ miejsca, w którym ścieżka się urywa (błąd zgłosi [`assign_path`]).
+fn part_type(ty: DataType, path: &[Subscript]) -> DataType {
+    let mut ty = ty;
+    let mut rest = path;
+    while let Some(first) = rest.first() {
+        let next = if let Subscript::Field(f) = first {
+            rest = &rest[1..];
+            match ty.storage_type() {
+                DataType::Composite(id) => super::composite::shape(id).fields.iter().find(|x| x.name == f.text).map(|x| x.ty),
+                _ => None,
+            }
+        } else {
+            let (subs, after) = rest.split_at(rest.iter().position(|s| matches!(s, Subscript::Field(_))).unwrap_or(rest.len()));
+            rest = after;
+            if subs.iter().any(|s| matches!(s, Subscript::Slice(..))) { Some(ty) } else { ty.element() }
+        };
+        match next {
+            Some(t) => ty = t,
+            None => return ty,
+        }
+    }
+    ty
+}
+
+/// Wartości całych kolumn z wartości podanych w INSERT: części jednej kolumny (`INSERT INTO t (p.x, p.y)`) składają się w jedną
+/// wartość, zaczynając od NULL. `value(i, nazwa, typ)` wiąże `i`-tą podaną wartość; wynik ma układ [`distinct`]`(targets)`.
+fn whole_columns<'l>(
+    b: &Binder,
+    t: &Table,
+    targets: &[usize],
+    paths: &[Vec<Subscript>],
+    label: &dyn Fn(usize) -> &'l str,
+    value: &mut dyn FnMut(usize, &str, DataType) -> Result<Bound>,
+) -> Result<Vec<Bound>> {
+    let mut out: Vec<Bound> = Vec::with_capacity(targets.len());
+    let mut columns: Vec<usize> = Vec::with_capacity(targets.len());
+    for (i, &c) in targets.iter().enumerate() {
+        let (ty, path) = (t.columns[c].ty, part_of(paths, i));
+        if path.is_empty() {
+            out.push(value(i, label(i), ty)?);
+            columns.push(c);
+            continue;
+        }
+        let at = columns.iter().position(|&x| x == c);
+        let old = at.map_or(Bound::Const(Value::Null), |at| std::mem::replace(&mut out[at], Bound::Const(Value::Null)));
+        let column = Name { text: label(i).into(), pos: 0 };
+        let mut leaf = |name: &str, ty: DataType| value(i, name, ty);
+        let new = assign_path(&mut PathTarget { b, leaf: &mut leaf, remap: &|_| (), column: &column }, old, ty, path, label(i))?;
+        match at {
+            Some(at) => out[at] = new,
+            None => {
+                out.push(new);
+                columns.push(c);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Kolumny bez powtórzeń, w kolejności pierwszego użycia. Powtarzają się tylko wtedy, gdy podano części kolumn.
+fn distinct(targets: &mut Vec<usize>, paths: &[Vec<Subscript>]) {
+    if !paths.is_empty() {
+        let mut seen = Vec::new();
+        targets.retain(|c| !seen.contains(c) && { seen.push(*c); true });
+    }
 }
 
 /// Wartość domyślna kolumny: z jej sekwencji, z DEFAULT kolumny, z DEFAULT domeny albo NULL.
@@ -2087,11 +2166,11 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     let target = Target::new(relation, &b, view::Op::Insert)?;
     let t = target.table.clone();
     let shape = target.shape();
-    let mut targets = insert_targets(shape, ins.columns.as_deref())?;
+    let mut targets = insert_targets(shape, ins.columns.as_deref(), &ins.paths)?;
     let query = match &ins.select {
         Some(s) => {
             // literały bez typu dostają typ bazowy domeny, a jej warunki sprawdza niżej dopasowanie kolumn
-            let types: Vec<DataType> = targets.iter().map(|&c| shape.columns[c].ty.storage_type()).collect();
+            let types: Vec<DataType> = targets.iter().enumerate().map(|(i, &c)| part_type(shape.columns[c].ty, part_of(&ins.paths, i)).storage_type()).collect();
             Some(plan::select(env.context(&session), s, &types)?)
         }
         None => None,
@@ -2109,7 +2188,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     if shown.is_some() {
         for i in 0..targets.len() {
             let c = target.column(targets[i], view::Op::Insert)?;
-            if targets[..i].contains(&c) {
+            if is_repeated(&targets[..i], c, &ins.paths, i) {
                 return Err(sql_err("42601", format!("multiple assignments to same column \"{}\"", t.columns[c].name)));
             }
             targets[i] = c;
@@ -2120,31 +2199,28 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     // Najpierw cała analiza, potem wykonanie: błąd typu w ostatnim wierszu wyprzedza duplikat w pierwszym.
     let mut rows = Vec::with_capacity(ins.rows.len());
     for exprs in &ins.rows {
-        let mut bound = Vec::with_capacity(given);
-        for (i, (e, &c)) in exprs.iter().zip(&targets).enumerate() {
-            let col = &t.columns[c];
-            bound.push(match e {
-                Some(e) => {
-                    always(c)?;
-                    b.assign(e, label(i), col.ty)?
-                }
-                None => default_expr(&b, &t, c)?,
-            });
-        }
-        rows.push(bound);
+        rows.push(whole_columns(&b, &t, &targets, &ins.paths, &|i| label(i), &mut |i, name, ty| match &exprs[i] {
+            Some(e) => {
+                always(targets[i])?;
+                b.assign(e, name, ty)
+            }
+            None => default_expr(&b, &t, targets[i]),
+        })?);
     }
     // INSERT ... SELECT: dopasowanie kolumn zapytania do kolumn tabeli
     let mut casts = Vec::new();
     if let Some((_, columns)) = &query {
-        for ((i, from), &c) in columns.iter().enumerate().zip(&targets) {
-            always(c)?;
-            let (value, ty) = (typed(Bound::Column(i), Ty::Is(from.data_type)), t.columns[c].ty);
+        casts = whole_columns(&b, &t, &targets, &ins.paths, &|i| label(i), &mut |i, name, ty| {
+            always(targets[i])?;
+            let from = &columns[i];
+            let value = typed(Bound::Column(i), Ty::Is(from.data_type));
             // domena jest sprawdzana tutaj, zanim wartość zobaczy wyzwalacz `BEFORE`; wartość tego samego typu już ją przeszła
             // (poza literałem bez typu, który przejął typ złożony albo tablicowy z domeną w środku)
             let checked = from.data_type == ty && (matches!(ty, DataType::Domain(_)) || !ty.has_domain());
-            casts.push(if checked { assign(value, label(i), ty)? } else { b.assign_bound(value, label(i), ty)? });
-        }
+            if checked { assign(value, name, ty) } else { b.assign_bound(value, name, ty) }
+        })?;
     }
+    distinct(&mut targets, &ins.paths);
     let omitted: Vec<(usize, Bound)> = (0..t.columns.len())
         .filter(|c| !targets.contains(c))
         .map(|c| Ok((c, default_expr(&b, &t, c)?)))
@@ -2717,10 +2793,10 @@ fn shared_insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Option<Ins
     if t.triggers.iter().any(|tr| !tr.disabled) {
         return Ok(None);
     }
-    if ins.rows.is_empty() {
+    if ins.rows.is_empty() || !ins.paths.is_empty() {
         return Ok(None);
     }
-    let mut targets = insert_targets(&t, ins.columns.as_deref())?;
+    let mut targets = insert_targets(&t, ins.columns.as_deref(), &[])?;
     let given = ins.rows[0].len();
     if ins.rows.iter().any(|r| r.len() != given) {
         return Ok(None);
@@ -3644,7 +3720,8 @@ fn assign_value(b: &Binder, multi: &mut SetSource, e: &Expr, column: &str, ty: D
 /// To, czego [`assign_path`] potrzebuje na każdym poziomie.
 struct PathTarget<'a, 'b> {
     b: &'a Binder<'b>,
-    multi: &'a mut SetSource,
+    /// Przypisywana wartość dopasowana do nazwy i typu miejsca, na które wskazuje ścieżka.
+    leaf: &'a mut dyn FnMut(&str, DataType) -> Result<Bound>,
     remap: &'a dyn Fn(&mut Bound),
     column: &'a Name,
 }
@@ -3652,16 +3729,12 @@ struct PathTarget<'a, 'b> {
 /// Nowa wartość zmiennej PL/pgSQL po `zmienna.pole[1] := e`.
 pub(super) fn assign_part(b: &Binder, old: Bound, ty: DataType, path: &[Subscript], e: &Expr, name: &str) -> Result<Bound> {
     let column = Name { text: name.into(), pos: 0 };
-    assign_path(&mut PathTarget { b, multi: &mut None, remap: &|_| (), column: &column }, old, ty, path, e, name)
+    assign_path(&mut PathTarget { b, leaf: &mut |name, ty| b.assign(e, name, ty), remap: &|_| (), column: &column }, old, ty, path, name)
 }
 
-/// Nowa wartość kolumny (albo jej części `old` typu `ty`) po `SET kolumna.pole[1] = e`. Bez ścieżki to samo wyrażenie.
-fn assign_path(at: &mut PathTarget, old: Bound, ty: DataType, path: &[Subscript], e: &Expr, name: &str) -> Result<Bound> {
-    let Some(first) = path.first() else {
-        let mut value = assign_value(at.b, at.multi, e, name, ty)?;
-        (at.remap)(&mut value);
-        return Ok(value);
-    };
+/// Nowa wartość kolumny (albo jej części `old` typu `ty`) po `SET kolumna.pole[1] = e`. Bez ścieżki sama wartość.
+fn assign_path(at: &mut PathTarget, old: Bound, ty: DataType, path: &[Subscript], name: &str) -> Result<Bound> {
+    let Some(first) = path.first() else { return (at.leaf)(name, ty) };
     if let Subscript::Field(f) = first {
         let refused = |code, why: String| sql_err_at(code, format!("cannot assign to field \"{}\" of column \"{name}\" because {why}", f.text), at.column.pos);
         let DataType::Composite(id) = ty.storage_type() else {
@@ -3671,8 +3744,8 @@ fn assign_path(at: &mut PathTarget, old: Bound, ty: DataType, path: &[Subscript]
         let Some(index) = shape.fields.iter().position(|x| x.name == f.text) else {
             return Err(refused("42703", format!("there is no such column in data type {}", enum_type::display_type_name(ty))));
         };
-        let part = super::record::field_at(old.clone(), &shape, index).0;
-        let value = assign_path(at, part, shape.fields[index].ty, &path[1..], e, &f.text)?;
+        let (old, part) = super::record::take_field(old, &shape, index);
+        let value = assign_path(at, part, shape.fields[index].ty, &path[1..], &f.text)?;
         return Ok(Bound::Record(Box::new(RecordOp::Set { expr: old, index, value, shape })));
     }
     let Some(elem) = ty.element() else {
@@ -3687,7 +3760,7 @@ fn assign_path(at: &mut PathTarget, old: Bound, ty: DataType, path: &[Subscript]
         true => Bound::Const(Value::Null), // stara wartość elementu jest niepotrzebna
         false => arrayfn::subscript((old.clone(), Ty::Is(ty), Derivation::for_ty(Ty::Is(ty))), parts.clone(), bounds.clone())?.0,
     };
-    let value = assign_path(at, part, if slice { ty } else { elem }, rest, e, name)?;
+    let value = assign_path(at, part, if slice { ty } else { elem }, rest, name)?;
     Ok(arrayfn::assign(old, parts, bounds, value, ty).0)
 }
 
@@ -3725,7 +3798,12 @@ fn bind_assignments(
                     Some(i) => set.remove(i).1,
                     None => Bound::Column(c),
                 };
-                assign_path(&mut PathTarget { b, multi: &mut multi, remap, column: n }, old, ty, subs, e, &shape.columns[shown].name)?
+                let mut leaf = |name: &str, ty: DataType| {
+                    let mut value = assign_value(b, &mut multi, e, name, ty)?;
+                    remap(&mut value);
+                    Ok(value)
+                };
+                assign_path(&mut PathTarget { b, leaf: &mut leaf, remap, column: n }, old, ty, subs, &shape.columns[shown].name)?
             }
             None => default_expr(plain, t, c)?,
         };
@@ -3980,8 +4058,8 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                     .transpose()?;
                 let action = match &cl.action {
                     MergeAction::DoNothing => BoundMergeAction::DoNothing,
-                    MergeAction::Insert { columns, overriding, values } => {
-                        let mut targets = insert_targets(shape, columns.as_deref())?;
+                    MergeAction::Insert { columns, paths, overriding, values } => {
+                        let mut targets = insert_targets(shape, columns.as_deref(), paths)?;
                         let raw_vals = values.as_deref().unwrap_or(&[]);
                         if raw_vals.len() > targets.len() {
                             return Err(sql_err("42601", "INSERT has more expressions than target columns"));
@@ -3994,24 +4072,21 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         if shown.is_some() {
                             for i in 0..targets.len() {
                                 let c = target.column(targets[i], view::Op::Insert)?;
-                                if targets[..i].contains(&c) {
+                                if is_repeated(&targets[..i], c, paths, i) {
                                     return Err(sql_err("42601", format!("multiple assignments to same column \"{}\"", t.columns[c].name)));
                                 }
                                 targets[i] = c;
                             }
                         }
-                        let mut bound_vals = Vec::with_capacity(raw_vals.len());
-                        for (i, (e, &c)) in raw_vals.iter().zip(&targets).enumerate() {
-                            let col = &t.columns[c];
-                            let label = shown.as_ref().map_or(&col.name, |s| &shape.columns[s[i]].name);
-                            bound_vals.push(match e {
-                                Some(e) => {
-                                    check_given(col, *overriding)?;
-                                    src_b.assign(e, label, col.ty).map_err(refer_target)?
-                                }
-                                None => default_expr(&plain, &t, c)?,
-                            });
-                        }
+                        let label = |i: usize| shown.as_ref().map_or(&*t.columns[targets[i]].name, |s| &shape.columns[s[i]].name);
+                        let bound_vals = whole_columns(&src_b, &t, &targets, paths, &label, &mut |i, name, ty| match &raw_vals[i] {
+                            Some(e) => {
+                                check_given(&t.columns[targets[i]], *overriding)?;
+                                src_b.assign(e, name, ty).map_err(refer_target)
+                            }
+                            None => default_expr(&plain, &t, targets[i]),
+                        })?;
+                        distinct(&mut targets, paths);
                         let omitted: Vec<(usize, Bound)> = (0..t.columns.len())
                             .filter(|c| !targets.contains(c))
                             .map(|c| Ok((c, default_expr(&plain, &t, c)?)))

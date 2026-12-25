@@ -2356,14 +2356,18 @@ impl<'a> Parser<'a> {
             let schema = self.name()?;
             return Ok(Statement::SetSchema { kind, name, args, if_exists, schema });
         }
+        let kind = match kind {
+            SchemaObjKind::Procedure => RoutineKind::Procedure,
+            SchemaObjKind::Aggregate => RoutineKind::Aggregate,
+            SchemaObjKind::Routine => RoutineKind::Any,
+            _ => RoutineKind::Function,
+        };
+        let target = FunctionRef { name, args };
+        if !if_exists && self.eat_kws(&["rename", "to"]) {
+            return Ok(Statement::RenameRoutine { target, kind, to: self.name()? });
+        }
         if self.owner_to()? {
-            let kind = match kind {
-                SchemaObjKind::Procedure => RoutineKind::Procedure,
-                SchemaObjKind::Aggregate => RoutineKind::Aggregate,
-                SchemaObjKind::Routine => RoutineKind::Any,
-                _ => RoutineKind::Function,
-            };
-            return Ok(Statement::NoEffect { on: Some(CommentOn::Routine(FunctionRef { name, args }, kind)), if_exists });
+            return Ok(Statement::NoEffect { on: Some(CommentOn::Routine(target, kind)), if_exists });
         }
         Err(self.unsupported("this form of ALTER FUNCTION/PROCEDURE"))
     }
@@ -4506,25 +4510,13 @@ impl<'a> Parser<'a> {
         self.advance();
         self.expect_kw("into")?;
         let table = self.table_ref()?;
-        let columns = if self.eat_insert_columns() {
-            let names = self.comma_list(|p| {
-                let n = p.name()?;
-                if p.is_op(".") || p.is_op("[") {
-                    return Err(p.unsupported("INSERT into a part of a column"));
-                }
-                Ok(n)
-            })?;
-            self.expect_op(")")?;
-            Some(names)
-        } else {
-            None
-        };
+        let (columns, paths) = if self.eat_insert_columns() { self.insert_columns()? } else { (None, Vec::new()) };
         let overriding = self.eat_kws(&["overriding", "system", "value"]);
         self.reject(&["overriding"])?;
         if self.starts_query() && !self.is_kw("values") {
             let select = Some(Box::new(self.select()?));
             let on_conflict = self.on_conflict()?;
-            return Ok(Insert { table, columns, rows: vec![], select, overriding, on_conflict, returning: self.returning()? });
+            return Ok(Insert { table, columns, paths, rows: vec![], select, overriding, on_conflict, returning: self.returning()? });
         }
         let srfs = self.srfs;
         let mut rows = if columns.is_none() && self.eat_kws(&["default", "values"]) {
@@ -4546,6 +4538,7 @@ impl<'a> Parser<'a> {
         if rows.iter().any(|r| r.len() != rows[0].len()) {
             return Err(sql_err("42601", "VALUES lists must all be the same length"));
         }
+        Self::check_part_defaults(columns.as_deref(), &paths, &rows)?;
         self.reject(&["union", "intersect", "except", "order", "limit", "offset", "fetch"])?;
         // jak w PostgreSQL: jeden wiersz VALUES z funkcją zwracającą wiersze działa jak `INSERT ... SELECT`
         let mut select = None;
@@ -4554,7 +4547,36 @@ impl<'a> Parser<'a> {
             select = Some(Box::new(Select { items, ..Select::default() }));
         }
         let on_conflict = self.on_conflict()?;
-        Ok(Insert { table, columns, rows, select, overriding, on_conflict, returning: self.returning()? })
+        Ok(Insert { table, columns, paths, rows, select, overriding, on_conflict, returning: self.returning()? })
+    }
+
+    /// Kolumny INSERT-a za otwartym nawiasem i ich części (`p.x`, `a[1]`); bez części druga lista jest pusta.
+    #[allow(clippy::type_complexity)]
+    fn insert_columns(&mut self) -> Result<(Option<Vec<Name>>, Vec<Vec<Subscript>>)> {
+        let (names, mut paths): (Vec<_>, Vec<_>) = self.comma_list(Self::set_target)?.into_iter().unzip();
+        self.expect_op(")")?;
+        if paths.iter().all(Vec::is_empty) {
+            paths.clear();
+        }
+        Ok((Some(names), paths))
+    }
+
+    /// `DEFAULT` może dostać tylko cała kolumna.
+    fn check_part_defaults(names: Option<&[Name]>, paths: &[Vec<Subscript>], rows: &[Vec<Option<Expr>>]) -> Result<()> {
+        for ((name, path), i) in names.unwrap_or(&[]).iter().zip(paths).zip(0..) {
+            if rows.iter().any(|r| matches!(r.get(i), Some(None))) {
+                Self::check_part_default(name, path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_part_default(name: &Name, path: &[Subscript]) -> Result<()> {
+        match path.last() {
+            None => Ok(()),
+            Some(Subscript::Field(_)) => Err(sql_err_at("0A000", "cannot set a subfield to DEFAULT", name.pos)),
+            Some(_) => Err(sql_err_at("0A000", "cannot set an array element to DEFAULT", name.pos)),
+        }
     }
 
     fn on_conflict(&mut self) -> Result<Option<OnConflict>> {
@@ -4638,8 +4660,8 @@ impl<'a> Parser<'a> {
     }
 
     fn assignment(name: Name, subs: Vec<Subscript>, value: Option<Expr>) -> Result<Assignment> {
-        if value.is_none() && !subs.is_empty() {
-            return Err(sql_err_at("0A000", if matches!(subs.last(), Some(Subscript::Field(_))) { "cannot set a subfield to DEFAULT" } else { "cannot set an array element to DEFAULT" }, name.pos));
+        if value.is_none() {
+            Self::check_part_default(&name, &subs)?;
         }
         Ok((name, subs, value))
     }
@@ -4762,7 +4784,7 @@ impl<'a> Parser<'a> {
                 if kind != MergeWhen::NotMatchedByTarget {
                     return Err(sql_err_at("42601", "INSERT is only supported in WHEN NOT MATCHED [BY TARGET]", pos));
                 }
-                let columns = if self.is_op("(") { Some(self.names()?) } else { None };
+                let (columns, paths) = if self.eat_op("(") { self.insert_columns()? } else { (None, Vec::new()) };
                 let overriding = self.eat_kws(&["overriding", "system", "value"]);
                 self.reject(&["overriding"])?;
                 let values = if columns.is_none() && self.eat_kws(&["default", "values"]) {
@@ -4772,9 +4794,10 @@ impl<'a> Parser<'a> {
                     self.expect_op("(")?;
                     let row = self.comma_list(Self::expr_or_default)?;
                     self.expect_op(")")?;
+                    Self::check_part_defaults(columns.as_deref(), &paths, std::slice::from_ref(&row))?;
                     Some(row)
                 };
-                MergeAction::Insert { columns, overriding, values }
+                MergeAction::Insert { columns, paths, overriding, values }
             } else {
                 return Err(sql_err_at("42601", "expected INSERT, UPDATE, DELETE, or DO NOTHING after THEN", self.pos()));
             };
@@ -5680,7 +5703,7 @@ impl<'a> Parser<'a> {
         Some(match self.peek() {
             Tok::Op(o) => match *o {
                 "=" | "<>" | "<" | "<=" | ">" | ">=" => bp::CMP,
-                "||" | "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "?" | "?|" | "?&" | "#-" | "@@" | "@?" | "^@" | "&&" | "<->" | "&" | "|" | "#" | "<<" | ">>" | "<#>" | "<=>" | "<+>" | "<~>" | "<%>" | "~" | "~*" | "!~" | "!~*" | "&<" | "&>" | "-|-" | "<<=" | ">>=" => bp::OTHER,
+                "||" | "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "?" | "?|" | "?&" | "#-" | "@@" | "@?" | "^@" | "&&" | "<->" | "&" | "|" | "#" | "<<" | ">>" | "<#>" | "<=>" | "<+>" | "<~>" | "<%>" | "~" | "~*" | "!~" | "!~*" | "&<" | "&>" | "-|-" | "<<=" | ">>=" | "~~" | "~~*" | "!~~" | "!~~*" => bp::OTHER,
                 "+" | "-" => bp::ADD,
                 "*" | "/" | "%" => bp::MUL,
                 "^" => bp::EXP,
@@ -5834,13 +5857,6 @@ impl<'a> Parser<'a> {
                 };
                 Ok((Expr::Call { schema: None, name: "timezone".into(), args, star: false, distinct: false, variadic: false, agg: None, pos }, height + 1))
             }
-            _ if self.eat_op("^@") => {
-                if qualified {
-                    self.expect_op(")")?;
-                }
-                let (right, rh) = self.expr_bp(power)?;
-                Ok((function("starts_with", vec![left, right], pos), lh.max(rh) + 1))
-            }
             _ => {
                 let op = match self.peek() {
                     Tok::Op("=") => BinOp::Eq,
@@ -5889,6 +5905,11 @@ impl<'a> Parser<'a> {
                     Tok::Op("-|-") => BinOp::Adjacent,
                     Tok::Op("<<=") => BinOp::InsideEq,
                     Tok::Op(">>=") => BinOp::AroundEq,
+                    Tok::Op("^@") => BinOp::StartsWith,
+                    Tok::Op("~~") => BinOp::Like,
+                    Tok::Op("!~~") => BinOp::NotLike,
+                    Tok::Op("~~*") => BinOp::ILike,
+                    Tok::Op("!~~*") => BinOp::NotILike,
                     Tok::Word(w) => return Err(self.unsupported(&w.to_uppercase())),
                     _ => return Err(self.unexpected()),
                 };
@@ -5896,22 +5917,8 @@ impl<'a> Parser<'a> {
                 if qualified {
                     self.expect_op(")")?;
                 }
-                let compares = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
-                if compares && (self.is_kw("any") || self.is_kw("some") || self.is_kw("all")) {
-                    let all = self.is_kw("all");
-                    self.advance();
-                    self.expect_op("(")?;
-                    if !self.inner_query() {
-                        let (array, h) = self.expr_bp(0)?;
-                        self.expect_op(")")?;
-                        let e = Expr::QuantifiedArray { expr: bx(left), op, all, array: bx(array), pos };
-                        return Ok((e, self.check_height(lh.max(h) + 1)?));
-                    }
-                    let (select, h) = self.subquery()?;
-                    return Ok((Expr::Quantified { expr: bx(left), op, all, select, pos }, lh.max(h) + 1));
-                }
-                if !compares && ["any", "some", "all"].iter().any(|w| self.is_kw(w)) {
-                    return Err(self.unsupported(&format!("{} ANY or ALL", op.symbol())));
+                if let Some(all) = self.eat_quantifier() {
+                    return self.quantified((bx(left), lh), op, all, pos);
                 }
                 let (right, rh) = self.expr_bp(power)?;
                 let ordered = matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
@@ -5919,6 +5926,24 @@ impl<'a> Parser<'a> {
                 Ok((Expr::Binary { op, left: bx(left), right: bx(right), pos }, lh.max(rh) + 1))
             }
         }
+    }
+
+    /// `ANY`, `SOME` (`false`) albo `ALL` (`true`) za operatorem.
+    fn eat_quantifier(&mut self) -> Option<bool> {
+        if self.eat_kw("any") || self.eat_kw("some") { Some(false) } else { self.eat_kw("all").then_some(true) }
+    }
+
+    /// Reszta `x op ANY (tablica)` albo `x op ANY (SELECT ...)`, od nawiasu.
+    #[inline(never)]
+    fn quantified(&mut self, (expr, lh): (Box<Expr>, usize), op: BinOp, all: bool, pos: usize) -> Result<Tall> {
+        self.expect_op("(")?;
+        if self.inner_query() {
+            let (select, h) = self.subquery()?;
+            return Ok((Expr::Quantified { expr, op, all, select, pos }, lh.max(h) + 1));
+        }
+        let (array, h) = self.expr_bp(0)?;
+        self.expect_op(")")?;
+        Ok((Expr::QuantifiedArray { expr, op, all, array: bx(array), pos }, self.check_height(lh.max(h) + 1)?))
     }
 
     fn is_test(&mut self, left: Expr, lh: usize) -> Result<Tall> {
@@ -6008,7 +6033,15 @@ impl<'a> Parser<'a> {
             return Ok((Expr::In { expr, list, not, pos }, height + 1));
         }
         let ci = !self.eat_kw("like") && self.eat_kw("ilike");
-        self.reject(&["any", "all", "some"])?;
+        if let Some(all) = self.eat_quantifier() {
+            let op = match (ci, not) {
+                (false, false) => BinOp::Like,
+                (false, true) => BinOp::NotLike,
+                (true, false) => BinOp::ILike,
+                (true, true) => BinOp::NotILike,
+            };
+            return self.quantified((expr, lh), op, all, pos);
+        }
         let (pattern, h1) = self.expr_bp(bp::RANGE)?;
         let (escape, h2) = if self.eat_kw("escape") {
             let (e, h) = self.expr_bp(bp::RANGE)?;

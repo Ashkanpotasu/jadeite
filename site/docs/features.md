@@ -11,7 +11,7 @@ does not support gives an error, usually `0A000` (feature not supported). See th
 | Queries | `WHERE`, `ORDER BY`, `LIMIT` / `OFFSET` / `FETCH`, `GROUP BY`, `HAVING`, `DISTINCT`, `DISTINCT ON` (0.10.0), aggregates (`string_agg`, `json_agg`, `json_object_agg`, `stddev` and `variance` (0.10.0), `FILTER (WHERE ...)`, `ORDER BY` inside aggregates — 0.8.0), your own aggregates with `CREATE AGGREGATE` (0.12.0), `CASE` |
 | Reports (0.11.0) | `GROUP BY` with `ROLLUP`, `CUBE`, `GROUPING SETS` and `DISTINCT`, `GROUPING(...)`; `percentile_cont`, `percentile_disc`, `mode`, `rank(value)` and similar with `WITHIN GROUP (ORDER BY ...)`; `FETCH FIRST n ROWS WITH TIES` |
 | Joins | `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `NATURAL` (0.6.0), `USING` |
-| Subqueries | `IN`, `EXISTS`, `ANY` / `ALL`, in `FROM`, correlated, `LATERAL` before a subquery (0.5.0) |
+| Subqueries | `IN`, `EXISTS`, `ANY` / `ALL` with any operator (`LIKE ANY`... since 0.12.0), in `FROM`, correlated, `LATERAL` before a subquery (0.5.0) |
 | Composition | `WITH` (also `RECURSIVE`, and data-modifying `WITH d AS (INSERT/UPDATE/DELETE ... RETURNING)` with PostgreSQL snapshot isolation, 0.6.0; before `INSERT`/`UPDATE`/`DELETE`/`MERGE` and with `MERGE` inside, 0.7.0), `UNION`, `INTERSECT`, `EXCEPT`, `VALUES` |
 | Window functions | `row_number`, `rank`, `lag`, `lead`, `sum(...) OVER`, `ROWS`/`RANGE`/`GROUPS` frames (0.6.0), `EXCLUDE` and windows based on another window (0.11.0), and more |
 | Constraints | `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`, foreign keys (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`); `UNIQUE NULLS NOT DISTINCT` (0.11.0); `EXCLUDE`, e.g. no overlapping bookings (0.12.0); foreign keys, `UNIQUE` (0.8.0) and `PRIMARY KEY` (0.10.0) can be `DEFERRABLE`, with `SET CONSTRAINTS`; `NOT VALID` and `VALIDATE CONSTRAINT` (0.11.0) |
@@ -116,7 +116,7 @@ SELECT tag FROM post, unnest(post.tags) tag;
 
 - `ARRAY[...]`, `ARRAY(SELECT ...)`, subscripts, slices and element assignment.
 - Comparison and ordering as in PostgreSQL. Arrays can be in keys and B-tree indexes.
-- `= ANY(array)`, `<> ALL(array)`, and array operators `||`, `@>`, `<@`, `&&`.
+- `= ANY(array)`, `<> ALL(array)`, `LIKE ANY(array)` (0.12.0), and array operators `||`, `@>`, `<@`, `&&`.
 - Array functions: `array_append/prepend/cat`, `array_length/lower/upper/ndims/dims`, `cardinality`,
   `array_position(s)`, `array_remove/replace`, `array_to_string`, `string_to_array`, `array_fill`, `trim_array`,
   `array_reverse`, `array_sort`, `array_shuffle`, `array_sample`, `array_agg`, and `VARIADIC` calls.

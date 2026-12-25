@@ -205,7 +205,7 @@ impl<'a> Cx<'a> {
         let limit = match q.kind {
             SubqueryKind::Exists => 1,
             SubqueryKind::Scalar | SubqueryKind::Column { .. } => 2,
-            SubqueryKind::Compare { .. } | SubqueryKind::CompareRow { .. } | SubqueryKind::Array(_) => usize::MAX,
+            SubqueryKind::Compare { .. } | SubqueryKind::Test { .. } | SubqueryKind::CompareRow { .. } | SubqueryKind::Array(_) => usize::MAX,
         };
         let values = self.values(q.plan.clone(), limit)?;
         let mut r = Results { has_null: values.iter().any(Value::is_null), values, rows: Vec::new(), index: HashMap::new() };
@@ -488,7 +488,7 @@ impl RunSubquery for Cx<'_> {
             let limit = match q.kind {
                 SubqueryKind::Exists => 1,
                 SubqueryKind::Scalar | SubqueryKind::Column { .. } => 2,
-                SubqueryKind::Compare { .. } | SubqueryKind::CompareRow { .. } | SubqueryKind::Array(_) => usize::MAX,
+                SubqueryKind::Compare { .. } | SubqueryKind::Test { .. } | SubqueryKind::CompareRow { .. } | SubqueryKind::Array(_) => usize::MAX,
             };
             fresh = self.values(q.plan_for(row), limit)?;
             &fresh
@@ -507,6 +507,7 @@ impl RunSubquery for Cx<'_> {
                 None => Array::new(*elem, values.to_vec()).into(),
             }),
             (SubqueryKind::Compare { op, all, collation, .. }, Some(left)) => Ok(quantified_with(collation, left, *op, *all, values.iter())),
+            (SubqueryKind::Test { test, .. }, Some(left)) => test.eval(left.clone(), values.iter(), Some(self)),
             _ if values.len() > 1 => Err(too_many_rows()),
             _ => Ok(values.first().cloned().unwrap_or(Value::Null)),
         }

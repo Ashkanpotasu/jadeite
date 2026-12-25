@@ -6,9 +6,6 @@ SELECT * FROM d WHERE v = ROW(2,'x')
 SELECT id FROM t WHERE p IN (ROW(1,'b'), ROW(2,'c')) ORDER BY id	2
 SELECT id FROM t WHERE p = '(1,b)' ORDER BY id	2
 
-# Wpisywanie do części kolumny w INSERT (site/docs/limitations.md).
-INSERT INTO t (id, p.x) VALUES (1, 2)	ERROR 0A000
-
 # Zapisana wartość domyślna `ROW(7,'z')` po dodaniu atrybutu byłaby za krótka. PostgreSQL pozwala na taką zmianę, u nas trzeba najpierw usunąć tę wartość.
 ALTER TYPE pt ADD ATTRIBUTE z int	ERROR 2BP01
 

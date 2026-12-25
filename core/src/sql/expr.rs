@@ -170,12 +170,51 @@ pub enum SubqueryKind {
     Exists,
     /// `wyrażenie op ANY/ALL (...)`
     Compare { expr: Bound, op: BinOp, all: bool, collation: Collation },
+    /// To samo dla operatora innego niż porównanie (`x LIKE ANY (SELECT ...)`).
+    Test { expr: Bound, test: Quantifier },
     /// `(a, b) op ANY/ALL (SELECT x, y ...)`; `single`: `(a, b) op (SELECT x, y ...)`, czyli najwyżej jeden wiersz
     CompareRow { exprs: Vec<Bound>, op: BinOp, all: bool, single: bool, collations: Vec<Collation> },
     /// `ARRAY(SELECT ...)` z typem elementów (bez parametrów typu).
     Array(DataType),
     /// Kolumna `index` wiersza z `SET (a, b) = (SELECT ...)`; wiersz jest wspólny dla wszystkich kolumn.
     Column { index: usize, row: SharedRow },
+}
+
+/// `x op ANY/ALL` dla operatora innego niż porównanie: warunek na jednej wartości z prawej strony.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Quantifier {
+    /// Kolumna 0 to `x`, kolumna 1 to wartość z prawej strony (nie kolumny zapytania; patrz [`Bound::any_check`]).
+    test: Box<Bound>,
+    all: bool,
+}
+
+impl Quantifier {
+    /// Warunek i lewa strona do policzenia. `elem` i `deriv` opisują wartości z prawej strony.
+    pub fn new(op: BinOp, all: bool, left: Typed, elem: DataType, deriv: Derivation) -> Result<(Quantifier, Bound)> {
+        // literał bez typu zostaje w warunku, bo typ nadaje mu dopiero operator
+        let x = if left.1 == Ty::Unknown { left.0.clone() } else { Bound::Column(0) };
+        let (test, ty, _) = binary(op, (x, left.1, left.2), (Bound::Column(1), Ty::Is(elem), deriv))?;
+        if ty != Ty::Is(DataType::Boolean) {
+            return Err(sql_err("42809", "op ANY/ALL (array) requires operator to yield boolean"));
+        }
+        Ok((Quantifier { test: Box::new(test), all }, left.0))
+    }
+
+    /// Wynik z logiką trójwartościową, jak [`quantified_with`].
+    pub fn eval<'v>(&self, left: Value, values: impl Iterator<Item = &'v Value>, cx: Subqueries) -> Result<Value> {
+        let mut row = [left, Value::Null];
+        let mut result = Some(self.all);
+        for v in values {
+            super::super::interrupt::check()?;
+            row[1] = v.clone();
+            match eval_bool(&self.test, &row, cx)? {
+                Some(r) if r != self.all => return Ok(Value::Boolean(!self.all)),
+                None => result = None,
+                _ => {}
+            }
+        }
+        Ok(result.map_or(Value::Null, Value::Boolean))
+    }
 }
 
 /// Wiersz podzapytania liczony raz dla wszystkich kolumn z `SET (a, b) = (SELECT ...)`. Każda kolumna zabiera swoją wartość; gdy
@@ -499,7 +538,7 @@ impl Bound {
                 c.whens.iter_mut().flat_map(|(w, t)| [w, t]).chain([&mut c.otherwise]).chain(&mut c.operand).collect()
             }
             Bound::Subquery(q) => match &mut q.kind {
-                SubqueryKind::Compare { expr, .. } => vec![expr],
+                SubqueryKind::Compare { expr, .. } | SubqueryKind::Test { expr, .. } => vec![expr],
                 SubqueryKind::CompareRow { exprs, .. } => exprs.iter_mut().collect(),
                 _ => vec![],
             },
@@ -528,10 +567,12 @@ impl Bound {
         }
     }
 
-    /// Sprawdzenia domen ukryte w tym węźle. Ich kolumna 0 to sprawdzana wartość, więc [`any`](Bound::any) do nich nie wchodzi.
+    /// Sprawdzenia domen i warunek [`Quantifier`] ukryte w tym węźle. Ich kolumna 0 to sprawdzana wartość, więc [`any`](Bound::any) do nich nie wchodzi.
     pub fn any_check(&self, test: &dyn Fn(&Bound) -> bool) -> bool {
         match self {
             Bound::SqlJson(c) => c.checks().any(test),
+            Bound::Array(c) if let arrayfn::ArrayFn::QuantifiedTest(q) = &c.f => q.test.any(test),
+            Bound::Subquery(s) if let SubqueryKind::Test { test: q, .. } = &s.kind => q.test.any(test),
             Bound::Record(r) if let RecordOp::Cast { row, .. } = &**r => row.checks().any(test),
             _ => false,
         }
@@ -1476,6 +1517,10 @@ impl<'a> Binder<'a> {
             }
             Expr::Quantified { expr, op, all, select, pos } => {
                 let (plan, ty, right_deriv) = at(self.subquery(select, true), *pos)?;
+                if !op.compares() {
+                    let (test, expr) = at(Quantifier::new(*op, *all, self.bind(expr)?, ty, right_deriv), *pos)?;
+                    return Ok(typed(Bound::Subquery(Box::new(Subquery::new(SubqueryKind::Test { expr, test }, plan))), BOOL));
+                }
                 // sama zgodność typów; wartości podzapytania poznamy przy wykonaniu
                 let (e, right) = at(comparable(op.symbol(), self.bind(expr)?, (Bound::Agg(0), Ty::Is(ty), right_deriv)), *pos)?;
                 let collation = at(e.2.combine(&right.2)?.resolve(op.symbol()), *pos)?;
@@ -2350,38 +2395,9 @@ impl<'a> Binder<'a> {
                 typed(Bound::Distinct { left: Box::new(l.0), right: Box::new(r.0), not: *not, collation }, BOOL)
             }
             Expr::Like { expr, pattern, escape, not, ci, pos } => {
-                let op = match (ci, not) {
-                    (false, false) => "~~",
-                    (false, true) => "!~~",
-                    (true, false) => "~~*",
-                    (true, true) => "!~~*",
-                };
                 let (l, r) = (self.bind(expr)?, self.bind(pattern)?);
-                let types = (l.1, r.1);
-                let text = |e: Typed| match e.1 {
-                    Ty::Unknown => {
-                        let c = coerce(e, DataType::Text)?;
-                        Ok((c.0, c.2))
-                    }
-                    Ty::Is(t) if t.is_string() => Ok((e.0, e.2)),
-                    _ => Err(no_operator(op, types.0, types.1).or_at(*pos)),
-                };
-                let (l, ld) = text(l)?;
-                let (r, rd) = text(r)?;
-                let mut deriv = at(ld.combine(&rd), *pos)?;
-                let escape = match escape {
-                    Some(e) => {
-                        let (eb, ed) = text(self.bind(e)?)?;
-                        deriv = at(deriv.combine(&ed), *pos)?;
-                        Some(eb)
-                    }
-                    None => None,
-                };
-                let collation = at(deriv.resolve(if *ci { "ILIKE" } else { "LIKE" }), *pos)?;
-                if *ci && !collation.is_deterministic() {
-                    return Err(sql_err_at("0A000", "nondeterministic collations are not supported for ILIKE", *pos));
-                }
-                typed(Bound::Like(Box::new(LikeExpr { expr: l, pattern: r, escape, not: *not, ci: *ci, collation })), BOOL)
+                let escape = escape.as_ref().map(|e| self.bind(e)).transpose()?;
+                at(bind_like(l, r, escape, *not, *ci), *pos)?
             }
             Expr::SimilarTo { expr, pattern, escape, not, pos } => {
                 let (l, r) = (self.bind(expr)?, self.bind(pattern)?);
@@ -2760,7 +2776,46 @@ fn bitwise(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     Ok(typed(Bound::Math(op, t, Box::new(l.0), Box::new(r.0)), Ty::Is(t)))
 }
 
-fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
+/// `LIKE`, `ILIKE` i ich zaprzeczenia.
+#[inline(never)]
+fn bind_like(l: Typed, r: Typed, escape: Option<Typed>, not: bool, ci: bool) -> Result<Typed> {
+    let op = match (ci, not) {
+        (false, false) => BinOp::Like,
+        (false, true) => BinOp::NotLike,
+        (true, false) => BinOp::ILike,
+        (true, true) => BinOp::NotILike,
+    };
+    let types = (l.1, r.1);
+    let text = |e: Typed| match e.1 {
+        Ty::Unknown => {
+            let c = coerce(e, DataType::Text)?;
+            Ok((c.0, c.2))
+        }
+        Ty::Is(t) if t.is_string() => Ok((e.0, e.2)),
+        _ => Err(no_operator(op.symbol(), types.0, types.1)),
+    };
+    let (expr, ld) = text(l)?;
+    let (pattern, rd) = text(r)?;
+    let mut deriv = ld.combine(&rd)?;
+    let escape = match escape {
+        Some(e) => {
+            let (e, ed) = text(e)?;
+            deriv = deriv.combine(&ed)?;
+            Some(e)
+        }
+        None => None,
+    };
+    let collation = deriv.resolve(if ci { "ILIKE" } else { "LIKE" })?;
+    if ci && !collation.is_deterministic() {
+        return Err(sql_err("0A000", "nondeterministic collations are not supported for ILIKE"));
+    }
+    Ok(typed(Bound::Like(Box::new(LikeExpr { expr, pattern, escape, not, ci, collation })), BOOL))
+}
+
+pub fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
+    if matches!(op, BinOp::Like | BinOp::NotLike | BinOp::ILike | BinOp::NotILike) {
+        return bind_like(l, r, None, matches!(op, BinOp::NotLike | BinOp::NotILike), matches!(op, BinOp::ILike | BinOp::NotILike));
+    }
     let types = (l.1, r.1);
     let missing = || no_operator(op.symbol(), types.0, types.1);
     let decay = |t: Ty| match t {
@@ -2831,6 +2886,7 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
             Ok(typed(Bound::Call(Box::new(call)), Ty::Is(DataType::Boolean)))
         }
         BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::ShiftLeft | BinOp::ShiftRight => bitwise(op, l, r),
+        BinOp::StartsWith => func::bind("starts_with", vec![l, r]).unwrap_or_else(|| Err(missing())),
         BinOp::Pow => func::bind("power", vec![l, r]).unwrap_or_else(|| Err(missing())),
         BinOp::Concat if tsfn::is_concat(l.1, r.1) => tsfn::bind_op(op, l, r),
         BinOp::Sub if l.1 == jsonb => jsonfn::bind_op(op, l, r),
@@ -2991,7 +3047,7 @@ fn eval_nested<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result
                 return Ok(Cow::Owned(runner.run_row(q, &left, row)?));
             }
             let left = match &q.kind {
-                SubqueryKind::Compare { expr, .. } => Some(eval(expr, row, cx)?),
+                SubqueryKind::Compare { expr, .. } | SubqueryKind::Test { expr, .. } => Some(eval(expr, row, cx)?),
                 _ => None,
             };
             Cow::Owned(runner.run(q, left.as_deref(), row)?)

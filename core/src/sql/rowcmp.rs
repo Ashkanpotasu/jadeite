@@ -131,7 +131,7 @@ impl Binder<'_> {
             let what = if types.len() < items.len() { "few" } else { "many" };
             return Err(sql_err_at("42601", format!("subquery has too {what} columns"), pos));
         }
-        if !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+        if !op.compares() {
             return compare(op, Vec::new(), pos); // zawsze błąd: wynik takiego operatora nie jest warunkiem
         }
         let mut exprs = Vec::with_capacity(items.len());

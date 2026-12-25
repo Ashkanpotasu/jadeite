@@ -76,7 +76,65 @@ fn fields_are_assigned() {
     assert_eq!(error(&db, "UPDATE t SET s.q = 1"), "42703 cannot assign to field \"q\" of column \"s\" because there is no such column in data type seg");
     assert_eq!(error(&db, "UPDATE t SET id.q = 1"), "42804 cannot assign to field \"q\" of column \"id\" because its type integer is not a composite type");
     assert_eq!(error(&db, "UPDATE t SET s.a = DEFAULT"), "0A000 cannot set a subfield to DEFAULT");
-    assert!(error(&db, "INSERT INTO t (id, s.a) VALUES (3, NULL)").starts_with("0A000"));
+}
+
+/// `INSERT INTO t (kolumna.pole)`: podane części składają się w jedną wartość, reszta pól jest pusta.
+#[test]
+fn parts_of_a_column_are_inserted() {
+    let db = db(PAIR);
+    run(&db, &[
+        "CREATE TABLE t (id int PRIMARY KEY, p pt DEFAULT '(8,8)', s seg, a int[], ps pt[])",
+        "CREATE SEQUENCE sq",
+        "CREATE VIEW v AS SELECT id, p AS q, (p).x AS px FROM t",
+        "CREATE DOMAIN dp AS pt CHECK ((VALUE).x > 0)",
+        "CREATE TABLE d (id int, p dp)",
+        "CREATE FUNCTION add(n int) RETURNS void LANGUAGE sql AS 'INSERT INTO t (id, p.x, a[n]) VALUES (n, n, n)'",
+    ]);
+    for (sql, expected) in [
+        ("INSERT INTO t (id, p.x) VALUES (1, 2) RETURNING *", "1|(2,)|NULL|NULL|NULL"),
+        ("INSERT INTO t (id, p.y, p.x) VALUES (2, 2.266, '7'), (3, 1, NULL) RETURNING p", "(7,2.27) (,1.00)"),
+        ("INSERT INTO t (id, s.a.x, s.b.y, s.a.y, s.tags[2]) VALUES (4, 1, 2, 3, 'z') RETURNING s", "(\"(1,3.00)\",\"(,2.00)\",[2:2]={z})"),
+        ("INSERT INTO t (id, a[2], a[3], ps[1].x, ps[1].y) VALUES (5, 1, 2, 3, 4) RETURNING a, ps", "[2:3]={1,2}|{\"(3,4.00)\"}"),
+        ("INSERT INTO t (id, p.x, a[1:2]) SELECT 6, '5', '{8,9}' RETURNING p, a", "(5,)|{8,9}"),
+        ("INSERT INTO t (id, p.x) VALUES (1, 100) ON CONFLICT (id) DO UPDATE SET p.y = (excluded.p).x RETURNING p", "(2,100.00)"),
+        // każde wyrażenie liczy się raz, także gdy części jest kilka
+        ("INSERT INTO t (id, s.a.x, s.a.y, s.b.x) VALUES (10, nextval('sq'), nextval('sq'), nextval('sq')) RETURNING s", "(\"(1,2.00)\",\"(3,)\",)"),
+        ("UPDATE t SET s.a.x = nextval('sq'), s.a.y = nextval('sq'), s.b.x = nextval('sq') WHERE id = 10 RETURNING s", "(\"(4,5.00)\",\"(6,)\",)"),
+        ("INSERT INTO v (id, q.x, q.y) VALUES (30, 1, 2) RETURNING *", "30|(1,2.00)|1"),
+        ("INSERT INTO d (id, p.y, p.x) VALUES (1, 1, 5) RETURNING p", "(5,1.00)"),
+        ("INSERT INTO t (id, p.x) VALUES (50, (SELECT max(id) FROM t)) RETURNING p", "(30,)"),
+        ("WITH n AS (INSERT INTO t (id, p.x) VALUES (51, 1) RETURNING p) SELECT * FROM n", "(1,)"),
+    ] {
+        let sql_rows = if sql.starts_with("WITH") { db.query(sql, &[]).unwrap().map(|r| text(&r.unwrap()[0])).collect() } else { rows(&db, sql) };
+        assert_eq!(sql_rows.join(" "), expected, "{sql}");
+    }
+    run(&db, &[
+        "MERGE INTO t USING (VALUES (20, 5)) v(i, q) ON t.id = v.i WHEN NOT MATCHED THEN INSERT (id, p.x, p.y) VALUES (v.i, v.q, v.q + 1)",
+        "DO $$ BEGIN PERFORM add(40); END $$",
+    ]);
+    assert_eq!(rows(&db, "SELECT p, a FROM t WHERE id IN (20, 40) ORDER BY id"), ["(5,6.00)|NULL", "(40,)|[40:40]={40}"]);
+    for (sql, expected) in [
+        ("INSERT INTO t (id, p, p.x) VALUES (9, NULL, 6)", "42701 column \"p\" specified more than once"),
+        ("INSERT INTO t (id, p.x, p) VALUES (9, 6, NULL)", "42701 column \"p\" specified more than once"),
+        ("INSERT INTO t (id, p.z) VALUES (9, 6)", "42703 cannot assign to field \"z\" of column \"p\" because there is no such column in data type pt"),
+        ("INSERT INTO t (id.z) VALUES (9)", "42804 cannot assign to field \"z\" of column \"id\" because its type integer is not a composite type"),
+        ("INSERT INTO t (id, p.x) VALUES (9, DEFAULT)", "0A000 cannot set a subfield to DEFAULT"),
+        ("INSERT INTO t (id, a[1]) VALUES (9, 1), (10, DEFAULT)", "0A000 cannot set an array element to DEFAULT"),
+        ("INSERT INTO t (id, p.x, p.y) VALUES (9, 1)", "42601 INSERT has more target columns than expressions"),
+        ("INSERT INTO t (id, p.x) VALUES (9, 1, 2)", "42601 INSERT has more expressions than target columns"),
+        ("INSERT INTO t (id, p.x) VALUES (9, 'abc')", "22P02 invalid input syntax for type integer: \"abc\""),
+        ("INSERT INTO d (id, p.x) VALUES (1, -1)", "23514 value for domain dp violates check constraint \"dp_check\""),
+        ("INSERT INTO v (id, px, q.x) VALUES (9, 1, 1)", "0A000 cannot insert into column \"px\" of view \"v\""),
+    ] {
+        let e = error(&db, sql);
+        assert!(e.starts_with(expected), "{sql}: {e}");
+    }
+    // ta sama instrukcja z parametrami, wiele razy (pamięć planów)
+    for i in 100..110 {
+        db.execute("INSERT INTO t (id, p.x, p.y) VALUES ($1, $2, $3)", &[Value::Integer(i), Value::Integer(i * 2), Value::Null]).unwrap();
+    }
+    assert_eq!(rows(&db, "SELECT count(*), sum((p).x) FROM t WHERE id >= 100"), ["10|2090"]);
+    db.check_integrity().unwrap();
 }
 
 #[test]

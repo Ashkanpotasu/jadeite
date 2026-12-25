@@ -7,7 +7,8 @@
 use super::array::{self, Array};
 use super::ast::BinOp;
 use super::collation::{Collation, Derivation};
-use super::expr::{Bound, Subqueries, Ty, Typed, coerce, common_type, comparable, eval, no_operator, output_with_derivation, quantified_with, typed};
+use super::exec::expected_type;
+use super::expr::{Bound, Quantifier, Subqueries, binary, Ty, Typed, coerce, common_type, comparable, eval, no_operator, output_with_derivation, quantified_with, typed};
 use super::types::{DataType, Value, can_cast};
 use crate::error::{Error, Result, no_match, sql_err};
 
@@ -26,6 +27,8 @@ pub enum ArrayFn {
     Subscript(Vec<Part>),
     /// `x op ANY/ALL (a)`: `args` = [x, a].
     Quantified { op: BinOp, all: bool },
+    /// To samo dla operatora innego niż porównanie (`x LIKE ANY (a)`).
+    QuantifiedTest(Quantifier),
     /// `SET a[...] = v`: `args` = [stara wartość, granice..., v]; `elem` = typ elementów nowej tablicy (gdy stara to NULL).
     Assign { parts: Vec<Part>, elem: DataType },
     /// `array_append(a, v)` / `a || v`
@@ -494,6 +497,9 @@ pub fn subscript(array: Typed, parts: Vec<Part>, bounds: Vec<Bound>) -> Result<T
 
 /// `x op ANY/ALL (a)`.
 pub fn quantify(op: BinOp, all: bool, left: Typed, right: Typed) -> Result<Typed> {
+    if !op.compares() {
+        return quantify_test(op, all, left, right);
+    }
     let right = match (left.1, right.1) {
         (Ty::Is(t), Ty::Unknown) => coerce(right, t.general().array_of())?,
         (Ty::Unknown, Ty::Unknown) => coerce(right, DataType::Text.array_of())?,
@@ -507,6 +513,23 @@ pub fn quantify(op: BinOp, all: bool, left: Typed, right: Typed) -> Result<Typed
     let (l, r_elem) = comparable(op.symbol(), left, (Bound::Agg(0), Ty::Is(elem), right.2.clone()))?;
     let coll = l.2.combine(&r_elem.2)?.resolve(op.symbol())?;
     Ok(call_with(ArrayFn::Quantified { op, all }, vec![l.0, right.0], DataType::Boolean, coll, Derivation::None))
+}
+
+/// `x op ANY/ALL (a)` dla operatora innego niż porównanie. Literał bez typu dostaje typ, którego spodziewa się operator.
+fn quantify_test(op: BinOp, all: bool, left: Typed, right: Typed) -> Result<Typed> {
+    let right = match (left.1, right.1) {
+        (l, Ty::Unknown) => {
+            let known = (Bound::Column(0), l, left.2.clone());
+            let elem = if l == Ty::Unknown { None } else { expected_type(|r| binary(op, known, r))? };
+            coerce(right, elem.unwrap_or(DataType::Text).general().array_of())?
+        }
+        _ => right,
+    };
+    let Some(elem) = (if let Ty::Is(t) = right.1 { t.element() } else { None }) else {
+        return Err(sql_err("42809", "op ANY/ALL (array) requires array on right side"));
+    };
+    let (test, left) = Quantifier::new(op, all, left, elem, right.2)?;
+    Ok(call_with(ArrayFn::QuantifiedTest(test), vec![left, right.0], DataType::Boolean, Collation::default(), Derivation::None))
 }
 
 /// `SET kolumna[...] = wartość` – `value` już dopasowana do typu elementu (indeks) albo tablicy (wycinek).
@@ -576,6 +599,11 @@ pub fn eval_array(c: &ArrayCall, row: &[Value], cx: Subqueries) -> Result<Value>
                 None => Value::Null,
                 Some(r) => quantified_with(&c.collation, &left, *op, *all, r.elements().iter()),
             })
+        }
+        ArrayFn::QuantifiedTest(q) => {
+            let mut a = a.into_iter();
+            let (left, right) = (a.next().unwrap_or(Value::Null), as_array(a.next().unwrap_or(Value::Null))?);
+            right.map_or(Ok(Value::Null), |r| q.eval(left, r.elements().iter(), cx))
         }
         ArrayFn::Subscript(parts) => {
             let mut a = a.into_iter();

@@ -464,7 +464,7 @@ fn forced(force: Option<&CopyForce>, what: &str, names: &[&str], t: Option<&Tabl
 /// Kolumny tabeli z listy (bez niej: wszystkie poza generowanymi).
 fn table_columns(t: &Table, names: Option<&[Name]>) -> Result<Vec<usize>> {
     let Some(names) = names else { return Ok((0..t.columns.len()).filter(|&c| !t.columns[c].generated).collect()) };
-    let list = insert_targets(t, Some(names))?;
+    let list = insert_targets(t, Some(names), &[])?;
     if let Some((n, _)) = names.iter().zip(&list).find(|(_, c)| t.columns[**c].generated) {
         let e = sql_err_at("42P10", format!("column \"{}\" is a generated column", n.text), n.pos);
         return Err(e.with_detail("Generated columns cannot be used in COPY."));

@@ -311,9 +311,21 @@ pub enum BinOp {
     /// Adresy: `<<=` i `>>=`.
     InsideEq,
     AroundEq,
+    /// `^@`, czyli `starts_with`.
+    StartsWith,
+    /// `~~`, `!~~`, `~~*`, `!~~*`: `LIKE`, `NOT LIKE`, `ILIKE` i `NOT ILIKE` zapisane jako operatory (tak pisze je `pg_dump`).
+    Like,
+    NotLike,
+    ILike,
+    NotILike,
 }
 
 impl BinOp {
+    /// Porównanie, czyli operator, który ma sens dla każdego typu z kolejnością.
+    pub fn compares(self) -> bool {
+        matches!(self, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+    }
+
     pub fn symbol(self) -> &'static str {
         match self {
             BinOp::Eq => "=",
@@ -362,6 +374,11 @@ impl BinOp {
             BinOp::Adjacent => "-|-",
             BinOp::InsideEq => "<<=",
             BinOp::AroundEq => ">>=",
+            BinOp::StartsWith => "^@",
+            BinOp::Like => "~~",
+            BinOp::NotLike => "!~~",
+            BinOp::ILike => "~~*",
+            BinOp::NotILike => "!~~*",
         }
     }
 }
@@ -400,6 +417,8 @@ pub enum Statement {
     DropSchema { names: Vec<Name>, if_exists: bool, cascade: bool },
     AlterSchemaRename { name: Name, new_name: Name },
     SetSchema { kind: SchemaObjKind, name: ObjectName, args: Option<Vec<TypeName>>, if_exists: bool, schema: Name },
+    /// `ALTER FUNCTION | PROCEDURE | ROUTINE | AGGREGATE ... RENAME TO`.
+    RenameRoutine { target: FunctionRef, kind: RoutineKind, to: Name },
     /// Rozszerzenie wbudowane (`vector`, `plpgsql`): instrukcja nic nie robi.
     CreateExtension,
     /// Instrukcja, która w Jadeite nic nie zmienia (np. `OWNER TO`): sprawdza tylko, czy obiekt istnieje.
@@ -902,6 +921,8 @@ pub enum JoinOn {
 pub struct Insert {
     pub table: TableRef,
     pub columns: Option<Vec<Name>>,
+    /// Część każdej z `columns` (`INSERT INTO t (p.x, a[1])`); puste, gdy wszystkie kolumny podano w całości.
+    pub paths: Vec<Vec<Subscript>>,
     /// `None` w wierszu = `DEFAULT`. Jeden pusty wiersz = `DEFAULT VALUES`.
     pub rows: Vec<Vec<Option<Expr>>>,
     /// `INSERT ... SELECT` (wtedy `rows` jest puste).
@@ -1005,6 +1026,8 @@ pub enum MergeAction {
     Update(Vec<Assignment>),
     Insert {
         columns: Option<Vec<Name>>,
+        /// Jak [`Insert::paths`].
+        paths: Vec<Vec<Subscript>>,
         overriding: bool,
         /// `None` = `DEFAULT VALUES`; `Some(exprs)` = `VALUES (...)`.
         values: Option<Vec<Option<Expr>>>,

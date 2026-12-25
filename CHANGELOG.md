@@ -18,6 +18,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - PostgreSQL's restrictions apply (`0A000`): no user-defined types or functions in the expression, and no index, key or foreign key on the column. Triggers see `NULL` in it.
 - **Composite types in columns**: `CREATE TYPE address AS (street text, city text, number int)`.
   - Columns, arrays, domains, function parameters and results, PL/pgSQL variables and attributes of other composite types can use them. `(home).city` reads an attribute and `UPDATE person SET home.city = 'Oslo'` changes one. In PL/pgSQL, `NEW.home.city := 'Oslo'` does the same.
+  - `INSERT INTO person (id, home.city, home.number) VALUES (...)` fills in single attributes; the others are `NULL`. It works for array elements too: `INSERT INTO t (id, scores[1])`.
   - `ALTER TYPE ... ADD | DROP | ALTER | RENAME ATTRIBUTE`, `RENAME TO` and `SET SCHEMA`. Adding or dropping an attribute does not rewrite the tables. Renaming one also corrects views, `CHECK` constraints and indexes that read it.
   - They can be keys and parts of indexes, and an index on one attribute (`CREATE INDEX ON person (((home).city))`) works too. Domains inside a composite value are checked on every write.
   - JSON: `to_jsonb`, `jsonb_populate_record(NULL::address, ...)`, `jsonb_to_record`.
@@ -40,10 +41,13 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - JDBC: `java.time.OffsetTime` in `setObject` and `getObject(i, OffsetTime.class)`; `getObject(i)` gives a `java.sql.Time`, as in pgjdbc.
 - **`CREATE AGGREGATE`**: your own aggregate functions, built from a function that adds one row to a state and an optional final function.
   - Works everywhere a built-in aggregate does: `GROUP BY`, `DISTINCT`, `ORDER BY` inside the call, `FILTER`, `OVER (...)`, views and materialized views. Several arguments, `(*)`, `VARIADIC`, `INITCOND` and `FINALFUNC_EXTRA` are supported.
-  - The state function can be written in SQL or PL/pgSQL, or be one of PostgreSQL's own (`int4pl`, `array_append`, `textcat`...). Also `CREATE OR REPLACE`, `DROP AGGREGATE`, `ALTER AGGREGATE ... SET SCHEMA` and `COMMENT ON AGGREGATE`.
+  - The state function can be written in SQL or PL/pgSQL, or be one of PostgreSQL's own (`int4pl`, `array_append`, `textcat`...). Also `CREATE OR REPLACE`, `DROP AGGREGATE`, `ALTER AGGREGATE ... SET SCHEMA` and `RENAME TO`, and `COMMENT ON AGGREGATE`.
 - **GIN indexes on several columns**, and on ordinary types: `CREATE INDEX ON product USING gin (shop_id, tags, body jsonb_path_ops)`.
   - A condition on any of the columns can use the index, whatever their order. `OR` between conditions uses it too, also across columns.
   - Ordinary types (numbers, text, dates, `uuid`, enums...) support `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN` and `LIKE 'abc%'`. `CREATE EXTENSION btree_gin` is accepted; its operator classes are built in.
+- **Any operator before `ANY`, `SOME` and `ALL`**, not only comparisons: `name LIKE ANY (ARRAY['a%', 'b%'])`, `NOT LIKE ALL`, `ILIKE`, `~`, `@>`, `&&`, `ip << ANY (networks)`..., with an array or a subquery.
+- `ALTER FUNCTION | PROCEDURE | ROUTINE ... RENAME TO`. Defaults, `CHECK` constraints, indexes, generated columns, triggers and views that use the function are corrected, and views keep their column names.
+- The operators `~~`, `!~~`, `~~*` and `!~~*`, which `pg_dump` writes instead of `LIKE` and `ILIKE`.
 - A literal can follow a type with a precision: `timetz(0) '10:00:00.5+02'`, `numeric(5, 2) '1.555'`. `time` and `timetz` literals can start with `T`, and `timetz` and `time` can be added and subtracted, as in PostgreSQL.
 - `CAST('2026-07-01 10:00' AS time)` reads the time from a text with a date, and a time zone offset in a literal can have seconds (`+01:24:00`), as in PostgreSQL.
 - A correlated subquery can read the common column of a `FULL JOIN ... USING` in the outer query.
@@ -57,7 +61,6 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - In PL/pgSQL, `e.x` no longer means the variable `e` when `e` has an enum type. It is now the column `x` of a table called `e`, or an error (assigning to it used to change `e`).
 - Building an index or checking a constraint on a table with damaged pages could run forever or panic. It now reports the corruption.
 - Error messages name your own types (`operator does not exist: mood + integer`) instead of saying `enum`, `domain` or `composite`.
-- Operators such as `~` and `<<` before `ANY (...)` or `ALL (...)` give `0A000` (not supported) instead of a syntax error.
 - `ALTER TYPE ... RENAME VALUE` now also corrects the label inside array and composite literals of any nesting that are stored in defaults, views, `CHECK` constraints and indexes.
 
 ## [0.11.0] – 2026-12-24

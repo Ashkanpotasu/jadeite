@@ -712,6 +712,12 @@ impl<'a> Context<'a> {
                     })
                     .collect();
                 let (scan, mut columns, derivs) = srf::bind(&self.binder(&scope, &[]), f)?;
+                if let Some(r) = self.session.recorder() {
+                    let together = !f.others.is_empty();
+                    for f in std::iter::once(&**f).chain(&f.others).filter(|x| together || x.alias.is_none()) {
+                        r.scan(f.name.pos(), together);
+                    }
+                }
                 let visible = f.alias.as_ref().map_or(f.name.name.text.as_str(), |a| &a.text);
                 if let (true, Some(a)) = (scan.is_scalar(), &f.alias) {
                     columns[0].name = a.text.clone();
@@ -939,6 +945,15 @@ fn column_named(e: &Expr) -> Option<&Name> {
     }
 }
 
+/// Miejsce wywołania funkcji, od której element listy bez aliasu bierze nazwę – jak w [`output_name`].
+fn call_named(e: &Expr) -> Option<usize> {
+    match e {
+        Expr::Call { pos, .. } => Some(*pos),
+        Expr::Window { call: expr, .. } | Expr::Cast { expr, .. } | Expr::Collate { expr, .. } => call_named(expr),
+        _ => None,
+    }
+}
+
 /// Lista wyników (SELECT, RETURNING): wyrażenia, ich sortowania i opisy kolumn. `targets` = typy kolumn, do
 /// których trafi wynik (INSERT ... SELECT) – przejmuje je literał bez typu.
 #[allow(clippy::type_complexity)]
@@ -1015,8 +1030,12 @@ pub fn bind_items_with_derivations(
                 }
             }
             SelectItem::Expr { expr: e, alias, end } => {
-                if let (None, Some(r), Some(name)) = (alias, b.session.and_then(|s| s.recorder()), column_named(e)) {
-                    r.item(name.pos, *end);
+                if let (None, Some(r)) = (alias, b.session.and_then(|s| s.recorder())) {
+                    if let Some(name) = column_named(e) {
+                        r.item(name.pos, *end);
+                    } else if let Some(call) = call_named(e) {
+                        r.call_item(call, *end);
+                    }
                 }
                 add(&mut items, &mut derivs, &mut columns, e, alias.clone().unwrap_or_else(|| output_name(e)))?;
             }

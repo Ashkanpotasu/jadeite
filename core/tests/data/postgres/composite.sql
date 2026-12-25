@@ -216,3 +216,29 @@ INSERT INTO pl_cr VALUES ('[1,4]')
 UPDATE pl_pr SET r = '[2,3)'
 SELECT * FROM pl_cr
 CREATE TABLE pl_bad (r pl_en REFERENCES pl_pr)
+CREATE TYPE ip_pt AS (x int, y numeric(6,2))
+CREATE TYPE ip_seg AS (a ip_pt, b ip_pt, tags text[])
+CREATE DOMAIN ip_dom AS ip_pt CHECK ((VALUE).x > 0)
+CREATE TABLE ip (id int PRIMARY KEY, p ip_pt DEFAULT '(8,8)', s ip_seg, a int[], ps ip_pt[], d ip_dom)
+INSERT INTO ip (id, p.x) VALUES (1, 2) RETURNING *
+INSERT INTO ip (id, p.y, p.x) VALUES (2, 2.266, '7'), (3, 1, NULL) RETURNING p
+INSERT INTO ip (id, s.a.x, s.b.y, s.a.y, s.tags[2]) VALUES (4, 1, 2, 3, 'z') RETURNING s
+INSERT INTO ip (id, a[2], a[3]) VALUES (5, 1, 2) RETURNING a
+INSERT INTO ip (id, p.x, a[1:2]) SELECT 6, '5', '{8,9}' RETURNING p, a
+INSERT INTO ip (id, p.x) VALUES (1, 100) ON CONFLICT (id) DO UPDATE SET p.y = (excluded.p).x RETURNING p
+INSERT INTO ip (id, p.x, p.x) VALUES (7, 5, 6) RETURNING p
+INSERT INTO ip (id, d.x) VALUES (8, 5) RETURNING d
+INSERT INTO ip (id, d.x) VALUES (9, -5)
+INSERT INTO ip (id, p, p.x) VALUES (9, NULL, 6)
+INSERT INTO ip (id, p.x, p) VALUES (9, 6, NULL)
+INSERT INTO ip (id, p.z) VALUES (9, 6)
+INSERT INTO ip (id.z) VALUES (9)
+INSERT INTO ip (id, p.x) VALUES (9, DEFAULT)
+INSERT INTO ip (id, a[1]) VALUES (9, DEFAULT)
+INSERT INTO ip (id, p.x, p.y) VALUES (9, 1)
+INSERT INTO ip (id, p.x) VALUES (9, 1, 2)
+INSERT INTO ip (id, p.x) VALUES (9, 'abc')
+MERGE INTO ip USING (VALUES (20, 5)) v(i, q) ON ip.id = v.i WHEN NOT MATCHED THEN INSERT (id, p.x, p.y) VALUES (v.i, v.q, v.q + 1)
+CREATE VIEW ip_v AS SELECT id, p AS q FROM ip
+INSERT INTO ip_v (id, q.x, q.y) VALUES (30, 1, 2) RETURNING *
+SELECT id, p, d FROM ip ORDER BY id

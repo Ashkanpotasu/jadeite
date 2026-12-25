@@ -586,10 +586,44 @@ fn foreign_keys_between_a_domain_and_its_base() {
         ("UPDATE pr SET h = '[2,3)'", "ok"),
         ("SELECT h FROM cr", "[2,3)"),
         ("SELECT 'ok'::mood + 1", "42883 operator does not exist: mood + integer (SQLSTATE 42883)"),
-        ("SELECT inet '1.1.1.1' << ANY (ARRAY[cidr '1.1.1.0/24'])", "0A000"),
+        ("SELECT inet '1.1.1.1' << ANY (ARRAY[cidr '1.1.1.0/24'])", "true"),
     ]);
     match db.execute("CREATE TABLE bad (m mood REFERENCES pr)", &[]) {
         Err(Error::Sql(e)) => assert_eq!(e.detail.as_deref(), Some("Key columns \"m\" and \"h\" are of incompatible types: mood and hours.")),
         r => panic!("{r:?}"),
     }
+}
+
+/// `ALTER FUNCTION ... RENAME TO` poprawia zapisane wywołania, a widok zachowuje nazwy swoich kolumn.
+#[test]
+fn renamed_function_is_followed() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE FUNCTION f(a int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT a + 1'", "ok"),
+        ("CREATE FUNCTION pair(a int, OUT x int, OUT y int) LANGUAGE sql AS 'SELECT a, a * 2'", "ok"),
+        ("CREATE FUNCTION many(n int, d int DEFAULT f(0)) RETURNS SETOF int LANGUAGE sql AS 'SELECT generate_series(d, n)'", "ok"),
+        ("CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.b := 100; RETURN NEW; END'", "ok"),
+        ("CREATE TABLE t (id int PRIMARY KEY, a int DEFAULT f(1) CHECK (f(a) > 0), g int GENERATED ALWAYS AS (f(id)) STORED, b int)", "ok"),
+        ("CREATE INDEX i ON t (f(a))", "ok"),
+        ("CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tr()", "ok"),
+        ("CREATE DOMAIN d AS int CHECK (f(VALUE) < 10)", "ok"),
+        ("CREATE VIEW v1 AS SELECT f(id), f(a) AS b FROM t", "ok"),
+        ("CREATE VIEW v2 AS SELECT * FROM f(5)", "ok"),
+        ("CREATE VIEW v3 AS SELECT * FROM many(3) WITH ORDINALITY", "ok"),
+        ("CREATE VIEW v4 AS SELECT s.f + 1 AS z, (SELECT f(1)) FROM (SELECT f(7)) s", "ok"),
+        ("CREATE VIEW v5 AS SELECT * FROM pair((2)) JOIN many(2) m ON m = pair.x", "ok"),
+        ("CREATE VIEW v6 AS SELECT * FROM ROWS FROM (f(1), pair(2)) q", "ok"),
+        ("ALTER FUNCTION f(int) RENAME TO g", "0A000 renaming function \"f\" is not supported yet: view \"v6\" uses it in ROWS FROM (SQLSTATE 0A000)"),
+        ("DROP VIEW v6", "ok"),
+        ("ALTER FUNCTION f(int) RENAME TO \"Nowa nazwa\"", "ok"),
+        ("ALTER FUNCTION many RENAME TO several", "ok"),
+        ("ALTER ROUTINE pair(int) RENAME TO two", "ok"),
+        ("ALTER FUNCTION tr() RENAME TO tr2", "ok"),
+        ("INSERT INTO t (id) VALUES (1)", "ok"),
+        ("SELECT * FROM t", "1|2|2|100"),
+        ("SELECT v1.f, v1.b, v2.f, v4.z, v4.f FROM v1, v2, v4", "2|3|6|9|2"),
+        ("SELECT max(many), max(ordinality) FROM v3", "3|3"),
+        ("SELECT x, y, m FROM v5", "2|4|2"),
+        ("SELECT 9::d", "23514"),
+    ]);
 }

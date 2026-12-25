@@ -82,3 +82,25 @@ SELECT * FROM v
 SELECT total0(1)
 DROP AGGREGATE rows_seen(*), listed(text)
 SELECT rows_seen(*) FROM t
+CREATE FUNCTION rn_f(a int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT a + 1'
+CREATE FUNCTION rn_add(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a + b'
+CREATE AGGREGATE rn_sum(int) (SFUNC = rn_add, STYPE = int, INITCOND = 0)
+CREATE TABLE rn (id int PRIMARY KEY, a int DEFAULT rn_f(1) CHECK (rn_f(a) > 0))
+INSERT INTO rn VALUES (1), (2)
+CREATE VIEW rn_v AS SELECT rn_f(id), rn_sum(a) FROM rn GROUP BY id
+CREATE VIEW rn_w AS SELECT * FROM rn_f(5)
+ALTER FUNCTION rn_f(int) RENAME TO rn_g
+ALTER FUNCTION rn_add RENAME TO rn_plus
+ALTER AGGREGATE rn_sum(int) RENAME TO rn_total
+SELECT rn_f, rn_sum FROM rn_v ORDER BY 1
+SELECT rn_f FROM rn_w
+SELECT rn_total(a) FROM rn
+SELECT rn_f(1)
+SELECT rn_sum(a) FROM rn
+INSERT INTO rn VALUES (3) RETURNING a
+ALTER FUNCTION rn_g(int) RENAME TO rn_g
+ALTER AGGREGATE rn_plus(int, int) RENAME TO x
+ALTER PROCEDURE rn_g(int) RENAME TO x
+ALTER FUNCTION rn_none(int) RENAME TO x
+ALTER ROUTINE rn_g(int) RENAME TO "Rn g"
+SELECT "Rn g"(1)

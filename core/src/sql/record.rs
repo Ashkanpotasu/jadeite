@@ -326,6 +326,25 @@ pub fn field_at(e: Bound, shape: &Shape, index: usize) -> Typed {
     (e, Ty::Is(f.ty), f.deriv.clone().into_implicit())
 }
 
+/// Wiersz `e` rozłożony przed przypisaniem do pola `index`: wiersz, do którego trafi nowa wartość, i dotychczasowa wartość pola.
+/// Wcześniejsze przypisanie do tego samego pola (`SET p.a.x = 1, p.a.y = 2`) przechodzi do drugiej części, więc liczy się raz.
+pub fn take_field(e: Bound, shape: &Arc<Shape>, index: usize) -> (Bound, Bound) {
+    match e {
+        Bound::Record(op) => match *op {
+            RecordOp::Set { expr, index: i, value, .. } if i == index => (expr, value),
+            RecordOp::Set { expr, index: i, value, shape: own } => {
+                let (expr, part) = take_field(expr, shape, index);
+                (Bound::Record(Box::new(RecordOp::Set { expr, index: i, value, shape: own })), part)
+            }
+            op => {
+                let e = Bound::Record(Box::new(op));
+                (e.clone(), field_at(e, shape, index).0)
+            }
+        },
+        e => (e.clone(), field_at(e, shape, index).0),
+    }
+}
+
 impl<'a> Binder<'a> {
     /// `ROW(...)`, `(a, b)`: pola nazywają się `f1`, `f2`..., jak w PostgreSQL.
     #[inline(never)]

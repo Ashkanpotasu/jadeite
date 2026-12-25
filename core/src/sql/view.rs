@@ -80,6 +80,10 @@ pub struct Recorder {
     row_types: RefCell<Vec<(String, String)>>,
     /// Elementy listy SELECT bez aliasu nazwane od kolumny: (miejsce nazwy kolumny, koniec elementu).
     items: RefCell<Vec<(usize, usize)>>,
+    /// Elementy listy SELECT bez aliasu nazwane od funkcji: (miejsce wywołania, koniec elementu).
+    call_items: RefCell<Vec<(usize, usize)>>,
+    /// Funkcje w FROM, od których nazwę bierze tabela albo kolumna: (miejsce wywołania, czy w `ROWS FROM`).
+    scans: RefCell<Vec<(usize, bool)>>,
     /// Funkcje użytkownika, jak `schemat.nazwa(typy)`.
     functions: RefCell<HashSet<String>>,
     /// Wywołania funkcji użytkownika: (pozycja, schemat, nazwa).
@@ -203,6 +207,20 @@ impl Recorder {
     pub fn item(&self, name: usize, end: usize) {
         if self.active() {
             self.items.borrow_mut().push((name, end));
+        }
+    }
+
+    /// To samo dla elementu nazwanego od funkcji wywołanej w miejscu `call`.
+    pub fn call_item(&self, call: usize, end: usize) {
+        if self.active() {
+            self.call_items.borrow_mut().push((call, end));
+        }
+    }
+
+    /// Funkcja w FROM bez aliasu (`together` = w `ROWS FROM`, gdzie nazwę od niej bierze kolumna).
+    pub fn scan(&self, call: usize, together: bool) {
+        if self.active() {
+            self.scans.borrow_mut().push((call, together));
         }
     }
 
@@ -770,8 +788,9 @@ pub fn before_schema_rename(w: &mut WriteView, env: Env, old_schema: &str, new_s
     Ok(())
 }
 
-/// Poprawia odwołania do przenoszonej funkcji w tekstach widoków.
-pub fn before_function_set_schema(w: &mut WriteView, env: Env, old_schema: &str, name: &str, new_schema: &str) -> Result<()> {
+/// Poprawia w widokach wywołania funkcji, która zaraz zmieni schemat albo nazwę (`[schemat, nazwa]`). Wynik widoku ma się nie
+/// zmienić, więc gdy nazwa funkcji była nazwą kolumny albo tabeli w FROM, dopisujemy ją jako alias.
+pub fn before_function_move(w: &mut WriteView, env: Env, from: [&str; 2], to: [&str; 2]) -> Result<()> {
     let views = catalog::load_all_views(&mut *w)?;
     for v in &views {
         let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
@@ -782,9 +801,22 @@ pub fn before_function_set_schema(w: &mut WriteView, env: Env, old_schema: &str,
         let rec = session.into_recorder();
         let tokens = tokenize(&v.text)?;
         let mut edits = Vec::new();
-        for (pos, _s, n) in rec.func_calls.borrow().iter().filter(|(_, s, n)| s == old_schema && n == name) {
-            if let Ok((start, end)) = relation_span(&tokens, *pos) {
-                edits.push((start, end, qualified_ident(new_schema, n)));
+        for (pos, ..) in rec.func_calls.borrow().iter().filter(|(_, s, n)| [s, n] == from) {
+            let Ok((start, end)) = relation_span(&tokens, *pos) else { continue };
+            edits.push((start, end, qualified_ident(to[0], to[1])));
+            if from[1] == to[1] {
+                continue;
+            }
+            let alias = format!(" AS {}", quote_ident(from[1]));
+            if let Some(&(_, end)) = rec.call_items.borrow().iter().find(|(p, _)| p == pos) {
+                edits.push((end, end, alias));
+            } else if let Some((_, together)) = rec.scans.borrow().iter().find(|(p, _)| p == pos) {
+                if *together {
+                    let msg = format!("renaming function \"{}\" is not supported yet: view \"{}\" uses it in ROWS FROM", from[1], v.name);
+                    return Err(sql_err("0A000", msg));
+                }
+                let end = call_end(&tokens, end)?;
+                edits.push((end, end, alias));
             }
         }
         if edits.is_empty() {
@@ -796,6 +828,23 @@ pub fn before_function_set_schema(w: &mut WriteView, env: Env, old_schema: &str,
         catalog::save_view(w, &view.replacing(v))?;
     }
     Ok(())
+}
+
+/// Koniec wywołania w FROM, którego nazwa kończy się w `name_end`: za nawiasem i `WITH ORDINALITY`.
+fn call_end(tokens: &[Token], name_end: usize) -> Result<usize> {
+    let mut depth = 0;
+    for (i, t) in tokens.iter().enumerate().filter(|(_, t)| t.pos >= name_end) {
+        match t.tok {
+            Tok::Op("(") => depth += 1,
+            Tok::Op(")") => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            let numbered = matches!(tokens.get(i + 2), Some(t) if matches!(&t.tok, Tok::Word(w) if w == "ordinality"));
+            return Ok(if numbered { tokens[i + 2].end } else { t.end });
+        }
+    }
+    Err(sql_err("XX000", "view text does not match its definition"))
 }
 
 /// Poprawia odwołania do przenoszonego typu użytkownika w tekstach widoków.
