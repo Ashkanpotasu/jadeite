@@ -1,0 +1,81 @@
+CREATE TABLE t (id int PRIMARY KEY, g int, n int, s text)	
+INSERT INTO t VALUES (1, 1, 10, 'a'), (2, 1, NULL, 'b'), (3, 1, 5, NULL), (4, 2, 7, 'd'), (5, 2, 7, 'c'), (6, 3, NULL, NULL)	
+CREATE FUNCTION add(a int, b int) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS 'SELECT a + b'	
+CREATE FUNCTION add_loose(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT coalesce(a, 100) + coalesce(b, 1)'	
+CREATE FUNCTION weigh(state numeric[], value int, weight int) RETURNS numeric[] LANGUAGE plpgsql AS 'BEGIN IF value IS NULL THEN RETURN state; END IF; RETURN ARRAY[state[1] + value * weight, state[2] + weight]; END'	
+CREATE FUNCTION divide(state numeric[]) RETURNS numeric LANGUAGE sql AS 'SELECT round(state[1] / nullif(state[2], 0), 2)'	
+CREATE AGGREGATE total(int) (SFUNC = add, STYPE = int)	
+CREATE AGGREGATE total0(int) (SFUNC = add, STYPE = int, INITCOND = '0')	
+CREATE AGGREGATE loose(int) (SFUNC = add_loose, STYPE = int)	
+CREATE AGGREGATE weighted(value int, weight int) (SFUNC = weigh, STYPE = numeric[], FINALFUNC = divide, INITCOND = '{0,0}')	
+CREATE AGGREGATE listed(text) (SFUNC = array_append, STYPE = text[], INITCOND = '{}')	
+CREATE AGGREGATE rows_seen(*) (SFUNC = int8inc, STYPE = bigint, INITCOND = 0)	
+CREATE AGGREGATE a_max(int) (SFUNC = int4larger, STYPE = int, SORTOP = >, PARALLEL = SAFE, COMBINEFUNC = int4larger)	
+CREATE AGGREGATE a_cat(text) (SFUNC = textcat, STYPE = text, INITCOND = '')	
+CREATE AGGREGATE a_all(boolean) (SFUNC = booland_statefunc, STYPE = boolean)	
+CREATE AGGREGATE old_style (BASETYPE = int, SFUNC = int4pl, STYPE = int)	
+CREATE AGGREGATE old_count (basetype = 'ANY', sfunc = int8inc, stype = int8, initcond = '0')	
+CREATE AGGREGATE sizes(int) (SFUNC = array_append, STYPE = int[], FINALFUNC = cardinality)	
+SELECT total(n), total0(n), loose(n ORDER BY id), weighted(n, g), listed(s ORDER BY id), rows_seen(*) FROM t	29|29|131|7.17|{a,b,NULL,d,c,NULL}|6
+SELECT total(n), total0(n), loose(n), weighted(n, g), listed(s), rows_seen(*) FROM t WHERE false	<NULL>|0|<NULL>|<NULL>|{}|0
+SELECT a_max(n), a_cat(s ORDER BY id), a_all(n > 5), old_style(n), old_count(*), sizes(n) FROM t	10|abdc|f|29|6|6
+SELECT g, total(n), total0(n), loose(n ORDER BY id), rows_seen(*) FROM t GROUP BY g ORDER BY g	1|15|15|116|3\n2|14|14|114|2\n3|<NULL>|0|101|1
+SELECT total(DISTINCT n), listed(DISTINCT s), weighted(DISTINCT n, g), listed(DISTINCT s ORDER BY s DESC) FROM t	22|{a,b,c,d,NULL}|7.25|{NULL,d,c,b,a}
+SELECT total(n) FILTER (WHERE g = 2), listed(s ORDER BY s DESC NULLS LAST) FROM t	14|{d,c,b,a,NULL,NULL}
+SELECT g, total(n) FROM t GROUP BY ROLLUP (g) ORDER BY g	1|15\n2|14\n3|<NULL>\n<NULL>|29
+SELECT g FROM t GROUP BY g HAVING total(n) > 14	1
+SELECT id, total(n) OVER (ORDER BY id) FROM t ORDER BY id	1|10\n2|10\n3|15\n4|22\n5|29\n6|29
+SELECT id, total(n) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id	1|10\n2|10\n3|5\n4|12\n5|14\n6|7
+SELECT id, total(n) OVER w, rows_seen(*) OVER w FROM t WINDOW w AS (PARTITION BY g) ORDER BY id	1|15|3\n2|15|3\n3|15|3\n4|14|2\n5|14|2\n6|<NULL>|1
+SELECT id, total(n) FILTER (WHERE id > 1) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW) FROM t ORDER BY id	1|<NULL>\n2|<NULL>\n3|<NULL>\n4|5\n5|12\n6|19
+SELECT g, total(total(n)) OVER (ORDER BY g) FROM t GROUP BY g ORDER BY g	1|15\n2|29\n3|29
+SELECT string_agg(DISTINCT s, '-'), array_agg(DISTINCT s), string_agg(DISTINCT g::text, '-') FROM t	a-b-c-d|{a,b,c,d,NULL}|1-2-3
+SELECT json_agg(DISTINCT s), jsonb_agg(DISTINCT g) FROM t	["a", "b", "c", "d", null]|[1, 2, 3]
+CREATE AGGREGATE x(int) (SFUNC = add)	ERROR 42P13
+CREATE AGGREGATE x(int) (STYPE = int)	ERROR 42P13
+CREATE AGGREGATE x (SFUNC = add, STYPE = int)	ERROR 42P13
+CREATE AGGREGATE x(text) (SFUNC = add, STYPE = int)	ERROR 42883
+CREATE AGGREGATE x(smallint) (SFUNC = add, STYPE = int)	ERROR 42804
+CREATE AGGREGATE x(int) (SFUNC = numeric_add, STYPE = int)	ERROR 42804
+CREATE AGGREGATE x(int) (SFUNC = divide, STYPE = int)	ERROR 42883
+CREATE AGGREGATE y(int) (SFUNC = add, STYPE = int, INITCOND = 'abc')	ERROR 22P02
+CREATE AGGREGATE y(int) (SFUNC = add, STYPE = int, FINALFUNC = missing)	ERROR 42883
+CREATE AGGREGATE y(int DEFAULT 1) (SFUNC = add, STYPE = int)	ERROR 42601
+CREATE AGGREGATE y(OUT int) (SFUNC = add, STYPE = int)	ERROR 0A000
+CREATE AGGREGATE y(int) (SFUNC = add, STYPE = int, UNKNOWN_OPTION = 1)	
+CREATE AGGREGATE total(int) (SFUNC = add, STYPE = int)	ERROR 42723
+CREATE OR REPLACE AGGREGATE add(int, int) (SFUNC = weigh, STYPE = int)	ERROR 42883
+CREATE OR REPLACE FUNCTION total(int) RETURNS int LANGUAGE sql AS 'SELECT 1'	ERROR 42809
+CREATE OR REPLACE AGGREGATE loose(int) (SFUNC = add_loose, STYPE = int, INITCOND = 5)	
+SELECT loose(n) FROM t WHERE false	5
+DROP FUNCTION total(int)	ERROR 42809
+DROP AGGREGATE add(int, int)	ERROR 42809
+DROP AGGREGATE nope(int)	ERROR 42883
+DROP AGGREGATE IF EXISTS nope(int), nope(*)	
+SELECT id FROM t WHERE total(n) > 1	ERROR 42803
+SELECT total(total(n)) FROM t	ERROR 42803
+SELECT * FROM total(1)	ERROR 42803
+SELECT s, total(n) FROM t	ERROR 42803
+SELECT rows_seen() FROM t	ERROR 42809
+SELECT total(*) FROM t	ERROR 42883
+SELECT add(DISTINCT n, n) FROM t	ERROR 42809
+SELECT add(n, n) OVER () FROM t	ERROR 42809
+SELECT total(DISTINCT n) OVER () FROM t	ERROR 0A000
+SELECT total(DISTINCT n ORDER BY id) FROM t	ERROR 42P10
+CALL total(1)	ERROR 42809
+COMMENT ON AGGREGATE total(int) IS 'sum'	
+COMMENT ON AGGREGATE rows_seen(*) IS 'rows'	
+CREATE VIEW v AS SELECT g, total(n) AS x FROM t GROUP BY g	
+DROP AGGREGATE total(int)	ERROR 2BP01
+DROP FUNCTION divide	ERROR 2BP01
+CREATE SCHEMA lib	
+ALTER FUNCTION add(int, int) SET SCHEMA lib	
+ALTER AGGREGATE total(int) SET SCHEMA lib	
+SELECT x FROM v ORDER BY g	15\n14\n<NULL>
+SELECT lib.total(n), total0(n) FROM t	29|29
+SELECT routine_schema, routine_name, routine_type, data_type FROM information_schema.routines WHERE routine_schema IN ('public', 'lib') AND routine_name IN ('total', 'total0', 'rows_seen') ORDER BY 1, 2	lib|total|<NULL>|integer\npublic|rows_seen|<NULL>|bigint\npublic|total0|<NULL>|integer
+DROP FUNCTION lib.add(int, int) CASCADE	
+SELECT * FROM v	ERROR 42P01
+SELECT total0(1)	ERROR 42883
+DROP AGGREGATE rows_seen(*), listed(text)	
+SELECT rows_seen(*) FROM t	ERROR 42883

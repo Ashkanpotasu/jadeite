@@ -272,6 +272,38 @@ fn behind_operator(name: &str) -> Option<(&'static str, bool)> {
     Some((e, true))
 }
 
+/// Typy argumentów funkcji z [`behind_operator`] zapisane w jej nazwie (`int84pl` = `bigint` i `integer`). Operator policzyłby też inne
+/// typy, a PostgreSQL nie rzutuje ich w agregacie.
+fn operands(name: &str) -> Option<[DataType; 2]> {
+    let number = |prefix: &str, size: u8| Some(match (prefix, size) {
+        ("int", b'2') => DataType::SmallInt,
+        ("int", b'4') => DataType::Integer,
+        ("int", b'8') => DataType::BigInt,
+        ("float", b'4') => DataType::Real,
+        ("float", b'8') => DataType::Double,
+        _ => return None,
+    });
+    for prefix in ["int", "float"] {
+        let Some(rest) = name.strip_prefix(prefix) else { continue };
+        let b = rest.as_bytes();
+        let first = number(prefix, *b.first()?)?;
+        return Some(match &rest[1..] {
+            "_sum" => [DataType::BigInt, first],
+            _ => [first, b.get(1).and_then(|c| number(prefix, *c)).unwrap_or(first)],
+        });
+    }
+    let t = match name {
+        "textcat" => DataType::Text,
+        "byteacat" => DataType::Bytea,
+        "jsonb_concat" => DataType::Jsonb,
+        n if n.starts_with("numeric_") => DataType::Numeric(None),
+        n if n.starts_with("text_") => DataType::Text,
+        n if n.starts_with("boo") => DataType::Boolean,
+        _ => return None,
+    };
+    Some([t, t])
+}
+
 /// Krok z nazwy funkcji i jej argumentów, już związany i sprawdzony (`takes` = ich typy). Drugi wynik: czy pomija NULL-e.
 fn step(w: &mut WriteView, env: Env, schema: &str, name: &ObjectName, args: &[String], variadic: bool, takes: &[DataType]) -> Result<(Step, bool, Option<DataType>)> {
     let builtin = name.schema_str().is_none_or(|s| s == "pg_catalog");
@@ -305,6 +337,12 @@ fn step(w: &mut WriteView, env: Env, schema: &str, name: &ObjectName, args: &[St
                         return Err(sql_err_at("42804", format!("function {} returns a set", c.func.display_signature()), name.pos()));
                     }
                 }
+                let wants = template.and_then(|_| operands(&name.name.text)).filter(|_| !name.name.text.starts_with("int8inc"));
+                if let Some(at) = wants.and_then(|w| w.iter().zip(takes).position(|(want, given)| !same(*given, *want))) {
+                    let mut e = sql_err_at("42804", format!("function {} requires run-time type coercion", name.name.text), name.pos());
+                    set_detail(&mut e, format!("Argument {} has type {}.", at + 1, enum_type::display_type_name(takes[at])));
+                    return Err(e);
+                }
                 let strict = match (&e, template) {
                     (Bound::User(c), _) => c.func.strict,
                     (_, Some((_, strict))) => strict,
@@ -336,10 +374,10 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateAggregate) -> Result<()> {
     for (i, a) in c.args.iter().enumerate() {
         let ty = routine::resolve_type_name_in(w, env, &a.ty)?.general();
         if a.default.is_some() {
-            return bad("aggregates cannot have default arguments".into());
+            return Err(sql_err_at("42601", "aggregates cannot have default arguments", name.pos()));
         }
         if a.mode.is_output() {
-            return bad("aggregates cannot have output arguments".into());
+            return Err(sql_err_at("0A000", "aggregates cannot have output arguments", name.pos()));
         }
         if a.mode == ArgMode::Variadic && !ty.is_array() {
             return bad("VARIADIC parameter must be an array".into());
