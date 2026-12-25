@@ -177,7 +177,7 @@ fn require_1d(arr: &Array) -> Result<()> {
 
 /// Funkcja z tego modułu (wywołać, gdy [`handles`] zwraca `true`).
 pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
-    let types: Vec<&str> = args.iter().map(|a| a.1.name()).collect();
+    let types: Vec<_> = args.iter().map(|a| a.1.name()).collect();
     let missing = || no_match(format!("function {name}({}) does not exist or is not supported", types.join(", ")));
     let n = args.len();
     match name {

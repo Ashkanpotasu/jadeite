@@ -15,6 +15,7 @@ import jakarta.persistence.Lob;
 import org.hibernate.annotations.Comment;
 import org.hibernate.annotations.GeneratedColumn;
 import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.annotations.Struct;
 import org.hibernate.type.SqlTypes;
 import java.net.InetAddress;
 import java.sql.Blob;
@@ -38,6 +39,11 @@ public class Event {
 
     @Embeddable
     public record Place(String city, String street) {}
+
+    /** Jedna kolumna typu złożonego: {@code CREATE TYPE venue AS (...)}. */
+    @Embeddable
+    @Struct(name = "venue", attributes = {"name", "capacity", "opened"})
+    public record Venue(String name, Integer capacity, LocalDateTime opened) {}
 
     @Id
     @GeneratedValue
@@ -88,6 +94,8 @@ public class Event {
 
     @Embedded
     public Place place;
+
+    public Venue venue;
 
     @ElementCollection
     @CollectionTable(name = "event_label", joinColumns = @JoinColumn(name = "event_id"))

@@ -107,6 +107,8 @@ That is all:
     - `@Lob` maps to `text` / `bytea` (Jadeite has no `oid` type).
     - Hibernate 7 stores `Duration` as `numeric(21)` by default, for PostgreSQL too. For an `interval` column use
       `@JdbcTypeCode(SqlTypes.INTERVAL_SECOND)` or `hibernate.type.preferred_duration_jdbc_type=INTERVAL_SECOND`.
+    - `@Struct(name = "address")` on an embeddable or a record works with a composite type (0.12.0). List `attributes` in the
+      order of `CREATE TYPE`.
     - `PROPAGATION_NESTED` (savepoints, 0.2.0) works with `JdbcTransactionManager`; Spring's `JpaTransactionManager`
       does not support it with any database.
 

@@ -192,7 +192,7 @@ impl Binder<'_> {
 
     fn window_args(&self, f: WindowFunc, name: &str, args: &[Expr]) -> Result<(WindowFunc, Vec<Bound>, Ty, Derivation)> {
         let mut bound = args.iter().map(|a| self.bind(a)).collect::<Result<Vec<_>>>()?;
-        let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
+        let types: Vec<_> = bound.iter().map(|a| a.1.name()).collect();
         let missing = format!("function {name}({}) does not exist", types.join(", "));
         let missing = || no_match(missing.clone());
         let int = |e: Typed| match coerce(e, DataType::Integer)? {
@@ -349,7 +349,7 @@ fn range_offset(column: DataType, (offset, ty, _): Typed) -> Result<Bound> {
         _ => t.is_int(),
     };
     if !fits {
-        let msg = format!("{message} {} and offset type {}", column.base_name(), t.base_name());
+        let msg = format!("{message} {} and offset type {}", column.shown(), t.shown());
         return Err(sql_err("0A000", msg).with_hint("Cast the offset value to an appropriate type."));
     }
     Ok(e)

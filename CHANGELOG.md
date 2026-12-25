@@ -17,7 +17,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `NOT NULL`, `CHECK`, views (also when writing through them), `RETURNING`, `MERGE` and `LIKE ... INCLUDING GENERATED` work. A condition on the column can use an index created on the same expression.
   - PostgreSQL's restrictions apply (`0A000`): no user-defined types or functions in the expression, and no index, key or foreign key on the column. Triggers see `NULL` in it.
 - **Composite types in columns**: `CREATE TYPE address AS (street text, city text, number int)`.
-  - Columns, arrays, domains, function parameters and results, PL/pgSQL variables and attributes of other composite types can use them. `(home).city` reads an attribute and `UPDATE person SET home.city = 'Oslo'` changes one.
+  - Columns, arrays, domains, function parameters and results, PL/pgSQL variables and attributes of other composite types can use them. `(home).city` reads an attribute and `UPDATE person SET home.city = 'Oslo'` changes one. In PL/pgSQL, `NEW.home.city := 'Oslo'` does the same.
   - `ALTER TYPE ... ADD | DROP | ALTER | RENAME ATTRIBUTE`, `RENAME TO` and `SET SCHEMA`. Adding or dropping an attribute does not rewrite the tables. Renaming one also corrects views, `CHECK` constraints and indexes that read it.
   - They can be keys and parts of indexes, and an index on one attribute (`CREATE INDEX ON person (((home).city))`) works too. Domains inside a composite value are checked on every write.
   - JSON: `to_jsonb`, `jsonb_populate_record(NULL::address, ...)`, `jsonb_to_record`.
@@ -47,12 +47,17 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - A literal can follow a type with a precision: `timetz(0) '10:00:00.5+02'`, `numeric(5, 2) '1.555'`. `time` and `timetz` literals can start with `T`, and `timetz` and `time` can be added and subtracted, as in PostgreSQL.
 - `CAST('2026-07-01 10:00' AS time)` reads the time from a text with a date, and a time zone offset in a literal can have seconds (`+01:24:00`), as in PostgreSQL.
 - A correlated subquery can read the common column of a `FULL JOIN ... USING` in the outer query.
+- A foreign key can connect a domain over an enum, array, range or other type with a column of the base type.
 
 ### Fixed
 
 - `string_agg`, `json_agg` and `jsonb_agg` with `DISTINCT` and no `ORDER BY` return the values sorted, as PostgreSQL does. The order used to be that of the rows.
 - `ALTER FUNCTION ... SET SCHEMA` and `RENAME` no longer damage a view that calls another function whose parameter default calls the renamed one.
 - A time zone offset of 16 hours or more in a date or time literal gives `22009` instead of `22008`, as in PostgreSQL.
+- In PL/pgSQL, `e.x` no longer means the variable `e` when `e` has an enum type. It is now the column `x` of a table called `e`, or an error (assigning to it used to change `e`).
+- Building an index or checking a constraint on a table with damaged pages could run forever or panic. It now reports the corruption.
+- Error messages name your own types (`operator does not exist: mood + integer`) instead of saying `enum`, `domain` or `composite`.
+- Operators such as `~` and `<<` before `ANY (...)` or `ALL (...)` give `0A000` (not supported) instead of a syntax error.
 - `ALTER TYPE ... RENAME VALUE` now also corrects the label inside array and composite literals of any nesting that are stored in defaults, views, `CHECK` constraints and indexes.
 
 ## [0.11.0] – 2026-12-24

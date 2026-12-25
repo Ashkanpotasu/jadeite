@@ -255,6 +255,7 @@ abstract class LibraryScenarios {
         e.recording = new SerialBlob(new byte[] {4, 5, 6});
         e.transcript = new SerialClob("zażółć gęślą jaźń".toCharArray());
         e.place = new Event.Place("Kraków", "Rynek Główny 1");
+        e.venue = new Event.Venue("Hala \"A\", (mała)", 250, LocalDateTime.of(2020, 5, 1, 12, 30));
         e.labels.addAll(List.of("muzyka", "plener"));
         e.keywords = new String[] {"jazz", "live", null};
         e.speakers = List.of("Anna", "Piotr");
@@ -286,6 +287,12 @@ abstract class LibraryScenarios {
                 throw new AssertionError(x);
             }
             assertEquals(e.place, r.place);
+            assertEquals(e.venue, r.venue);
+            assertEquals(250, em.createQuery("select e.venue.capacity from Event e where e.id = :id and e.venue.name like 'Hala%'", Integer.class)
+                    .setParameter("id", id).getSingleResult());
+            assertEquals(1, em.createQuery("update Event e set e.venue.capacity = 300 where e.id = :id").setParameter("id", id).executeUpdate());
+            assertEquals(new Event.Venue(e.venue.name(), 300, e.venue.opened()),
+                    em.createQuery("select e.venue from Event e where e.id = :id", Event.Venue.class).setParameter("id", id).getSingleResult());
             assertEquals(Set.of("muzyka", "plener"), r.labels);
             assertArrayEquals(new String[] {"jazz", "live", null}, r.keywords);
             assertEquals(List.of("Anna", "Piotr"), r.speakers);

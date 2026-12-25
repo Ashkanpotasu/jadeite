@@ -1,5 +1,6 @@
 //! Typy i wartości SQL: konwersje z/na tekst, rzutowania, porównania – jak w PostgreSQL.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
@@ -437,7 +438,15 @@ impl DataType {
         matches!(self.unwrap_domain(), DataType::Array(_))
     }
 
-    /// Nazwa bez parametrów (tak PostgreSQL pisze typ w komunikatach o niezgodności).
+    /// Nazwa do komunikatów: jak `base_name`, a typ użytkownika pod własną nazwą.
+    pub(crate) fn shown(self) -> Cow<'static, str> {
+        match self.element().unwrap_or(self) {
+            DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_) => super::enum_type::display_type_name(self).into(),
+            _ => self.base_name().into(),
+        }
+    }
+
+    /// Nazwa bez parametrów (tak PostgreSQL pisze typ w komunikatach o niezgodności). Do komunikatów bierz `shown`.
     pub(crate) fn base_name(self) -> &'static str {
         match self {
             DataType::Boolean => "boolean",
@@ -630,7 +639,7 @@ impl DataType {
             return Ok(());
         }
         let what = if ordering { "an ordering" } else { "an equality" };
-        Err(crate::error::sql_err("42883", format!("could not identify {what} operator for type {}", s.base_name())))
+        Err(crate::error::sql_err("42883", format!("could not identify {what} operator for type {}", s.shown())))
     }
 
     /// Czy wartości obu typów można porównywać operatorami `=`, `<` itd.
@@ -907,7 +916,7 @@ impl Value {
                         None => {}
                         Some(t) if matches(t) => v.validate()?,
                         Some(t) => {
-                            let msg = format!("array element of type {} does not match array type {}", t.base_name(), elem.array_of());
+                            let msg = format!("array element of type {} does not match array type {}", t.shown(), elem.array_of());
                             return Err(sql_err("22023", msg));
                         }
                     }

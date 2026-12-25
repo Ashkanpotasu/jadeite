@@ -4,7 +4,6 @@
 //! dłuższy VARCHAR). Pozostałe zmiany przepisują tabelę do nowych drzew ([`rebuild`]).
 
 use std::collections::{HashMap, HashSet};
-use std::ops::Bound as Range;
 use std::sync::Arc;
 
 use super::ast::*;
@@ -30,7 +29,7 @@ use super::like;
 use super::temp;
 use super::view;
 use super::zone::{self, Dependence};
-use crate::btree::{self, BTree, Iter, Root, Source};
+use crate::btree::{self, BTree, Root, Source};
 use crate::error::{Error, Result, sql_err, sql_err_at, unknown_type};
 use crate::page::{PageId, put_u64};
 use crate::pager::{PageRead, PageWrite, WriteView, freelist_pages};
@@ -768,7 +767,7 @@ fn storable(ty: DataType, pos: usize) -> Result<()> {
         return Err(sql_err_at("0A000", "type regconfig is supported only in expressions, not as a stored value", pos));
     }
     if ty == DataType::Record || ty.element() == Some(DataType::Record) {
-        return Err(sql_err_at("42P16", format!("a column cannot have pseudo-type {}", ty.base_name()), pos));
+        return Err(sql_err_at("42P16", format!("a column cannot have pseudo-type {}", ty.shown()), pos));
     }
     Ok(())
 }
@@ -779,7 +778,7 @@ fn no_btree(ty: DataType, pos: usize) -> Result<()> {
     if ty.require(true).is_ok() {
         return Ok(());
     }
-    Err(sql_err_at("42704", format!("data type {} has no default operator class for access method \"btree\"", ty.base_name()), pos))
+    Err(sql_err_at("42704", format!("data type {} has no default operator class for access method \"btree\"", ty.shown()), pos))
 }
 
 /// Numery kolumn z listy nazw (klucz główny, UNIQUE, klucz obcy).
@@ -807,17 +806,14 @@ pub fn join_names(columns: &[Column], key: &[usize], sep: &str) -> String {
 
 /// Wiersze tabeli po kolei, czytane porcjami – `f` może w tym czasie zmieniać inne drzewa.
 fn scan_rows(w: &mut WriteView, t: &Table, mut f: impl FnMut(&mut WriteView, &[u8], Vec<Value>) -> Result<()>) -> Result<()> {
-    let mut after: Option<Vec<u8>> = None;
-    loop {
-        let start = after.as_deref().map_or(Range::Unbounded, Range::Excluded);
-        let batch = Iter::new(Source::Borrowed(&mut *w), t.tree(), start, Range::Unbounded).take(256).collect::<Result<Vec<_>>>()?;
-        let Some((last, _)) = batch.last() else { return Ok(()) };
-        after = Some(last.clone());
+    let mut after = None;
+    while let Some(batch) = super::next_rows(w, t, &mut after)? {
         for (k, v) in &batch {
             let row = decode_row(t, k, v)?;
             f(w, k, row)?;
         }
     }
+    Ok(())
 }
 
 fn is_empty(w: &mut WriteView, t: &Table) -> Result<bool> {
@@ -950,7 +946,7 @@ fn resolve_column_collation(w: &mut WriteView, search: &[String], ty: DataType, 
         return Ok((None, None, Collation::default()));
     };
     if !ty.is_collatable() {
-        return Err(sql_err_at("42804", format!("collations are not supported by type {}", ty.base_name()), n.pos()));
+        return Err(sql_err_at("42804", format!("collations are not supported by type {}", ty.shown()), n.pos()));
     }
     let resolved = catalog::resolve_collation_in(&mut *w, search, n.schema_str(), &n.name.text)?
         .ok_or_else(|| collation::unknown(&n.name))?;
@@ -1321,14 +1317,14 @@ fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Nam
             set_detail(&mut e, detail);
             return Err(e);
         }
-        if (a.is_int() && b.is_int()) || (a.is_string() && b.is_string()) || a.general() == b.general() {
+        if (a.is_int() && b.is_int()) || (a.is_string() && b.is_string()) || a.storage_type().general() == b.storage_type().general() {
             continue;
         }
         // różne rodzaje liczb i czasu PostgreSQL porównuje; u nas mają inny zapis w indeksie
         let code = if a.comparable(b) { "0A000" } else { "42804" };
         let mut e = sql_err_at(code, format!("foreign key constraint \"{name}\" cannot be implemented"), r.table.pos());
         let (ca, cb) = (&t.columns[c].name, &parent.columns[p].name);
-        set_detail(&mut e, format!("Key columns \"{ca}\" and \"{cb}\" are of incompatible types: {} and {}.", a.base_name(), b.base_name()));
+        set_detail(&mut e, format!("Key columns \"{ca}\" and \"{cb}\" are of incompatible types: {} and {}.", a.shown(), b.shown()));
         return Err(e);
     }
     let f = ForeignKey {
@@ -2383,6 +2379,10 @@ fn fill_index(w: &mut WriteView, env: Env, t: &Table, ix: &mut Index) -> Result<
     let mut tree = BTree::new(&mut *w, Root::Fixed(ix.root));
     for ((k, v), row) in &entries {
         if !tree.insert_new(k, v)? {
+            if !ix.unique {
+                // wpis zwykłego indeksu zawiera klucz wiersza, więc powtórzyć się może tylko w uszkodzonej tabeli
+                return Err(Error::Corruption(format!("table \"{}\" returns the same row twice", t.name)));
+            }
             let mut e = sql_err("23505", format!("could not create unique index \"{}\"", ix.name));
             set_detail(&mut e, format!("{} is duplicated.", index_key_text(w, env, t, ix, row)));
             return Err(e);
@@ -2432,13 +2432,13 @@ pub struct IndexDef<'a> {
 /// Klasa operatorów części indeksu HNSW: zawsze podana (typy wektorowe nie mają domyślnej, jak w pgvector).
 fn hnsw_ops(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<hnsw::Ops> {
     let Some(n) = opclass else {
-        let msg = format!("data type {} has no default operator class for access method \"hnsw\"", ty.base_name());
+        let msg = format!("data type {} has no default operator class for access method \"hnsw\"", ty.shown());
         return Err(sql_err_at("42704", msg, pos));
     };
     match hnsw::Ops::by_name(&n.text) {
         None => Err(sql_err_at("42704", format!("operator class \"{}\" does not exist for access method \"hnsw\"", n.text), n.pos)),
         Some(ops) if !ops.accepts(ty) => {
-            Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {}", n.text, ty.base_name()), n.pos))
+            Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {}", n.text, ty.shown()), n.pos))
         }
         Some(ops) => Ok(ops),
     }
@@ -2483,7 +2483,7 @@ fn btree_class(ty: DataType, n: &Name) -> Result<()> {
     };
     match accepts {
         true => Ok(()),
-        false => Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {}", n.text, ty.base_name()), n.pos)),
+        false => Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {}", n.text, ty.shown()), n.pos)),
     }
 }
 
@@ -2520,7 +2520,7 @@ fn index_ops(gin: bool, ty: DataType, opclass: Option<&Name>, pos: usize) -> Res
             Err(sql_err_at("42704", msg, n.pos))
         }
         Some(Err(())) => {
-            Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {ty}", n.text), n.pos))
+            Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {}", n.text, ty.shown()), n.pos))
         }
         Some(Ok(ops)) => Ok(Some(ops)),
     }
@@ -2534,7 +2534,7 @@ fn resolve_index_collation(w: &mut WriteView, search: &[String], non_btree: bool
         return Err(sql_err_at("0A000", "collations are not supported by non-btree index methods", n.pos()));
     }
     if !ty.is_collatable() {
-        return Err(sql_err_at("42804", format!("collations are not supported by type {}", ty.base_name()), n.pos()));
+        return Err(sql_err_at("42804", format!("collations are not supported by type {}", ty.shown()), n.pos()));
     }
     let resolved = catalog::resolve_collation_in(w, search, n.schema_str(), &n.name.text)?
         .ok_or_else(|| collation::unknown(&n.name))?;
@@ -2572,13 +2572,13 @@ fn gist_class(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<()> {
         VarBit(_) => "gist_vbit_ops",
         TsVector | TsQuery => return Err(sql_err_at("0A000", format!("GiST indexes on type {} are not supported yet", ty.base_name()), pos)),
         _ => {
-            let msg = format!("data type {} has no default operator class for access method \"gist\"", ty.base_name());
+            let msg = format!("data type {} has no default operator class for access method \"gist\"", ty.shown());
             return Err(sql_err_at("42704", msg, pos));
         }
     };
     match opclass {
         Some(n) if n.text != class && (n.text.starts_with("gist_") || matches!(n.text.as_str(), "range_ops" | "multirange_ops")) => {
-            Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {}", n.text, ty.base_name()), n.pos))
+            Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {}", n.text, ty.shown()), n.pos))
         }
         Some(n) if n.text != class => {
             Err(sql_err_at("42704", format!("operator class \"{}\" does not exist for access method \"gist\"", n.text), n.pos))
@@ -2589,7 +2589,7 @@ fn gist_class(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<()> {
 
 /// Czy metoda indeksu ma dla typu `ty` ten operator (B+drzewo i skróty: tylko równość)?
 fn exclusion_op(method: AccessMethod, ty: DataType, (op, pos): (BinOp, usize)) -> Result<gist::Op> {
-    let name = ty.base_name();
+    let name = ty.shown();
     let known = gist::Op::of(op).ok_or_else(|| sql_err_at("0A000", format!("operator {} is not supported in exclusion constraints", op.symbol()), pos))?;
     let range = ty.range_kind().is_some();
     if matches!(known, gist::Op::Overlaps | gist::Op::Adjacent) && !range && !ty.is_array() {
@@ -3876,7 +3876,7 @@ pub fn create_domain(
     }
     let (base_type, _) = resolve_type_name(w, env, ty)?;
     if base_type.element().unwrap_or(base_type) == DataType::Record {
-        return Err(sql_err_at("42804", format!("\"{}\" is not a valid base type for a domain", base_type.base_name()), name.name.pos));
+        return Err(sql_err_at("42804", format!("\"{}\" is not a valid base type for a domain", base_type.shown()), name.name.pos));
     }
     storable(base_type, name.name.pos)?;
     let root_type = base_type.unwrap_domain();

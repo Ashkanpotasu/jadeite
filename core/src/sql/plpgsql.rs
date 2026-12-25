@@ -244,7 +244,7 @@ pub struct Snippet {
     pub scope: Scope,
     /// Tabele i widoki czytane przez ten fragment.
     pub tables: Option<Arc<[String]>>,
-    /// Przypisanie do elementu tablicy: która zmienna i jakie indeksy.
+    /// Przypisanie do części wartości (`a[1] := ...`, `r.adres.ulica := ...`): która zmienna i droga do tej części.
     pub element: Option<Box<(Place, Vec<Subscript>)>>,
     ready: RwLock<Option<Arc<Ready>>>,
 }
@@ -609,6 +609,12 @@ struct Frame<'a> {
 }
 
 impl Frame<'_> {
+    /// Czy pole istnieje? Nazwa typu użytkownika przy czytaniu treści funkcji jeszcze nic nie mówi: zmienna może być `ENUM`-em,
+    /// a wtedy `e.pole` znaczy kolumnę tabeli `e`.
+    fn has(&self, p: &Place) -> bool {
+        p.field.is_none() || matches!(self.slots[p.var], Slot::Row(..))
+    }
+
     /// Pola zmiennej, która jest wierszem, razem z jej typem złożonym.
     fn whole(&self, var: usize, shape: Option<&Arc<Shape>>) -> Arc<record::Shape> {
         whole(&self.layout.0[var], shape)
@@ -704,7 +710,7 @@ impl Names for Visible<'_> {
 
     fn find(&self, table: Option<&Name>, name: &Name) -> Result<Option<Typed>> {
         let code = self.run.code;
-        lookup(&code.levels, &code.vars, self.scope, table.map(|t| t.text.as_str()), &name.text).map(|p| self.bind(&p)).transpose()
+        lookup(&code.levels, &code.vars, self.scope, table.map(|t| t.text.as_str()), &name.text).filter(|p| self.run.has(p)).map(|p| self.bind(&p)).transpose()
     }
 
     fn conflict(&self) -> Conflict {
@@ -749,7 +755,7 @@ impl Names for LivePlNames<'_> {
 
     fn find(&self, table: Option<&Name>, name: &Name) -> Result<Option<Typed>> {
         let code = self.run.code;
-        lookup(&code.levels, &code.vars, self.scope, table.map(|t| t.text.as_str()), &name.text)
+        lookup(&code.levels, &code.vars, self.scope, table.map(|t| t.text.as_str()), &name.text).filter(|p| self.run.has(p))
             .map(|p| self.value_of(&p))
             .transpose()
     }
@@ -1039,6 +1045,8 @@ impl Run<'_> {
     fn type_of(&self, p: &Place) -> Result<DataType> {
         match (&self.slots[p.var], &p.field) {
             (Slot::Row(shape, _), Some(f)) => field(&self.code.vars[p.var].name, shape.as_ref(), f).map(|(s, i)| s[i].1),
+            // typ użytkownika okazał się nie być złożony (np. `ENUM`)
+            (_, Some(f)) => Err(sql_err("42601", format!("\"{}.{f}\" is not a known variable", self.code.vars[p.var].name))),
             _ => Ok(self.frame().scalar(p.var)),
         }
     }
@@ -1249,8 +1257,12 @@ impl Run<'_> {
         let b = Binder { vars: Some(names), ctes: self.tables, ..Binder::plain(&[], &self.now, Some(session)) };
         if let Some((place, subs)) = s.element.as_deref() {
             let ty = self.type_of(place)?;
+            if subs.iter().any(|s| matches!(s, Subscript::Field(_))) {
+                let name = place.field.as_ref().unwrap_or(&self.code.vars[place.var].name);
+                return Ok(Some((super::exec::assign_part(&b, names.bind(place)?.0, ty, subs, e, name)?, ty)));
+            }
             let Some(elem) = ty.element() else {
-                return Err(sql_err("42804", format!("cannot subscript type {} because it does not support subscripting", ty.base_name())));
+                return Err(sql_err("42804", format!("cannot subscript type {} because it does not support subscripting", ty.shown())));
             };
             let (parts, bounds) = b.subscripts(subs, true)?;
             let to = if parts.iter().any(|p| matches!(p, Part::Slice { .. })) { ty } else { elem };
@@ -1258,7 +1270,7 @@ impl Run<'_> {
             if let Ty::Is(from) = from
                 && !can_cast(from, to, false)
             {
-                return Err(sql_err("42804", format!("subscripted assignment to \"{}\" requires type {} but expression is of type {}", self.code.vars[place.var].name, to.base_name(), from.base_name())));
+                return Err(sql_err("42804", format!("subscripted assignment to \"{}\" requires type {} but expression is of type {}", self.code.vars[place.var].name, to.shown(), from.shown())));
             }
             let value = Bound::Cast { expr: Box::new(value), to, explicit: false };
             return Ok(Some((arrayfn::assign(names.bind(place)?.0, parts, bounds, value, ty).0, ty)));
@@ -1616,7 +1628,7 @@ impl Run<'_> {
         let detail = if shape.len() != outs.len() {
             format!("Number of returned columns ({}) does not match expected column count ({}).", shape.len(), outs.len())
         } else if let Some(i) = (0..outs.len()).find(|&i| shape[i].1.general() != outs[i].1.general()) {
-            format!("Returned type {} does not match expected type {} in column {}.", shape[i].1.base_name(), outs[i].1.base_name(), i + 1)
+            format!("Returned type {} does not match expected type {} in column {}.", shape[i].1.shown(), outs[i].1.shown(), i + 1)
         } else {
             let row = |r: Vec<Value>| r.into_iter().zip(outs).map(|(v, c)| convert(v, c.1)).collect();
             return rows.into_iter().map(row).collect();
@@ -2056,7 +2068,7 @@ impl Run<'_> {
             return Err(sql_err("22004", "FOREACH expression must not be null"));
         }
         let Value::Array(a) = v else {
-            return Err(sql_err("42804", format!("FOREACH expression must yield an array, not type {}", ty.base_name())));
+            return Err(sql_err("42804", format!("FOREACH expression must yield an array, not type {}", ty.shown())));
         };
         if slice > a.dims().len() {
             return Err(sql_err("2202E", format!("slice dimension ({slice}) is out of the valid range 0..{}", a.dims().len())));

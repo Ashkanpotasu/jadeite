@@ -1599,9 +1599,9 @@ fn check_result(f: &Function, columns: &[super::exec::ColumnInfo]) -> Result<()>
     let wrong = columns.iter().zip(f.outs.iter()).position(|(c, o)| !can_cast(c.data_type, o.1, false));
     let detail = match (columns.len().cmp(&f.outs.len()), wrong) {
         (std::cmp::Ordering::Equal, None) => return Ok(()),
-        (std::cmp::Ordering::Equal, Some(0)) if f.outs.len() == 1 => format!("Actual return type is {}.", columns[0].data_type.base_name()),
+        (std::cmp::Ordering::Equal, Some(0)) if f.outs.len() == 1 => format!("Actual return type is {}.", columns[0].data_type.shown()),
         (std::cmp::Ordering::Equal, Some(i)) => {
-            format!("Final statement returns {} instead of {} at column {}.", columns[i].data_type.base_name(), f.outs[i].1.base_name(), i + 1)
+            format!("Final statement returns {} instead of {} at column {}.", columns[i].data_type.shown(), f.outs[i].1.shown(), i + 1)
         }
         _ if f.outs.len() == 1 && f.return_type != ReturnType::Record => "Final statement must return exactly one column.".into(),
         (std::cmp::Ordering::Less, _) => "Final statement returns too few columns.".into(),

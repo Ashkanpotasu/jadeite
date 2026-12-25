@@ -182,3 +182,37 @@ UPDATE dt SET d.a = ''
 UPDATE dt SET d.b = 'k'
 SELECT d, (d).a, d IS NULL FROM dt
 SELECT ROW(d) IS NULL, ROW(d, 1) IS NOT NULL, dt IS NULL FROM dt
+
+-- przypisanie w głąb zmiennej PL/pgSQL i nazwy, które są raz zmienną, raz tabelą
+CREATE TYPE pl_geo AS (lat int, tags text[])
+CREATE TYPE pl_ct AS (a int, b int[], g pl_geo)
+CREATE TYPE pl_en AS ENUM ('a','b')
+CREATE TABLE pl_t (id int, x pl_ct, xs pl_ct[])
+CREATE FUNCTION pl_trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.x.b := ARRAY[NEW.id]; NEW.x.g.tags[2] = 'z'; NEW.xs[2].a := 5; RETURN NEW; END $$
+CREATE TRIGGER pl_tt BEFORE INSERT ON pl_t FOR EACH ROW EXECUTE FUNCTION pl_trg()
+INSERT INTO pl_t (id) VALUES (7) RETURNING *
+CREATE FUNCTION pl_f() RETURNS text LANGUAGE plpgsql AS $$ <<b>> DECLARE r pl_ct; q pl_ct[]; rec record; BEGIN b.r.a := 1; r.g.lat := 3.6; r.g.tags := '{a,b}'; r.b[2] := 1; q[1].g.lat := (r.g).lat + 1; SELECT * INTO rec FROM pl_t; rec.x.g.lat := 8; RETURN concat_ws(' ', r, q, rec); END $$
+SELECT pl_f()
+DO $$ DECLARE r pl_ct; BEGIN r.g.nope := 3; END $$
+DO $$ DECLARE r pl_ct; BEGIN r.a.nope := 3; END $$
+DO $$ DECLARE r pl_ct; BEGIN r.g.lat := 'x'; END $$
+DO $$ DECLARE e pl_en; BEGIN e.x := 'a'; END $$
+DO $$ DECLARE e pl_en := 'a'; BEGIN RAISE NOTICE '%', e.x; END $$
+CREATE TABLE pl_e (x int)
+INSERT INTO pl_e VALUES (42)
+DO $$ DECLARE e pl_en := 'a'; n int; BEGIN SELECT e.x INTO n FROM pl_e e; UPDATE pl_e e SET x = e.x + n; END $$
+SELECT * FROM pl_e
+CREATE DOMAIN pl_de AS pl_en
+CREATE TABLE pl_pe (e pl_en PRIMARY KEY)
+CREATE TABLE pl_ce (e pl_de REFERENCES pl_pe)
+INSERT INTO pl_pe VALUES ('a')
+INSERT INTO pl_ce VALUES ('a')
+INSERT INTO pl_ce VALUES ('b')
+CREATE DOMAIN pl_dr AS int4range
+CREATE TABLE pl_pr (r pl_dr PRIMARY KEY)
+CREATE TABLE pl_cr (r int4range REFERENCES pl_pr ON UPDATE CASCADE)
+INSERT INTO pl_pr VALUES ('[1,5)')
+INSERT INTO pl_cr VALUES ('[1,4]')
+UPDATE pl_pr SET r = '[2,3)'
+SELECT * FROM pl_cr
+CREATE TABLE pl_bad (r pl_en REFERENCES pl_pr)

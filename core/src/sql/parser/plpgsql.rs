@@ -680,7 +680,19 @@ impl Pl<'_> {
         let place = self.place()?;
         let mut sub_seq = false;
         let mut sub_reusable = true;
-        let subs = if self.p.is_op("[") {
+        let mut place = place;
+        if place.field.is_none() && self.vars[place.var].kind.may_be_record() && self.p.eat_op(".") {
+            place.field = Some(self.p.name()?.text); // `blok.rekord.pole`
+        }
+        let mut path = Vec::new();
+        loop {
+            if self.p.eat_op(".") {
+                path.push(Subscript::Field(self.p.name()?));
+                continue;
+            }
+            if !self.p.is_op("[") {
+                break;
+            }
             let sub_start = self.p.pos();
             match self.p.subscripts((Expr::Null, 0), pos)?.0 {
                 Expr::Subscript { subs, .. } => {
@@ -698,25 +710,23 @@ impl Pl<'_> {
                     } else {
                         sub_reusable = false;
                     }
-                    subs
+                    path.extend(subs);
                 }
                 _ => unreachable!("subscripts() returns a subscript"),
             }
-        } else {
-            Vec::new()
-        };
+        }
         if !self.assignment() {
             return Err(self.p.unexpected());
         }
         let mut value = self.expr(&[";"])?;
-        if !subs.is_empty() {
+        if !path.is_empty() {
             if sub_seq {
                 value.parsed.sequences = true;
             }
             if !sub_reusable {
                 value.parsed.reusable = false;
             }
-            value.element = Some(Box::new((place.clone(), subs)));
+            value.element = Some(Box::new((place.clone(), path)));
         } else if place.field.is_none() && self.vars[place.var].kind.is_record() {
             return match value.expression() {
                 Some(Expr::Null) => Ok(Stmt::CopyRecord(place.var, None)),

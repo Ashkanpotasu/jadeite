@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (24 grudnia 2026): 0.10.0 opublikowane w Maven Central, 0.11.0 otagowane (`v0.11.0`, commit `863269b`), publikacja czekała na CI (sprawdź w Maven Central). Wersje w repozytorium podbite do `0.12.0-SNAPSHOT` (Java)
-i `0.12.0` (crate-y), format 28, protokół 26. Trwa 0.12.0 (plan niżej): 24a–24g gotowe, następny krok 24h.
+i `0.12.0` (crate-y), format 28, protokół 26. Kroki 0.12.0 (24a–24h) gotowe, wydanie najwcześniej w styczniu 2027 (decyzja właściciela); następne kroki 25a–25e po jego zgodzie.
 **Praca nocna Claude Code (zgoda właściciela, 25 grudnia 2026, tylko na kroki 24b–24h w tej jednej sesji):** wolno samemu robić commity i `git push` na `main` oraz pobierać i zatwierdzać `.expected` z CI. Bez tagów, wydań, force push i nowych zależności. Inne decyzje: wybrać zgodnie z PostgreSQL i zapisać tutaj, w „Decyzje z nocy”.
 **Decyzje z nocy:**
 - 24b: typy złożone można zagnieżdżać do 24 poziomów i 10 000 atrybutów razem (PostgreSQL nie ma takiego limitu); `ADD`/`DROP ATTRIBUTE` jest odrzucane (2BP01), gdy przestałby działać widok albo zapisane wyrażenie; `INSERT INTO t (kolumna.pole)` → 0A000.
@@ -203,7 +203,7 @@ Decyzje właściciela (25 grudnia 2026): nowe typy w JDBC jak w pgjdbc (tekst Po
 5. ✅ **24e** `LISTEN`/`NOTIFY`, też w JDBC (`getNotifications`) i po TCP (25 grudnia 2026).
 6. ✅ **24f** `inet`/`cidr` i `timetz`, też jako `InetAddress` i `OffsetTime` (format 28, protokół 26; 25 grudnia 2026).
 7. ✅ **24g** GIN na kilku kolumnach i na zwykłych typach, `CREATE AGGREGATE` (format 28; 25 grudnia 2026).
-8. **24h** Próby z prawdziwymi aplikacjami, audyt, próba przejścia z 0.11.0, dokumenty do wydania.
+8. ✅ **24h** Próby z prawdziwymi aplikacjami, audyt, próba przejścia z 0.11.0, dokumenty do wydania (25 grudnia 2026).
 
 ### Po krokach 24 (decyzja właściciela, 24 grudnia 2026; następna wersja, kolejność orientacyjna)
 
@@ -263,7 +263,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `tests/schema_changes.rs` | Losowe zmiany schematu na powiązanych obiektach (audyt 0.10.0); **nowy rodzaj obiektu albo zależności dopisz też tutaj**. `JADEITE_DDL_ROUNDS`/`SEED`/`LOG` |
 | `tests/logic.rs` | Prawa logiki SQL na losowych zapytaniach (audyt 0.10.0). `JADEITE_LOGIC_ROUNDS`/`SEED` |
 | `tests/join_changes.rs`, `tests/insert_plans.rs` | Szybkie drogi z 23a wobec wolnych: łączenie po wartości i sprawdzanie każdej pary, plan `INSERT` z pamięci i zwykłe wykonanie |
-| `tests/audit.rs`, Java `AuditTest` | Błędy znalezione w audytach 0.10.0 i 0.11.0, po jednym teście na rodzaj |
+| `tests/audit.rs`, Java `AuditTest` | Błędy znalezione w audytach 0.10.0, 0.11.0 i 0.12.0, po jednym teście na rodzaj |
 | `tests/write_paths.rs` | Te same wiersze zapisane każdą drogą dają tę samą tabelę, dziennik wyzwalaczy i kod błędu (23j); **nową drogę zapisu wierszy dopisz też tutaj**. `JADEITE_PATHS_ROUNDS`/`SEED` |
 | `tests/extreme_arguments.rs` | Każda funkcja, operator i rzutowanie ze skrajnymi argumentami: nigdy panika ani długie liczenie (23j). `JADEITE_CALLS_ROUNDS`/`SEED` |
 | `tests/fuzz.rs` | Psucie tekstu SQL i PL/pgSQL (22i): materiałem są napisy z naszych testów; pilnuje też, że opis kolumn i widok dają to samo co zapytanie. `JADEITE_FUZZ_ROUNDS`/`SEED`/`LOG` |
@@ -1102,6 +1102,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Typ z tekstem zależnym od strefy musi widzieć `zone::holds_moment`.
 - **Adresy i `timetz` (0.12.0, 24f)**: `time` i `timetz` mogą być równe, więc `run::bucket` haszuje `time` jak `timetz` ze strefą sesji; nowe miejsce haszujące wartości różnych typów musi robić to samo. Tekst adresu do wyświetlenia daje `Display`, a rzutowanie na `text` `Inet::full_text` (zawsze z maską).
 - **GIN na kilku częściach (24g)**: `Index.gin` to lista klas, po jednej na część (pusta = nie GIN). Term jest nadzbiorem (tekst obcięty do 200 B), a plan `And` może pominąć częsty warunek, więc wiersz zawsze sprawdza cały WHERE.
+- **Nazwa typu w komunikacie (24h)**: `DataType::shown()` albo `Ty::name()`, nigdy `base_name()`, bo ta dla typu użytkownika daje `enum`/`domain`/`composite`.
+- **Czytanie tabeli porcjami (24h)**: tylko przez `sql::next_rows`, które sprawdza, że klucze rosną; bez tego uszkodzone drzewo zapętla.
 - **Agregaty użytkownika (24g)**: wynik liczy `Accumulator::finish_user`, dlatego `finish` i `add_values` dostają `cx` (kontekst z funkcjami użytkownika); nowe miejsce, które liczy agregat, musi go podać. Teksty zapisane w opisie funkcji (domyślne wartości i kroki agregatu) czytaj i zmieniaj przez `Function::texts`/`rewrite`.
   Agregat jest na liście funkcji (`Lookup::functions`), więc kod, który szuka zwykłej funkcji, idzie przez `Binder::choose` (odrzuca agregat, 42803) albo sprawdza `is_aggregate()`.
 - **`gist` a NULL (24f)**: wiersz z NULL-em w dowolnej części nie ma wpisu w tym indeksie; plan może go użyć tylko, gdy `access::never_null` jest prawdą dla każdej części.
@@ -1142,7 +1144,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Parametry i wiersze z funkcji (0.9.0, 21h1)**: `Function::vars` to tylko parametry wejściowe, `params` – wszystkie (w PL/pgSQL `$n` liczy wszystkie, w SQL tylko wejściowe), `outs` – kolumny wyniku (przy `row_of` z tabeli, uzupełnia katalog). Wywołanie wiąż przez
   `Binder::choose`/`routine::bind_procedure`, nie ręcznie: to one ustawiają nazwy, `VARIADIC` i wartości domyślne. Funkcja, która zwraca wiersze (`returns_rows()`), nigdy nie jest wartością `Bound::User` w wyrażeniu, tylko argumentem `srf::Func::User`; funkcja z kilkoma kolumnami daje w wyrażeniu jeden wiersz `record` (23e). Nowa droga usuwania tabeli
   albo widoku musi wołać `routine::before_relation_drop`. Czy `CALL` da wiersz, wiadomo dopiero po wykonaniu (`StatementInfo::call`).
-- **PL/pgSQL (0.9.0, 21d)**: zmienna w wyrażeniu to `Bound::Param`, a nazwy widzi `routine::Names`. Nowa instrukcja: parser, `Stmt`, wykonanie w `Run` i przypadek w `definition_errors`; czego nie ma, daje `0A000` przy `CREATE`.
+- **PL/pgSQL (0.9.0, 21d)**: zmienna w wyrażeniu to `Bound::Param`, a nazwy widzi `routine::Names`. Czy zmienna typu użytkownika ma pola, wiadomo dopiero przy wykonaniu (`Frame::has`; parser zna tylko `may_be_record`). Nowa instrukcja: parser, `Stmt`, wykonanie w `Run` i przypadek w `definition_errors`; czego nie ma, daje `0A000` przy `CREATE`.
   Pętla musi wołać `interrupt::check()`.
 - **Zmiany w trakcie instrukcji (0.9.0, 21g)**: funkcja może zmienić dane i schemat, gdy wołająca ją instrukcja jeszcze czyta. Stąd cztery zasady. Nowa instrukcja DDL woła `env.check_unused(w, tabela, polecenie)` (`InUse` → 55006; przy samych indeksach `check_idle`).
   Nowe miejsce liczące wyrażenia albo źródła FROM w zmianie danych czyta ze snapshotu, gdy `exec::calls_writer`. Pamięć schematu czytaj tylko przez `Objects` (sprawdza `PageRead::has_private_schema`), a zapamiętany plan porównuj ze

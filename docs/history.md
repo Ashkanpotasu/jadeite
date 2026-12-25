@@ -1719,3 +1719,20 @@ więc zmiany nazw, zależności i `CASCADE` obsługuje ten sam kod co przy `CHEC
 - porównanie z PostgreSQL pokazało cztery drobiazgi w `timetz` z 24f (`T10:00`, `timetz(0) '...'`, `timetz - time`, kod 22009).
 
 Testy: `gin_columns.rs`, `user_aggregates.rs` (własny agregat musi dać to samo co wbudowany w losowych zapytaniach), nowe obiekty w `schema_changes.rs`, `corruption.rs`, `differential.rs` i `write_paths.rs`, sondy `gin_columns.sql` i `aggregate.sql`.
+
+## 24h: próby z aplikacjami, audyt i próba przejścia z 0.11.0 (25 grudnia 2026, praca nocna)
+
+**Próba przejścia:** bazy utworzone JAR-em 0.11.0 z Maven Central (zwykła, zaszyfrowana i „po awarii”, czyli z niezapisanym do końca WAL-em) otwarte w nowej wersji dały te same 7392 linie wyników. Nowe funkcje, `REINDEX`, `VACUUM` i odtwarzanie ze starej kopii z archiwum działają.
+Wersja 0.11.0 odmawia otwarcia formatu 28, a niezgodne wersje serwera i sterownika dają czytelny błąd `08001`.
+
+**Aplikacje:** KZ-Stargard 392/392, RealWorld 68/68, JPetStore 98/98, Quarkus 3 i 4, Micronaut, Spring Data JDBC, Jdbi i jOOQ bez nowych problemów. Pagila (`pg_dump`): 319 instrukcji i 122 209 wierszy; pominięte zostały partycje (`payment` i widoki na niej), indeks GiST na `tsvector`,
+`tsvector_update_trigger` i uprawnienia. `@Struct` z Hibernate działa na kolumnie typu złożonego bez zmian w dialekcie (Boot 3 i 4); test został w `spring-test`.
+
+**Audyt, znalezione i poprawione:**
+- przeglądanie tabeli porcjami (budowa indeksu, sprawdzanie ograniczeń) kręciło się bez końca, gdy w uszkodzonym drzewie klucze się cofały, a powtórzony wiersz wywoływał panikę; teraz oba przypadki to zgłoszone uszkodzenie (`sql::next_rows`, `ddl::fill_index`);
+- w PL/pgSQL `e.x` przy zmiennej typu `ENUM` znaczyło samą zmienną `e`, więc `SELECT e.x FROM t e` po cichu dawało złą wartość, a `e.x := ...` zmieniało `e`. Przy czytaniu treści funkcji nie wiadomo jeszcze, czym jest typ użytkownika, i nikt nie sprawdzał tego później;
+- `NEW.adres.ulica := ...` (przypisanie w głąb zmiennej) było błędem składni;
+- klucz obcy między domeną nad `ENUM`-em, zakresem albo tablicą a jej typem bazowym był odrzucany;
+- komunikaty pisały `enum`, `domain` i `composite` zamiast nazwy typu, a `<< ANY (...)` dawało błąd składni zamiast `0A000`.
+
+Długie przebiegi testów losowych (uszkodzone pliki, fuzzing, losowe zmiany schematu, porównanie dostępów, wykluczenia, zakresy, kolejność wątków) po poprawkach przechodzą. Zależności Rusta bez nowszych wersji, `cargo audit` bez uwag.

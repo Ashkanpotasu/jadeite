@@ -1141,7 +1141,7 @@ impl Binder<'_> {
 
     /// Argumenty funkcji `json(b)_populate_*` i `json(b)_to_*`: [wiersz bazowy, dokument] i pola wyniku, o ile je zna.
     fn record_args(&self, name: &str, mut args: Vec<Typed>) -> Result<([Bound; 2], Option<Arc<Shape>>)> {
-        let types: Vec<&str> = args.iter().map(|a| a.1.name()).collect();
+        let types: Vec<_> = args.iter().map(|a| a.1.name()).collect();
         let missing = || no_match(format!("function {name}({}) does not exist", types.join(", ")));
         let doc_type = if name.starts_with("jsonb") { DataType::Jsonb } else { DataType::Json };
         let with_base = name.contains("_populate_");

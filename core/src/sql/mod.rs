@@ -772,7 +772,12 @@ type RawRows = Vec<(Vec<u8>, Vec<u8>)>;
 fn next_rows<P: PageRead>(pager: &mut P, t: &catalog::Table, after: &mut Option<Vec<u8>>) -> Result<Option<RawRows>> {
     let start = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
     let batch = Iter::new(Source::Borrowed(pager), t.tree(), start, Bound::Unbounded).take(256).collect::<Result<Vec<_>>>()?;
-    *after = batch.last().map(|(k, _)| k.clone());
+    let last = batch.last().map(|(k, _)| k.clone());
+    // w uszkodzonym drzewie klucze mogą się cofać; bez tego sprawdzenia porcje powtarzałyby się bez końca
+    if last.is_some() && last <= *after {
+        return Err(Error::Corruption(format!("keys of table \"{}\" are out of order", t.name)));
+    }
+    *after = last;
     Ok((!batch.is_empty()).then_some(batch))
 }
 

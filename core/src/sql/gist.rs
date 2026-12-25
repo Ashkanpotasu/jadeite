@@ -136,11 +136,11 @@ pub fn check_types(t: &Table, ix: &Index) -> Result<()> {
         let ty = ix.part_type(t, i);
         match ix.exclude.get(i) {
             Some(op @ (Op::Overlaps | Op::Adjacent)) if ty.range_kind().is_none() => {
-                let name = ty.base_name();
+                let name = ty.shown();
                 return Err(sql_err("42883", format!("operator does not exist: {name} {} {name}", op.text())));
             }
             _ if ty.require(true).is_err() => {
-                return Err(sql_err("42704", format!("data type {} has no default operator class for access method \"gist\"", ty.base_name())));
+                return Err(sql_err("42704", format!("data type {} has no default operator class for access method \"gist\"", ty.shown())));
             }
             _ => {}
         }

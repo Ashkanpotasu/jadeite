@@ -173,7 +173,7 @@ fn choose(name: &str, args: &[Typed]) -> Result<Option<&'static Sig>> {
         [] => Ok(None),
         [one] => Ok(Some(one)),
         _ => {
-            let types: Vec<&str> = args.iter().map(|a| a.1.name()).collect();
+            let types: Vec<_> = args.iter().map(|a| a.1.name()).collect();
             Err(sql_err("42725", format!("function {name}({}) is not unique", types.join(", ")))
                 .with_hint("Could not choose a best candidate function. You might need to add explicit type casts."))
         }

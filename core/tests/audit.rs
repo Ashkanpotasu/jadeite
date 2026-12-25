@@ -1,4 +1,4 @@
-//! Błędy znalezione w audycie całego programu przed 0.10.0 (grudzień 2026), po jednym teście na rodzaj. Wartości zgodne
+//! Błędy znalezione w audytach całego programu przed 0.10.0, 0.11.0 i 0.12.0 (grudzień 2026), po jednym teście na rodzaj. Wartości zgodne
 //! z PostgreSQL sprawdzają pliki z `data/postgres/`, a tu są zależności między obiektami, kody błędów i odczyt opisów.
 
 use jadeite::{Db, Error, Value};
@@ -519,4 +519,72 @@ fn jsonpath_exists_operator_needs_jsonb() {
         ("SELECT '[1]'::jsonb @? '$[0]'", "true"),
         ("SELECT '[1]' @? '$[1]'", "false"),
     ]);
+}
+
+/// Zmienna typu `ENUM` nie ma pól: `e.x` to kolumna tabeli `e`, a nie sama zmienna.
+#[test]
+fn enum_variable_has_no_fields() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE TYPE mood AS ENUM ('sad', 'ok')", "ok"),
+        ("CREATE TABLE t (x int)", "ok"),
+        ("INSERT INTO t VALUES (42)", "ok"),
+        ("DO $$ DECLARE e mood := 'ok'; n int; BEGIN SELECT e.x INTO n FROM t e; UPDATE t e SET x = e.x + n; END $$", "ok"),
+        ("SELECT x FROM t", "84"),
+        ("DO $$ DECLARE e mood := 'ok'; BEGIN e.x := 'sad'; END $$", "42601 \"e.x\" is not a known variable (SQLSTATE 42601)"),
+        ("DO $$ <<b>> DECLARE e mood := 'ok'; BEGIN b.e.x := 'sad'; END $$", "42601"),
+        ("DO $$ DECLARE e mood := 'ok'; BEGIN SELECT 'sad' INTO e.x; END $$", "42601"),
+        ("DO $$ DECLARE e mood := 'ok'; BEGIN RAISE '%', e.x; END $$", "42P01"),
+    ]);
+}
+
+/// `NEW.pole.atrybut := ...`: zmiana w głąb zmiennej, także z etykietą bloku i indeksem tablicy.
+#[test]
+fn assignment_deep_inside_a_variable() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE TYPE geo AS (lat int, tags text[])", "ok"),
+        ("CREATE TYPE place AS (a int, b int[], g geo)", "ok"),
+        ("CREATE TABLE t (id int, x place, xs place[])", "ok"),
+        ("CREATE SEQUENCE s", "ok"),
+        ("CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.x.b := ARRAY[NEW.id]; NEW.x.g.tags[2] = 'z'; NEW.xs[2].a := 5; RETURN NEW; END $$", "ok"),
+        ("CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()", "ok"),
+        ("INSERT INTO t (id) VALUES (7) RETURNING *", "7|(,{7},\"(,[2:2]={z})\")|[2:2]={\"(5,,)\"}"),
+        ("DO $$ <<b>> DECLARE r place; BEGIN b.r.g.lat := 3; b.r.a := 1; r.b[nextval('s')] := 9; r.g.tags[(SELECT 1)] := 'q'; \
+          IF r::text <> '(1,{9},\"(3,{q})\")' THEN RAISE '%', r; END IF; END $$", "ok"),
+        ("DO $$ DECLARE r place; BEGIN r.g.nope := 3; END $$", "42703"),
+        ("DO $$ DECLARE r place; BEGIN r.a.nope := 3; END $$", "42804"),
+        ("DO $$ DECLARE r place; BEGIN r.g.lat := true; END $$", "42804"),
+        ("SELECT nextval('s')", "2"),
+    ]);
+}
+
+/// Klucz obcy łączy domenę z jej typem bazowym, a komunikaty podają prawdziwe nazwy typów.
+#[test]
+fn foreign_keys_between_a_domain_and_its_base() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE TYPE mood AS ENUM ('sad', 'ok')", "ok"),
+        ("CREATE DOMAIN good AS mood CHECK (VALUE <> 'sad')", "ok"),
+        ("CREATE TABLE p (m mood PRIMARY KEY)", "ok"),
+        ("CREATE TABLE c (m good REFERENCES p ON UPDATE CASCADE)", "ok"),
+        ("INSERT INTO p VALUES ('ok')", "ok"),
+        ("INSERT INTO c VALUES ('ok')", "ok"),
+        ("UPDATE p SET m = 'sad'", "23514"),
+        ("DELETE FROM p", "23503"),
+        ("CREATE DOMAIN hours AS int4range", "ok"),
+        ("CREATE TABLE pr (h hours PRIMARY KEY)", "ok"),
+        ("CREATE TABLE cr (h int4range REFERENCES pr ON UPDATE CASCADE)", "ok"),
+        ("INSERT INTO pr VALUES ('[1,5)')", "ok"),
+        ("INSERT INTO cr VALUES ('[1,4]')", "ok"),
+        ("INSERT INTO cr VALUES ('[1,5]')", "23503"),
+        ("UPDATE pr SET h = '[2,3)'", "ok"),
+        ("SELECT h FROM cr", "[2,3)"),
+        ("SELECT 'ok'::mood + 1", "42883 operator does not exist: mood + integer (SQLSTATE 42883)"),
+        ("SELECT inet '1.1.1.1' << ANY (ARRAY[cidr '1.1.1.0/24'])", "0A000"),
+    ]);
+    match db.execute("CREATE TABLE bad (m mood REFERENCES pr)", &[]) {
+        Err(Error::Sql(e)) => assert_eq!(e.detail.as_deref(), Some("Key columns \"m\" and \"h\" are of incompatible types: mood and hours.")),
+        r => panic!("{r:?}"),
+    }
 }

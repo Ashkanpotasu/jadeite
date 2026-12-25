@@ -92,7 +92,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   cannot contain a `timestamptz` literal without an offset (`0A000`). In Rust, a `Value` printed outside a query is always in UTC. There is no `pg_timezone_names` view. Time zone rules are part of the library: if a new
   version changes the rules of a zone, recreate indexes on `AT TIME ZONE` expressions that use it.
 - **Special values:** `interval` has no infinity, and `numeric` has no `NaN` or infinity.
-- **Full-text search:** no custom configurations or dictionaries, and no `ts_stat`, `ts_rewrite`, `ts_debug`, `ts_lexize` or `ts_parse`.
+- **Full-text search:** no custom configurations or dictionaries, and no `ts_stat`, `ts_rewrite`, `ts_debug`, `ts_lexize`, `ts_parse` or `tsvector_update_trigger` (use a generated column: `GENERATED ALWAYS AS (to_tsvector('english', body)) STORED`). `CREATE INDEX ... USING gist` on a `tsvector` is not supported; use `gin`.
   The default configuration is always `english`.
 - **Bit strings:** no `substring`, `overlay` or `position`.
 - **Collations** (0.8.0): no `libc` provider, no custom ICU `rules` and `ALTER COLLATION` supports only `SET SCHEMA` (0.10.0). `LIKE`, `position` and `replace` with a

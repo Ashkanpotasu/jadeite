@@ -748,10 +748,10 @@ pub enum Ty {
 }
 
 impl Ty {
-    pub fn name(self) -> &'static str {
+    pub fn name(self) -> Cow<'static, str> {
         match self {
-            Ty::Unknown => "unknown",
-            Ty::Is(t) => t.base_name(),
+            Ty::Unknown => "unknown".into(),
+            Ty::Is(t) => t.shown(),
         }
     }
 }
@@ -1579,7 +1579,7 @@ impl<'a> Binder<'a> {
                 .collect()
         };
         if variadic {
-            let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
+            let types: Vec<_> = bound.iter().map(|a| a.1.name()).collect();
             let missing = || no_match(format!("function {name}(VARIADIC {}) does not exist or is not supported", types.join(", ")));
             if let Some(r) = func::bind_variadic(name, decay_args(bound.clone())).or_else(|| builtin::bind_variadic(name, decay_args(bound.clone()))).or_else(|| rangefn::bind_variadic(name, decay_args(bound.clone()))) {
                 return r;
@@ -1602,11 +1602,11 @@ impl<'a> Binder<'a> {
             return vecfn::bind_call(name, decay_args(bound));
         }
         if rangefn::handles(name, &bound) {
-            let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
+            let types: Vec<_> = bound.iter().map(|a| a.1.name()).collect();
             let missing = format!("function {name}({}) does not exist or is not supported", types.join(", "));
             return rangefn::bind_call(name, decay_args(bound)).unwrap_or_else(|| Err(no_match(missing)));
         }
-        let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
+        let types: Vec<_> = bound.iter().map(|a| a.1.name()).collect();
         let missing = format!("function {name}({}) does not exist or is not supported", types.join(", "));
         let missing = || no_match(missing.clone());
         let started = || *self.now.get_or_init(super::now);
@@ -1843,7 +1843,7 @@ impl<'a> Binder<'a> {
             }
             return self.table_call(Some(&Name { text: "pg_catalog".into(), pos }), name, call.args, pos);
         }
-        let types: Vec<&str> = args.iter().map(|a| a.1.name()).collect();
+        let types: Vec<_> = args.iter().map(|a| a.1.name()).collect();
         let missing = format!("function {name}({}) does not exist or is not supported", types.join(", "));
         builtin::bind(name, args)?.ok_or_else(|| no_match(missing))
     }
@@ -1997,7 +1997,7 @@ impl<'a> Binder<'a> {
                 return Err(sql_err("42P10", "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list"));
             }
         }
-        let missing = || no_match(format!("function {name}({}) does not exist", ty.base_name()));
+        let missing = || no_match(format!("function {name}({}) does not exist", ty.shown()));
         let exact = DataType::Numeric(None);
         let (strict, unique) = (name.ends_with("_strict"), name.contains("_unique"));
         let (kind, result, deriv) = match name {
@@ -2442,7 +2442,7 @@ impl<'a> Binder<'a> {
             Ty::Is(t) => (b, t),
         };
         if !t.is_collatable() {
-            return Err(sql_err_at("42804", format!("collations are not supported by type {}", t.base_name()), pos));
+            return Err(sql_err_at("42804", format!("collations are not supported by type {}", t.shown()), pos));
         }
         let named = self.collation(collation)?;
         if let Some(r) = self.session.and_then(|s| s.recorder()) {
@@ -2603,7 +2603,7 @@ impl<'a> Binder<'a> {
         }
         let (items, t, deriv) = common_type(items, "ARRAY")?;
         if nested && t.element().is_none() {
-            return Err(sql_err("42804", format!("ARRAY types {} and {} cannot be matched", t.base_name(), t.array_of().base_name())));
+            return Err(sql_err("42804", format!("ARRAY types {} and {} cannot be matched", t.shown(), t.array_of().shown())));
         }
         let (b, ty, _) = arrayfn::build(items, t, nested);
         Ok((b, ty, deriv))
@@ -2882,7 +2882,7 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
                 (a, b) if is_interval(a) || is_interval(b) || a.is_clock() || b.is_clock() || (op == BinOp::Sub && a.is_moment()) => {
                     if op == BinOp::Add && is_time(a) && is_time(b) {
                         // time → interval pasuje z każdej strony, więc PostgreSQL nie wie, który operator wybrać
-                        return Err(sql_err("42725", format!("operator is not unique: {} + {}", a.base_name(), b.base_name())));
+                        return Err(sql_err("42725", format!("operator is not unique: {} + {}", a.shown(), b.shown())));
                     }
                     interval_result(op, a, b).ok_or_else(missing)?
                 }

@@ -283,7 +283,7 @@ fn column(name: &str, data_type: DataType) -> ColumnInfo {
 }
 
 fn missing(name: &str, args: &[Typed]) -> crate::error::Error {
-    let types: Vec<&str> = args.iter().map(|a| a.1.name()).collect();
+    let types: Vec<_> = args.iter().map(|a| a.1.name()).collect();
     no_match(format!("function {name}({}) does not exist", types.join(", ")))
 }
 
@@ -319,13 +319,13 @@ fn series(name: &str, bound: Vec<Typed>) -> Result<(Vec<Bound>, DataType)> {
         for a in bound {
             let (e, t) = output(coerce(a, ty)?)?;
             if !t.is_moment() {
-                return Err(no_match(format!("function {name}({}, ...) does not exist", t.base_name())));
+                return Err(no_match(format!("function {name}({}, ...) does not exist", t.shown())));
             }
             out.push(if t == ty { e } else { Bound::Cast { expr: Box::new(e), to: ty, explicit: false } });
         }
         match output(coerce(step, DataType::Interval(IntervalFields::All, None))?)? {
             (e, DataType::Interval(..)) => out.push(e),
-            (_, t) => return Err(no_match(format!("function {name}(timestamp, timestamp, {}) does not exist", t.base_name()))),
+            (_, t) => return Err(no_match(format!("function {name}(timestamp, timestamp, {}) does not exist", t.shown()))),
         }
         return Ok((out, ty));
     } else {

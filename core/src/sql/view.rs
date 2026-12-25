@@ -399,7 +399,7 @@ pub(super) fn view_columns(columns: Vec<ColumnInfo>, names: &[Name], too_many: &
             return Err(sql_err("0A000", "type regconfig is supported only in expressions, not as a stored value"));
         }
         if c.data_type == DataType::Record || c.data_type.element() == Some(DataType::Record) {
-            return Err(sql_err("42P16", format!("column \"{name}\" has pseudo-type {}", c.data_type.base_name())));
+            return Err(sql_err("42P16", format!("column \"{name}\" has pseudo-type {}", c.data_type.shown())));
         }
         out.push(ColumnInfo { name, data_type: c.data_type });
     }

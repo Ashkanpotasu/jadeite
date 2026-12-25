@@ -1039,7 +1039,7 @@ pub fn row_count(b: &Binder, e: Option<&Expr>, what: &str) -> Result<Option<Boun
         n => expr::output(n)?,
     };
     if !t.is_number() {
-        return Err(sql_err("42804", format!("argument of {what} must be type bigint, not type {}", t.base_name())));
+        return Err(sql_err("42804", format!("argument of {what} must be type bigint, not type {}", t.shown())));
     }
     Ok(Some(Bound::Cast { expr: Box::new(e), to: DataType::BigInt, explicit: false }))
 }

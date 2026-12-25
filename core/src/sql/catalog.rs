@@ -918,7 +918,7 @@ impl Table {
                 let ty = self.indexes[i].part_type(self, j);
                 let coll = if let Some((schema, name)) = explicit {
                     if !ty.is_collatable() {
-                        return Err(sql_err("42804", format!("collations are not supported by type {}", ty.base_name())));
+                        return Err(sql_err("42804", format!("collations are not supported by type {}", ty.shown())));
                     }
                     resolve_name(schema, name)?
                 } else {
@@ -939,7 +939,7 @@ impl Table {
             {
                 return Err(sql_err(
                     "42704",
-                    format!("data type {} has no default operator class for access method \"btree\"", bad.base_name()),
+                    format!("data type {} has no default operator class for access method \"btree\"", bad.shown()),
                 ));
             }
             if ix.gist {
@@ -949,15 +949,15 @@ impl Table {
                 let ty = ix.part_type(self, i);
                 if !ops.accepts(ty) {
                     return Err(match ops {
-                        Ops::Scalar => sql_err("42704", format!("data type {} has no default operator class for access method \"gin\"", ty.base_name())),
-                        _ => sql_err("42804", format!("operator class \"{}\" does not accept data type {ty}", ops.name(ty))),
+                        Ops::Scalar => sql_err("42704", format!("data type {} has no default operator class for access method \"gin\"", ty.shown())),
+                        _ => sql_err("42804", format!("operator class \"{}\" does not accept data type {}", ops.name(ty), ty.shown())),
                     });
                 }
             }
             let ty = ix.part_type(self, 0);
             if let Some(spec) = ix.hnsw {
                 if !spec.ops.accepts(ty) {
-                    return Err(sql_err("42804", format!("operator class \"{}\" does not accept data type {ty}", spec.ops.name())));
+                    return Err(sql_err("42804", format!("operator class \"{}\" does not accept data type {}", spec.ops.name(), ty.shown())));
                 }
                 hnsw::check_type(spec.ops, ty)?;
             }

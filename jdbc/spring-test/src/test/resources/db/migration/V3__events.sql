@@ -2,6 +2,8 @@ CREATE SEQUENCE event_seq START WITH 1 INCREMENT BY 50;
 
 CREATE TYPE status AS ENUM ('DRAFT', 'PUBLISHED', 'CANCELLED');
 
+CREATE TYPE venue AS (name VARCHAR(255), capacity INTEGER, opened TIMESTAMP(6));
+
 CREATE TABLE event (
     id          BIGINT PRIMARY KEY,
     kind        SMALLINT CHECK (kind BETWEEN 0 AND 2),
@@ -25,6 +27,7 @@ CREATE TABLE event (
     transcript  TEXT,
     city        VARCHAR(255),
     street      VARCHAR(255),
+    venue       venue,
     keywords    VARCHAR(255)[],
     speakers    VARCHAR(255)[],
     scores      INTEGER[]

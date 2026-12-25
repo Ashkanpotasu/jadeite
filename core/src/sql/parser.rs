@@ -5910,6 +5910,9 @@ impl<'a> Parser<'a> {
                     let (select, h) = self.subquery()?;
                     return Ok((Expr::Quantified { expr: bx(left), op, all, select, pos }, lh.max(h) + 1));
                 }
+                if !compares && ["any", "some", "all"].iter().any(|w| self.is_kw(w)) {
+                    return Err(self.unsupported(&format!("{} ANY or ALL", op.symbol())));
+                }
                 let (right, rh) = self.expr_bp(power)?;
                 let ordered = matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
                 let rh = if ordered { self.check_height(rh + nested_by(&right))? } else { rh };

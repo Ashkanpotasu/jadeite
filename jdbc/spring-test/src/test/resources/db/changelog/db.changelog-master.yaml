@@ -81,6 +81,8 @@ databaseChangeLog:
         - createSequence: { sequenceName: event_seq, startValue: 1, incrementBy: 50 }
         - sql:
             sql: CREATE TYPE status AS ENUM ('DRAFT', 'PUBLISHED', 'CANCELLED')
+        - sql:
+            sql: CREATE TYPE venue AS (name VARCHAR(255), capacity INTEGER, opened TIMESTAMP(6))
         - createTable:
             tableName: event
             remarks: Wydarzenia
@@ -94,6 +96,7 @@ databaseChangeLog:
               - column: { name: length, type: 'DECIMAL(21, 0)' }
               - column: { name: intermission, type: 'INTERVAL SECOND(6)' }
               - column: { name: host, type: 'INET' }
+              - column: { name: venue, type: 'venue' }
               - column: { name: broadcast, type: 'TIME(6) WITH TIME ZONE' }
               - column: { name: rating, type: DOUBLE, remarks: 'Ocena; od 0 do 10', constraints: { nullable: false } }
               - column: { name: weight, type: REAL }

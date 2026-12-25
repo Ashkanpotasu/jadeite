@@ -411,7 +411,7 @@ fn recursive(cx: Context, scope: &Ctes, c: &With) -> Result<(SelectPlan, Vec<Col
     for (i, (base, all)) in columns.iter().zip(&mut unified).enumerate() {
         all.data_type = all.data_type.general();
         if base.data_type != all.data_type {
-            let (a, b) = (base.data_type.base_name(), all.data_type.base_name());
+            let (a, b) = (base.data_type.shown(), all.data_type.shown());
             let msg = format!("recursive query \"{name}\" column {} has type {a} in non-recursive term but type {b} overall", i + 1);
             return Err(sql_err_at("42804", msg, c.name.pos));
         }

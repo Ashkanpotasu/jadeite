@@ -304,11 +304,16 @@ fn corrupt(bytes: &mut [u8], rng: &mut Rng) -> String {
             what += &format!(" @{pos}");
         }
     }
+    seal(bytes, page);
+    what
+}
+
+/// Poprawia sumę kontrolną strony.
+fn seal(bytes: &mut [u8], page: usize) {
     let buf = &mut bytes[page * 4096..(page + 1) * 4096];
     let seed = crc32c::crc32c(&(page as u64).to_le_bytes());
     let crc = crc32c::crc32c_append(seed, &buf[4..]);
     buf[..4].copy_from_slice(&crc.to_le_bytes());
-    what
 }
 
 fn exercise(path: &std::path::Path, rng: &mut Rng) {
@@ -395,4 +400,52 @@ fn corrupted_pages_never_panic() {
     std::panic::set_hook(hook);
     let failures = failures.lock().unwrap();
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// Tabela z 5000 wierszy, w której dziecko `to` korzenia wskazuje na tę samą stronę co dziecko `from` (0 = pierwsze).
+fn with_repeated_leaf(name: &str, rows: u32, pick: impl Fn(usize) -> (usize, usize)) -> PathBuf {
+    let path = temp(name);
+    remove(&path);
+    let db = Db::open(&path).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT)", &[]).unwrap();
+    db.execute("INSERT INTO t SELECT g, g FROM generate_series(1, $1) g", &[Value::Integer(rows as i32)]).unwrap();
+    db.close().unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]) as usize;
+    // korzeń tabeli = strona wewnętrzna z największą liczbą kluczy
+    let root = (1..bytes.len() / 4096).filter(|p| bytes[p * 4096 + 4] == 3).max_by_key(|p| u16_at(&bytes, p * 4096 + 6)).unwrap();
+    let at = root * 4096;
+    let keys = u16_at(&bytes, at + 6);
+    let child = |b: &[u8], i: usize| if i == 0 { at + 24 } else { at + u16_at(b, at + 32 + 2 * (i - 1)) + 2 };
+    let (from, to) = pick(keys);
+    let (from, to) = (child(&bytes, from), child(&bytes, to));
+    bytes.copy_within(from..from + 8, to);
+    seal(&mut bytes, root);
+    std::fs::write(&path, &bytes).unwrap();
+    path
+}
+
+fn assert_corrupted(path: &std::path::Path, statements: &[&str]) {
+    let db = Db::open(path).unwrap();
+    for sql in statements {
+        let e = db.execute(sql, &[]).unwrap_err();
+        assert!(matches!(e, jadeite::Error::Corruption(_)), "{sql}: {e}");
+    }
+    assert!(db.check_integrity().is_err());
+    drop(db);
+    remove(path);
+}
+
+/// Ostatni liść podmieniony na pierwszy: klucze się cofają, a tabela czytana porcjami zaczynałaby od nowa bez końca.
+#[test]
+fn keys_going_backwards_end_a_table_scan() {
+    let path = with_repeated_leaf("backwards", 5000, |keys| (0, keys));
+    assert_corrupted(&path, &["CREATE INDEX t_a ON t (a)", "ALTER TABLE t ADD CHECK (a > 0)"]);
+}
+
+/// Ten sam wiersz przeczytany dwa razy w jednej porcji: to uszkodzenie, a nie powtórzona wartość indeksu.
+#[test]
+fn row_read_twice_while_building_an_index() {
+    let path = with_repeated_leaf("twice", 400, |_| (0, 1));
+    assert_corrupted(&path, &["CREATE INDEX t_a ON t (a)", "CREATE INDEX t_b ON t (a, id DESC)"]);
 }

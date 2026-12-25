@@ -90,7 +90,7 @@ impl Binder<'_> {
         }
         let filter = inner.aggregate_filter(Some(spec))?;
         inner.check_level(sorted.iter().map(|s| &s.0).chain(&filter))?;
-        let shown: Vec<&str> = direct.iter().chain(&sorted).map(|a| a.1.name()).collect();
+        let shown: Vec<_> = direct.iter().chain(&sorted).map(|a| a.1.name()).collect();
         let missing = || no_match(format!("function {name}({}) does not exist", shown.join(", ")));
 
         let (kind, direct, sorted, result, deriv) = match hypothetical(name) {

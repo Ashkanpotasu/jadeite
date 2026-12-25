@@ -180,7 +180,7 @@ pub fn is_function(name: &str) -> bool {
 
 /// Funkcje JSON (nazwa sprawdzona przez [`is_function`]).
 pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
-    let types: Vec<&str> = args.iter().map(|a| a.1.name()).collect();
+    let types: Vec<_> = args.iter().map(|a| a.1.name()).collect();
     let missing = || no_match(format!("function {name}({}) does not exist", types.join(", ")));
     // argument konkretnego typu JSON (literał bez typu przyjmuje ten typ)
     let of_type = |a: Typed, t: DataType| -> Result<Option<Bound>> {
@@ -331,7 +331,7 @@ fn zoned_text(args: &[Typed]) {
 /// Wywołanie funkcji JSON z `VARIADIC` (`json(b)_build_array`, `json(b)_build_object`, `json(b)_extract_path(_text)`).
 pub fn bind_variadic(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
     zoned_text(&args);
-    let types: Vec<&str> = args.iter().map(|a| a.1.name()).collect();
+    let types: Vec<_> = args.iter().map(|a| a.1.name()).collect();
     let missing = || no_match(format!("function {name}({}) does not exist", types.join(", ")));
     let doc_type = if name.starts_with("jsonb") { DataType::Jsonb } else { DataType::Json };
     match (name, args.len()) {

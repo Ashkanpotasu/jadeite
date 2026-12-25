@@ -269,7 +269,7 @@ fn compat_array_elem(arr: Typed, elem: Typed, missing: &impl Fn() -> Error) -> R
 
 /// Wiązanie wywołania funkcji tablicowej.
 pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
-    let types: Vec<&str> = args.iter().map(|a| a.1.name()).collect();
+    let types: Vec<_> = args.iter().map(|a| a.1.name()).collect();
     let missing_msg = format!("function {name}({}) does not exist", types.join(", "));
     let missing = || no_match(missing_msg.clone());
     let n = args.len();

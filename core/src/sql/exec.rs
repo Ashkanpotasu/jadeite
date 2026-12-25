@@ -3649,6 +3649,12 @@ struct PathTarget<'a, 'b> {
     column: &'a Name,
 }
 
+/// Nowa wartość zmiennej PL/pgSQL po `zmienna.pole[1] := e`.
+pub(super) fn assign_part(b: &Binder, old: Bound, ty: DataType, path: &[Subscript], e: &Expr, name: &str) -> Result<Bound> {
+    let column = Name { text: name.into(), pos: 0 };
+    assign_path(&mut PathTarget { b, multi: &mut None, remap: &|_| (), column: &column }, old, ty, path, e, name)
+}
+
 /// Nowa wartość kolumny (albo jej części `old` typu `ty`) po `SET kolumna.pole[1] = e`. Bez ścieżki to samo wyrażenie.
 fn assign_path(at: &mut PathTarget, old: Bound, ty: DataType, path: &[Subscript], e: &Expr, name: &str) -> Result<Bound> {
     let Some(first) = path.first() else {
