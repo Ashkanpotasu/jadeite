@@ -50,6 +50,8 @@ fn value_bytes(v: &Value) -> usize {
         Value::SparseVec(v) => v.values().len() * 8,
         Value::Bit(b) => b.len().div_ceil(8),
         Value::Enum(e) => e.label.len(),
+        Value::Multirange(m) => m.ranges().len() * 128,
+        Value::Range(_) => 128,
         _ => 0,
     };
     std::mem::size_of::<Value>().saturating_add(extra)

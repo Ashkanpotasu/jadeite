@@ -130,6 +130,12 @@ const COLS: &[Col] = &[
         consts: &["'{}'::int[]", "'{1}'::int[]", "'{1,2}'::int[]", "'{2,3}'::int[]", "'{1,NULL}'::int[]", "'{NULL}'::int[]", "'[0:1]={1,2}'::int[]", "NULL::int[]"],
     },
     Col {
+        name: "rg",
+        ty: "INT4RANGE",
+        values: &["NULL", "'empty'", "'(,)'", "'[1,3)'", "'[1,2]'", "'(0,5)'", "'[3,)'", "'(,1]'", "'[2,2]'"],
+        consts: &["'empty'", "'(,)'", "'[1,3)'", "'(0,5)'", "'[3,)'", "int4range(1, 3)", "int4range(NULL, 2)", "NULL::int4range"],
+    },
+    Col {
         name: "sc",
         ty: "TEXT COLLATE ci",
         values: CASED,

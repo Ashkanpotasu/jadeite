@@ -171,9 +171,11 @@ fn functions_take_and_return_them() {
     run(&db, &[
         "CREATE FUNCTION mk(a int, b numeric) RETURNS pt LANGUAGE sql AS 'SELECT a, b'",
         "CREATE FUNCTION total(p pt) RETURNS numeric LANGUAGE sql AS 'SELECT p.x + (p).y'",
-        "CREATE FUNCTION bump(p pt) RETURNS pt LANGUAGE plpgsql AS $$ DECLARE r pt; q pt := '(7,8)'; BEGIN r := p; r.x := r.x + q.x; p.y := 0; r.y := p.y; RETURN r; END $$",
+        "CREATE FUNCTION bump(p pt) RETURNS pt LANGUAGE plpgsql AS $$ DECLARE r pt; q pt := ROW(7, 8); BEGIN r := p; r.x := r.x + q.x; p.y := 0; r.y := p.y; RETURN r; END $$",
         "CREATE FUNCTION many() RETURNS SETOF pt LANGUAGE plpgsql AS $$ DECLARE r pt; BEGIN FOR i IN 1..2 LOOP r.x := i; RETURN NEXT r; END LOOP; RETURN QUERY SELECT 5, 5.5::numeric(6,2); END $$",
     ]);
+    run(&db, &["CREATE FUNCTION bad() RETURNS pt LANGUAGE plpgsql AS $$ DECLARE r pt; BEGIN r := '(1,2)'; RETURN r; END $$"]);
+    assert_eq!(error(&db, "SELECT bad()"), "42804 cannot assign non-composite value to a record variable");
     assert_eq!(rows(&db, "SELECT mk(1, 2), (mk(3, 4)).y, total(ROW(1, 2)), total('(3,4)'), bump(mk(1, 1))"), ["(1,2.00)|4.00|3.00|7.00|(8,0.00)"]);
     assert_eq!(rows(&db, "SELECT * FROM mk(5, 6)"), ["5|6.00"]);
     assert_eq!(rows(&db, "SELECT many()"), ["(1,)", "(2,)", "(5,5.50)"]);

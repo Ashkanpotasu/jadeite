@@ -1272,6 +1272,9 @@ fn put_type(out: &mut Vec<u8>, ty: DataType) {
         DataType::Enum(id) => (29, id),
         DataType::Domain(id) => (30, id),
         DataType::Composite(id) => (31, id),
+        // zakresy (format 28): parametr = rodzaj
+        DataType::Range(k) => (32, k.code()),
+        DataType::Multirange(k) => (33, k.code()),
         // tablica (format 19): kod 27, długość 0, potem typ elementów (nigdy tablica)
         DataType::Array(a) => {
             out.extend([27, 0]);
@@ -1688,6 +1691,8 @@ fn read_type(r: &mut Reader) -> Option<DataType> {
         30 => DataType::Domain(len),
         31 if len == 0 => return None,
         31 => DataType::Composite(len),
+        32 => DataType::Range(super::range::RangeKind::from_code(len)?),
+        33 => DataType::Multirange(super::range::RangeKind::from_code(len)?),
         // uszkodzony łańcuch `27 0 27 0 ...` nie może zejść w głęboką rekurencję
         27 if len == 0 && r.0.first() != Some(&27) => match read_type(r)? {
             DataType::Array(_) => return None,

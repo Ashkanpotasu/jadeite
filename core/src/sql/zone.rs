@@ -286,10 +286,12 @@ pub fn depends(how: Dependence) {
     }
 }
 
-/// `timestamptz`, tablica takich wartości albo typ złożony z takim atrybutem: ich tekst zależy od strefy.
+/// `timestamptz`, tablica albo zakres takich wartości lub typ złożony z takim atrybutem: ich tekst zależy od strefy.
 pub fn holds_moment(t: DataType) -> bool {
     match t {
-        DataType::Domain(_) | DataType::Array(_) | DataType::Composite(_) => t.holds(&|t| matches!(t, DataType::Timestamptz(_))),
+        DataType::Domain(_) | DataType::Array(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_) => {
+            t.holds(&|t| matches!(t, DataType::Timestamptz(_)))
+        }
         t => matches!(t, DataType::Timestamptz(_)),
     }
 }

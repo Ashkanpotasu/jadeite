@@ -1638,6 +1638,7 @@ enum AggExtra {
     Bytes(Vec<u8>),
     Moments(super::stats::Moments),
     Pairs(super::stats::Pairs),
+    Ranges(Vec<super::range::Range>),
     Ordered(Vec<(Vec<Value>, Value, Option<Value>)>),
 }
 
@@ -1820,6 +1821,17 @@ impl Accumulator {
             }
             AggKind::Count => {}
             AggKind::Variance { .. } => self.moments().add(&v1)?,
+            AggKind::RangeAgg(_) => {
+                if !matches!(self.extra.as_deref(), Some(AggExtra::Ranges(_))) {
+                    self.extra = Some(Box::new(AggExtra::Ranges(Vec::new())));
+                }
+                if let Some(AggExtra::Ranges(list)) = self.extra.as_deref_mut() {
+                    list.extend_from_slice(super::range::list(&v1));
+                }
+            }
+            AggKind::RangeIntersect => {
+                self.best = if self.count == 1 { v1.into_owned() } else { super::rangefn::combine(super::rangefn::RangeFn::Intersect, &self.best, &v1)? };
+            }
             AggKind::AnyValue => {
                 if self.count == 1 {
                     self.best = v1.into_owned();
@@ -2020,6 +2032,10 @@ impl Accumulator {
                 };
                 jsonfn::agg_json_object(pairs)
             }
+            AggKind::RangeAgg(kind) => match self.extra.as_deref() {
+                Some(AggExtra::Ranges(list)) => super::range::Multirange::new(kind, list.clone())?.into(),
+                _ => Value::Null,
+            },
             AggKind::StringAggText => {
                 let s = match self.extra.as_deref() {
                     Some(AggExtra::Text(s)) => s.clone(),

@@ -685,6 +685,10 @@ public final class JadeiteConnection implements Connection {
         if (JadeiteArray.parseBuiltinTypeName(typeName) >= 0) {
             return JadeiteArray.create(typeName, elements);
         }
+        String textType = JadeiteArray.textTypeName(typeName);
+        if (textType != null) {
+            return JadeiteArray.createEnum(textType, elements);
+        }
         String normalized = typeName.strip();
         while (normalized.endsWith("[]")) {
             normalized = normalized.substring(0, normalized.length() - 2).strip();

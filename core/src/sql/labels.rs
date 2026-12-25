@@ -17,8 +17,9 @@ use super::exec::Env;
 use super::expr::{Binder, Lookup, ScopeTable, TableRow, Session};
 use super::lexer::{Tok, tokenize};
 use super::parser::{parse_expr, quote_ident};
+use super::record::Record;
 use super::routine::Param;
-use super::types::{DataType, Value, parse_text};
+use super::types::{Value, parse_text};
 use super::{plan, trigger, zone};
 use crate::sync::Arc;
 
@@ -46,21 +47,27 @@ fn edited(text: &str, edits: Vec<(usize, usize, String)>) -> Option<String> {
     Some(out)
 }
 
-/// Literał tablicy (`'{a,b}'`) z nową etykietą; `None`, gdy starej w nim nie ma.
-fn array(def: &EnumDef, old: &str, new: &str, s: &str) -> Option<String> {
-    let Ok(Value::Array(a)) = parse_text(s, DataType::Enum(def.id).array_of()) else { return None };
-    if !a.elements().iter().any(|v| matches!(v, Value::Enum(l) if l.label == old)) {
-        return None;
-    }
-    let renamed = |v: Value| match &v {
-        Value::Enum(l) if l.label == old => {
+/// Wartość z nową etykietą w środku tablic i typów złożonych; `None`, gdy starej w niej nie ma.
+fn relabel(def: &EnumDef, old: &str, new: &str, v: &Value) -> Option<Value> {
+    let mut found = false;
+    let mut item = |v: &Value| match relabel(def, old, new, v) {
+        Some(v) => {
+            found = true;
+            v
+        }
+        None => v.clone(),
+    };
+    let out = match v {
+        Value::Enum(l) if l.type_id == def.id && l.label == old => {
             let mut l = (**l).clone();
             l.label = new.to_string();
-            Ok(Value::Enum(Arc::new(l)))
+            return Some(Value::Enum(Arc::new(l)));
         }
-        _ => Ok(v),
+        Value::Array(a) => Value::from((**a).clone().map(a.element_type(), |v| Ok(item(&v))).ok()?),
+        Value::Record(r) => Value::Record(Box::new(Record::new(r.shape().clone(), r.values().iter().map(item).collect()).ok()?)),
+        _ => return None,
     };
-    Some(Value::from(a.map(DataType::Enum(def.id), renamed).ok()?).to_string())
+    found.then_some(out)
 }
 
 /// Każde `.stary`, które przy wiązaniu okazuje się atrybutem typu `id` (tak samo znacznikiem jak przy etykietach).
@@ -102,23 +109,28 @@ impl Rename<'_> {
             Rename::Verify => return bind(text).map(|()| None),
         };
         let mut edits = Vec::new();
+        // typy literałów tablic i typów złożonych (`'{a,b}'`, `'(1,a)'`); potrzebne tylko, gdy etykieta jest w środku dłuższego napisu
+        let mut read = None;
         for t in tokenize(text)? {
             let Tok::String(s) = &t.tok else { continue };
             if !s.contains(old) {
                 continue;
             }
-            let mut is_label = |marked: &str| {
-                let with = |new: &str| format!("{}{new}{}", &text[..t.pos], &text[t.end..]);
-                // błąd jest tu zwykłym wynikiem: znacznik nie jest żadną wartością
-                enum_type::probe(def.id, || drop(bind(&with(&quote(marked)))))
-            };
-            if s == old && is_label(enum_type::MARK) {
+            let with = |new: &str| format!("{}{new}{}", &text[..t.pos], &text[t.end..]);
+            // błąd jest tu zwykłym wynikiem: znacznik nie jest żadną wartością
+            if s == old && enum_type::probe(def.id, || drop(bind(&with(&quote(enum_type::MARK))))) {
                 edits.push((t.pos, t.end, quote(new)));
-            } else if s.contains('{')
-                && let Some(new) = array(def, old, new, s)
-                && is_label(&format!("{{{}}}", enum_type::MARK))
-            {
-                edits.push((t.pos, t.end, quote(&new)));
+                continue;
+            }
+            let read = read.get_or_insert_with(|| enum_type::literals(|| drop(bind(text))));
+            // ten sam napis może być w innym miejscu zwykłym tekstem, więc i tu decyduje znacznik
+            let new = read.iter().filter(|(literal, _)| literal == s).find_map(|&(_, ty)| {
+                let v = parse_text(s, ty).ok()?;
+                let marked = relabel(def, old, enum_type::MARK, &v)?.to_string();
+                enum_type::probe(def.id, || drop(bind(&with(&quote(&marked))))).then(|| relabel(def, old, new, &v)).flatten()
+            });
+            if let Some(new) = new {
+                edits.push((t.pos, t.end, quote(&new.to_string())));
             }
         }
         Ok(edited(text, edits))

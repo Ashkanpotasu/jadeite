@@ -11,6 +11,7 @@ use std::cell::{Cell, RefCell};
 use super::*;
 use crate::sql::array::{Array, Dimension};
 use crate::sql::domain::{self, DomainMap};
+use crate::sql::range::RangeKind;
 use crate::sql::expr::Typed;
 
 thread_local! {
@@ -149,6 +150,9 @@ impl Open {
                 let elem = match target.element() {
                     Some(t @ (DataType::Enum(_) | DataType::Composite(_))) => t,
                     Some(DataType::Domain(id)) => DataType::Domain(id).storage_type(),
+                    _ if let Some((kind, multi)) = RangeKind::by_name(&type_name) => {
+                        if multi { DataType::Multirange(kind) } else { DataType::Range(kind) }
+                    }
                     _ if type_name == "timestamptz" => DataType::Timestamptz(6),
                     _ => {
                         let emap = enum_type::current();

@@ -17,6 +17,7 @@ use super::expr::Bound;
 use super::named;
 use super::lexer::{Tok, Token, tokenize};
 use super::plan::SelectPlan;
+use super::range::RangeKind;
 use super::interval::IntervalFields;
 use super::types::{DataType, Value};
 use super::zone::SessionZone;
@@ -1141,6 +1142,9 @@ impl<'a> Parser<'a> {
             // `char` bez długości to `char(1)`, `bpchar` bez długości – bez limitu (jak w PostgreSQL)
             "character" | "char" | "nchar" => self.char_type(Some(1))?,
             "bpchar" => self.char_type(None)?,
+            w if let Some((kind, multi)) = RangeKind::by_name(w) => {
+                if multi { DataType::Multirange(kind) } else { DataType::Range(kind) }
+            }
             w if FUTURE_TYPES.contains(&w) => {
                 return Err(sql_err_at("0A000", format!("type \"{w}\" is not supported yet"), pos));
             }
@@ -5399,7 +5403,7 @@ impl<'a> Parser<'a> {
         Some(match self.peek() {
             Tok::Op(o) => match *o {
                 "=" | "<>" | "<" | "<=" | ">" | ">=" => bp::CMP,
-                "||" | "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "?" | "?|" | "?&" | "#-" | "@@" | "@?" | "^@" | "&&" | "<->" | "&" | "|" | "#" | "<<" | ">>" | "<#>" | "<=>" | "<+>" | "<~>" | "<%>" | "~" | "~*" | "!~" | "!~*" => bp::OTHER,
+                "||" | "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "?" | "?|" | "?&" | "#-" | "@@" | "@?" | "^@" | "&&" | "<->" | "&" | "|" | "#" | "<<" | ">>" | "<#>" | "<=>" | "<+>" | "<~>" | "<%>" | "~" | "~*" | "!~" | "!~*" | "&<" | "&>" | "-|-" => bp::OTHER,
                 "+" | "-" => bp::ADD,
                 "*" | "/" | "%" => bp::MUL,
                 "^" => bp::EXP,
@@ -5603,6 +5607,9 @@ impl<'a> Parser<'a> {
                     Tok::Op("<+>") => BinOp::L1Distance,
                     Tok::Op("<~>") => BinOp::Hamming,
                     Tok::Op("<%>") => BinOp::Jaccard,
+                    Tok::Op("&<") => BinOp::Overleft,
+                    Tok::Op("&>") => BinOp::Overright,
+                    Tok::Op("-|-") => BinOp::Adjacent,
                     Tok::Word(w) => return Err(self.unsupported(&w.to_uppercase())),
                     _ => return Err(self.unexpected()),
                 };

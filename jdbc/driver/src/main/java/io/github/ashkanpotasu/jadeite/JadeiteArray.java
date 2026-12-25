@@ -25,6 +25,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -538,6 +539,22 @@ final class JadeiteArray implements Array {
     }
 
     // ---- nazwy i kody typów (zgodne z JadeiteResultSetMetaData i pgjdbc) ----
+
+    /** Typy wbudowane, których wartości idą do silnika jako tekst z nazwą typu, jak {@code ENUM}. */
+    private static final Set<String> TEXT_TYPES = Set.of(
+            "int4range", "int8range", "numrange", "tsrange", "tstzrange", "daterange",
+            "int4multirange", "int8multirange", "nummultirange", "tsmultirange", "tstzmultirange", "datemultirange");
+
+    /** Nazwa takiego typu ({@code int4range[]} i {@code pg_catalog.int4range} też) albo {@code null}. */
+    static String textTypeName(String raw) {
+        String s = raw.strip().toLowerCase(Locale.ROOT);
+        s = s.startsWith("pg_catalog.") ? s.substring("pg_catalog.".length()) : s;
+        while (s.endsWith("[]")) {
+            s = s.substring(0, s.length() - 2).strip();
+        }
+        s = s.startsWith("_") ? s.substring(1) : s;
+        return TEXT_TYPES.contains(s) ? s : null;
+    }
 
     static int parseBuiltinTypeName(String raw) {
         String s = raw.strip().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");

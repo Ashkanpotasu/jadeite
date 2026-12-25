@@ -228,6 +228,11 @@ impl Out {
                 self.u8(27);
                 self.str(&e.label);
             }
+            // zakresy: tekst z nazwą typu w opisie kolumny, jak `ENUM`
+            Value::Range(_) | Value::Multirange(_) => {
+                self.u8(27);
+                self.str(&v.to_string());
+            }
             // typ złożony: tekst i wartości atrybutów (dla `java.sql.Struct`)
             Value::Record(r) if let ty @ DataType::Composite(_) = r.data_type() => {
                 self.u8(28);
@@ -314,7 +319,7 @@ impl Out {
                 self.u8(26);
                 self.data_type_with(a.element(), enums);
             }
-            DataType::Enum(_) => {
+            DataType::Enum(_) | DataType::Range(_) | DataType::Multirange(_) => {
                 self.u8(28);
                 let name = enums.wire_type_name(ty).unwrap_or_else(|| "enum".into());
                 self.str(&name);
@@ -636,8 +641,8 @@ fn elem_kind(t: DataType) -> u8 {
         DataType::Bit(_) => 24,
         DataType::VarBit(_) => 25,
         DataType::Jsonpath => 27,
-        // elementy typu złożonego też idą jako tekst razem z nazwą typu
-        DataType::Enum(_) | DataType::Composite(_) => 28,
+        // elementy typu złożonego i zakresy też idą jako tekst razem z nazwą typu
+        DataType::Enum(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_) => 28,
         DataType::Record => 29,
         _ => 5,
     }

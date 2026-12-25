@@ -200,6 +200,9 @@ pub fn display_type_name(ty: DataType) -> String {
 
 /// Nazwa bazowa typu w protokole JDBC / `information_schema` (`mood` lub `_mood`).
 pub fn wire_type_name_in(map: Option<&EnumMap>, ty: DataType) -> Option<String> {
+    if let t @ (DataType::Range(_) | DataType::Multirange(_)) = ty.element().unwrap_or(ty) {
+        return Some(t.base_name().into());
+    }
     let id = match ty {
         DataType::Enum(id) => id,
         _ => match ty.element() {
@@ -223,6 +226,27 @@ pub(crate) fn probe(id: u32, f: impl FnOnce()) -> bool {
     PROBED.set(Some((id, false)));
     f();
     PROBED.take().is_some_and(|(_, hit)| hit)
+}
+
+thread_local! {
+    /// Teksty czytane jako typ złożony albo tablica w trakcie [`literals`].
+    static READ: RefCell<Option<Vec<(String, DataType)>>> = const { RefCell::new(None) };
+}
+
+/// Teksty, które w trakcie `f` zostały przeczytane jako typ złożony albo tablica, i ich typy.
+pub(crate) fn literals(f: impl FnOnce()) -> Vec<(String, DataType)> {
+    READ.set(Some(Vec::new()));
+    f();
+    READ.take().unwrap_or_default()
+}
+
+#[inline]
+pub(crate) fn note_literal(s: &str, t: DataType) {
+    READ.with_borrow_mut(|read| {
+        if let Some(list) = read {
+            list.push((s.to_string(), t));
+        }
+    });
 }
 
 /// Parsuje tekstową etykietę enuma przy użyciu aktywnej mapy.

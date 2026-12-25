@@ -1508,6 +1508,10 @@ impl Run<'_> {
             if s.expression() == Some(&Expr::Null) {
                 return self.declare(p.var, None);
             }
+            // literał bez typu jest w PostgreSQL tekstem, więc `r := '(1,2)'` nie działa także dla typu złożonego
+            if matches!(s.expression(), Some(Expr::String(_))) {
+                return Err(sql_err("42804", "cannot assign non-composite value to a record variable"));
+            }
             let want = if let SlotType::Row(_, Some(id)) = self.layout.0[p.var] { Some(DataType::Composite(id)) } else { None };
             let (v, _) = self.eval(s, want)?;
             return self.set_record(p.var, v);

@@ -20,10 +20,11 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (24 grudnia 2026): 0.10.0 opublikowane w Maven Central, 0.11.0 otagowane (`v0.11.0`, commit `863269b`), publikacja czekała na CI (sprawdź w Maven Central). Wersje w repozytorium podbite do `0.12.0-SNAPSHOT` (Java)
-i `0.12.0` (crate-y), format 28, protokół 26. Trwa 0.12.0 (plan niżej): 24a i 24b gotowe, następny krok 24c.
+i `0.12.0` (crate-y), format 28, protokół 26. Trwa 0.12.0 (plan niżej): 24a–24c gotowe, następny krok 24d.
 **Praca nocna Claude Code (zgoda właściciela, 25 grudnia 2026, tylko na kroki 24b–24h w tej jednej sesji):** wolno samemu robić commity i `git push` na `main` oraz pobierać i zatwierdzać `.expected` z CI. Bez tagów, wydań, force push i nowych zależności. Inne decyzje: wybrać zgodnie z PostgreSQL i zapisać tutaj, w „Decyzje z nocy”.
 **Decyzje z nocy:**
 - 24b: typy złożone można zagnieżdżać do 24 poziomów i 10 000 atrybutów razem (PostgreSQL nie ma takiego limitu); `ADD`/`DROP ATTRIBUTE` jest odrzucane (2BP01), gdy przestałby działać widok albo zapisane wyrażenie; `INSERT INTO t (kolumna.pole)` → 0A000.
+- 24c: własnych zakresów (`CREATE TYPE ... AS RANGE`) nie ma (0A000), tylko 6 wbudowanych; granice bez `infinity`, bo nasze daty jej nie znają (zamiast niej brak granicy).
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania; 0.9.0, 0.10.0 i 0.11.0 je wykorzystały. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -193,7 +194,7 @@ Decyzje właściciela (25 grudnia 2026): nowe typy w JDBC jak w pgjdbc (tekst Po
 
 1. ✅ **24a** Kolumny generowane `VIRTUAL`, domyślny rodzaj w nowym PostgreSQL (format 28; 24 grudnia 2026).
 2. ✅ **24b** Typy złożone w kolumnach: `CREATE TYPE ... AS (...)`, `ALTER TYPE ... ATTRIBUTE`, `UPDATE ... SET a.b`, funkcje, JSON, `java.sql.Struct` (format 28, protokół 26; 25 grudnia 2026).
-3. **24c** Zakresy (`daterange`, `int4range`, `tstzrange`... i ich odmiany `multirange`).
+3. ✅ **24c** Zakresy (`daterange`, `int4range`, `tstzrange`... i ich odmiany `multirange`; format 28, protokół 26; 25 grudnia 2026).
 4. **24d** `EXCLUDE` (np. zakaz nakładających się rezerwacji) i indeks, który szuka nakładających się zakresów.
 5. **24e** `LISTEN`/`NOTIFY`, też w JDBC i po TCP.
 6. **24f** `inet`/`cidr` i `timetz`.
@@ -320,6 +321,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/parser/plpgsql.rs`, `plpgsql/conditions.rs` | Treść PL/pgSQL → `Code` (wyrażenia czyta zwykły parser); nazwy błędów PostgreSQL ↔ SQLState |
 | `src/sql/trigger.rs` | Wyzwalacze (0.9.0, 21e, 21f, 21h3): `CREATE`/`DROP`/`ALTER ... RENAME TO` na tabelach i widokach, `WHEN`, `RowRunner` (`BEFORE` i `INSTEAD OF`), `fire_statement`, `fire_after_row`, `Transitions` (`REFERENCING`), `Pending` (odłożone), `check`; testy `tests/{triggers,trigger_kinds}.rs` |
 | `src/sql/composite.rs` | Typy złożone (0.12.0, 24b): `CompositeDef`, `Composite` (w `DomainMap` obok domen), `parse`/`convert`/`bind_cast`, zapis w wierszu (`encode`/`decode`), `check_params`, limity zagnieżdżenia; `CREATE`/`ALTER TYPE` w `ddl.rs`, zmiana nazwy atrybutu w tekstach w `labels.rs`; testy `tests/composite_types.rs` (`JADEITE_COMPOSITE_ROUNDS`/`SEED`), Java `StructTest`, zgodność CI w `data/postgres/composite.sql` |
+| `src/sql/range.rs`, `rangefn.rs` | Zakresy (0.12.0, 24c): `RangeKind` (6 rodzajów), `Range`, `Multirange`, działania na listach zakresów (zakres = lista z najwyżej jednym elementem), zapis i klucz; `rangefn` = wiązanie i wykonanie funkcji i operatorów (`Scalar::Range`); testy `tests/ranges.rs` (`JADEITE_RANGE_ROUNDS`/`SEED`), Java `RangeTest`, zgodność CI w `data/postgres/range.sql` |
 | `src/sql/record.rs` | Wiersz jako wartość (0.11.0, 23e): `Shape` (pola), `Record`, budowa i czytanie pól (`row_constructor`, `bind_field`, `expand_row`, `whole_row`); testy `tests/records.rs`, zgodność CI w `data/postgres/records.sql` |
 | `src/sql/sqljson.rs`, `parser/json.rs` | SQL/JSON (0.11.0, 23f): `Bound::SqlJson`, `Target` (zamiana wartości z dokumentu na typ SQL z warunkiem domeny), `RowType` (typ wiersza tabeli), źródła w FROM (`Source::{Records, Table}`); testy `tests/sql_json.rs`, zgodność CI w `data/postgres/sql_json.sql` |
 | `src/sql/exec/copy.rs`, `parser/copy.rs` | `COPY` (0.11.0, 23g1): `Lines` (linie danych), `split` (pola), `Writer` (zapis wiersza jak w `INSERT`), `Output` (wiersze na tekst, CSV, JSON); testy `tests/copy.rs`, zgodność CI w `data/postgres/copy.sql` |
@@ -575,6 +577,8 @@ Także w wersji 27 (23g2, niewydana) opis tabeli w wersji 12 ma za tym `[liczba 
 Wersja 28 (0.12.0, 24a) dodała kolumny `VIRTUAL`: flaga kolumny `128` w opisie tabeli, zawsze razem z `64` (generowana), nigdy w kluczu głównym ani z typem użytkownika (inaczej `Corruption`). W wierszu taka kolumna ma zawsze NULL; pilnuje tego `check_database`. Numer 28 przy CREATE/ALTER, jak przy wersji 9.
 W tej samej wersji (28 nie była wydana, 24b) typy złożone: kod typu `31` + numer typu, opis pod kluczem `[10]` `[1][3 = złożony][id u32 LE][następny numer varint][liczba varint]`, na atrybut `[numer varint][nazwa][typ][0 albo 1 + schemat i nazwa sortowania]`, dalej komentarze jak przy tabeli. Numer atrybutu jest stały i nigdy nie wraca.
 W wierszu `[długość varint]` i na każdy atrybut różny od NULL, rosnąco: `[numer varint][długość varint][wartość jak w kolumnie]`; nieznany numer = usunięty atrybut (pomijany), brak = NULL, więc `ADD`/`DROP`/`RENAME ATTRIBUTE` nie przepisują tabel. W kluczu: klucz wiersza (`Record::push_key`) z `00` → `00 FF`, koniec `00 00`; nie odtwarza wartości, więc kolumna w kluczu głównym jest też w wierszu.
+Także w wersji 28 (24c) zakresy: kod typu `32` (zakres) i `33` (wielozakres), parametr = rodzaj (`1` int4, `2` int8, `3` num, `4` ts, `5` tstz, `6` date). W wierszu `[długość varint][flagi u8: 1 pusty, 2 dolna włącznie, 4 górna włącznie, 8 jest dolna, 16 jest górna][granice jak w kolumnie]`, wielozakres `[długość varint][liczba varint][zakresy]`;
+postać niekanoniczna albo zła kolejność → `Corruption`. Klucz: `0` = pusty, inaczej `1`, dolna (`0` = brak, `1` + wartość + `0` włącznie albo `1`) i górna (`1` + wartość + `0` wyłącznie albo `1`, `2` = brak); wielozakres: klucze zakresów i `0` na końcu. Klucz nie odtwarza wartości, więc kolumna w kluczu głównym jest też w wierszu.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -1079,6 +1083,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Typy złożone (0.12.0, 24b, `composite.rs`)**: wartość to `Value::Record`, którego `Shape` ma `kind` (numer typu i numery atrybutów); „czy to wiersz” pytaj przez `DataType::is_row()`, a „czy typ zawiera X w środku” przez `DataType::holds`, bo typ użytkownika może siedzieć głęboko (domena, tablica, atrybut).
   Nowa zależność od typu, która patrzy tylko na typ kolumny, przegapi atrybuty. `c IS NULL` na typie złożonym znaczy „wszystkie pola NULL” (`RecordOp::IsNull`), więc nie wolno z niego robić klucza NULL w indeksie. Atrybuty w zapisanych tekstach znajduje `composite::probe` (jak etykiety `ENUM`): **nowe miejsce, które szuka pola po nazwie i nie znajduje, musi wołać `composite::missing_field`**.
   Zmiana atrybutów przebudowuje indeksy (`rebuild_type_indexes`) i sprawdza wszystkie zapisane teksty (`labels::verify`). Parametr z typem złożonym sprzed zmiany atrybutów odrzuca `composite::check_params`: nowa droga wykonania instrukcji z parametrami musi go wołać.
+- **Zakresy (0.12.0, 24c)**: `a <@ b` i `a >> b` są wiązane jako `b @> a` i `b << a`. Wartość twórz tylko przez `Range::new`/`Multirange` (postać kanoniczna), bo na niej polega równość i klucz. Do Javy idą jak `ENUM` (tekst z nazwą typu); nowy typ, który ma być tylko tekstem, dopisz tak samo (`wire.rs`, `JadeiteArray.TEXT_TYPES`).
+  Typ z tekstem zależnym od strefy musi widzieć `zone::holds_moment`.
 - **SQL/JSON (0.11.0, 23f, `sqljson.rs`)**: `ON ERROR` zastępuje tylko błędy danych (`is_soft`: kody 22 i 23), twarde zgłaszaj przez zewnętrzny `Result`. **Warunki domen ukryte w `SqlJson` i `RecordOp::Cast` widzi tylko `Bound::any_check`, nie `any`** (ich kolumna 0 to sprawdzana wartość), więc nowe pytanie o całe
   wyrażenie („czy woła funkcję”, „czy jest niezmienne”) musi sprawdzić oba. Funkcje parsera i wiązania są rozdzielone (`inline(never)`) z powodu stosu; nie łącz ich.
 - **`COPY` (0.11.0, 23g1, `exec/copy.rs`)**: `Writer` to kolejna droga zapisu wierszy obok `insert` i `InsertPlan`: **nowe sprawdzenie przy INSERT dopisz też w nim**. `COPY TO` z samego SELECT-u jest odczytem (`Prepared::is_reading_copy`) i działa na snapshocie, a z `RETURNING` albo funkcją piszącą
@@ -1265,6 +1271,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - PL/pgSQL (21d–21i): pole typu `record` w zmiennej rekordowej można czytać tylko w całości (`(r.f).x` nie działa); kursor liczy cały wynik przy `OPEN` i nie wychodzi poza funkcję (bez `refcursor` w argumentach i wyniku); `EXECUTE` bez `SET` (także `SET CONSTRAINTS`), `SAVEPOINT`, `VACUUM`, `BACKUP`. Komunikaty `RAISE NOTICE`/`INFO`/`WARNING` idą do JDBC jako `SQLWarning`, błędy podają numer linii (`Where:`, `PG_EXCEPTION_CONTEXT`), a `IF [NOT] EXISTS (SELECT ...)` pamięta plan (`ReadyPlan::Exists`). Sondy zgodności CI: `routines.sql` i `triggers.sql`.
 - Wiersz jako wartość (23e; typ `record`, nie nazwany typ złożony): nie do kolumny, nie jako parametr; `pg_typeof(t)` daje `record`. Typ wiersza tabeli (`ROW(...)::t`, 23f) tylko w zapytaniach: w zapisanych wyrażeniach `0A000`, w widoku tylko `NULL::t` i z tekstu, a taki widok blokuje `RENAME COLUMN` w tej tabeli; nie działa w `RETURNING` ani w kolumnach `JSON_TABLE`. Widok czytający `(q.r).nazwa` blokuje `RENAME COLUMN` tej kolumny (`0A000`).
 - Typy złożone (24b): `INSERT INTO t (c.pole)` → `0A000`; do 24 poziomów zagnieżdżenia; `ALTER ATTRIBUTE ... TYPE` tylko, gdy żadna kolumna nie używa typu (jak PostgreSQL); generator jOOQ widzi taką kolumnę jako `OTHER`.
+- Zakresy (24c): tylko 6 wbudowanych rodzajów, granice bez `infinity`; `&&` i `@>` czytają całą tabelę (indeks w 24d).
 - Funkcje w liście SELECT (20e): `INSERT ... VALUES` z taką funkcją i `DEFAULT` w tym samym wierszu → `0A000`.
   `LATERAL (SELECT ...)` nie może czytać zapytania zewnętrznego dalej niż tabele po lewej (`0A000`).
 - GIN: tylko jedna część (wielokolumnowy → `0A000`), bez `fastupdate`, parametrów klas operatorów i `gin_pending_list_limit`; `OR` między

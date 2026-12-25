@@ -2435,6 +2435,8 @@ fn btree_class(ty: DataType, n: &Name) -> Result<()> {
         "jsonb_ops" => ty == Jsonb,
         "array_ops" => ty.is_array(),
         "enum_ops" => matches!(ty, Enum(_)),
+        "range_ops" => matches!(ty, Range(_)),
+        "multirange_ops" => matches!(ty, Multirange(_)),
         "tsvector_ops" => ty == TsVector,
         "tsquery_ops" => ty == TsQuery,
         "vector_ops" => matches!(ty, Vector(_)),

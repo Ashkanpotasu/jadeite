@@ -32,6 +32,8 @@ use super::func::{self, Call};
 use super::interval::{self, Interval, IntervalFields};
 use super::jsonfn::{self, JsonCall};
 use super::tsfn::{self, TsCall};
+use super::range::RangeKind;
+use super::rangefn;
 use super::vecfn::{self, VecCall};
 use super::sets::Ctes;
 use super::expand;
@@ -256,6 +258,10 @@ pub enum AggKind {
     ArrayAgg { elem: DataType, array: bool, distinct: bool },
     /// `bit_and`, `bit_or`, `bit_xor`.
     Bits(BinOp),
+    /// `range_agg`: wszystkie zakresy (albo wielozakresy) złożone w jeden wielozakres.
+    RangeAgg(RangeKind),
+    /// `range_intersect_agg`: część wspólna.
+    RangeIntersect,
     /// `any_value`: pierwsza wartość różna od NULL.
     AnyValue,
     /// `corr`, `covar_*`, `regr_*` na parach `(y, x)`.
@@ -287,6 +293,8 @@ pub fn is_aggregate(name: &str) -> bool {
             | "bit_or"
             | "bit_xor"
             | "any_value"
+            | "range_agg"
+            | "range_intersect_agg"
             | "corr"
             | "covar_pop"
             | "covar_samp"
@@ -1541,7 +1549,7 @@ impl<'a> Binder<'a> {
         if variadic {
             let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
             let missing = || no_match(format!("function {name}(VARIADIC {}) does not exist or is not supported", types.join(", ")));
-            if let Some(r) = func::bind_variadic(name, decay_args(bound.clone())).or_else(|| builtin::bind_variadic(name, decay_args(bound.clone()))) {
+            if let Some(r) = func::bind_variadic(name, decay_args(bound.clone())).or_else(|| builtin::bind_variadic(name, decay_args(bound.clone()))).or_else(|| rangefn::bind_variadic(name, decay_args(bound.clone()))) {
                 return r;
             }
             if jsonfn::is_function(name) {
@@ -1560,6 +1568,11 @@ impl<'a> Binder<'a> {
         }
         if vecfn::handles(name, &bound) {
             return vecfn::bind_call(name, decay_args(bound));
+        }
+        if rangefn::handles(name, &bound) {
+            let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
+            let missing = format!("function {name}({}) does not exist or is not supported", types.join(", "));
+            return rangefn::bind_call(name, decay_args(bound)).unwrap_or_else(|| Err(no_match(missing)));
         }
         let types: Vec<&str> = bound.iter().map(|a| a.1.name()).collect();
         let missing = format!("function {name}({}) does not exist or is not supported", types.join(", "));
@@ -1968,7 +1981,7 @@ impl<'a> Binder<'a> {
             }
             // BOOLEAN/JSON/JSONPATH/itd. nie mają min/max (jak w PostgreSQL – wymagany porządek)
             "min" | "max"
-                if !matches!(ty, DataType::Boolean | DataType::Uuid | DataType::Bytea | DataType::Json | DataType::Jsonb)
+                if !matches!(ty, DataType::Boolean | DataType::Uuid | DataType::Bytea | DataType::Json | DataType::Jsonb | DataType::Range(_) | DataType::Multirange(_))
                     && ty.require(true).is_ok() =>
             {
                 if ty.is_collatable() {
@@ -1989,6 +2002,8 @@ impl<'a> Binder<'a> {
                 };
                 (AggKind::Bits(op), if ty.is_int() { ty } else { DataType::Bit(None) }, Derivation::None)
             }
+            "range_agg" if let Some((k, _)) = ty.range_kind() => (AggKind::RangeAgg(k), DataType::Multirange(k), Derivation::None),
+            "range_intersect_agg" if ty.range_kind().is_some() => (AggKind::RangeIntersect, ty.storage_type(), Derivation::None),
             "any_value" => (AggKind::AnyValue, ty.general(), in_deriv),
             _ if let (Some(r), 2) = (Regression::of(name), args.len()) => {
                 (AggKind::Regression(r), if r == Regression::Count { DataType::BigInt } else { DataType::Double }, Derivation::None)
@@ -2689,6 +2704,9 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     let l = (l.0, decay(l.1), l.2);
     let r = (r.0, decay(r.1), r.2);
     let jsonb = Ty::Is(DataType::Jsonb);
+    if rangefn::handles_op(op, l.1, r.1) {
+        return rangefn::bind_op(op, l, r);
+    }
     if vecfn::handles_op(op, l.1, r.1) {
         return vecfn::bind_op(op, l, r);
     }

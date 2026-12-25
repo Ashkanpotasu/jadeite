@@ -22,7 +22,15 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - They can be keys and parts of indexes, and an index on one attribute (`CREATE INDEX ON person (((home).city))`) works too. Domains inside a composite value are checked on every write.
   - JSON: `to_jsonb`, `jsonb_populate_record(NULL::address, ...)`, `jsonb_to_record`.
   - JDBC: `getString` and `getObject` return PostgreSQL's text, as pgjdbc does. In addition, `getObject(i, Struct.class)`, `Connection.createStruct` and `setObject` work with `java.sql.Struct`, and `DatabaseMetaData.getUDTs` and `getAttributes` describe the types.
+- **Range and multirange types**: `int4range`, `int8range`, `numrange`, `tsrange`, `tstzrange`, `daterange` and their multiranges (`datemultirange`...).
+  - All of PostgreSQL's operators (`@>`, `<@`, `&&`, `<<`, `>>`, `&<`, `&>`, `-|-`, `+`, `*`, `-`) and functions (`lower`, `upper`, `isempty`, `lower_inc`, `range_merge`, `unnest`, `range_agg`, `range_intersect_agg`...), with the same text form and errors.
+  - Columns, arrays, domains, keys and ordinary indexes can use them.
+  - JDBC: values are PostgreSQL's text, as in pgjdbc. Bind them with `setObject(i, "[2026-01-01,2026-02-01)", Types.OTHER)` or `createArrayOf("daterange", ...)`.
 - A correlated subquery can read the common column of a `FULL JOIN ... USING` in the outer query.
+
+### Fixed
+
+- `ALTER TYPE ... RENAME VALUE` now also corrects the label inside array and composite literals of any nesting that are stored in defaults, views, `CHECK` constraints and indexes.
 
 ## [0.11.0] – 2026-12-24
 

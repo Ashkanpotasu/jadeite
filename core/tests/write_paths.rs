@@ -43,7 +43,7 @@ fn schema(rng: &mut Rng) -> Vec<String> {
         rng.pick(&["s text", "s text COLLATE ci", "s varchar(3)", "s char(4)", "s text COLLATE \"pl-x-icu\""]).into(),
         rng.pick(&["m mood", "m mood NOT NULL", "m text"]).into(),
         rng.pick(&["q pos", "q int", "q numeric(4,1)", "q pos NOT NULL"]).into(),
-        rng.pick(&["x int[]", "x jsonb", "x text", "x pair", "x pair UNIQUE"]).into(),
+        rng.pick(&["x int[]", "x jsonb", "x text", "x pair", "x pair UNIQUE", "x int4range", "x int4range UNIQUE"]).into(),
     ];
     for (part, n) in [
         ("g int GENERATED ALWAYS AS (a * 2 + 1) STORED", 2),
@@ -94,7 +94,7 @@ fn value(rng: &mut Rng, column: &str) -> &'static str {
         "s" => rng.pick(&["'a'", "'A'", "'b'", "''", "'ż'", "NULL", "'abcd'", "'x '", "E'\\t\\\\N'"]),
         "m" => rng.pick(&["'ok'", "'sad'", "'happy'", "NULL", "'ok'"]),
         "q" => rng.pick(&["1", "5", "0", "NULL", "9999", "2"]),
-        _ => rng.pick(&["'[1,2]'", "'{1,2}'", "NULL", "'{}'", "'(1,ok)'", "'(0,)'", "'(,sad)'"]),
+        _ => rng.pick(&["'[1,2]'", "'{1,2}'", "NULL", "'{}'", "'(1,ok)'", "'(0,)'", "'(,sad)'", "'empty'", "'(,2]'"]),
     }
 }
 

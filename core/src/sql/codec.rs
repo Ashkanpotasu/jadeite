@@ -71,7 +71,7 @@ pub fn key_is_lossless(t: DataType) -> bool {
         && !t.is_vector()
         && !t.is_bits()
         // tablica: klucze elementów bywają stratne, a odczyt z klucza tylko przeskakuje elementy
-        && !matches!(t, DataType::Array(_) | DataType::Composite(_))
+        && !matches!(t, DataType::Array(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_))
 }
 
 /// Dopisuje do klucza jedną wartość (nie NULL).
@@ -132,6 +132,8 @@ pub fn push_key_collated(out: &mut Vec<u8>, v: &Value, coll: &Collation) {
         Value::SparseVec(v) => v.push_key(out),
         Value::Bit(b) => b.push_key(out),
         Value::Array(a) => a.push_key(out),
+        Value::Range(r) => r.push_key(out),
+        Value::Multirange(m) => m.push_key(out),
         // osłonięty jak `bytea`, więc da się go przeskoczyć bez definicji typu (także po zmianie atrybutów)
         Value::Record(r) => {
             let mut key = Vec::new();
@@ -701,7 +703,7 @@ pub(crate) fn put_value(out: &mut Vec<u8>, v: &Value) {
             }
         }
         Value::TsVector(_) | Value::TsQuery(_) | Value::Vector(_) | Value::HalfVec(_) | Value::SparseVec(_) | Value::Bit(_)
-        | Value::Array(_) => {
+        | Value::Array(_) | Value::Range(_) | Value::Multirange(_) => {
             let mut b = Vec::new();
             match v {
                 Value::TsVector(x) => x.encode(&mut b),
@@ -711,6 +713,8 @@ pub(crate) fn put_value(out: &mut Vec<u8>, v: &Value) {
                 Value::SparseVec(x) => x.encode(&mut b),
                 Value::Bit(x) => x.encode(&mut b),
                 Value::Array(x) => super::array::encode(x, &mut b),
+                Value::Range(x) => x.encode(&mut b),
+                Value::Multirange(x) => x.encode(&mut b),
                 _ => unreachable!("value with a length prefix"),
             }
             put_varint(out, b.len() as u64);
@@ -882,6 +886,12 @@ impl<'a> Reader<'a> {
                 Ok(Value::Null)
             }
             DataType::Composite(_) => self.key_value(DataType::Bytea).map(|_| Value::Null),
+            // pełna wartość jest w wierszu
+            DataType::Range(k) | DataType::Multirange(k) => {
+                let mut end = |r: &mut Reader| r.key_value(k.element()).map(drop);
+                while super::range::skip_key(self, &mut end).ok_or_else(corrupt)? && matches!(t, DataType::Multirange(_)) {}
+                Ok(Value::Null)
+            }
             DataType::Json | DataType::Jsonpath | DataType::Record => Err(corrupt()),
             t if !t.is_string() && t != DataType::Bytea => {
                 from_integer((u64::from_be_bytes(self.array()?) ^ SIGN) as i64, t)
@@ -985,7 +995,7 @@ impl<'a> Reader<'a> {
     /// Przeskakuje wartość typu `t` w postaci wiersza. Typy z długością na początku nie są przy tym kopiowane.
     fn skip(&mut self, t: DataType) -> Result<()> {
         let t = t.storage_type();
-        if t.is_string() || matches!(t, DataType::Bytea | DataType::Json | DataType::Jsonb | DataType::Array(_) | DataType::Composite(_)) {
+        if t.is_string() || matches!(t, DataType::Bytea | DataType::Json | DataType::Jsonb | DataType::Array(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_)) {
             let n = self.len()?;
             return self.bytes(n).map(drop);
         }
@@ -1060,6 +1070,18 @@ impl<'a> Reader<'a> {
                 let mut inner = Reader(self.bytes(n)?);
                 match super::array::decode_with(&mut inner, a.element(), enum_def) {
                     Some(v) if inner.0.is_empty() => Ok(Value::Array(Box::new(v))),
+                    _ => Err(corrupt()),
+                }
+            }
+            DataType::Range(k) | DataType::Multirange(k) => {
+                let n = self.len()?;
+                let mut inner = Reader(self.bytes(n)?);
+                let v = match t {
+                    DataType::Range(_) => super::range::Range::decode(&mut inner, k).map(Value::from),
+                    _ => super::range::Multirange::decode(&mut inner, k).map(Value::from),
+                };
+                match v {
+                    Some(v) if inner.0.is_empty() => Ok(v),
                     _ => Err(corrupt()),
                 }
             }

@@ -13,6 +13,7 @@ use super::zone;
 use super::interval::{self, Interval, IntervalFields};
 use super::json::{self, Json, Jsonb};
 use super::bits::{self, BitString};
+use super::range::{self, Multirange, Range, RangeKind};
 use super::tsearch::{TsQuery, TsVector};
 use super::vector::{self as vecs, HalfVec, SparseVec, Vector};
 use super::numeric::Numeric;
@@ -82,6 +83,10 @@ pub enum DataType {
     Record,
     /// Typ złożony użytkownika (`CREATE TYPE ... AS (...)`), identyfikowany numerem z katalogu. Wartością jest [`Value::Record`].
     Composite(u32),
+    /// Zakres (`int4range`, `daterange`...).
+    Range(RangeKind),
+    /// Lista rozłącznych zakresów (`int4multirange`, `datemultirange`...).
+    Multirange(RangeKind),
     /// Tablica (`integer[]`, `varchar(10)[]`): typ elementów z parametrami. Liczba wymiarów nie należy do typu
     /// (jak w PostgreSQL `int[]` = `int[][]`). Tworzy go [`DataType::array_of`].
     Array(ArrayType),
@@ -123,6 +128,8 @@ enum ScalarType {
     Domain(u32),
     Record,
     Composite(u32),
+    Range(RangeKind),
+    Multirange(RangeKind),
 }
 
 /// Typ tablicy: typ elementów z parametrami (np. `varchar(10)`).
@@ -165,6 +172,8 @@ impl ArrayType {
             ScalarType::Domain(id) => DataType::Domain(id),
             ScalarType::Record => DataType::Record,
             ScalarType::Composite(id) => DataType::Composite(id),
+            ScalarType::Range(k) => DataType::Range(k),
+            ScalarType::Multirange(k) => DataType::Multirange(k),
         }
     }
 
@@ -202,6 +211,8 @@ impl ArrayType {
             ScalarType::Domain(_) => "domain[]",
             ScalarType::Record => "record[]",
             ScalarType::Composite(_) => "composite[]",
+            ScalarType::Range(k) => k.array_name(false),
+            ScalarType::Multirange(k) => k.array_name(true),
         }
     }
 
@@ -239,6 +250,8 @@ impl ArrayType {
             ScalarType::Domain(_) => "_domain",
             ScalarType::Record => "_record",
             ScalarType::Composite(_) => "_composite",
+            ScalarType::Range(k) => k.array_udt(false),
+            ScalarType::Multirange(k) => k.array_udt(true),
         }
     }
 }
@@ -307,6 +320,8 @@ impl DataType {
             DataType::Domain(id) => ScalarType::Domain(id),
             DataType::Record => ScalarType::Record,
             DataType::Composite(id) => ScalarType::Composite(id),
+            DataType::Range(k) => ScalarType::Range(k),
+            DataType::Multirange(k) => ScalarType::Multirange(k),
         };
         DataType::Array(ArrayType(s))
     }
@@ -335,6 +350,7 @@ impl DataType {
         match self {
             DataType::Domain(id) => domain::get(id).is_some_and(|d| d.base_type.holds(f)),
             DataType::Array(a) => a.element().holds(f),
+            DataType::Range(k) | DataType::Multirange(k) => f(k.element()),
             DataType::Composite(id) => composite::get(id).is_some_and(|c| c.def.attributes.iter().any(|a| a.ty.holds(f))),
             _ => false,
         }
@@ -433,6 +449,8 @@ impl DataType {
             DataType::Domain(_) => "domain",
             DataType::Record => "record",
             DataType::Composite(_) => "composite",
+            DataType::Range(k) => k.name(),
+            DataType::Multirange(k) => k.multi_name(),
             DataType::Array(a) => a.base_name(),
         }
     }
@@ -480,6 +498,8 @@ impl DataType {
             DataType::Domain(_) => "domain",
             DataType::Record => "record",
             DataType::Composite(_) => "composite",
+            DataType::Range(k) => k.name(),
+            DataType::Multirange(k) => k.multi_name(),
             // `'{1}'::int[]` ma w PostgreSQL kolumnę `int4` (nazwa z typu w rzutowaniu)
             DataType::Array(a) => a.element().internal_name(),
         }
@@ -520,6 +540,15 @@ impl DataType {
             DataType::VarBit(_) => DataType::VarBit(None),
             DataType::Array(a) => a.element().general().array_of(),
             t => t,
+        }
+    }
+
+    /// Rodzaj zakresu i czy to wielozakres (także domena nad nimi).
+    pub(crate) fn range_kind(self) -> Option<(RangeKind, bool)> {
+        match self.unwrap_domain() {
+            DataType::Range(k) => Some((k, false)),
+            DataType::Multirange(k) => Some((k, true)),
+            _ => None,
         }
     }
 
@@ -633,6 +662,10 @@ pub enum Value {
     Enum(Arc<EnumLabel>),
     /// Wiersz (`ROW(1, 'a')`). W `Box` jak tablica.
     Record(Box<Record>),
+    /// Zakres (`int4range`, `daterange`...).
+    Range(Arc<Range>),
+    /// Lista rozłącznych zakresów (`int4multirange`...).
+    Multirange(Arc<Multirange>),
     /// Tablica (`integer[]` itd.). W `Box`, żeby nie powiększać `Value`.
     Array(Box<Array>),
 }
@@ -714,6 +747,8 @@ impl fmt::Display for Value {
             Value::Enum(e) => f.write_str(&e.label),
             Value::Array(a) => write!(f, "{a}"),
             Value::Record(r) => write!(f, "{r}"),
+            Value::Range(r) => write!(f, "{r}"),
+            Value::Multirange(m) => write!(f, "{m}"),
         }
     }
 }
@@ -800,6 +835,8 @@ impl Value {
             Value::Timestamp(t) | Value::Timestamptz(t) => datetime::check_timestamp(t).map(drop),
             // czy definicja typu jest nadal taka sama, sprawdza `composite::check_params` już przy wykonaniu
             Value::Record(ref r) if matches!(r.data_type(), DataType::Composite(_)) => r.values().iter().try_for_each(Value::validate),
+            Value::Range(ref r) => r.validate(),
+            Value::Multirange(ref m) => m.validate(),
             Value::Record(_) => Err(sql_err("0A000", "a row value cannot be used as a parameter")),
             Value::Array(ref a) => {
                 let elem = a.element_type();
@@ -864,6 +901,8 @@ impl Value {
             Value::Enum(e) => DataType::Enum(e.type_id),
             Value::Array(a) => a.element_type().array_of(),
             Value::Record(r) => r.data_type(),
+            Value::Range(r) => DataType::Range(r.kind()),
+            Value::Multirange(m) => DataType::Multirange(m.kind()),
         })
     }
 }
@@ -917,6 +956,7 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
         (Value::Enum(a), Value::Enum(b)) => a.sort_order.total_cmp(&b.sort_order),
         (Value::Array(a), Value::Array(b)) => array::compare_arrays(a, b),
         (Value::Record(a), Value::Record(b)) => a.compare(b),
+        (Value::Range(_) | Value::Multirange(_), Value::Range(_) | Value::Multirange(_)) => range::compare_lists(range::list(a), range::list(b)),
         (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_), _) => {
             let (a, b) = zone::aligned(a, b);
             a.cmp(&b)
@@ -1040,9 +1080,17 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         DataType::Bit(_) | DataType::VarBit(_) => fit_bits(BitString::parse(s)?, t, false).map(Value::Bit),
         DataType::Enum(id) => enum_type::parse_enum(id, s),
         DataType::Domain(id) => Err(sql_err("42704", format!("type with id {id} does not exist"))),
-        DataType::Composite(id) => composite::parse(id, s),
+        DataType::Composite(id) => {
+            enum_type::note_literal(s, t);
+            composite::parse(id, s)
+        }
+        DataType::Range(k) => Range::parse(s, k).map(Value::from),
+        DataType::Multirange(k) => Multirange::parse(s, k).map(Value::from),
         DataType::Record => Err(sql_err("0A000", "input of anonymous composite types is not implemented")),
-        DataType::Array(a) => array::parse(s, a.element()).map(Value::from),
+        DataType::Array(a) => {
+            enum_type::note_literal(s, t);
+            array::parse(s, a.element()).map(Value::from)
+        }
     }
 }
 
@@ -1298,6 +1346,7 @@ pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
         || vectors
         || bit_family
         || bit_int
+        || (explicit && matches!((from, to), (DataType::Range(a), DataType::Multirange(b)) if a == b))
         || (explicit && (from.is_string() || int4_bool))
 }
 
@@ -1323,6 +1372,7 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
         }
         (Value::Text(s), t) => parse_text(&s, t),
         (Value::Char(s), t) => parse_text(s.trim_end_matches(' '), t),
+        (Value::Range(r), DataType::Multirange(k)) => Multirange::new(k, vec![(*r).clone()]).map(Value::from),
         (Value::Record(r), DataType::Composite(id)) => composite::convert(*r, id, explicit),
         (Value::Array(a), DataType::Array(t)) => {
             let to = t.element();

@@ -362,6 +362,11 @@ fn unnest(bound: Vec<Typed>) -> Result<(Vec<Bound>, Vec<DataType>, Vec<Derivatio
                 types.push(elem);
                 derivs.push(d);
             }
+            Ty::Is(t) if bound.len() == 1 && let Some((kind, true)) = t.range_kind() => {
+                out.push(super::rangefn::to_array(e, kind));
+                types.push(DataType::Range(kind));
+                derivs.push(Derivation::None);
+            }
             Ty::Unknown if bound.len() == 1 => return Err(sql_err("42725", "function unnest(unknown) is not unique")),
             _ => return Err(missing("unnest", &bound)),
         }

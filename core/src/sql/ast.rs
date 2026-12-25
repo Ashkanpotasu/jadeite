@@ -303,6 +303,10 @@ pub enum BinOp {
     L1Distance,
     Hamming,
     Jaccard,
+    /// Zakresy: `&<` (nie wystaje w prawo), `&>` (nie wystaje w lewo), `-|-` (stykają się).
+    Overleft,
+    Overright,
+    Adjacent,
 }
 
 impl BinOp {
@@ -349,6 +353,9 @@ impl BinOp {
             BinOp::L1Distance => "<+>",
             BinOp::Hamming => "<~>",
             BinOp::Jaccard => "<%>",
+            BinOp::Overleft => "&<",
+            BinOp::Overright => "&>",
+            BinOp::Adjacent => "-|-",
         }
     }
 }

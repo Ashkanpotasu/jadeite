@@ -8,7 +8,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Not yet supported:**
     - Tables: partitioning and `EXCLUDE` constraints. `CREATE TABLE ... AS` (0.10.0) does not take a query with a data change in `WITH`.
     - Your own types and operators: range `CREATE TYPE`, `CREATE AGGREGATE`, `CREATE OPERATOR` (`CREATE TYPE ... AS ENUM` and `CREATE DOMAIN` are supported since 0.10.0; arrays of domains over arrays return `0A000`, and `NOT VALID` is not supported for domain `NOT NULL` constraints).
-    - Types: `money`, `xml`, `inet`, ranges.
+    - Types: `money`, `xml`, `inet`.
     - Queries: `TABLESAMPLE`, and subqueries in `RETURNING`. (`ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP`, `FETCH ... WITH TIES`,
       `EXCLUDE` in window frames and windows based on another window work since 0.11.0.)
     - Statements: `LOCK TABLE`, `PREPARE`, `DECLARE CURSOR`, `LISTEN` / `NOTIFY`, `ANALYZE` (the planner does not need it).
@@ -62,6 +62,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Generated columns** (0.10.0): replacing a function with `CREATE OR REPLACE FUNCTION` does not recompute stored values (as in PostgreSQL); use `ALTER COLUMN ... SET EXPRESSION` to recompute them. Changing the type of a generated column
   computes its values again from the expression, while PostgreSQL casts the stored ones.
 - **Composite types** (0.12.0): `INSERT INTO t (home.city)` is not supported (use `ROW(...)`); `ALTER ATTRIBUTE ... TYPE` works only while no table column uses the type, as in PostgreSQL. `ADD` and `DROP ATTRIBUTE` are refused (`2BP01`) when a view or a stored expression would stop working, for example a `DEFAULT ROW(...)` with a fixed number of values. Types can be nested up to 24 levels, with up to 10,000 attributes in total.
+- **Ranges** (0.12.0): only the six built-in range types; `CREATE TYPE ... AS RANGE` returns `0A000`. Date and timestamp bounds cannot be `infinity`; leave the bound out instead (`[2026-01-01,)`). There is no GiST index: `&&` and `@>` read the whole table unless another condition uses an index.
 - **`VIRTUAL` generated columns** (0.12.0) have PostgreSQL's restrictions: no user-defined types or functions, and no index, primary key, `UNIQUE` or foreign key on the column (`0A000`). Create an index on the expression instead: a condition on the column uses it.
   `SELECT b ... GROUP BY a`, where `b` is computed from `a`, is accepted, while PostgreSQL wants `b` in `GROUP BY`.
 - **Comments** (0.10.0): there is no `obj_description` or `col_description`, so read comments through JDBC `DatabaseMetaData` (`REMARKS`). It covers tables, views, columns, functions, procedures and types; comments on indexes, constraints,

@@ -71,6 +71,9 @@ const SETUP: &[&str] = &[
     "CREATE DOMAIN s2.dp AS pair CHECK ((VALUE).p <> 13)",
     "CREATE FUNCTION mk(x int) RETURNS pair LANGUAGE sql IMMUTABLE AS 'SELECT x, NULL::mood, NULL::text'",
     "CREATE FUNCTION rows_of() RETURNS SETOF t LANGUAGE sql AS 'SELECT * FROM t'",
+    "CREATE TABLE s1.span (id int PRIMARY KEY, a int4range DEFAULT '[1,3]' UNIQUE, b daterange[], m int GENERATED ALWAYS AS (upper(a) - lower(a)) STORED, CHECK (a <@ '(,900)'::int4range))",
+    "INSERT INTO s1.span (id, b) VALUES (1, ARRAY[daterange('2026-01-01', NULL)])",
+    "CREATE VIEW s2.sv AS SELECT id, a * '[1,9)' AS a, lower(a) AS b, unnest(b) AS c FROM s1.span",
     "CREATE TRIGGER tg BEFORE UPDATE OF a ON t FOR EACH ROW WHEN (OLD.a <> NEW.a) EXECUTE FUNCTION tr()",
 ];
 
@@ -285,7 +288,8 @@ fn fill(rng: &mut Rng, template: &str, n: &Names) -> String {
             "n" => rng.pick(&["t", "u", "v", "w", "x", "f", "g", "sq", "mood", "pos", "\"user\"", "ti", "\"A b\"", "tg", "u_b_key", "t_a_check"]).to_string(),
             "s" => rng.pick(SCHEMAS).to_string(),
             "l" => rng.pick(&["sad", "ok", "happy", "new", "it''s"]).to_string(),
-            "y" => match rng.next(8) {
+            "y" => match rng.next(9) {
+                8 => rng.pick(&["int4range", "tstzrange", "datemultirange"]).to_string(),
                 7 => of(rng, &n.composites),
                 0 => of(rng, &n.enums),
                 1 | 2 => of(rng, &n.domains),

@@ -27,6 +27,8 @@ pub struct Call {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Scalar {
+    /// Zakresy ([`super::rangefn`]).
+    Range(super::rangefn::RangeFn),
     Substring,
     /// `position(napis, szukany)` = `strpos`; składnia `position(a IN b)` daje `position(b, a)`.
     Position,
@@ -979,6 +981,7 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         }
         Scalar::Random => return Ok(Value::Double(random()?)),
         Scalar::Table(f) => return super::builtin::eval(f, &v),
+        Scalar::Range(f) => return super::rangefn::eval(f, v),
         // `format(wzorzec, VARIADIC tablica)`: elementy tablicy to kolejne argumenty
         Scalar::FormatVariadic => {
             let args = if let Value::Array(a) = &v[1] { a.elements() } else { &[] };
@@ -1261,6 +1264,7 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         | Scalar::Format
         | Scalar::Random
         | Scalar::Table(_)
+        | Scalar::Range(_)
         | Scalar::FormatVariadic => unreachable!("handled above"),
     })
 }

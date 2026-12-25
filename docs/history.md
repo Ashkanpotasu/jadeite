@@ -1639,3 +1639,20 @@ Zmiana nazwy poprawia zapisane teksty (widoki, `CHECK`, indeksy) metodą z etyki
 - Parametr z typem złożonym (z JDBC albo z wcześniejszego wyniku) był odrzucany; teraz działa, a wartość sprzed zmiany atrybutów daje błąd zamiast złych danych.
 
 **Testy:** `tests/composite_types.rs` (w tym losowe porównanie z tabelą o osobnych kolumnach i plik `format28_composites.jdt`), typy złożone w `schema_changes.rs`, `write_paths.rs` i `corruption.rs`, Java `StructTest` (lokalnie i po TCP), sonda `composite.sql`.
+
+## 24c: zakresy i wielozakresy (25 grudnia 2026, praca nocna)
+
+`int4range`, `int8range`, `numrange`, `tsrange`, `tstzrange`, `daterange` i ich odmiany `...multirange`: przedziały jako jedna wartość, np. `daterange('2026-12-24', '2026-12-27')`. Zachowanie jak w PostgreSQL, format 28 (niewydany), protokół 26 bez zmian.
+
+**Pomysł:** zakres jest traktowany jak lista z najwyżej jednym elementem, a wielozakres jak lista uporządkowanych, rozłącznych zakresów. Dzięki temu oba mają te same funkcje porównujące (`@>`, `&&`, `<<`...), a `a <@ b` to po prostu `b @> a`.
+Zakresy liczb całkowitych i dat są zawsze zapisywane jako `[a,b)`, więc równe zakresy mają równe bajty i mogą być kluczem.
+
+**JDBC:** tekst jak pgjdbc, tą samą drogą co `ENUM` (tekst z nazwą typu), więc protokół się nie zmienił.
+
+**Znalezione w testach:**
+- Tekst `tstzrange` zależy od strefy sesji, więc indeks na `(okres::text)` musi być odrzucany (42P17).
+- `RENAME VALUE` etykiety `ENUM` nie poprawiał jej w środku literału typu złożonego (`DEFAULT '(1,ok,x)'`), i tabeli nie dało się potem użyć (błąd z 24b, `schema_changes`, ziarno 144). Teraz typ każdego napisu mówi samo wiązanie (`enum_type::literals`), a znacznik sprawdza miejsce.
+- `r := '(1,2)'` do zmiennej typu złożonego w PL/pgSQL jest w PostgreSQL błędem 42804 (sonda `composite.sql`); u nas działało.
+
+**Testy:** `tests/ranges.rs`: każdy operator na losowych zakresach daje to samo co działanie na zbiorach punktów, kolejność w indeksie zgadza się z sortowaniem, plik `format28_ranges.jdt`; zakresy w `write_paths.rs`, `schema_changes.rs`, `differential.rs`, `corruption.rs`
+i `extreme_arguments.rs`; Java `RangeTest` (lokalnie i po TCP); sonda `range.sql` (ok. 290 wyrażeń).

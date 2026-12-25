@@ -30,18 +30,21 @@ const VALUES: &[&str] = &[
     "'{\"a\":1}'::json", "'$.a'::jsonpath", "'$[*] ? (@ > 1)'::jsonpath", "B''", "B'10110'", "B'1'::bit(1)", "'[1,2,3]'::vector", "'[0,0,0]'::vector",
     "'[3e38,3e38,3e38]'::vector", "'[1,2,3]'::halfvec", "'{1:1}/3'::sparsevec", "'{}/3'::sparsevec", "'a:1A b:2'::tsvector", "''::tsvector",
     "'a & !b'::tsquery", "''::tsquery", "'a <16384> b'::tsquery", "gen_random_uuid()", "'ab  '::char(4)", "(1, 'a')", "ROW()", "'english'::regconfig",
+    "'empty'::int4range", "'(,)'::int4range", "'[-2147483648,2147483647)'::int4range", "int8range(9223372036854775806, NULL)", "'[1e100,1e200]'::numrange",
+    "'[2024-01-01,5000000-01-01)'::daterange", "'(,2024-02-29 12:00]'::tsrange", "'[2024-01-01,)'::tstzrange", "'{}'::int4multirange", "'{(,1),[3,5),[9,)}'::int4multirange",
     "99999999999999999999999999999999999999.99",
 ];
 
 const OPERATORS: &[&str] = &[
     "+", "-", "*", "/", "%", "^", "||", "&&", "@>", "<@", "->", "->>", "#>", "#>>", "#-", "@@", "@?", "?", "?|", "<->", "<#>", "<=>", "<+>", "<~>", "<%>",
-    "<<", ">>", "&", "|", "#", "~", "~*", "=", "<", "IS DISTINCT FROM", "LIKE", "SIMILAR TO", "AT TIME ZONE",
+    "<<", ">>", "&", "|", "#", "~", "~*", "=", "<", "IS DISTINCT FROM", "LIKE", "SIMILAR TO", "AT TIME ZONE", "&<", "&>", "-|-",
 ];
 
 const TYPES: &[&str] = &[
     "smallint", "int", "bigint", "numeric", "numeric(5,2)", "real", "float8", "text", "varchar(3)", "char(3)", "bytea", "boolean", "uuid", "date", "time(2)",
     "timestamp(0)", "timestamptz(1)", "interval", "interval(0)", "interval year", "int[]", "text[]", "json", "jsonb", "jsonpath", "bit(3)", "varbit(70)",
     "bit(64)", "vector(3)", "halfvec", "sparsevec", "tsvector", "tsquery",
+    "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange", "int4multirange", "datemultirange", "int4range[]",
 ];
 
 struct Rng(u64);

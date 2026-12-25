@@ -3,12 +3,12 @@
 
 
 CREATE SCHEMA g0
-SET search_path = g0, public
+-- search_path: g0, public
 
 CREATE TYPE addr AS (street text, no int)
 CREATE TABLE p (id int primary key, a addr, h addr[])
 INSERT INTO p VALUES (1, ROW('Main', 5), ARRAY[ROW('x',1)::addr]), (2, '(Side,)', '{}'), (3, NULL, NULL), (4, ROW(NULL,NULL), NULL)
-SELECT * FROM p
+SELECT * FROM p ORDER BY id
 SELECT id, (a).street, (a).no, (p.a).* FROM p
 SELECT id, a IS NULL, a IS NOT NULL FROM p
 UPDATE p SET a.no = 7 WHERE id = 1
@@ -20,23 +20,23 @@ SELECT id FROM p WHERE a = ROW('Main', 7)::addr
 SELECT id FROM p WHERE a = ('Main', 7)
 CREATE VIEW v AS SELECT id, (a).street AS s FROM p
 ALTER TYPE addr RENAME ATTRIBUTE street TO road
-SELECT * FROM v
+SELECT * FROM v ORDER BY id
 ALTER TYPE addr ADD ATTRIBUTE zip varchar(5)
-SELECT * FROM p
+SELECT * FROM p ORDER BY id
 SELECT id FROM p WHERE a = ROW('Main', 7, NULL)::addr
 ALTER TYPE addr DROP ATTRIBUTE road
 ALTER TYPE addr DROP ATTRIBUTE no
-SELECT * FROM p
+SELECT * FROM p ORDER BY id
 ALTER TYPE addr ALTER ATTRIBUTE zip TYPE int
 ALTER TYPE addr ADD ATTRIBUTE me addr
 DROP TYPE addr
 DROP TYPE addr CASCADE
-SELECT * FROM p
+SELECT * FROM p ORDER BY id
 CREATE TYPE e AS ()
 SELECT ROW()::e
 
 CREATE SCHEMA g1
-SET search_path = g1, public
+-- search_path: g1, public
 
 CREATE TYPE pt AS (x int, y numeric(6,2))
 CREATE TYPE seg AS (a pt, b pt, tags text[])
@@ -46,7 +46,7 @@ SELECT s FROM t
 SELECT (s).a.x, ((s).b).y, (s).tags[2], ps[1].x, (ps[1]).x FROM t
 SELECT ((s).a).x, (s).b FROM t
 UPDATE t SET s.a.x = 100, s.tags[1] = 'z', ps[2].y = 1.239
-SELECT * FROM t
+SELECT * FROM t ORDER BY id
 SELECT row_to_json(t), to_jsonb(s) FROM t
 SELECT jsonb_populate_record(NULL::seg, '{"a":{"x":5},"tags":["q"]}')
 SELECT jsonb_populate_record(s, '{"a":{"x":5}}') FROM t
@@ -59,16 +59,18 @@ CREATE FUNCTION len(p pt) RETURNS numeric LANGUAGE sql AS 'SELECT p.x + (p).y'
 SELECT len(ROW(1,2)), len('(3,4)'), len(mk(1,1)), len((s).a) FROM t
 CREATE FUNCTION pp(p pt) RETURNS pt LANGUAGE plpgsql AS 'DECLARE r pt; q pt := ''(7,8)''; BEGIN r := p; r.x := r.x + q.x; p.y := 0; IF p.y = 0 THEN r.y := 1; END IF; RETURN r; END'
 SELECT pp(ROW(1,2)), pp(NULL)
+CREATE OR REPLACE FUNCTION pp(p pt) RETURNS pt LANGUAGE plpgsql AS 'DECLARE r pt; q pt := ROW(7,8); BEGIN r := p; r.x := r.x + q.x; p.y := 0; IF p.y = 0 THEN r.y := 1; END IF; RETURN r; END'
+SELECT pp(ROW(1,2)), pp(NULL)
 CREATE FUNCTION many() RETURNS SETOF pt LANGUAGE plpgsql AS 'DECLARE r pt; BEGIN FOR i IN 1..2 LOOP r.x := i; RETURN NEXT r; END LOOP; RETURN QUERY SELECT 5, 5.5::numeric(6,2); END'
 SELECT many()
 SELECT * FROM many()
 CREATE FUNCTION ins() RETURNS void LANGUAGE plpgsql AS 'DECLARE r pt; BEGIN r := ROW(1,1); INSERT INTO t(id, ps) VALUES (2, ARRAY[r]); SELECT 4, 5 INTO r; UPDATE t SET s.a = r WHERE id = 2; END'
 SELECT ins()
-SELECT * FROM t
+SELECT * FROM t ORDER BY id
 ALTER TYPE pt RENAME TO pnt
 SELECT mk(1,2), len(ROW(1,2)), pp(ROW(1,2))
 ALTER TYPE pnt ADD ATTRIBUTE z int
-SELECT * FROM t
+SELECT * FROM t ORDER BY id
 SELECT pp(ROW(1,2,3))
 DROP TYPE pnt
 CREATE DOMAIN pos AS int CHECK (VALUE > 0)
@@ -100,7 +102,7 @@ INSERT INTO k VALUES (ROW(1,'a'),3)
 SELECT * FROM k WHERE a > ROW(1,'a')::dd ORDER BY a DESC
 
 CREATE SCHEMA g2
-SET search_path = g2, public
+-- search_path: g2, public
 
 CREATE TYPE pt AS (x int, y text)
 CREATE TABLE t (id int primary key, p pt)
@@ -114,12 +116,12 @@ CREATE INDEX i ON t (p)
 CREATE INDEX i2 ON t (((p).y))
 CREATE UNIQUE INDEX i3 ON t (((p).x)) WHERE p IS NOT NULL
 EXPLAIN SELECT id FROM t WHERE p IS NULL
-SELECT id FROM t WHERE p IS NULL
-SELECT id FROM t WHERE p IS NOT NULL
-SELECT id FROM t WHERE (p).y = 'b'
-SELECT id FROM t WHERE p IS DISTINCT FROM NULL
-SELECT id FROM t WHERE p IN (ROW(1,'b'), ROW(2,'c'))
-SELECT id FROM t WHERE p = '(1,b)'
+SELECT id FROM t WHERE p IS NULL ORDER BY id
+SELECT id FROM t WHERE p IS NOT NULL ORDER BY id
+SELECT id FROM t WHERE (p).y = 'b' ORDER BY id
+SELECT id FROM t WHERE p IS DISTINCT FROM NULL ORDER BY id
+SELECT id FROM t WHERE p IN (ROW(1,'b'), ROW(2,'c')) ORDER BY id
+SELECT id FROM t WHERE p = '(1,b)' ORDER BY id
 SELECT DISTINCT p FROM t ORDER BY p
 SELECT p FROM t UNION SELECT ROW(5,'q')::pt
 SELECT p FROM t UNION SELECT ROW(5,'q')
@@ -130,11 +132,11 @@ SELECT a.id, b.id FROM t a JOIN t b ON a.p = b.p
 ALTER TABLE t ADD COLUMN q pt DEFAULT ROW(7,'z')
 ALTER TABLE t ADD CHECK ((q).x > 0)
 UPDATE t SET q.x = -1 WHERE id = 1
-SELECT * FROM t
+SELECT * FROM t ORDER BY id
 CREATE VIEW v AS SELECT (t.p).*, id FROM t
 CREATE VIEW v2 AS SELECT ROW(1,'x')::pt AS c, (ROW(1,'x')::pt).y
 ALTER TYPE pt RENAME ATTRIBUTE x TO xx
-SELECT * FROM v
+SELECT * FROM v ORDER BY id
 SELECT * FROM v2
 UPDATE t SET q.xx = -1 WHERE id = 1
 ALTER TYPE pt ADD ATTRIBUTE z int
@@ -143,20 +145,20 @@ ALTER TYPE pt ADD ATTRIBUTE z int
 UPDATE t SET p = (SELECT ROW(9,'n',3)::pt) WHERE id = 1
 UPDATE t SET (p, q) = (SELECT ROW(9,'n',4)::pt, ROW(9,'n',3)::pt) WHERE id = 1
 UPDATE v2 SET c.xx = 3
-SELECT * FROM t
+SELECT * FROM t ORDER BY id
 CREATE TABLE u (LIKE t INCLUDING ALL)
 INSERT INTO u SELECT * FROM t RETURNING p, (q).z
 CREATE SCHEMA s
 ALTER TYPE pt SET SCHEMA s
-SELECT * FROM t
+SELECT * FROM t ORDER BY id
 ALTER SCHEMA s RENAME TO s2
 ALTER TABLE t ALTER COLUMN p TYPE text
-SELECT p FROM t
+SELECT p FROM t ORDER BY 1
 ALTER TABLE t ALTER COLUMN p TYPE s2.pt USING p::s2.pt
-SELECT p FROM t
+SELECT p FROM t ORDER BY 1
 DROP SCHEMA s2
 DROP SCHEMA s2 CASCADE
-SELECT * FROM t
+SELECT * FROM t ORDER BY id
 CREATE TYPE bad AS (a record)
 CREATE TYPE bad AS (a int, a int)
 CREATE TYPE bad AS (a nosuch)

@@ -306,3 +306,25 @@ fn renamed_label_in_stored_expressions() {
     drop(db);
     remove(&path);
 }
+
+/// Etykieta w środku zapisanego literału typu złożonego (błąd znaleziony w 24c).
+#[test]
+fn renamed_label_inside_stored_composites() {
+    let db = Db::memory().unwrap();
+    for sql in [
+        "CREATE TYPE c AS ENUM ('r', 'g', 'b')",
+        "CREATE TYPE p AS (x int, c c, s text, list c[])",
+        "CREATE TYPE q AS (one p, many p[])",
+        "CREATE TABLE t (id int PRIMARY KEY, a p DEFAULT '(1,g,g,\"{g,r}\")', b q DEFAULT '(\"(2,g,,)\",\"{\"\"(3,g,g,)\"\"}\")', n text DEFAULT '(1,g,g,\"{g,r}\")', arr p[] DEFAULT '{\"(4,g,,)\"}')",
+        "CREATE VIEW v AS SELECT id, a = '(1,g,g,\"{g,r}\")' AS same, '(1,g,g,)' AS txt FROM t",
+        "ALTER TYPE c RENAME VALUE 'g' TO 'it''s, (new)'",
+        "INSERT INTO t (id) VALUES (1)",
+    ] {
+        db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let one = |sql: &str| db.query(sql, &[]).unwrap().next().unwrap().unwrap().values().iter().map(|v| v.to_string()).collect::<Vec<_>>().join("|");
+    assert_eq!(one("SELECT (a).c, (a).s, (a).list[1], (b).one.c, ((b).many[1]).c, ((b).many[1]).s, n, (arr[1]).c FROM t"),
+        "it's, (new)|g|it's, (new)|it's, (new)|it's, (new)|g|(1,g,g,\"{g,r}\")|it's, (new)");
+    assert_eq!(one("SELECT * FROM v"), "1|true|(1,g,g,)");
+    db.check_integrity().unwrap();
+}
