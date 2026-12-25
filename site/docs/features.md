@@ -96,7 +96,7 @@ the same name and disappear when the connection closes. `ON COMMIT PRESERVE ROWS
 `smallint`, `integer`, `bigint`, `numeric(p,s)`, `real`, `double precision`, `boolean`, `text`, `varchar(n)`,
 `char(n)`, `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, `interval` (with fields and precision, e.g.
 `interval day to second(3)`), `json`, `jsonb`, `jsonpath`, `tsvector`, `tsquery`, `vector(n)`, `halfvec(n)`, `sparsevec(n)`,
-`bit(n)`, `bit varying(n)`, user-defined `ENUM` types and `DOMAIN`s (0.10.0), composite types `CREATE TYPE ... AS (...)` (0.12.0), range and multirange types such as `daterange` and `int4multirange` (0.12.0), and arrays of any of them (0.3.0).
+`bit(n)`, `bit varying(n)`, user-defined `ENUM` types and `DOMAIN`s (0.10.0), composite types `CREATE TYPE ... AS (...)` (0.12.0), range and multirange types such as `daterange` and `int4multirange` (0.12.0), network addresses `inet` and `cidr` (0.12.0), `time with time zone` (0.12.0), and arrays of any of them (0.3.0).
 
 Bit strings support `B'1010'` and `X'A5'` literals, `&`, `|`, `#`, `~`, `<<`, `>>`, `||`, `length`, `bit_count`, `get_bit`, `set_bit` and casts
 to and from integers.

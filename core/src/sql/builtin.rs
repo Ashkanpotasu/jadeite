@@ -15,6 +15,7 @@ use super::enum_type;
 use super::expr::{Bound, Ty, Typed, coerce, output, typed};
 use super::func::{Call, Scalar, random, seed};
 use super::interval::{self, IntervalFields};
+use super::net::{self, NetFn};
 use super::numeric::Numeric;
 use super::routine;
 use super::settings;
@@ -37,6 +38,9 @@ const TS: DataType = DataType::Timestamp(6);
 const TZ: DataType = DataType::Timestamptz(6);
 const IV: DataType = DataType::Interval(IntervalFields::All, None);
 const UID: DataType = DataType::Uuid;
+const CLK: DataType = DataType::TimeTz(6);
+const NET: DataType = DataType::Inet;
+const CID: DataType = DataType::Cidr;
 const TXTS: DataType = DataType::Text.array_of();
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -55,6 +59,8 @@ pub enum F {
     CountNullsIn(bool),
     CurrentSetting, SetConfig,
     Notify, NotifyUsage, Channels,
+    /// Funkcje i operatory adresów.
+    Net(NetFn),
 }
 
 struct Sig {
@@ -122,6 +128,13 @@ const TABLE: &[Row] = &[
     ("overlaps", &[TS, TS, TS, IV], BOO, F::Overlaps), ("overlaps", &[TS, IV, TS, TS], BOO, F::Overlaps),
     ("overlaps", &[TZ, TZ, TZ, TZ], BOO, F::Overlaps), ("overlaps", &[TZ, IV, TZ, IV], BOO, F::Overlaps),
     ("overlaps", &[TZ, TZ, TZ, IV], BOO, F::Overlaps), ("overlaps", &[TZ, IV, TZ, TZ], BOO, F::Overlaps),
+    ("overlaps", &[CLK, CLK, CLK, CLK], BOO, F::Overlaps),
+    ("abbrev", &[NET], TXT, F::Net(NetFn::Abbrev)), ("abbrev", &[CID], TXT, F::Net(NetFn::Abbrev)),
+    ("broadcast", &[NET], NET, F::Net(NetFn::Broadcast)), ("family", &[NET], I4, F::Net(NetFn::Family)), ("host", &[NET], TXT, F::Net(NetFn::Host)),
+    ("hostmask", &[NET], NET, F::Net(NetFn::HostMask)), ("netmask", &[NET], NET, F::Net(NetFn::NetMask)), ("masklen", &[NET], I4, F::Net(NetFn::MaskLen)),
+    ("network", &[NET], CID, F::Net(NetFn::Network)), ("inet_merge", &[NET, NET], CID, F::Net(NetFn::Merge)),
+    ("inet_same_family", &[NET, NET], BOO, F::Net(NetFn::SameFamily)),
+    ("set_masklen", &[NET, I4], NET, F::Net(NetFn::SetMaskLen)), ("set_masklen", &[CID, I4], CID, F::Net(NetFn::SetMaskLen)),
     ("uuid_extract_version", &[UID], DataType::SmallInt, F::UuidVersion), ("uuid_extract_timestamp", &[UID], TZ, F::UuidTimestamp),
     ("current_setting", &[TXT], TXT, F::CurrentSetting), ("current_setting", &[TXT, BOO], TXT, F::CurrentSetting),
     ("set_config", &[TXT, TXT, BOO], TXT, F::SetConfig),
@@ -280,6 +293,9 @@ pub fn cast_target(name: &str) -> Option<DataType> {
         "float8" => F8,
         "text" => TXT,
         "date" => DAT,
+        "timetz" => CLK,
+        "inet" => NET,
+        "cidr" => CID,
         "timestamptz" => TZ,
         "uuid" => UID,
         "bytea" => BYT,
@@ -325,6 +341,7 @@ pub fn eval(f: F, v: &[Value]) -> Result<Value> {
     let done = || Ok(Value::Text(String::new()));
     let text = |s: String| Ok(Value::Text(s));
     match f {
+        F::Net(f) => net::eval(f, v),
         F::CurrentSetting => {
             let missing_ok = matches!(v.get(1), Some(Value::Boolean(true)));
             Ok(settings::current_setting(s(0), missing_ok)?.map_or(Value::Null, Value::Text))
@@ -963,6 +980,11 @@ fn time_of_day(now: i64) -> Result<String> {
 fn overlaps(v: &[Value]) -> Result<Value> {
     let at = |v: &Value| match v {
         Value::Time(t) => Some(*t),
+        // jedna liczba w kolejności `timetz`: chwila doby w UTC, potem strefa
+        Value::TimeTz(t) => {
+            let (utc, west) = t.order();
+            Some((utc << 18) + i64::from(west))
+        }
         v => v.as_moment(),
     };
     let period = |start: &Value, end: &Value| -> Result<Option<(i64, Option<i64>)>> {
@@ -1053,6 +1075,9 @@ mod tests {
                 DataType::Timestamp(_) => vec![Value::Timestamp(i64::from(datetime::MIN_DATE) * DAY), Value::Timestamp(i64::from(datetime::MAX_DATE) * DAY)],
                 DataType::Timestamptz(_) => vec![Value::Timestamptz(i64::from(datetime::MIN_DATE) * DAY), Value::Timestamptz(i64::from(datetime::MAX_DATE) * DAY)],
                 DataType::Interval(..) => vec![Value::Interval(Interval::new(0, 0, 1)), Value::Interval(Interval::new(i32::MAX, i32::MAX, i64::MAX))],
+                DataType::TimeTz(_) => vec![Value::TimeTz(datetime::TimeTz { time: DAY, offset: -64_800 }), Value::TimeTz(datetime::TimeTz { time: 0, offset: 64_800 })],
+                DataType::Inet => ["0.0.0.0/0", "255.255.255.255", "::/0", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/127"].map(|s| Value::Inet(super::net::Inet::parse(s, false).unwrap())).to_vec(),
+                DataType::Cidr => vec![Value::Inet(super::net::Inet::parse("10.1/16", true).unwrap())],
                 DataType::Uuid => vec![Value::Uuid([0xff; 16]), Value::Uuid([0x97; 16])],
                 t => panic!("no sample for {t:?}"),
             }

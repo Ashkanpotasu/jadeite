@@ -165,8 +165,7 @@ pub(super) fn convert(input: &str, method: Method, arg: Option<&Lit>, ctx: &Ctx)
 
 /// Przesunięcie strefy sesji dla godziny `time` dzisiejszego dnia (sama godzina nie mówi, czy to lato, czy zima).
 fn offset_today(time: i64) -> i64 {
-    let today = zone::to_local(super::super::now()).div_euclid(DAY);
-    in_session(today * DAY + time).1
+    super::super::datetime::TimeTz::in_session(time).offset.into()
 }
 
 /// Kolejność dwóch dat lub czasów; `None` = nieporównywalne (data z samą godziną).

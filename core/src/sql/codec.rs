@@ -50,8 +50,10 @@ use std::borrow::Cow;
 use super::catalog::{Index, KeyOpt, Part, Table};
 use super::collation::Collation;
 use super::expr::{Subqueries, eval};
+use super::datetime::TimeTz;
 use super::interval::Interval;
 use super::json::{self, Json, Jsonb};
+use super::net::Inet;
 use super::numeric::Numeric;
 use super::bits::BitString;
 use super::tsearch::{TsQuery, TsVector};
@@ -121,6 +123,13 @@ pub fn push_key_collated(out: &mut Vec<u8>, v: &Value, coll: &Collation) {
             out.extend([0, 0]);
         }
         Value::Uuid(u) => out.extend(u),
+        // chwila doby w UTC, potem strefa: najpierw bardziej na wschód
+        Value::TimeTz(t) => {
+            let (utc, west) = t.order();
+            out.extend((utc as u64 ^ SIGN).to_be_bytes());
+            out.extend((west as u32 ^ REAL_SIGN).to_be_bytes());
+        }
+        Value::Inet(a) => a.push_key(out),
         Value::Numeric(n) => n.push_key(out),
         Value::Jsonb(j) => j.push_key(out),
         // długość w mikrosekundach (miesiąc = 30 dni): `'1 day'` i `'24 hours'` to ten sam klucz, jak w porównaniu
@@ -687,6 +696,11 @@ pub(crate) fn put_value(out: &mut Vec<u8>, v: &Value) {
             out.extend(b);
         }
         Value::Uuid(u) => out.extend(u),
+        Value::TimeTz(t) => {
+            put_varint(out, zigzag(t.time));
+            put_varint(out, zigzag(t.offset.into()));
+        }
+        Value::Inet(a) => a.encode(out),
         Value::Numeric(n) => n.encode(out),
         Value::Json(j) => {
             put_varint(out, j.as_str().len() as u64);
@@ -815,6 +829,14 @@ impl<'a> Reader<'a> {
         match t {
             DataType::Boolean => self.bool().map(Value::Boolean),
             DataType::Uuid => self.array().map(Value::Uuid),
+            DataType::TimeTz(_) => {
+                let utc = (u64::from_be_bytes(self.array()?) ^ SIGN) as i64;
+                let west = (u32::from_be_bytes(self.array()?) ^ REAL_SIGN) as i32;
+                let offset = west.checked_neg().ok_or_else(corrupt)?;
+                let time = utc.checked_add(i64::from(offset) * 1_000_000).ok_or_else(corrupt)?;
+                TimeTz { time, offset }.check().map(Value::TimeTz).map_err(|_| corrupt())
+            }
+            DataType::Inet | DataType::Cidr => Inet::decode(self, t == DataType::Cidr, true).map(Value::Inet).ok_or_else(corrupt),
             DataType::Numeric(_) => {
                 // dokładna wartość jest w wierszu; tu tylko przeskakujemy
                 self.skip_numeric()?;
@@ -1025,6 +1047,12 @@ impl<'a> Reader<'a> {
             }
             DataType::Boolean => self.bool().map(Value::Boolean),
             DataType::Uuid => self.array().map(Value::Uuid),
+            DataType::TimeTz(_) => {
+                let (time, offset) = (self.zigzag()?, self.zigzag()?);
+                let offset = i32::try_from(offset).map_err(|_| corrupt())?;
+                TimeTz { time, offset }.check().map(Value::TimeTz).map_err(|_| corrupt())
+            }
+            DataType::Inet | DataType::Cidr => Inet::decode(self, t == DataType::Cidr, false).map(Value::Inet).ok_or_else(corrupt),
             DataType::Numeric(_) => Numeric::decode(self).map(Value::Numeric),
             DataType::Double => Ok(Value::Double(f64::from_le_bytes(self.array()?))),
             DataType::Real => Ok(Value::Real(f32::from_le_bytes(self.array()?))),

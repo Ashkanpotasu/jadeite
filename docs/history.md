@@ -1684,3 +1684,20 @@ Zwykły commit sprawdza tylko jeden znacznik. `NOTIFY` bez zmian danych nie czek
 **Czekanie w Javie** idzie porcjami po 250 ms: dzięki temu zamknięcie połączenia i `Thread.interrupt()` je kończą, a po TCP nie wygląda ono na zerwane połączenie (`socketTimeout`). Obudzenie po powiadomieniu jest natychmiastowe.
 
 **Testy:** `tests/notifications.rs` (m.in. cztery wątki piszące: komplet, kolejność i widoczność wierszy), Java `NotificationTest` (w procesie i przez serwer), sonda `notify.sql`.
+
+## 24f: `inet`, `cidr` i `timetz` (25 grudnia 2026, praca nocna)
+
+Trzy ostatnie zwykłe typy PostgreSQL, których może użyć aplikacja (poza `xml` i `money`). Format 28 (niewydany), protokół 26.
+
+**Adresy (`net.rs`):** `inet` to adres z maską (`192.168.1.5/24`), `cidr` to sieć, czyli adres bez bitów za maską. Oba mają tę samą wartość `Inet` ze znacznikiem, więc porównanie i działania są wspólne. Adres trzymamy jako liczbę 128-bitową wyrównaną do najstarszego bitu,
+dzięki czemu „czy adres leży w sieci” to jedno XOR i maska, tak samo dla IPv4 i IPv6. `inet::text` zawsze pokazuje maskę (`/32`), a zwykłe wypisanie nie, jak w PostgreSQL. Do Javy idą jak `ENUM`: tekst z nazwą typu, a dodatkowo działa `InetAddress`.
+
+**`timetz` (`datetime::TimeTz`):** godzina na zegarze i przesunięcie strefy w sekundach. `10:00+02` i `08:00+00` to ta sama chwila doby, ale nie są równe: przy tej samej chwili pierwsza jest strefa bardziej na wschód, jak w PostgreSQL. Godzina bez strefy dostaje dzisiejsze przesunięcie strefy sesji,
+więc takie rzutowanie i porównanie `time` z `timetz` nie może trafić do indeksu (`zone::depends_on_types`). `java.sql.Time` idzie do silnika razem z chwilą (jak `Timestamp`), dlatego w kolumnie `timetz` wraca ta sama wartość także przy innej strefie sesji.
+
+**Znaleziony błąd z 24d:** wiersz z NULL-em w którejś części indeksu `gist` nie ma w nim wpisu, a planer i tak używał indeksu do warunku na samej drugiej części, więc gubił wiersze. Wykrył to `differential.rs`, gdy nowe kolumny zmieniły losowe zapytania. Teraz `access::never_null` wymaga,
+żeby każda część była NOT NULL albo wynikało to z warunku.
+
+**Hibernate:** `OffsetTime` domyślnie trafia do zwykłej kolumny `time` (w UTC), także dla PostgreSQL; `timetz` daje `@JdbcTypeCode(SqlTypes.TIME_WITH_TIMEZONE)`.
+
+**Testy:** `tests/net_types.rs` (działania na sieciach wobec modelu na bitach, kolejność kluczy, strefa sesji, plik `format28_net.jdt`); nowe typy w `differential.rs`, `write_paths.rs`, `schema_changes.rs`, `corruption.rs` i `extreme_arguments.rs`; Java `NetTest` i encja `Event` w `spring-test`; sondy `net.sql` i `timetz.sql`.

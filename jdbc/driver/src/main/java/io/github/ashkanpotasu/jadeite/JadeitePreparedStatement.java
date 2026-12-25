@@ -341,7 +341,7 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
     @Override
     public void setTime(int i, Time x) throws SQLException {
         // Time.toLocalTime gubi milisekundy, a Time.toInstant zawsze rzuca wyjątek – liczymy z getTime()
-        set(i, x == null ? null : java.time.Instant.ofEpochMilli(x.getTime()).atZone(ZoneId.systemDefault()).toLocalTime());
+        set(i, x == null ? null : time(x, ZoneId.systemDefault()));
     }
 
     @Override
@@ -364,7 +364,13 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
             setTime(i, x);
             return;
         }
-        set(i, java.time.Instant.ofEpochMilli(x.getTime()).atZone(cal.getTimeZone().toZoneId()).toLocalTime());
+        set(i, time(x, cal.getTimeZone().toZoneId()));
+    }
+
+    /** W {@code timetz} razem z przesunięciem strefy, gdzie indziej sama godzina. */
+    private static Wire.Moment time(Time x, ZoneId zone) {
+        java.time.Instant at = java.time.Instant.ofEpochMilli(x.getTime());
+        return new Wire.Moment(at.atZone(zone).toLocalTime(), at);
     }
 
     @Override
@@ -450,6 +456,7 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
                         x instanceof Boolean || x instanceof Number || x instanceof String || x instanceof UUID ? Floats.text(x) : x;
                 case Types.DATE -> x instanceof String s ? LocalDate.parse(s.strip()) : x;
                 case Types.TIME -> x instanceof String s ? LocalTime.parse(s.strip()) : x;
+                case Types.TIME_WITH_TIMEZONE -> x instanceof String s ? new Wire.Untyped(s) : x;
                 case Types.TIMESTAMP -> x instanceof String s ? LocalDateTime.parse(s.strip().replace(' ', 'T')) : x;
                 case Types.TIMESTAMP_WITH_TIMEZONE -> x instanceof String s ? OffsetDateTime.parse(s.strip().replace(' ', 'T')) : x;
                 // np. setObject(i, json, Types.OTHER) dla jsonb: o typie decyduje baza, jak w sterowniku PostgreSQL

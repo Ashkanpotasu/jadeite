@@ -528,6 +528,8 @@ pub(super) fn bucket<'v>(values: impl IntoIterator<Item = &'v Value>, collations
             }
             // `timestamp` może się równać `timestamptz`, więc oba idą jako ta sama chwila w strefie sesji
             (_, Some(t)) => out.extend(if matches!(v, Value::Timestamptz(_)) { t } else { zone::to_utc(t) }.to_be_bytes()),
+            // `time` może się równać `timetz`, więc dostaje strefę tak samo jak w porównaniu
+            _ if matches!(v, Value::Time(_)) => push_equal(&mut out, &Value::TimeTz(super::types::as_timetz(v)), coll),
             _ => push_equal(&mut out, v, coll),
         }
     }

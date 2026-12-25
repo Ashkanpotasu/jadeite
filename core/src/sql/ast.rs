@@ -307,6 +307,9 @@ pub enum BinOp {
     Overleft,
     Overright,
     Adjacent,
+    /// Adresy: `<<=` i `>>=`.
+    InsideEq,
+    AroundEq,
 }
 
 impl BinOp {
@@ -356,6 +359,8 @@ impl BinOp {
             BinOp::Overleft => "&<",
             BinOp::Overright => "&>",
             BinOp::Adjacent => "-|-",
+            BinOp::InsideEq => "<<=",
+            BinOp::AroundEq => ">>=",
         }
     }
 }

@@ -355,10 +355,9 @@ fn time_zones() {
     // doba ze zmianą czasu ma 23 albo 25 godzin
     let series = "SELECT d FROM generate_series('2024-03-30 00:00 Europe/Warsaw', '2024-04-01 00:00 Europe/Warsaw', '1 day', 'Europe/Warsaw') d";
     assert_eq!(show(&db, series), "2024-03-29 23:00:00+00; 2024-03-30 23:00:00+00; 2024-03-31 22:00:00+00");
+    assert_eq!(show(&db, "SELECT time '12:00' AT TIME ZONE interval '2 hours', time '12:00' AT LOCAL"), "14:00:00+02|12:00:00+00");
     for (sql, want) in [
         ("SELECT at AT TIME ZONE 'Europe/Nowhere' FROM sale", "22023"),
-        ("SELECT time '12:00' AT TIME ZONE 'UTC'", "0A000"),
-        ("SELECT time '12:00' AT LOCAL", "0A000"),
         ("SELECT 1 AT TIME ZONE 'UTC'", "42883"),
         ("SELECT at AT TIME ZONE FROM sale", "42601"),
         ("CREATE INDEX i ON sale ((date_trunc('day', at, 'Europe/Warsaw')))", "42P17"),

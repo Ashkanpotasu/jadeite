@@ -63,7 +63,7 @@ const NOT_BARE_ALIAS: &[&str] = &[
 
 /// Typy PostgreSQL, których jeszcze nie ma.
 const FUTURE_TYPES: &[&str] = &[
-    "timetz", "xml", "money", "inet", "cidr", "oid", "name", "nchar", "national",
+    "xml", "money", "oid", "name", "nchar", "national",
 ];
 
 /// Dlaczego klauzula nic nie robi – druga część ostrzeżenia ([`Parser::ignore`]).
@@ -182,7 +182,7 @@ pub enum ChangeKind {
 const VIEW_KINDS: &[&str] = &["recursive", "materialized"];
 
 const NOT_REUSABLE: &[&str] = &[
-    "now", "transaction_timestamp", "statement_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_date", "nextval", "setval", "currval", "lastval", "pg_create_restore_point", "information_schema", "with",
+    "now", "transaction_timestamp", "statement_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_time", "current_date", "nextval", "setval", "currval", "lastval", "pg_create_restore_point", "information_schema", "with",
 ];
 
 pub fn parse(sql: &str) -> Result<Parsed> {
@@ -1107,6 +1107,8 @@ impl<'a> Parser<'a> {
             },
             "text" => DataType::Text,
             "uuid" => DataType::Uuid,
+            "inet" => DataType::Inet,
+            "cidr" => DataType::Cidr,
             "json" => DataType::Json,
             "jsonb" => DataType::Jsonb,
             "jsonpath" => DataType::Jsonpath,
@@ -1144,6 +1146,7 @@ impl<'a> Parser<'a> {
             }
             "numeric" | "decimal" | "dec" => self.numeric()?,
             "timestamptz" => DataType::Timestamptz(self.precision()?),
+            "timetz" => DataType::TimeTz(self.precision()?),
             "time" | "timestamp" => {
                 let p = self.precision()?;
                 let zone = self.eat_kws(&["with", "time", "zone"]);
@@ -1152,7 +1155,7 @@ impl<'a> Parser<'a> {
                 }
                 match (word, zone) {
                     ("time", false) => DataType::Time(p),
-                    ("time", true) => return Err(sql_err_at("0A000", "type \"timetz\" is not supported yet", pos)),
+                    ("time", true) => DataType::TimeTz(p),
                     (_, false) => DataType::Timestamp(p),
                     (_, true) => DataType::Timestamptz(p),
                 }
@@ -2498,7 +2501,7 @@ impl<'a> Parser<'a> {
             Tok::Op("<>" | "!=") => BinOp::Ne,
             Tok::Op("&&") => BinOp::TsAnd,
             Tok::Op("-|-") => BinOp::Adjacent,
-            Tok::Op(o @ ("<" | ">" | "<=" | ">=" | "@>" | "<@" | "<<" | ">>" | "&<" | "&>")) => {
+            Tok::Op(o @ ("<" | ">" | "<=" | ">=" | "@>" | "<@" | "<<" | ">>" | "<<=" | ">>=" | "&<" | "&>")) => {
                 return Err(sql_err_at("42809", format!("operator {o} is not commutative"), pos)
                     .with_detail("Only commutative operators can be used in exclusion constraints."));
             }
@@ -5528,7 +5531,7 @@ impl<'a> Parser<'a> {
         Some(match self.peek() {
             Tok::Op(o) => match *o {
                 "=" | "<>" | "<" | "<=" | ">" | ">=" => bp::CMP,
-                "||" | "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "?" | "?|" | "?&" | "#-" | "@@" | "@?" | "^@" | "&&" | "<->" | "&" | "|" | "#" | "<<" | ">>" | "<#>" | "<=>" | "<+>" | "<~>" | "<%>" | "~" | "~*" | "!~" | "!~*" | "&<" | "&>" | "-|-" => bp::OTHER,
+                "||" | "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "?" | "?|" | "?&" | "#-" | "@@" | "@?" | "^@" | "&&" | "<->" | "&" | "|" | "#" | "<<" | ">>" | "<#>" | "<=>" | "<+>" | "<~>" | "<%>" | "~" | "~*" | "!~" | "!~*" | "&<" | "&>" | "-|-" | "<<=" | ">>=" => bp::OTHER,
                 "+" | "-" => bp::ADD,
                 "*" | "/" | "%" => bp::MUL,
                 "^" => bp::EXP,
@@ -5735,6 +5738,8 @@ impl<'a> Parser<'a> {
                     Tok::Op("&<") => BinOp::Overleft,
                     Tok::Op("&>") => BinOp::Overright,
                     Tok::Op("-|-") => BinOp::Adjacent,
+                    Tok::Op("<<=") => BinOp::InsideEq,
+                    Tok::Op(">>=") => BinOp::AroundEq,
                     Tok::Word(w) => return Err(self.unsupported(&w.to_uppercase())),
                     _ => return Err(self.unexpected()),
                 };
@@ -5909,13 +5914,14 @@ impl<'a> Parser<'a> {
                     self.expect_op(")")?;
                     return Ok((Expr::Cast { expr: bx(e), to, pos }, h + 1));
                 }
-                "current_date" | "current_timestamp" | "localtimestamp" | "localtime" => {
+                "current_date" | "current_timestamp" | "current_time" | "localtimestamp" | "localtime" => {
                     self.advance();
                     let precision = if w == "current_date" { 6 } else { self.precision()? };
                     let e = Expr::Call { schema: None, name: w.clone(), args: vec![], star: false, distinct: false, variadic: false, agg: None, pos };
                     let to = TypeName::Builtin(match w.as_str() {
                         "localtimestamp" => DataType::Timestamp(precision),
                         "localtime" => DataType::Time(precision),
+                        "current_time" => DataType::TimeTz(precision),
                         _ => DataType::Timestamptz(precision),
                     });
                     return Ok(if precision == 6 { (e, 1) } else { (Expr::Cast { expr: bx(e), to, pos }, 2) });
@@ -5942,7 +5948,7 @@ impl<'a> Parser<'a> {
                     let (select, h) = self.subquery()?;
                     return Ok((Expr::ArraySelect(select, pos), self.check_height(h + 1)?));
                 }
-                "current_time" | "current_user" | "session_user" | "user" => {
+                "current_user" | "session_user" | "user" => {
                     return Err(self.unsupported(&w.to_uppercase()));
                 }
                 "row" if matches!(self.peek_at(1), Tok::Op("(")) => {

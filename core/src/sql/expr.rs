@@ -13,6 +13,7 @@ use super::ast::{Volatility, AggSpec, BinOp, Expr, Name, ObjectName, Over, Selec
 use super::catalog::{Objects, Sequence, Table, View};
 use super::collation::{self, Collation, Derivation, NamedCollation};
 use super::view::Recorder;
+use super::net;
 use super::numeric::Numeric;
 use super::builtin;
 use super::stats::Regression;
@@ -767,7 +768,7 @@ pub fn coerce((e, ty, d): Typed, t: DataType) -> Result<Typed> {
     let next_d = if d == Derivation::None { Derivation::for_ty(Ty::Is(t)) } else { d };
     match (e, ty) {
         (Bound::Const(Value::Text(s)), Ty::Unknown) => {
-            let moment = zone::holds_moment(t);
+            let moment = zone::holds_moment(t) || t.holds(&|t| matches!(t, DataType::TimeTz(_)));
             let v = if moment { zone::literal(&s, || parse_text(&s, t))? } else { parse_text(&s, t)? };
             Ok((Bound::Const(v), Ty::Is(t), next_d))
         }
@@ -791,12 +792,16 @@ fn is_time(t: DataType) -> bool {
     matches!(t, DataType::Time(_))
 }
 
+fn is_timetz(t: DataType) -> bool {
+    matches!(t, DataType::TimeTz(_))
+}
+
 /// Literał bez typu obok interwału albo czasu, jak przy wyborze operatora w PostgreSQL: `ts + '1 day'` to
 /// interwał (nie ma `timestamp + timestamp`), `interval * '2'` – liczba. `ts - '1 day'` zostaje znacznikiem
 /// czasu (istnieje `timestamp - timestamp`), więc daje błąd – tak samo jak w PostgreSQL.
 fn unify_interval(op: BinOp, l: Typed, r: Typed) -> Result<(Typed, Typed)> {
     let target = |known: Ty| match known {
-        Ty::Is(t) if op == BinOp::Add && (matches!(t, DataType::Timestamp(_) | DataType::Timestamptz(_)) || is_time(t)) => {
+        Ty::Is(t) if op == BinOp::Add && (matches!(t, DataType::Timestamp(_) | DataType::Timestamptz(_)) || is_time(t) || is_timetz(t)) => {
             Some(INTERVAL)
         }
         Ty::Is(t) if matches!(op, BinOp::Mul | BinOp::Div) && is_interval(t) => Some(DataType::Double),
@@ -820,8 +825,10 @@ fn interval_result(op: BinOp, a: DataType, b: DataType) -> Option<DataType> {
         (Add | Sub, a, b) if is_interval(a) && is_interval(b) => INTERVAL,
         (Add | Sub, a, b) if a.is_moment() && is_interval(b) => moment(a),
         (Add, a, b) if is_interval(a) && b.is_moment() => moment(b),
-        (Add | Sub, a, b) if is_time(a) && is_interval(b) => a.general(),
-        (Add, a, b) if is_interval(a) && is_time(b) => b.general(),
+        (Add | Sub, a, b) if a.is_clock() && is_interval(b) => a.general(),
+        (Add, a, b) if is_interval(a) && b.is_clock() => b.general(),
+        // data i godzina ze strefą dają chwilę
+        (Add, DataType::Date, DataType::TimeTz(_)) | (Add, DataType::TimeTz(_), DataType::Date) => DataType::Timestamptz(6),
         // `time` obok daty albo chwili to po prostu interwał (w PostgreSQL przez niejawne rzutowanie)
         (Add | Sub, a, b) if a.is_moment() && is_time(b) => moment(a),
         (Add, a, b) if is_time(a) && b.is_moment() => moment(b),
@@ -860,6 +867,7 @@ pub fn comparable(op: &str, l: Typed, r: Typed) -> Result<(Typed, Typed)> {
         }
         (Ty::Is(a), Ty::Is(b)) if a.comparable(b) => {
             zone::depends_on_types(a, b);
+            zone::depends_on_types(b, a);
             if a.is_row() && b.is_row() {
                 record::check_shapes(&l.2, &r.2)?;
             }
@@ -877,8 +885,8 @@ fn at<T>(r: Result<T>, pos: usize) -> Result<T> {
 /// Wspólny typ kilku argumentów (COALESCE): najszersza liczba, tekst albo najdokładniejszy czas.
 pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType, Derivation)> {
     let rank = |t: DataType| match t.storage_type().element().unwrap_or_else(|| t.storage_type()) {
-        DataType::SmallInt | DataType::Date => 1,
-        DataType::Integer | DataType::Timestamp(_) => 2,
+        DataType::SmallInt | DataType::Date | DataType::Time(_) | DataType::Cidr => 1,
+        DataType::Integer | DataType::Timestamp(_) | DataType::TimeTz(_) | DataType::Inet => 2,
         DataType::BigInt | DataType::Timestamptz(_) => 3,
         DataType::Numeric(_) => 4,
         // jak w PostgreSQL: real z numeric daje real, z double – double
@@ -1596,6 +1604,7 @@ impl<'a> Binder<'a> {
                 self.session.and_then(|s| s.resolve_type(&name).ok().flatten()).map(|t| t.id())
             })),
             ("localtimestamp", 0) => constant(Value::Timestamp(zone::to_local(started())), DataType::Timestamp(6)),
+            ("current_time", 0) => constant(Value::TimeTz(datetime::TimeTz::at(started())), DataType::TimeTz(6)),
             ("localtime", 0) => constant(Value::Time(zone::to_local(started()).rem_euclid(DAY)), DataType::Time(6)),
             ("current_date", 0) => constant(Value::Date(zone::to_local(started()).div_euclid(DAY) as i32), DataType::Date),
             ("enum_first" | "enum_last", 1) => {
@@ -2715,6 +2724,9 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     if rangefn::handles_op(op, l.1, r.1) {
         return rangefn::bind_op(op, l, r);
     }
+    if net::handles_op(op, l.1, r.1) {
+        return net::bind_op(op, l, r);
+    }
     if vecfn::handles_op(op, l.1, r.1) {
         return vecfn::bind_op(op, l, r);
     }
@@ -2818,7 +2830,7 @@ fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
                     DataType::Date
                 }
                 (DataType::Integer | DataType::SmallInt, DataType::Date) if op == BinOp::Add => DataType::Date,
-                (a, b) if is_interval(a) || is_interval(b) || is_time(a) || is_time(b) || (op == BinOp::Sub && a.is_moment()) => {
+                (a, b) if is_interval(a) || is_interval(b) || a.is_clock() || b.is_clock() || (op == BinOp::Sub && a.is_moment()) => {
                     if op == BinOp::Add && is_time(a) && is_time(b) {
                         // time → interval pasuje z każdej strony, więc PostgreSQL nie wie, który operator wybrać
                         return Err(sql_err("42725", format!("operator is not unique: {} + {}", a.base_name(), b.base_name())));
@@ -3221,6 +3233,9 @@ pub(crate) fn exact_math(op: BinOp, t: DataType, l: &Value, r: &Value) -> Result
         return Ok(Value::Integer(a - b));
     }
     match (l, r) {
+        (Value::Date(d), Value::TimeTz(t)) | (Value::TimeTz(t), Value::Date(d)) => {
+            return Ok(Value::Timestamptz(datetime::check_timestamp(i64::from(*d) * DAY + t.utc())?));
+        }
         (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_), Value::Time(us)) => {
             return interval_math(op, t, l, &Value::Interval(Interval::new(0, 0, *us)));
         }
@@ -3257,6 +3272,10 @@ fn interval_math(op: BinOp, t: DataType, l: &Value, r: &Value) -> Result<Value> 
         (Value::Time(t), Value::Interval(i)) | (Value::Interval(i), Value::Time(t)) => {
             let i = if op == BinOp::Sub { i.neg()? } else { *i };
             Value::Time(interval::add_to_time(*t, &i))
+        }
+        (Value::TimeTz(t), Value::Interval(i)) | (Value::Interval(i), Value::TimeTz(t)) => {
+            let i = if op == BinOp::Sub { i.neg()? } else { *i };
+            Value::TimeTz(datetime::TimeTz { time: interval::add_to_time(t.time, &i), ..*t })
         }
         (Value::Time(a), Value::Time(b)) => Value::Interval(Interval::new(0, 0, a - b)),
         (Value::Interval(i), n) | (n, Value::Interval(i)) if op == BinOp::Mul => {

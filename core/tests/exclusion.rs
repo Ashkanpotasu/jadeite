@@ -390,3 +390,26 @@ fn format28_file_opens() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
 }
+
+/// Wiersz z NULL-em w jednej części nie ma wpisu, więc warunek tylko na drugiej nie może iść przez indeks.
+#[test]
+fn rows_without_an_entry_are_found() {
+    let db = Db::memory().unwrap();
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, a int, r int4range)",
+        "INSERT INTO t SELECT g, g % 50, CASE WHEN g % 2 = 0 THEN int4range(g, g + 1) END FROM generate_series(1, 5000) g",
+        "CREATE INDEX i ON t USING gist (a, r)",
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+    let one = |sql: &str| db.query(sql, &[]).unwrap().next().unwrap().unwrap()[0].to_string();
+    assert_eq!(one("SELECT count(*) FROM t WHERE a = 1"), "100");
+    assert_eq!(one("SELECT count(*) FROM t WHERE a = 2 AND r IS NOT NULL"), "100");
+    assert!(one("EXPLAIN SELECT id FROM t WHERE a = 2 AND r IS NOT NULL").contains("using i "));
+    assert!(!one("EXPLAIN SELECT id FROM t WHERE a = 2").contains("using i "));
+    // kolumna NOT NULL: każdy wiersz ma wpis
+    db.execute("DELETE FROM t WHERE r IS NULL", &[]).unwrap();
+    db.execute("ALTER TABLE t ALTER r SET NOT NULL", &[]).unwrap();
+    assert!(one("EXPLAIN SELECT id FROM t WHERE a = 2").contains("using i "));
+    assert_eq!(one("SELECT count(*) FROM t WHERE a = 2"), "100");
+}

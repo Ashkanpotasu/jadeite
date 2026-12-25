@@ -672,7 +672,7 @@ fn type_facets(ty: DataType) -> (Option<u32>, Option<u32>, Option<u32>, Option<u
     };
     let time = match ty {
         DataType::Date => Some(0),
-        DataType::Time(p) | DataType::Timestamp(p) | DataType::Timestamptz(p) => Some(p.into()),
+        DataType::Time(p) | DataType::TimeTz(p) | DataType::Timestamp(p) | DataType::Timestamptz(p) => Some(p.into()),
         DataType::Interval(_, p) => Some(p.unwrap_or(6).into()),
         _ => None,
     };

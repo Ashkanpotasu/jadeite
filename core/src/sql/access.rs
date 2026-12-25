@@ -72,7 +72,9 @@ pub(super) fn key_value(e: &Bound, ty: DataType, cx: Subqueries) -> Result<Optio
         (DataType::Date, Value::Timestamp(_) | Value::Timestamptz(_)) => None,
         // chwile i czas na zegarze sesji biegną w innej kolejności przy zmianie czasu
         (DataType::Timestamp(_), Value::Timestamptz(_)) if !zone::is_utc() => None,
-        (DataType::Timestamp(_) | DataType::Timestamptz(_), _) => Some(cast(v, ty.general(), false)?),
+        (DataType::Timestamp(_) | DataType::Timestamptz(_) | DataType::TimeTz(_), _) => Some(cast(v, ty.general(), false)?),
+        // godziny ze strefą układają się według UTC, a nie zegara
+        (DataType::Time(_), Value::TimeTz(_)) => None,
         _ => Some(v),
     })
 }
@@ -340,7 +342,7 @@ fn gin_candidates(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Vec
 fn gist_candidates(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
     'indexes: for (index, ix) in table.indexes.iter().enumerate().filter(|(_, ix)| ix.gist) {
-        if !usable(ix, parts, cx) {
+        if !usable(ix, parts, cx) || !ix.parts.iter().all(|p| never_null(table, p, parts, cx)) {
             continue;
         }
         let mut found = |plan| out.push(Candidate { fixed: 0, access: Access::Gin { index, plan: Box::new(plan) } });
@@ -389,6 +391,23 @@ fn gist_candidates(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Ve
         }
     }
     Ok(out)
+}
+
+/// Czy szukany wiersz na pewno ma wartość w tej części? Wiersz z NULL-em nie ma wpisu w indeksie `gist`.
+fn never_null(table: &Table, part: &Part, parts: &[&Bound], cx: Subqueries) -> bool {
+    if matches!(part, Part::Column(c) if table.columns[*c].not_null) {
+        return true;
+    }
+    parts.iter().any(|p| match p {
+        // porównanie z NULL-em i ścisła funkcja od NULL-a nigdy nie są prawdą
+        Bound::Compare(_, _, a, b) => is_part(part, a) || is_part(part, b),
+        Bound::Call(c) if matches!(c.f, Scalar::Range(_)) => c.args.iter().any(|a| is_part(part, a)),
+        Bound::IsNull { expr, not: true } => is_part(part, expr),
+        _ => match part {
+            Part::Column(c) => implies(p, &Bound::IsNull { expr: Box::new(Bound::Column(*c)), not: true }, cx),
+            Part::Expr(_) => false,
+        },
+    })
 }
 
 /// Co człon WHERE mówi o części z zakresem i z czym ją porównuje.

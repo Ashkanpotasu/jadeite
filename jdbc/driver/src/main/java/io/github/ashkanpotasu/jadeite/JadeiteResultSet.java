@@ -33,6 +33,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.OffsetTime;
 import java.time.Period;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -668,6 +669,8 @@ final class JadeiteResultSet implements ResultSet {
             t = x.toLocalTime();
         } else if (v instanceof OffsetDateTime x) {
             t = x.atZoneSameInstant(zone(cal)).toLocalTime();
+        } else if (v instanceof OffsetTime x) { // jak sterownik PostgreSQL: ta sama chwila 1 stycznia 1970
+            t = x.atDate(LocalDate.EPOCH).atZoneSameInstant(zone(cal)).toLocalTime();
         } else if (v instanceof String s) {
             t = parse(s, "time", LocalTime::parse);
         } else {
@@ -706,6 +709,21 @@ final class JadeiteResultSet implements ResultSet {
         throw bad("timestamp", v);
     }
 
+    /** Adres bez maski. */
+    private static java.net.InetAddress address(Object v) throws SQLException {
+        String s = Wire.text(v);
+        String host = s.contains("/") ? s.substring(0, s.indexOf('/')) : s;
+        // tylko zapis liczbowy: `getByName` z nazwą pytałoby serwer DNS
+        if (v instanceof String && host.matches("[0-9.]+|[0-9a-fA-F:.]*:[0-9a-fA-F:.]*")) {
+            try {
+                return java.net.InetAddress.getByName(host);
+            } catch (java.net.UnknownHostException e) {
+                throw bad("inet", v);
+            }
+        }
+        throw bad("inet", v);
+    }
+
     private interface Parser<T> {
         T parse(String s);
     }
@@ -741,6 +759,9 @@ final class JadeiteResultSet implements ResultSet {
         }
         if (v instanceof LocalTime t) {
             return new Time(t.atDate(LocalDate.EPOCH).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
+        }
+        if (v instanceof OffsetTime t) {
+            return JadeiteArray.sqlTime(t);
         }
         if (v instanceof LocalDateTime t) {
             return Timestamp.valueOf(t);
@@ -836,6 +857,8 @@ final class JadeiteResultSet implements ResultSet {
                 out = t.toLocalTime();
             } else if (v instanceof OffsetDateTime t) {
                 out = t.toLocalTime();
+            } else if (v instanceof OffsetTime t) {
+                out = t.toLocalTime();
             } else {
                 out = parse(Wire.text(v), "time", LocalTime::parse);
             }
@@ -859,6 +882,16 @@ final class JadeiteResultSet implements ResultSet {
             } else {
                 throw bad("timestamptz", v);
             }
+        } else if (type == OffsetTime.class) {
+            if (v instanceof OffsetTime t) {
+                out = t;
+            } else if (v instanceof OffsetDateTime t) {
+                out = t.toOffsetTime();
+            } else {
+                throw bad("timetz", v);
+            }
+        } else if (type == java.net.InetAddress.class) {
+            out = address(v);
         } else if (type == Instant.class) {
             out = getObject(i, OffsetDateTime.class).toInstant();
         } else if (type == ZonedDateTime.class) {

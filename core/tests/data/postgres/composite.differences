@@ -14,3 +14,6 @@ ALTER TYPE pt ADD ATTRIBUTE z int	ERROR 2BP01
 
 # Własnych typów bazowych (funkcje wejścia i wyjścia w C) nie ma, więc błąd mówi o braku obsługi.
 CREATE TYPE base (input = x)	ERROR 0A000
+# Bez ORDER BY kolejność wierszy jest dowolna: PostgreSQL przenosi zmienione wiersze na koniec tabeli, a UNION liczy tablicą skrótów.
+SELECT p FROM t UNION SELECT ROW(5,'q')::pt	<NULL>\n(1,b)\n(,b)\n(,)\n(5,q)
+INSERT INTO u SELECT * FROM t RETURNING p, (q).z	(9,n,4)|3\n(1,b,)|<NULL>\n(,b,)|<NULL>\n(,,)|<NULL>

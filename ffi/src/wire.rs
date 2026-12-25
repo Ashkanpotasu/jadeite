@@ -33,7 +33,7 @@
 
 use jadeite::{
     Array, BitString, ColumnInfo, DataType, Dimension, Error, HalfVec, Interval, IntervalFields, Json, Jsonb, Numeric, Open, RowsEnums, SparseVec,
-    SqlError, TsQuery, TsVector, Value, Vector,
+    SqlError, TimeTz, TsQuery, TsVector, Value, Vector,
 };
 
 /// Błąd SQL zbudowany poza rdzeniem.
@@ -143,6 +143,12 @@ impl Out {
                 self.i64(*t);
                 self.i32(jadeite::value_offset(*t));
             }
+            // czas na zegarze i przesunięcie w sekundach
+            Value::TimeTz(t) => {
+                self.u8(31);
+                self.i64(t.time);
+                self.i32(t.offset);
+            }
             Value::Uuid(u) => {
                 self.u8(13);
                 self.0.extend_from_slice(u);
@@ -228,8 +234,8 @@ impl Out {
                 self.u8(27);
                 self.str(&e.label);
             }
-            // zakresy: tekst z nazwą typu w opisie kolumny, jak `ENUM`
-            Value::Range(_) | Value::Multirange(_) => {
+            // zakresy i adresy: tekst z nazwą typu w opisie kolumny, jak `ENUM`
+            Value::Range(_) | Value::Multirange(_) | Value::Inet(_) => {
                 self.u8(27);
                 self.str(&v.to_string());
             }
@@ -290,6 +296,10 @@ impl Out {
                 self.u8(f);
             }
             DataType::Uuid => self.u8(13),
+            DataType::TimeTz(f) => {
+                self.u8(31);
+                self.u8(f);
+            }
             DataType::Json => self.u8(14),
             DataType::Jsonb => self.u8(15),
             DataType::Jsonpath => self.u8(27),
@@ -319,7 +329,7 @@ impl Out {
                 self.u8(26);
                 self.data_type_with(a.element(), enums);
             }
-            DataType::Enum(_) | DataType::Range(_) | DataType::Multirange(_) => {
+            DataType::Enum(_) | DataType::Range(_) | DataType::Multirange(_) | DataType::Inet | DataType::Cidr => {
                 self.u8(28);
                 let name = enums.wire_type_name(ty).unwrap_or_else(|| "enum".into());
                 self.str(&name);
@@ -444,6 +454,7 @@ impl<'a> In<'a> {
                 Value::Timestamptz(t)
             }
             13 => Value::Uuid(self.array()?),
+            31 => Value::TimeTz(TimeTz { time: self.i64()?, offset: i32::from_le_bytes(self.array()?) }),
             14 => Value::Json(Json::parse(self.str()?)?),
             15 => Value::Jsonb(Jsonb::parse(self.str()?)?),
             16 => Value::Real(f32::from_le_bytes(self.array()?)),
@@ -628,6 +639,7 @@ fn elem_kind(t: DataType) -> u8 {
         DataType::Timestamp(_) => 11,
         DataType::Timestamptz(_) => 12,
         DataType::Uuid => 13,
+        DataType::TimeTz(_) => 31,
         DataType::Json => 14,
         DataType::Jsonb => 15,
         DataType::Real => 16,
@@ -642,7 +654,7 @@ fn elem_kind(t: DataType) -> u8 {
         DataType::VarBit(_) => 25,
         DataType::Jsonpath => 27,
         // elementy typu złożonego i zakresy też idą jako tekst razem z nazwą typu
-        DataType::Enum(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_) => 28,
+        DataType::Enum(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_) | DataType::Inet | DataType::Cidr => 28,
         DataType::Record => 29,
         _ => 5,
     }
@@ -664,6 +676,7 @@ fn elem_type(kind: u8) -> Result<DataType, Error> {
         11 => DataType::Timestamp(6),
         12 => DataType::Timestamptz(6),
         13 => DataType::Uuid,
+        31 => DataType::TimeTz(6),
         14 => DataType::Json,
         15 => DataType::Jsonb,
         16 => DataType::Real,
@@ -699,6 +712,7 @@ fn value_matches(elem: DataType, v: &Value) -> bool {
             | (DataType::Timestamp(_), Value::Timestamp(_))
             | (DataType::Timestamptz(_), Value::Timestamptz(_))
             | (DataType::Uuid, Value::Uuid(_))
+            | (DataType::TimeTz(_), Value::TimeTz(_))
             | (DataType::Json, Value::Json(_))
             | (DataType::Jsonb, Value::Jsonb(_))
             | (DataType::Jsonpath, Value::Jsonpath(_))
@@ -737,6 +751,7 @@ mod tests {
             Value::Jsonb(Jsonb::parse(r#"{"b": 1, "a": [true]}"#).unwrap()),
             Value::Real(-1.25),
             Value::Char("ab  ".into()),
+            Value::TimeTz(TimeTz { time: 36_000_000_000, offset: -5 * 3600 }),
         ];
         let mut out = Out::default();
         out.u32(values.len() as u32);

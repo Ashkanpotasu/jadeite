@@ -1,0 +1,42 @@
+SELECT * FROM pg_listening_channels()	
+LISTEN orders	
+LISTEN orders	
+LISTEN Mail	
+LISTEN "Big"	
+SELECT * FROM pg_listening_channels()	
+SELECT count(*) FROM pg_listening_channels() c WHERE c = 'mail'	0
+SELECT pg_listening_channels()	
+NOTIFY orders	
+NOTIFY orders, 'text'	
+NOTIFY orders, ''	
+SELECT pg_notify('orders', 'text')	
+SELECT pg_notify('orders', NULL)	
+SELECT pg_notify(NULL, 'x')	ERROR 22023
+SELECT pg_notify('', 'x')	ERROR 22023
+SELECT pg_notify(repeat('x', 63), 'x')	
+SELECT pg_notify(repeat('x', 64), 'x')	ERROR 22023
+SELECT pg_notify('orders', repeat('x', 7999))	
+SELECT pg_notify('orders', repeat('x', 8000))	ERROR 22023
+SELECT pg_notify('orders')	ERROR 42883
+SELECT pg_notification_queue_usage()	0
+UNLISTEN orders	
+UNLISTEN unknown	
+SELECT * FROM pg_listening_channels()	
+UNLISTEN *	
+SELECT * FROM pg_listening_channels()	
+LISTEN *	ERROR 42601
+LISTEN a.b	ERROR 42601
+LISTEN 'c'	ERROR 42601
+NOTIFY orders, 5	ERROR 42601
+NOTIFY orders,	ERROR 42601
+DO $$ BEGIN LISTEN inner_one; NOTIFY inner_one, 'x'; PERFORM pg_notify('inner_one', 'y'); EXECUTE 'LISTEN inner_two'; END $$	Asynchronous notification "inner_one" with payload "x" received from server process with PID 11334.\nAsynchronous notification "inner_one" with payload "y" received from server process with PID 11334.
+SELECT * FROM pg_listening_channels()	
+CREATE FUNCTION f() RETURNS void LANGUAGE sql AS $$ LISTEN from_sql; NOTIFY from_sql, 'sql'; $$	
+SELECT f()	<NULL>\nAsynchronous notification "from_sql" with payload "sql" received from server process with PID 11340.
+SELECT * FROM pg_listening_channels()	
+CREATE FUNCTION g() RETURNS int STABLE LANGUAGE plpgsql AS $$ BEGIN NOTIFY orders; RETURN 1; END $$	
+SELECT g()	ERROR 0A000
+CREATE FUNCTION h() RETURNS int STABLE LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_notify('orders', 'x'); RETURN 1; END $$	
+SELECT h()	1
+DO $$ BEGIN LISTEN undone; RAISE EXCEPTION 'x'; END $$	ERROR P0001
+SELECT count(*) FROM pg_listening_channels() c WHERE c = 'undone'	0

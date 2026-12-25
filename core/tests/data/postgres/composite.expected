@@ -1,0 +1,172 @@
+CREATE SCHEMA g0	
+CREATE TYPE addr AS (street text, no int)	
+CREATE TABLE p (id int primary key, a addr, h addr[])	
+INSERT INTO p VALUES (1, ROW('Main', 5), ARRAY[ROW('x',1)::addr]), (2, '(Side,)', '{}'), (3, NULL, NULL), (4, ROW(NULL,NULL), NULL)	
+SELECT * FROM p ORDER BY id	1|(Main,5)|{"(x,1)"}\n2|(Side,)|{}\n3|<NULL>|<NULL>\n4|(,)|<NULL>
+SELECT id, (a).street, (a).no, (p.a).* FROM p	1|Main|5|Main|5\n2|Side|<NULL>|Side|<NULL>\n3|<NULL>|<NULL>|<NULL>|<NULL>\n4|<NULL>|<NULL>|<NULL>|<NULL>
+SELECT id, a IS NULL, a IS NOT NULL FROM p	1|f|t\n2|f|f\n3|t|f\n4|t|f
+UPDATE p SET a.no = 7 WHERE id = 1	
+UPDATE p SET a.street = 'new' WHERE id = 3	
+UPDATE p SET h[1].no = 42, h[2] = ROW('y', 2) WHERE id = 1	
+SELECT * FROM p ORDER BY a	1|(Main,7)|{"(x,42)","(y,2)"}\n2|(Side,)|{}\n3|(new,)|<NULL>\n4|(,)|<NULL>
+CREATE INDEX pa ON p (a)	
+SELECT id FROM p WHERE a = ROW('Main', 7)::addr	1
+SELECT id FROM p WHERE a = ('Main', 7)	ERROR 42804
+CREATE VIEW v AS SELECT id, (a).street AS s FROM p	
+ALTER TYPE addr RENAME ATTRIBUTE street TO road	
+SELECT * FROM v ORDER BY id	1|Main\n2|Side\n3|new\n4|<NULL>
+ALTER TYPE addr ADD ATTRIBUTE zip varchar(5)	
+SELECT * FROM p ORDER BY id	1|(Main,7,)|{"(x,42,)","(y,2,)"}\n2|(Side,,)|{}\n3|(new,,)|<NULL>\n4|(,,)|<NULL>
+SELECT id FROM p WHERE a = ROW('Main', 7, NULL)::addr	1
+ALTER TYPE addr DROP ATTRIBUTE road	ERROR 2BP01
+ALTER TYPE addr DROP ATTRIBUTE no	
+SELECT * FROM p ORDER BY id	1|(Main,)|{"(x,)","(y,)"}\n2|(Side,)|{}\n3|(new,)|<NULL>\n4|(,)|<NULL>
+ALTER TYPE addr ALTER ATTRIBUTE zip TYPE int	ERROR 0A000
+ALTER TYPE addr ADD ATTRIBUTE me addr	ERROR 42P16
+DROP TYPE addr	ERROR 2BP01
+DROP TYPE addr CASCADE	
+SELECT * FROM p ORDER BY id	1\n2\n3\n4
+CREATE TYPE e AS ()	
+SELECT ROW()::e	()
+CREATE SCHEMA g1	
+CREATE TYPE pt AS (x int, y numeric(6,2))	
+CREATE TYPE seg AS (a pt, b pt, tags text[])	
+CREATE TABLE t (id int, s seg, ps pt[])	
+INSERT INTO t VALUES (1, ROW(ROW(1,2), ROW(3,4.555), '{a,"b c"}'), ARRAY[ROW(9,9)::pt])	
+SELECT s FROM t	("(1,2.00)","(3,4.56)","{a,""b c""}")
+SELECT (s).a.x, ((s).b).y, (s).tags[2], ps[1].x, (ps[1]).x FROM t	1|4.56|b c|9|9
+SELECT ((s).a).x, (s).b FROM t	1|(3,4.56)
+UPDATE t SET s.a.x = 100, s.tags[1] = 'z', ps[2].y = 1.239	
+SELECT * FROM t ORDER BY id	1|("(100,2.00)","(3,4.56)","{z,""b c""}")|{"(9,9.00)","(,1.24)"}
+SELECT row_to_json(t), to_jsonb(s) FROM t	{"id":1,"s":{"a":{"x":100,"y":2.00},"b":{"x":3,"y":4.56},"tags":["z","b c"]},"ps":[{"x":9,"y":9.00},{"x":null,"y":1.24}]}|{"a": {"x": 100, "y": 2.00}, "b": {"x": 3, "y": 4.56}, "tags": ["z", "b c"]}
+SELECT jsonb_populate_record(NULL::seg, '{"a":{"x":5},"tags":["q"]}')	("(5,)",,{q})
+SELECT jsonb_populate_record(s, '{"a":{"x":5}}') FROM t	("(5,2.00)","(3,4.56)","{z,""b c""}")
+SELECT * FROM jsonb_populate_record(NULL::pt, '{"x":5,"y":"1.5"}')	5|1.50
+SELECT * FROM jsonb_to_record('{"p":{"x":1,"y":2},"l":[{"x":3}]}') AS r(p pt, l pt[])	(1,2.00)|{"(3,)"}
+CREATE FUNCTION mk(a int, b numeric) RETURNS pt LANGUAGE sql AS 'SELECT a, b'	
+SELECT mk(1,2), (mk(3,4)).y	(1,2.00)|4.00
+SELECT * FROM mk(5,6)	5|6.00
+CREATE FUNCTION len(p pt) RETURNS numeric LANGUAGE sql AS 'SELECT p.x + (p).y'	
+SELECT len(ROW(1,2)), len('(3,4)'), len(mk(1,1)), len((s).a) FROM t	3.00|7.00|2.00|102.00
+CREATE FUNCTION pp(p pt) RETURNS pt LANGUAGE plpgsql AS 'DECLARE r pt; q pt := ''(7,8)''; BEGIN r := p; r.x := r.x + q.x; p.y := 0; IF p.y = 0 THEN r.y := 1; END IF; RETURN r; END'	
+SELECT pp(ROW(1,2)), pp(NULL)	ERROR 42804
+CREATE OR REPLACE FUNCTION pp(p pt) RETURNS pt LANGUAGE plpgsql AS 'DECLARE r pt; q pt := ROW(7,8); BEGIN r := p; r.x := r.x + q.x; p.y := 0; IF p.y = 0 THEN r.y := 1; END IF; RETURN r; END'	
+SELECT pp(ROW(1,2)), pp(NULL)	(8,1.00)|(,1.00)
+CREATE FUNCTION many() RETURNS SETOF pt LANGUAGE plpgsql AS 'DECLARE r pt; BEGIN FOR i IN 1..2 LOOP r.x := i; RETURN NEXT r; END LOOP; RETURN QUERY SELECT 5, 5.5::numeric(6,2); END'	
+SELECT many()	(1,)\n(2,)\n(5,5.50)
+SELECT * FROM many()	1|<NULL>\n2|<NULL>\n5|5.50
+CREATE FUNCTION ins() RETURNS void LANGUAGE plpgsql AS 'DECLARE r pt; BEGIN r := ROW(1,1); INSERT INTO t(id, ps) VALUES (2, ARRAY[r]); SELECT 4, 5 INTO r; UPDATE t SET s.a = r WHERE id = 2; END'	
+SELECT ins()	
+SELECT * FROM t ORDER BY id	1|("(100,2.00)","(3,4.56)","{z,""b c""}")|{"(9,9.00)","(,1.24)"}\n2|("(4,5.00)",,)|{"(1,1.00)"}
+ALTER TYPE pt RENAME TO pnt	
+SELECT mk(1,2), len(ROW(1,2)), pp(ROW(1,2))	ERROR 42704
+ALTER TYPE pnt ADD ATTRIBUTE z int	
+SELECT * FROM t ORDER BY id	1|("(100,2.00,)","(3,4.56,)","{z,""b c""}")|{"(9,9.00,)","(,1.24,)"}\n2|("(4,5.00,)",,)|{"(1,1.00,)"}
+SELECT pp(ROW(1,2,3))	ERROR 42704
+DROP TYPE pnt	ERROR 2BP01
+CREATE DOMAIN pos AS int CHECK (VALUE > 0)	
+CREATE TYPE dd AS (p pos, q text)	
+CREATE TABLE d (id int primary key, v dd)	
+INSERT INTO d VALUES (1, ROW(1,'a'))	
+INSERT INTO d VALUES (2, ROW(-1,'a'))	ERROR 23514
+UPDATE d SET v.p = -5	ERROR 23514
+UPDATE d SET v.q = 'zz', v = ROW(2,'x')	ERROR 42601
+SELECT * FROM d WHERE v = ROW(2,'x')	ERROR 42804
+SELECT count(*), v FROM d GROUP BY v	1|(1,a)
+SELECT v.p FROM d	ERROR 42P01
+SELECT (d.v).p FROM d	1
+SELECT (v).nope FROM d	ERROR 42703
+UPDATE d SET v.nope = 1	ERROR 42703
+UPDATE d SET id.nope = 1	ERROR 42804
+SELECT ROW(1,2)::dd, ROW(1)::dd	ERROR 42846
+SELECT ROW(1)::dd	ERROR 42846
+SELECT '(1)'::dd	ERROR 22P02
+SELECT 5::dd	ERROR 42846
+CREATE TABLE self (a self)	ERROR 42704
+SELECT array_agg(v), array_agg(v)::text FROM d	{"(1,a)"}|{"(1,a)"}
+SELECT v < ROW(3,'a')::dd, v = v FROM d	t|t
+SELECT v::text, '(1,"a b")'::dd FROM d	(1,a)|(1,"a b")
+ALTER DOMAIN pos ADD CHECK (VALUE > 5)	ERROR 0A000
+CREATE TABLE k (a dd PRIMARY KEY, b int UNIQUE)	
+INSERT INTO k VALUES (ROW(1,'a'),1),(ROW(1,'b'),2)	
+INSERT INTO k VALUES (ROW(1,'a'),3)	ERROR 23505
+SELECT * FROM k WHERE a > ROW(1,'a')::dd ORDER BY a DESC	(1,b)|2
+CREATE SCHEMA g2	
+CREATE TYPE pt AS (x int, y text)	
+CREATE TABLE t (id int primary key, p pt)	
+COMMENT ON COLUMN pt.x IS 'the x'	
+COMMENT ON TYPE pt IS 'pt'	
+COMMENT ON COLUMN pt.nope IS 'the x'	ERROR 42703
+SELECT udt_name, attribute_name, ordinal_position, data_type, attribute_udt_name FROM information_schema.attributes WHERE udt_name = 'pt' ORDER BY 3	pt|x|1|integer|int4\npt|y|2|text|text
+INSERT INTO t (id, p.x) VALUES (1, 2)	
+DELETE FROM t	
+INSERT INTO t VALUES (1, NULL), (2, ROW(1,'b')), (3, ROW(NULL,'b')), (4, ROW(NULL,NULL))	
+CREATE INDEX i ON t (p)	
+CREATE INDEX i2 ON t (((p).y))	
+CREATE UNIQUE INDEX i3 ON t (((p).x)) WHERE p IS NOT NULL	
+SELECT id FROM t WHERE p IS NULL ORDER BY id	1\n4
+SELECT id FROM t WHERE p IS NOT NULL ORDER BY id	2
+SELECT id FROM t WHERE (p).y = 'b' ORDER BY id	2\n3
+SELECT id FROM t WHERE p IS DISTINCT FROM NULL ORDER BY id	2\n3\n4
+SELECT id FROM t WHERE p IN (ROW(1,'b'), ROW(2,'c')) ORDER BY id	ERROR 42804
+SELECT id FROM t WHERE p = '(1,b)' ORDER BY id	ERROR 0A000
+SELECT DISTINCT p FROM t ORDER BY p	(1,b)\n(,b)\n(,)\n<NULL>
+SELECT p FROM t UNION SELECT ROW(5,'q')::pt	(,)\n<NULL>\n(,b)\n(5,q)\n(1,b)
+SELECT p FROM t UNION SELECT ROW(5,'q')	ERROR 42804
+SELECT CASE WHEN id = 1 THEN p ELSE ROW(1,'x') END FROM t	ERROR 42804
+SELECT COALESCE(p, ROW(0,'d')::pt), COALESCE(p, '(0,d)') FROM t	(0,d)|(0,d)\n(1,b)|(1,b)\n(,b)|(,b)\n(,)|(,)
+SELECT max(p), count(p), count(DISTINCT p) FROM t	(,)|3|3
+SELECT a.id, b.id FROM t a JOIN t b ON a.p = b.p	2|2\n3|3\n4|4
+ALTER TABLE t ADD COLUMN q pt DEFAULT ROW(7,'z')	
+ALTER TABLE t ADD CHECK ((q).x > 0)	
+UPDATE t SET q.x = -1 WHERE id = 1	ERROR 23514
+SELECT * FROM t ORDER BY id	1|<NULL>|(7,z)\n2|(1,b)|(7,z)\n3|(,b)|(7,z)\n4|(,)|(7,z)
+CREATE VIEW v AS SELECT (t.p).*, id FROM t	
+CREATE VIEW v2 AS SELECT ROW(1,'x')::pt AS c, (ROW(1,'x')::pt).y	
+ALTER TYPE pt RENAME ATTRIBUTE x TO xx	
+SELECT * FROM v ORDER BY id	<NULL>|<NULL>|1\n1|b|2\n<NULL>|b|3\n<NULL>|<NULL>|4
+SELECT * FROM v2	(1,x)|x
+UPDATE t SET q.xx = -1 WHERE id = 1	ERROR 23514
+ALTER TYPE pt ADD ATTRIBUTE z int	
+DROP VIEW v	
+UPDATE v2 SET c.xx = 3	ERROR 55000
+DROP VIEW v2	
+ALTER TABLE t ALTER COLUMN q DROP DEFAULT	
+ALTER TYPE pt DROP ATTRIBUTE IF EXISTS z	
+ALTER TYPE pt ADD ATTRIBUTE z integer	
+UPDATE t SET p = (SELECT ROW(9,'n',3)::pt) WHERE id = 1	
+UPDATE t SET (p, q) = (SELECT ROW(9,'n',4)::pt, ROW(9,'n',3)::pt) WHERE id = 1	
+SELECT * FROM t ORDER BY id	1|(9,n,4)|(9,n,3)\n2|(1,b,)|(7,z,)\n3|(,b,)|(7,z,)\n4|(,,)|(7,z,)
+CREATE TABLE u (LIKE t INCLUDING ALL)	
+INSERT INTO u SELECT * FROM t RETURNING p, (q).z	(1,b,)|<NULL>\n(,b,)|<NULL>\n(,,)|<NULL>\n(9,n,4)|3
+CREATE SCHEMA s	
+ALTER TYPE pt SET SCHEMA s	
+SELECT * FROM t ORDER BY id	1|(9,n,4)|(9,n,3)\n2|(1,b,)|(7,z,)\n3|(,b,)|(7,z,)\n4|(,,)|(7,z,)
+ALTER SCHEMA s RENAME TO s2	
+ALTER TABLE t ALTER COLUMN p TYPE text	ERROR 42809
+SELECT p FROM t ORDER BY 1	(1,b,)\n(9,n,4)\n(,b,)\n(,,)
+ALTER TABLE t ALTER COLUMN p TYPE s2.pt USING p::s2.pt	
+SELECT p FROM t ORDER BY 1	(1,b,)\n(9,n,4)\n(,b,)\n(,,)
+DROP SCHEMA s2	ERROR 2BP01
+DROP SCHEMA s2 CASCADE	
+SELECT * FROM t ORDER BY id	1\n2\n3\n4
+CREATE TYPE bad AS (a record)	ERROR 42P16
+CREATE TYPE bad AS (a int, a int)	ERROR 42701
+CREATE TYPE bad AS (a nosuch)	ERROR 42704
+CREATE TYPE bad AS (a serial)	ERROR 42704
+CREATE TYPE bad AS (a int NOT NULL)	ERROR 42601
+CREATE TYPE base (input = x)	ERROR 42710
+CREATE TYPE t AS (a int)	ERROR 42710
+CREATE TABLE q (p text COLLATE "C")	
+CREATE TYPE ct AS (a text COLLATE "de-x-icu", b text)	
+SELECT (ROW('z','z')::ct).a < 'ä', (ROW('z','z')::ct).b < 'ä'	f|t
+SELECT pg_typeof(ROW('z','z')::ct)	ct
+CREATE DOMAIN dct AS ct CHECK ((VALUE).a <> '')	
+SELECT ROW('','z')::dct	ERROR 23514
+SELECT ROW('a','z')::dct, (ROW('a','z')::dct).a	(a,z)|a
+CREATE TABLE dt (d dct)	
+INSERT INTO dt VALUES (ROW('a','b')), ('(q,)')	
+UPDATE dt SET d.a = ''	ERROR 23514
+UPDATE dt SET d.b = 'k'	
+SELECT d, (d).a, d IS NULL FROM dt	(a,k)|a|f\n(q,k)|q|f
+SELECT ROW(d) IS NULL, ROW(d, 1) IS NOT NULL, dt IS NULL FROM dt	f|t|f\nf|t|f

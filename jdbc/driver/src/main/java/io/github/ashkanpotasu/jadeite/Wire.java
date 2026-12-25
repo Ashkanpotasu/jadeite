@@ -47,7 +47,7 @@ final class Wire {
     static final int BOOLEAN = 0, SMALLINT = 1, INTEGER = 2, BIGINT = 3, DOUBLE = 4, TEXT = 5, VARCHAR = 6, BYTEA = 7,
             NUMERIC = 8, DATE = 9, TIME = 10, TIMESTAMP = 11, TIMESTAMPTZ = 12, UUID_TYPE = 13, JSON = 14, JSONB = 15, REAL = 16,
             CHAR = 17, INTERVAL = 18, TSVECTOR = 19, TSQUERY = 20, VECTOR = 21, HALFVEC = 22, SPARSEVEC = 23, BIT = 24, VARBIT = 25,
-            ARRAY = 26, JSONPATH = 27, ENUM = 28, RECORD = 29, COMPOSITE = 30;
+            ARRAY = 26, JSONPATH = 27, ENUM = 28, RECORD = 29, COMPOSITE = 30, TIMETZ = 31;
 
     /** Kolumna wyniku. {@code length} – limit VARCHAR i CHAR, wymiar wektora, długość ciągu bitów (0 = brak), {@code precision}/{@code scale} – NUMERIC (-1 = brak), czasy: cyfry ułamka; dla {@code ARRAY} {@code element} opisuje typ elementów; dla {@code ENUM} i {@code COMPOSITE} {@code typeName} przechowuje nazwę typu. */
     record Column(String name, int kind, int length, int precision, int scale, Column element, String typeName) {
@@ -279,6 +279,11 @@ final class Wire {
                 u8(9).u32(epochDay(d.toLocalDate()));
             } else if (o instanceof LocalTime t) {
                 u8(10).u64(t.toNanoOfDay() / 1000);
+            } else if (o instanceof OffsetTime t) {
+                u8(31).u64(t.toLocalTime().toNanoOfDay() / 1000).u32(t.getOffset().getTotalSeconds());
+            } else if (o instanceof java.net.InetAddress a) {
+                String s = a.getHostAddress(); // adres IPv6 bywa z nazwą karty sieciowej po `%`
+                u8(28).str(s.contains("%") ? s.substring(0, s.indexOf('%')) : s);
             } else if (o instanceof java.sql.Time t) {
                 u8(10).u64(t.toLocalTime().toNanoOfDay() / 1000);
             } else if (o instanceof LocalDateTime t) {
@@ -300,8 +305,6 @@ final class Wire {
                 u8(18).u32(periodMonths(p)).u32(p.getDays()).u64(0);
             } else if (o instanceof JadeiteArray a) {
                 a.writeTo(this);
-            } else if (o instanceof OffsetTime) {
-                throw new SQLFeatureNotSupportedException("time with time zone is not supported", "0A000");
             } else {
                 if (o.getClass().isArray()) {
                     JadeiteArray.fromJavaArray(o, false).writeTo(this);
@@ -413,7 +416,7 @@ final class Wire {
                     int p = b.getShort() & 0xffff, s = b.getShort() & 0xffff;
                     yield p == 0xffff ? new Column(name, kind, 0, -1, -1) : new Column(name, kind, 0, p, s);
                 }
-                case TIME, TIMESTAMP, TIMESTAMPTZ -> new Column(name, kind, 0, -1, readByte());
+                case TIME, TIMETZ, TIMESTAMP, TIMESTAMPTZ -> new Column(name, kind, 0, -1, readByte());
                 case INTERVAL -> {
                     int p = readByte();
                     readString(); // pola („day to second”) – na razie niepotrzebne po stronie Javy
@@ -460,6 +463,11 @@ final class Wire {
                 case 18 -> new Interval(b.getInt(), b.getInt(), b.getLong(), readString());
                 case 25 -> readArray();
                 case 28 -> readStruct();
+                case 31 -> {
+                    long us = b.getLong();
+                    LocalTime t = us >= MICROS_PER_DAY ? LocalTime.MAX : LocalTime.ofNanoOfDay(us * 1000);
+                    yield OffsetTime.of(t, ZoneOffset.ofTotalSeconds(b.getInt()));
+                }
                 default -> throw new IllegalStateException("unknown value type from the native library");
             };
         }
@@ -688,6 +696,9 @@ final class Wire {
         }
         if (v instanceof LocalTime t) {
             return timeText(t);
+        }
+        if (v instanceof OffsetTime t) {
+            return timeText(t.toLocalTime()) + offsetText(t.getOffset());
         }
         if (v instanceof LocalDateTime t) {
             return dateText(t.toLocalDate()) + " " + timeText(t.toLocalTime());

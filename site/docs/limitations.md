@@ -8,7 +8,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Not yet supported:**
     - Tables: partitioning, `WITHOUT OVERLAPS` in keys and `PERIOD` in foreign keys (use an `EXCLUDE` constraint instead, since 0.12.0). `CREATE TABLE ... AS` (0.10.0) does not take a query with a data change in `WITH`.
     - Your own types and operators: range `CREATE TYPE`, `CREATE AGGREGATE`, `CREATE OPERATOR` (`CREATE TYPE ... AS ENUM` and `CREATE DOMAIN` are supported since 0.10.0; arrays of domains over arrays return `0A000`, and `NOT VALID` is not supported for domain `NOT NULL` constraints).
-    - Types: `money`, `xml`, `inet`.
+    - Types: `money`, `xml`, `macaddr`.
     - Queries: `TABLESAMPLE`, and subqueries in `RETURNING`. (`ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP`, `FETCH ... WITH TIES`,
       `EXCLUDE` in window frames and windows based on another window work since 0.11.0.)
     - Statements: `LOCK TABLE`, `PREPARE`, `DECLARE CURSOR`, `ANALYZE` (the planner does not need it).
@@ -64,6 +64,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   computes its values again from the expression, while PostgreSQL casts the stored ones.
 - **Composite types** (0.12.0): `INSERT INTO t (home.city)` is not supported (use `ROW(...)`); `ALTER ATTRIBUTE ... TYPE` works only while no table column uses the type, as in PostgreSQL. `ADD` and `DROP ATTRIBUTE` are refused (`2BP01`) when a view or a stored expression would stop working, for example a `DEFAULT ROW(...)` with a fixed number of values. Types can be nested up to 24 levels, with up to 10,000 attributes in total.
 - **Ranges** (0.12.0): only the six built-in range types; `CREATE TYPE ... AS RANGE` returns `0A000`. Date and timestamp bounds cannot be `infinity`; leave the bound out instead (`[2026-01-01,)`).
+- **`inet` and `cidr`** (0.12.0): `=`, `<`, `>` and `ORDER BY` use an index, but `<<`, `<<=`, `>>`, `>>=` and `&&` do not (there is no GiST operator class for addresses). `ANY`/`ALL` with an array works only with `=`, `<>`, `<`, `<=`, `>` and `>=`; for a list of networks use `EXISTS (SELECT FROM unnest(networks) n WHERE ip <<= n)`. `inet_client_addr()` and similar functions do not exist.
+- **`time with time zone`** (0.12.0): a value without an offset takes today's offset of the session time zone, as in PostgreSQL. Hibernate stores `OffsetTime` in a plain `time` column (also on PostgreSQL); add `@JdbcTypeCode(SqlTypes.TIME_WITH_TIMEZONE)` for `timetz`.
 - **GiST indexes and `EXCLUDE`** (0.12.0): for ranges, multiranges and ordinary scalar types only (no text search or geometry), without `INCLUDE`. A query uses such an index when every ordinary column in it is compared with a constant by `=`; an index on `(room, during)` does not help a condition on `during` alone. Joins do not use it. `EXCLUDE ... (a WITH <>)` without any `=` or range part compares each new row with all others.
 - **`VIRTUAL` generated columns** (0.12.0) have PostgreSQL's restrictions: no user-defined types or functions, and no index, primary key, `UNIQUE` or foreign key on the column (`0A000`). Create an index on the expression instead: a condition on the column uses it.
   `SELECT b ... GROUP BY a`, where `b` is computed from `a`, is accepted, while PostgreSQL wants `b` in `GROUP BY`.
@@ -86,7 +88,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   but not in `CHECK`, `DEFAULT`, indexes and generated columns, and a view can only use it on `NULL` and text (`0A000`).
   Rows can be nested up to 24 levels. `CHECK` constraints and indexes cannot use the whole row of their table. When a view reads a column through a row value (`(q.r).name`), that column cannot be renamed (`0A000`).
 - **Time:** dates use ISO format only (no `'January 8, 1999'`, `'today'` or `'epoch'`), and zone offsets are limited to 18 hours. Outside UTC, a view, `CHECK`, `DEFAULT` or index expression
-  cannot contain a `timestamptz` literal without an offset (`0A000`). In Rust, a `Value` printed outside a query is always in UTC. There is no `time with time zone` type and no `pg_timezone_names` view. Time zone rules are part of the library: if a new
+  cannot contain a `timestamptz` literal without an offset (`0A000`). In Rust, a `Value` printed outside a query is always in UTC. There is no `pg_timezone_names` view. Time zone rules are part of the library: if a new
   version changes the rules of a zone, recreate indexes on `AT TIME ZONE` expressions that use it.
 - **Special values:** `interval` has no infinity, and `numeric` has no `NaN` or infinity.
 - **Full-text search:** no custom configurations or dictionaries, and no `ts_stat`, `ts_rewrite`, `ts_debug`, `ts_lexize` or `ts_parse`.

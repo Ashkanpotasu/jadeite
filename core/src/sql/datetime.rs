@@ -141,6 +141,72 @@ fn zone(name: &str, p: &mut Parsed) -> Option<Result<()>> {
     Some(Ok(()))
 }
 
+/// Godzina ze strefą (`time with time zone`): czas na zegarze i przesunięcie strefy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TimeTz {
+    /// Mikrosekundy od północy na zegarze tej strefy.
+    pub time: i64,
+    /// Sekundy na wschód od UTC.
+    pub offset: i32,
+}
+
+/// Największe przesunięcie strefy: ±18 godzin, jak `ZoneOffset` w Javie.
+const MAX_OFFSET: i32 = 18 * 3600;
+
+impl TimeTz {
+    pub(crate) fn check(self) -> Result<TimeTz> {
+        let ok = (0..=DAY).contains(&self.time) && (-MAX_OFFSET..=MAX_OFFSET).contains(&self.offset);
+        if ok { Ok(self) } else { Err(sql_err("22008", "time out of range")) }
+    }
+
+    /// Godzina `time` w strefie sesji; przesunięcie jest takie jak dzisiaj, bo sama godzina nie mówi, czy to lato.
+    pub(crate) fn in_session(time: i64) -> TimeTz {
+        TimeTz::on_day(super::zone::to_local(super::now()).div_euclid(DAY), time)
+    }
+
+    fn on_day(day: i64, time: i64) -> TimeTz {
+        let local = day * DAY + time;
+        TimeTz { time, offset: ((local - super::zone::to_utc(local)) / 1_000_000) as i32 }
+    }
+
+    /// Godzina na zegarze sesji w podanej chwili.
+    pub(crate) fn at(us: i64) -> TimeTz {
+        TimeTz { time: super::zone::to_local(us).rem_euclid(DAY), offset: super::zone::session_offset(us).0 as i32 }
+    }
+
+    /// Ta sama chwila doby na zegarze z innym przesunięciem.
+    pub(crate) fn moved_to(self, offset: i32) -> TimeTz {
+        TimeTz { time: (self.utc() + i64::from(offset) * 1_000_000).rem_euclid(DAY), offset }
+    }
+
+    /// Mikrosekundy od północy UTC (może wyjść poza dobę).
+    pub(crate) fn utc(self) -> i64 {
+        self.time - i64::from(self.offset) * 1_000_000
+    }
+
+    /// Kolejność jak w PostgreSQL: chwila doby w UTC, a przy tej samej najpierw strefa bardziej na wschód.
+    pub(crate) fn order(self) -> (i64, i32) {
+        (self.utc(), -self.offset)
+    }
+}
+
+pub(crate) fn parse_timetz(s: &str) -> Result<TimeTz> {
+    let p = parse(s, "time with time zone")?;
+    let time = p.time.ok_or_else(|| sql_err("22007", format!("invalid input syntax for type time with time zone: \"{s}\"")))?;
+    match (p.offset, p.days) {
+        (Some(offset), _) => TimeTz { time, offset: (offset / 1_000_000) as i32 },
+        (None, Some(day)) => TimeTz::on_day(check_date(day)?.into(), time),
+        (None, None) => TimeTz::in_session(time),
+    }
+    .check()
+}
+
+impl std::fmt::Display for TimeTz {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", time_text(self.time), super::zone::offset_text(self.offset.into(), false))
+    }
+}
+
 /// `None` = zły format, `Err` = format dobry, ale np. 31 lutego.
 fn parse_inner(s: &str) -> Option<Result<Parsed>> {
     let mut t = Text(s.trim_matches([' ', '\t', '\n', '\r']));
@@ -195,11 +261,12 @@ fn parse_inner(s: &str) -> Option<Result<Parsed>> {
             }
             _ => (t.number(1, 2)?, if t.eat(':') { t.number(2, 2)? } else { 0 }),
         };
+        let sec = if t.eat(':') { t.number(2, 2)? } else { 0 };
         if !t.0.is_empty() {
             return None;
         }
-        valid &= h < 16 && m < 60;
-        p.offset = Some(sign * (h * 60 + m) * 60_000_000);
+        valid &= h < 16 && m < 60 && sec < 60;
+        p.offset = Some(sign * ((h * 60 + m) * 60 + sec) * 1_000_000);
     }
     Some(if valid { Ok(p) } else { Err(range_error(s)) })
 }

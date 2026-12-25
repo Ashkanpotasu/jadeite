@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell};
 
 use super::*;
 use crate::sql::array::{Array, Dimension};
+use crate::sql::datetime::{DAY, TimeTz};
 use crate::sql::domain::{self, DomainMap};
 use crate::sql::range::RangeKind;
 use crate::sql::expr::Typed;
@@ -132,7 +133,7 @@ impl Settled {
 pub enum Open {
     /// Tekst bez typu, jak literał `'...'` (`setObject(x, Types.OTHER)`), np. dla kolumny `jsonb` albo `enum`.
     Text(String),
-    /// `java.sql.Timestamp` i `java.sql.Date`: dla `timestamptz` ta sama chwila, dla innych typów czas lokalny JVM.
+    /// `java.sql.Timestamp`, `Date` i `Time`: dla `timestamptz` ta sama chwila (dla `timetz` z przesunięciem JVM), dla innych typów czas lokalny JVM.
     Moment { local: Value, instant: i64 },
     /// Tablica enumów (`createArrayOf("mood", ...)`): nazwa typu elementów, wymiary i etykiety. Z nazwą `timestamptz` to tablica
     /// chwil, w której część nie ma strefy (`LocalDateTime`): czyta je strefa sesji, jak w literale.
@@ -144,6 +145,16 @@ impl Open {
     pub(in crate::sql) fn settle(self, t: DataType, search_path: &[String]) -> Result<Value> {
         match (self, t) {
             (Open::Moment { instant, .. }, ty) if matches!(ty.storage_type(), DataType::Timestamptz(_)) => Ok(Value::Timestamptz(instant)),
+            // `java.sql.Time` to chwila 1 stycznia 1970: różnica wobec zegara JVM daje przesunięcie strefy
+            (Open::Moment { local: Value::Time(time), instant }, ty) if matches!(ty.storage_type(), DataType::TimeTz(_)) => {
+                let half = DAY / 2;
+                let offset = match time - instant.rem_euclid(DAY) {
+                    d if d <= -half => d + DAY,
+                    d if d > half => d - DAY,
+                    d => d,
+                };
+                Ok(Value::TimeTz(TimeTz { time, offset: (offset / 1_000_000) as i32 }))
+            }
             (Open::Moment { local, .. }, _) => Ok(local),
             (Open::Text(s), t) => crate::sql::types::parse_text(&s, t.storage_type().general()),
             (Open::Array { type_name, dims, items }, target) => {
@@ -154,6 +165,8 @@ impl Open {
                         if multi { DataType::Multirange(kind) } else { DataType::Range(kind) }
                     }
                     _ if type_name == "timestamptz" => DataType::Timestamptz(6),
+                    _ if type_name == "inet" => DataType::Inet,
+                    _ if type_name == "cidr" => DataType::Cidr,
                     _ => {
                         let emap = enum_type::current();
                         let found_enum = emap.as_deref().and_then(|m| {

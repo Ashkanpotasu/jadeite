@@ -298,7 +298,9 @@ pub fn holds_moment(t: DataType) -> bool {
 
 /// Zależność, gdy wartość typu `from` zamienia się na `to` albo się z nim porównuje.
 pub fn depends_on_types(from: DataType, to: DataType) {
-    if holds_moment(from) != holds_moment(to) {
+    let clock = |t: DataType| t.holds(&|t| matches!(t, DataType::TimeTz(_)));
+    // godzina bez strefy (także z tekstu) dostaje strefę sesji i dzisiejszą datę
+    if holds_moment(from) != holds_moment(to) || (clock(to) && !clock(from)) {
         depends(Dependence::Session);
     }
 }

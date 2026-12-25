@@ -15,6 +15,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.OffsetTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
@@ -159,6 +160,7 @@ final class JadeiteArray implements Array {
         if (leaf == byte[].class) return Wire.BYTEA;
         if (leaf == LocalDate.class || leaf == Date.class) return Wire.DATE;
         if (leaf == LocalTime.class || leaf == Time.class) return Wire.TIME;
+        if (leaf == OffsetTime.class) return Wire.TIMETZ;
         if (leaf == LocalDateTime.class || leaf == Timestamp.class) return Wire.TIMESTAMP;
         if (leaf == OffsetDateTime.class || leaf == Instant.class || leaf == ZonedDateTime.class || leaf == java.util.Date.class) {
             return Wire.TIMESTAMPTZ;
@@ -368,6 +370,15 @@ final class JadeiteArray implements Array {
                     }
                     throw new SQLDataException("cannot convert " + el.getClass().getName() + " to time", "22023");
                 }
+                case Wire.TIMETZ -> {
+                    if (el instanceof OffsetTime t) {
+                        yield t;
+                    }
+                    if (el instanceof String s) { // PostgreSQL pisze samo `+02`, a `OffsetTime` chce `+02:00`
+                        yield OffsetTime.parse(s.strip().replaceFirst("([+-]\\d{2})$", "$1:00"));
+                    }
+                    throw new SQLDataException("cannot convert " + el.getClass().getName() + " to timetz", "22023");
+                }
                 case Wire.TIMESTAMP -> {
                     if (el instanceof LocalDateTime t) {
                         yield t;
@@ -543,7 +554,8 @@ final class JadeiteArray implements Array {
     /** Typy wbudowane, których wartości idą do silnika jako tekst z nazwą typu, jak {@code ENUM}. */
     private static final Set<String> TEXT_TYPES = Set.of(
             "int4range", "int8range", "numrange", "tsrange", "tstzrange", "daterange",
-            "int4multirange", "int8multirange", "nummultirange", "tsmultirange", "tstzmultirange", "datemultirange");
+            "int4multirange", "int8multirange", "nummultirange", "tsmultirange", "tstzmultirange", "datemultirange",
+            "inet", "cidr");
 
     /** Nazwa takiego typu ({@code int4range[]} i {@code pg_catalog.int4range} też) albo {@code null}. */
     static String textTypeName(String raw) {
@@ -594,6 +606,7 @@ final class JadeiteArray implements Array {
             case "bytea", "binary", "varbinary" -> Wire.BYTEA;
             case "date" -> Wire.DATE;
             case "time", "time without time zone" -> Wire.TIME;
+            case "timetz", "time with time zone" -> Wire.TIMETZ;
             case "timestamp", "timestamp without time zone" -> Wire.TIMESTAMP;
             case "timestamptz", "timestamp with time zone" -> Wire.TIMESTAMPTZ;
             case "uuid" -> Wire.UUID_TYPE;
@@ -634,6 +647,7 @@ final class JadeiteArray implements Array {
             case Wire.NUMERIC -> "numeric";
             case Wire.DATE -> "date";
             case Wire.TIME -> "time";
+            case Wire.TIMETZ -> "timetz";
             case Wire.TIMESTAMP -> "timestamp";
             case Wire.TIMESTAMPTZ -> "timestamptz";
             case Wire.UUID_TYPE -> "uuid";
@@ -667,6 +681,7 @@ final class JadeiteArray implements Array {
             case Wire.NUMERIC -> Types.NUMERIC;
             case Wire.DATE -> Types.DATE;
             case Wire.TIME -> Types.TIME;
+            case Wire.TIMETZ -> Types.TIME_WITH_TIMEZONE;
             case Wire.TIMESTAMP -> Types.TIMESTAMP;
             case Wire.TIMESTAMPTZ -> Types.TIMESTAMP_WITH_TIMEZONE;
             case Wire.BIT -> Types.BIT;
@@ -686,11 +701,17 @@ final class JadeiteArray implements Array {
             case Wire.BYTEA -> byte[].class;
             case Wire.NUMERIC -> BigDecimal.class;
             case Wire.DATE -> Date.class;
-            case Wire.TIME -> Time.class;
+            case Wire.TIME, Wire.TIMETZ -> Time.class;
             case Wire.TIMESTAMP, Wire.TIMESTAMPTZ -> Timestamp.class;
             case Wire.UUID_TYPE -> UUID.class;
             default -> String.class;
         };
+    }
+
+    /** {@code timetz} jako {@code java.sql.Time}: ta sama chwila 1 stycznia 1970, na zegarze JVM (jak pgjdbc). */
+    static Time sqlTime(OffsetTime t) {
+        LocalTime local = t.atDate(LocalDate.EPOCH).atZoneSameInstant(ZoneId.systemDefault()).toLocalTime();
+        return new Time(local.atDate(LocalDate.EPOCH).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
     }
 
     /** Wartość elementu jak {@code getObject} w pgjdbc (z tym że {@code smallint[]} oddaje {@code Short}). */
@@ -706,6 +727,9 @@ final class JadeiteArray implements Array {
         }
         if (v instanceof LocalTime t) {
             return new Time(t.atDate(LocalDate.EPOCH).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
+        }
+        if (v instanceof OffsetTime t) {
+            return sqlTime(t);
         }
         if (v instanceof LocalDateTime t) {
             return Timestamp.valueOf(t);
@@ -856,6 +880,8 @@ final class JadeiteArray implements Array {
         if (leaf == Date.class && v instanceof LocalDate d) return Date.valueOf(d);
         if (leaf == LocalTime.class && v instanceof LocalTime t) return t;
         if (leaf == Time.class && v instanceof LocalTime t) return jdbcValue(t);
+        if (leaf == LocalTime.class && v instanceof OffsetTime t) return t.toLocalTime();
+        if (leaf == OffsetTime.class && v instanceof OffsetTime t) return t;
         if (leaf == LocalDateTime.class) {
             if (v instanceof LocalDateTime t) return t;
             if (v instanceof OffsetDateTime t) return t.toLocalDateTime(); // na zegarze sesji

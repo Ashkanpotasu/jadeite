@@ -316,7 +316,7 @@ fn range_offset(column: DataType, (offset, ty, _): Typed) -> Result<Bound> {
         DataType::SmallInt | DataType::Integer | DataType::BigInt => column,
         DataType::Real | DataType::Double => DataType::Double,
         DataType::Numeric(_) => DataType::Numeric(None),
-        DataType::Date | DataType::Time(_) | DataType::Timestamp(_) | DataType::Timestamptz(_) | DataType::Interval(..) => {
+        DataType::Date | DataType::Time(_) | DataType::TimeTz(_) | DataType::Timestamp(_) | DataType::Timestamptz(_) | DataType::Interval(..) => {
             DataType::Interval(super::interval::IntervalFields::All, None)
         }
         t => {
@@ -343,6 +343,8 @@ enum Limit {
     /// Liczby całkowite i `time` (mikrosekundy): w i128 suma nigdy się nie przepełnia ani nie zawija o północy.
     Int(i128),
     Float(f64),
+    /// `timetz`: chwila doby w UTC i strefa.
+    Clock(i128, i32),
     /// `numeric`, interwały i chwile (`date` jako `timestamp`).
     Value(Value),
 }
@@ -351,6 +353,10 @@ impl Limit {
     fn new(v: &Value) -> Result<Limit> {
         Ok(match v {
             Value::Time(us) => Limit::Int((*us).into()),
+            Value::TimeTz(t) => {
+                let (utc, west) = t.order();
+                Limit::Clock(utc.into(), west)
+            }
             Value::Real(_) | Value::Double(_) => Limit::Float(v.as_f64().unwrap_or(f64::NAN)),
             Value::Date(_) => Limit::Value(cast(v.clone(), DataType::Timestamp(6), false)?),
             _ => match v.as_i64() {
@@ -369,6 +375,10 @@ impl Limit {
                     o => o.as_i64().unwrap_or_default(),
                 };
                 Limit::Int(if add { n + i128::from(by) } else { n - i128::from(by) })
+            }
+            Limit::Clock(utc, west) => {
+                let by = if let Value::Interval(i) = offset { i.micros().into() } else { 0 };
+                Limit::Clock(if add { utc + by } else { utc - by }, *west)
             }
             Limit::Float(x) => {
                 let by = offset.as_f64().unwrap_or(f64::NAN);
@@ -392,6 +402,7 @@ impl Limit {
     fn cmp(&self, other: &Limit) -> Ordering {
         match (self, other) {
             (Limit::Int(a), Limit::Int(b)) => a.cmp(b),
+            (Limit::Clock(a, za), Limit::Clock(b, zb)) => (a, za).cmp(&(b, zb)),
             (Limit::Float(a), Limit::Float(b)) => compare(&Value::Double(*a), &Value::Double(*b)),
             (Limit::Value(a), Limit::Value(b)) => compare(a, b),
             _ => unreachable!("one column has one type"),
@@ -626,7 +637,7 @@ impl Partition<'_, '_> {
         let key = &self.sort[self.partition];
         let desc = key.desc;
         let vals: Vec<Value> = (0..len).map(|j| self.eval(&key.expr, j)).collect::<Result<_>>()?;
-        let time = vals.iter().any(|v| matches!(v, Value::Time(_)));
+        let time = vals.iter().any(|v| matches!(v, Value::Time(_) | Value::TimeTz(_)));
         let so = self.value_offset(&w.frame.start, "frame starting", time)?;
         let eo = self.value_offset(&w.frame.end, "frame ending", time)?;
         let nn_start = vals.iter().position(|v| !v.is_null()).unwrap_or(len);

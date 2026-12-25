@@ -291,6 +291,7 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
                 Ty::Unknown => Err(sql_err("42725", "operator is not unique: ~ unknown")),
                 Ty::Is(t) if t.is_int() => Ok(call(VecFn::IntNot, vec![a.0], t)),
                 Ty::Is(t) if t.is_bits() => Ok(call(VecFn::Not, vec![a.0], t.general())),
+                Ty::Is(t) if t.is_net() => Ok(super::net::bind_not(a.0)),
                 Ty::Is(t) => Err(no_match(format!("operator does not exist: ~ {}", t.base_name()))),
             }
         }

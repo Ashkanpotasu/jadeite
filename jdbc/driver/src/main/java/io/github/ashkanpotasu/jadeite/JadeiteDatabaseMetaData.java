@@ -41,7 +41,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
                 + " WHEN " + udt + " = 'int8' THEN -5 WHEN " + udt + " = 'float8' THEN 8 WHEN " + udt + " = 'float4' THEN 7"
                 + " WHEN " + udt + " IN ('text', 'varchar') THEN 12 WHEN " + udt + " = 'bpchar' THEN 1"
                 + " WHEN " + udt + " = 'bytea' THEN -2 WHEN " + udt + " = 'bit' THEN -7"
-                + " WHEN " + udt + " = 'numeric' THEN 2 WHEN " + udt + " = 'date' THEN 91 WHEN " + udt + " = 'time' THEN 92"
+                + " WHEN " + udt + " = 'numeric' THEN 2 WHEN " + udt + " = 'date' THEN 91 WHEN " + udt + " = 'time' THEN 92 WHEN " + udt + " = 'timetz' THEN 2013"
                 + " WHEN " + udt + " = 'timestamp' THEN 93 WHEN " + udt + " = 'timestamptz' THEN 2014 ELSE 1111 END";
     }
 
@@ -50,13 +50,13 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
                 + "  WHEN " + udt + " = 'numeric' THEN COALESCE(" + numPrec + ", 0) WHEN " + udt + " = 'int2' THEN 5"
                 + "  WHEN " + udt + " = 'int4' THEN 10 WHEN " + udt + " = 'int8' THEN 19 WHEN " + udt + " = 'float8' THEN 17"
                 + "  WHEN " + udt + " = 'float4' THEN 8 WHEN " + udt + " = 'bool' THEN 1 WHEN " + udt + " = 'date' THEN 13"
-                + "  WHEN " + udt + " = 'time' THEN 15 WHEN " + udt + " = 'timestamp' THEN 29 WHEN " + udt + " = 'timestamptz' THEN 35"
+                + "  WHEN " + udt + " = 'time' THEN 15 WHEN " + udt + " = 'timetz' THEN 21 WHEN " + udt + " = 'timestamp' THEN 29 WHEN " + udt + " = 'timestamptz' THEN 35"
                 + "  WHEN " + udt + " = 'uuid' THEN 36 WHEN " + udt + " = 'interval' THEN 49 ELSE 2147483647 END";
     }
 
     private static String decimalDigits(String udt, String numScale, String dtPrec) {
         return "CASE WHEN " + udt + " = 'numeric' THEN COALESCE(" + numScale + ", 0)"
-                + "  WHEN " + udt + " IN ('time', 'timestamp', 'timestamptz', 'interval') THEN " + dtPrec
+                + "  WHEN " + udt + " IN ('time', 'timetz', 'timestamp', 'timestamptz', 'interval') THEN " + dtPrec
                 + "  WHEN " + udt + " = 'float8' THEN 17 WHEN " + udt + " = 'float4' THEN 8 ELSE 0 END";
     }
 
@@ -381,6 +381,9 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             {"bytea", "-2", "2147483647", "'", "'", null, "f", "t", "0", "0"},
             {"date", "91", "13", "'", "'", null, "f", "t", "0", "0"},
             {"time", "92", "15", "'", "'", "precision", "f", "t", "0", "6"},
+            {"timetz", "2013", "21", "'", "'", "precision", "f", "t", "0", "6"},
+            {"inet", "1111", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"cidr", "1111", "2147483647", "'", "'", null, "f", "t", "0", "0"},
             {"timestamp", "93", "29", "'", "'", "precision", "f", "t", "0", "6"},
             {"timestamptz", "2014", "35", "'", "'", "precision", "f", "t", "0", "6"},
             {"uuid", "1111", "36", "'", "'", null, "f", "t", "0", "0"},
@@ -420,6 +423,9 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             {"_bytea", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
             {"_date", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
             {"_time", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_timetz", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_inet", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_cidr", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
             {"_timestamp", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
             {"_timestamptz", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
             {"_uuid", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},

@@ -74,6 +74,8 @@ const SETUP: &[&str] = &[
     "CREATE TABLE s1.span (id int PRIMARY KEY, a int4range DEFAULT '[1,3]' UNIQUE, b daterange[], m int GENERATED ALWAYS AS (upper(a) - lower(a)) STORED, CHECK (a <@ '(,900)'::int4range), CONSTRAINT alone EXCLUDE USING gist (id WITH =, a WITH &&))",
     "INSERT INTO s1.span (id, b) VALUES (1, ARRAY[daterange('2026-01-01', NULL)])",
     "CREATE VIEW s2.sv AS SELECT id, a * '[1,9)' AS a, lower(a) AS b, unnest(b) AS c FROM s1.span",
+    "CREATE TABLE s1.net (id int PRIMARY KEY, a inet UNIQUE, b cidr GENERATED ALWAYS AS (network(a)) STORED, m timetz DEFAULT '10:00+02', CHECK (a << '0/0' OR family(a) = 6))",
+    "INSERT INTO s1.net VALUES (1, '10.1.2.3/8')",
     "CREATE TRIGGER tg BEFORE UPDATE OF a ON t FOR EACH ROW WHEN (OLD.a <> NEW.a) EXECUTE FUNCTION tr()",
 ];
 
@@ -292,7 +294,7 @@ fn fill(rng: &mut Rng, template: &str, n: &Names) -> String {
             "s" => rng.pick(SCHEMAS).to_string(),
             "l" => rng.pick(&["sad", "ok", "happy", "new", "it''s"]).to_string(),
             "y" => match rng.next(9) {
-                8 => rng.pick(&["int4range", "tstzrange", "datemultirange"]).to_string(),
+                8 => rng.pick(&["int4range", "tstzrange", "datemultirange", "inet", "timetz"]).to_string(),
                 7 => of(rng, &n.composites),
                 0 => of(rng, &n.enums),
                 1 | 2 => of(rng, &n.domains),

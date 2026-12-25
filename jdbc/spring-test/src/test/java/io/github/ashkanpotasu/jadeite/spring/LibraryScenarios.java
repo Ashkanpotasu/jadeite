@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.net.InetAddress;
 import java.sql.SQLException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -19,6 +20,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.OffsetTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
@@ -240,6 +242,8 @@ abstract class LibraryScenarios {
         e.announced = OffsetDateTime.of(2026, 6, 1, 12, 0, 0, 0, ZoneOffset.ofHours(2));
         e.length = Duration.ofMinutes(150);
         e.intermission = Duration.ofMinutes(20).plusSeconds(30).plusNanos(250_000);
+        e.host = InetAddress.getLoopbackAddress();
+        e.broadcast = OffsetTime.of(20, 15, 0, 0, ZoneOffset.ofHours(2));
         e.rating = 4.5;
         e.weight = 1.25f;
         e.seats = 500;
@@ -266,6 +270,8 @@ abstract class LibraryScenarios {
             assertEquals(e.announced.toInstant(), r.announced.toInstant());
             assertEquals(e.length, r.length);
             assertEquals(e.intermission, r.intermission);
+            assertEquals("127.0.0.1", r.host.getHostAddress());
+            assertTrue(e.broadcast.isEqual(r.broadcast), () -> "broadcast " + r.broadcast);
             assertEquals(1.25f, r.weight);
             assertEquals((short) 500, r.seats);
             assertEquals(1000, r.legs);

@@ -577,13 +577,13 @@ fn implicit(from: DataType, to: DataType) -> bool {
         || up(&vector)
         || (from.is_string() && to.is_string())
         || (from.is_bits() && to.is_bits())
-        || matches!((from, to), (DataType::Time(_), DataType::Interval(..)) | (DataType::Record, DataType::Composite(_)))
+        || matches!((from, to), (DataType::Time(_), DataType::Interval(..) | DataType::TimeTz(_)) | (DataType::Cidr, DataType::Inet) | (DataType::Record, DataType::Composite(_)))
         || matches!((from.element(), to.element()), (Some(a), Some(b)) if implicit(a, b))
 }
 
 /// Typ, który w swojej rodzinie wygrywa przy remisie (`typispreferred` w PostgreSQL).
 fn is_preferred(t: DataType) -> bool {
-    matches!(t, DataType::Text | DataType::Double | DataType::Boolean | DataType::Timestamptz(_) | DataType::Interval(..) | DataType::VarBit(_))
+    matches!(t, DataType::Text | DataType::Double | DataType::Boolean | DataType::Timestamptz(_) | DataType::Interval(..) | DataType::VarBit(_) | DataType::Inet)
 }
 
 /// Wybrany wariant i miejsca argumentów wywołania.
@@ -768,6 +768,8 @@ pub fn narrow<T>(left: &mut Vec<T>, types: impl Fn(&T) -> &[DataType], args: &[T
     keep_best(&exact);
     keep_best(&|to, from| from != Ty::Unknown && (exact(to, from) || is_preferred(to)));
     keep_best(&|to, from| from == Ty::Unknown && to.is_string());
+    // literał, który może być tylko adresem, to `inet`, a nie `cidr`
+    keep_best(&|to, from| from == Ty::Unknown && to == DataType::Inet);
     // nieznane typy zgadujemy na podstawie znanych, gdy te są jednakowe
     let mut known = args.iter().filter_map(|a| if let Ty::Is(t) = a.1 { Some(t.unwrap_domain().general()) } else { None });
     if let Some(first) = known.next()

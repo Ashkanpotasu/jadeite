@@ -33,6 +33,12 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **`LISTEN` / `NOTIFY`**: one connection tells others that something happened, for example that a job is waiting.
   - `LISTEN`, `UNLISTEN`, `NOTIFY`, `pg_notify()` and `pg_listening_channels()` follow PostgreSQL's transaction rules: notifications are sent at commit, in commit order, and a rollback discards them. They also work in functions, procedures and triggers.
   - JDBC: `JadeiteConnection.getNotifications()` and `getNotifications(timeoutMillis)`, as in pgjdbc, embedded and over a server connection. Rust: `Session::notifications`.
+- **Network addresses**: the types `inet` (an address, optionally with a mask) and `cidr` (a network), for IPv4 and IPv6.
+  - Operators `<<`, `<<=`, `>>`, `>>=`, `&&`, `~`, `&`, `|`, `+` and `-`: `ip << '10.0.0.0/8'` tells whether an address belongs to a network. Functions `host`, `network`, `masklen`, `set_masklen`, `broadcast`, `netmask`, `hostmask`, `family`, `abbrev`, `inet_merge` and `inet_same_family`.
+  - JDBC: values are PostgreSQL's text, as in pgjdbc. In addition, `setObject` and `getObject(i, InetAddress.class)` work with `java.net.InetAddress`, also through Hibernate with `@JdbcTypeCode(SqlTypes.INET)`.
+- **`time with time zone`** (`timetz`), with `CURRENT_TIME`, `AT TIME ZONE`, `extract`, `OVERLAPS`, arithmetic with `interval` and `date + timetz`.
+  - JDBC: `java.time.OffsetTime` in `setObject` and `getObject(i, OffsetTime.class)`; `getObject(i)` gives a `java.sql.Time`, as in pgjdbc.
+- `CAST('2026-07-01 10:00' AS time)` reads the time from a text with a date, and a time zone offset in a literal can have seconds (`+01:24:00`), as in PostgreSQL.
 - A correlated subquery can read the common column of a `FULL JOIN ... USING` in the outer query.
 
 ### Fixed

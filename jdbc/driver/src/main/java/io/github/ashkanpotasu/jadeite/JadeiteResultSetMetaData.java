@@ -49,6 +49,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.NUMERIC -> Types.NUMERIC;
             case Wire.DATE -> Types.DATE;
             case Wire.TIME -> Types.TIME;
+            case Wire.TIMETZ -> Types.TIME_WITH_TIMEZONE;
             case Wire.TIMESTAMP -> Types.TIMESTAMP;
             case Wire.TIMESTAMPTZ -> Types.TIMESTAMP_WITH_TIMEZONE;
             case Wire.BIT -> Types.BIT; // jak sterownik PostgreSQL
@@ -85,7 +86,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.BYTEA -> "[B";
             case Wire.NUMERIC -> "java.math.BigDecimal";
             case Wire.DATE -> "java.sql.Date";
-            case Wire.TIME -> "java.sql.Time";
+            case Wire.TIME, Wire.TIMETZ -> "java.sql.Time";
             case Wire.TIMESTAMP, Wire.TIMESTAMPTZ -> "java.sql.Timestamp";
             case Wire.UUID_TYPE -> "java.util.UUID";
             case Wire.ARRAY -> "java.sql.Array";
@@ -107,6 +108,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.NUMERIC -> Math.max(c.precision(), 0);
             case Wire.DATE -> 13;
             case Wire.TIME -> 8 + fraction(c);
+            case Wire.TIMETZ -> 14 + fraction(c);
             case Wire.TIMESTAMP -> 19 + fraction(c);
             case Wire.TIMESTAMPTZ -> 22 + fraction(c);
             case Wire.UUID_TYPE -> 36;
@@ -124,7 +126,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
     public int getScale(int i) throws SQLException {
         Wire.Column c = column(i);
         return switch (c.kind()) {
-            case Wire.NUMERIC, Wire.TIME, Wire.TIMESTAMP, Wire.TIMESTAMPTZ -> Math.max(c.scale(), 0);
+            case Wire.NUMERIC, Wire.TIME, Wire.TIMETZ, Wire.TIMESTAMP, Wire.TIMESTAMPTZ -> Math.max(c.scale(), 0);
             case Wire.DOUBLE -> 17;
             case Wire.REAL -> 8;
             case Wire.INTERVAL -> c.scale() >= 0 ? c.scale() : 6;

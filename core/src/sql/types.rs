@@ -5,7 +5,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::array::{self, Array};
-use super::datetime::{self, DAY};
+use super::datetime::{self, DAY, TimeTz};
+use super::net::Inet;
 use super::composite;
 use super::domain;
 use super::enum_type::{self, EnumLabel};
@@ -87,6 +88,12 @@ pub enum DataType {
     Range(RangeKind),
     /// Lista rozłącznych zakresów (`int4multirange`, `datemultirange`...).
     Multirange(RangeKind),
+    /// `time with time zone` z liczbą cyfr po sekundach.
+    TimeTz(u8),
+    /// Adres IPv4/IPv6 z maską.
+    Inet,
+    /// Sieć IPv4/IPv6 (adres bez bitów za maską).
+    Cidr,
     /// Tablica (`integer[]`, `varchar(10)[]`): typ elementów z parametrami. Liczba wymiarów nie należy do typu
     /// (jak w PostgreSQL `int[]` = `int[][]`). Tworzy go [`DataType::array_of`].
     Array(ArrayType),
@@ -130,6 +137,9 @@ enum ScalarType {
     Composite(u32),
     Range(RangeKind),
     Multirange(RangeKind),
+    TimeTz(u8),
+    Inet,
+    Cidr,
 }
 
 /// Typ tablicy: typ elementów z parametrami (np. `varchar(10)`).
@@ -156,6 +166,9 @@ impl ArrayType {
             ScalarType::Timestamp(p) => DataType::Timestamp(p),
             ScalarType::Timestamptz(p) => DataType::Timestamptz(p),
             ScalarType::Uuid => DataType::Uuid,
+            ScalarType::TimeTz(p) => DataType::TimeTz(p),
+            ScalarType::Inet => DataType::Inet,
+            ScalarType::Cidr => DataType::Cidr,
             ScalarType::Json => DataType::Json,
             ScalarType::Jsonb => DataType::Jsonb,
             ScalarType::Jsonpath => DataType::Jsonpath,
@@ -195,6 +208,9 @@ impl ArrayType {
             ScalarType::Timestamp(_) => "timestamp without time zone[]",
             ScalarType::Timestamptz(_) => "timestamp with time zone[]",
             ScalarType::Uuid => "uuid[]",
+            ScalarType::TimeTz(_) => "time with time zone[]",
+            ScalarType::Inet => "inet[]",
+            ScalarType::Cidr => "cidr[]",
             ScalarType::Json => "json[]",
             ScalarType::Jsonb => "jsonb[]",
             ScalarType::Jsonpath => "jsonpath[]",
@@ -234,6 +250,9 @@ impl ArrayType {
             ScalarType::Timestamp(_) => "_timestamp",
             ScalarType::Timestamptz(_) => "_timestamptz",
             ScalarType::Uuid => "_uuid",
+            ScalarType::TimeTz(_) => "_timetz",
+            ScalarType::Inet => "_inet",
+            ScalarType::Cidr => "_cidr",
             ScalarType::Json => "_json",
             ScalarType::Jsonb => "_jsonb",
             ScalarType::Jsonpath => "_jsonpath",
@@ -266,6 +285,7 @@ impl fmt::Display for DataType {
             | DataType::VarBit(Some(n)) => write!(f, "{}({n})", self.base_name()),
             DataType::Array(a) => write!(f, "{}[]", a.element()),
             DataType::Time(p @ 0..6) => write!(f, "time({p}) without time zone"),
+            DataType::TimeTz(p @ 0..6) => write!(f, "time({p}) with time zone"),
             DataType::Timestamp(p @ 0..6) => write!(f, "timestamp({p}) without time zone"),
             DataType::Timestamptz(p @ 0..6) => write!(f, "timestamp({p}) with time zone"),
             DataType::Interval(fields, p) => {
@@ -304,6 +324,9 @@ impl DataType {
             DataType::Timestamp(p) => ScalarType::Timestamp(p),
             DataType::Timestamptz(p) => ScalarType::Timestamptz(p),
             DataType::Uuid => ScalarType::Uuid,
+            DataType::TimeTz(p) => ScalarType::TimeTz(p),
+            DataType::Inet => ScalarType::Inet,
+            DataType::Cidr => ScalarType::Cidr,
             DataType::Json => ScalarType::Json,
             DataType::Jsonb => ScalarType::Jsonb,
             DataType::Jsonpath => ScalarType::Jsonpath,
@@ -430,6 +453,9 @@ impl DataType {
             DataType::Numeric(_) => "numeric",
             DataType::Date => "date",
             DataType::Time(_) => "time without time zone",
+            DataType::TimeTz(_) => "time with time zone",
+            DataType::Inet => "inet",
+            DataType::Cidr => "cidr",
             DataType::Timestamp(_) => "timestamp without time zone",
             DataType::Timestamptz(_) => "timestamp with time zone",
             DataType::Uuid => "uuid",
@@ -479,6 +505,9 @@ impl DataType {
             DataType::Numeric(_) => "numeric",
             DataType::Date => "date",
             DataType::Time(_) => "time",
+            DataType::TimeTz(_) => "timetz",
+            DataType::Inet => "inet",
+            DataType::Cidr => "cidr",
             DataType::Timestamp(_) => "timestamp",
             DataType::Timestamptz(_) => "timestamptz",
             DataType::Uuid => "uuid",
@@ -523,6 +552,16 @@ impl DataType {
         matches!(self.unwrap_domain(), DataType::Date | DataType::Timestamp(_) | DataType::Timestamptz(_))
     }
 
+    /// Sama godzina, bez strefy albo ze strefą.
+    pub(crate) fn is_clock(self) -> bool {
+        matches!(self.unwrap_domain(), DataType::Time(_) | DataType::TimeTz(_))
+    }
+
+    /// `inet` albo `cidr`.
+    pub(crate) fn is_net(self) -> bool {
+        matches!(self.unwrap_domain(), DataType::Inet | DataType::Cidr)
+    }
+
     /// Ten sam typ bez parametrów: `VARCHAR(5)` → `VARCHAR`, `NUMERIC(4,2)` → `NUMERIC`.
     pub(crate) fn general(self) -> DataType {
         match self {
@@ -530,6 +569,7 @@ impl DataType {
             DataType::Char(_) => DataType::Char(None),
             DataType::Numeric(_) => DataType::Numeric(None),
             DataType::Time(_) => DataType::Time(6),
+            DataType::TimeTz(_) => DataType::TimeTz(6),
             DataType::Timestamp(_) => DataType::Timestamp(6),
             DataType::Timestamptz(_) => DataType::Timestamptz(6),
             DataType::Interval(..) => DataType::Interval(IntervalFields::All, None),
@@ -608,6 +648,8 @@ impl DataType {
             || (a.is_moment() && b.is_moment())
             || (a.is_bits() && b.is_bits())
             || (a.is_row() && b.is_row())
+            || (a.is_clock() && b.is_clock())
+            || (a.is_net() && b.is_net())
             || a.general() == b.general()
     }
 }
@@ -666,6 +708,10 @@ pub enum Value {
     Range(Arc<Range>),
     /// Lista rozłącznych zakresów (`int4multirange`...).
     Multirange(Arc<Multirange>),
+    /// `TIME WITH TIME ZONE`
+    TimeTz(TimeTz),
+    /// `INET` i `CIDR`
+    Inet(Inet),
     /// Tablica (`integer[]` itd.). W `Box`, żeby nie powiększać `Value`.
     Array(Box<Array>),
 }
@@ -685,7 +731,7 @@ macro_rules! value_from {
 value_from!(bool => Boolean, i16 => SmallInt, i32 => Integer, i64 => BigInt, f64 => Double,
             &str => Text, String => Text, &[u8] => Bytea, Vec<u8> => Bytea, Numeric => Numeric,
             Json => Json, Jsonb => Jsonb, Interval => Interval, TsVector => TsVector, TsQuery => TsQuery,
-            Vector => Vector, HalfVec => HalfVec, SparseVec => SparseVec, BitString => Bit);
+            Vector => Vector, HalfVec => HalfVec, SparseVec => SparseVec, BitString => Bit, TimeTz => TimeTz, Inet => Inet);
 
 impl From<Array> for Value {
     fn from(a: Array) -> Value {
@@ -749,6 +795,8 @@ impl fmt::Display for Value {
             Value::Record(r) => write!(f, "{r}"),
             Value::Range(r) => write!(f, "{r}"),
             Value::Multirange(m) => write!(f, "{m}"),
+            Value::TimeTz(t) => write!(f, "{t}"),
+            Value::Inet(a) => write!(f, "{a}"),
         }
     }
 }
@@ -833,6 +881,7 @@ impl Value {
             Value::Date(d) => datetime::check_date(d.into()).map(drop),
             Value::Time(t) if !(0..=DAY).contains(&t) => Err(sql_err("22008", "time out of range")),
             Value::Timestamp(t) | Value::Timestamptz(t) => datetime::check_timestamp(t).map(drop),
+            Value::TimeTz(t) => t.check().map(drop),
             // czy definicja typu jest nadal taka sama, sprawdza `composite::check_params` już przy wykonaniu
             Value::Record(ref r) if matches!(r.data_type(), DataType::Composite(_)) => r.values().iter().try_for_each(Value::validate),
             Value::Range(ref r) => r.validate(),
@@ -888,6 +937,8 @@ impl Value {
             Value::Timestamp(_) => DataType::Timestamp(6),
             Value::Timestamptz(_) => DataType::Timestamptz(6),
             Value::Uuid(_) => DataType::Uuid,
+            Value::TimeTz(_) => DataType::TimeTz(6),
+            Value::Inet(a) => if a.is_cidr() { DataType::Cidr } else { DataType::Inet },
             Value::Json(_) => DataType::Json,
             Value::Jsonb(_) => DataType::Jsonb,
             Value::Jsonpath(_) => DataType::Jsonpath,
@@ -934,6 +985,11 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
         (Value::Uuid(a), Value::Uuid(b)) => a.cmp(b),
         (Value::Jsonb(a), Value::Jsonb(b)) => json::compare(a, b),
         (Value::Time(a), Value::Time(b)) => a.cmp(b),
+        (Value::TimeTz(_) | Value::Time(_), Value::TimeTz(_) | Value::Time(_)) => {
+            let order = |v: &Value| as_timetz(v).order();
+            order(a).cmp(&order(b))
+        }
+        (Value::Inet(a), Value::Inet(b)) => a.compare(b),
         (Value::Interval(a), Value::Interval(b)) => a.span().cmp(&b.span()),
         // kolejność postaci binarnej – nasza, nie PostgreSQL (opis w tsearch.rs); równość jak w PostgreSQL
         (Value::TsVector(a), Value::TsVector(b)) => {
@@ -966,6 +1022,15 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
             _ if !a.is_float() && !b.is_float() => a.as_numeric().cmp(&b.as_numeric()),
             _ => compare_f64(a.as_f64().unwrap_or(f64::NAN), b.as_f64().unwrap_or(f64::NAN)),
         },
+    }
+}
+
+/// Godzina ze strefą; godzina bez strefy dostaje strefę sesji.
+pub(crate) fn as_timetz(v: &Value) -> TimeTz {
+    match *v {
+        Value::TimeTz(t) => t,
+        Value::Time(t) => TimeTz::in_session(t),
+        _ => TimeTz { time: 0, offset: 0 },
     }
 }
 
@@ -1064,6 +1129,8 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
             let n = trim(s).parse::<Numeric>().map_err(|e| if e.sqlstate() == "22P02" { invalid_input(t, s) } else { e })?;
             fit(Value::Numeric(n), t)
         }
+        DataType::TimeTz(_) => fit(Value::TimeTz(datetime::parse_timetz(s)?), t),
+        DataType::Inet | DataType::Cidr => Inet::parse(s, t == DataType::Cidr).map(Value::Inet),
         DataType::Uuid => parse_uuid(s).map(Value::Uuid).ok_or_else(|| invalid_input(t, s)),
         DataType::Json => Json::parse(s).map(Value::Json),
         DataType::Jsonb => Jsonb::parse(s).map(Value::Jsonb),
@@ -1148,10 +1215,7 @@ fn parse_moment(s: &str, t: DataType) -> Result<Value> {
     let p = datetime::parse(s, t.base_name())?;
     let invalid = || sql_err("22007", format!("invalid input syntax for type {}: \"{s}\"", t.base_name()));
     if let DataType::Time(_) = t {
-        return match p.days {
-            None => fit(Value::Time(p.time.ok_or_else(invalid)?), t),
-            Some(_) => Err(invalid()),
-        };
+        return fit(Value::Time(p.time.ok_or_else(invalid)?), t);
     }
     let days = datetime::check_date(p.days.ok_or_else(invalid)?)
         .map_err(|_| sql_err("22008", format!("{} out of range: \"{s}\"", if t == DataType::Date { "date" } else { "timestamp" })))?;
@@ -1191,6 +1255,7 @@ fn fit(v: Value, t: DataType) -> Result<Value> {
     Ok(match (v, t) {
         (Value::Numeric(n), DataType::Numeric(Some((p, s)))) => Value::Numeric(n.fit(p, s)?),
         (Value::Time(us), DataType::Time(p)) => Value::Time(datetime::round_us(us, p)),
+        (Value::TimeTz(t), DataType::TimeTz(p)) => Value::TimeTz(TimeTz { time: datetime::round_us(t.time, p), ..t }),
         (Value::Timestamp(us), DataType::Timestamp(p)) => {
             Value::Timestamp(datetime::check_timestamp(datetime::round_us(us, p))?)
         }
@@ -1332,10 +1397,13 @@ pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
     // vector/halfvec → real[] oraz tablica liczb → wektor (jak w pgvector: jawnie i przy przypisaniu)
     let vec_array = (matches!(from, DataType::Vector(_) | DataType::HalfVec(_)) && to.element() == Some(DataType::Real))
         || (from.element().is_some_and(DataType::is_number) && to.is_vector());
+    let clocks = (from.is_clock() || matches!(from, DataType::Timestamptz(_))) && matches!(to, DataType::TimeTz(_)) || (from.is_clock() && to.is_clock());
     let rows = matches!((from, to), (DataType::Record, DataType::Composite(_)) | (DataType::Composite(_), DataType::Record));
     from.general() == to.general()
         || arrays
         || rows
+        || clocks
+        || (from.is_net() && to.is_net())
         || vec_array
         || moments
         || to.is_string()
@@ -1363,6 +1431,8 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
                     s.truncate(s.trim_end_matches(' ').len());
                     s
                 }
+                // jak funkcja `text(inet)`: maska także przy pojedynczym adresie
+                Value::Inet(a) => a.full_text(),
                 v => v.to_string(),
             };
             match t {
@@ -1397,6 +1467,11 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
                 _ => Err(sql_err("22023", format!("cannot cast jsonb {} to type {}", root.type_name(), t.base_name()))),
             }
         }
+        (Value::Inet(a), DataType::Cidr) => Ok(Value::Inet(a.network())),
+        (Value::Inet(a), DataType::Inet) => Ok(Value::Inet(a.as_inet())),
+        (v @ (Value::Time(_) | Value::TimeTz(_)), DataType::TimeTz(_)) => fit(Value::TimeTz(as_timetz(&v)), to),
+        (Value::Timestamptz(us), DataType::TimeTz(_)) => fit(Value::TimeTz(TimeTz::at(us)), to),
+        (Value::TimeTz(v), DataType::Time(_)) => fit(Value::Time(v.time), to),
         (Value::Interval(v), DataType::Interval(fields, p)) => Ok(Value::Interval(v.fit(fields, p)?)),
         (Value::Interval(v), t @ DataType::Time(_)) => fit(Value::Time(v.to_time()), t),
         (Value::Time(us), DataType::Interval(fields, p)) => Ok(Value::Interval(Interval::new(0, 0, us).fit(fields, p)?)),

@@ -93,6 +93,8 @@ databaseChangeLog:
               - column: { name: announced, type: TIMESTAMP(6) WITH TIME ZONE }
               - column: { name: length, type: 'DECIMAL(21, 0)' }
               - column: { name: intermission, type: 'INTERVAL SECOND(6)' }
+              - column: { name: host, type: 'INET' }
+              - column: { name: broadcast, type: 'TIME(6) WITH TIME ZONE' }
               - column: { name: rating, type: DOUBLE, remarks: 'Ocena; od 0 do 10', constraints: { nullable: false } }
               - column: { name: weight, type: REAL }
               - column: { name: seats, type: SMALLINT }

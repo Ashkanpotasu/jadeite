@@ -63,7 +63,7 @@ final class JadeiteTable extends AbstractTableDefinition {
         int size = rs.getInt("COLUMN_SIZE");
         boolean sized = size != Integer.MAX_VALUE && !array;
         boolean moment = switch (name) {
-            case "time", "timestamp", "timestamptz", "interval" -> true;
+            case "time", "timetz", "timestamp", "timestamptz", "interval" -> true;
             default -> false;
         };
         Integer digits = sized ? (Integer) rs.getInt("DECIMAL_DIGITS") : null;

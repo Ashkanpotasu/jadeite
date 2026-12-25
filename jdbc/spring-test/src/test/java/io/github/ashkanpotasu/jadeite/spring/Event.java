@@ -16,12 +16,14 @@ import org.hibernate.annotations.Comment;
 import org.hibernate.annotations.GeneratedColumn;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
+import java.net.InetAddress;
 import java.sql.Blob;
 import java.sql.Clob;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.OffsetTime;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -55,6 +57,12 @@ public class Event {
 
     @JdbcTypeCode(SqlTypes.INTERVAL_SECOND) // kolumna interval second(6), jak w PostgreSQLDialect
     public Duration intermission;
+
+    @JdbcTypeCode(SqlTypes.INET)
+    public InetAddress host;
+
+    @JdbcTypeCode(SqlTypes.TIME_WITH_TIMEZONE) // bez tego Hibernate daje zwykłe time (w UTC), także dla PostgreSQL
+    public OffsetTime broadcast;
     @Comment("Ocena; od 0 do 10")
     public double rating;
     public Float weight;

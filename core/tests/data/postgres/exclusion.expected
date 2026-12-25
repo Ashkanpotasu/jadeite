@@ -1,0 +1,79 @@
+CREATE EXTENSION IF NOT EXISTS btree_gist	
+CREATE TABLE b (id int primary key, room int, during daterange, CONSTRAINT no_overlap EXCLUDE USING gist (room WITH =, during WITH &&))	
+INSERT INTO b VALUES (1, 1, '[2026-01-01,2026-01-05)'), (2, 1, '[2026-01-05,2026-01-07)'), (3, 2, '[2026-01-01,2026-02-01)')	
+INSERT INTO b VALUES (4, 1, '[2026-01-04,2026-01-05)')	ERROR 23P01
+INSERT INTO b VALUES (4, 3, '(,)'), (5, 3, '[2026-01-01,2026-01-02)')	ERROR 23P01
+INSERT INTO b VALUES (4, 1, 'empty'), (5, 1, 'empty'), (6, NULL, '(,)'), (7, NULL, '(,)'), (8, 1, NULL)	
+UPDATE b SET room = 1 WHERE id = 3	ERROR 23P01
+UPDATE b SET during = '[2026-01-02,2026-01-04)' WHERE id = 1	
+INSERT INTO b VALUES (9, 1, '[2026-01-03,2026-01-09)') ON CONFLICT DO NOTHING	
+INSERT INTO b VALUES (9, 1, '[2026-01-03,2026-01-09)') ON CONFLICT ON CONSTRAINT no_overlap DO NOTHING	
+INSERT INTO b VALUES (9, 1, '[2026-01-03,2026-01-09)') ON CONFLICT ON CONSTRAINT no_overlap DO UPDATE SET room = 9	ERROR 42809
+INSERT INTO b VALUES (9, 1, '[2026-01-03,2026-01-09)') ON CONFLICT (room, during) DO NOTHING	ERROR 42P10
+INSERT INTO b VALUES (9, 1, '[2026-01-03,2026-01-09)') ON CONFLICT (id) DO NOTHING	ERROR 23P01
+SELECT * FROM b ORDER BY id	1|1|[2026-01-02,2026-01-04)\n2|1|[2026-01-05,2026-01-07)\n3|2|[2026-01-01,2026-02-01)\n4|1|empty\n5|1|empty\n6|<NULL>|(,)\n7|<NULL>|(,)\n8|1|<NULL>
+SELECT id FROM b WHERE during && '[2026-01-03,2026-01-06)' ORDER BY id	1\n2\n3\n6\n7
+SELECT id FROM b WHERE room = 1 AND during && '[2026-01-03,2026-01-06)' ORDER BY id	1\n2
+SELECT id FROM b WHERE during @> date '2026-01-06' ORDER BY id	2\n3\n6\n7
+SELECT id FROM b WHERE during <@ '[2026-01-01,2026-01-09)' ORDER BY id	1\n2\n4\n5
+SELECT id FROM b WHERE during << '[2026-01-05,)' ORDER BY id	1
+SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_name = 'b' AND constraint_type <> 'CHECK' ORDER BY 1	b_pkey|PRIMARY KEY
+SELECT constraint_name FROM information_schema.key_column_usage WHERE table_name = 'b'	b_pkey
+DROP INDEX no_overlap	ERROR 2BP01
+ALTER TABLE b DROP CONSTRAINT no_overlap	
+INSERT INTO b VALUES (9, 1, '[2026-01-03,2026-01-09)')	
+ALTER TABLE b ADD EXCLUDE USING gist (room WITH =, during WITH &&)	ERROR 23P01
+ALTER TABLE b ADD EXCLUDE USING gist (room WITH =, during WITH &&) WHERE (id < 9)	
+INSERT INTO b VALUES (10, 1, '[2026-01-03,2026-01-09)')	
+UPDATE b SET id = 0 WHERE id = 10	ERROR 23P01
+ALTER TABLE b DROP CONSTRAINT b_room_during_excl	
+CREATE TABLE d (id int, r int4range, CONSTRAINT dx EXCLUDE USING gist (r WITH &&) DEFERRABLE INITIALLY DEFERRED)	
+INSERT INTO d VALUES (1, '[1,5)'), (2, '[5,9)')	
+UPDATE d SET r = CASE id WHEN 1 THEN int4range(5, 9) ELSE int4range(1, 5) END	
+INSERT INTO d VALUES (3, '[1,15)')	ERROR 23P01
+INSERT INTO d VALUES (3, '[1,2)') ON CONFLICT DO NOTHING	ERROR 55000
+SELECT * FROM d ORDER BY id	1|[5,9)\n2|[1,5)
+CREATE TABLE x1 (r int4range, EXCLUDE (r WITH &&))	ERROR 42809
+CREATE TABLE x1 (r int4range, EXCLUDE USING gist (r WITH @>))	ERROR 42809
+CREATE TABLE x1 (r int, EXCLUDE USING gist (r WITH &&))	ERROR 42883
+CREATE TABLE x1 (r jsonb, EXCLUDE USING gist (r WITH =))	ERROR 42704
+CREATE TABLE x1 (r int4range, EXCLUDE USING gin (r WITH &&))	ERROR 0A000
+CREATE TABLE x1 (r int4range, EXCLUDE USING nosuch (r WITH &&))	ERROR 42704
+CREATE TABLE x1 (r int, EXCLUDE USING gist (z WITH =))	ERROR 42703
+CREATE TABLE x1 (r int, EXCLUDE USING gist (r DESC WITH =))	ERROR 0A000
+CREATE TABLE x1 (r int, EXCLUDE USING gist (r text_ops WITH =))	ERROR 42704
+CREATE TABLE x1 (r int, EXCLUDE USING gist (int4range(r, (random() * 5)::int) WITH &&))	ERROR 42P17
+CREATE TABLE x1 (r int, EXCLUDE USING gist (r))	ERROR 42601
+CREATE UNIQUE INDEX ON d USING gist (r)	ERROR 0A000
+ALTER TABLE d ADD EXCLUDE USING gist (r WITH &&) NOT VALID	ERROR 0A000
+CREATE TABLE zoo (cage int, animal text, EXCLUDE USING gist (cage WITH =, animal WITH <>))	
+INSERT INTO zoo VALUES (1, 'lion'), (1, 'lion'), (2, 'zebra')	
+INSERT INTO zoo VALUES (1, 'zebra')	ERROR 23P01
+CREATE TABLE near (r numrange, EXCLUDE USING gist (r WITH -|-))	
+INSERT INTO near VALUES ('[1,5)'), ('[2,3]'), ('(5,6)')	
+INSERT INTO near VALUES ('[5,5]')	ERROR 23P01
+CREATE TABLE same (r int4range, n numeric, EXCLUDE USING gist (r WITH =), EXCLUDE USING hash (n WITH =))	
+INSERT INTO same VALUES ('[1,5)', 1), ('[1,4)', 2), ('empty', 3), (NULL, NULL), (NULL, NULL)	
+INSERT INTO same VALUES ('[1,4]', 9)	ERROR 23P01
+INSERT INTO same VALUES ('empty', 9)	ERROR 23P01
+INSERT INTO same VALUES ('[1,9]', 2.00)	ERROR 23P01
+CREATE TABLE made (a int, len int, EXCLUDE USING gist (int4range(a, a + len) WITH &&))	
+INSERT INTO made VALUES (1, 5), (6, 2)	
+INSERT INTO made VALUES (3, 1)	ERROR 23P01
+CREATE TABLE many (m int4multirange, EXCLUDE USING gist (m WITH &&))	
+INSERT INTO many VALUES ('{[1,3),[7,9)}'), ('{[3,7)}'), ('{}'), ('{}')	
+INSERT INTO many VALUES ('{[0,1),[8,20)}')	ERROR 23P01
+CREATE TABLE cp (LIKE near INCLUDING ALL)	
+INSERT INTO cp VALUES ('[1,2)'), ('[2,3)')	ERROR 23P01
+CREATE TABLE plain (id int, r int4range)	
+CREATE INDEX pi ON plain USING gist (r)	
+INSERT INTO plain SELECT g, int4range(g, g + 3) FROM generate_series(1, 20) g	
+SELECT id FROM plain WHERE r && '[4,6)' ORDER BY id	2\n3\n4\n5
+SELECT id FROM plain WHERE r @> '[4,6)' ORDER BY id	3\n4
+SELECT id FROM plain WHERE r @> 5 ORDER BY id	3\n4\n5
+SELECT id FROM plain WHERE r -|- '[4,6)' ORDER BY id	1\n6
+SELECT id FROM plain WHERE r &< '[1,6)' ORDER BY id	1\n2\n3
+SELECT id FROM plain WHERE r &> '[18,19)' ORDER BY id	18\n19\n20
+SELECT id FROM plain WHERE r >> '[4,16)' ORDER BY id	16\n17\n18\n19\n20
+ALTER TABLE plain ALTER COLUMN r TYPE int4multirange USING multirange(r)	
+SELECT id FROM plain WHERE r && '{[4,6)}'::int4multirange ORDER BY id	2\n3\n4\n5

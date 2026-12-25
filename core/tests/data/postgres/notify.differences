@@ -1,0 +1,3 @@
+# Powiadomienia odebrane po instrukcji wypisuje program psql (z numerem procesu); u nas odbiera je getNotifications.
+DO $$ BEGIN LISTEN inner_one; NOTIFY inner_one, 'x'; PERFORM pg_notify('inner_one', 'y'); EXECUTE 'LISTEN inner_two'; END $$	
+SELECT f()	<NULL>

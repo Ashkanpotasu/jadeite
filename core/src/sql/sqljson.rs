@@ -10,6 +10,7 @@ use super::array::{Array, Dimension};
 use super::ast::*;
 use super::catalog::Table;
 use super::collation::Derivation;
+use super::datetime::TimeTz;
 use super::enum_type::display_type_name as shown;
 use super::exec::ColumnInfo;
 use super::expr::{Binder, Bound, Subqueries, TableRow, Ty, Typed, coerce, eval, output};
@@ -434,9 +435,9 @@ fn item_text(i: Item) -> String {
         Item::Moment(m) => match m {
             Moment::Date(d) => Value::Date(d).to_string(),
             Moment::Time(t) => Value::Time(t).to_string(),
+            Moment::TimeTz(time, offset) => TimeTz { time, offset: offset as i32 }.to_string(),
             Moment::Timestamp(us) => Value::Timestamp(us).to_string(),
             Moment::TimestampTz(us, _) => Value::Timestamptz(us).to_string(),
-            m => jsonpath::item_jsonb(Item::Moment(m)).root().as_text().unwrap_or_default(),
         },
         i => {
             let j = jsonpath::item_jsonb(i);
@@ -454,6 +455,7 @@ fn variable(v: &Value) -> Result<Item> {
     Ok(match v {
         Value::Date(d) => Item::Moment(Moment::Date(*d)),
         Value::Time(t) => Item::Moment(Moment::Time(*t)),
+        Value::TimeTz(t) => Item::Moment(Moment::TimeTz(t.time, t.offset.into())),
         Value::Timestamp(us) => Item::Moment(Moment::Timestamp(*us)),
         Value::Timestamptz(us) => Item::Moment(Moment::TimestampTz(*us, (zone::to_local(*us) - us) / 1_000_000)),
         v => Item::Jsonb(json::from_value(v)?.encode()),
