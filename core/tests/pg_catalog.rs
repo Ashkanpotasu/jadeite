@@ -166,7 +166,8 @@ fn object_numbers_and_names() {
         ("INSERT INTO pg_class (relname) VALUES ('x')", "42501 permission denied: \"pg_class\" is a system catalog"),
         ("DELETE FROM pg_catalog.pg_type", "42501 permission denied: \"pg_type\" is a system catalog"),
         ("UPDATE pg_proc SET proname = 'x'", "42501 permission denied: \"pg_proc\" is a system catalog"),
-        ("CREATE TABLE pg_catalog.x (a int)", "42939"),
+        ("CREATE TABLE pg_catalog.x (a int)", "42501"),
+        ("CREATE TABLE c (a int UNIQUE INCLUDE (b), b int)", "42601"),
         ("SELECT * FROM pg_catalog.par", "42P01 relation \"pg_catalog.par\" does not exist"),
     ] {
         let e = error(&s, sql);
@@ -330,7 +331,7 @@ fn unique_with_included_columns() {
     let db = Db::memory().unwrap();
     let s = db.session();
     run(&s, &[
-        "CREATE TABLE u (id int PRIMARY KEY, a int UNIQUE INCLUDE (b), b text, c int, CONSTRAINT uc UNIQUE NULLS NOT DISTINCT (c) INCLUDE (b, a) DEFERRABLE)",
+        "CREATE TABLE u (id int PRIMARY KEY, a int, b text, c int, UNIQUE (a) INCLUDE (b), CONSTRAINT uc UNIQUE NULLS NOT DISTINCT (c) INCLUDE (b, a) DEFERRABLE)",
         "INSERT INTO u VALUES (1, 1, 'x', 1), (2, 2, 'x', NULL)",
         "ALTER TABLE u ADD d int DEFAULT 5, ADD UNIQUE (id, d) INCLUDE (c)",
         "CREATE TABLE k (a int REFERENCES u (a) ON UPDATE CASCADE)",

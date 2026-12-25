@@ -5,7 +5,8 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::{backup, rowlock};
+use crate::rowlock::{self, Keep};
+use crate::backup;
 use crate::sql::{self, Prepared, RoleSource, SessionHandle, Settings};
 use crate::{Db, Error, Notification, ReadTransaction, Result, Rows, StatementInfo, SyncMode, Transaction, Value};
 
@@ -174,11 +175,46 @@ impl<'db> Session<'db> {
         self.begin_within(Some(Duration::ZERO))
     }
 
+    /// Transakcja pisząca, która między instrukcjami oddaje pisarza innym ([`Options::concurrent_writes`](crate::Options::concurrent_writes)).
+    /// Działa jak READ COMMITTED w PostgreSQL: każda instrukcja widzi własne zmiany transakcji i wszystko, co inni zdążyli zatwierdzić,
+    /// a zmieniony wiersz jest zajęty do końca transakcji. Kto chce go zmienić, czeka; dwie transakcje, które czekają na siebie nawzajem,
+    /// dają błąd `40P01`. Bez tej opcji to samo co [`begin`](Session::begin).
+    ///
+    /// ```
+    /// use jadeite::{Db, Options};
+    /// let db = Db::memory_with(Options { concurrent_writes: true, ..Options::default() })?;
+    /// db.execute("CREATE TABLE t (id INT PRIMARY KEY)", &[])?;
+    /// let (a, b) = (db.session(), db.session());
+    /// let (mut first, mut second) = (a.begin_concurrent()?, b.begin_concurrent()?);
+    /// first.execute("INSERT INTO t VALUES (1)", &[])?;
+    /// second.execute("INSERT INTO t VALUES (2)", &[])?; // nie czeka na pierwszą
+    /// first.commit()?;
+    /// second.commit()?;
+    /// # Ok::<(), jadeite::Error>(())
+    /// ```
+    pub fn begin_concurrent(&self) -> Result<Transaction<'db>> {
+        if !self.db.locks.concurrent {
+            return self.begin();
+        }
+        let owns = self.handle.open_block();
+        let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
+        let view = self.db.pager.draft();
+        let mut tx = Transaction::new(view, self.db.0, owner).concurrent();
+        tx.scope = Scope::Session { handle: self.handle.clone(), owns };
+        Ok(tx)
+    }
+
+    /// Czy transakcje oddają pisarza między instrukcjami?
+    #[doc(hidden)]
+    pub fn writes_concurrently(&self) -> bool {
+        self.db.locks.concurrent
+    }
+
     /// Transakcja należy do bloku sesji: blokady wierszy założone w nim wcześniej są jej własne.
     fn begin_within(&self, timeout: Option<Duration>) -> Result<Transaction<'db>> {
         let owns = self.handle.open_block();
         let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
-        let view = match self.db.writer(owner, timeout) {
+        let view = match self.db.writer_alone(owner, timeout) {
             Ok(v) => v,
             Err(e) => {
                 if owns {
@@ -204,13 +240,16 @@ impl<'db> Session<'db> {
         }
         let locks = &self.db.locks;
         let mark = locks.count(owner);
-        let nowait = p.lock().is_some_and(|l| l.nowait).then_some(Duration::ZERO);
+        let nowait = p.lock().is_some_and(|l| l.nowait).then_some(Duration::ZERO).filter(|_| !locks.concurrent); // tam zajęty pisarz nie znaczy, że zajęty jest wiersz
         loop {
+            if locks.concurrent {
+                locks.pass_gate(owner)?;
+            }
             let mut view = self.db.take_writer(owner, nowait).map_err(|e| match e {
                 Error::Busy if nowait.is_some() => sql::lock_not_available(),
                 e => e,
             })?;
-            let guard = rowlock::enter(locks, owner, true, true);
+            let guard = rowlock::enter(locks, owner, Keep::Selected, true);
             let result = self.db.sql.run(&mut view, &p, sql, params, None, &self.handle.current(), None, false);
             let result = result.and_then(|(_, rows)| rows.ok_or_else(sql::no_rows)?.into_ready::<'static>());
             let (blocker, whole) = (rowlock::take_retry(), rowlock::take_whole());

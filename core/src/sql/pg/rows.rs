@@ -233,7 +233,7 @@ pub fn comments(d: &Dump) -> Vec<Comment> {
             Rule::Foreign(i, j) => &d.tables[i].foreign[j].comment,
             Rule::Check(i, j) => &d.tables[i].checks[j].comment,
             Rule::Domain(i, j) => &d.types.domains[i].checks[j].comment,
-            Rule::NotNull(..) | Rule::DomainNotNull(_) => continue,
+            Rule::NotNull(..) | Rule::DomainNotNull(_) | Rule::Trigger(_) => continue,
         };
         add(2606, k.oid, 0, text);
     }
@@ -252,7 +252,7 @@ pub fn comments(d: &Dump) -> Vec<Comment> {
     out
 }
 
-fn trigger<'d>(d: &'d Dump, p: &super::Part) -> &'d Trigger {
+pub(super) fn trigger<'d>(d: &'d Dump, p: &super::Part) -> &'d Trigger {
     if p.view { &d.views[p.owner].triggers[p.at] } else { &d.tables[p.owner].triggers[p.at] }
 }
 
@@ -893,6 +893,7 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
             for k in &d.constraints {
                 let table = match k.is {
                     Rule::Key(i) | Rule::Index(i, _) | Rule::Foreign(i, _) | Rule::Check(i, _) | Rule::NotNull(i, _) => Some(&d.tables[i]),
+                    Rule::Trigger(i) => Some(&d.tables[d.triggers[i].owner]),
                     Rule::Domain(..) | Rule::DomainNotNull(_) => None,
                 };
                 let domain = match k.is {
@@ -951,6 +952,7 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                         let x = &d.types.domains[i].checks[j];
                         (valid, text) = (x.validated, t(&x.expr));
                     }
+                    (Rule::Trigger(i), _) => (kind, defer) = ('t', trigger(d, &d.triggers[i]).defer),
                     _ => kind = 'n',
                 }
                 let [update, delete, matching] = actions;
@@ -982,9 +984,10 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
             }
         }
         "pg_trigger" => {
-            out = start("oid tgrelid tgname tgfoid tgtype tgenabled tgdeferrable tginitdeferred tgnargs tgattr tgargs tgqual tgoldtable tgnewtable");
-            for x in &d.triggers {
+            out = start("oid tgrelid tgname tgfoid tgtype tgenabled tgconstraint tgdeferrable tginitdeferred tgnargs tgattr tgargs tgqual tgoldtable tgnewtable");
+            for (i, x) in d.triggers.iter().enumerate() {
                 let tr = trigger(d, x);
+                let rule = d.constraints.iter().find(|k| k.is == Rule::Trigger(i));
                 let args = tr.args.iter().flat_map(|a| a.bytes().chain([0])).collect();
                 out.push([
                     o(x.oid),
@@ -993,6 +996,7 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                     o(d.proc_of(&tr.function_schema, &tr.function)),
                     i2(Dump::trigger_bits(tr)),
                     c(if tr.disabled { 'D' } else { 'O' }),
+                    o(rule.map_or(0, |k| k.oid)),
                     b(tr.defer != Deferral::Never),
                     b(tr.defer == Deferral::Deferred),
                     i2(tr.args.len()),
@@ -1258,6 +1262,11 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                 }
             }
             for k in &d.constraints {
+                if let Rule::Trigger(i) = k.is {
+                    add(CONSTRAINT, k.oid, RELATION, trigger_relation(d, &d.triggers[i]), 0, 'a');
+                    add(2620, d.triggers[i].oid, CONSTRAINT, k.oid, 0, 'i');
+                    continue;
+                }
                 let (Rule::Key(i) | Rule::Index(i, _) | Rule::Foreign(i, _) | Rule::Check(i, _) | Rule::NotNull(i, _)) = k.is else { continue };
                 let table = &d.tables[i];
                 add(CONSTRAINT, k.oid, RELATION, d.relation_oid(&table.schema, &table.name), 0, 'a');

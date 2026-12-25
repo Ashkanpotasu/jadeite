@@ -61,6 +61,9 @@ fn require_existing_schema(w: &mut WriteView, env: Env, name: &Name) -> Result<S
     if name.text == temp::ALIAS || temp::is_temp_schema(&name.text) {
         return Err(sql_err_at("0A000", "cannot move objects into or out of temporary schemas", name.pos));
     }
+    if name.text == "pg_catalog" {
+        return Err(sql_err_at("42501", "permission denied to create objects in schema \"pg_catalog\"", name.pos).with_detail("System catalog modifications are currently disallowed."));
+    }
     check_user_schema(name)?;
     if !env.shared.objects.schema_exists(&mut *w, env.private, &name.text)? {
         return Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", name.text), name.pos));

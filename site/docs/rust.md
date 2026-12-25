@@ -28,6 +28,9 @@ tx.commit()?;                                // dropping tx without commit rolls
 `db.execute` and `db.query` commit on their own. A second writer waits up to `Options::busy_timeout` (10 seconds by default) and then gets
 `Error::Busy`.
 
+With `Options { concurrent_writes: true, .. }` transactions started by `Session::begin_concurrent()` can write at the same time (0.13.0). They wait for each other only over the same rows and unique values;
+`db.begin()` still has the database to itself.
+
 ### Sessions
 
 `SET` needs a session, which remembers settings like a PostgreSQL connection. Every JDBC connection has its own.

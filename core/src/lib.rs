@@ -38,6 +38,7 @@ mod btree;
 mod cache;
 mod compress;
 mod crypto;
+mod draft;
 mod error;
 mod interrupt;
 mod overflow;
@@ -92,6 +93,7 @@ pub use sql::{
 use btree::{BTree, Root, Source};
 use pager::{Pager, Snapshot, WriteView};
 use session::{Scope, ScopeMark};
+use rowlock::Keep;
 use sql::{Deferred, Settings};
 use storage::{FileStorage, MemStorage, Storage};
 
@@ -137,6 +139,10 @@ pub struct Options {
     /// Gdy zapis do archiwum się nie uda, WAL nie jest czyszczony (rośnie do udanej próby), a błąd
     /// zgłasza [`Db::checkpoint`]. Domyślnie brak archiwum.
     pub wal_archive: Option<PathBuf>,
+    /// Kilku piszących naraz: transakcja z [`Session::begin_concurrent`] trzyma pisarza tylko na czas jednej instrukcji i zatwierdzenia,
+    /// a poza tym blokuje pojedyncze wiersze, jak w PostgreSQL. Przydaje się, gdy transakcje między zapisami liczą albo na coś czekają.
+    /// Domyślnie wyłączone: pisze jedna transakcja naraz.
+    pub concurrent_writes: bool,
 }
 
 impl Default for Options {
@@ -148,6 +154,7 @@ impl Default for Options {
             password: None,
             compression: true,
             wal_archive: None,
+            concurrent_writes: false,
         }
     }
 }
@@ -257,7 +264,7 @@ impl Db {
 
     pub(crate) fn open_storage(db: Box<dyn Storage>, wal: Box<dyn Storage>, options: Options) -> Result<Db> {
         let pager = Pager::open(db, wal, &options)?;
-        let locks = Arc::new(rowlock::Locks::new(pager.holder(), pager.busy_timeout()));
+        let locks = Arc::new(rowlock::Locks::new(pager.holder(), pager.busy_timeout(), options.concurrent_writes));
         let db = Db { pager, sql: sql::Shared::default(), locks, hub: Arc::default(), logins: Arc::default() };
         db.bury_orphans();
         Ok(db)
@@ -311,14 +318,31 @@ impl Db {
     /// czeka do `busy_timeout`, potem zwraca [`Error::Busy`].
     pub fn begin(&self) -> Result<Transaction<'_>> {
         let owner = rowlock::new_owner();
-        Ok(Transaction::new(self.writer(owner, None)?, self, owner))
+        Ok(Transaction::new(self.writer_alone(owner, None)?, self, owner))
     }
 
     /// Jak [`begin`](Db::begin), ale bez czekania: gdy pisze ktoś inny, od razu [`Error::Busy`].
     /// Odpowiada `SELECT ... FOR UPDATE NOWAIT` (sterownik JDBC otwiera tak transakcję dla takiej instrukcji).
     pub fn try_begin(&self) -> Result<Transaction<'_>> {
         let owner = rowlock::new_owner();
-        Ok(Transaction::new(self.writer(owner, Some(Duration::ZERO))?, self, owner))
+        Ok(Transaction::new(self.writer_alone(owner, Some(Duration::ZERO))?, self, owner))
+    }
+
+    /// Pisarz do końca transakcji. Przy kilku piszących najpierw muszą skończyć ci, którzy mają zmiany: inaczej transakcja trafiłaby na ich
+    /// blokady z pisarzem w ręku, a bez pisarza oni nie skończą.
+    fn writer_alone(&self, owner: u64, timeout: Option<Duration>) -> Result<WriteView<'_>> {
+        if !self.locks.concurrent {
+            return self.writer(owner, timeout);
+        }
+        self.tidy();
+        let timeout = timeout.unwrap_or(self.pager.busy_timeout());
+        loop {
+            let _gate = self.locks.wait_alone(owner, timeout)?;
+            let view = self.take_writer(owner, Some(timeout))?;
+            if !self.locks.others_changed(owner) {
+                return Ok(view);
+            }
+        }
     }
 
     /// Pisarz dla transakcji `owner`. Bez własnych blokad wierszy najpierw osłona ([`rowlock::GRACE`]).
@@ -349,21 +373,34 @@ impl Db {
 
     /// Instrukcja we własnej transakcji piszącej. Gdy trafi na cudzą blokadę wiersza, oddaje pisarza, czeka i zaczyna od nowa.
     fn autocommit<T>(&self, owner: u64, timeout: Option<Duration>, settings: &Settings, retry: bool, mut op: impl FnMut(&mut WriteView<'_>) -> Result<T>) -> Result<T> {
+        // procedura z `COMMIT` nie może zacząć się od nowa, więc od razu ma bazę dla siebie
+        let mut alone = !retry;
         loop {
-            let mut view = self.writer(owner, timeout)?;
+            let mut view = if alone { self.writer_alone(owner, timeout)? } else { self.writer(owner, timeout)? };
             let notifier = settings.temp().map(|t| &t.notifier);
             let before = notifier.map(|n| n.mark()).unwrap_or_default();
-            let guard = rowlock::enter(&self.locks, owner, false, retry);
+            let notices = sql::notice_count();
+            // instrukcja zacznie się od nowa, więc i jej powiadomienia
+            let restart = || {
+                if let Some(n) = notifier {
+                    n.restore(before);
+                }
+                sql::forget_notices(notices);
+            };
+            let guard = rowlock::enter(&self.locks, owner, Keep::Nothing, retry);
             let result = op(&mut view);
             let blocker = rowlock::take_retry();
             drop(guard);
             match (result, blocker) {
                 (Err(_), Some(b)) if retry => {
                     drop(view);
-                    if let Some(n) = notifier {
-                        n.restore(before); // instrukcja zacznie się od nowa, więc i jej powiadomienia
-                    }
+                    restart();
                     self.locks.wait_owner(owner, b)?;
+                }
+                (Ok(_), _) if self.locks.concurrent && view.is_disruptive() && self.locks.others_changed(owner) => {
+                    drop(view);
+                    restart();
+                    alone = true; // zmiana schematu zaczeka, aż skończą ci, którzy mają już swoje zmiany
                 }
                 (result, _) => {
                     let value = result?;
@@ -691,14 +728,43 @@ pub struct Transaction<'db> {
     failed: bool,
     /// Właściciel blokad wierszy: własne blokady nie przeszkadzają w zapisie.
     owner: u64,
+    /// Brudnopis: pisarz jest tu tylko w trakcie instrukcji.
+    draft: bool,
+    /// Transakcja zaczęła jako brudnopis.
+    drafted: bool,
+    /// Wsad: pisarz zostaje między instrukcjami, póki nie trzeba na nikogo czekać.
+    held: bool,
+    replayed: usize,
 }
 
 struct SavepointMark {
     name: String,
-    pages: pager::Mark,
+    pages: Pages,
     settings: ScopeMark,
     deferred: Deferred,
 }
+
+/// Stan stron w chwili savepointu.
+enum Pages {
+    Full(pager::Mark),
+    /// Miejsce w dzienniku brudnopisu.
+    Draft(draft::Place),
+}
+
+/// Co ma zrobić transakcja po instrukcji wykonanej w brudnopisie.
+enum After<T> {
+    Done(T),
+    /// Trafiła na blokadę tej transakcji: poczekać i zacząć od nowa.
+    Wait(u64),
+    /// Trafiła na zajętą blokadę doradczą: tak samo.
+    Advisory(advisory::Key, bool),
+    /// Trzeba mieć bazę dla siebie i zacząć od nowa.
+    Alone,
+}
+
+/// Ile zmian transakcja może w sumie powtórzyć przy przenoszeniu brudnopisu, zanim weźmie pisarza na stałe. Bez tego transakcja z tysiącami
+/// małych instrukcji obok innych piszących spędzałaby coraz więcej czasu na powtarzaniu.
+const MAX_REPLAYED: usize = 100_000;
 
 impl<'db> Transaction<'db> {
     fn new(view: WriteView<'db>, db: &'db Db, owner: u64) -> Self {
@@ -711,7 +777,17 @@ impl<'db> Transaction<'db> {
             savepoints: Vec::new(),
             failed: false,
             owner,
+            draft: false,
+            drafted: false,
+            held: false,
+            replayed: 0,
         }
+    }
+
+    /// Transakcja, która oddaje pisarza między instrukcjami ([`Options::concurrent_writes`]).
+    fn concurrent(mut self) -> Self {
+        (self.draft, self.drafted) = (true, true);
+        self
     }
 
     /// Widok do dalszej pracy albo [`Error::TransactionAborted`] po błędzie.
@@ -729,6 +805,7 @@ impl<'db> Transaction<'db> {
             self.view = None; // Drop widoku = rollback
         } else {
             self.failed = true;
+            self.park();
         }
     }
 
@@ -753,8 +830,10 @@ impl<'db> Transaction<'db> {
     /// # Ok::<(), jadeite::Error>(())
     /// ```
     pub fn savepoint(&mut self, name: &str) -> Result<()> {
+        let draft = self.draft;
         let view = self.view()?;
-        match view.savepoint() {
+        let pages = if draft { Ok(Pages::Draft(view.place())) } else { view.savepoint().map(Pages::Full) };
+        match pages {
             Ok(pages) => {
                 let settings = self.scope.mark();
                 self.savepoints.push(SavepointMark { name: name.to_string(), pages, settings, deferred: self.deferred.clone() });
@@ -777,8 +856,17 @@ impl<'db> Transaction<'db> {
             return Err(sql::no_savepoint(name));
         };
         let mark = &self.savepoints[i];
-        view.rollback_to(&mark.pages);
-        let kept = sql::keep_sequences(view);
+        let kept = match &mark.pages {
+            Pages::Full(m) => {
+                view.rollback_to(m);
+                sql::keep_sequences(view)
+            }
+            Pages::Draft(place) => {
+                view.undo_to(*place); // sekwencje zapisze commit
+                view.park();
+                Ok(())
+            }
+        };
         self.scope.restore(&mark.settings);
         self.deferred = mark.deferred.clone();
         self.savepoints.truncate(i + 1);
@@ -843,7 +931,7 @@ impl<'db> Transaction<'db> {
     /// Iteruje po kluczach w zakresie (widzi zmiany tej transakcji). Iterator przerwanej
     /// transakcji od razu zwraca [`Error::TransactionAborted`].
     pub fn range(&mut self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_> {
-        match self.view() {
+        match self.solo().and_then(|()| self.view()) {
             Ok(v) => Iter::new(Source::Borrowed(v), Root::Kv, start, end),
             Err(e) => Iter::failed(e),
         }
@@ -854,7 +942,7 @@ impl<'db> Transaction<'db> {
     }
 
     pub fn prefix(&mut self, prefix: &[u8]) -> Iter<'_> {
-        match self.view() {
+        match self.solo().and_then(|()| self.view()) {
             Ok(v) => prefix_iter(Source::Borrowed(v), prefix),
             Err(e) => Iter::failed(e),
         }
@@ -1007,21 +1095,30 @@ impl<'db> Transaction<'db> {
     pub fn settle(&mut self, sql: &str, params: &mut [Value], open: Vec<(usize, Open)>, settled: &mut Settled) -> Result<()> {
         let db = self.db;
         let settings = self.scope.current();
+        self.resume()?;
         let view = self.view()?;
         let private = view.schema_changed();
-        db.sql.settle_in(view, private, sql, params, open, &settings, settled)
+        let result = db.sql.settle_in(view, private, sql, params, open, &settings, settled);
+        self.park();
+        result
     }
 
     /// Instrukcja SQL w tej transakcji. Gdy trafi na cudzą blokadę wiersza, a transakcja jeszcze nic nie zmieniła, pisarz wraca
     /// na czas czekania (inni piszą dalej), a instrukcja wykonuje się od nowa; inaczej czeka z pisarzem w ręku.
     fn sql<T>(&mut self, mut op: impl FnMut(&mut WriteView<'_>, &mut Scope, &Mutex<Deferred>) -> Result<T>) -> Result<T> {
+        if self.draft {
+            // `None` = od teraz zwykła transakcja z pisarzem w ręku
+            if let Some(value) = self.draft_sql(&mut op, false)? {
+                return Ok(value);
+            }
+        }
         loop {
             let view = match &mut self.view {
                 Some(v) if !self.failed => v,
                 _ => return Err(Error::TransactionAborted),
             };
             let retry = self.savepoints.is_empty() && view.untouched();
-            let guard = rowlock::enter(&self.db.locks, self.owner, false, retry);
+            let guard = rowlock::enter(&self.db.locks, self.owner, Keep::Nothing, retry);
             let before = retry.then(|| self.deferred.clone());
             let deferred = Mutex::new(std::mem::take(&mut self.deferred));
             // Panika w środku instrukcji (łapie ją np. warstwa JDBC) zostawia transakcję przerwaną, a nie zmienioną do połowy.
@@ -1045,6 +1142,186 @@ impl<'db> Transaction<'db> {
         }
     }
 
+    /// Instrukcja w brudnopisie: pisarz jest potrzebny tylko na jej czas. `None` = nie da się jej tak wykonać; transakcja ma już pisarza na stałe,
+    /// a instrukcję trzeba zacząć od nowa. `keep` = zostawia pisarza także po udanej instrukcji (zatwierdzanie).
+    #[cold]
+    #[inline(never)]
+    fn draft_sql<T>(&mut self, op: &mut impl FnMut(&mut WriteView<'_>, &mut Scope, &Mutex<Deferred>) -> Result<T>, keep: bool) -> Result<Option<T>> {
+        let db = self.db;
+        loop {
+            self.resume()?;
+            let settings = self.scope.current();
+            let before = (settings.temp().map(|t| t.before_statement()), self.deferred.clone(), sql::notice_count());
+            let place = self.view()?.place();
+            let next = match self.draft_step(op) {
+                Ok(next) => next,
+                Err(e) => {
+                    self.fail();
+                    return Err(e);
+                }
+            };
+            if let After::Done(value) = next {
+                if !keep {
+                    self.park();
+                }
+                return Ok(Some(value));
+            }
+            let view = self.view()?;
+            view.undo_to(place);
+            if let (Some(t), Some(mark)) = (settings.temp(), &before.0) {
+                t.undo_statement(mark);
+            }
+            self.deferred = before.1;
+            sql::forget_notices(before.2);
+            let result = match next {
+                After::Wait(owner) => {
+                    if let Some(v) = &mut self.view {
+                        v.park();
+                    }
+                    self.db.locks.wait_owner(self.owner, owner)
+                }
+                After::Advisory(key, shared) => {
+                    if let Some(v) = &mut self.view {
+                        v.park();
+                    }
+                    settings.temp().map_or(Ok(()), |t| t.advisory.wait(db.sql.advisory(), key, shared))
+                }
+                _ => self.solo(),
+            };
+            if let Err(e) = result {
+                self.fail();
+                return Err(e);
+            }
+            if !self.draft {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Jedno wykonanie instrukcji w brudnopisie, z pisarzem w ręku.
+    fn draft_step<T>(&mut self, op: &mut impl FnMut(&mut WriteView<'_>, &mut Scope, &Mutex<Deferred>) -> Result<T>) -> Result<After<T>> {
+        let locks = &self.db.locks;
+        let Some(view) = self.view.as_mut().filter(|_| !self.failed) else { return Err(Error::TransactionAborted) };
+        let guard = rowlock::enter(locks, self.owner, Keep::Changes, true);
+        let deferred = Mutex::new(std::mem::take(&mut self.deferred));
+        self.failed = true; // panika zostawia transakcję przerwaną, jak w `sql`
+        let result = op(view, &mut self.scope, &deferred);
+        self.failed = false;
+        self.deferred = deferred.into_inner().unwrap_or_else(|e| e.into_inner());
+        let (blocker, whole, advisory) = (rowlock::take_retry(), rowlock::take_whole(), rowlock::take_advisory());
+        drop(guard);
+        if let Scope::Session { handle, .. } = &self.scope {
+            handle.keep_locks(locks);
+        }
+        if whole {
+            return Ok(After::Alone);
+        }
+        match (result, blocker) {
+            (Err(_), Some(b)) => Ok(After::Wait(b)),
+            (Err(_), None) if let Some((key, shared)) = advisory => Ok(After::Advisory(key, shared)),
+            (Err(e), None) => Err(e),
+            (Ok(value), _) => {
+                if view.is_unlogged() || !view.gather_pages()? {
+                    // tego, co zrobiła instrukcja, nie ma w dzienniku, a savepointy powstaną z niego na nowo
+                    if locks.others_changed(self.owner) || !self.savepoints.is_empty() {
+                        return Ok(After::Alone);
+                    }
+                    self.own_writer()?; // nikt inny nic nie zaczął, więc pisarz może zostać, a wynik jest dobry
+                } else if view.has_draft() {
+                    locks.declare(self.owner);
+                }
+                Ok(After::Done(value))
+            }
+        }
+    }
+
+    /// Pisarz z powrotem w ręku i zmiany przeniesione na najnowszy stan bazy. Poza brudnopisem nic nie robi.
+    fn resume(&mut self) -> Result<()> {
+        if !self.draft || self.failed {
+            return Ok(());
+        }
+        let db = self.db;
+        let result = (|| {
+            let Some(view) = &mut self.view else { return Err(Error::TransactionAborted) };
+            if view.is_parked() {
+                db.tidy();
+                db.locks.pass_gate(self.owner)?;
+            }
+            self.replayed += view.resume(db.pager.busy_timeout())?;
+            view.set_holder(self.owner);
+            Ok(())
+        })();
+        match result {
+            Err(e) => {
+                self.fail();
+                Err(e)
+            }
+            Ok(()) if self.replayed > MAX_REPLAYED => self.solo(),
+            Ok(()) => Ok(()),
+        }
+    }
+
+    fn park(&mut self) {
+        if self.draft
+            && !self.held
+            && let Some(v) = &mut self.view
+        {
+            v.park();
+        }
+    }
+
+    /// Kończy brudnopis: czeka, aż skończą inni, i zatrzymuje pisarza do końca transakcji. Poza brudnopisem nic nie robi.
+    fn solo(&mut self) -> Result<()> {
+        if !self.draft {
+            return Ok(());
+        }
+        let db = self.db;
+        let timeout = db.pager.busy_timeout();
+        self.replayed = 0;
+        loop {
+            let Some(view) = self.view.as_mut().filter(|_| !self.failed) else { return Err(Error::TransactionAborted) };
+            view.park();
+            let gate = db.locks.wait_alone(self.owner, timeout)?;
+            view.resume(timeout)?;
+            view.set_holder(self.owner);
+            drop(gate);
+            if !db.locks.others_changed(self.owner) {
+                return self.own_writer();
+            }
+        }
+    }
+
+    /// Brudnopis z pisarzem w ręku staje się zwykłą transakcją.
+    fn own_writer(&mut self) -> Result<()> {
+        let Some(view) = &mut self.view else { return Err(Error::TransactionAborted) };
+        if self.savepoints.is_empty() {
+            view.stop_draft();
+        } else {
+            let place = |s: &SavepointMark| match s.pages {
+                Pages::Draft(p) => p,
+                Pages::Full(_) => draft::Place::default(),
+            };
+            let places: Vec<_> = self.savepoints.iter().map(place).collect();
+            for (s, m) in self.savepoints.iter_mut().zip(view.settle_draft(&places)?) {
+                s.pages = Pages::Full(m);
+            }
+        }
+        self.draft = false;
+        Ok(())
+    }
+
+    /// Wsad: do [`end_batch`](Self::end_batch) pisarz zostaje przy transakcji także między instrukcjami.
+    #[doc(hidden)]
+    pub fn start_batch(&mut self) {
+        self.held = true;
+    }
+
+    #[doc(hidden)]
+    pub fn end_batch(&mut self) {
+        self.held = false;
+        self.park();
+    }
+
     /// Zatwierdza transakcję. Po powrocie zmiany widzą nowi czytelnicy, a w trybie
     /// [`SyncMode::Full`] są też trwałe (chyba że sesja ma `synchronous_commit = off`). Przy błędzie transakcja jest wycofana.
     ///
@@ -1056,14 +1333,24 @@ impl<'db> Transaction<'db> {
             let db = self.db;
             self.savepoints.clear(); // nie ma już do czego wracać
             let started = self.started;
-            self.sql(|view, scope, deferred| db.sql.before_commit(view, &scope.current(), deferred, started))?;
+            let mut check = |view: &mut WriteView<'_>, scope: &mut Scope, deferred: &Mutex<Deferred>| db.sql.before_commit(view, &scope.current(), deferred, started);
+            if !self.draft || self.draft_sql(&mut check, true)?.is_none() {
+                self.sql(check)?;
+            }
+        }
+        if self.drafted && !self.failed && self.view.is_some() {
+            self.finish_draft()?;
         }
         match self.view.take() {
             Some(_) if self.failed => Err(Error::TransactionAborted), // Drop widoku = rollback
             Some(v) => {
                 let settings = self.scope.current();
                 let turn = settings.temp().and_then(|t| t.notifier.turn());
-                v.commit_as(settings.waits_for_disk(self.db.pager.sync_mode()))?;
+                if !v.is_parked() {
+                    // Blokady wierszy zwalnia dopiero koniec bloku sesji. Nie wolno wcześniej, choć pisarz jest już wolny: kto na nie czeka, mógłby
+                    // przeczytać wiersz ze snapshotu, w którym tego commitu jeszcze nie widać.
+                    v.commit_as(settings.waits_for_disk(self.db.pager.sync_mode()))?;
+                }
                 if let Some(t) = turn {
                     t.publish();
                 }
@@ -1074,10 +1361,23 @@ impl<'db> Transaction<'db> {
         }
     }
 
+    /// Przed zatwierdzeniem: brudnopis na najnowszym stanie i zapisane stany sekwencji. Bez zmian pisarz nie jest potrzebny.
+    fn finish_draft(&mut self) -> Result<()> {
+        let db = self.db;
+        if self.draft && !self.view()?.has_draft() && self.view()?.is_parked() {
+            return Ok(());
+        }
+        self.resume()?;
+        let view = self.view()?;
+        view.stop_draft();
+        db.sql.flush_sequences(view)
+    }
+
     /// Wycofuje transakcję (to samo robi porzucenie jej bez `commit`).
     pub fn rollback(self) {}
 
     fn run<T>(&mut self, op: impl FnOnce(&mut BTree<&mut WriteView<'_>>) -> Result<T>) -> Result<T> {
+        self.solo()?;
         self.view()?;
         let Some(view) = self.view.as_mut() else { return Err(Error::TransactionAborted) };
         self.failed = true; // jak w `sql`: panika nie może zostawić drzewa zmienionego do połowy

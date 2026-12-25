@@ -334,6 +334,7 @@ impl Spot {
             Some(id) if !renumber => id + 1,
             last => next_row_id(&mut BTree::new(&mut *w, self.t.tree()))?.max(last.map_or(0, |id| id + 1)),
         };
+        let next = rowlock::row_id(self.t.id, next);
         self.last_id = Some(next);
         Ok(next.to_be_bytes().to_vec())
     }
@@ -343,9 +344,11 @@ impl Spot {
         let t = &self.t;
         encoded.clear();
         encode_row_into(encoded, t, row);
+        check_key(t, key)?;
         if !BTree::new(&mut *w, t.tree()).insert_new(key, encoded)? {
             return Err(duplicate(t, &t.pk_name, &t.primary_key, row));
         }
+        hold_key(t, key)?;
         t.indexes.iter().try_for_each(|ix| add_index_entry(w, env, t, ix, key, row))?;
         env.touch(t, key);
         Ok(())

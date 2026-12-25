@@ -1516,11 +1516,13 @@ pub fn create<P: PageWrite>(p: &mut P) -> Result<PageId> {
 }
 
 /// Dodaje wiersz (`stored` = wpis z [`entry_value`]).
-pub fn insert<P: PageWrite>(p: P, ix: &Index, key: &[u8], stored: &[u8]) -> Result<()> {
+pub fn insert<P: PageWrite>(mut p: P, ix: &Index, key: &[u8], stored: &[u8]) -> Result<()> {
+    p.note_unlogged(false);
     Graph::open(p, ix)?.insert(key, stored)
 }
 
-pub fn delete<P: PageWrite>(p: P, ix: &Index, key: &[u8]) -> Result<()> {
+pub fn delete<P: PageWrite>(mut p: P, ix: &Index, key: &[u8]) -> Result<()> {
+    p.note_unlogged(false);
     Graph::open(p, ix)?.delete(key)
 }
 

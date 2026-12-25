@@ -1834,7 +1834,36 @@ pub(super) fn index_key_text(w: &mut WriteView, env: Env, t: &Table, ix: &catalo
     format!("Key ({})=({})", names.join(", "), values.join(", "))
 }
 
+/// Zajmuje wartość wiersza w indeksie, który pilnuje powtórzeń, a bez `hold` tylko czeka na tych, którzy ją zajęli ([`rowlock::check_value`]).
+#[cold]
+#[inline(never)]
+fn claim_value(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, key: &[u8], row: &[Value], hold: bool) -> Result<()> {
+    if !rowlock::drafting() {
+        return Ok(());
+    }
+    let claim = if hold { rowlock::hold_value } else { rowlock::check_value };
+    if ix.unique {
+        return entries_of(w, env, t, ix, row, key)?.iter().try_for_each(|(k, _)| claim(t.id, &t.name, ix.root, k));
+    }
+    if ix.is_unique() {
+        // UNIQUE DEFERRABLE: wpis ma na końcu klucz wiersza, a wspólna jest tylko jego początkowa część
+        let values: Vec<Value> = ix.columns.iter().map(|&c| row[c].clone()).collect();
+        return claim(t.id, &t.name, ix.root, &super::codec::index_prefix(ix, &values));
+    }
+    if !ix.exclude.is_empty() {
+        let values: Vec<Value> = {
+            let cx = ix.calls.then(|| env.cx_read_only(Source::Borrowed(w)));
+            part_values(ix, row, cx.as_ref().map(|c| c as _))?.into_iter().map(Cow::into_owned).collect()
+        };
+        return claim(t.id, &t.name, ix.root, &gist::equal_prefix(t, ix, &values));
+    }
+    Ok(())
+}
+
 pub(super) fn add_index_entry(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, key: &[u8], row: &[Value]) -> Result<()> {
+    if rowlock::active() {
+        claim_value(w, env, t, ix, key, row, false)?;
+    }
     if ix.hnsw.is_some() {
         for (k, v) in entries_of(w, env, t, ix, row, key)? {
             super::hnsw::insert(&mut *w, ix, &k, &v)?;
@@ -1852,10 +1881,16 @@ pub(super) fn add_index_entry(w: &mut WriteView, env: Env, t: &Table, ix: &catal
             return Err(e);
         }
     }
+    if rowlock::active() {
+        claim_value(w, env, t, ix, key, row, true)?;
+    }
     Ok(())
 }
 
 fn remove_index_entry(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, key: &[u8], row: &[Value]) -> Result<()> {
+    if rowlock::active() {
+        claim_value(w, env, t, ix, key, row, true)?;
+    }
     if ix.hnsw.is_some() {
         if !entries_of(w, env, t, ix, row, key)?.is_empty() {
             super::hnsw::delete(&mut *w, ix, key)?;
@@ -1876,10 +1911,24 @@ fn remove_index_entry(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Inde
 }
 
 fn insert_row(w: &mut WriteView, env: Env, t: &Table, key: &[u8], row: &[Value]) -> Result<()> {
+    check_key(t, key)?;
     if !BTree::new(&mut *w, t.tree()).insert_new(key, &encode_row(t, row))? {
         return Err(duplicate(t, &t.pk_name, &t.primary_key, row));
     }
+    hold_key(t, key)?;
     t.indexes.iter().try_for_each(|ix| add_index_entry(w, env, t, ix, key, row))
+}
+
+/// Przed wstawieniem wiersza: czeka, gdy ten klucz zajęła inna transakcja ([`rowlock::check_value`]).
+#[inline]
+pub(super) fn check_key(t: &Table, key: &[u8]) -> Result<()> {
+    if rowlock::active() { rowlock::check_value(t.id, &t.name, 0, key) } else { Ok(()) }
+}
+
+/// Po wstawieniu: klucz jest zajęty do końca transakcji.
+#[inline]
+pub(super) fn hold_key(t: &Table, key: &[u8]) -> Result<()> {
+    if rowlock::active() { rowlock::hold_value(t.id, &t.name, 0, key) } else { Ok(()) }
 }
 
 fn target_column(t: &Table, n: &Name) -> Result<usize> {
@@ -2331,12 +2380,16 @@ fn find_conflict(
     for &arb in arbiters {
         match arb {
             Arbiter::PrimaryKey => {
+                check_key(t, key)?;
                 if let Some(bytes) = BTree::new(&mut *w, t.tree()).get(key)? {
                     return Ok(Some((key.to_vec(), decode_row(t, key, &bytes)?)));
                 }
             }
             Arbiter::Index(i) => {
                 let ix = &t.indexes[i];
+                if rowlock::active() {
+                    claim_value(w, env, t, ix, key, row, false)?;
+                }
                 if !ix.exclude.is_empty() {
                     let Some((existing_key, ..)) = exclusion_conflict(w, env, t, ix, row, false)? else { continue };
                     let bytes = BTree::new(&mut *w, t.tree())
@@ -2886,7 +2939,7 @@ fn add_index_entry_into(
     idx_key: &mut Vec<u8>,
     idx_val: &mut Vec<u8>,
 ) -> Result<()> {
-    if !ix.is_btree() || ix.calls {
+    if !ix.is_btree() || ix.calls || !ix.unique && ix.is_unique() {
         return add_index_entry(w, env, t, ix, key, row);
     }
     if !index_entry_into(t, ix, row, key, None, idx_key, idx_val)? {
@@ -2896,10 +2949,16 @@ fn add_index_entry_into(
         let msg = format!("index row size {} exceeds maximum {MAX_KEY_SIZE} for index \"{}\"", idx_key.len(), ix.name);
         return Err(sql_err("54000", msg));
     }
+    if ix.unique && rowlock::active() {
+        rowlock::check_value(t.id, &t.name, ix.root, idx_key)?;
+    }
     if !BTree::new(&mut *w, Root::Fixed(ix.root)).insert_new(idx_key, idx_val)? {
         let mut e = sql_err("23505", format!("duplicate key value violates unique constraint \"{}\"", ix.name));
         set_detail(&mut e, format!("{} already exists.", index_key_text(w, env, t, ix, row)));
         return Err(e);
+    }
+    if ix.unique && rowlock::active() {
+        rowlock::hold_value(t.id, &t.name, ix.root, idx_key)?;
     }
     Ok(())
 }
@@ -3326,6 +3385,7 @@ fn write_cached_row(
         check_row(w, env, t, checks, row)?;
     }
     if t.primary_key.is_empty() {
+        *next_id = rowlock::row_id(t.id, *next_id);
         sc.key.clear();
         sc.key.extend_from_slice(&next_id.to_be_bytes());
         *next_id += 1;
@@ -3338,9 +3398,11 @@ fn write_cached_row(
     }
     sc.encoded.clear();
     encode_row_into(&mut sc.encoded, t, row);
+    check_key(t, &sc.key)?;
     if !BTree::new(&mut *w, t.tree()).insert_new(&sc.key, &sc.encoded)? {
         return Err(duplicate(t, &t.pk_name, &t.primary_key, row));
     }
+    hold_key(t, &sc.key)?;
     for ix in &t.indexes {
         add_index_entry_into(w, env, t, ix, &sc.key, row, &mut sc.idx_key, &mut sc.idx_val)?;
     }
@@ -3711,6 +3773,7 @@ fn clears<'r, P: PageRead>(p: &mut P, env: Env, relation: &'r Relation) -> Resul
         && !t.triggers.iter().any(|tr| !tr.disabled)
         && !env.limited(p, t)?
         && !t.is_partitioned()
+        && !rowlock::drafting() // wyczyszczenia całego drzewa nie da się odtworzyć z brudnopisu
         && !foreign::is_referenced(p, env, t)?
     {
         return Ok(Some(t));

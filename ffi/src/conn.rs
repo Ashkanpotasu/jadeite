@@ -165,6 +165,8 @@ pub struct Conn {
     described: Option<(Box<str>, StatementInfo, Option<jadeite::Prepared>)>,
     /// Skrypt, którego kawałki właśnie przychodzą ([`Conn::import_start`]).
     import: Option<Box<jadeite::Loader>>,
+    /// Trwa wsad ([`Conn::set_batch`]).
+    batch: bool,
     /// Ostatnie pole: pola znikają po kolei, a tabele tymczasowe da się usunąć dopiero po sesji ([`Link`]).
     db: Arc<Link>,
 }
@@ -213,6 +215,7 @@ impl Conn {
             settled: Settled::default(),
             described: None,
             import: None,
+            batch: false,
         }
     }
 
@@ -236,7 +239,7 @@ impl Conn {
         self.open_block();
         self.described = None;
         if self.writer.is_none() {
-            self.begin(None)?;
+            self.begin_alone()?; // skrypt zmienia schemat i dużo danych
         }
         self.import = Some(Box::new(jadeite::Loader::new(jadeite::ImportOptions::default().continue_on_error(continue_on_error))));
         Ok(())
@@ -324,6 +327,18 @@ impl Conn {
             self.on_error();
         }
         result
+    }
+
+    /// Początek i koniec wsadu JDBC: przy `concurrentWrites` pisarz zostaje przy transakcji na cały wsad, a nie na jeden wiersz.
+    pub fn set_batch(&mut self, on: bool) {
+        self.batch = on;
+        if let Some(w) = &mut self.writer {
+            w.with_dependent_mut(|_, tx| match tx {
+                Some(tx) if on => tx.start_batch(),
+                Some(tx) => tx.end_batch(),
+                None => {}
+            });
+        }
     }
 
     /// Wykonuje pojedynczy wiersz wsadu JDBC, używając zapamiętanego `Prepared` w ramach jednej transakcji piszącej.
@@ -622,16 +637,32 @@ impl Conn {
                 Error::Busy => sql_error("55P03", "could not obtain lock on row: another transaction is writing"),
                 e => e,
             })?
+        } else if lock.is_none() && self.isolation == Isolation::ReadCommitted {
+            // bez `concurrentWrites` to zwykłe `begin`
+            Writer::try_new(self.db_arc(), |db| {
+                let mut tx = db.attach(&self.session).begin_concurrent()?;
+                if self.batch {
+                    tx.start_batch();
+                }
+                Ok::<_, Error>(Some(tx))
+            })?
         } else {
-            Writer::try_new(self.db_arc(), |db| db.attach(&self.session).begin().map(Some))?
+            return self.begin_alone();
         };
         self.writer = Some(writer);
+        Ok(())
+    }
+
+    /// Pisarz do końca transakcji.
+    fn begin_alone(&mut self) -> Result<(), Error> {
+        self.writer = Some(Writer::try_new(self.db_arc(), |db| db.attach(&self.session).begin().map(Some))?);
         Ok(())
     }
 
     /// Kończy transakcję bez zatwierdzania.
     fn end(&mut self) {
         self.writer = None; // Drop transakcji = rollback
+        self.batch = false;
         self.reader = None;
         self.described = None;
         self.savepoints.clear();
@@ -776,6 +807,7 @@ impl Settings {
                 "walArchive" if !value.is_empty() => options.wal_archive = Some(value.into()),
                 "walArchive" => options.wal_archive = None,
                 "serverDir" => server_dir = Some(value.into()),
+                "concurrentWrites" => options.concurrent_writes = value.parse().map_err(|_| bad())?,
                 "keepAlive" => keep_alive = value.parse().map_err(|_| bad())?,
                 _ => return Err(sql_error("22023", format!("unknown connection property {key}"))),
             }

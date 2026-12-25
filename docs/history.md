@@ -1820,3 +1820,10 @@ Pierwszy z pięciu kroków uprawnień. Decyzje właściciela: role leżą w plik
 - Przy okazji: `UNIQUE (...) INCLUDE (...)`, `tableoid`, prawdziwe `TG_RELID`, zakaz nazw kolumn systemowych, `regtype` z `pg_typeof`.
 - Sprawdzenie: 133 zapytania porównane z PostgreSQL 19 i zapytania wysyłane przez psql, pgjdbc i DBeavera. Losowe zmiany schematu sprawdzają, czy katalogi zgadzają się ze sobą; znalazły brakujące klasy GIN dla `cidr` i `varchar`, numery typów wektorowych po usunięciu schematu `public` i pomylone numery, gdy typ i indeks mają tę samą nazwę.
 - Testy: `tests/pg_catalog.rs`, `check_catalog` w `schema_changes.rs`, `oid` w testach skrajnych argumentów i psucia stron, plik `format29_oids.jdt`, Java `CatalogTest`, sonda `pg_catalog.sql`.
+
+## 25d: kilku piszących naraz (26 grudnia 2026)
+
+- **Pomysł i wyniki**: [`writers.md`](writers.md), „Jak zostało zrobione B”. Przełącznik `concurrentWrites=true`, domyślnie wyłączony; bez zmiany formatu i protokołu.
+- **Budowa**: `core/src/draft.rs` (lista zmian drzew), `WriteView::{park, resume, settle_draft}` w `pager.rs`, blokady kluczy i wartości oraz „bramka” dla tych, którzy potrzebują bazy dla siebie, w `rowlock.rs`.
+- Znalezione testami: blokady oddawane przed fsync gubiły zmiany (następna transakcja czytała stan sprzed commitu); nieudany `INSERT` istniejącego klucza zostawiał blokadę na cudzym wierszu; zmiana schematu czekała na transakcję, która miała tylko `FOR UPDATE`, co zatrzymywało migrację czekającą sama na siebie (wzór z Keycloaka).
+- Testy: `tests/concurrent_writes.rs` (przeplatane transakcje wobec modelu, przelewy z wielu wątków), testy deterministyczne w `sched_tests.rs` (60 tys. rund z awariami), jednorazowo cały zestaw testów z opcją włączoną na stałe, Java `ConcurrentWritesTest` (także po TCP), Spring `ConcurrentWritesAppTest`.

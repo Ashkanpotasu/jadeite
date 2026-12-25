@@ -39,12 +39,15 @@
 //! wielu wątków naraz. Kto robi fsync, czeka przedtem krótko na resztę ([`Pager::gather`]), a WAL
 //! ma zapas miejsca, żeby dopisywanie nie czekało na trwający fsync. Commit staje się widoczny dla czytelników dopiero po fsync.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
 use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::btree::Root;
+use crate::draft::{Log, Place};
 use crate::interrupt;
 use crate::{Options, SyncMode};
 use crate::cache::{Padded, PageCache, lock};
@@ -316,7 +319,14 @@ pub(crate) trait PageWrite: PageRead {
     /// Nagłówek do zmiany (zostanie zapisany przy commicie).
     fn header_mut(&mut self) -> &mut Header;
     /// Zapamiętuje stan użytej sekwencji, żeby przetrwał powrót do savepointu.
-    fn note_sequence(&mut self, _id: u32, _state: SequenceBytes) {}
+    /// `false` = stanu nie trzeba teraz zapisywać (zrobi to commit brudnopisu).
+    fn note_sequence(&mut self, _id: u32, _state: SequenceBytes) -> bool {
+        true
+    }
+    /// Zmiana wpisu drzewa (`None` = usunięcie) – do dziennika brudnopisu ([`crate::draft`]).
+    fn note_change(&mut self, _root: Root, _key: &[u8], _val: Option<&[u8]>) {}
+    /// Zmiana, której dziennik nie opisze. `disruptive` = psuje też dzienniki innych transakcji (czyści albo usuwa całe drzewo).
+    fn note_unlogged(&mut self, _disruptive: bool) {}
     /// Ostatnio użyty liść drzewa o korzeniu `root`, jeśli od tego czasu układ stron się nie zmienił. Zmiana wiersza
     /// przed chwilą przeczytanego trafia dzięki temu prosto w jego stronę, bez drugiego schodzenia od korzenia.
     fn recent_leaf(&self, _root: PageId) -> Option<LeafMemo> {
@@ -356,8 +366,14 @@ impl<T: PageWrite + ?Sized> PageWrite for &mut T {
     fn compression(&self) -> bool {
         (**self).compression()
     }
-    fn note_sequence(&mut self, id: u32, state: SequenceBytes) {
-        (**self).note_sequence(id, state);
+    fn note_sequence(&mut self, id: u32, state: SequenceBytes) -> bool {
+        (**self).note_sequence(id, state)
+    }
+    fn note_change(&mut self, root: Root, key: &[u8], val: Option<&[u8]>) {
+        (**self).note_change(root, key, val);
+    }
+    fn note_unlogged(&mut self, disruptive: bool) {
+        (**self).note_unlogged(disruptive);
     }
     fn write(&mut self, id: PageId) -> Result<&mut PageBuf> {
         (**self).write(id)
@@ -979,7 +995,11 @@ impl Pager {
             pager: self,
             header: st.header,
             base_lsn: st.written_lsn,
-            base_page_count: st.header.page_count,
+            base: st.header,
+            log: None,
+            stale: false,
+            unlogged: false,
+            disruptive: false,
             st: Some(st),
             dirty: PageMap::default(),
             spill_from: 0,
@@ -993,6 +1013,30 @@ impl Pager {
         };
         self.check_poisoned()?; // przy błędzie `view` oddaje stan pisarza w Drop
         Ok(view)
+    }
+
+    /// Pusty brudnopis bez pisarza: stan bazowy nada mu dopiero [`WriteView::resume`].
+    pub fn draft(&self) -> WriteView<'_> {
+        WriteView {
+            pager: self,
+            st: None,
+            dirty: PageMap::default(),
+            spill_from: 0,
+            header: Header::new(),
+            header_dirty: false,
+            base_lsn: 0,
+            base: Header::new(),
+            log: Some(Box::default()),
+            stale: true,
+            unlogged: false,
+            disruptive: false,
+            last: None,
+            reads: 0,
+            upper: None,
+            leaf: LeafMemos::default(),
+            points: Vec::new(),
+            sequences: Vec::new(),
+        }
     }
 
     /// Czeka w kolejce na pisarza, najwyżej `timeout`.
@@ -1636,6 +1680,7 @@ pub(crate) struct Mark {
     wal: crate::wal::WalMark,
     header: Header,
     header_dirty: bool,
+    log: Place,
 }
 
 pub(crate) struct WriteView<'a> {
@@ -1649,8 +1694,15 @@ pub(crate) struct WriteView<'a> {
     header_dirty: bool,
     /// Snapshot, na którym transakcja pracuje (ostatni zapisany commit).
     base_lsn: u64,
-    /// Liczba stron na początku transakcji: strony `>= base_page_count` są nowe i niewidoczne dla starszych czytelników.
-    base_page_count: u64,
+    /// Nagłówek z początku transakcji (strony od jego `page_count` są nowe i niewidoczne dla starszych czytelników).
+    base: Header,
+    /// Dziennik zmian, gdy transakcja jest brudnopisem ([`crate::draft`]).
+    log: Option<Box<Log>>,
+    /// Strony brudnopisu nie zgadzają się z dziennikiem (instrukcja wycofana w połowie): trzeba je zbudować od nowa.
+    stale: bool,
+    /// Zmiany, których dziennik nie opisał ([`PageWrite::note_unlogged`]).
+    unlogged: bool,
+    disruptive: bool,
     last: Option<(PageId, Arc<PageBuf>)>,
     reads: u32,
     upper: Option<Box<UpperCache>>,
@@ -1720,7 +1772,8 @@ impl WriteView<'_> {
         if !self.dirty.is_empty() {
             self.spill_all()?;
         }
-        Ok(Mark { wal: self.st().wal.mark(), header: self.header, header_dirty: self.header_dirty })
+        let log = self.place();
+        Ok(Mark { wal: self.st().wal.mark(), header: self.header, header_dirty: self.header_dirty, log })
     }
 
     /// Wraca do stanu z `mark`: zmiany stron i nagłówka po nim znikają. Punkty przywracania zostają
@@ -1733,6 +1786,9 @@ impl WriteView<'_> {
         self.st().wal.rewind(&mark.wal);
         self.header = mark.header;
         self.header_dirty = mark.header_dirty;
+        if let Some(log) = &mut self.log {
+            log.cut(mark.log);
+        }
     }
 
     /// Wszystkie prywatne strony do WAL jako ramki bez znacznika commitu (savepoint).
@@ -1840,7 +1896,7 @@ impl WriteView<'_> {
         // dzielenie zapisu na dwie osobne synchronizacje z dziurami w pliku byłoby wolniejsze.
         let mut direct = Vec::new();
         if pager.archive.is_none() && st.wal.pending.is_empty() {
-            let base = self.base_page_count;
+            let base = self.base.page_count;
             let end = self.header.page_count;
             let eligible = |id: PageId| id >= base && id < end;
             if pages.iter().filter(|(id, _)| eligible(*id)).count() >= DIRECT_WRITE_MIN {
@@ -1973,7 +2029,8 @@ impl WriteView<'_> {
         self.header = st.header;
         self.header_dirty = false;
         self.base_lsn = st.written_lsn;
-        self.base_page_count = st.header.page_count;
+        self.base = st.header;
+        (self.unlogged, self.disruptive) = (false, false);
         self.last = None;
         self.reads = 0;
         self.upper = None;
@@ -1995,7 +2052,11 @@ fn flush_points_on_rollback(pager: &Pager, st: &mut WriterState, points: Vec<Str
         header: st.header,
         header_dirty: false,
         base_lsn: st.written_lsn,
-        base_page_count: st.header.page_count,
+        base: st.header,
+        log: None,
+        stale: false,
+        unlogged: false,
+        disruptive: false,
         last: None,
         reads: 0,
         upper: None,
@@ -2053,6 +2114,183 @@ pub(crate) fn random_lineage() -> Result<u64> {
     let mut b = [0u8; 8];
     getrandom::fill(&mut b).map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
     Ok(u64::from_le_bytes(b).max(1))
+}
+
+/// Brudnopis: transakcja, która oddaje pisarza między instrukcjami ([`crate::draft`]).
+impl WriteView<'_> {
+    /// Koniec brudnopisu: od teraz pisarz zostaje przy transakcji, więc dziennik nie jest potrzebny.
+    pub fn stop_draft(&mut self) {
+        self.log = None;
+    }
+
+    pub fn is_draft(&self) -> bool {
+        self.log.is_some()
+    }
+
+    pub fn place(&self) -> Place {
+        self.log.as_ref().map(|l| l.place()).unwrap_or_default()
+    }
+
+    /// Czy brudnopis coś zmienił (także numer z sekwencji)?
+    pub fn has_draft(&self) -> bool {
+        self.log.as_ref().is_some_and(|l| !l.is_empty()) || !self.sequences.is_empty()
+    }
+
+    /// Czy transakcja zrobiła coś, czego dziennik nie opisze?
+    pub fn is_unlogged(&self) -> bool {
+        self.unlogged || self.schema_changed()
+    }
+
+    /// Czy zrobiła coś, co psuje dzienniki innych transakcji?
+    pub fn is_disruptive(&self) -> bool {
+        self.disruptive || self.schema_changed()
+    }
+
+    /// Wykonuje `op`, którego zmiany nie dotyczą nikogo innego (np. czyszczenie własnych tabel tymczasowych tuż przed commitem).
+    pub fn privately<T>(&mut self, op: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let before = (self.unlogged, self.disruptive);
+        let result = op(self);
+        (self.unlogged, self.disruptive) = before;
+        result
+    }
+
+    /// Porzuca zmiany brudnopisu po `place`. Strony są od tej chwili nieważne: zbuduje je na nowo [`resume`](Self::resume).
+    pub fn undo_to(&mut self, place: Place) {
+        if let Some(log) = &mut self.log {
+            log.cut(place);
+        }
+        (self.unlogged, self.disruptive) = (false, false);
+        self.points.clear();
+        self.drop_pages();
+        self.stale = true;
+    }
+
+    fn drop_pages(&mut self) {
+        self.dirty.clear();
+        self.forget();
+        if let Some(st) = &mut self.st {
+            st.wal.rollback();
+        }
+    }
+
+    /// Zapomina strony i liście zapamiętane dla poprzedniego stanu bazowego.
+    fn forget(&mut self) {
+        self.last = None;
+        self.upper = None;
+        self.reads = 0;
+        self.leaf.clear();
+    }
+
+    /// Ściąga strony wypchnięte do WAL z powrotem do pamięci: oddany pisarz nie może mieć niezatwierdzonych ramek. `false` = za dużo stron.
+    pub fn gather_pages(&mut self) -> Result<bool> {
+        let pager = self.pager;
+        let Some(st) = &mut self.st else { return Ok(true) };
+        if st.wal.pending.is_empty() {
+            return Ok(true);
+        }
+        if st.wal.pending.len() + self.dirty.len() > pager.dirty_limit {
+            return Ok(false);
+        }
+        for (&id, f) in &st.wal.pending {
+            if let Entry::Vacant(slot) = self.dirty.entry(id) {
+                slot.insert(match pager.cache.take((id, f.lsn)) {
+                    Some(page) => page,
+                    None => pager.load_pending(f)?,
+                });
+            }
+        }
+        st.wal.rollback();
+        self.forget();
+        Ok(true)
+    }
+
+    /// Oddaje pisarza; zmiany zostają w pamięci tej transakcji.
+    pub fn park(&mut self) {
+        if let Some(mut st) = self.st.take() {
+            if !st.wal.pending.is_empty() {
+                st.wal.rollback(); // tylko po błędzie: strony i tak zbuduje dziennik
+                self.dirty.clear();
+                self.stale = true;
+            }
+            self.pager.release(st);
+        }
+    }
+
+    pub fn is_parked(&self) -> bool {
+        self.st.is_none()
+    }
+
+    /// Bierze pisarza z powrotem i przenosi zmiany na najnowszy stan bazy. Zwraca liczbę zmian wykonanych jeszcze raz.
+    pub fn resume(&mut self, timeout: Duration) -> Result<usize> {
+        if self.st.is_none() {
+            let WriteView { st, .. } = &mut self.pager.begin_within(timeout)?;
+            self.st = st.take();
+        }
+        let Some(st) = &self.st else { return Ok(0) };
+        if !self.stale && st.written_lsn == self.base_lsn {
+            return Ok(0);
+        }
+        let moved = !self.stale && self.move_pages(st);
+        let (header, lsn) = (st.header, st.written_lsn);
+        self.forget();
+        self.base_lsn = lsn;
+        if moved {
+            let (own, base) = (self.header, self.base);
+            self.header = header;
+            if space(&own) != space(&base) {
+                (self.header.page_count, self.header.freelist_head) = space(&own);
+            }
+            self.header.version = own.version.max(header.version);
+            self.base = header;
+            return Ok(0);
+        }
+        self.dirty.clear();
+        self.header = header;
+        self.header_dirty = false;
+        self.base = header;
+        self.stale = true; // aż do udanego końca
+        let Some(log) = self.log.take() else { return Ok(0) };
+        let result = log.replay(Place::default(), log.place(), self);
+        self.log = Some(log);
+        self.stale = result.is_err();
+        result
+    }
+
+    /// Czy strony brudnopisu można położyć na nowym stanie bez zmian? Tak, gdy nikt inny nie zapisał żadnej z nich, a strony
+    /// przydzielała (albo zwalniała) najwyżej jedna strona. Zmiana w miejscu zależy tylko od swojego liścia, a liść, który ktoś
+    /// podzielił, opróżnił albo przeniósł, jest wśród stron zapisanych przez niego.
+    fn move_pages(&self, st: &WriterState) -> bool {
+        // po checkpoincie indeks wersji nie pamięta już, kto co zapisał
+        if st.checkpointed_lsn > self.base_lsn || space(&self.header) != space(&self.base) && space(&st.header) != space(&self.base) {
+            return false;
+        }
+        let v = self.pager.versions.read().unwrap_or_else(|e| e.into_inner());
+        self.dirty.keys().all(|id| v.pages.get(id).and_then(|l| l.last()).is_none_or(|&(lsn, _)| lsn <= self.base_lsn))
+    }
+
+    /// Zamienia brudnopis (z pisarzem w ręku) na zwykłą transakcję, w której do `places` można wrócić: buduje strony od nowa
+    /// i po drodze robi zwykłe savepointy.
+    pub fn settle_draft(&mut self, places: &[Place]) -> Result<Vec<Mark>> {
+        let Some(log) = self.log.take() else { return Ok(Vec::new()) };
+        self.drop_pages();
+        self.header = self.base;
+        self.header_dirty = false;
+        let mut marks = Vec::with_capacity(places.len());
+        let mut done = Place::default();
+        for &p in places {
+            log.replay(done, p, self)?;
+            done = p;
+            marks.push(self.savepoint()?);
+        }
+        log.replay(done, log.place(), self)?;
+        self.stale = false;
+        Ok(marks)
+    }
+}
+
+/// Pola nagłówka, które zmienia przydzielanie i zwalnianie stron.
+fn space(h: &Header) -> (u64, PageId) {
+    (h.page_count, h.freelist_head)
 }
 
 impl WriteView<'_> {
@@ -2147,11 +2385,24 @@ impl PageWrite for WriteView<'_> {
         self.pager.compression
     }
 
-    fn note_sequence(&mut self, id: u32, state: SequenceBytes) {
+    fn note_sequence(&mut self, id: u32, state: SequenceBytes) -> bool {
         match self.sequences.iter_mut().find(|s| s.0 == id) {
             Some(s) => s.1 = state,
             None => self.sequences.push((id, state)),
         }
+        self.log.is_none()
+    }
+
+    fn note_change(&mut self, root: Root, key: &[u8], val: Option<&[u8]>) {
+        if let Some(log) = &mut self.log {
+            let fits = matches!(root, Root::Fixed(r) if log.add(r, key, val));
+            self.unlogged |= !fits;
+        }
+    }
+
+    fn note_unlogged(&mut self, disruptive: bool) {
+        self.unlogged = true;
+        self.disruptive |= disruptive;
     }
 
     fn write(&mut self, id: PageId) -> Result<&mut PageBuf> {

@@ -311,14 +311,20 @@ pub fn search(relation: Relation, v: &Value, part: DataType) -> Option<(Option<S
     })
 }
 
+/// Początek wpisu z częściami, które muszą być równe: dwa wiersze mogą stać w konflikcie tylko z tym samym.
+pub fn equal_prefix(t: &Table, ix: &Index, values: &[Value]) -> Vec<u8> {
+    let mut prefix = Vec::with_capacity(32);
+    ix.gist_equal(t).for_each(|i| push_part(&mut prefix, &values[i], ix, i));
+    prefix
+}
+
 /// Wpis, który stoi w konflikcie z wierszem o częściach `mine`: (klucz wiersza, części). `stored` = ten wiersz ma już swój wpis,
 /// więc jeden taki sam wpis to on sam.
 pub fn conflict(t: &Table, ix: &Index, mine: &[Value], stored: bool, source: &mut impl PageRead) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
     if mine.iter().any(Value::is_null) {
         return Ok(None);
     }
-    let mut prefix = Vec::with_capacity(32);
-    ix.gist_equal(t).for_each(|i| push_part(&mut prefix, &mine[i], ix, i));
+    let prefix = equal_prefix(t, ix, mine);
     let ranged = ix.gist_range(t);
     let span = ranged.and_then(|i| span(&mine[i]));
     // pusty zakres nie zachodzi na nic, ale jest równy pustemu

@@ -67,6 +67,7 @@ public final class JadeiteDriver implements Driver {
             "cachepages", "cachePages",
             "compression", "compression",
             "walarchive", "walArchive",
+            "concurrentwrites", "concurrentWrites",
             "keepalive", "keepAlive");
 
     /** Klucze klienta trybu serwerowego – działają po stronie sterownika, nie idą do silnika. */
@@ -300,6 +301,7 @@ public final class JadeiteDriver implements Driver {
                 {"cachePages", "Page cache size in 4 KiB pages (default 4096)"},
                 {"compression", "Compress large values (default true)"},
                 {"walArchive", "Existing directory for archived WAL segments (point-in-time recovery)"},
+                {"concurrentWrites", "Let several transactions write at the same time, with row locks (default false)"},
                 {"keepAlive", "Keep a named in-memory database (jdbc:jadeite:mem:<name>) until the JVM exits (default false)"},
                 {"databasePassword", "Encryption password of the database, when password is the password of a role"},
                 {"user", "Role to log in as (tcp:// connections without serverPassword); otherwise ignored"},

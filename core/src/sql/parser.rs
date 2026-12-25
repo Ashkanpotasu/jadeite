@@ -2027,7 +2027,6 @@ impl<'a> Parser<'a> {
 
     /// `WITH (...)` i `USING INDEX TABLESPACE` za kluczem głównym albo UNIQUE.
     fn key_storage(&mut self) -> Result<()> {
-        self.reject(&["include"])?;
         if self.is_kw("with") && matches!(self.peek_at(1), Tok::Op("(")) {
             self.advance();
             self.storage_parameters(INDEX_PARAMETERS, true)?;
@@ -2652,6 +2651,7 @@ impl<'a> Parser<'a> {
         let mut operators = Vec::new();
         let keys = self.index_keys(Some(&mut operators))?;
         self.expect_op(")")?;
+        self.reject(&["include"])?;
         self.key_storage()?;
         let mut predicate = None;
         if self.eat_kw("where") {
@@ -2975,6 +2975,7 @@ impl<'a> Parser<'a> {
             self.advance();
             self.expect_kw("key")?;
             let cols = self.key_names()?;
+            self.reject(&["include"])?;
             self.key_storage()?;
             let defer = self.deferral()?;
             return self.set_primary_key(t, (constraint, cols, defer), pos);
@@ -3068,9 +3069,9 @@ impl<'a> Parser<'a> {
                 }
             } else if self.eat_kw("unique") {
                 let nulls_equal = self.nulls_equal()?;
-                let include = self.included()?;
+                // INCLUDE jest tylko w ograniczeniu tabeli, jak w PostgreSQL
                 self.key_storage()?;
-                t.unique.push(Unique { name: constraint, columns: vec![name.clone()], include, nulls_equal, defer: self.deferral()? });
+                t.unique.push(Unique { name: constraint, columns: vec![name.clone()], include: Vec::new(), nulls_equal, defer: self.deferral()? });
             } else if self.is_kw("check") {
                 self.check(t, constraint)?;
             } else if self.is_kw("references") {

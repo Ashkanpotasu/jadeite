@@ -466,6 +466,7 @@ pub unsafe extern "C" fn jd_execute_batch(
             let mut conn = lock(&c);
             let mut prepared = None;
             let mut params = Params { values: Vec::new(), open: Vec::new() };
+            conn.set_batch(true);
             while rows.next_params_into(&mut params)? {
                 active.left = per_row; // limit czasu liczy się dla każdego wiersza osobno
                 match active.run(|| conn.execute_batch_row(sql, &mut params, &mut prepared)) {
@@ -483,6 +484,7 @@ pub unsafe extern "C" fn jd_execute_batch(
                     }
                 }
             }
+            conn.set_batch(false);
             Ok(())
         });
         batch_res?;

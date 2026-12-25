@@ -181,6 +181,7 @@ impl Dump {
                 format!("CHECK (({})){}", c.expr, if c.validated { "" } else { " NOT VALID" })
             }
             Rule::DomainNotNull(_) => "NOT NULL".into(),
+            Rule::Trigger(i) => format!("TRIGGER{}", deferral(super::rows::trigger(self, &self.triggers[i]).defer)),
         }
     }
 

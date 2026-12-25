@@ -2891,6 +2891,16 @@ pub(crate) struct SequenceState {
     called: bool,
 }
 
+impl SequenceState {
+    /// Postać zapisana w katalogu.
+    fn bytes(self) -> crate::pager::SequenceBytes {
+        let mut out = [0; 9];
+        out[..8].copy_from_slice(&self.last.to_le_bytes());
+        out[8] = self.called.into();
+        out
+    }
+}
+
 impl Sequence {
     pub fn next(&self) -> Result<i64> {
         let o = &self.options;
@@ -3066,16 +3076,31 @@ pub fn drop_sequence<P: PageWrite>(pager: &mut P, s: &Sequence) -> Result<()> {
 /// Zapisuje bieżący stan sekwencji w transakcji.
 pub fn save_sequence<P: PageWrite>(pager: &mut P, s: &Sequence) -> Result<()> {
     let state = *lock(&s.state);
-    let mut out = [0; 9];
-    out[..8].copy_from_slice(&state.last.to_le_bytes());
-    out[8] = state.called.into();
-    pager.note_sequence(s.id, out);
+    let out = state.bytes();
+    if !pager.note_sequence(s.id, out) {
+        return Ok(()); // brudnopis zapisze stan przy commicie ([`flush_sequences`])
+    }
     BTree::new(pager, Root::Catalog).insert(&state_key(s.id), &out)
+}
+
+/// Commit transakcji, która była brudnopisem: zapisuje stan jej sekwencji. Bierze go z pamięci, bo inni mogli w międzyczasie zatwierdzić
+/// dalsze numery, a starszy stan wydałby je po ponownym otwarciu bazy drugi raz.
+pub fn flush_sequences(w: &mut crate::pager::WriteView, objects: &Objects) -> Result<()> {
+    for (id, _) in w.used_sequences().to_vec() {
+        let state = lock(&objects.sequences).get(&id).map(|s| *lock(s));
+        if let Some(state) = state {
+            w.note_sequence(id, state.bytes());
+        }
+    }
+    keep_sequences(w)
 }
 
 /// Po powrocie do savepointu zapisuje od nowa stan użytych sekwencji: wydane numery są już zużyte (mogły zostać np. w zmiennej
 /// PL/pgSQL), więc po ponownym otwarciu bazy nie mogą wyjść drugi raz.
 pub fn keep_sequences(w: &mut crate::pager::WriteView) -> Result<()> {
+    if w.is_draft() {
+        return Ok(()); // zrobi to commit
+    }
     for (id, state) in w.used_sequences().to_vec() {
         let key = state_key(id);
         // sekwencja utworzona po savepoincie zniknęła razem z nim; nieużywana wcześniej nie ma jeszcze zapisanego stanu

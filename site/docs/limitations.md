@@ -140,7 +140,12 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 
 ## Concurrency
 
-- **One writing transaction at a time**, with any number of readers. Readers never wait.
+- **One writing transaction at a time** by default, with any number of readers. Readers never wait.
+- **`concurrentWrites=true`** (0.13.0) lets several READ COMMITTED transactions write at once. It helps transactions that write, wait for something and write again. What to know first:
+    - Statements still take turns; only the time between them is shared. Changing many rows is 30 to 40% slower, and many threads changing the same row with `sync=full` are about three times slower.
+    - As in PostgreSQL, two transactions that change the same rows in a different order can get `40P01`, and a transaction sees what others committed after its own first change.
+    - Schema changes, `TRUNCATE`, `VACUUM`, vector indexes, SERIALIZABLE transactions, `importDump` and very large transactions (more than 10,000 locked rows and values) wait until other transactions with changes finish, and then have the database to themselves.
+    - The first connection decides for the whole database.
 - **`SELECT ... FOR UPDATE` locks single rows** in JDBC transactions at the default READ COMMITTED level (0.7.0), but only one
   transaction writes at a time. A transaction that starts writing next to row locks younger than one second waits up to that second.
   Rows of a table without a primary key, of a view or of a subquery, more than 10,000 rows in one transaction, and `FOR UPDATE` in a
@@ -178,7 +183,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   DataGrip) work with the driver JAR added manually.
 - **`restore` and `pruneArchive` are local operations** — run them on the server host; over a server connection
   they give `0A000`.
-- **One writer per database**, as embedded; `busyTimeout` applies on the server.
+- **One writer per database** unless `concurrentWrites=true`, as embedded; `busyTimeout` applies on the server.
 - Backup targets and the WAL archive directory are confined to the server directory.
 
 ## Encryption, backup and recovery

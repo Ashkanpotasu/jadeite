@@ -1,6 +1,7 @@
 # Projekt: blokady pojedynczych wierszy (`SELECT ... FOR UPDATE`)
 
 Stan: **zrobione w 0.7.0 (krok 19f)** – właściciel wybrał wariant B (17 grudnia 2026). Kod: `core/src/rowlock.rs`, testy: `core/tests/row_locks.rs`.
+Z `concurrentWrites=true` (0.13.0, 25d) działa to szerzej, bez osłony `GRACE`: [`writers.md`](writers.md), „Jak zostało zrobione B”.
 Opis działania poniżej jest opisem stanu sprzed zmiany i propozycji; szczegóły wykonania – na końcu.
 
 ## Dziś

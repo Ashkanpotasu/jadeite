@@ -56,6 +56,7 @@ try (Connection c = DriverManager.getConnection("jdbc:jadeite:./data/app.jdt")) 
 | `password` | Encrypts a new database, or opens an encrypted one | none (not encrypted) |
 | `sync` | `full`: fsync on every commit. `normal`: faster; the latest commits may be lost on power failure, but the database never becomes corrupt | `full` |
 | `busyTimeout` | How long a writer waits for another writer, in milliseconds | `10000` |
+| `concurrentWrites` | `true`: several transactions can write at once and wait only for the same rows ([details](limitations.md#concurrency); 0.13.0) | `false` |
 | `cachePages` | Page cache size (4 KiB pages) | `4096` (16 MiB) |
 | `compression` | LZ4 compression of large values | `true` |
 | `walArchive` | Existing directory for the WAL archive, for point-in-time recovery; a missing directory is an error when connecting | none |
@@ -331,7 +332,7 @@ spring.datasource.password=shop secret
 ```
 
 - `password` is then the password of the role. For an encrypted database add `databasePassword`, the encryption password.
-- The database must already exist, and `sync`, `cachePages`, `busyTimeout`, `compression`, `walArchive` and `keepAlive` are errors here: they apply to all connections, so only the administrator sets them. The first connection decides, so open the database as the administrator first if you need them.
+- The database must already exist, and `sync`, `concurrentWrites`, `cachePages`, `busyTimeout`, `compression`, `walArchive` and `keepAlive` are errors here: they apply to all connections, so only the administrator sets them. The first connection decides, so open the database as the administrator first if you need them.
 - To migrate with Flyway or Liquibase as an ordinary role, let it create objects: `GRANT CREATE ON SCHEMA public TO migrator`. `ALTER DEFAULT PRIVILEGES` run by that role gives the application access to new tables.
 - A wrong name or password gives `28P01`. Checking a password takes about 0.1 s on purpose, so use a connection pool.
 - A server without a password treats everybody as the administrator, except under the name of an existing role.

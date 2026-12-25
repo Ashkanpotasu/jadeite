@@ -60,7 +60,11 @@ fn seeds(rounds: u64, test: impl Fn(u64) + Sync) {
 }
 
 fn open(disk: &SimDisk, sync: SyncMode, cache_pages: usize) -> crate::Result<Db> {
-    Db::open_storage(disk.file(0), disk.file(1), Options { cache_pages, sync, ..Options::default() })
+    open_with(disk, sync, cache_pages, false)
+}
+
+fn open_with(disk: &SimDisk, sync: SyncMode, cache_pages: usize, concurrent_writes: bool) -> crate::Result<Db> {
+    Db::open_storage(disk.file(0), disk.file(1), Options { cache_pages, sync, concurrent_writes, ..Options::default() })
 }
 
 // ---------------------------------------------------------------- klucz–wartość: snapshoty i trwałość
@@ -280,7 +284,7 @@ impl Conn<'_> {
     fn transfer(&self, from: i64, to: i64, amount: i64, confirmed: &AtomicU64) -> crate::Result<()> {
         let (a, b) = (self.lock(from)?, self.lock(to)?);
         let s = self.db.attach(&self.handle);
-        let mut tx = s.begin()?;
+        let mut tx = s.begin_concurrent()?;
         for (id, balance) in [(from, a - amount), (to, b + amount)] {
             assert_eq!(tx.execute("UPDATE account SET balance = $1 WHERE id = $2", &[Value::BigInt(balance), Value::BigInt(id)])?, 1);
         }
@@ -320,7 +324,8 @@ fn expected(e: &Error) -> bool {
 fn bank_round(seed: u64, sync: SyncMode) -> [u64; 3] {
     let mut rng = Rng::new(seed, 2);
     let disk = SimDisk::new(2);
-    let db = open(&disk, sync, [16, 200][rng.below(2) as usize]).unwrap();
+    // co drugi przebieg: kilku piszących naraz
+    let db = open_with(&disk, sync, [16, 200][rng.below(2) as usize], rng.below(2) == 0).unwrap();
     db.execute("CREATE TABLE account (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL)", &[]).unwrap();
     db.execute("CREATE TABLE log (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, source BIGINT REFERENCES account, target BIGINT REFERENCES account, amount BIGINT)", &[])
         .unwrap();
@@ -409,7 +414,7 @@ fn bank_round(seed: u64, sync: SyncMode) -> [u64; 3] {
 
 fn plain_transfer(db: &Db, from: i64, to: i64, amount: i64, confirmed: &AtomicU64) -> crate::Result<()> {
     let s = db.session();
-    let mut tx = s.begin()?;
+    let mut tx = s.begin_concurrent()?;
     for (id, change) in [(from, -amount), (to, amount)] {
         tx.execute("UPDATE account SET balance = balance + $1 WHERE id = $2", &[Value::BigInt(change), Value::BigInt(id)])?;
     }

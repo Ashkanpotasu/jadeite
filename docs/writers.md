@@ -1,7 +1,7 @@
 # Projekt: kilku piszących naraz
 
-Stan: **wariant A zrobiony w 0.11.0** (krok 23i, decyzja właściciela z 24 grudnia 2026: „na razie A”). B i C są bez decyzji i poza planem.
-Opis poniżej pokazuje stan sprzed zmiany i liczby z prób; wykonanie i końcowe wyniki – na końcu.
+Stan: **A zrobione w 0.11.0** (krok 23i), **B zrobione w 0.13.0** (krok 25d, decyzja właściciela z 25 grudnia 2026) za przełącznikiem `concurrentWrites=true`, domyślnie wyłączonym. C jest poza planem.
+Opis poniżej pokazuje stan sprzed zmian i liczby z prób; wykonanie i końcowe wyniki – na końcu.
 
 ## Dziś
 
@@ -67,7 +67,7 @@ Poprawki 1 i 2, a 3 tylko wtedy, gdy pomiar pokaże, że nie szkodzi.
 - **Koszt i ryzyko:** małe. Format i API bez zmian. Plik `-wal` będzie na dysku trochę większy (zapas 4–32 MiB, znika po checkpoincie). Odtwarzanie po awarii i tak kończy na pierwszej złej ramce,
   a testy awarii sprawdzą to przy każdym zapisie. Do sprawdzenia: w trybie bez czekania na dysk próba wyszła 3–30% wolniejsza przy bardzo rozrzuconych wynikach; ma nie być wolniejsza.
 
-### B. Prywatny brudnopis (możliwe później, w osobnej wersji)
+### B. Prywatny brudnopis (zrobione w 0.13.0, za przełącznikiem)
 
 Działa jak gałąź w Gicie z `git rebase` na końcu.
 
@@ -141,3 +141,34 @@ Wynik (transakcje/s; p99 = na tyle czeka najwolniejszy 1%):
 
 Linux i Windows (maszyny GitHuba, workflow `commits`, wobec 0.10.0): liczba trwałych commitów bez zmian w granicach szumu (8 wątków: Linux ok. 12 000 → 12 700/s, Windows ok. 5 600/s), bo ich dyski robią fsync w ułamku milisekundy i nie wstrzymują wydłużania pliku.
 Zyskuje za to kolejka: gdy 32 wątki trzymają pisarza po 1 ms, p99 czekania spada z ok. 2 s do 35 ms (Linux) i 57 ms (Windows). Pełne liczby: `benchmarks.md`, sekcja 23j.
+
+## Jak zostało zrobione B (25d)
+
+Włącza je `;concurrentWrites=true` w adresie JDBC albo `Options::concurrent_writes` i `Session::begin_concurrent()` w Ruście. Dotyczy całej bazy i transakcji READ COMMITTED; decyduje pierwsze połączenie.
+
+- **Długopis tylko na czas instrukcji i commitu.** Inaczej niż w propozycji: tam transakcja miała go brać dopiero przy commicie. Instrukcja trwa mikrosekundy, a problemem było trzymanie długopisu **między** instrukcjami. Dzięki temu
+  każda instrukcja widzi najnowszy stan i może od razu sprawdzić blokady, powtórzone klucze i klucze obce, a wykonanie SQL nie ma drugiej wersji.
+- **Przeniesienie brudnopisu** (`WriteView::resume`). Gdy w przerwie nikt niczego nie zatwierdził, nic nie trzeba robić. Gdy ktoś zatwierdził, ale zmienił inne strony, brudnopis zostaje, jaki jest. Gdy zmienił te same strony, transakcja
+  nanosi listę swoich zmian na nowy stan (`draft::Log`: drzewo, klucz, wartość, więc są w niej także indeksy, kaskady i skutki wyzwalaczy).
+- **Blokady do końca transakcji**: zmienionych wierszy, wstawionych kluczy i wartości `UNIQUE` oraz `EXCLUDE`. Drugi `INSERT` tej samej wartości czeka na pierwszy. Kto trafi na zajęty wiersz, cofa instrukcję, oddaje długopis, czeka i wykonuje ją od nowa.
+  Zakleszczenie daje 40P01.
+- **Kto potrzebuje bazy dla siebie**: zmiany schematu, `TRUNCATE`, `VACUUM`, indeksy wektorowe, SERIALIZABLE, skrypty, `db.begin()`, `put`/`delete` i transakcja z ogromną liczbą zmian (16 MiB listy, 10 000 blokad, 100 000 zmian nanoszonych od nowa). Czekają, aż transakcje, które już coś zmieniły,
+  się skończą. Samo `FOR UPDATE` nikogo tu nie zatrzymuje.
+- **Format pliku i WAL bez zmian**: brudnopis nie zostawia śladu w pliku, dopóki nie ma commitu.
+
+Wynik (JDBC, 100 tys. wierszy, mediana z 3 rund po 0,7 s, transakcje/s):
+
+| Transakcja | Wątki | normal, wyłączone | normal, włączone | trwały, wyłączone | trwały, włączone |
+|---|---:|---:|---:|---:|---:|
+| pisze, czeka 1 ms, pisze | 1 | 633 | 634 | 184 | 184 |
+| | 16 | 628 | **9 279** | 592 | **1 897** |
+| pisze, czeka 10 ms, pisze | 16 | 73 | **1 147** | 70 | **810** |
+| czyta, czeka 1 ms, pisze | 16 | 9 971 | 9 933 | 1 901 | 1 902 |
+| jeden `UPDATE` | 1 | 115 563 | 109 912 | 250 | 250 |
+| | 16 | 100 517 | 94 176 | 1 975 | 2 131 |
+| wszyscy zmieniają ten sam wiersz, 1 ms | 16 | 632 | 615 | 614 | **190** |
+| `UPDATE` 1000 wierszy | 1 | 4 561 | 2 774 | – | – |
+| | 16 | 4 422 | 3 094 | – | – |
+
+**Dlaczego domyślnie wyłączone.** Zysk mają tylko transakcje, które piszą i czekają. Duże `UPDATE`-y są o 30–40% wolniejsze (blokada i wpis na liście dla każdego wiersza), a jeden gorący wiersz w trybie trwałym trzy razy: następny może go zmienić dopiero, gdy commit poprzedniego jest na dysku.
+Wcześniejsze oddanie blokady gubiło zmiany, co wykrył test. Dochodzą też różnice w zachowaniu opisane w wariancie B (40P01, widoczne cudze commity po własnym zapisie).

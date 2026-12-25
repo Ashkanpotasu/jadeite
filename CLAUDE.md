@@ -20,13 +20,14 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (25 grudnia 2026): 0.11.0 opublikowane w Maven Central, 0.12.0 otagowane (`v0.12.0`, commit `51ac907`), właściciel klika „Publish” po zielonym zadaniu `release` (sprawdź w Maven Central). Wersje w repozytorium podbite do `0.13.0-SNAPSHOT` (Java)
-i `0.13.0` (crate-y), format 29, protokół 27. Następny krok: 25d (plan 0.13.0 niżej).
+i `0.13.0` (crate-y), format 29, protokół 27. Następny krok: 25e (plan 0.13.0 niżej).
 **Praca bez właściciela** (zgoda z 25 grudnia 2026, tylko na kroki 25): Claude Code sam robi commity i push, pobiera pliki `.expected` i poprawia różnice; bez wydań i tagów. zakres 25b–25e ustalony (plan 0.13.0 niżej).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel jeszcze nie przejrzał):
 - 25b: partycja musi mieć kolumny w tej samej kolejności co tabela główna (`ATTACH` z inną → 0A000; PostgreSQL pozwala); klucz partycji bez typów złożonych, tablic typów użytkownika, własnych sortowań i własnych funkcji (0A000); `ON CONFLICT DO UPDATE`, który przeniósłby wiersz do innej partycji, → 0A000 (jak PostgreSQL);
   wiersz wstawiony wprost do partycji może podać własną wartość `GENERATED ALWAYS AS IDENTITY`; JDBC pokazuje tabelę główną jako `PARTITIONED TABLE` (jak pgjdbc), a Flyway `clean` i Liquibase `dropAll` usuwają ją razem z partycjami.
 - 25c: numer obiektu (`oid`) to skrót jego nazwy, więc zmiana nazwy zmienia numer (w PostgreSQL nie), ale plik nie potrzebuje konwersji; zapisane wyrażenia (CHECK, DEFAULT, indeksy...) nie mogą czytać katalogu (0A000); kolumna nie może mieć typu `regclass`; `server_version_num` nie ma, bo nie udajemy wersji PostgreSQL;
   `pg_operator`, `pg_amop` i `pg_amproc` są puste; teksty wyrażeń są nasze (tak, jak zapisał je użytkownik); `pg_typeof` daje teraz `regtype`, więc `pg_typeof(x) = 'integer'` wymaga rzutowania, jak w PostgreSQL.
+- 25d: transakcja oddaje długopis po każdej instrukcji (nie dopiero bierze go przy commicie, jak w propozycji); opcję wybiera pierwsze połączenie dla całej bazy; blokady trzymają się do fsync, więc jeden gorący wiersz w trybie trwałym jest 3 razy wolniejszy niż bez opcji.
 **Decyzje z nocy** (Claude wybrał je sam, właściciel przejrzał i zatwierdził 25 grudnia 2026; kazał dorobić tylko trzy braki: `INSERT` do części kolumny, dowolny operator z `ANY`/`ALL`, `RENAME` funkcji i agregatów; zrobione tego samego dnia. Zgoda na samodzielne commity wygasła):
 - 24b: typy złożone można zagnieżdżać do 24 poziomów i 10 000 atrybutów razem (PostgreSQL nie ma takiego limitu); `ADD`/`DROP ATTRIBUTE` jest odrzucane (2BP01), gdy przestałby działać widok albo zapisane wyrażenie.
 - 24c: własnych zakresów (`CREATE TYPE ... AS RANGE`) nie ma (0A000), tylko 6 wbudowanych; granice bez `infinity`, bo nasze daty jej nie znają (zamiast niej brak granicy).
@@ -225,7 +226,7 @@ Decyzje właściciela do 25a (25 grudnia 2026): role, uprawnienia i skróty hase
    - ✅ **25a5** logowanie rolą po TCP i `Db::login`, role z `pg_dumpall` razem z hasłami, Flyway, Liquibase i Hibernate na zwykłej roli (protokół 27; 25 grudnia 2026).
 2. ✅ **25b** Partycje: `PARTITION BY RANGE | LIST | HASH`, `PARTITION OF`, `ATTACH`/`DETACH`, `DEFAULT`, podpartycje, pomijanie niepotrzebnych partycji (format 29; 25 grudnia 2026).
 3. ✅ **25c** `pg_catalog`, możliwie cały, tylko do odczytu; typy `oid` i `reg*`, `tableoid`, `UNIQUE ... INCLUDE` (format 29; 25 grudnia 2026).
-4. **25d** Kilku piszących naraz, wariant B z [`docs/writers.md`](docs/writers.md) (właściciel potwierdził 25 grudnia 2026: robimy, za przełącznikiem, domyślnie wyłączone).
+4. ✅ **25d** Kilku piszących naraz (`concurrentWrites=true`, domyślnie wyłączone), wariant B z [`docs/writers.md`](docs/writers.md) (26 grudnia 2026).
 5. **25e** `xml` (własny parser, bez nowej zależności; decyzja z 25 grudnia 2026) i `money`.
 
 Bez terminu: `INSERT ... ON CONFLICT DO SELECT` (nowość PostgreSQL 19, zauważona przy 25a4), `CREATE OPERATOR`, własne konfiguracje pełnego tekstu.
@@ -322,6 +323,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/bits.rs` | `BitString` – `bit(n)` i `bit varying(n)` jak w PostgreSQL (tekst `B'..'`/`X'..'`, `&`, `\|`, `#`, przesunięcia, rzutowania z liczb i na liczby), odległości Hamminga i Jaccarda z pgvector |
 | `src/sql/hnsw.rs` | Indeks HNSW (8d2b): klasy operatorów (`Ops`, 14 jak w pgvector), `WITH` (`options` → `Spec`), postać wektora w węźle (`entry_value`, `Point`, `distance`), strony grafu i rekordy węzłów (`Graph`: wstawianie, usuwanie z naprawą sąsiedztw, `clear`, `destroy`), wyszukiwanie z `iterative_scan` (`Search`), sprawdzanie integralności (`check`) |
 | `src/rowlock.rs` | Blokady wierszy (0.7.0, 19f): `Locks` (lista zajętych wierszy, właściciele, graf oczekiwań → 40P01, osłona `GRACE`), zmienne wątku `enter`/`lock_row`/`write`/`table`, ponowienie instrukcji (`take_retry`), „cała baza” (`whole`); opis w `docs/row-locks.md` |
+| `src/draft.rs` | Kilku piszących naraz (0.13.0, 25d): `Log`, lista zmian drzew jednej transakcji i nanoszenie ich na nowszy stan; przenoszenie brudnopisu w `pager.rs` (`park`, `resume`, `settle_draft`), blokady kluczy i wartości oraz bramka w `rowlock.rs`, ponawianie instrukcji w `lib.rs` (`draft_sql`); testy `tests/concurrent_writes.rs` (`JADEITE_WRITERS_ROUNDS`/`SEED`), `sched_tests.rs`, Java `ConcurrentWritesTest` |
 | `src/interrupt.rs` | Przerywanie instrukcji (0.6.0, 18n): `Interrupt` (`cancel`, `run` z limitem czasu), `check` w pętlach, `shield` na czas commitu i rollbacku |
 | `src/session.rs`, `src/sql/settings.rs` | Sesja SQL (`Session`, `Db::session`) i jej ustawienia (`SET`/`RESET`/`SHOW`, `SessionHandle`, bloki transakcji, `Scope` transakcji) – parametry `hnsw.*` jak w pgvector i `TimeZone` |
 | `src/sql/vecfn.rs` | Wiązanie i wykonanie operatorów i funkcji wektorów i bitów (`Bound::Vec(Box<VecCall>)`): wybór wariantu jak w PostgreSQL z pgvector (`resolve`: rzutowania niejawne tylko `vector` → `halfvec` → `sparsevec`, najwięcej dokładnych trafień, remis → 42725), odległości, `+ - * \|\|`, `l2_normalize`, `subvector`, `binary_quantize`, `ARRAY[...]::vector` (`array_to_vector`), agregaty `avg`/`sum` |
@@ -408,7 +410,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 
 ### Publiczne API
 ```rust
-Db::open(path) / Db::open_with(path, Options { cache_pages, sync, busy_timeout, password, compression, wal_archive })
+Db::open(path) / Db::open_with(path, Options { cache_pages, sync, busy_timeout, password, compression, wal_archive, concurrent_writes })
 Db::memory() / Db::memory_with(options)      // baza w pamięci (0.2.0); password/wal_archive → Io(InvalidInput)
                                               // 4096 stron = 16 MiB, SyncMode::Full, 10 s, kompresja włączona
 // Db: Send + Sync, wszystkie metody przez &self – współdzielenie przez Arc<Db>
@@ -1242,6 +1244,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **`pg_catalog` (0.13.0, 25c, `sql/pg/`)**: zapytanie czyta `Dump`, spis całego katalogu budowany przy pierwszym użyciu i pamiętany w `Objects` dla (wersja schematu, `search_path`); plan z nim nie trafia do pamięci planów. Numer obiektu to skrót nazwy (`Numbers::give`), więc nic nie trzeba zapisywać w pliku.
   **Nowy rodzaj obiektu dopisz do `Dump::load`, do wierszy w `rows.rs` i do `check_catalog` w `schema_changes.rs`**, nową funkcję wbudowaną do `procs.rs`, a typ do `types.rs`, w obu z numerem z PostgreSQL. Nazwy z katalogu mają pierwszeństwo przed tabelami użytkownika, ale nie przed nazwami z `WITH`.
   Zapisane wyrażenie nie może czytać spisu (`Session::stored`), bo zmieniałoby wynik po `RENAME`; widok może, byle bez stałej `regclass` obiektu użytkownika. Typ `reg*` odrzuca `ddl::storable`.
+- **Kilku piszących naraz (0.13.0, 25d, `concurrentWrites`)**: transakcja ma pisarza tylko na czas instrukcji i commitu; pomiędzy nimi jej strony są prywatne, a `WriteView::resume` przenosi je na nowszy stan albo nanosi od nowa listę zmian (`draft::Log`). Dlatego **zmiana strony, która nie idzie przez `insert`/`delete` B+drzewa, musi wołać `note_unlogged`** (inaczej zginie),
+  a **nowa droga zapisu wierszy musi, oprócz `rowlock::write`, sprawdzić klucz i wartości `UNIQUE` przed wstawieniem i zablokować je po nim** (`exec::check_key`/`hold_key`, `claim_value`; odwrotna kolejność blokuje cudzy wiersz). Kto trafi na blokadę, cofa całą instrukcję i wykonuje ją od nowa, więc to, co instrukcja robi poza stronami (komunikaty, powiadomienia, blokady doradcze),
+  musi się cofać w `Temp::undo_statement`. Nowa instrukcja, która potrzebuje bazy dla siebie, idzie przez bramkę (`rowlock::pass_gate`). Blokady oddawaj dopiero po opublikowaniu commitu, nigdy przed fsync: wcześniejsze oddanie gubi zmiany. Bez opcji ta droga ma nie kosztować nic poza jednym sprawdzeniem.
 - **Skrypty (0.11.0, 23g3, `script.rs`)**: to samo dzielenie na instrukcje jest też w Javie (`SqlText.split`), więc nową składnię ze średnikiem w środku dopisz w obu miejscach. Nowa instrukcja, której PostgreSQL używa tylko do administracji, trafia do `kind`.
   Porcje danych `COPY` to osobne instrukcje: gdy wynik `COPY` zacznie zależeć od czegoś jeszcze na końcu instrukcji, dopisz to do `can_split`. Po błędzie bez pomijania transakcja musi zostać przerwana (`Transaction::fail`).
 - **Klauzule i ustawienia bez skutku (0.11.0, 23g2)**: klauzulę PostgreSQL, która nie zmienia danych ani wyników, przyjmuj przez `Parser::ignore` (ostrzeżenie przy wykonaniu) i sprawdzaj nazwy obiektów. Parametr PostgreSQL dopisz do `settings::FIXED` z wartością, która naprawdę obowiązuje.
@@ -1342,7 +1347,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `P0001-02-03T04:05:06`, zapisu `interval(p) '...'` (precyzja przed literałem).
 - `real` i `char(n)`: brak `national character` i `char varying` pod nazwą `nchar varying`; wynik działań na `real` liczony w f64
   i zaokrąglany do f32 (dla `+ - * /` to dokładnie wynik działania na f32, jak w PostgreSQL).
-- Blokady wierszy (19f) tylko w JDBC READ COMMITTED i tylko po kluczu głównym; inaczej `FOR UPDATE` blokuje całą bazę. Pisze nadal jedna transakcja naraz,
+- Blokady wierszy (19f) tylko w JDBC READ COMMITTED i tylko po kluczu głównym; inaczej `FOR UPDATE` blokuje całą bazę. Bez `concurrentWrites` pisze jedna transakcja naraz,
   więc dwie transakcje zmieniające różne wiersze czekają na siebie, a zapis obok blokady młodszej niż sekunda czeka do tej sekundy. Blokada w podzapytaniu
   w FROM nie sprawdza reguł (DISTINCT, GROUP BY...) wewnątrz podzapytania.
 - `pg_catalog` (25c): puste `pg_operator`, `pg_amop`, `pg_amproc`, `pg_stats`; brak `pg_toast`, kolumn systemowych poza `tableoid`, warunku partycji (`pg_get_partition_constraintdef` = NULL), `pg_column_size`, `pg_identify_object`, `pg_sequence_parameters`; klucz podziału z wyrażenia ma zawsze sortowanie domyślne; `currval` tylko ze stałą nazwą.
@@ -1424,7 +1429,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Długa kopia trzyma snapshot, więc WAL w tym czasie rośnie.
 - Kompresja tylko dużych wartości, każdej osobno (bez słownika wspólnego dla wielu wierszy); strony drzewa niekompresowane. Istniejące
   wartości nie są kompresowane wstecz – dopiero przy ponownym zapisie.
-- Jedna transakcja pisząca naraz (model A); czytelników dowolnie wielu.
+- Jedna transakcja pisząca naraz (model A), chyba że `concurrentWrites=true` (25d); wtedy też instrukcje piszące idą po kolei, a `SELECT` w transakcji, która już coś zmieniła, bierze pisarza na swój czas (`pg_sleep` w nim zatrzymuje innych). Czytelników dowolnie wielu.
 - Długo otwarty `ReadTransaction` blokuje reset WAL – plik `-wal` rośnie.
 - Duża transakcja zapisuje dane dwa razy (WAL + checkpoint), gdy włączone jest archiwum PITR albo strony nie mieszczą się w cache
   i trafiły wcześniej do WAL; bez tego nowe strony idą raz, prosto do pliku bazy.

@@ -113,7 +113,7 @@ pub(crate) use seqmem::current_session;
 pub use system::catalog_scope;
 pub use routine::{Notice, collect_notices};
 pub(crate) use exec::copy_piece;
-pub(crate) use routine::{emit_notice, warn};
+pub(crate) use routine::{emit_notice, forget_notices, notice_count, warn};
 pub use zone::{RowsZone, value_offset};
 pub use enum_type::RowsEnums;
 pub fn parse_jsonpath(text: &str) -> Result<String> {
@@ -767,8 +767,18 @@ impl Shared {
             if !crate::cache::lock(deferred).is_empty() {
                 foreign::check_deferred(w, env, deferred, true)?;
             }
-            temp::finish(w, exec::Env { private: w.schema_changed(), ..env })
+            // własnych tabel tymczasowych nikt inny nie ma w brudnopisie
+            w.privately(|w| temp::finish(w, exec::Env { private: w.schema_changed(), ..env }))
         })
+    }
+
+    pub fn advisory(&self) -> &crate::advisory::Advisory {
+        &self.objects.advisory
+    }
+
+    /// Tuż przed zatwierdzeniem transakcji, która była brudnopisem – patrz [`catalog::flush_sequences`].
+    pub fn flush_sequences(&self, w: &mut WriteView) -> Result<()> {
+        catalog::flush_sequences(w, &self.objects)
     }
 
     /// Usuwa schematy tymczasowe zakończonych sesji.

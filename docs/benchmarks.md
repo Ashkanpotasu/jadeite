@@ -979,3 +979,10 @@ tylko dłuższe: 8,0 µs.
 | delete po kluczu, 1 transakcja | 278 596/s (2%) | 57 061/s (5%) | 232 077/s (4%) |
 | insert, commit co wiersz | 93 903/s (2%) | 113 934/s (12%) | 23 537/s (1%) |
 | insert, trwały commit co wiersz | 250/s (1%) | – | 255/s (1%) |
+
+## 25d: kilku piszących naraz, wariant B (26 grudnia 2026, macOS arm64)
+
+Tabela „wyłączone / włączone” i wnioski: [`writers.md`](writers.md), „Jak zostało zrobione B”. Koszt przy wyłączonej opcji (`core/examples/bench.rs`, commit sprzed 25d i nowy kod na przemian, oba z LTO, mediany z 5 przebiegów): żaden,
+różnice do 2% w obie strony, a pełny skan do −6%, czyli tyle, ile zwykle skacze między kompilacjami.
+
+Ten sam program wobec 0.12.0 pokazuje, że kroki 25a–25d razem zwolniły proste instrukcje o 3–5% (select po kluczu 1 211 → 1 165 tys./s, insert 3 292 → 3 112 tys./s, update 1 080 → 1 052 tys./s). Do sprawdzenia przed wydaniem 0.13.0.

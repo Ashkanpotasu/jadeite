@@ -15,7 +15,7 @@ functions, collations, full-text search, vectors, PL/pgSQL and triggers are chec
 
 **Compatible on the outside, our own on the inside.** Compatibility covers what applications, Hibernate, Flyway and
 Liquibase can see. The storage engine, WAL, MVCC and encryption are Jadeite's own. For example, `SELECT ... FOR
-UPDATE` locks rows with PostgreSQL's conflict rules, although only one transaction writes at a time.
+UPDATE` locks rows with PostgreSQL's conflict rules, although writing statements take turns.
 
 **Durability is tested, not assumed.** The test suite crashes a simulated disk at every single write operation,
 including during recovery, and loses or tears unsynced writes. Every page carries a checksum, and damaged data gives
@@ -39,7 +39,7 @@ their documentation for details.
 | Access from Java | JDBC over the FFM API (Java 22+) or JNI (Java 17–21, 0.7.0) | JDBC (pure Java) | JDBC through `sqlite-jdbc` (JNI) |
 | SQL dialect | PostgreSQL | Own dialect plus compatibility modes | Own dialect, flexible typing |
 | Hibernate / Flyway / Liquibase | Built into the driver JAR | Supported by each project | Community Hibernate dialect; Flyway and Liquibase supported |
-| Concurrency | MVCC, one writer, many readers | MVCC, concurrent writers | WAL mode: one writer, many readers |
+| Concurrency | MVCC, one writer (several with `concurrentWrites=true`), many readers | MVCC, concurrent writers | WAL mode: one writer, many readers |
 | Encryption | Built in (XAES-256-GCM per page) | Built in (AES file encryption) | Not in the public build (SEE, SQLCipher) |
 | Point-in-time recovery | Built in (WAL archive) | No | No |
 | JSON | `jsonb` and `json` with PostgreSQL operators and GIN indexes | `JSON` type with basic functions | JSON functions, JSONB storage |
@@ -108,8 +108,8 @@ This is one machine and one synthetic workload, written by the author of Jadeite
 
 - **You need a battle-tested database today.** SQLite and H2 have been used in production for many years. Jadeite is
   at version 0.x.
-- **You need many concurrent writers.** Jadeite allows one writing transaction at a time. Reads never wait, but
-  write-heavy workloads from many threads queue up.
+- **You need many concurrent writers.** Jadeite allows one writing transaction at a time unless you set
+  `concurrentWrites=true`, and even then single statements take turns. Reads never wait, but write-heavy workloads from many threads queue up.
 - **You need PostgreSQL wire-protocol tools.** Jadeite's server speaks its own protocol: psql and pgAdmin do not
   connect. JDBC tools such as DBeaver work with the driver JAR.
 - **You run Java older than 17** (before 0.7.0: older than 22).

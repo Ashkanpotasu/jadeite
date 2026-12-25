@@ -122,6 +122,17 @@ impl Temp {
         self.notifier.end_statement(ok);
     }
 
+    /// Stan przed instrukcją, która może zacząć się od nowa.
+    pub(crate) fn before_statement(&self) -> Mark {
+        Mark(self.advisory.mark_all(), self.notifier.mark())
+    }
+
+    /// Instrukcja zaczyna się od nowa.
+    pub(crate) fn undo_statement(&self, mark: &Mark) {
+        self.advisory.restore_all(&mark.0);
+        self.notifier.restore(mark.1);
+    }
+
     pub(crate) fn mark(&self) -> Mark {
         Mark(self.advisory.mark(), self.notifier.mark())
     }

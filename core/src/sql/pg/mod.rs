@@ -126,6 +126,8 @@ pub enum Rule {
     NotNull(usize, usize),
     Domain(usize, usize),
     DomainNotNull(usize),
+    /// `CONSTRAINT TRIGGER`: miejsce na liście wyzwalaczy.
+    Trigger(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -416,6 +418,10 @@ impl Dump {
         let views = self.views.iter().enumerate().map(|(i, v)| (true, i, &v.schema, &v.name, &v.triggers));
         for (view, owner, schema, name, list) in tables.chain(views) {
             for (at, tr) in list.iter().enumerate() {
+                if tr.constraint {
+                    let oid = n.give(Class::Constraint, format!("{schema}\0{name}\0{}\0trigger", tr.name));
+                    self.constraints.push(Constraint { oid, name: tr.name.clone(), is: Rule::Trigger(self.triggers.len()) });
+                }
                 self.triggers.push(Part { oid: n.give(Class::Trigger, format!("{schema}\0{name}\0{}", tr.name)), view, owner, at });
             }
         }

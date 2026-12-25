@@ -4,16 +4,16 @@
 //!
 //! Czekanie nie ma limitu (jak w PostgreSQL), ale da się je anulować. Zakleszczenie dwóch sesji czekających na swoje blokady kończy się
 //! błędem 40P01. Transakcja, która już pisze, czeka z pisarzem w ręku: jeśli właściciel blokady też chce pisać, dostanie po
-//! `busy_timeout` błąd zajętej bazy.
+//! `busy_timeout` błąd zajętej bazy. Przy kilku piszących (`Options::concurrent_writes`) oddaje na ten czas pisarza ([`rowlock::wait_advisory`]).
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::cache::lock;
 use crate::error::{Result, sql_err};
-use crate::interrupt;
+use crate::{interrupt, rowlock};
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use crate::sync::{Arc, Condvar, Mutex};
+use crate::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 /// Co tyle czekający sprawdza, czy instrukcji nie anulowano.
 const POLL: Duration = Duration::from_millis(20);
@@ -83,11 +83,27 @@ impl Advisory {
     /// `false` = zajęta, a `wait` nie pozwala czekać.
     fn acquire(&self, session: u64, key: Key, shared: bool, xact: bool, wait: bool) -> Result<bool> {
         let mut st = lock(&self.state);
-        let mut result = Ok(true);
-        while st.blockers(session, key, shared).next().is_some() {
+        if st.blockers(session, key, shared).next().is_some() {
             if !wait {
                 return Ok(false);
             }
+            if rowlock::wait_advisory(key, shared) {
+                return Err(sql_err("55P03", "could not obtain advisory lock"));
+            }
+            st = self.wait_free(st, session, key, shared)?;
+        }
+        let list = st.held.entry(key).or_default();
+        match list.iter_mut().find(|h| h.session == session && h.shared == shared && h.xact == xact) {
+            Some(h) => h.count += 1,
+            None => list.push(Held { session, shared, xact, count: 1 }),
+        }
+        Ok(true)
+    }
+
+    /// Czeka, aż nikt inny nie będzie miał tej blokady.
+    fn wait_free<'a>(&'a self, mut st: MutexGuard<'a, State>, session: u64, key: Key, shared: bool) -> Result<MutexGuard<'a, State>> {
+        let mut result = Ok(());
+        while st.blockers(session, key, shared).next().is_some() {
             if st.is_deadlock(session, key, shared) {
                 result = Err(sql_err("40P01", "deadlock detected"));
                 break;
@@ -100,14 +116,7 @@ impl Advisory {
             }
         }
         st.waits.remove(&session);
-        if result.is_ok() {
-            let list = st.held.entry(key).or_default();
-            match list.iter_mut().find(|h| h.session == session && h.shared == shared && h.xact == xact) {
-                Some(h) => h.count += 1,
-                None => list.push(Held { session, shared, xact, count: 1 }),
-            }
-        }
-        result
+        result.map(|()| st)
     }
 
     /// Zwalnia blokadę sesji; `false` = sesja jej nie ma.
@@ -164,6 +173,11 @@ impl Holder {
         Ok(ok)
     }
 
+    /// Czeka, aż blokada będzie wolna, ale jej nie bierze.
+    pub(crate) fn wait(&self, db: &Advisory, key: Key, shared: bool) -> Result<()> {
+        db.wait_free(lock(&db.state), self.session, key, shared).map(drop)
+    }
+
     pub(crate) fn release(&self, db: &Advisory, key: Key, shared: bool) -> bool {
         db.release(self.session, key, shared)
     }
@@ -200,12 +214,16 @@ impl Holder {
 
     /// Blokady transakcji w chwili savepointu.
     pub(crate) fn mark(&self) -> Mark {
+        if self.xact.load(Ordering::Relaxed) { self.mark_all() } else { Mark::default() }
+    }
+
+    /// Wszystkie blokady sesji, także te, które przeżywają transakcję – dla instrukcji, która może zacząć się od nowa.
+    pub(crate) fn mark_all(&self) -> Mark {
         let mut out = Vec::new();
-        if self.xact.load(Ordering::Relaxed)
-            && let Some(l) = &*lock(&self.locks)
+        if let Some(l) = &*lock(&self.locks)
         {
             for (key, list) in &lock(&l.state).held {
-                out.extend(list.iter().filter(|h| h.session == self.session && h.xact).map(|h| (*key, h.shared, h.count)));
+                out.extend(list.iter().filter(|h| h.session == self.session).map(|h| (*key, h.shared, h.xact, h.count)));
             }
         }
         Mark(out)
@@ -213,17 +231,25 @@ impl Holder {
 
     /// `ROLLBACK TO SAVEPOINT` zwalnia blokady transakcji założone po nim; blokady sesji zostają.
     pub(crate) fn restore(&self, mark: &Mark) {
-        if !self.xact.load(Ordering::Relaxed) {
-            return;
+        if self.xact.load(Ordering::Relaxed) {
+            self.restore_where(mark, |h| h.xact);
         }
+    }
+
+    /// Stan sprzed instrukcji ([`mark_all`](Self::mark_all)).
+    pub(crate) fn restore_all(&self, mark: &Mark) {
+        self.restore_where(mark, |_| true);
+    }
+
+    fn restore_where(&self, mark: &Mark, which: impl Fn(&Held) -> bool) {
         let Some(l) = &*lock(&self.locks) else { return };
         let mut st = lock(&l.state);
         st.held.retain(|key, list| {
             list.retain_mut(|h| {
-                if h.session != self.session || !h.xact {
+                if h.session != self.session || !which(h) {
                     return true;
                 }
-                h.count = mark.0.iter().find(|(k, shared, _)| k == key && *shared == h.shared).map_or(0, |m| m.2);
+                h.count = mark.0.iter().find(|(k, shared, xact, _)| k == key && *shared == h.shared && *xact == h.xact).map_or(0, |m| m.3);
                 h.count > 0
             });
             !list.is_empty()
@@ -242,4 +268,4 @@ impl Drop for Holder {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Mark(Vec<(Key, bool, u32)>);
+pub(crate) struct Mark(Vec<(Key, bool, bool, u32)>);

@@ -1008,6 +1008,19 @@ thread_local! {
     static NOTICES: RefCell<Vec<Notice>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Liczba komunikatów zebranych do tej pory – dla [`forget_notices`].
+pub(crate) fn notice_count() -> usize {
+    NOTICES_LEN.get()
+}
+
+/// Instrukcja zacznie się od nowa, więc jej komunikaty (te po pierwszych `keep`) wyszłyby dwa razy.
+pub(crate) fn forget_notices(keep: usize) {
+    if NOTICES_LEN.get() > keep {
+        NOTICES.with(|c| c.borrow_mut().truncate(keep));
+        NOTICES_LEN.set(keep);
+    }
+}
+
 /// Wykonuje `f`, zbierając wszystkie komunikaty `RAISE NOTICE` / `INFO` / `WARNING` zgłoszone w tym wątku.
 #[doc(hidden)]
 pub fn collect_notices<T>(f: impl FnOnce() -> T) -> (T, Vec<Notice>) {

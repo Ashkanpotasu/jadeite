@@ -1161,6 +1161,7 @@ impl<P: PageWrite> BTree<P> {
     /// Usuwa wszystkie wpisy, zwalniając strony (szybsze niż usuwanie po kluczu).
     /// Zostaje pusty korzeń. Zwraca liczbę usuniętych wpisów. Tylko dla [`Root::Fixed`].
     pub fn clear(&mut self) -> Result<u64> {
+        self.pager.note_unlogged(true);
         let root = self.root();
         let n = self.clear_node(root, 1)?;
         self.store(root, &Node::empty_leaf())?;
@@ -1169,6 +1170,7 @@ impl<P: PageWrite> BTree<P> {
 
     /// Usuwa całe drzewo razem z korzeniem.
     pub fn destroy(mut self) -> Result<()> {
+        self.pager.note_unlogged(true);
         let root = self.root();
         self.clear_node(root, 1)?;
         self.pager.free(root)
@@ -1353,12 +1355,18 @@ impl<P: PageWrite> BTree<P> {
 
     /// Wstawia lub nadpisuje wpis.
     pub fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
-        self.insert_with(key, val, Put::Any).map(|_| ())
+        self.insert_with(key, val, Put::Any)?;
+        self.pager.note_change(self.root, key, Some(val));
+        Ok(())
     }
 
     /// Wstawia wpis tylko, gdy klucza nie ma. `false` = klucz już istnieje (nic nie zmieniono).
     pub fn insert_new(&mut self, key: &[u8], val: &[u8]) -> Result<bool> {
-        self.insert_with(key, val, Put::New)
+        let done = self.insert_with(key, val, Put::New)?;
+        if done {
+            self.pager.note_change(self.root, key, Some(val));
+        }
+        Ok(done)
     }
 
     fn insert_with(&mut self, key: &[u8], val: &[u8], put: Put) -> Result<bool> {
@@ -1516,6 +1524,14 @@ impl<P: PageWrite> BTree<P> {
     }
 
     pub fn delete(&mut self, key: &[u8]) -> Result<bool> {
+        let done = self.delete_entry(key)?;
+        if done {
+            self.pager.note_change(self.root, key, None);
+        }
+        Ok(done)
+    }
+
+    fn delete_entry(&mut self, key: &[u8]) -> Result<bool> {
         if self.root() == 0 {
             return Ok(false);
         }
@@ -1591,6 +1607,7 @@ impl<P: PageWrite> BTree<P> {
     /// Pakuje wpisy drzewa w gęste liście i minimalne węzły wewnętrzne (dla `VACUUM`).
     /// Nie rozpakowuje ani nie kopiuje łańcuchów przepełnienia – przenosi jedynie odwołania.
     pub fn compact(&mut self) -> Result<bool> {
+        self.pager.note_unlogged(true);
         let root = self.root();
         if root == 0 {
             return Ok(false);

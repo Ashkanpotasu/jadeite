@@ -362,7 +362,7 @@ search reads the whole table.
 | File | One file (`.jdt`) plus a write-ahead log (`.jdt-wal`); 4 KiB pages with CRC32C checksums seeded with the page number |
 | Transactions | ACID; crash recovery from the WAL; durability `full` (fsync per commit) or `normal` |
 | Crash testing | A simulated disk crashes at every write operation, including during recovery, and loses or tears unsynced writes |
-| Concurrency | MVCC: readers see a consistent snapshot and never block the writer; one writer at a time; group commit |
+| Concurrency | MVCC: readers see a consistent snapshot and never block the writer; group commit; one writing transaction at a time, or several with `concurrentWrites=true` (0.13.0) |
 | Large values | Up to 1 GiB per value; LZ4 compression when it saves space |
 | Encryption | Optional, database and WAL: XAES-256-GCM per page, detects modified and swapped pages; key protected by a password (Argon2id) |
 | Backup | `backupTo`, or `BACKUP TO 'file'` in SQL (0.9.0): online, from a snapshot, atomic (the file appears only when complete), every page verified; can encrypt, decrypt or re-key |
