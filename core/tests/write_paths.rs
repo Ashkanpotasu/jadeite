@@ -65,6 +65,7 @@ fn schema(rng: &mut Rng) -> Vec<String> {
     for (sql, n) in [
         ("CREATE INDEX ON t (a DESC, s)", 2),
         ("CREATE INDEX ON t (lower(s)) INCLUDE (m)", 3),
+        ("CREATE INDEX ON t USING gin (a, s, m, (q + 1))", 3),
         ("CREATE UNIQUE INDEX ON t (f(a::int), m) WHERE q IS NULL", 4),
         ("ALTER TABLE t ADD CONSTRAINT nv CHECK (a IS DISTINCT FROM 2) NOT VALID", 4),
     ] {

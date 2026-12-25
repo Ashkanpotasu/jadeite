@@ -1,0 +1,208 @@
+'10:00'::timetz	10:00:00+05:30
+'10:00+02'::timetz	10:00:00+02
+'10:00 +02'::timetz	10:00:00+02
+'10:00:01.123456+02'::timetz	10:00:01.123456+02
+'10:00+02:30'::timetz	10:00:00+02:30
+'10:00+02:30:15'::timetz	10:00:00+02:30:15
+'10:00-0330'::timetz	10:00:00-03:30
+'10:00Z'::timetz	10:00:00+00
+'10:00 UTC'::timetz	10:00:00+00
+'10:00 EST'::timetz	10:00:00-05
+'10:00 Europe/Warsaw'::timetz	ERROR 22007
+'2026-07-01 10:00 Europe/Warsaw'::timetz	10:00:00+02
+'2026-01-01 10:00 Europe/Warsaw'::timetz	10:00:00+01
+'2026-07-01 10:00'::timetz	10:00:00+05:30
+'2026-07-01'::timetz	ERROR 22007
+'24:00+00'::timetz	24:00:00+00
+'24:00:01+00'::timetz	ERROR 22008
+'25:00+00'::timetz	ERROR 22008
+'10:60+00'::timetz	ERROR 22008
+'10:00+15:59'::timetz	10:00:00+15:59
+'10:00+16'::timetz	ERROR 22009
+'10'::timetz	ERROR 22007
+''::timetz	ERROR 22007
+'x'::timetz	ERROR 22007
+'10:00+'::timetz	ERROR 22007
+'T10:00+02'::timetz	10:00:00+02
+'10:00+02 x'::timetz	ERROR 22007
+'2026-07-01 10:00'::time	10:00:00
+'2026-07-01 10:00+02'::time	10:00:00
+'2026-07-01'::time	ERROR 22007
+'10:00+02'::time	10:00:00
+timetz '10:00+02'::text	10:00:00+02
+timetz '10:00+02'::time	10:00:00
+timetz '10:00+02'::timetz(0)	10:00:00+02
+timetz '10:00+02'::timetz(2)	10:00:00+02
+timetz '10:00+02' + interval '15:30'	01:30:00+02
+timetz '10:00+02' - interval '1 day 01:00'	09:00:00+02
+interval '1 month 2 hours' + timetz '10:00+02'	12:00:00+02
+date '2026-07-01' + timetz '10:00+02'	2026-07-01 13:30:00+05:30
+timetz '10:00+02' + date '2026-01-01'	2026-01-01 13:30:00+05:30
+timetz '10:00+02' AT TIME ZONE 'UTC'	08:00:00+00
+timetz '10:00+02' AT TIME ZONE '+03'	05:00:00-03
+timetz '10:00+02' AT TIME ZONE interval '-04:30'	03:30:00-04:30
+timetz '10:00+02' AT LOCAL	13:30:00+05:30
+timezone('EST', timetz '10:00+02')	03:00:00-05
+to_json(timetz '10:00+02')	"10:00:00+02"
+timetz '10:00+02' = time '10:00'	f
+timetz '10:00+02' < time '10:00'	f
+extract(hour from timetz '10:00+02')	10
+extract(minute from timetz '10:00+02')	0
+extract(second from timetz '10:00+02')	0.000000
+extract(milliseconds from timetz '10:00+02')	0.000
+extract(microseconds from timetz '10:00+02')	0
+extract(epoch from timetz '10:00+02')	28800.000000
+extract(timezone from timetz '10:00+02')	7200
+extract(timezone_hour from timetz '10:00+02')	2
+extract(timezone_minute from timetz '10:00+02')	0
+extract(day from timetz '10:00+02')	ERROR 0A000
+extract(dow from timetz '10:00+02')	ERROR 0A000
+extract(foo from timetz '10:00+02')	ERROR 22023
+date_part('epoch', timetz '10:00+02')	28800
+timetz '10:30:15.678-03:30'::text	10:30:15.678-03:30
+timetz '10:30:15.678-03:30'::time	10:30:15.678
+timetz '10:30:15.678-03:30'::timetz(0)	10:30:16-03:30
+timetz '10:30:15.678-03:30'::timetz(2)	10:30:15.68-03:30
+timetz '10:30:15.678-03:30' + interval '15:30'	02:00:15.678-03:30
+timetz '10:30:15.678-03:30' - interval '1 day 01:00'	09:30:15.678-03:30
+interval '1 month 2 hours' + timetz '10:30:15.678-03:30'	12:30:15.678-03:30
+date '2026-07-01' + timetz '10:30:15.678-03:30'	2026-07-01 19:30:15.678+05:30
+timetz '10:30:15.678-03:30' + date '2026-01-01'	2026-01-01 19:30:15.678+05:30
+timetz '10:30:15.678-03:30' AT TIME ZONE 'UTC'	14:00:15.678+00
+timetz '10:30:15.678-03:30' AT TIME ZONE '+03'	11:00:15.678-03
+timetz '10:30:15.678-03:30' AT TIME ZONE interval '-04:30'	09:30:15.678-04:30
+timetz '10:30:15.678-03:30' AT LOCAL	19:30:15.678+05:30
+timezone('EST', timetz '10:30:15.678-03:30')	09:00:15.678-05
+to_json(timetz '10:30:15.678-03:30')	"10:30:15.678-03:30"
+timetz '10:30:15.678-03:30' = time '10:00'	f
+timetz '10:30:15.678-03:30' < time '10:00'	f
+extract(hour from timetz '10:30:15.678-03:30')	10
+extract(minute from timetz '10:30:15.678-03:30')	30
+extract(second from timetz '10:30:15.678-03:30')	15.678000
+extract(milliseconds from timetz '10:30:15.678-03:30')	15678.000
+extract(microseconds from timetz '10:30:15.678-03:30')	15678000
+extract(epoch from timetz '10:30:15.678-03:30')	50415.678000
+extract(timezone from timetz '10:30:15.678-03:30')	-12600
+extract(timezone_hour from timetz '10:30:15.678-03:30')	-3
+extract(timezone_minute from timetz '10:30:15.678-03:30')	-30
+extract(day from timetz '10:30:15.678-03:30')	ERROR 0A000
+extract(dow from timetz '10:30:15.678-03:30')	ERROR 0A000
+extract(foo from timetz '10:30:15.678-03:30')	ERROR 22023
+date_part('epoch', timetz '10:30:15.678-03:30')	50415.678
+timetz '24:00+00'::text	24:00:00+00
+timetz '24:00+00'::time	24:00:00
+timetz '24:00+00'::timetz(0)	24:00:00+00
+timetz '24:00+00'::timetz(2)	24:00:00+00
+timetz '24:00+00' + interval '15:30'	15:30:00+00
+timetz '24:00+00' - interval '1 day 01:00'	23:00:00+00
+interval '1 month 2 hours' + timetz '24:00+00'	02:00:00+00
+date '2026-07-01' + timetz '24:00+00'	2026-07-02 05:30:00+05:30
+timetz '24:00+00' + date '2026-01-01'	2026-01-02 05:30:00+05:30
+timetz '24:00+00' AT TIME ZONE 'UTC'	00:00:00+00
+timetz '24:00+00' AT TIME ZONE '+03'	21:00:00-03
+timetz '24:00+00' AT TIME ZONE interval '-04:30'	19:30:00-04:30
+timetz '24:00+00' AT LOCAL	05:30:00+05:30
+timezone('EST', timetz '24:00+00')	19:00:00-05
+to_json(timetz '24:00+00')	"24:00:00+00"
+timetz '24:00+00' = time '10:00'	f
+timetz '24:00+00' < time '10:00'	f
+extract(hour from timetz '24:00+00')	24
+extract(minute from timetz '24:00+00')	0
+extract(second from timetz '24:00+00')	0.000000
+extract(milliseconds from timetz '24:00+00')	0.000
+extract(microseconds from timetz '24:00+00')	0
+extract(epoch from timetz '24:00+00')	86400.000000
+extract(timezone from timetz '24:00+00')	0
+extract(timezone_hour from timetz '24:00+00')	0
+extract(timezone_minute from timetz '24:00+00')	0
+extract(day from timetz '24:00+00')	ERROR 0A000
+extract(dow from timetz '24:00+00')	ERROR 0A000
+extract(foo from timetz '24:00+00')	ERROR 22023
+date_part('epoch', timetz '24:00+00')	86400
+timetz '00:00+05:30'::text	00:00:00+05:30
+timetz '00:00+05:30'::time	00:00:00
+timetz '00:00+05:30'::timetz(0)	00:00:00+05:30
+timetz '00:00+05:30'::timetz(2)	00:00:00+05:30
+timetz '00:00+05:30' + interval '15:30'	15:30:00+05:30
+timetz '00:00+05:30' - interval '1 day 01:00'	23:00:00+05:30
+interval '1 month 2 hours' + timetz '00:00+05:30'	02:00:00+05:30
+date '2026-07-01' + timetz '00:00+05:30'	2026-07-01 00:00:00+05:30
+timetz '00:00+05:30' + date '2026-01-01'	2026-01-01 00:00:00+05:30
+timetz '00:00+05:30' AT TIME ZONE 'UTC'	18:30:00+00
+timetz '00:00+05:30' AT TIME ZONE '+03'	15:30:00-03
+timetz '00:00+05:30' AT TIME ZONE interval '-04:30'	14:00:00-04:30
+timetz '00:00+05:30' AT LOCAL	00:00:00+05:30
+timezone('EST', timetz '00:00+05:30')	13:30:00-05
+to_json(timetz '00:00+05:30')	"00:00:00+05:30"
+timetz '00:00+05:30' = time '10:00'	f
+timetz '00:00+05:30' < time '10:00'	t
+extract(hour from timetz '00:00+05:30')	0
+extract(minute from timetz '00:00+05:30')	0
+extract(second from timetz '00:00+05:30')	0.000000
+extract(milliseconds from timetz '00:00+05:30')	0.000
+extract(microseconds from timetz '00:00+05:30')	0
+extract(epoch from timetz '00:00+05:30')	-19800.000000
+extract(timezone from timetz '00:00+05:30')	19800
+extract(timezone_hour from timetz '00:00+05:30')	5
+extract(timezone_minute from timetz '00:00+05:30')	30
+extract(day from timetz '00:00+05:30')	ERROR 0A000
+extract(dow from timetz '00:00+05:30')	ERROR 0A000
+extract(foo from timetz '00:00+05:30')	ERROR 22023
+date_part('epoch', timetz '00:00+05:30')	-19800
+ROW(timetz '10:00+02' < '10:00+02', timetz '10:00+02' = '10:00+02', timetz '10:00+02' > '10:00+02')::text	(f,t,f)
+ROW(timetz '10:00+02' < '08:00+00', timetz '10:00+02' = '08:00+00', timetz '10:00+02' > '08:00+00')::text	(t,f,f)
+ROW(timetz '10:00+02' < '09:00+00', timetz '10:00+02' = '09:00+00', timetz '10:00+02' > '09:00+00')::text	(t,f,f)
+ROW(timetz '10:00+02' < '13:30+05:30', timetz '10:00+02' = '13:30+05:30', timetz '10:00+02' > '13:30+05:30')::text	(f,f,t)
+ROW(timetz '08:00+00' < '10:00+02', timetz '08:00+00' = '10:00+02', timetz '08:00+00' > '10:00+02')::text	(f,f,t)
+ROW(timetz '08:00+00' < '08:00+00', timetz '08:00+00' = '08:00+00', timetz '08:00+00' > '08:00+00')::text	(f,t,f)
+ROW(timetz '08:00+00' < '09:00+00', timetz '08:00+00' = '09:00+00', timetz '08:00+00' > '09:00+00')::text	(t,f,f)
+ROW(timetz '08:00+00' < '13:30+05:30', timetz '08:00+00' = '13:30+05:30', timetz '08:00+00' > '13:30+05:30')::text	(f,f,t)
+ROW(timetz '09:00+00' < '10:00+02', timetz '09:00+00' = '10:00+02', timetz '09:00+00' > '10:00+02')::text	(f,f,t)
+ROW(timetz '09:00+00' < '08:00+00', timetz '09:00+00' = '08:00+00', timetz '09:00+00' > '08:00+00')::text	(f,f,t)
+ROW(timetz '09:00+00' < '09:00+00', timetz '09:00+00' = '09:00+00', timetz '09:00+00' > '09:00+00')::text	(f,t,f)
+ROW(timetz '09:00+00' < '13:30+05:30', timetz '09:00+00' = '13:30+05:30', timetz '09:00+00' > '13:30+05:30')::text	(f,f,t)
+ROW(timetz '13:30+05:30' < '10:00+02', timetz '13:30+05:30' = '10:00+02', timetz '13:30+05:30' > '10:00+02')::text	(t,f,f)
+ROW(timetz '13:30+05:30' < '08:00+00', timetz '13:30+05:30' = '08:00+00', timetz '13:30+05:30' > '08:00+00')::text	(t,f,f)
+ROW(timetz '13:30+05:30' < '09:00+00', timetz '13:30+05:30' = '09:00+00', timetz '13:30+05:30' > '09:00+00')::text	(t,f,f)
+ROW(timetz '13:30+05:30' < '13:30+05:30', timetz '13:30+05:30' = '13:30+05:30', timetz '13:30+05:30' > '13:30+05:30')::text	(f,t,f)
+time '10:00'::timetz	10:00:00+05:30
+time '10:00' = timetz '10:00+05:30'	t
+time '10:00' AT TIME ZONE 'UTC'	04:30:00+00
+time '10:00' AT LOCAL	10:00:00+05:30
+timestamptz '2026-01-01 20:00+00'::timetz	01:30:00+05:30
+timestamp '2026-01-01 20:00'::timetz	ERROR 42846
+date '2026-01-01'::timetz	ERROR 42846
+interval '1 hour'::timetz	ERROR 42846
+timetz '10:00+02'::interval	ERROR 42846
+timetz '10:00+02'::timestamptz	ERROR 42846
+timetz '10:00+02' - timetz '09:00+02'	ERROR 42883
+timetz '10:00+02' - time '09:00'	01:00:00+02
+timetz '10:00+02' + timestamp '2026-01-01'	ERROR 42883
+timetz '10:00+02' + 1	ERROR 42883
+timetz(0) '10:00:00.5+02'	10:00:01+02
+'10:00:00.5+02'::time(0) with time zone	10:00:01+02
+timetz('10:00+02')	10:00:00+02
+pg_typeof(current_time)	time with time zone
+pg_typeof(current_time(2))	time with time zone
+current_time = now()::timetz	t
+current_time(0) = now()::timetz(0)	t
+pg_typeof(timetz '10:00+02' + interval '1 h')	time with time zone
+pg_typeof(date '2026-01-01' + timetz '10:00+02')	timestamp with time zone
+greatest(timetz '10:00+02', '09:00+00')	09:00:00+00
+coalesce(time '10:00', timetz '10:00+02')	10:00:00+05:30
+(timetz '10:00+02', timetz '12:00+02') OVERLAPS (timetz '11:00+02', timetz '13:00+02')	t
+(timetz '10:00+02', timetz '12:00+02') OVERLAPS (timetz '10:00+00', timetz '13:00+00')	f
+(timetz '10:00+02', interval '2 h') OVERLAPS (timetz '11:00+02', interval '1 h')	ERROR 42883
+to_char(timetz '10:00+02', 'HH24')	ERROR 42883
+date_trunc('hour', timetz '10:30+02')	ERROR 42883
+'{10:00+02,NULL}'::timetz[]	{10:00:00+02,NULL}
+(SELECT max(x)::text || min(x)::text FROM unnest('{10:00+02,09:00+00}'::timetz[]) x)	09:00:00+0010:00:00+02
+(SELECT sum(x) FROM unnest('{10:00+02}'::timetz[]) x)	ERROR 42883
+(SELECT array_agg(x ORDER BY x) FROM unnest('{10:00+02,08:00+00,09:00+00,08:00-01,13:30+05:30}'::timetz[]) x)	{13:30:00+05:30,10:00:00+02,08:00:00+00,09:00:00+00,08:00:00-01}
+timetz '10:00+02' BETWEEN '07:00+00' AND '09:00+00'	t
+timetz '10:00+02' IN ('08:00+00', '10:00+02')	t
+JSON_VALUE('"10:00:00+02"', '$.time_tz()' RETURNING timetz)	10:00:00+02
+JSON_VALUE('"10:00:00+02"', '$' RETURNING timetz)	10:00:00+02
+jsonb_build_object('a', timetz '10:00+02')	{"a": "10:00:00+02"}
+concat(timetz '10:00+02')	10:00:00+02
+timetz '10:00+02' || 'x'	10:00:00+02x

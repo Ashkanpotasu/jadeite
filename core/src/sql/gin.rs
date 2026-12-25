@@ -19,11 +19,21 @@
 //! - `6` liczba: klucz `Numeric::push_key` (równe liczby, np. `1` i `1.0`, mają równe klucze; sam wyznacza swój koniec);
 //! - `8` (`jsonb_path_ops`) wartość prosta razem ze ścieżką kluczy od korzenia: 8 B skrótu FNV-1a 64 (big-endian);
 //! - `9` (`array_ops`) nie-NULL element tablicy: 8 B skrótu FNV-1a 64 (big-endian) z `codec::push_key` elementu;
-//! - `10` (`array_ops`) pusta tablica (`{}`) – bez treści (potrzebne dla `<@` i `= '{}'`).
+//! - `10` (`array_ops`) pusta tablica (`{}`) – bez treści (potrzebne dla `<@` i `= '{}'`);
+//! - `11` (od wersji 28) wartość zwykłego typu, jak w rozszerzeniu `btree_gin`: [`scalar_body`] zapisane jak tekst w leksemie, więc kolejność
+//!   termów to kolejność wartości i działają też zakresy. Etykieta `ENUM` to jej stały numer, dlatego tam działa tylko równość.
+//!
+//! Indeks na kilku częściach (od wersji 28) ma przed termem bajt z numerem części. Części są niezależne: NULL albo brak termów w jednej
+//! nie ukrywa wiersza przed szukaniem po drugiej.
 
 use std::ops::Bound as Range;
 
+use std::borrow::Cow;
+
 use super::array::Array;
+use super::catalog::{Index, KeyOpt};
+use super::codec::push_option;
+use super::collation::Collation;
 use super::json::{self, Jsonb, Kind, Node as JsonNode};
 use super::tsearch::{Node, TsQuery, TsVector};
 use super::types::{DataType, Value};
@@ -42,6 +52,41 @@ pub enum Ops {
     JsonbPath,
     /// `array_ops` (domyślna dla tablic o elementach z równością): `@>`, `<@`, `&&`, `=`.
     Array,
+    /// Zwykłe typy (`int4_ops`, `text_ops`...) z rozszerzenia `btree_gin`: porównania i `LIKE 'abc%'`.
+    Scalar,
+}
+
+const ALL: [Ops; 5] = [Ops::TsVector, Ops::Jsonb, Ops::JsonbPath, Ops::Array, Ops::Scalar];
+
+/// Nazwa klasy operatorów zwykłego typu (`None` = GIN go nie zna).
+fn scalar_class(ty: DataType) -> Option<&'static str> {
+    use DataType::*;
+    Some(match ty.storage_type() {
+        SmallInt => "int2_ops",
+        Integer => "int4_ops",
+        BigInt => "int8_ops",
+        Numeric(_) => "numeric_ops",
+        Real => "float4_ops",
+        Double => "float8_ops",
+        Boolean => "bool_ops",
+        Text => "text_ops",
+        Varchar(_) => "varchar_ops",
+        Char(_) => "bpchar_ops",
+        Bytea => "bytea_ops",
+        Date => "date_ops",
+        Time(_) => "time_ops",
+        TimeTz(_) => "timetz_ops",
+        Timestamp(_) => "timestamp_ops",
+        Timestamptz(_) => "timestamptz_ops",
+        Interval(..) => "interval_ops",
+        Uuid => "uuid_ops",
+        Enum(_) => "enum_ops",
+        Bit(_) => "bit_ops",
+        VarBit(_) => "varbit_ops",
+        Inet => "inet_ops",
+        Cidr => "cidr_ops",
+        _ => return None,
+    })
 }
 
 impl Ops {
@@ -52,19 +97,22 @@ impl Ops {
             Ops::Jsonb => 2,
             Ops::JsonbPath => 3,
             Ops::Array => 4,
+            Ops::Scalar => 5,
         }
     }
 
     pub fn from_code(c: u8) -> Option<Ops> {
-        [Ops::TsVector, Ops::Jsonb, Ops::JsonbPath, Ops::Array].into_iter().find(|o| o.code() == c)
+        ALL.into_iter().find(|o| o.code() == c)
     }
 
-    pub fn name(self) -> &'static str {
+    /// Nazwa klasy dla części typu `ty`.
+    pub fn name(self, ty: DataType) -> &'static str {
         match self {
             Ops::TsVector => "tsvector_ops",
             Ops::Jsonb => "jsonb_ops",
             Ops::JsonbPath => "jsonb_path_ops",
             Ops::Array => "array_ops",
+            Ops::Scalar => scalar_class(ty).unwrap_or("scalar"),
         }
     }
 
@@ -75,12 +123,23 @@ impl Ops {
             Ops::TsVector => ty == DataType::TsVector,
             Ops::Jsonb | Ops::JsonbPath => ty == DataType::Jsonb,
             Ops::Array => ty.element().is_some_and(|e| e.require(false).is_ok()),
+            Ops::Scalar => scalar_class(ty).is_some(),
         }
     }
 
-    /// Klasa po nazwie (`None` = nie ma takiej).
-    pub fn by_name(name: &str) -> Option<Ops> {
-        [Ops::TsVector, Ops::Jsonb, Ops::JsonbPath, Ops::Array].into_iter().find(|o| o.name() == name)
+    /// Klasa po nazwie dla części typu `ty` (`None` = nie ma takiej; `Err` = jest, ale nie dla tego typu).
+    pub fn by_name(name: &str, ty: DataType) -> Option<std::result::Result<Ops, ()>> {
+        const SCALARS: &[&str] = &[
+            "int2_ops", "int4_ops", "int8_ops", "numeric_ops", "float4_ops", "float8_ops", "bool_ops", "text_ops", "varchar_ops", "bpchar_ops",
+            "bytea_ops", "date_ops", "time_ops", "timetz_ops", "timestamp_ops", "timestamptz_ops", "interval_ops", "uuid_ops", "enum_ops",
+            "bit_ops", "varbit_ops", "inet_ops", "cidr_ops",
+        ];
+        if let Some(ops) = ALL[..4].iter().copied().find(|o| o.name(ty) == name) {
+            return Some(if ops.accepts(ty) { Ok(ops) } else { Err(()) });
+        }
+        // `text_ops` pasuje też do `varchar`
+        let own = scalar_class(ty).map(|c| c == name || (c == "varchar_ops" && name == "text_ops"));
+        SCALARS.contains(&name).then(|| if own == Some(true) { Ok(Ops::Scalar) } else { Err(()) })
     }
 
     /// Klasa domyślna dla typu (`None` = typ nie ma klasy dla GIN).
@@ -90,6 +149,7 @@ impl Ops {
             DataType::TsVector => Some(Ops::TsVector),
             DataType::Jsonb => Some(Ops::Jsonb),
             t if Ops::Array.accepts(t) => Some(Ops::Array),
+            t if Ops::Scalar.accepts(t) => Some(Ops::Scalar),
             _ => None,
         }
     }
@@ -108,6 +168,7 @@ const STRING: u8 = 7;
 const PATH: u8 = 8;
 const ELEM: u8 = 9;
 const EMPTY: u8 = 10;
+const SCALAR: u8 = 11;
 
 /// Napis w termie: bajty (`0` jako `0 FF`), bez zakończenia – początek zakresu dla prefiksu.
 fn push_text_body(out: &mut Vec<u8>, s: &[u8]) {
@@ -129,7 +190,7 @@ fn text_term(kind: u8, s: &str) -> Vec<u8> {
 /// Długość termu na początku wpisu (wpis = term + klucz wiersza). `None` = uszkodzony wpis.
 fn term_len(entry: &[u8]) -> Option<usize> {
     match *entry.first()? {
-        LEXEME | KEY | STRING => {
+        LEXEME | KEY | STRING | SCALAR => {
             let mut i = 1;
             loop {
                 match (*entry.get(i)?, entry.get(i + 1)) {
@@ -156,18 +217,38 @@ fn term_len(entry: &[u8]) -> Option<usize> {
 }
 
 /// Termy wartości kolumny: posortowane, bez powtórzeń. NULL i wartość bez termów (pusty `tsvector`, `{}`) – brak wpisów.
-pub fn terms(ops: Ops, v: &Value) -> Vec<Vec<u8>> {
+pub fn terms(ops: Ops, v: &Value, coll: &Collation) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     match (ops, v) {
         (Ops::TsVector, Value::TsVector(t)) => vector_terms(t, &mut out),
         (Ops::Jsonb, Value::Jsonb(j)) => json_terms(j.root(), true, &mut out),
         (Ops::JsonbPath, Value::Jsonb(j)) => path_terms(j.root(), FNV_START, &mut out),
         (Ops::Array, Value::Array(a)) => array_terms(a, &mut out),
+        (Ops::Scalar, v) if !v.is_null() => out.push(scalar_value_term(v, coll)),
         _ => {}
     }
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// Wartość zwykłego typu jako bajty, których kolejność to kolejność wartości (jak część klucza w B+drzewie; liczby całkowite krótko).
+fn scalar_body(v: &Value, coll: &Collation) -> Vec<u8> {
+    let mut key = Vec::with_capacity(16);
+    match v {
+        // numer etykiety się nie zmienia, a kolejność etykiet tak
+        Value::Enum(e) => key.extend(e.label_id.to_be_bytes()),
+        v => push_option(&mut key, v, KeyOpt::ASC, true, coll),
+    }
+    let mut t = vec![SCALAR];
+    push_text_body(&mut t, &key);
+    t
+}
+
+fn scalar_value_term(v: &Value, coll: &Collation) -> Vec<u8> {
+    let mut t = scalar_body(v, coll);
+    t.extend([0, 0]);
+    t
 }
 
 fn vector_terms(t: &TsVector, out: &mut Vec<Vec<u8>>) {
@@ -268,15 +349,19 @@ fn path_terms(n: JsonNode, h: u64, out: &mut Vec<Vec<u8>>) {
     }
 }
 
-/// Wpisy indeksu dla wartości kolumny w wierszu o kluczu `row_key`.
-pub fn entries(ops: Ops, v: &Value, row_key: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
-    terms(ops, v)
-        .into_iter()
-        .map(|mut t| {
+/// Wpisy indeksu dla wartości jego części w wierszu o kluczu `row_key`.
+pub fn entries(ix: &Index, values: &[Cow<Value>], row_key: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    for (i, (ops, v)) in ix.gin.iter().zip(values).enumerate() {
+        for mut t in terms(*ops, v, ix.part_collation(i)) {
+            if ix.gin.len() > 1 {
+                t.insert(0, i as u8);
+            }
             t.extend(row_key);
-            (t, Vec::new())
-        })
-        .collect()
+            out.push((t, Vec::new()));
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- zapytania
@@ -291,10 +376,49 @@ pub enum Plan {
     Term(Vec<u8>),
     /// Wiersze z termem zaczynającym się od tych bajtów.
     Prefix(Vec<u8>),
+    /// Wiersze z termem z tego zakresu bajtów.
+    Between(Vec<u8>, Range<Vec<u8>>),
     And(Vec<Plan>),
     Or(Vec<Plan>),
     /// Indeks zakresów ([`super::gist`]).
     Spans(super::gist::Query),
+}
+
+impl Plan {
+    /// Ten sam plan dla części `i` indeksu na kilku częściach.
+    pub fn at_part(self, i: usize) -> Plan {
+        let put = |mut t: Vec<u8>| {
+            t.insert(0, i as u8);
+            t
+        };
+        match self {
+            Plan::Term(t) => Plan::Term(put(t)),
+            Plan::Prefix(t) => Plan::Prefix(put(t)),
+            Plan::Between(from, to) => Plan::Between(put(from), match to {
+                Range::Included(k) => Range::Included(put(k)),
+                Range::Excluded(k) => Range::Excluded(put(k)),
+                Range::Unbounded => prefix_end(&[i as u8]),
+            }),
+            Plan::And(list) => Plan::And(list.into_iter().map(|p| p.at_part(i)).collect()),
+            Plan::Or(list) => Plan::Or(list.into_iter().map(|p| p.at_part(i)).collect()),
+            p @ (Plan::All | Plan::Empty | Plan::Spans(_)) => p,
+        }
+    }
+}
+
+/// Zwykła wartość w tym zakresie (granice włącznie, bo długie teksty są obcięte; resztę sprawdza wiersz).
+pub fn scalar_range(from: Option<&Value>, to: Option<&Value>, coll: &Collation) -> Plan {
+    let start = from.map_or_else(|| vec![SCALAR], |v| scalar_body(v, coll));
+    let end = to.map_or_else(|| prefix_end(&[SCALAR]), |v| prefix_end(&scalar_value_term(v, coll)));
+    Plan::Between(start, end)
+}
+
+/// Zwykła wartość równa którejś z podanych; NULL nie jest równy niczemu.
+pub fn scalar_any(values: &[Value], coll: &Collation) -> Plan {
+    match values.iter().filter(|v| !v.is_null()).map(|v| Plan::Term(scalar_value_term(v, coll))).collect::<Vec<_>>() {
+        list if list.is_empty() => Plan::Empty,
+        list => or(list),
+    }
 }
 
 /// Część wspólna: warunki bez użytku znikają, `Empty` zeruje całość.
@@ -311,7 +435,7 @@ pub fn and(list: Vec<Plan>) -> Plan {
 }
 
 /// Suma: jedna gałąź bez użytku = cała suma bez użytku; `Empty` znika.
-fn or(list: Vec<Plan>) -> Plan {
+pub fn or(list: Vec<Plan>) -> Plan {
     if list.is_empty() || list.contains(&Plan::All) {
         return Plan::All;
     }
@@ -345,8 +469,8 @@ pub fn tsquery(q: &TsQuery) -> Plan {
 /// `kolumna @> dokument`: wiersz musi mieć wszystkie termy dokumentu.
 pub fn contains(ops: Ops, doc: &Jsonb) -> Plan {
     let list = match ops {
-        Ops::TsVector | Ops::Array => return Plan::All,
-        ops => terms(ops, &Value::Jsonb(doc.clone())),
+        Ops::TsVector | Ops::Array | Ops::Scalar => return Plan::All,
+        ops => terms(ops, &Value::Jsonb(doc.clone()), &Collation::default()),
     };
     and(list.into_iter().map(Plan::Term).collect())
 }
@@ -414,6 +538,7 @@ pub fn array_eq(a: &Array) -> Plan {
 fn term_range(p: &Plan) -> (Vec<u8>, Range<Vec<u8>>) {
     match p {
         Plan::Term(t) | Plan::Prefix(t) => (t.clone(), prefix_end(t)),
+        Plan::Between(from, to) => (from.clone(), to.clone()),
         _ => (Vec::new(), Range::Unbounded),
     }
 }
@@ -423,7 +548,7 @@ pub fn estimate(plan: &Plan, root: u64, source: &mut impl PageRead) -> Result<f6
     Ok(match plan {
         Plan::All => f64::INFINITY,
         Plan::Empty => 0.0,
-        Plan::Term(_) | Plan::Prefix(_) => {
+        Plan::Term(_) | Plan::Prefix(_) | Plan::Between(..) => {
             let (start, end) = term_range(plan);
             let end = match &end {
                 Range::Included(k) | Range::Excluded(k) => Some(&k[..]),
@@ -437,8 +562,12 @@ pub fn estimate(plan: &Plan, root: u64, source: &mut impl PageRead) -> Result<f6
     })
 }
 
-/// Klucze wierszy z planu, rosnąco, bez powtórzeń.
-pub fn fetch(plan: &Plan, root: u64, source: &mut impl PageRead) -> Result<Vec<Vec<u8>>> {
+/// Ile wpisów następnego warunku wolno przeczytać na każdy już znaleziony wiersz. Odczyt wiersza kosztuje tyle co kilka wpisów, więc
+/// częsty warunek (`tenant = 5`) obok rzadkiego (`tags @> '{x}'`) taniej sprawdzić na samych wierszach.
+const ENTRIES_PER_ROW: f64 = 8.0;
+
+/// Klucze wierszy z planu, rosnąco, bez powtórzeń. `parts` = wpisy zaczynają się numerem części.
+pub fn fetch(plan: &Plan, parts: bool, root: u64, source: &mut impl PageRead) -> Result<Vec<Vec<u8>>> {
     let corrupt = || Error::Corruption("malformed GIN index entry".into());
     Ok(match plan {
         Plan::All => return Err(Error::Corruption("GIN plan without terms".into())),
@@ -452,13 +581,14 @@ pub fn fetch(plan: &Plan, root: u64, source: &mut impl PageRead) -> Result<Vec<V
             }
             keys
         }
-        Plan::Prefix(_) => {
+        Plan::Prefix(_) | Plan::Between(..) => {
+            let skip = usize::from(parts);
             let (start, end) = term_range(plan);
             let mut scan = Scan::new(Root::Fixed(root), Range::Included(start), end);
             let mut keys = Vec::new();
             while let Some(e) = scan.next_entry(source, |k, _| {
-                let n = term_len(k).ok_or_else(corrupt)?;
-                Ok(k[n..].to_vec())
+                let n = k.get(skip..).and_then(term_len).ok_or_else(corrupt)?;
+                Ok(k[skip + n..].to_vec())
             }) {
                 keys.push(e?);
             }
@@ -469,8 +599,14 @@ pub fn fetch(plan: &Plan, root: u64, source: &mut impl PageRead) -> Result<Vec<V
         Plan::Spans(q) => q.fetch(root, source)?,
         Plan::And(list) => {
             let mut result: Option<Vec<Vec<u8>>> = None;
-            for p in list {
-                let keys = fetch(p, root, source)?;
+            // od najrzadszego
+            let mut list = list.iter().map(|p| Ok((estimate(p, root, source)?, p))).collect::<Result<Vec<_>>>()?;
+            list.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (cost, p) in list {
+                if result.as_ref().is_some_and(|r| cost > r.len() as f64 * ENTRIES_PER_ROW) {
+                    break;
+                }
+                let keys = fetch(p, parts, root, source)?;
                 result = Some(match result {
                     None => keys,
                     Some(have) => intersect(have, keys),
@@ -484,7 +620,7 @@ pub fn fetch(plan: &Plan, root: u64, source: &mut impl PageRead) -> Result<Vec<V
         Plan::Or(list) => {
             let mut all = Vec::new();
             for p in list {
-                all.extend(fetch(p, root, source)?);
+                all.extend(fetch(p, parts, root, source)?);
             }
             all.sort_unstable();
             all.dedup();
@@ -509,6 +645,10 @@ fn intersect(a: Vec<Vec<u8>>, b: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn terms(ops: Ops, v: &Value) -> Vec<Vec<u8>> {
+        super::terms(ops, v, &Collation::default())
+    }
 
     fn j(s: &str) -> Value {
         Value::Jsonb(Jsonb::parse(s).unwrap())

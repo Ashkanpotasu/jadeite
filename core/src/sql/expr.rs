@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use crate::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::aggregate::UserAggregate;
 use super::arrayfn::{self, ArrayCall, Part};
 use super::ast::{Volatility, AggSpec, BinOp, Expr, Name, ObjectName, Over, Select, Subscript, TypeName};
 use super::catalog::{Objects, Sequence, Table, View};
@@ -42,7 +43,7 @@ use super::srf::FuncScan;
 use super::window::Window;
 use super::routine::{self, CallArgs, Conflict, Function, Names, UserCall};
 use super::types::{DataType, Value, can_cast, cast, float_overflow, int_value, out_of_range, parse_text, real};
-use crate::error::{Error, Result, sql_err, sql_err_at, no_match};
+use crate::error::{Error, Result, sql_err, sql_err_at, no_match, unknown_type};
 use crate::advisory::{Advisory, Key};
 use crate::pager::PageRead;
 
@@ -227,6 +228,8 @@ pub struct Aggregate {
     pub direct: Vec<Bound>,
     pub collation: Collation,
     pub deriv: Derivation,
+    /// Tylko przy [`AggKind::User`].
+    pub user: Option<Box<UserAggregate>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -271,7 +274,11 @@ pub enum AggKind {
     OrderedSet(OrderedSet),
     /// `GROUPING(...)`: liczba zależna tylko od zestawu grupowania. Argumenty stoją w `order`, dopóki planer nie zamieni ich na numery kluczy.
     Grouping,
+    /// Agregat użytkownika ([`Aggregate::user`]).
+    User,
 }
+
+const AGGREGATE_NOT_HERE: &str = "aggregate functions are not allowed here (WHERE, GROUP BY, values or inside another aggregate)";
 
 pub fn is_aggregate(name: &str) -> bool {
     matches!(
@@ -343,6 +350,7 @@ impl Aggregate {
                     | AggKind::JsonObjectAgg { .. }
                     | AggKind::StringAggText
                     | AggKind::StringAggBytes
+                    | AggKind::User
             )
     }
 
@@ -830,6 +838,8 @@ fn interval_result(op: BinOp, a: DataType, b: DataType) -> Option<DataType> {
         // data i godzina ze strefą dają chwilę
         (Add, DataType::Date, DataType::TimeTz(_)) | (Add, DataType::TimeTz(_), DataType::Date) => DataType::Timestamptz(6),
         // `time` obok daty albo chwili to po prostu interwał (w PostgreSQL przez niejawne rzutowanie)
+        (Add | Sub, a @ DataType::TimeTz(_), b) if is_time(b) => a.general(),
+        (Add, a, b @ DataType::TimeTz(_)) if is_time(a) => b.general(),
         (Add | Sub, a, b) if a.is_moment() && is_time(b) => moment(a),
         (Add, a, b) if is_time(a) && b.is_moment() => moment(b),
         (Sub, a, b) if (a.is_moment() && b.is_moment()) || (is_time(a) && is_time(b)) => INTERVAL,
@@ -1495,7 +1505,14 @@ impl<'a> Binder<'a> {
         if !user_only && super::window::is_window_function(name) {
             return Err(sql_err("42809", format!("window function {name} requires an OVER clause")));
         }
-        if star || distinct {
+        if user_only || !routine::is_builtin(name) {
+            let inner = Binder { aggregates: None, windows: Err("42803"), srfs: Err(expand::IN_AGGREGATE), ..*self };
+            if let Some((agg, result)) = inner.user_aggregate(schema, name, args, star, distinct, variadic, agg, pos)? {
+                let list = self.aggregates.ok_or_else(|| sql_err("42803", AGGREGATE_NOT_HERE))?;
+                return Ok(keep_aggregate(list, agg, result));
+            }
+        }
+        if (star || distinct) && self.knows(schema, name, user_only)? {
             return Err(sql_err("42809", format!("{name} is not an aggregate function")));
         }
         if agg.is_some_and(|s| s.filter.is_some()) {
@@ -1511,6 +1528,13 @@ impl<'a> Binder<'a> {
             return self.named_call(schema, name, args, variadic, pos);
         }
         self.call_with(schema, name, self.bind_all(args)?, variadic, pos)
+    }
+
+    /// Czy jest jakakolwiek funkcja o tej nazwie (gdy nie, zwykłe wywołanie zgłosi 42883).
+    #[inline(never)]
+    fn knows(&self, schema: Option<&Name>, name: &str, user_only: bool) -> Result<bool> {
+        let user = |s: &dyn Lookup| Ok::<_, Error>(!s.functions(schema.map(|s| s.text.as_str()), name)?.is_empty());
+        Ok((!user_only && routine::is_builtin(name)) || self.session.map_or(Ok(false), user)?)
     }
 
     /// Wywołanie funkcji użytkownika z nazwami argumentów.
@@ -1854,36 +1878,49 @@ impl<'a> Binder<'a> {
 
     /// Wybiera wariant funkcji użytkownika i dopasowuje do niego argumenty.
     pub fn choose(&self, schema: Option<&Name>, name: &str, call: CallArgs, pos: usize) -> Result<(Arc<Function>, Vec<Bound>)> {
+        let chosen = self.variant(schema, name, &call)?;
+        if chosen.func.is_aggregate() {
+            return Err(sql_err("42803", AGGREGATE_NOT_HERE));
+        }
+        self.uses(&chosen.func, pos);
+        chosen.bind(self, call.args)
+    }
+
+    /// Wariant funkcji albo agregatu użytkownika pasujący do argumentów.
+    pub fn variant(&self, schema: Option<&Name>, name: &str, call: &CallArgs) -> Result<routine::Chosen> {
         let shown = match schema {
             Some(s) => format!("{}.{name}", s.text),
             None => name.to_string(),
         };
         let missing = |call: &CallArgs| no_match(format!("function {shown}({}) does not exist or is not supported", call.shown()));
-        let Some(session) = self.session else { return Err(missing(&call)) };
+        let Some(session) = self.session else { return Err(missing(call)) };
         let list = session.functions(schema.map(|s| s.text.as_str()), name)?;
         if list.is_empty() {
             if orderedset::has_arity(name, call.args.len()) && schema.is_none_or(|s| s.text == "pg_catalog") {
                 return Err(orderedset::within_required(name));
             }
-            return Err(missing(&call));
+            return Err(missing(call));
         }
-        let chosen = routine::choose(&shown, &list, &call)?;
+        let chosen = routine::choose(&shown, &list, call)?;
         if chosen.func.is_trigger() {
             return Err(sql_err("0A000", "trigger functions can only be called as triggers"));
         }
+        Ok(chosen)
+    }
+
+    /// Zapamiętuje, że instrukcja woła tę funkcję.
+    pub fn uses(&self, func: &Function, pos: usize) {
+        let Some(session) = self.session else { return };
         if let Some(r) = session.recorder() {
-            r.function(&chosen.func, pos);
+            r.function(func, pos);
         }
         if session.fixes_clock() {
             self.now.get_or_init(super::now); // `now()` w funkcji ma być tą samą chwilą co w całej instrukcji
         }
-        chosen.bind(self, call.args)
     }
 
     fn aggregate(&self, name: &str, args: &[Expr], star: bool, distinct: bool, spec: Option<&AggSpec>) -> Result<Typed> {
-        let list = self.aggregates.ok_or_else(|| {
-            sql_err("42803", "aggregate functions are not allowed here (WHERE, GROUP BY, values or inside another aggregate)")
-        })?;
+        let list = self.aggregates.ok_or_else(|| sql_err("42803", AGGREGATE_NOT_HERE))?;
         let inner = Binder { aggregates: None, windows: Err("42803"), srfs: Err(expand::IN_AGGREGATE), ..*self };
         let (agg, result) = inner.aggregate_of(name, args, star, distinct, spec)?;
         Ok(keep_aggregate(list, agg, result))
@@ -1945,15 +1982,7 @@ impl<'a> Binder<'a> {
             _ => return Err(no_match(format!("function {name} with these arguments does not exist"))),
         };
         let filter = self.aggregate_filter(spec)?;
-        let mut order = Vec::new();
-        if let Some(spec) = spec {
-            for o in &spec.order {
-                let (expr, oty, od) = self.output_with_derivation(&o.expr)?;
-                oty.require(true)?;
-                let collation = od.resolve("ORDER BY")?;
-                order.push(SortKey { expr, desc: o.desc, nulls_first: o.nulls_first, collation });
-            }
-        }
+        let order = spec.map_or_else(|| Ok(Vec::new()), |s| self.aggregate_order(s))?;
         self.check_level(arg.iter().chain(arg2.iter()).chain(filter.iter()).chain(order.iter().map(|s| &s.expr)))?;
         let mut collation = Collation::default();
         if distinct {
@@ -2044,7 +2073,27 @@ impl<'a> Binder<'a> {
             }
             _ => return Err(missing()),
         };
-        Ok((Aggregate { kind, arg, arg2, distinct, filter, order, direct: Vec::new(), collation, deriv }, result))
+        // jak w PostgreSQL: różne wartości przychodzą posortowane, więc sklejony tekst ma ustaloną kolejność
+        let mut order = order;
+        if distinct && order.is_empty() && matches!(kind, AggKind::StringAggText | AggKind::StringAggBytes | AggKind::JsonAgg { .. } | AggKind::JsonbAgg { .. }) {
+            let sorted = [(&arg, Some(ty)), (&arg2, ty2)].into_iter().filter_map(|(e, t)| Some((e.clone()?, t?)));
+            for (expr, _) in sorted.filter(|(_, t)| t.require(true).is_ok()) {
+                order.push(SortKey { expr, desc: false, nulls_first: false, collation: collation.clone() });
+            }
+        }
+        Ok((Aggregate { kind, arg, arg2, distinct, filter, order, direct: Vec::new(), collation, deriv, user: None }, result))
+    }
+
+    /// `ORDER BY` w nawiasie agregatu.
+    pub fn aggregate_order(&self, spec: &AggSpec) -> Result<Vec<SortKey>> {
+        let mut order = Vec::with_capacity(spec.order.len());
+        for o in &spec.order {
+            let (expr, ty, d) = self.output_with_derivation(&o.expr)?;
+            ty.require(true)?;
+            let collation = d.resolve("ORDER BY")?;
+            order.push(SortKey { expr, desc: o.desc, nulls_first: o.nulls_first, collation });
+        }
+        Ok(order)
     }
 
     pub fn aggregate_filter(&self, spec: Option<&AggSpec>) -> Result<Option<Bound>> {
@@ -2411,7 +2460,7 @@ impl<'a> Binder<'a> {
                     return Err(sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()));
                 };
                 let Some(ut) = session.resolve_type(name)? else {
-                    return Err(sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()));
+                    return Err(unknown_type(name));
                 };
                 if let Some(r) = session.recorder() {
                     r.user_type(ut.schema(), ut.name(), name);
@@ -3236,10 +3285,10 @@ pub(crate) fn exact_math(op: BinOp, t: DataType, l: &Value, r: &Value) -> Result
         (Value::Date(d), Value::TimeTz(t)) | (Value::TimeTz(t), Value::Date(d)) => {
             return Ok(Value::Timestamptz(datetime::check_timestamp(i64::from(*d) * DAY + t.utc())?));
         }
-        (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_), Value::Time(us)) => {
+        (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_) | Value::TimeTz(_), Value::Time(us)) => {
             return interval_math(op, t, l, &Value::Interval(Interval::new(0, 0, *us)));
         }
-        (Value::Time(us), Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_)) => {
+        (Value::Time(us), Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_) | Value::TimeTz(_)) => {
             return interval_math(op, t, &Value::Interval(Interval::new(0, 0, *us)), r);
         }
         _ => {}

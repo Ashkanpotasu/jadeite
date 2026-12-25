@@ -174,3 +174,17 @@ impl From<io::Error> for Error {
         Error::Io(e)
     }
 }
+
+/// Brak typu o tej nazwie; typ, który zna PostgreSQL, a my nie, daje `0A000` zamiast mylącego „nie istnieje”.
+#[cold]
+pub(crate) fn unknown_type(name: &crate::sql::ast::ObjectName) -> Error {
+    const MISSING: &[&str] = &[
+        "any", "anyarray", "anycompatible", "anycompatiblearray", "anycompatiblemultirange", "anycompatiblenonarray", "anycompatiblerange",
+        "anyelement", "anyenum", "anymultirange", "anynonarray", "anyrange", "internal", "macaddr", "macaddr8", "money", "xml",
+    ];
+    let text = &name.name.text;
+    if name.schema_str().is_none_or(|s| s == "pg_catalog") && MISSING.contains(&text.as_str()) {
+        return sql_err_at("0A000", format!("type \"{text}\" is not supported yet"), name.pos());
+    }
+    sql_err_at("42704", format!("type \"{text}\" does not exist"), name.pos())
+}

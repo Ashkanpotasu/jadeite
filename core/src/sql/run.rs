@@ -22,6 +22,7 @@ use super::jsonfn;
 use super::vecfn;
 use super::expand::{self, Expanding};
 use super::explain;
+use super::aggregate::UserAggregate;
 use super::expr::{AggKind, Aggregate, Bound, RunSubquery, SharedRow, Subqueries, Subquery, SubqueryKind, InExpr, eval, eval_bool, quantified_with};
 use super::numeric::Numeric;
 use super::orderedset::{self, OrderedSet};
@@ -1543,7 +1544,7 @@ fn finish_row(g: &GroupPlan, mut row: Vec<Value>, accs: Vec<Accumulator>, calls:
     for (acc, a) in accs.into_iter().zip(&g.aggregates) {
         let v = match a.kind {
             AggKind::OrderedSet(kind) => acc.finish_ordered(kind, a, &project(&a.direct, &row, Some(cx))?)?,
-            _ => acc.finish_group(a)?,
+            _ => acc.finish_group(a, Some(cx))?,
         };
         row.push(v);
     }
@@ -1700,7 +1701,7 @@ impl Accumulator {
         };
         let v1 = eval(arg, row, cx)?;
         let v2 = a.arg2.as_ref().map(|e| eval(e, row, cx)).transpose()?;
-        self.add_values(a, v1, v2)
+        self.add_values(a, v1, v2, cx)
     }
 
     /// `*_unique` i `*_strict`: czy ta para wchodzi do obiektu? Klucz pominiętej pary też nie może się powtórzyć, jak w PostgreSQL.
@@ -1717,7 +1718,7 @@ impl Accumulator {
         Ok(!(strict && null))
     }
 
-    fn add_values(&mut self, a: &Aggregate, v1: Cow<'_, Value>, v2: Option<Cow<'_, Value>>) -> Result<()> {
+    fn add_values(&mut self, a: &Aggregate, v1: Cow<'_, Value>, v2: Option<Cow<'_, Value>>, cx: Subqueries) -> Result<()> {
         let kind = a.kind;
         let is_object = matches!(kind, AggKind::JsonbObjectAgg { .. } | AggKind::JsonObjectAgg { .. });
         if is_object && v1.is_null() {
@@ -1728,7 +1729,7 @@ impl Accumulator {
             };
             return Err(crate::error::sql_err(code, msg));
         }
-        let keeps_null = matches!(kind, AggKind::JsonbAgg { .. } | AggKind::JsonAgg { .. } | AggKind::ArrayAgg { .. }) || is_object;
+        let keeps_null = matches!(kind, AggKind::JsonbAgg { .. } | AggKind::JsonAgg { .. } | AggKind::ArrayAgg { .. } | AggKind::User) || is_object;
         if v1.is_null() && !keeps_null {
             return Ok(());
         }
@@ -1744,6 +1745,9 @@ impl Accumulator {
             if !self.seen.insert(key) {
                 return Ok(());
             }
+        }
+        if let Some(u) = &a.user {
+            return self.advance(u, v1.into_owned(), cx);
         }
         self.count += 1;
         match kind {
@@ -1882,6 +1886,50 @@ impl Accumulator {
         Ok(())
     }
 
+    /// Dodaje wiersz do agregatu użytkownika. Stan leży w `best`, a `count` mówi tylko, czy już powstał.
+    #[inline(never)]
+    fn advance(&mut self, u: &UserAggregate, arg: Value, cx: Subqueries) -> Result<()> {
+        let mut row = Vec::with_capacity(u.args + 1);
+        row.push(Value::Null);
+        match arg {
+            Value::Record(r) if u.args != 1 => row.extend(r.into_values()),
+            v => row.push(v),
+        }
+        if u.strict && row[1..].iter().any(Value::is_null) {
+            return Ok(());
+        }
+        if self.count == 0 {
+            self.count = 1;
+            match &u.init {
+                Some(e) => self.best = eval(e, &[], cx)?.into_owned(),
+                // jak w PostgreSQL: stanem zostaje pierwszy argument
+                None if u.strict && u.args > 0 => {
+                    self.best = row.swap_remove(1);
+                    return Ok(());
+                }
+                None => {}
+            }
+        }
+        if u.strict && self.best.is_null() {
+            return Ok(());
+        }
+        row[0] = std::mem::replace(&mut self.best, Value::Null);
+        self.best = eval(&u.transition, &row, cx)?.into_owned();
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn finish_user(&self, u: &UserAggregate, cx: Subqueries) -> Result<Value> {
+        let state = match &u.init {
+            Some(e) if self.count == 0 => eval(e, &[], cx)?.into_owned(),
+            _ => self.best.clone(),
+        };
+        match &u.finish {
+            Some(f) => Ok(eval(f, &[state], cx)?.into_owned()),
+            None => Ok(state),
+        }
+    }
+
     fn moments(&mut self) -> &mut super::stats::Moments {
         if !matches!(self.extra.as_deref(), Some(AggExtra::Moments(_))) {
             self.extra = Some(Box::new(AggExtra::Moments(Default::default())));
@@ -1954,7 +2002,7 @@ impl Accumulator {
     }
 
     /// Kończy grupę w `GROUP BY`, sortując wcześniej zebrane wiersze przy `ORDER BY` wewnątrz agregatu.
-    pub fn finish_group(mut self, a: &Aggregate) -> Result<Value> {
+    pub fn finish_group(mut self, a: &Aggregate, cx: Subqueries) -> Result<Value> {
         if matches!(self.extra.as_deref(), Some(AggExtra::Ordered(_))) {
             let Some(AggExtra::Ordered(mut rows)) = self.extra.take().map(|b| *b) else { unreachable!() };
             rows.sort_by(|x, y| compare_keys(&a.order, &x.0, &y.0));
@@ -1963,12 +2011,12 @@ impl Accumulator {
                 if a.arg.is_none() {
                     inner.count += 1;
                 } else {
-                    inner.add_values(a, Cow::Owned(v1), v2.map(Cow::Owned))?;
+                    inner.add_values(a, Cow::Owned(v1), v2.map(Cow::Owned), cx)?;
                 }
             }
-            return inner.finish(a);
+            return inner.finish(a, cx);
         }
-        self.finish(a)
+        self.finish(a, cx)
     }
 
     /// Kończy agregat z `WITHIN GROUP`; `direct` = jego argumenty z nawiasu, policzone dla tej grupy.
@@ -1980,7 +2028,10 @@ impl Accumulator {
         orderedset::finish(kind, &a.order, rows, direct)
     }
 
-    pub fn finish(&self, a: &Aggregate) -> Result<Value> {
+    pub fn finish(&self, a: &Aggregate, cx: Subqueries) -> Result<Value> {
+        if let Some(u) = &a.user {
+            return self.finish_user(u, cx);
+        }
         let count = Numeric::from(self.count);
         Ok(match a.kind {
             AggKind::Count => Value::BigInt(self.count),

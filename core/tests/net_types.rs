@@ -270,3 +270,22 @@ fn format28_file_opens() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
 }
+
+/// Drobiazgi `timetz` znalezione porównaniem z PostgreSQL.
+#[test]
+fn time_zone_literals_like_postgres() {
+    let db = Db::memory().unwrap();
+    for (sql, want) in [
+        ("SELECT (timetz '10:00+02' - time '09:00')::text", "01:00:00+02"),
+        ("SELECT (time '20:00' + timetz '10:00+02')::text", "06:00:00+02"),
+        ("SELECT (timetz(0) '10:00:00.5+02')::text", "10:00:01+02"),
+        ("SELECT (time(0) with time zone 'T10:00:00.5+02')::text", "10:00:01+02"),
+        ("SELECT (numeric(5, 2) '1.555')::text", "1.56"),
+    ] {
+        let rows: Vec<_> = db.query(sql, &[]).unwrap().map(Result::unwrap).collect();
+        assert_eq!(rows[0][0].to_string(), want, "{sql}");
+    }
+    for (sql, code) in [("SELECT '10:00+16'::timetz", "22009"), ("SELECT '2024-01-01 10:00+16'::timestamptz", "22009"), ("SELECT timestamp 'T10:00'", "22007")] {
+        assert_eq!(db.query(sql, &[]).err().map(|e| e.sqlstate()), Some(code), "{sql}");
+    }
+}

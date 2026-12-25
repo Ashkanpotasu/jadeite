@@ -3887,9 +3887,6 @@ fn gin_indexes() {
     // błędy jak w PostgreSQL
     for (sql, want) in [
         ("CREATE UNIQUE INDEX x ON doc USING gin (v)", "0A000"),
-        ("CREATE INDEX x ON doc USING gin (v, data)", "0A000"),
-        ("CREATE INDEX x ON doc USING gin (body)", "42704"),
-        ("CREATE INDEX x ON doc USING gin (id)", "42704"),
         ("CREATE INDEX x ON doc USING gin (v jsonb_ops)", "42804"),
         ("CREATE INDEX x ON doc USING gin (data no_such_ops)", "42704"),
         ("CREATE INDEX x ON doc USING btree (data jsonb_path_ops)", "42704"),

@@ -78,6 +78,8 @@ class FlywayTest {
                     RETURN found_rows;
                 END;
                 $$;
+                CREATE AGGREGATE joined(text) (SFUNC = textcat, STYPE = text, INITCOND = '');
+                CREATE AGGREGATE rows_seen(*) (SFUNC = int8inc, STYPE = bigint, INITCOND = '0');
                 CREATE FUNCTION all_parents() RETURNS SETOF parent LANGUAGE sql AS $$ SELECT * FROM parent; $$;
                 CREATE PROCEDURE add_parent(p_name text) LANGUAGE plpgsql AS $$
                 BEGIN
@@ -114,6 +116,7 @@ class FlywayTest {
 
         assertEquals(2, count(url, "SELECT count(*) FROM labels WHERE l IN (';x', ';y')"));
         assertEquals(1, count(url, "SELECT parents('x')"));
+        assertEquals(2, count(url, "SELECT rows_seen(*) FROM parent"));
         try (Connection c = DriverManager.getConnection(url); Statement s = c.createStatement()) {
             s.execute("CALL add_parent('z')");
             c.setAutoCommit(false);

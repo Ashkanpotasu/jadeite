@@ -111,7 +111,17 @@ impl Binder<'_> {
         let Expr::Call { schema, name, args, star, distinct, variadic, agg, .. } = call else {
             return Err(sql_err("XX000", "OVER without a function"));
         };
-        if let Some(s) = schema.as_ref().filter(|s| s.text != "pg_catalog") {
+        let foreign = schema.as_ref().filter(|s| s.text != "pg_catalog");
+        let user = if foreign.is_some() || !super::routine::is_builtin(name) {
+            if *distinct {
+                return Err(sql_err("0A000", "DISTINCT is not implemented for window functions"));
+            }
+            let inner = Binder { windows: Err("42P20"), srfs: Err(expand::IN_WINDOW), ..*self };
+            inner.user_aggregate(schema.as_ref(), name, args, *star, false, *variadic, agg.as_deref().filter(|s| !s.within), pos)?
+        } else {
+            None
+        };
+        if let Some(s) = foreign.filter(|_| user.is_none()) {
             let msg = format!("OVER specified, but {}.{} is not a window function nor an aggregate function", s.text, name);
             return Err(sql_err("42809", msg));
         }
@@ -121,7 +131,7 @@ impl Binder<'_> {
         if orderedset::needs_within(name, args.len()) {
             return Err(orderedset::within_required(name));
         }
-        if *variadic {
+        if *variadic && user.is_none() {
             return Err(crate::error::no_match(format!("window function {name} does not support VARIADIC")));
         }
         // agregaty wolno mieszać z oknami (okno działa na wyniku GROUP BY), okna w oknie – nie
@@ -136,6 +146,13 @@ impl Binder<'_> {
             Some(_) if has_order => return Err(sql_err("0A000", "aggregate ORDER BY is not implemented for window functions")),
             Some(_) if has_filter => return Err(sql_err("0A000", "FILTER is not implemented for non-aggregate window functions")),
             Some(f) => inner.window_args(f, name, args)?,
+            None if let Some((a, ty)) = user => {
+                if has_order {
+                    return Err(sql_err("0A000", "aggregate ORDER BY is not implemented for window functions"));
+                }
+                let deriv = a.deriv.clone();
+                (WindowFunc::Aggregate(Box::new(a)), Vec::new(), Ty::Is(ty), deriv)
+            }
             None if super::expr::is_aggregate(name) => {
                 if has_order {
                     return Err(sql_err("0A000", "aggregate ORDER BY is not implemented for window functions"));
@@ -750,7 +767,7 @@ impl Partition<'_, '_> {
                 interrupt::check()?;
                 acc.add(a, &self.rows[r], Some(self.cx))?;
             }
-            out.push(acc.finish(a)?);
+            out.push(acc.finish(a, Some(self.cx))?);
         }
         Ok(out)
     }
@@ -772,7 +789,7 @@ impl Partition<'_, '_> {
                     acc.add(a, &self.rows[r], cx)?;
                 }
                 seen.start = frame(i).start;
-                out[i] = acc.finish(a)?;
+                out[i] = acc.finish(a, cx)?;
             }
             return Ok(out);
         }
@@ -796,7 +813,7 @@ impl Partition<'_, '_> {
                 acc.add(a, row, cx)?;
             }
             seen = f;
-            out[i] = acc.finish(a)?;
+            out[i] = acc.finish(a, cx)?;
         }
         Ok(out)
     }

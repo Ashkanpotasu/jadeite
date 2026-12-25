@@ -149,7 +149,7 @@ impl Binder<'_> {
             order.push(SortKey { expr, desc: o.desc, nulls_first: o.nulls_first, collation: d.resolve("ORDER BY")? });
         }
         let kind = AggKind::OrderedSet(kind);
-        let agg = Aggregate { kind, arg: None, arg2: None, distinct: false, filter, order, direct, collation: Collation::default(), deriv };
+        let agg = Aggregate { kind, arg: None, arg2: None, distinct: false, filter, order, direct, collation: Collation::default(), deriv, user: None };
         Ok(expr::keep_aggregate(list, agg, result))
     }
 
@@ -178,6 +178,7 @@ impl Binder<'_> {
             direct: Vec::new(),
             collation: Collation::default(),
             deriv: Derivation::None,
+            user: None,
         };
         Ok(expr::keep_aggregate(list, agg, DataType::Integer))
     }

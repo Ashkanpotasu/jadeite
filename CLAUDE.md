@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (24 grudnia 2026): 0.10.0 opublikowane w Maven Central, 0.11.0 otagowane (`v0.11.0`, commit `863269b`), publikacja czekała na CI (sprawdź w Maven Central). Wersje w repozytorium podbite do `0.12.0-SNAPSHOT` (Java)
-i `0.12.0` (crate-y), format 28, protokół 26. Trwa 0.12.0 (plan niżej): 24a–24f gotowe, następny krok 24g.
+i `0.12.0` (crate-y), format 28, protokół 26. Trwa 0.12.0 (plan niżej): 24a–24g gotowe, następny krok 24h.
 **Praca nocna Claude Code (zgoda właściciela, 25 grudnia 2026, tylko na kroki 24b–24h w tej jednej sesji):** wolno samemu robić commity i `git push` na `main` oraz pobierać i zatwierdzać `.expected` z CI. Bez tagów, wydań, force push i nowych zależności. Inne decyzje: wybrać zgodnie z PostgreSQL i zapisać tutaj, w „Decyzje z nocy”.
 **Decyzje z nocy:**
 - 24b: typy złożone można zagnieżdżać do 24 poziomów i 10 000 atrybutów razem (PostgreSQL nie ma takiego limitu); `ADD`/`DROP ATTRIBUTE` jest odrzucane (2BP01), gdy przestałby działać widok albo zapisane wyrażenie; `INSERT INTO t (kolumna.pole)` → 0A000.
@@ -28,6 +28,7 @@ i `0.12.0` (crate-y), format 28, protokół 26. Trwa 0.12.0 (plan niżej): 24a�
 - 24d: indeks `gist` tylko dla zakresów i zwykłych typów (bez `tsvector` i geometrii); klasy z `btree_gist` są wbudowane, więc nie trzeba rozszerzenia (w PostgreSQL trzeba); `WITHOUT OVERLAPS` i `PERIOD` → 0A000.
 - 24e: powiadomienia tylko w obrębie procesu (albo serwera), w pamięci; ponad 64 MiB nieodebranych dla jednej sesji → `NOTIFY` daje 54000; bez numeru nadawcy (`pg_backend_pid` nie ma).
 - 24f: `<<`, `<<=` itd. na adresach nie używają indeksu (brak klasy `gist` dla `inet`); operator inny niż porównanie nie działa z `ANY`/`ALL`; `getColumnType` dla `timetz` to `TIME_WITH_TIMEZONE`, jak u nas przy `timestamptz` (pgjdbc: `TIME`); `macaddr` nie ma.
+- 24g: typy znane PostgreSQL, a u nas nie (`xml`, `macaddr`, `anyelement`...), dają 0A000 zamiast 42704; klasy z `btree_gin` są wbudowane (jak `btree_gist`); agregaty z `ORDER BY` w argumentach, `HYPOTHETICAL` i z `anyelement` → 0A000, nazwy wbudowanej funkcji nie można przeciążyć, `RENAME` nie ma; opcje dla równoległości i ruchomych okien przyjmowane bez skutku.
 **Wydania** (właściciel, 19 grudnia 2026): do końca grudnia 2026 zostały najwyżej 3 wydania; 0.9.0, 0.10.0 i 0.11.0 je wykorzystały. Nie proponuj wydania po każdym kroku, zbieraj zmiany.
 
 Gdzie co zapisywać, żeby ten plik (czytany w całości na starcie przez każdy model) nie rósł:
@@ -201,7 +202,7 @@ Decyzje właściciela (25 grudnia 2026): nowe typy w JDBC jak w pgjdbc (tekst Po
 4. ✅ **24d** `EXCLUDE` (np. zakaz nakładających się rezerwacji) i indeks `USING gist`, który szuka nakładających się zakresów (format 28; 25 grudnia 2026).
 5. ✅ **24e** `LISTEN`/`NOTIFY`, też w JDBC (`getNotifications`) i po TCP (25 grudnia 2026).
 6. ✅ **24f** `inet`/`cidr` i `timetz`, też jako `InetAddress` i `OffsetTime` (format 28, protokół 26; 25 grudnia 2026).
-7. **24g** GIN na kilku kolumnach, `CREATE AGGREGATE`.
+7. ✅ **24g** GIN na kilku kolumnach i na zwykłych typach, `CREATE AGGREGATE` (format 28; 25 grudnia 2026).
 8. **24h** Próby z prawdziwymi aplikacjami, audyt, próba przejścia z 0.11.0, dokumenty do wydania.
 
 ### Po krokach 24 (decyzja właściciela, 24 grudnia 2026; następna wersja, kolejność orientacyjna)
@@ -228,7 +229,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 - **Wyniki do Javy** idą strumieniowo (porcjami), nie całe naraz.
 - **Pełny tekst:** wzorcem jest PostgreSQL 19 (31 konfiguracji); tokenizer własny, nie port; stemmery z najnowszego Snowball (wersja przypięta,
   patrz „Znane ograniczenia”); `polish` ma własną listę stop-słów `stop/polish.stop`. Świadome różnice w `fts.differences`.
-- **GIN:** wpis na parę (term, wiersz) w zwykłym B+drzewie, jedna kolumna lub wyrażenie.
+- **GIN:** wpis na parę (term, wiersz) w zwykłym B+drzewie, do 32 kolumn lub wyrażeń (0.12.0, 24g; każda część osobno).
 - **Wektory:** pełne zachowanie pgvector, HNSW na własnych stronach, usuwanie z naprawą grafu od razu. `SET` działa w sesji, jak w PostgreSQL.
 - **PITR:** błąd archiwum nie psuje commitu, tylko wstrzymuje reset WAL; `restore` tworzy zawsze nowy plik.
 - **Tablice:** pełne jak w PostgreSQL (wymiary, dolne indeksy, NULL-e, wszystkie typy), JDBC jak pgjdbc.
@@ -327,6 +328,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/composite.rs` | Typy złożone (0.12.0, 24b): `CompositeDef`, `Composite` (w `DomainMap` obok domen), `parse`/`convert`/`bind_cast`, zapis w wierszu (`encode`/`decode`), `check_params`, limity zagnieżdżenia; `CREATE`/`ALTER TYPE` w `ddl.rs`, zmiana nazwy atrybutu w tekstach w `labels.rs`; testy `tests/composite_types.rs` (`JADEITE_COMPOSITE_ROUNDS`/`SEED`), Java `StructTest`, zgodność CI w `data/postgres/composite.sql` |
 | `src/sql/range.rs`, `rangefn.rs` | Zakresy (0.12.0, 24c): `RangeKind` (6 rodzajów), `Range`, `Multirange`, działania na listach zakresów (zakres = lista z najwyżej jednym elementem), zapis i klucz; `rangefn` = wiązanie i wykonanie funkcji i operatorów (`Scalar::Range`); testy `tests/ranges.rs` (`JADEITE_RANGE_ROUNDS`/`SEED`), Java `RangeTest`, zgodność CI w `data/postgres/range.sql` |
 | `src/sql/gist.rs` | Indeks zakresów i `EXCLUDE` (0.12.0, 24d): `Op`, zapis wpisu (`entry`, poziomy według długości), `Query` (szukanie i szacowanie; w planie jako `gin::Plan::Spans`), `conflict`, `check`; testy `tests/exclusion.rs` (`JADEITE_EXCLUDE_ROUNDS`/`SEED`), Java `ExclusionTest`, zgodność CI w `data/postgres/exclusion.sql` |
+| `src/sql/aggregate.rs` | `CREATE AGGREGATE` (0.12.0, 24g): `Definition` (stan, krok, funkcja końcowa), `behind_operator` (nazwy funkcji wewnętrznych PostgreSQL → operatory), `Binder::user_aggregate` → `AggKind::User`; w katalogu to `Function` z `Language::Internal`; testy `tests/user_aggregates.rs` (`JADEITE_AGGREGATE_ROUNDS`/`SEED`), zgodność CI w `data/postgres/aggregate.sql` |
 | `src/sql/net.rs`, `datetime::TimeTz` | Adresy `inet`/`cidr` i godzina ze strefą `timetz` (0.12.0, 24f): `Inet` (tekst, klucz, zapis), `NetFn` i `bind_op` (operatory; funkcje są w tabeli `builtin.rs`); testy `tests/net_types.rs`, Java `NetTest`, zgodność CI w `data/postgres/{net,timetz}.sql` |
 | `src/sql/record.rs` | Wiersz jako wartość (0.11.0, 23e): `Shape` (pola), `Record`, budowa i czytanie pól (`row_constructor`, `bind_field`, `expand_row`, `whole_row`); testy `tests/records.rs`, zgodność CI w `data/postgres/records.sql` |
 | `src/sql/sqljson.rs`, `parser/json.rs` | SQL/JSON (0.11.0, 23f): `Bound::SqlJson`, `Target` (zamiana wartości z dokumentu na typ SQL z warunkiem domeny), `RowType` (typ wiersza tabeli), źródła w FROM (`Source::{Records, Table}`); testy `tests/sql_json.rs`, zgodność CI w `data/postgres/sql_json.sql` |
@@ -590,6 +592,8 @@ Wpis: `[części równe jak w starym zapisie klucza: 1 + wartość][poziom u8][k
 poziom `0`–`64` = liczba bitów długości, koniec = początek zakresu; `65` bez dolnej (koniec = górna), `66` bez górnej, `67` bez obu, `68` pusty. Granice jako u64 w kolejności wartości (`numeric` przez `f64`, z zaokrągleniem).
 Także w wersji 28 (24f): kod typu `34` (`timetz`, parametr = precyzja), `35` (`inet`), `36` (`cidr`). `timetz` w wierszu: `[czas na zegarze µs zigzag-varint][przesunięcie w sekundach zigzag-varint]`, w kluczu chwila doby w UTC (i64 BE) i minus przesunięcie (i32 BE), oba z odwróconym bitem znaku.
 Adres w wierszu `[4 albo 6 u8][długość maski u8][adres 4 albo 16 B]`, w kluczu `[4 albo 6][adres bez bitów za maską][długość maski][adres]`; za długa maska, `cidr` z bitami za maską albo niezgodny początek klucza → `Corruption`. Klucze odtwarzają wartość.
+Także w wersji 28 (24g): GIN ma tyle bajtów klas operatorów, ile części (najwyżej 32; przy jednej wygląda jak dotąd), a przy kilku częściach wpis to `[numer części u8][term][klucz wiersza]`. Klasa `5` = zwykłe typy, term `11` + krótki klucz (jak w wersji 22, rosnąco) z `00` → `00 FF`, obcięty do 200 B, koniec `00 00`; `ENUM` jako numer etykiety.
+Agregat = opis funkcji z językiem `3`, `VOLATILE`, bez flag; zamiast treści `[typ stanu][flagi u8: 1 krok wbudowany i STRICT, 2 jest funkcja końcowa, 4 jest INITCOND][tekst kroku][tekst funkcji końcowej][tekst INITCOND]` (dwa ostatnie według flag), kroki jako wyrażenia z `$1` = stan.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -1097,6 +1101,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Zakresy (0.12.0, 24c)**: `a <@ b` i `a >> b` są wiązane jako `b @> a` i `b << a`. Wartość twórz tylko przez `Range::new`/`Multirange` (postać kanoniczna), bo na niej polega równość i klucz. Do Javy idą jak `ENUM` (tekst z nazwą typu); nowy typ, który ma być tylko tekstem, dopisz tak samo (`wire.rs`, `JadeiteArray.TEXT_TYPES`).
   Typ z tekstem zależnym od strefy musi widzieć `zone::holds_moment`.
 - **Adresy i `timetz` (0.12.0, 24f)**: `time` i `timetz` mogą być równe, więc `run::bucket` haszuje `time` jak `timetz` ze strefą sesji; nowe miejsce haszujące wartości różnych typów musi robić to samo. Tekst adresu do wyświetlenia daje `Display`, a rzutowanie na `text` `Inet::full_text` (zawsze z maską).
+- **GIN na kilku częściach (24g)**: `Index.gin` to lista klas, po jednej na część (pusta = nie GIN). Term jest nadzbiorem (tekst obcięty do 200 B), a plan `And` może pominąć częsty warunek, więc wiersz zawsze sprawdza cały WHERE.
+- **Agregaty użytkownika (24g)**: wynik liczy `Accumulator::finish_user`, dlatego `finish` i `add_values` dostają `cx` (kontekst z funkcjami użytkownika); nowe miejsce, które liczy agregat, musi go podać. Teksty zapisane w opisie funkcji (domyślne wartości i kroki agregatu) czytaj i zmieniaj przez `Function::texts`/`rewrite`.
+  Agregat jest na liście funkcji (`Lookup::functions`), więc kod, który szuka zwykłej funkcji, idzie przez `Binder::choose` (odrzuca agregat, 42803) albo sprawdza `is_aggregate()`.
 - **`gist` a NULL (24f)**: wiersz z NULL-em w dowolnej części nie ma wpisu w tym indeksie; plan może go użyć tylko, gdy `access::never_null` jest prawdą dla każdej części.
 - **`EXCLUDE` i indeks `gist` (0.12.0, 24d)**: to ograniczenie ma `Index::constraint`, ale nie jest unikalne: `is_unique()` = `false`, `Index::columns` puste, a „czy to EXCLUDE” mówi niepuste `exclude`. Konflikt sprawdza `exec::check_exclusion` przy dodawaniu wpisu (`add_index_entry`) albo, przy DEFERRABLE, `foreign::KeyCheck` (pamięta całe wiersze).
   Indeks jest nadzbiorem (granice bywają zaokrąglone), więc wiersz zawsze sprawdza cały WHERE. Nowy typ z zakresem musi trafić do `gist::place`, i to rosnąco.
@@ -1291,8 +1298,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - `gist` (24d): zapytanie używa indeksu, gdy każda zwykła część ma `= stała` (`(room, during)` nie pomaga samemu `during`), nigdy w JOIN-ie; bez `INCLUDE`, `spgist`, `tsvector`; `EXCLUDE (a WITH <>)` bez części z `=` albo zakresem czyta przy każdym zapisie cały indeks.
 - Funkcje w liście SELECT (20e): `INSERT ... VALUES` z taką funkcją i `DEFAULT` w tym samym wierszu → `0A000`.
   `LATERAL (SELECT ...)` nie może czytać zapytania zewnętrznego dalej niż tabele po lewej (`0A000`).
-- GIN: tylko jedna część (wielokolumnowy → `0A000`), bez `fastupdate`, parametrów klas operatorów i `gin_pending_list_limit`; `OR` między
-  osobnymi członami WHERE nie używa indeksu (`v @@ 'a' OR v @@ 'b'`; `v @@ 'a | b'` – tak); `j <@ stała` bez indeksu (jak w PostgreSQL);
+- GIN: bez `IS NULL`, `fastupdate`, parametrów klas operatorów i `gin_pending_list_limit`; `ENUM` tylko z `=` i `IN`; `j <@ stała` bez indeksu (jak w PostgreSQL);
   wpis na parę (term, wiersz) – indeks większy niż w PostgreSQL (tam skompresowane listy wierszy); klucze wierszy z indeksu zbierane
   w pamięci przed odczytem pierwszego wiersza (`LIMIT` nie przerywa zbierania). JDBC `getIndexInfo` nie odróżnia GIN (kolumna `TYPE` =
   `tableIndexOther` jak w pgjdbc; protokół bez zmian), API Rusta tak (`IndexInfo::method`).

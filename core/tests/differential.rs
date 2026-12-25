@@ -225,6 +225,9 @@ const INDEXES: &[&str] = &[
     "CREATE INDEX ON {T} (iv) WHERE iv >= '30 days'",
     "CREATE INDEX ON {T} USING gin (j)",
     "CREATE INDEX ON {T} USING gin (ar)",
+    "CREATE INDEX ON {T} USING gin (a, s, ar, j jsonb_path_ops, sc, ts)",
+    "CREATE INDEX ON {T} USING gin (n, d, r, c, b) WHERE a > 0",
+    "CREATE INDEX ON {T} USING gin (sp, iv, tz, ip)",
 ];
 
 

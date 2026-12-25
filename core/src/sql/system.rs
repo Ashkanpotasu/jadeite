@@ -412,15 +412,21 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
                         ("FUNCTION", text(dt), text(us), text(un))
                     }
                 };
+                // jak w PostgreSQL: agregat jest na liście, ale bez rodzaju
+                let routine_type = if f.is_aggregate() { Value::Null } else { text(routine_type) };
                 let is_proc = f.is_procedure();
                 let udt_catalog = if is_proc { Value::Null } else { text(CATALOG) };
                 let is_null_call = if is_proc { Value::Null } else { yes(f.strict) };
-                let language = if f.language == Language::Sql { "SQL" } else { "PLPGSQL" };
-                rows.push([&full(&f.schema, &f.signature())[..], &full(&f.schema, f.name()), &[text(routine_type), data_type], &[udt_catalog, udt_schema, udt_name], &[
+                let language = match f.language {
+                    Language::Sql => "SQL",
+                    Language::PlPgSql => "PLPGSQL",
+                    Language::Internal => "INTERNAL",
+                };
+                rows.push([&full(&f.schema, &f.signature())[..], &full(&f.schema, f.name()), &[routine_type, data_type], &[udt_catalog, udt_schema, udt_name], &[
                     text(if f.language == Language::Sql { "SQL" } else { "EXTERNAL" }),
-                    text(&f.body),
+                    text(if f.is_aggregate() { "aggregate_dummy" } else { &f.body }),
                     text(language),
-                    yes(f.volatility == Volatility::Immutable),
+                    yes(f.volatility == Volatility::Immutable || f.is_aggregate()),
                     text("MODIFIES"),
                     is_null_call,
                     yes(true),

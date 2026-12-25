@@ -14,7 +14,7 @@
 //!       [nazwa][strona korzenia u64 LE][flagi u8: 1 unikalny, 2 z ograniczenia UNIQUE][liczba kolumn][numery...]
 //!       (od wersji opisu 4) zamiast numerów: [liczba części] i każda [numer kolumny + 1] albo [0][tekst wyrażenia];
 //!       flaga 4 = częściowy ([tekst warunku] na końcu), flaga 8 = GIN (format pliku 14): za częściami [klasa operatorów u8:
-//!       1 tsvector_ops, 2 jsonb_ops, 3 jsonb_path_ops]; GIN ma dokładnie jedną część i nie jest unikalny
+//!       1 tsvector_ops, 2 jsonb_ops, 3 jsonb_path_ops, 4 array_ops, 5 zwykły typ] na każdą część; GIN nie jest unikalny, a kilka części ma od wersji 28
 //!       flaga 16 = HNSW (format pliku 16): za częściami [klasa operatorów u8 (`hnsw::Ops`)][m u8][ef_construction u16 LE];
 //!       jedna część, nie unikalny; korzeń = strona główna grafu (`sql/hnsw.rs`)
 //!   (od wersji opisu 2) [liczba warunków CHECK] i na warunek: [nazwa][tekst]
@@ -51,6 +51,7 @@ use std::ops::Bound;
 use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::sync::{Arc, Mutex, RwLock};
 
+use super::aggregate::{Definition, Step};
 use super::routine::{self, Function, Header, Param};
 use super::ast::{ArgMode, Language, ObjectName, OnCommit, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
@@ -177,6 +178,7 @@ const FUNCTION_VERSION: u8 = 3;
 /// Język treści funkcji.
 const LANGUAGE_SQL: u8 = 1;
 const LANGUAGE_PLPGSQL: u8 = 2;
+const LANGUAGE_AGGREGATE: u8 = 3;
 /// Flaga obok `STRICT` (1): funkcja nic nie zwraca, więc typu wyniku w opisie nie ma.
 const RETURNS_VOID: u8 = 2;
 /// Flaga obok `STRICT` (1): funkcja wyzwalacza (`RETURNS trigger`).
@@ -209,8 +211,10 @@ const MATERIALIZED: u8 = 4;
 const TABLE_VERSION: u8 = 13;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
 const PARTIAL: u8 = 4;
-/// Indeks GIN (format 14): za częściami bajt klasy operatorów ([`Ops::code`]).
+/// Indeks GIN (format 14): za częściami bajt klasy operatorów każdej z nich ([`Ops::code`]).
 const GIN: u8 = 8;
+/// Najwięcej części indeksu GIN (jak każdego indeksu w PostgreSQL); numer części jest bajtem w kluczu wpisu.
+pub const MAX_GIN_PARTS: usize = 32;
 /// Indeks HNSW (format 16): za częściami [`hnsw::Spec`].
 const HNSW: u8 = 16;
 /// Format 20: za częściami bajt kierunku/NULL-i każdej części ([`KeyOpt`]).
@@ -340,8 +344,8 @@ pub struct Index {
     /// Kolumny zwykłego indeksu (same kolumny, bez warunku) – tylko taki może być ograniczeniem
     /// UNIQUE i celem klucza obcego. Puste dla indeksu na wyrażeniach, częściowego i GIN.
     pub columns: Vec<usize>,
-    /// Indeks GIN (jedna część) z klasą operatorów; `None` = zwykły indeks B+drzewa.
-    pub gin: Option<Ops>,
+    /// Indeks GIN: klasa operatorów każdej części; puste = to nie GIN.
+    pub gin: Vec<Ops>,
     /// Indeks HNSW (jedna część): klasa operatorów i parametry.
     pub hnsw: Option<hnsw::Spec>,
     /// Indeks zakresów ([`super::gist`]).
@@ -432,7 +436,7 @@ impl Index {
             include: Vec::new(),
             predicate,
             columns: Vec::new(),
-            gin: None,
+            gin: Vec::new(),
             hnsw: None,
             gist: false,
             exclude: Vec::new(),
@@ -497,9 +501,9 @@ impl Index {
         Index::new(name, unique, constraint, columns.into_iter().map(Part::Column).collect(), None)
     }
 
-    /// Ten sam indeks jako GIN z klasą operatorów `ops`.
-    pub fn with_gin(mut self, ops: Ops) -> Index {
-        self.gin = Some(ops);
+    /// Ten sam indeks jako GIN z klasami operatorów części `ops`.
+    pub fn with_gin(mut self, ops: Vec<Ops>) -> Index {
+        self.gin = ops;
         self.compact = false;
         self.refresh();
         self
@@ -530,7 +534,7 @@ impl Index {
 
     /// Zwykły indeks B+drzewa (nie GIN, nie HNSW, nie zakresów).
     pub fn is_btree(&self) -> bool {
-        self.gin.is_none() && self.hnsw.is_none() && !self.gist
+        self.gin.is_empty() && self.hnsw.is_none() && !self.gist
     }
 
     /// Odświeża `columns` po zmianie części.
@@ -941,12 +945,16 @@ impl Table {
             if ix.gist {
                 gist::check_types(self, ix)?;
             }
-            let ty = ix.part_type(self, 0);
-            if let Some(ops) = ix.gin
-                && !ops.accepts(ty)
-            {
-                return Err(sql_err("42804", format!("operator class \"{}\" does not accept data type {ty}", ops.name())));
+            for (i, ops) in ix.gin.iter().enumerate() {
+                let ty = ix.part_type(self, i);
+                if !ops.accepts(ty) {
+                    return Err(match ops {
+                        Ops::Scalar => sql_err("42704", format!("data type {} has no default operator class for access method \"gin\"", ty.base_name())),
+                        _ => sql_err("42804", format!("operator class \"{}\" does not accept data type {ty}", ops.name(ty))),
+                    });
+                }
             }
+            let ty = ix.part_type(self, 0);
             if let Some(spec) = ix.hnsw {
                 if !spec.ops.accepts(ty) {
                     return Err(sql_err("42804", format!("operator class \"{}\" does not accept data type {ty}", spec.ops.name())));
@@ -1347,7 +1355,7 @@ fn encode_table(t: &Table) -> Vec<u8> {
     for ix in &t.indexes {
         put_str(&mut out, &ix.name);
         out.extend(ix.root.to_le_bytes());
-        let method = if ix.gin.is_some() { GIN } else if ix.hnsw.is_some() { HNSW } else { 0 };
+        let method = if !ix.gin.is_empty() { GIN } else if ix.hnsw.is_some() { HNSW } else { 0 };
         let opts = ix.options.iter().any(|o| *o != KeyOpt::ASC);
         out.push(u8::from(ix.unique) | u8::from(ix.constraint) << 1 | if ix.predicate.is_some() { PARTIAL } else { 0 } | method
             | if opts { OPTS } else { 0 } | if ix.include.is_empty() { 0 } else { INCLUDE }
@@ -1371,9 +1379,7 @@ fn encode_table(t: &Table) -> Vec<u8> {
         if !ix.include.is_empty() {
             put_list(&mut out, &ix.include);
         }
-        if let Some(ops) = ix.gin {
-            out.push(ops.code());
-        }
+        out.extend(ix.gin.iter().map(|ops| ops.code()));
         if let Some(spec) = ix.hnsw {
             spec.encode(&mut out);
         }
@@ -1872,27 +1878,29 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
                     _ => column_list(&mut r)?,
                 };
                 let gin = match flags & GIN {
-                    0 => None,
-                    _ => Some(Ops::from_code(r.u8()?).ok_or_else(corrupt)?),
+                    0 => Vec::new(),
+                    _ => (0..parts.len()).map(|_| Ops::from_code(r.u8()?).ok_or_else(corrupt)).collect::<Result<Vec<_>>>()?,
                 };
                 let hnsw = match flags & HNSW {
                     0 => None,
                     _ => Some(hnsw::Spec::decode(r.array()?).ok_or_else(corrupt)?),
                 };
                 let predicate = if flags & PARTIAL != 0 { Some(read_expr(&mut r)?) } else { None };
-                let special = gin.is_some() || hnsw.is_some();
+                let special = !gin.is_empty() || hnsw.is_some();
                 if parts.is_empty()
-                    || (gin.is_some() && hnsw.is_some())
-                    || (special && (parts.len() != 1 || unique || flags & (OPTS | INCLUDE | COMPACT) != 0))
+                    || (!gin.is_empty() && hnsw.is_some())
+                    || gin.len() > MAX_GIN_PARTS
+                    || (hnsw.is_some() && parts.len() != 1)
+                    || (special && (unique || flags & (OPTS | INCLUDE | COMPACT) != 0))
                 {
                     return Err(corrupt());
                 }
                 let mut ix = Index::new(name, unique, constraint, parts, predicate).with_options(options);
                 ix.include = include;
-                match (gin, hnsw) {
-                    (Some(ops), _) => ix.with_gin(ops),
-                    (_, Some(spec)) => ix.with_hnsw(spec),
-                    _ => ix,
+                match hnsw {
+                    Some(spec) => ix.with_hnsw(spec),
+                    None if !gin.is_empty() => ix.with_gin(gin),
+                    None => ix,
                 }
             };
             ix.root = root;
@@ -2845,6 +2853,7 @@ fn encode_function(f: &Function) -> Vec<u8> {
     let language = match f.language {
         Language::Sql => LANGUAGE_SQL,
         Language::PlPgSql => LANGUAGE_PLPGSQL,
+        Language::Internal => LANGUAGE_AGGREGATE,
     };
     let mut flags = match f.return_type {
         ReturnType::Value(_) => 0,
@@ -2872,9 +2881,33 @@ fn encode_function(f: &Function) -> Vec<u8> {
             put_str(&mut out, text);
         }
     }
-    put_str(&mut out, &f.body);
+    match f.aggregate() {
+        Some(d) => put_aggregate(&mut out, d),
+        None => put_str(&mut out, &f.body),
+    }
     put_comment(&mut out, &f.comment);
     out
+}
+
+/// Agregat zamiast treści: typ stanu, flagi (1 = pomija NULL-e, 2 = jest wynik ze stanu, 4 = jest stan początkowy) i teksty.
+fn put_aggregate(out: &mut Vec<u8>, d: &Definition) {
+    put_type(out, d.state);
+    out.push(u8::from(d.strict) | u8::from(d.finish.is_some()) << 1 | u8::from(d.init.is_some()) << 2);
+    d.steps().map(|s| &s.text).chain(&d.init).for_each(|t| put_str(out, t));
+}
+
+fn read_aggregate(r: &mut Reader) -> Result<Definition> {
+    let corrupt = || Error::Corruption("malformed catalog entry of an aggregate".into());
+    let state = read_type(r).ok_or_else(corrupt)?;
+    let flags = r.u8()?;
+    if flags > 7 {
+        return Err(corrupt());
+    }
+    let step = |r: &mut Reader| Step::new(r.string()?).map_err(|e| if e.sqlstate() == "54001" { e } else { corrupt() });
+    let transition = step(r)?;
+    let finish = if flags & 2 != 0 { Some(step(r)?) } else { None };
+    let init = if flags & 4 != 0 { Some(r.string()?) } else { None };
+    Ok(Definition { state, transition, strict: flags & 1 != 0, finish, init })
 }
 
 fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
@@ -2887,6 +2920,7 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
     let language = match (version, r.u8()?) {
         (1..=FUNCTION_VERSION, LANGUAGE_SQL) => Language::Sql,
         (1..=FUNCTION_VERSION, LANGUAGE_PLPGSQL) => Language::PlPgSql,
+        (3..=FUNCTION_VERSION, LANGUAGE_AGGREGATE) => Language::Internal,
         _ => return Err(corrupt()),
     };
     let volatility = match r.u8()? {
@@ -2929,6 +2963,18 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
             return Err(corrupt());
         }
         params.push(Param::new(name, ty, mode, default).map_err(malformed)?);
+    }
+    if language == Language::Internal {
+        let ReturnType::Value(returns) = returns else { return Err(corrupt()) };
+        let plain = params.iter().all(|p| matches!(p.mode, ArgMode::In | ArgMode::Variadic) && p.default.is_none());
+        let def = read_aggregate(&mut r)?;
+        let comment = read_comment(&mut r)?;
+        if flags != 0 || volatility != Volatility::Volatile || !plain || schema.is_empty() || owner.is_empty() || !r.0.is_empty() {
+            return Err(corrupt());
+        }
+        let mut f = Function::new_aggregate(schema.to_string(), owner, params, returns, def);
+        f.comment = comment;
+        return if function_key(&f) == key { Ok(f) } else { Err(corrupt()) };
     }
     let body = r.string()?;
     let comment = if version >= 3 { read_comment(&mut r)? } else { None };

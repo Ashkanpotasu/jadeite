@@ -62,13 +62,14 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
         return out;
     }
 
-    /** Funkcje i procedury jako gotowe do {@code DROP FUNCTION}/{@code DROP PROCEDURE} nazwy z typami argumentów. */
+    /** Funkcje, procedury i agregaty jako gotowe do {@code DROP FUNCTION}/{@code PROCEDURE}/{@code AGGREGATE} nazwy z typami argumentów. */
     private List<String[]> routines() throws SQLException {
         List<String[]> out = new ArrayList<>();
         for (var row : jdbcTemplate.queryForList("SELECT routine_type AS kind, routine_name AS name, specific_name AS signature"
                 + " FROM information_schema.routines WHERE routine_schema = ?", name)) {
             String sig = database.quote(name, row.get("name")) + row.get("signature").substring(row.get("name").length());
-            out.add(new String[]{row.get("kind"), sig});
+            String kind = row.get("kind") == null ? "AGGREGATE" : row.get("kind"); // jak w PostgreSQL: agregat jest na liście bez rodzaju
+            out.add(new String[]{kind, "AGGREGATE".equals(kind) && sig.endsWith("()") ? sig.substring(0, sig.length() - 1) + "*)" : sig});
         }
         return out;
     }
@@ -96,8 +97,7 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
         }
         // przed tabelami, bo funkcja może zwracać wiersz tabeli (RETURNS SETOF tabela); CASCADE usuwa też wyzwalacze
         for (String[] r : routines()) {
-            String kind = "PROCEDURE".equals(r[0]) ? "PROCEDURE" : "FUNCTION";
-            jdbcTemplate.execute("DROP " + kind + " IF EXISTS " + r[1] + " CASCADE");
+            jdbcTemplate.execute("DROP " + r[0] + " IF EXISTS " + r[1] + " CASCADE");
         }
         List<String> tables = jdbcTemplate.queryForStringList(
                 "SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_type = 'BASE TABLE'"

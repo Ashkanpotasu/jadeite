@@ -38,11 +38,21 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - JDBC: values are PostgreSQL's text, as in pgjdbc. In addition, `setObject` and `getObject(i, InetAddress.class)` work with `java.net.InetAddress`, also through Hibernate with `@JdbcTypeCode(SqlTypes.INET)`.
 - **`time with time zone`** (`timetz`), with `CURRENT_TIME`, `AT TIME ZONE`, `extract`, `OVERLAPS`, arithmetic with `interval` and `date + timetz`.
   - JDBC: `java.time.OffsetTime` in `setObject` and `getObject(i, OffsetTime.class)`; `getObject(i)` gives a `java.sql.Time`, as in pgjdbc.
+- **`CREATE AGGREGATE`**: your own aggregate functions, built from a function that adds one row to a state and an optional final function.
+  - Works everywhere a built-in aggregate does: `GROUP BY`, `DISTINCT`, `ORDER BY` inside the call, `FILTER`, `OVER (...)`, views and materialized views. Several arguments, `(*)`, `VARIADIC`, `INITCOND` and `FINALFUNC_EXTRA` are supported.
+  - The state function can be written in SQL or PL/pgSQL, or be one of PostgreSQL's own (`int4pl`, `array_append`, `textcat`...). Also `CREATE OR REPLACE`, `DROP AGGREGATE`, `ALTER AGGREGATE ... SET SCHEMA` and `COMMENT ON AGGREGATE`.
+- **GIN indexes on several columns**, and on ordinary types: `CREATE INDEX ON product USING gin (shop_id, tags, body jsonb_path_ops)`.
+  - A condition on any of the columns can use the index, whatever their order. `OR` between conditions uses it too, also across columns.
+  - Ordinary types (numbers, text, dates, `uuid`, enums...) support `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN` and `LIKE 'abc%'`. `CREATE EXTENSION btree_gin` is accepted; its operator classes are built in.
+- A literal can follow a type with a precision: `timetz(0) '10:00:00.5+02'`, `numeric(5, 2) '1.555'`. `time` and `timetz` literals can start with `T`, and `timetz` and `time` can be added and subtracted, as in PostgreSQL.
 - `CAST('2026-07-01 10:00' AS time)` reads the time from a text with a date, and a time zone offset in a literal can have seconds (`+01:24:00`), as in PostgreSQL.
 - A correlated subquery can read the common column of a `FULL JOIN ... USING` in the outer query.
 
 ### Fixed
 
+- `string_agg`, `json_agg` and `jsonb_agg` with `DISTINCT` and no `ORDER BY` return the values sorted, as PostgreSQL does. The order used to be that of the rows.
+- `ALTER FUNCTION ... SET SCHEMA` and `RENAME` no longer damage a view that calls another function whose parameter default calls the renamed one.
+- A time zone offset of 16 hours or more in a date or time literal gives `22009` instead of `22008`, as in PostgreSQL.
 - `ALTER TYPE ... RENAME VALUE` now also corrects the label inside array and composite literals of any nesting that are stored in defaults, views, `CHECK` constraints and indexes.
 
 ## [0.11.0] – 2026-12-24

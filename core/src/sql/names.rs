@@ -19,7 +19,7 @@ use super::exec::Env;
 use super::expr::{parse_regclass, stored_path};
 use super::lexer::{Tok, Token, tokenize};
 use super::parser::{parse_expr, quote_ident};
-use super::routine::{Dependent, Param};
+use super::routine::Dependent;
 use super::temp;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -249,7 +249,7 @@ pub(super) fn dependents(w: &mut WriteView, kind: Kind, schema: &str, name: &str
         }
     }
     for f in catalog::load_all_functions(&mut *w)? {
-        for (_, text) in f.params.iter().filter_map(|p| p.default.as_ref()) {
+        for text in f.texts() {
             if wanted.is_in(w, &f.schema, text)? {
                 out.push(Dependent::Function { shown: f.display_signature(), signature: f.qualified_signature() });
                 break;
@@ -438,16 +438,8 @@ pub fn moved(w: &mut WriteView, moves: &Moves) -> Result<()> {
     }
     for mut f in catalog::load_all_functions(&mut *w)? {
         let new_home = moves.target(Kind::Function, &f.schema, f.name())[0].clone();
-        let mut changed = false;
-        for p in &mut f.params {
-            if let Some((_, text)) = &p.default
-                && let Some(new) = moves.text(w, &f.schema, &new_home, text)?
-            {
-                *p = Param::new(p.name.clone(), p.ty, p.mode, Some(new))?;
-                changed = true;
-            }
-        }
-        if changed {
+        let home = f.schema.clone();
+        if f.rewrite(|text| moves.text(w, &home, &new_home, text))? {
             catalog::save_function(w, &f)?;
         }
     }

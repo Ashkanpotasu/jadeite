@@ -481,10 +481,10 @@ impl Code {
                             }
                             Ok(None) | Err(_) if *array => match columns_of(session, name) {
                                 Ok(_) => return Err(sql_err_at("0A000", "an array of rows is not supported yet", name.pos())),
-                                Err(_) => return Err(sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos())),
+                                Err(_) => return Err(crate::error::unknown_type(name)),
                             },
                             Ok(None) | Err(_) => SlotType::Row(Arc::new(columns_of(session, name).map_err(|e| match e.sqlstate() {
-                                "42P01" => sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()),
+                                "42P01" => crate::error::unknown_type(name),
                                 _ => e,
                             })?), None),
                         },

@@ -238,7 +238,7 @@ pub fn push_part(out: &mut Vec<u8>, v: &Value, ix: &Index, i: usize) {
     push_option(out, v, ix.opt(i), ix.compact, ix.part_collation(i));
 }
 
-fn push_option(out: &mut Vec<u8>, v: &Value, opt: KeyOpt, compact: bool, coll: &Collation) {
+pub(super) fn push_option(out: &mut Vec<u8>, v: &Value, opt: KeyOpt, compact: bool, coll: &Collation) {
     let start = out.len();
     match v {
         Value::Null if opt.nulls_first != opt.desc => out.push(0),
@@ -326,9 +326,7 @@ pub fn index_entries(t: &Table, ix: &Index, row: &[Value], row_key: &[u8], cx: S
         };
         return Ok(Entries { one, many: Vec::new() });
     }
-    let Some(ops) = ix.gin else { return Ok(Entries::default()) };
-    let many = values.first().map_or_else(Vec::new, |v| super::gin::entries(ops, v, row_key));
-    Ok(Entries { one: None, many })
+    Ok(Entries { one: None, many: super::gin::entries(ix, &values, row_key) })
 }
 
 /// Wpis indeksu dla wiersza: (klucz, wartość). `None`, gdy wiersz nie spełnia warunku indeksu

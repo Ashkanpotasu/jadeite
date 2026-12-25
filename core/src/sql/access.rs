@@ -314,27 +314,76 @@ fn candidates_of(table: &Table, indexes: &[Index], first: usize, parts: &[&Bound
     Ok(out)
 }
 
-/// Indeksy GIN pomocne dla warunku: `@@`, `@>`, `<@`, `?`, `?|`, `?&`, `&&`, `=` ze stałą po drugiej stronie.
-/// Plany z kilku członów WHERE dla jednego indeksu łączy AND.
+/// Indeksy GIN pomocne dla warunku: `@@`, `@>`, `<@`, `?`, `?|`, `?&`, `&&`, a w częściach zwykłych typów porównania, `IN` i `LIKE 'abc%'`,
+/// zawsze ze stałą po drugiej stronie. Plany z kilku członów WHERE dla jednego indeksu łączy AND.
 fn gin_candidates(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
     for (index, ix) in table.indexes.iter().enumerate() {
-        let Some(ops) = ix.gin else { continue };
-        if !usable(ix, parts, cx) {
+        if ix.gin.is_empty() || !usable(ix, parts, cx) {
             continue;
         }
-        let mut plans = Vec::new();
-        for p in parts {
-            if let Some(plan) = gin_plan(ops, &ix.parts[0], p, cx)? {
-                plans.push(plan);
-            }
-        }
-        match gin::and(plans) {
+        match gin_plans(table, ix, parts, cx)? {
             Plan::All => {}
             plan => out.push(Candidate { fixed: 0, access: Access::Gin { index, plan: Box::new(plan) } }),
         }
     }
     Ok(out)
+}
+
+/// Plan indeksu GIN dla członów połączonych przez AND. `OR` pomaga, gdy pomaga każda jego gałąź.
+fn gin_plans(table: &Table, ix: &Index, parts: &[&Bound], cx: Subqueries) -> Result<Plan> {
+    let mut plans = Vec::new();
+    for (i, &ops) in ix.gin.iter().enumerate() {
+        let part = &ix.parts[i];
+        let mut found = Vec::new();
+        if ops == Ops::Scalar {
+            found.push(gin_scalar(table, ix, i, parts, cx)?);
+        } else {
+            for p in parts {
+                found.extend(gin_plan(ops, part, p, cx)?);
+            }
+        }
+        plans.extend(found.into_iter().map(|p| if ix.gin.len() > 1 { p.at_part(i) } else { p }));
+    }
+    for p in parts {
+        let Bound::Or(list) = p else { continue };
+        let mut branches = Vec::with_capacity(list.len());
+        for branch in list {
+            let mut inner = Vec::new();
+            conjuncts(branch, &mut inner);
+            branches.push(gin_plans(table, ix, &inner, cx)?);
+            if branches.last() == Some(&Plan::All) {
+                break;
+            }
+        }
+        plans.push(gin::or(branches));
+    }
+    Ok(gin::and(plans))
+}
+
+/// Plan dla części zwykłego typu: równość albo `IN`, inaczej zakres.
+fn gin_scalar(table: &Table, ix: &Index, i: usize, parts: &[&Bound], cx: Subqueries) -> Result<Plan> {
+    let (part, ty, coll) = (&ix.parts[i], ix.part_type(table, i), ix.part_collation(i));
+    let is_col = |e: &Bound| is_part(part, e);
+    let Some(limits) = Limits::of(parts, &is_col, ty, coll, cx)? else { return Ok(Plan::Empty) };
+    if let Some(v) = limits.equal {
+        return Ok(gin::scalar_any(&[v], coll));
+    }
+    for p in parts {
+        if let Bound::In(list) = p
+            && !list.not
+            && is_col(&list.expr)
+            && fits(BinOp::Eq, &list.collation, coll)
+            && let Some(values) = list.list.iter().map(|e| key_value(e, ty, cx)).collect::<Result<Option<Vec<_>>>>()?
+        {
+            return Ok(gin::scalar_any(&values, coll));
+        }
+    }
+    let (from, to) = (limits.lower.map(|l| l.1), limits.upper.map(|l| l.1));
+    if (from.is_none() && to.is_none()) || matches!(ty.storage_type(), DataType::Enum(_)) {
+        return Ok(Plan::All);
+    }
+    Ok(gin::scalar_range(from.as_ref(), to.as_ref(), coll))
 }
 
 /// Indeksy zakresów pomocne dla warunku: wszystkie części równe muszą mieć `= stała`, a część z zakresem może mieć jeden z operatorów
@@ -1156,7 +1205,7 @@ impl Cursor {
             }
             Cursor::Gin { index, plan, keys, reverse } => {
                 if let Some(p) = plan.take() {
-                    let mut found = gin::fetch(&p, table.indexes[*index].root, source)?;
+                    let mut found = gin::fetch(&p, table.indexes[*index].gin.len() > 1, table.indexes[*index].root, source)?;
                     if *reverse {
                         found.reverse();
                     }

@@ -2623,6 +2623,7 @@ class DriverTest {
                     "CREATE FUNCTION pair(x INT, OUT k INT, OUT v TEXT) RETURNS RECORD LANGUAGE plpgsql AS $$ BEGIN k := x; v := x::text; END $$",
                     "CREATE FUNCTION tbl(n INT) RETURNS TABLE (id INT, label TEXT) LANGUAGE sql AS 'SELECT g, g::text FROM generate_series(1, n) g'",
                     "CREATE PROCEDURE log_msg(msg TEXT, INOUT cnt INT) LANGUAGE plpgsql AS $$ BEGIN cnt := cnt + 1; END $$",
+                    "CREATE AGGREGATE joined(TEXT) (SFUNC = textcat, STYPE = TEXT, INITCOND = '')",
                     "CREATE PROCEDURE plain_proc(INT) LANGUAGE plpgsql AS $$ BEGIN NULL; END $$");
             DatabaseMetaData m = c.getMetaData();
 
@@ -2633,6 +2634,8 @@ class DriverTest {
                     "pair|2|pair(integer)",
                     "tbl|2|tbl(integer)"),
                     rows(m.getFunctions(null, "public", "%"), "FUNCTION_NAME", "FUNCTION_TYPE", "SPECIFIC_NAME"));
+            // agregat nie jest funkcją, jak w pgjdbc
+            assertEquals(List.of(), rows(m.getFunctions(null, null, "joined"), "FUNCTION_NAME"));
             assertEquals(List.of(), rows(m.getFunctions("other", null, "%"), "FUNCTION_NAME"));
 
             assertEquals(List.of(

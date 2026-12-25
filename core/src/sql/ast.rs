@@ -140,6 +140,7 @@ pub enum SchemaObjKind {
     Sequence,
     Function,
     Procedure,
+    Aggregate,
     Routine,
     Collation,
     Type,
@@ -485,6 +486,7 @@ pub enum Statement {
     /// `VACUUM [(opcje)] [tabela ...]`.
     Vacuum(Vacuum),
     CreateFunction(Box<CreateFunction>),
+    CreateAggregate(Box<CreateAggregate>),
     /// `DROP FUNCTION|PROCEDURE|ROUTINE [IF EXISTS] nazwa [(typy)], ... [CASCADE | RESTRICT]`.
     DropFunction { list: Vec<FunctionRef>, if_exists: bool, cascade: bool, kind: RoutineKind },
     /// `DO [LANGUAGE lang] 'treść' [LANGUAGE lang]`.
@@ -1422,6 +1424,7 @@ pub enum LockWait {
 pub enum RoutineKind {
     Function,
     Procedure,
+    Aggregate,
     Any,
 }
 
@@ -1495,6 +1498,20 @@ pub struct CreateFunction {
     pub inline: bool,
 }
 
+/// `CREATE [OR REPLACE] AGGREGATE` (0.12.0).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateAggregate {
+    pub name: ObjectName,
+    pub or_replace: bool,
+    pub args: Vec<FunctionArg>,
+    pub sfunc: ObjectName,
+    pub stype: TypeName,
+    pub finalfunc: Option<ObjectName>,
+    /// `FINALFUNC_EXTRA`: funkcja końcowa dostaje jeszcze NULL-e typów argumentów (wybierają jej wariant).
+    pub final_extra: bool,
+    pub init: Option<String>,
+}
+
 /// Moment wywołania wyzwalacza.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerTiming {
@@ -1542,6 +1559,8 @@ pub struct CreateTrigger {
 pub enum Language {
     Sql,
     PlPgSql,
+    /// Bez treści: agregat.
+    Internal,
 }
 
 /// Obietnica autora funkcji, kiedy jej wynik może się zmienić.

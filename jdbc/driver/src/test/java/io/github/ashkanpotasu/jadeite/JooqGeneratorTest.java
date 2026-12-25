@@ -50,6 +50,7 @@ class JooqGeneratorTest {
             CREATE FUNCTION shop.top(n int) RETURNS TABLE (product text, sold bigint) LANGUAGE sql AS 'SELECT ''x'', 1::bigint';
             CREATE FUNCTION shop.customers() RETURNS SETOF shop.customer LANGUAGE sql AS 'SELECT * FROM shop.customer';
             CREATE FUNCTION shop.changed() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+            CREATE AGGREGATE shop.joined(text) (SFUNC = textcat, STYPE = text, INITCOND = '');
             CREATE PROCEDURE shop.pay(IN o bigint, OUT invoice bigint) LANGUAGE plpgsql AS 'BEGIN invoice := o; END';
             """;
 
@@ -106,6 +107,7 @@ class JooqGeneratorTest {
         assertHas(Files.readString(shop.resolve("routines/Pay.java")), "Parameter<Long> INVOICE", "addOutParameter(INVOICE)", "setSQLUsable(false)");
         assertFalse(Files.readString(shop.resolve("routines/Pay.java")).contains("RETURN_VALUE"));
         assertFalse(Files.exists(shop.resolve("routines/Changed.java")));
+        assertHas(Files.readString(shop.resolve("Routines.java")), "AggregateFunction<String> joined(");
         assertHas(Files.readString(shop.resolve("tables/Top.java")), "String> PRODUCT", "Long> SOLD", "TableOptions.function()");
         assertHas(Files.readString(shop.resolve("tables/Customers.java")), "Long> ID", "TableOptions.function()");
     }

@@ -31,7 +31,7 @@ use super::temp;
 use super::view;
 use super::zone::{self, Dependence};
 use crate::btree::{self, BTree, Iter, Root, Source};
-use crate::error::{Error, Result, sql_err, sql_err_at};
+use crate::error::{Error, Result, sql_err, sql_err_at, unknown_type};
 use crate::page::{PageId, put_u64};
 use crate::pager::{PageRead, PageWrite, WriteView, freelist_pages};
 use crate::rowlock;
@@ -645,10 +645,11 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
             refresh_types(w, env)?;
             Ok(())
         }
-        SchemaObjKind::Function | SchemaObjKind::Procedure | SchemaObjKind::Routine => {
+        SchemaObjKind::Function | SchemaObjKind::Procedure | SchemaObjKind::Aggregate | SchemaObjKind::Routine => {
             let rk = match kind {
                 SchemaObjKind::Function => RoutineKind::Function,
                 SchemaObjKind::Procedure => RoutineKind::Procedure,
+                SchemaObjKind::Aggregate => RoutineKind::Aggregate,
                 SchemaObjKind::Routine => RoutineKind::Any,
                 _ => unreachable!(),
             };
@@ -858,7 +859,7 @@ fn resolve_type_name(w: &mut WriteView, env: Env, ty: &TypeName) -> Result<(Data
                 .shared
                 .objects
                 .resolve_type(&mut *w, env.private, env.search_path(), name)?
-                .ok_or_else(|| sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()))?;
+                .ok_or_else(|| unknown_type(name))?;
             match ut {
                 UserType::Enum(def) => {
                     let d = DataType::Enum(def.id);
@@ -2467,6 +2468,8 @@ fn btree_class(ty: DataType, n: &Name) -> Result<()> {
         "jsonb_ops" => ty == Jsonb,
         "array_ops" => ty.is_array(),
         "enum_ops" => matches!(ty, Enum(_)),
+        "timetz_ops" => matches!(ty, TimeTz(_)),
+        "inet_ops" | "cidr_ops" => matches!(ty, Inet | Cidr),
         "range_ops" => matches!(ty, Range(_)),
         "multirange_ops" => matches!(ty, Multirange(_)),
         "tsvector_ops" => ty == TsVector,
@@ -2511,15 +2514,15 @@ fn index_ops(gin: bool, ty: DataType, opclass: Option<&Name>, pos: usize) -> Res
             }
         };
     };
-    match Ops::by_name(&n.text) {
+    match Ops::by_name(&n.text, ty) {
         None => {
             let msg = format!("operator class \"{}\" does not exist for access method \"gin\"", n.text);
             Err(sql_err_at("42704", msg, n.pos))
         }
-        Some(ops) if !ops.accepts(ty) => {
+        Some(Err(())) => {
             Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {ty}", n.text), n.pos))
         }
-        Some(ops) => Ok(Some(ops)),
+        Some(Ok(ops)) => Ok(Some(ops)),
     }
 }
 
@@ -2562,6 +2565,9 @@ fn gist_class(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<()> {
         Interval(..) => "gist_interval_ops",
         Uuid => "gist_uuid_ops",
         Enum(_) => "gist_enum_ops",
+        TimeTz(_) => "gist_timetz_ops",
+        Inet => "gist_inet_ops",
+        Cidr => "gist_cidr_ops",
         Bit(_) => "gist_bit_ops",
         VarBit(_) => "gist_vbit_ops",
         TsVector | TsQuery => return Err(sql_err_at("0A000", format!("GiST indexes on type {} are not supported yet", ty.base_name()), pos)),
@@ -2637,8 +2643,8 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
     if gin && unique {
         return Err(sql_err_at("0A000", "access method \"gin\" does not support unique indexes", table_pos));
     }
-    if gin && parts.len() > 1 {
-        return Err(sql_err_at("0A000", "multicolumn GIN indexes are not supported yet", table_pos));
+    if gin && parts.len() > catalog::MAX_GIN_PARTS {
+        return Err(sql_err_at("54011", format!("cannot use more than {} columns in an index", catalog::MAX_GIN_PARTS), table_pos));
     }
     if is_hnsw && unique {
         return Err(sql_err_at("0A000", "access method \"hnsw\" does not support unique indexes", table_pos));
@@ -2686,7 +2692,7 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
     let mut opts = Vec::new();
     let mut colls = Vec::new();
     let mut labels = Vec::new();
-    let mut ops = None;
+    let mut gin_ops = Vec::new();
     let mut vector_ops = None;
     let mut operators = Vec::new();
     for (i, ((p, opclass), coll_name)) in parts.iter().zip(opclasses).zip(collations).enumerate() {
@@ -2697,6 +2703,7 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
         match p {
             IndexPart::Column(n) => {
                 let c = t.column(&n.text).ok_or_else(|| sql_err_at("42703", format!("column \"{}\" does not exist", n.text), n.pos))?;
+                let mut ops = None;
                 match method {
                     AccessMethod::Hnsw => vector_ops = Some(hnsw_ops(t.columns[c].ty, opclass.as_ref(), n.pos)?),
                     AccessMethod::Gist => gist_class(t.columns[c].ty, opclass.as_ref(), n.pos)?,
@@ -2705,11 +2712,12 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
                 if let Some(&op) = exclude.get(i) {
                     operators.push(exclusion_op(method, t.columns[c].ty, op)?);
                 }
-                let coll = resolve_index_collation(w, env.search_path(), gin || is_hnsw, t.columns[c].ty, coll_name.as_ref())?;
+                let coll = resolve_index_collation(w, env.search_path(), is_hnsw, t.columns[c].ty, coll_name.as_ref())?;
                 let coll = index_collation(!gin && !is_hnsw, opclass.as_ref(), &t.columns[c].collation, coll);
                 // powtórzona kolumna w indeksie nic nie wnosi
                 if !exclude.is_empty() || !list.iter().any(|p| matches!(p, Part::Column(x) if *x == c)) {
                     list.push(Part::Column(c));
+                    gin_ops.extend(ops);
                     opts.push(opt);
                     colls.push(coll);
                     labels.push(n.text.clone());
@@ -2721,6 +2729,7 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
                     let lookup = CatalogCollations::with_schema(w, &t.schema);
                     catalog::bind_index_expr(t, &expr, false, false, Some(&lookup)).map_err(|e| e.or_at(*pos))?
                 };
+                let mut ops = None;
                 match method {
                     AccessMethod::Hnsw => vector_ops = Some(hnsw_ops(ty, opclass.as_ref(), *pos)?),
                     AccessMethod::Gist => gist_class(ty, opclass.as_ref(), *pos)?,
@@ -2729,7 +2738,7 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
                 if let Some(&op) = exclude.get(i) {
                     operators.push(exclusion_op(method, ty, op)?);
                 }
-                let coll = resolve_index_collation(w, env.search_path(), gin || is_hnsw, ty, coll_name.as_ref())?;
+                let coll = resolve_index_collation(w, env.search_path(), is_hnsw, ty, coll_name.as_ref())?;
                 let own = if coll.is_none() && ty.is_collatable() { deriv.resolve("index expression").unwrap_or_default() } else { Collation::default() };
                 let coll = index_collation(!gin && !is_hnsw, opclass.as_ref(), &own, coll);
                 if coll.is_none() && ty.is_collatable() {
@@ -2740,6 +2749,7 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
                     n => n,
                 });
                 list.push(Part::Expr(IndexExpr::new(text, expr)));
+                gin_ops.extend(ops);
                 opts.push(opt);
                 colls.push(coll);
             }
@@ -2755,8 +2765,8 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
     };
     let mut ix = Index::new(String::new(), unique, false, list, predicate).with_options(opts).with_collations(colls).with_nulls_equal(nulls_equal);
     ix.include = include_cols;
-    if let Some(ops) = ops {
-        ix = ix.with_gin(ops);
+    if gin {
+        ix = ix.with_gin(gin_ops);
     }
     if let Some(ops) = vector_ops {
         ix = ix.with_hnsw(hnsw::options(ops, with)?);
@@ -4192,6 +4202,7 @@ pub(super) fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usi
             f.params.iter().any(|p| raw_user_type_id_of(p.ty) == Some(id))
                 || matches!(f.return_type, ReturnType::Value(ty) if raw_user_type_id_of(ty) == Some(id))
                 || f.outs.iter().any(|(_, ty)| raw_user_type_id_of(*ty) == Some(id))
+                || f.aggregate().is_some_and(|d| raw_user_type_id_of(d.state) == Some(id))
                 || f.row_of.as_ref().is_some_and(|(s, n)| *s == t_schema && *n == t_name)
         })
         .collect();

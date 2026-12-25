@@ -37,6 +37,10 @@ const SETUP: &[&str] = &[
     "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 2'",
     "CREATE FUNCTION s1.g(x int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN x + 1; END $$",
     "CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+    "CREATE FUNCTION put(s int, x int, y int DEFAULT f(3)) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT coalesce(s, 0) + x + y'",
+    "CREATE FUNCTION add2(s int, x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT coalesce(s, 0) + x'",
+    "CREATE AGGREGATE agg(int) (SFUNC = add2, STYPE = int, FINALFUNC = f)",
+    "CREATE AGGREGATE s1.moods(mood) (SFUNC = array_append, STYPE = mood[], INITCOND = '{ok}')",
     "CREATE TABLE t (id int PRIMARY KEY, a int DEFAULT 5, b text, m mood DEFAULT 'ok', CHECK (a > 0))",
     "CREATE TABLE s1.u (id int DEFAULT nextval('sq') PRIMARY KEY, a pos, b text UNIQUE, r int REFERENCES t ON DELETE CASCADE, g int GENERATED ALWAYS AS (f(a)) STORED)",
     "INSERT INTO t (id, b) VALUES (1, 'x'), (2, 'y'), (3, NULL)",
@@ -54,7 +58,7 @@ const SETUP: &[&str] = &[
     "CREATE TABLE s2.k (id int, name text COLLATE s1.ci, moods mood[] DEFAULT ARRAY['ok']::mood[], p pos[], PRIMARY KEY (id) DEFERRABLE)",
     "INSERT INTO s2.k (id, name, p) VALUES (1, 'Ab', '{1,2}'), (2, 'cd', NULL)",
     "CREATE INDEX ki ON s2.k (name, lower(name COLLATE s1.ci)) INCLUDE (moods)",
-    "CREATE INDEX kg ON s2.k USING gin (moods)",
+    "CREATE INDEX kg ON s2.k USING gin (moods, name, (moods[1]))",
     "CREATE VIEW s2.kv AS SELECT k.id, name, moods[1] AS first, 'ok'::mood = ANY (moods) AS has FROM s2.k WHERE name = 'AB' COLLATE s1.ci OR id > 1",
     "CREATE TABLE s1.docs (id int PRIMARY KEY, a jsonb DEFAULT '{\"n\": 3, \"m\": \"ok\"}', b int DEFAULT JSON_VALUE('5', '$' RETURNING pos), m mood GENERATED ALWAYS AS (JSON_VALUE(a, '$.m' RETURNING mood DEFAULT 'sad' ON EMPTY)) STORED, CHECK (a IS JSON OBJECT))",
     "INSERT INTO s1.docs (id) VALUES (1), (2)",
@@ -159,6 +163,17 @@ const CHANGES: &[&str] = &[
     "ALTER FUNCTION {f}(int) RENAME TO {n}",
     "ALTER FUNCTION {f}(int) SET SCHEMA {s}",
     "ALTER FUNCTION tr() SET SCHEMA {s}",
+    "CREATE VIEW {s}.{n} AS SELECT {g}(id) AS x, s1.moods(m), put(a, b), f(a) FROM t GROUP BY a, b",
+    "CREATE VIEW {s}.{n} AS SELECT put(a, 1) AS x, {g}(a) OVER (ORDER BY id) FROM t",
+    "CREATE OR REPLACE AGGREGATE {g}(int) (SFUNC = add2, STYPE = int, INITCOND = 7)",
+    "CREATE AGGREGATE {s}.{n}(int) (SFUNC = {f}, STYPE = int)",
+    "CREATE AGGREGATE {s}.{n}(int) (SFUNC = add2, STYPE = {d}, FINALFUNC = {f})",
+    "ALTER AGGREGATE {g}(int) SET SCHEMA {s}",
+    "COMMENT ON AGGREGATE {g}(int) IS 'agg'",
+    "DROP AGGREGATE {g}(int){k}",
+    "DROP FUNCTION add2(int, int){k}",
+    "ALTER FUNCTION add2(int, int) SET SCHEMA {s}",
+    "ALTER FUNCTION add2(int, int) RENAME TO {n}",
     "DROP FUNCTION {f}(int){k}",
     "ALTER SEQUENCE {q} RENAME TO {n}",
     "ALTER SEQUENCE {q} SET SCHEMA {s}",
@@ -198,6 +213,7 @@ const CHANGES: &[&str] = &[
     "ALTER TABLE {t} VALIDATE CONSTRAINT {n}",
     "CREATE INDEX {n} ON {t} USING hash ({c})",
     "CREATE INDEX {n} ON {t} USING gist ({c})",
+    "CREATE INDEX {n} ON {t} USING gin ({c}, id, ({x}))",
     "ALTER TABLE {t} ADD CONSTRAINT {n} EXCLUDE USING gist ({c} WITH =, id WITH <>)",
     "ALTER TABLE {t} ADD EXCLUDE USING gist (int4range(id, id + 1) WITH &&, ({x}) WITH =) WHERE ({b}) DEFERRABLE",
     "CREATE INDEX {n} ON {t} ({c} text_pattern_ops)",
@@ -230,7 +246,7 @@ fn column(s: &Session, sql: &str) -> Vec<String> {
     s.query(sql, &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect()
 }
 
-struct Names { tables: Vec<String>, views: Vec<String>, functions: Vec<String>, composites: Vec<String>, enums: Vec<String>, domains: Vec<String>, sequences: Vec<String> }
+struct Names { tables: Vec<String>, views: Vec<String>, functions: Vec<String>, aggregates: Vec<String>, composites: Vec<String>, enums: Vec<String>, domains: Vec<String>, sequences: Vec<String> }
 
 fn names(s: &Session) -> Names {
     let list = |sql: &str| column(s, sql);
@@ -238,7 +254,8 @@ fn names(s: &Session) -> Names {
     Names {
         tables: list(&format!("SELECT table_schema || '.' || quote FROM (SELECT table_schema, table_name AS quote FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND table_schema {user}) x ORDER BY 1")),
         views: list(&format!("SELECT table_schema || '.' || table_name FROM information_schema.views WHERE table_schema {user} ORDER BY 1")),
-        functions: list(&format!("SELECT routine_schema || '.' || routine_name FROM information_schema.routines WHERE routine_schema {user} AND data_type = 'integer' ORDER BY 1")),
+        functions: list(&format!("SELECT routine_schema || '.' || routine_name FROM information_schema.routines WHERE routine_schema {user} AND data_type = 'integer' AND routine_type IS NOT NULL ORDER BY 1")),
+        aggregates: list(&format!("SELECT routine_schema || '.' || routine_name FROM information_schema.routines WHERE routine_schema {user} AND routine_type IS NULL ORDER BY 1")),
         composites: list(&format!("SELECT user_defined_type_schema || '.' || user_defined_type_name FROM information_schema.user_defined_types WHERE user_defined_type_category = 'STRUCTURED' AND user_defined_type_schema {user} ORDER BY 1")),
         enums: list(&format!("SELECT DISTINCT udt_schema || '.' || udt_name FROM information_schema.columns WHERE data_type = 'USER-DEFINED' AND table_schema {user} ORDER BY 1")),
         domains: list(&format!("SELECT domain_schema || '.' || domain_name FROM information_schema.domains WHERE domain_schema {user} ORDER BY 1")),
@@ -284,6 +301,7 @@ fn fill(rng: &mut Rng, template: &str, n: &Names) -> String {
             "v" => of(rng, &n.views),
             "r" => if rng.next(2) == 0 { of(rng, &n.tables) } else { of(rng, &n.views) },
             "f" => of(rng, &n.functions),
+            "g" => of(rng, &n.aggregates),
             "e" => of(rng, &n.enums),
             "o" => of(rng, &n.composites),
             "i" => rng.pick(&["p", "m", "s", "one", "\"X y\""]).to_string(),

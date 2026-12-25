@@ -1701,3 +1701,21 @@ więc takie rzutowanie i porównanie `time` z `timetz` nie może trafić do inde
 **Hibernate:** `OffsetTime` domyślnie trafia do zwykłej kolumny `time` (w UTC), także dla PostgreSQL; `timetz` daje `@JdbcTypeCode(SqlTypes.TIME_WITH_TIMEZONE)`.
 
 **Testy:** `tests/net_types.rs` (działania na sieciach wobec modelu na bitach, kolejność kluczy, strefa sesji, plik `format28_net.jdt`); nowe typy w `differential.rs`, `write_paths.rs`, `schema_changes.rs`, `corruption.rs` i `extreme_arguments.rs`; Java `NetTest` i encja `Event` w `spring-test`; sondy `net.sql` i `timetz.sql`.
+
+## 24g: GIN na kilku kolumnach i `CREATE AGGREGATE` (25 grudnia 2026, praca nocna)
+
+Format 28 (niewydany), protokół bez zmian.
+
+**GIN na kilku kolumnach (`gin.rs`):** wyobraź sobie skorowidz na końcu książki. Dotąd każdy indeks GIN był skorowidzem jednej kolumny; teraz jeden indeks trzyma ich kilka, a wpis zaczyna się od numeru części. Części są niezależne, więc ich kolejność nie ma znaczenia (inaczej niż w zwykłym indeksie),
+a warunek na dowolnej z nich korzysta z indeksu. Indeks z jedną częścią wygląda w pliku jak dotąd. Zwykłe typy (liczby, tekst, daty) mają wbudowaną klasę jak z rozszerzenia `btree_gin`, z zakresami i `LIKE 'abc%'`. `OR` używa indeksu, gdy każda gałąź potrafi, także między kolumnami.
+Przy `AND` warunek pasujący do bardzo wielu wierszy jest pomijany: taniej sprawdzić go na wierszu, niż przeczytać całą jego listę.
+
+**`CREATE AGGREGATE` (`aggregate.rs`):** agregat to stan, funkcja dokładająca wiersz do stanu i opcjonalna funkcja końcowa (w Javie: `Collector` z `supplier`, `accumulator` i `finisher`). W katalogu to zwykły opis funkcji z językiem `3`, a kroki są zapisane jako teksty wyrażeń (`lib.add($1, $2)`),
+więc zmiany nazw, zależności i `CASCADE` obsługuje ten sam kod co przy `CHECK` czy indeksach. Nazwy funkcji wewnętrznych PostgreSQL (`int4pl`, `textcat`) zamieniamy na operatory.
+
+**Znalezione przy okazji:**
+- domyślna wartość parametru funkcji wołanej w widoku mieszała swoje pozycje w tekście z tekstem widoku, więc zmiana schematu mogła zepsuć widok;
+- `string_agg(DISTINCT ...)` dawał wartości w kolejności wierszy, a PostgreSQL daje posortowane;
+- porównanie z PostgreSQL pokazało cztery drobiazgi w `timetz` z 24f (`T10:00`, `timetz(0) '...'`, `timetz - time`, kod 22009).
+
+Testy: `gin_columns.rs`, `user_aggregates.rs` (własny agregat musi dać to samo co wbudowany w losowych zapytaniach), nowe obiekty w `schema_changes.rs`, `corruption.rs`, `differential.rs` i `write_paths.rs`, sondy `gin_columns.sql` i `aggregate.sql`.

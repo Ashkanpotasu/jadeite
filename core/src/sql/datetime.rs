@@ -232,6 +232,9 @@ fn parse_inner(s: &str) -> Option<Result<Parsed>> {
             return zone(t.0, &mut p).map(|r| r.and(if valid { Ok(p) } else { Err(range_error(s)) }));
         }
     }
+    if p.days.is_none() && t.0.starts_with(['T', 't']) {
+        t.0 = &t.0[1..]; // ISO 8601: sama godzina z `T` na początku
+    }
     let h = t.number(1, 2)?;
     let min = t.eat(':').then(|| t.number(2, 2))??;
     let (mut sec, mut frac) = (0, 0);
@@ -265,7 +268,9 @@ fn parse_inner(s: &str) -> Option<Result<Parsed>> {
         if !t.0.is_empty() {
             return None;
         }
-        valid &= h < 16 && m < 60 && sec < 60;
+        if h >= 16 || m >= 60 || sec >= 60 {
+            return Some(Err(sql_err("22009", format!("time zone displacement out of range: \"{s}\""))));
+        }
         p.offset = Some(sign * ((h * 60 + m) * 60 + sec) * 1_000_000);
     }
     Some(if valid { Ok(p) } else { Err(range_error(s)) })

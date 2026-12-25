@@ -4,6 +4,7 @@
 //! wybór zakresu klucza) → wiersze. Opis tabel trzyma `catalog`, zapis wierszy – `codec`.
 
 mod access;
+mod aggregate;
 mod array;
 mod arrayfn;
 pub(crate) mod ast;
@@ -216,7 +217,7 @@ pub struct IndexInfo {
 pub enum IndexMethod {
     /// B+drzewo (domyślny; także klucz główny i UNIQUE).
     BTree,
-    /// Indeks odwrócony GIN z klasą operatorów (`tsvector_ops`, `jsonb_ops`, `jsonb_path_ops`).
+    /// Indeks odwrócony GIN z klasą operatorów (`tsvector_ops`, `jsonb_ops`, `jsonb_path_ops`...); przy kilku częściach klasy są po przecinku.
     Gin { opclass: String },
     /// Graf HNSW (wyszukiwanie wektorowe jak w pgvector) z klasą operatorów (`vector_l2_ops`, `vector_cosine_ops`...).
     Hnsw { opclass: String },
@@ -253,9 +254,10 @@ fn indexes(p: &mut dyn PageRead, settings: &Settings) -> Result<Vec<IndexInfo>> 
                 })
                 .collect::<Result<_>>()?;
             let predicate = ix.predicate.as_ref().map(|e| e.text.clone());
-            let method = match (ix.gin, ix.hnsw) {
-                (Some(ops), _) => IndexMethod::Gin { opclass: ops.name().into() },
-                (_, Some(spec)) => IndexMethod::Hnsw { opclass: spec.ops.name().into() },
+            let classes = || ix.gin.iter().enumerate().map(|(i, ops)| ops.name(ix.part_type(&t, i))).collect::<Vec<_>>().join(", ");
+            let method = match ix.hnsw {
+                _ if !ix.gin.is_empty() => IndexMethod::Gin { opclass: classes() },
+                Some(spec) => IndexMethod::Hnsw { opclass: spec.ops.name().into() },
                 _ if ix.gist => IndexMethod::Gist,
                 _ => IndexMethod::BTree,
             };

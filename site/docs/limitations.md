@@ -7,7 +7,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 
 - **Not yet supported:**
     - Tables: partitioning, `WITHOUT OVERLAPS` in keys and `PERIOD` in foreign keys (use an `EXCLUDE` constraint instead, since 0.12.0). `CREATE TABLE ... AS` (0.10.0) does not take a query with a data change in `WITH`.
-    - Your own types and operators: range `CREATE TYPE`, `CREATE AGGREGATE`, `CREATE OPERATOR` (`CREATE TYPE ... AS ENUM` and `CREATE DOMAIN` are supported since 0.10.0; arrays of domains over arrays return `0A000`, and `NOT VALID` is not supported for domain `NOT NULL` constraints).
+    - Your own types and operators: range `CREATE TYPE`, `CREATE OPERATOR` (`CREATE TYPE ... AS ENUM` and `CREATE DOMAIN` are supported since 0.10.0; arrays of domains over arrays return `0A000`, and `NOT VALID` is not supported for domain `NOT NULL` constraints).
+    - `CREATE AGGREGATE` (0.12.0): no ordered-set or hypothetical-set aggregates and no `anyelement` arguments, and the name of a built-in function cannot be used (`0A000`). The options for parallel queries and moving windows are accepted with a warning and do nothing: a window with a moving start computes the aggregate again for each row.
     - Types: `money`, `xml`, `macaddr`.
     - Queries: `TABLESAMPLE`, and subqueries in `RETURNING`. (`ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP`, `FETCH ... WITH TIES`,
       `EXCLUDE` in window frames and windows based on another window work since 0.11.0.)
@@ -32,7 +33,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Function bodies without quotes** (0.11.0): `RETURN ...` and `BEGIN ATOMIC` are checked when the function is created, but stored as text, so names are looked up again at each call. PostgreSQL links them to the tables, so there dropping such a table is refused.
 - **`USING hash`** (0.11.0) creates a B-tree index.
 - **No `pg_catalog`:** `pg_class` and similar tables do not exist; use `information_schema` or JDBC metadata.
-- **No extensions:** vectors are built in, so `CREATE EXTENSION vector` does nothing (0.10.0; earlier versions reject it). Other extensions, except `plpgsql`, give `0A000`.
+- **No extensions:** vectors are built in, so `CREATE EXTENSION vector` does nothing (0.10.0; earlier versions reject it). `btree_gist` and `btree_gin` are accepted in the same way (0.12.0). Other extensions, except `plpgsql`, give `0A000`.
 - **Also not supported:**
     - In `WITH RECURSIVE`, a query that refers to one listed after it.
     - Row locks on a table whose `PRIMARY KEY` is `DEFERRABLE` (0.10.0): `SELECT ... FOR UPDATE` locks the whole database there. Rows of such a table are also not stored in key order, so prefer an ordinary key.
@@ -110,8 +111,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   of the same expression with a constant (`x > 10`, `x = 7` or `x IN (6, 7)` for an index `WHERE x > 5`). Implications that need several columns are not proven.
 - **Foreign keys** can refer only to a unique index on plain columns without `WHERE`.
 - **GIN:**
-    - Indexes one column or expression only.
-    - `OR` between separate `WHERE` conditions does not use the index (`v @@ 'a | b'` does).
+    - Up to 32 columns or expressions (0.12.0; one before). `IS NULL` does not use the index, and enums in it support only `=` and `IN`.
     - Indexes are larger than PostgreSQL's, because row lists are not compressed.
     - No `fastupdate` and no operator class parameters.
 - **Vectors:** no IVFFlat indexes.

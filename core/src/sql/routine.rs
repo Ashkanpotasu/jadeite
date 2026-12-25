@@ -10,6 +10,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use crate::sync::{Arc, Mutex, OnceLock};
 
+use super::aggregate::{self, Definition};
 use super::ast::{ArgMode, AstReturnType, CreateFunction, Expr, FunctionRef, Language, Name, ObjectName, ReturnType, RoutineKind, Select, SelectItem, Statement, TypeName, Volatility};
 use super::enum_type;
 use super::catalog::{self, CatalogCollations};
@@ -197,6 +198,7 @@ enum Code {
     /// Funkcja SQL z wieloma instrukcjami, DML albo sekwencjami.
     SqlMany(Vec<Parsed>),
     PlPgSql(Box<plpgsql::Code>),
+    Aggregate(Box<Definition>),
 }
 
 /// Co znaczy nazwa, która jest i kolumną, i zmienną funkcji.
@@ -326,6 +328,7 @@ impl Function {
                 };
                 e.add_context(ctx)
             })?,
+            Language::Internal => return Err(sql_err("XX000", "an aggregate has no body")),
             Language::PlPgSql => {
                 let c = parser::plpgsql::parse(&body, &head)?;
                 let (dw, calls, tables) = (c.has_writes, c.calls.clone(), c.tables.clone());
@@ -354,6 +357,68 @@ impl Function {
         let vars = Vars { owner: name, list: inputs };
         let outs = Arc::new(outs);
         Ok(Function { schema, vars, params, return_type, returns, set, row_of, outs, volatility, strict, language, body, comment: None, direct_writes, calls, tables, code })
+    }
+
+    /// Agregat: jego treścią są zapisane wyrażenia ([`Definition`]).
+    pub fn new_aggregate(schema: String, name: String, params: Vec<Param>, returns: DataType, def: Definition) -> Function {
+        let (mut calls, mut tables) = (Vec::new(), Vec::new());
+        def.steps().for_each(|s| parser::collect_calls(s.statement(), &mut calls, &mut tables));
+        let vars = Vars { owner: name.clone(), list: params.iter().map(|p| (p.name.clone(), p.ty)).collect() };
+        Function {
+            schema,
+            vars,
+            params,
+            return_type: ReturnType::Value(returns),
+            returns,
+            set: false,
+            row_of: None,
+            outs: Arc::new(vec![(name, returns)]),
+            volatility: Volatility::Volatile, // zależy od funkcji, które woła
+            strict: false,
+            language: Language::Internal,
+            body: String::new(),
+            comment: None,
+            direct_writes: false,
+            calls,
+            tables,
+            code: Code::Aggregate(Box::new(def)),
+        }
+    }
+
+    pub fn aggregate(&self) -> Option<&Definition> {
+        if let Code::Aggregate(d) = &self.code { Some(d) } else { None }
+    }
+
+    pub fn is_aggregate(&self) -> bool {
+        matches!(self.code, Code::Aggregate(_))
+    }
+
+    /// Poprawia zapisane w opisie wyrażenia: wartości domyślne parametrów i kroki agregatu. Mówi, czy coś się zmieniło.
+    pub fn rewrite(&mut self, mut new: impl FnMut(&str) -> Result<Option<String>>) -> Result<bool> {
+        let mut changed = false;
+        for p in &mut self.params {
+            if let Some((_, text)) = &p.default
+                && let Some(text) = new(text)?
+            {
+                *p = Param::new(p.name.clone(), p.ty, p.mode, Some(text))?;
+                changed = true;
+            }
+        }
+        if let Code::Aggregate(d) = &mut self.code {
+            for s in d.steps_mut() {
+                if let Some(text) = new(&s.text)? {
+                    *s = aggregate::Step::new(text)?;
+                    changed = true;
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Teksty wyrażeń zapisanych w opisie.
+    pub fn texts(&self) -> impl Iterator<Item = &String> {
+        let steps = self.aggregate().into_iter().flat_map(|d| d.steps().map(|s| &s.text));
+        self.params.iter().filter_map(|p| p.default.as_ref().map(|d| &d.1)).chain(steps)
     }
 
     /// Czy wynik to wiersze (kilka kolumn albo wiele wierszy), a nie jedna wartość?
@@ -832,7 +897,12 @@ fn default_value(b: &Binder, value: &Parsed) -> Result<Typed> {
     }
     let _literals = super::zone::literals(super::zone::Literals::Utc);
     let [SelectItem::Expr { expr, .. }] = query(value).items.as_slice() else { return Err(sql_err("XX000", "malformed parameter default")) };
-    Binder::plain(&[], b.now, b.session).bind(expr)
+    let bind = || Binder::plain(&[], b.now, b.session).bind(expr);
+    // miejsca w tym tekście nie są miejscami w zapytaniu widoku
+    match b.session.and_then(|s| s.recorder()) {
+        Some(r) => r.check(bind),
+        None => bind(),
+    }
 }
 
 /// Wiąże `CALL`: procedura i wartości jej parametrów wejściowych. Argumentów `OUT` nikt nie liczy.
@@ -1180,7 +1250,7 @@ impl<'a> Host<'a> {
                 let rows = host.run_many(source, settings, f, stmts, args, now, base, false);
                 rows.map(|r| r.into_iter().next().unwrap_or_else(|| vec![Value::Null; f.outs.len()]))
             }
-            Code::Sql(_) => unreachable!("procedures are kept as a list of statements"),
+            Code::Sql(_) | Code::Aggregate(_) => unreachable!("procedures are kept as a list of statements"),
         }
         .map_err(without_position)
     }
@@ -1216,6 +1286,7 @@ impl<'a> Host<'a> {
                 rows.map(|r| r.into_iter().next().and_then(|row| row.into_iter().next()).unwrap_or(Value::Null))
             }
             Code::PlPgSql(code) => plpgsql::call(&host, source, settings, f, code, args, now, base),
+            Code::Aggregate(_) => Err(not_a_call(f)),
         }
         .map_err(without_position)
     }
@@ -1235,6 +1306,7 @@ impl<'a> Host<'a> {
             Code::Sql(parsed) => host.run_rows(source, settings, f, parsed, args, now, base, ro),
             Code::SqlMany(stmts) => host.run_many(source, settings, f, stmts, args, now, base, ro),
             Code::PlPgSql(code) => plpgsql::call_rows(&host, source, settings, f, code, args, now, base),
+            Code::Aggregate(_) => Err(not_a_call(f)),
         }
         .map_err(without_position)
     }
@@ -1474,7 +1546,7 @@ fn too_deep() -> Error {
 }
 
 /// Miejsce błędu odnosi się do treści funkcji, a nie do instrukcji, którą wysłała aplikacja.
-fn without_position(mut e: Error) -> Error {
+pub fn without_position(mut e: Error) -> Error {
     if let Error::Sql(s) = &mut e {
         s.position = None;
     }
@@ -1542,7 +1614,7 @@ fn check_result(f: &Function, columns: &[super::exec::ColumnInfo]) -> Result<()>
 
 // ---------------------------------------------------------------- CREATE i DROP
 
-fn resolve_type_name_in(w: &mut WriteView, env: Env, ty: &TypeName) -> Result<DataType> {
+pub fn resolve_type_name_in(w: &mut WriteView, env: Env, ty: &TypeName) -> Result<DataType> {
     match ty {
         TypeName::Builtin(d) => Ok(*d),
         TypeName::Custom { name, array } => {
@@ -1550,7 +1622,7 @@ fn resolve_type_name_in(w: &mut WriteView, env: Env, ty: &TypeName) -> Result<Da
                 .shared
                 .objects
                 .resolve_type(&mut *w, env.private, env.search_path(), name)?
-                .ok_or_else(|| sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()))?;
+                .ok_or_else(|| crate::error::unknown_type(name))?;
             if *array && let catalog::UserType::Domain(d) = &ut && d.root_type.is_array() {
                 return Err(sql_err_at("0A000", "arrays of domains over array types are not supported", name.pos()));
             }
@@ -1558,6 +1630,22 @@ fn resolve_type_name_in(w: &mut WriteView, env: Env, ty: &TypeName) -> Result<Da
             Ok(if *array { d.array_of() } else { d })
         }
     }
+}
+
+/// Agregatu nie woła się jak funkcji; pilnuje tego już wiązanie.
+fn not_a_call(f: &Function) -> Error {
+    sql_err("XX000", format!("aggregate {} called as a function", f.signature()))
+}
+
+/// `CREATE OR REPLACE` nie zmienia funkcji w procedurę ani agregat.
+pub fn changed_kind(old: &Function, name: &ObjectName) -> Error {
+    let kind = match (old.is_aggregate(), old.is_procedure()) {
+        (true, _) => "an aggregate function",
+        (_, true) => "a procedure",
+        _ => "a function",
+    };
+    let e = sql_err_at("42809", format!("cannot change routine kind of \"{}\"", name.name.text), name.pos());
+    e.with_detail(format!("\"{}\" is {kind}.", name.name.text))
 }
 
 pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
@@ -1607,7 +1695,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
                     resolved_row_of = Some(tname.clone());
                     Some(ReturnType::Record)
                 } else {
-                    return Err(sql_err_at("42704", format!("type \"{}\" does not exist", tname.name.text), tname.pos()));
+                    return Err(crate::error::unknown_type(tname));
                 }
             }
         }
@@ -1648,8 +1736,8 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
             let kind = if new.is_procedure() { "procedure" } else { "function" };
             return Err(sql_err_at("42723", format!("{kind} \"{}\" already exists with same argument types", name.name.text), name.pos()));
         }
-        if old.is_procedure() != new.is_procedure() {
-            return Err(sql_err_at("42809", format!("cannot change routine kind of \"{}\"", name.name.text), name.pos()));
+        if old.is_procedure() != new.is_procedure() || old.is_aggregate() {
+            return Err(changed_kind(old, name));
         }
         let hint = format!("Use DROP {} {} first.", if old.is_procedure() { "PROCEDURE" } else { "FUNCTION" }, old.signature());
         if (old.return_type, old.set, &old.row_of) != (new.return_type, new.set, &new.row_of) {
@@ -1693,6 +1781,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     match &new.code {
         // jak w PostgreSQL: błąd w treści wyjdzie dopiero przy wywołaniu
         _ if !checked => {}
+        Code::Aggregate(_) => {}
         Code::Sql(parsed) => {
             let (_, columns) = plan::select(Context { vars: Some(&new.vars), ..env.context(&session) }, query(parsed), &[]).map_err(without_position)?;
             check_result(&new, &columns)?;
@@ -1846,11 +1935,13 @@ pub fn resolve_target(w: &mut WriteView, env: Env, target: &FunctionRef, kind: R
     let matches_kind = |f: &Function| match kind {
         RoutineKind::Function => !f.is_procedure(),
         RoutineKind::Procedure => f.is_procedure(),
+        RoutineKind::Aggregate => f.is_aggregate(),
         RoutineKind::Any => true,
     };
     let kind_name = match kind {
         RoutineKind::Function => "function",
         RoutineKind::Procedure => "procedure",
+        RoutineKind::Aggregate => "aggregate",
         RoutineKind::Any => "routine",
     };
     let name = &target.name;
@@ -1880,6 +1971,7 @@ pub fn resolve_target(w: &mut WriteView, env: Env, target: &FunctionRef, kind: R
     {
         let msg = match kind {
             RoutineKind::Procedure => format!("{} is not a procedure", wrong.signature()),
+            RoutineKind::Aggregate => format!("function {} is not an aggregate", wrong.signature()),
             _ => format!("{} is a procedure", wrong.signature()),
         };
         return Err(sql_err_at("42809", msg, name.pos()));
@@ -1892,6 +1984,7 @@ pub fn missing(target: &FunctionRef, kind: RoutineKind) -> Error {
     let kind_name = match kind {
         RoutineKind::Function => "function",
         RoutineKind::Procedure => "procedure",
+        RoutineKind::Aggregate => "aggregate",
         RoutineKind::Any => "routine",
     };
     let name = &target.name;
@@ -1909,7 +2002,7 @@ pub fn missing(target: &FunctionRef, kind: RoutineKind) -> Error {
                 .collect();
             format!("{kind_name} {}({}) does not exist", name.name.text, shown.join(", "))
         }
-        None => format!("could not find a {kind_name} named \"{}\"", name.name.text),
+        None => format!("could not find {} {kind_name} named \"{}\"", if kind == RoutineKind::Aggregate { "an" } else { "a" }, name.name.text),
     };
     sql_err_at("42883", msg, name.pos())
 }
@@ -1923,6 +2016,10 @@ pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exis
             Ok(None) => return Err(missing(target, kind)),
             Err(e) => return Err(e),
         };
+        if f.is_aggregate() && kind == RoutineKind::Function {
+            let e = sql_err_at("42809", format!("{} is an aggregate function", f.signature()), target.name.pos());
+            return Err(e.with_hint("Use DROP AGGREGATE to drop aggregate functions."));
+        }
         drop_dependents(w, env, &f, cascade)?;
         catalog::drop_function(w, &f)?;
     }
@@ -2077,7 +2174,7 @@ pub(super) fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Ve
             }
         }
     }
-    for g in catalog::load_all_functions(&mut *w)?.iter().filter(|g| g.qualified_signature() != signature) {
+    for g in catalog::load_all_functions(&mut *w)?.into_iter().filter(|g| g.qualified_signature() != signature) {
         let session = Session::new(&mut *w, &env.shared.objects, true, true).with_stored_path(&g.schema);
         let _literals = super::zone::literals(super::zone::Literals::Utc);
         let plain = Binder::plain(&[], env.now, Some(&session));
@@ -2087,6 +2184,12 @@ pub(super) fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Ve
             {
                 out.push(Dependent::Function { shown: g.display_signature(), signature: g.qualified_signature() });
                 break;
+            }
+        }
+        if g.is_aggregate() {
+            let (shown, own) = (g.display_signature(), g.qualified_signature());
+            if aggregate::parts(&plain, g)?.iter().any(|e| calls_function(e, &signature)) {
+                out.push(Dependent::Function { shown, signature: own });
             }
         }
     }
@@ -2263,6 +2366,9 @@ pub fn check(p: &mut dyn PageRead) -> Result<()> {
         }
         for (_, t) in f.outs.iter() {
             check_ty(*t, &who)?;
+        }
+        if let Some(d) = f.aggregate() {
+            check_ty(d.state, &who)?;
         }
     }
     Ok(())

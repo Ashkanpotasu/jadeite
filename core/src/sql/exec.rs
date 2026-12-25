@@ -1187,6 +1187,7 @@ fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Re
         Statement::Reindex(what) => ddl::reindex(w, env, what)?,
         Statement::Vacuum(what) => ddl::vacuum(w, env, what)?,
         Statement::CreateFunction(c) => routine::create(w, env, c)?,
+        Statement::CreateAggregate(c) => super::aggregate::create(w, env, c)?,
         Statement::DropFunction { list, if_exists, cascade, kind } => routine::drop_functions(w, env, list, *if_exists, *cascade, *kind)?,
         Statement::Do { language, body } => return exec_do(w, env, *language, body),
         Statement::Call { name, args, variadic } => return exec_call(w, env, name, args, *variadic),

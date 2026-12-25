@@ -73,7 +73,7 @@ const OWN_STORAGE: &str = "Jadeite chooses how data is stored itself";
 const OWN_ESTIMATES: &str = "the planner reads estimates straight from the data";
 const ALWAYS_LOGGED: &str = "every table survives a crash";
 
-const BUILT_IN_EXTENSIONS: &[&str] = &["vector", "plpgsql", "btree_gist"];
+const BUILT_IN_EXTENSIONS: &[&str] = &["vector", "plpgsql", "btree_gist", "btree_gin"];
 
 /// Parametry `WITH (...)` tabel i indeksów PostgreSQL (`autovacuum_` = wszystkie z tym przedrostkiem).
 const TABLE_PARAMETERS: &[&str] = &[
@@ -1338,7 +1338,7 @@ impl<'a> Parser<'a> {
             "alter" if self.is_kw_at(1, "domain") => self.alter_domain(),
             "drop" if self.is_kw_at(1, "domain") => self.drop_domain(),
             "alter" if self.is_kw_at(1, "collation") => self.alter_collation(),
-            "alter" if self.is_kw_at(1, "function") || self.is_kw_at(1, "procedure") || self.is_kw_at(1, "routine") => self.alter_routine(),
+            "alter" if self.is_kw_at(1, "aggregate") || self.is_kw_at(1, "function") || self.is_kw_at(1, "procedure") || self.is_kw_at(1, "routine") => self.alter_routine(),
             "create" if self.is_kw_at(1 + self.temp_words(1), "table") => self.create_table(),
             "drop" if self.is_kw_at(1, "table") => self.drop_table(),
             "create" if self.is_kw_at(1, "materialized") && self.is_kw_at(2, "view") => self.create_matview(),
@@ -1359,6 +1359,14 @@ impl<'a> Parser<'a> {
             "runscript" => self.run_script(),
             "create" if self.is_kw_at(1, "function") || (self.is_kw_at(1, "or") && self.is_kw_at(3, "function")) => self.create_function(false),
             "create" if self.is_kw_at(1, "procedure") || (self.is_kw_at(1, "or") && self.is_kw_at(3, "procedure")) => self.create_function(true),
+            "create" if self.is_kw_at(1, "aggregate") || (self.is_kw_at(1, "or") && self.is_kw_at(3, "aggregate")) => self.create_aggregate(),
+            "drop" if self.is_kw_at(1, "aggregate") => {
+                self.i += 2;
+                let if_exists = self.eat_kws(&["if", "exists"]);
+                let list = self.comma_list(Self::aggregate_ref)?;
+                let cascade = self.cascade();
+                Ok(Statement::DropFunction { list, if_exists, cascade, kind: RoutineKind::Aggregate })
+            }
             "do" => self.do_block(),
             "call" => self.call_stmt(),
             "create"
@@ -2052,7 +2060,8 @@ impl<'a> Parser<'a> {
                 self.ignore("COMMENT ON EXTENSION", "extensions are built in and have no stored description");
                 return Ok(Statement::NoEffect { on: None, if_exists: false });
             }
-            "access" | "aggregate" | "cast" | "conversion" | "database" | "event" | "foreign" | "language" | "large" | "operator" | "policy"
+            "aggregate" => CommentOn::Routine(self.aggregate_ref()?, RoutineKind::Aggregate),
+            "access" | "cast" | "conversion" | "database" | "event" | "foreign" | "language" | "large" | "operator" | "policy"
             | "procedural" | "property" | "publication" | "role" | "rule" | "server" | "statistics" | "subscription" | "tablespace" | "text" | "transform" => {
                 return Err(sql_err_at("0A000", format!("COMMENT ON {} is not supported", kind.to_uppercase()), pos));
             }
@@ -2326,16 +2335,22 @@ impl<'a> Parser<'a> {
     fn alter_routine(&mut self) -> Result<Statement> {
         let kind = match self.peek_at(1) {
             Tok::Word(w) if w == "procedure" => SchemaObjKind::Procedure,
+            Tok::Word(w) if w == "aggregate" => SchemaObjKind::Aggregate,
             Tok::Word(w) if w == "routine" => SchemaObjKind::Routine,
             _ => SchemaObjKind::Function,
         };
         self.i += 2;
         let if_exists = self.eat_kws(&["if", "exists"]);
-        let name = self.object_name()?;
-        let args = if self.is_op("(") {
-            Some(self.drop_args()?.into_iter().filter(|a| a.mode.is_input()).map(|a| a.ty).collect())
+        let (name, args) = if kind == SchemaObjKind::Aggregate {
+            let target = self.aggregate_ref()?;
+            (target.name, target.args)
         } else {
-            None
+            let name = self.object_name()?;
+            let args = match self.is_op("(") {
+                true => Some(self.drop_args()?.into_iter().filter(|a| a.mode.is_input()).map(|a| a.ty).collect()),
+                false => None,
+            };
+            (name, args)
         };
         if self.eat_kws(&["set", "schema"]) {
             let schema = self.name()?;
@@ -2344,6 +2359,7 @@ impl<'a> Parser<'a> {
         if self.owner_to()? {
             let kind = match kind {
                 SchemaObjKind::Procedure => RoutineKind::Procedure,
+                SchemaObjKind::Aggregate => RoutineKind::Aggregate,
                 SchemaObjKind::Routine => RoutineKind::Any,
                 _ => RoutineKind::Function,
             };
@@ -3082,6 +3098,139 @@ impl<'a> Parser<'a> {
     }
 
     /// `CREATE [OR REPLACE] FUNCTION|PROCEDURE nazwa(argumenty) [RETURNS typ] ...`; części za typem stoją w dowolnej kolejności.
+    /// `nazwa(typy)` albo `nazwa(*)` po `DROP`, `ALTER` i `COMMENT ON AGGREGATE`.
+    fn aggregate_ref(&mut self) -> Result<FunctionRef> {
+        let name = self.object_name()?;
+        if !self.is_op("(") {
+            return Err(self.unexpected());
+        }
+        let args = self.aggregate_args()?.into_iter().map(|a| a.ty).collect();
+        Ok(FunctionRef { name, args: Some(args) })
+    }
+
+    /// Argumenty agregatu; `(*)` = żadnych.
+    fn aggregate_args(&mut self) -> Result<Vec<FunctionArg>> {
+        if matches!(self.peek_at(1), Tok::Op("*")) && matches!(self.peek_at(2), Tok::Op(")")) {
+            self.i += 3;
+            return Ok(Vec::new());
+        }
+        let mut depth = 0;
+        for i in 0.. {
+            match self.peek_at(i) {
+                Tok::Op("(") => depth += 1,
+                Tok::Op(")") if depth == 1 => break,
+                Tok::Op(")") => depth -= 1,
+                Tok::Word(w) if w == "order" && self.is_kw_at(i + 1, "by") => return Err(self.unsupported("an ordered-set aggregate (ORDER BY in its arguments)")),
+                Tok::Eof => break,
+                _ => {}
+            }
+        }
+        let (pos, args) = (self.pos(), self.function_args()?);
+        if args.is_empty() {
+            return Err(sql_err_at("42601", "an aggregate without arguments is written with (*)", pos));
+        }
+        Ok(args)
+    }
+
+    /// `CREATE [OR REPLACE] AGGREGATE nazwa(argumenty) (SFUNC = f, STYPE = t, ...)`, też w starym zapisie z `BASETYPE`.
+    fn create_aggregate(&mut self) -> Result<Statement> {
+        self.advance();
+        let or_replace = self.eat_kws(&["or", "replace"]);
+        self.expect_kw("aggregate")?;
+        let name = self.object_name()?;
+        let old_style = self.is_op("(") && matches!(self.peek_at(1), Tok::Word(_)) && matches!(self.peek_at(2), Tok::Op("="));
+        let mut args = if old_style { None } else { Some(self.aggregate_args()?) };
+        let (mut sfunc, mut stype, mut finalfunc, mut final_extra, mut init) = (None, None, None, false, None);
+        self.expect_op("(")?;
+        loop {
+            let (pos, key) = (self.pos(), self.name()?);
+            let has_value = self.eat_op("=");
+            match key.text.as_str() {
+                "sfunc" | "sfunc1" => sfunc = Some(self.step_name()?),
+                "stype" | "stype1" => stype = Some(self.type_name()?),
+                "finalfunc" => finalfunc = Some(self.step_name()?),
+                "initcond" | "initcond1" => init = Some(self.aggregate_value()?),
+                "finalfunc_extra" => final_extra = !has_value || !matches!(self.aggregate_value()?.as_str(), "false" | "off" | "0"),
+                "basetype" => {
+                    if args.is_some() {
+                        return Err(sql_err_at("42P13", "basetype is redundant with aggregate input type specification", pos));
+                    }
+                    let any = matches!(self.peek(), Tok::Word(w) | Tok::Quoted(w) | Tok::String(w) if w.eq_ignore_ascii_case("any"));
+                    args = Some(if any {
+                        self.advance();
+                        Vec::new()
+                    } else {
+                        vec![FunctionArg { name: None, ty: self.type_name()?, mode: ArgMode::In, default: None }]
+                    });
+                }
+                "hypothetical" => return Err(self.unsupported("a hypothetical-set aggregate")),
+                // te opcje mówią PostgreSQL-owi, jak liczyć szybciej; wynik jest ten sam
+                "combinefunc" | "serialfunc" | "deserialfunc" | "parallel" | "sspace" | "msfunc" | "minvfunc" | "mstype" | "msspace" | "mfinalfunc" | "mfinalfunc_extra"
+                | "mfinalfunc_modify" | "minitcond" | "finalfunc_modify" | "sortop" => {
+                    if has_value {
+                        self.skip_aggregate_value()?;
+                    }
+                    self.ignore(&format!("{} in CREATE AGGREGATE", key.text.to_uppercase()), "it only changes how PostgreSQL computes the aggregate");
+                }
+                other => {
+                    if has_value {
+                        self.skip_aggregate_value()?;
+                    }
+                    let message = format!("aggregate attribute \"{other}\" not recognized");
+                    self.ignored.push(message);
+                }
+            }
+            if !self.eat_op(",") {
+                break;
+            }
+        }
+        self.expect_op(")")?;
+        let missing = |what: &str| sql_err_at("42P13", format!("aggregate {what} must be specified"), name.pos());
+        let stype = stype.ok_or_else(|| missing("stype"))?;
+        let sfunc = sfunc.ok_or_else(|| missing("sfunc"))?;
+        let args = args.ok_or_else(|| missing("input type"))?;
+        Ok(Statement::CreateAggregate(Box::new(CreateAggregate { name, or_replace, args, sfunc, stype, finalfunc, final_extra, init })))
+    }
+
+    /// Nazwa funkcji w opcji agregatu, także w apostrofach.
+    fn step_name(&mut self) -> Result<ObjectName> {
+        let pos = self.pos();
+        if let Tok::String(s) = self.peek().clone() {
+            self.advance();
+            return Ok(ObjectName::unqualified(Name { text: s, pos }));
+        }
+        self.object_name()
+    }
+
+    /// Wartość opcji jako tekst: napis, liczba albo słowo.
+    fn aggregate_value(&mut self) -> Result<String> {
+        let sign = if self.eat_op("-") { "-" } else { "" };
+        let text = match self.peek().clone() {
+            Tok::String(s) | Tok::Word(s) | Tok::Quoted(s) if sign.is_empty() => s,
+            Tok::Number(n) => format!("{sign}{n}"),
+            _ => return Err(self.unexpected()),
+        };
+        self.advance();
+        Ok(text)
+    }
+
+    /// Pomija wartość opcji bez skutku: wszystko do przecinka albo końca listy.
+    fn skip_aggregate_value(&mut self) -> Result<()> {
+        let mut depth = 0;
+        let start = self.i;
+        loop {
+            match self.peek() {
+                Tok::Op("," | ")") if depth == 0 => break,
+                Tok::Op("(") => depth += 1,
+                Tok::Op(")") => depth -= 1,
+                Tok::Eof => return Err(self.unexpected()),
+                _ => {}
+            }
+            self.advance();
+        }
+        if self.i == start { Err(self.unexpected()) } else { Ok(()) }
+    }
+
     fn create_function(&mut self, is_proc: bool) -> Result<Statement> {
         self.advance();
         let or_replace = self.eat_kws(&["or", "replace"]);
@@ -5980,12 +6129,30 @@ impl<'a> Parser<'a> {
         Ok((e, 1))
     }
 
+    /// Za nazwą typu stoją jego rozmiary i tekst: `timetz(0) '10:00'`, `numeric(5, 2) '1.5'`, `time(0) with time zone '10:00'`.
+    fn is_sized_literal(&self) -> bool {
+        if !self.is_op("(") {
+            return false;
+        }
+        let mut n = 1;
+        while matches!(self.peek_at(n), Tok::Number(_)) || matches!(self.peek_at(n), Tok::Op(o) if *o == ",") {
+            n += 1;
+        }
+        if n == 1 || !matches!(self.peek_at(n), Tok::Op(o) if *o == ")") {
+            return false;
+        }
+        if self.is_kw_at(n + 3, "zone") {
+            n += 3;
+        }
+        matches!(self.peek_at(n + 1), Tok::String(_))
+    }
+
     fn column(&mut self) -> Result<Tall> {
         let start = self.i;
         let first = self.name()?;
         // DATE '2024-01-31', TIMESTAMP WITH TIME ZONE '...'
         let zone = (self.is_kw("with") || self.is_kw("without")) && self.is_kw_at(2, "zone") && matches!(self.peek_at(3), Tok::String(_));
-        if zone || matches!(self.peek(), Tok::String(_)) {
+        if zone || matches!(self.peek(), Tok::String(_)) || self.is_sized_literal() {
             self.i = start;
             let to = self.type_name()?;
             let Tok::String(s) = self.peek().clone() else { return Err(self.unexpected()) };
