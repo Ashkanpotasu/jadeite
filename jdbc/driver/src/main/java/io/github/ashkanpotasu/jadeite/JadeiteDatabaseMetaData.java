@@ -38,7 +38,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
                 + " FROM information_schema.user_defined_types WHERE user_defined_type_category = 'STRUCTURED')";
         return "CASE WHEN " + dataType + " = 'ARRAY' THEN 2003 WHEN " + dataType + " = 'USER-DEFINED' AND " + struct + " THEN 2002"
                 + " WHEN " + udt + " = 'bool' THEN 16 WHEN " + udt + " = 'int2' THEN 5 WHEN " + udt + " = 'int4' THEN 4"
-                + " WHEN " + udt + " = 'int8' THEN -5 WHEN " + udt + " = 'float8' THEN 8 WHEN " + udt + " = 'float4' THEN 7"
+                + " WHEN " + udt + " IN ('int8', 'oid') THEN -5 WHEN " + udt + " = 'float8' THEN 8 WHEN " + udt + " = 'float4' THEN 7"
                 + " WHEN " + udt + " IN ('text', 'varchar') THEN 12 WHEN " + udt + " = 'bpchar' THEN 1"
                 + " WHEN " + udt + " = 'bytea' THEN -2 WHEN " + udt + " = 'bit' THEN -7"
                 + " WHEN " + udt + " = 'numeric' THEN 2 WHEN " + udt + " = 'date' THEN 91 WHEN " + udt + " = 'time' THEN 92 WHEN " + udt + " = 'timetz' THEN 2013"
@@ -48,7 +48,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
     private static String columnSize(String udt, String charLen, String numPrec) {
         return "CASE WHEN " + udt + " IN ('varchar', 'bpchar', 'bit', 'varbit') THEN COALESCE(" + charLen + ", 2147483647)"
                 + "  WHEN " + udt + " = 'numeric' THEN COALESCE(" + numPrec + ", 0) WHEN " + udt + " = 'int2' THEN 5"
-                + "  WHEN " + udt + " = 'int4' THEN 10 WHEN " + udt + " = 'int8' THEN 19 WHEN " + udt + " = 'float8' THEN 17"
+                + "  WHEN " + udt + " IN ('int4', 'oid') THEN 10 WHEN " + udt + " = 'int8' THEN 19 WHEN " + udt + " = 'float8' THEN 17"
                 + "  WHEN " + udt + " = 'float4' THEN 8 WHEN " + udt + " = 'bool' THEN 1 WHEN " + udt + " = 'date' THEN 13"
                 + "  WHEN " + udt + " = 'time' THEN 15 WHEN " + udt + " = 'timetz' THEN 21 WHEN " + udt + " = 'timestamp' THEN 29 WHEN " + udt + " = 'timestamptz' THEN 35"
                 + "  WHEN " + udt + " = 'uuid' THEN 36 WHEN " + udt + " = 'interval' THEN 49 ELSE 2147483647 END";
@@ -61,7 +61,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
     }
 
     private static String radix(String udt) {
-        return "CASE WHEN " + udt + " IN ('int2', 'int4', 'int8', 'float4', 'float8', 'numeric') THEN 10 END";
+        return "CASE WHEN " + udt + " IN ('int2', 'int4', 'int8', 'oid', 'float4', 'float8', 'numeric') THEN 10 END";
     }
 
     /**

@@ -652,8 +652,8 @@ impl Lookup for CatalogCollations<'_> {
     fn table(&self, name: &ObjectName) -> Result<Arc<Table>> {
         Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.name.text), name.pos()))
     }
-    fn system(&self, name: &Name) -> Result<(Table, Vec<Vec<Value>>)> {
-        Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.text), name.pos))
+    fn system(&self, name: &ObjectName) -> Result<(Table, Vec<Vec<Value>>)> {
+        Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.name.text), name.pos()))
     }
     fn functions(&self, schema: Option<&str>, name: &str) -> Result<Arc<[Arc<Function>]>> {
         let mut p = self.pager.borrow_mut();
@@ -1524,6 +1524,9 @@ fn put_type(out: &mut Vec<u8>, ty: DataType) {
         DataType::TimeTz(p) => (34, p.into()),
         DataType::Inet => (35, 0),
         DataType::Cidr => (36, 0),
+        // format 29
+        DataType::Oid => (37, 0),
+        DataType::Reg(k) => (38, k.code()),
         DataType::Json => (15, 0),
         DataType::Jsonb => (16, 0),
         DataType::Jsonpath => (28, 0),
@@ -2116,6 +2119,8 @@ fn read_type(r: &mut Reader) -> Option<DataType> {
         34 => DataType::TimeTz(len as u8),
         35 => DataType::Inet,
         36 => DataType::Cidr,
+        37 => DataType::Oid,
+        38 => DataType::Reg(super::oid::RegKind::from_code(len)?),
         15 => DataType::Json,
         16 => DataType::Jsonb,
         20 => DataType::TsVector,
@@ -2747,6 +2752,9 @@ pub fn create<P: PageWrite>(
     columns: Vec<Column>,
     (primary_key, pk_name): (Vec<usize>, String),
 ) -> Result<Table> {
+    for c in &columns {
+        super::ddl::check_column_name(&c.name, 0)?;
+    }
     let id = new_id(pager, objects)?;
     let root = BTree::create(pager)?;
     if !primary_key.is_empty() {
@@ -2912,6 +2920,12 @@ impl Sequence {
         }
         *lock(&self.state) = SequenceState { last, called };
         Ok(last)
+    }
+
+    /// Ostatni wydany numer; `None` = jeszcze żadnego.
+    pub fn last_value(&self) -> Option<i64> {
+        let s = lock(&self.state);
+        s.called.then_some(s.last)
     }
 }
 
@@ -4288,7 +4302,14 @@ pub struct Objects {
     no_types_version: AtomicU64,
     /// To samo dla wpisów o właścicielach i uprawnieniach.
     no_access_version: AtomicU64,
+    /// Ostatnie spisy dla `pg_catalog` ([`Objects::dump`]).
+    dumps: Mutex<Vec<KeptDump>>,
 }
+
+/// Wersja schematu, `search_path` i policzona z niego ścieżka, dla których spis jest ważny.
+type KeptDump = (u64, Vec<String>, Vec<String>, Arc<super::pg::Dump>);
+/// Ile spisów trzymamy naraz (sesje z różnymi ścieżkami).
+const KEPT_DUMPS: usize = 3;
 
 impl Default for Objects {
     fn default() -> Self {
@@ -4300,6 +4321,7 @@ impl Default for Objects {
             no_writing_version: AtomicU64::new(u64::MAX),
             no_types_version: AtomicU64::new(u64::MAX),
             no_access_version: AtomicU64::new(u64::MAX),
+            dumps: Mutex::default(),
         }
     }
 }
@@ -4862,6 +4884,34 @@ impl Objects {
             self.remember(version, |k| drop(k.sequences.insert((schema.to_string(), name.to_string()), s.clone())));
         }
         Ok(Some(s))
+    }
+
+    /// Spis wszystkich obiektów dla `pg_catalog`; budowa czyta cały katalog, więc wynik czeka na następne pytanie.
+    pub fn dump(&self, p: &mut dyn PageRead, private: bool, search_path: &[String]) -> Result<Arc<super::pg::Dump>> {
+        let (version, private) = (p.header().schema_version, private || p.has_private_schema());
+        let path = self.current_schemas(&mut *p, private, search_path, true)?;
+        if !private && let Some(d) = lock(&self.dumps).iter().find(|d| d.0 == version && d.1 == search_path && d.2 == path) {
+            return Ok(d.3.clone());
+        }
+        let known = (self.roles(&mut *p, private)?, self.access(&mut *p, private)?);
+        let mut d = super::pg::Dump::load(p, path.clone(), search_path, known)?;
+        self.share(&mut d.sequences);
+        let d = Arc::new(d);
+        if !private {
+            let mut kept = lock(&self.dumps);
+            kept.retain(|k| k.0 == version && !(k.1 == search_path && k.2 == path));
+            kept.truncate(KEPT_DUMPS - 1);
+            kept.insert(0, (version, search_path.to_vec(), path, d.clone()));
+        }
+        Ok(d)
+    }
+
+    /// Podłącza wczytane sekwencje do stanu, którego używają wszyscy ([`Objects::sequence_in`]).
+    pub fn share(&self, list: &mut [Sequence]) {
+        let mut shared = lock(&self.sequences);
+        for s in list {
+            s.state = shared.entry(s.id).or_insert_with(|| s.state.clone()).clone();
+        }
     }
 
     /// Szuka sekwencji według opcjonalnego schematu i `search_path`.

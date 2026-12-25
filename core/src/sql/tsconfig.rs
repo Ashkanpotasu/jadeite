@@ -58,6 +58,11 @@ const STOP: [&str; 16] = [
 
 /// Konfiguracje językowe PostgreSQL 19 (stemmery z najnowszego Snowball) i numer listy stop-słów. PostgreSQL nie ma listy dla `polish` –
 /// nasza jest własna (świadoma różnica, decyzja właściciela).
+/// Nazwy wszystkich konfiguracji.
+pub fn names() -> impl Iterator<Item = &'static str> {
+    std::iter::once("simple").chain(LANGS.iter().map(|l| l.0))
+}
+
 const LANGS: [(&str, Algorithm, Option<usize>); 31] = [
     ("arabic", Algorithm::Arabic, None),
     ("armenian", Algorithm::Armenian, None),

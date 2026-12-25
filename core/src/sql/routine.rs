@@ -616,11 +616,12 @@ pub fn is_builtin(name: &str) -> bool {
         || super::arrayfn::is_function(name)
         || super::tsfn::handles(name, &[])
         || super::vecfn::handles(name, &[])
+        || super::pg::handles(name)
         || DIRECT.contains(&name)
 }
 
 /// Rzutowanie, które PostgreSQL robi sam przy wywołaniu funkcji (`castcontext = 'i'`): węższe niż przy przypisaniu.
-fn implicit(from: DataType, to: DataType) -> bool {
+pub fn implicit(from: DataType, to: DataType) -> bool {
     let (from, to) = (from.storage_type(), to.storage_type());
     let rank = |t: DataType| match t {
         DataType::SmallInt => Some(0),
@@ -648,6 +649,7 @@ fn implicit(from: DataType, to: DataType) -> bool {
         || up(&rank)
         || up(&moment)
         || up(&vector)
+        || ((from.is_int() || from.is_oid()) && to.is_oid())
         || (from.is_string() && to.is_string())
         || (from.is_bits() && to.is_bits())
         || matches!((from, to), (DataType::Time(_), DataType::Interval(..) | DataType::TimeTz(_)) | (DataType::Cidr, DataType::Inet) | (DataType::Record, DataType::Composite(_)))
@@ -656,7 +658,7 @@ fn implicit(from: DataType, to: DataType) -> bool {
 
 /// Typ, który w swojej rodzinie wygrywa przy remisie (`typispreferred` w PostgreSQL).
 fn is_preferred(t: DataType) -> bool {
-    matches!(t, DataType::Text | DataType::Double | DataType::Boolean | DataType::Timestamptz(_) | DataType::Interval(..) | DataType::VarBit(_) | DataType::Inet)
+    matches!(t, DataType::Text | DataType::Double | DataType::Boolean | DataType::Timestamptz(_) | DataType::Interval(..) | DataType::VarBit(_) | DataType::Inet | DataType::Oid)
 }
 
 /// Wybrany wariant i miejsca argumentów wywołania.

@@ -19,6 +19,7 @@ use super::range::{self, Multirange, Range, RangeKind};
 use super::tsearch::{TsQuery, TsVector};
 use super::vector::{self as vecs, HalfVec, SparseVec, Vector};
 use super::numeric::Numeric;
+use super::oid::{Reg, RegKind};
 use super::record::Record;
 use crate::error::{Error, Result, sql_err};
 
@@ -95,6 +96,10 @@ pub enum DataType {
     Inet,
     /// Sieć IPv4/IPv6 (adres bez bitów za maską).
     Cidr,
+    /// `oid`: numer obiektu w `pg_catalog`.
+    Oid,
+    /// `regclass`, `regtype`...: numer obiektu pokazywany jako jego nazwa. Tylko w wyrażeniach i widokach.
+    Reg(RegKind),
     /// Tablica (`integer[]`, `varchar(10)[]`): typ elementów z parametrami. Liczba wymiarów nie należy do typu
     /// (jak w PostgreSQL `int[]` = `int[][]`). Tworzy go [`DataType::array_of`].
     Array(ArrayType),
@@ -141,6 +146,8 @@ enum ScalarType {
     TimeTz(u8),
     Inet,
     Cidr,
+    Oid,
+    Reg(RegKind),
 }
 
 /// Typ tablicy: typ elementów z parametrami (np. `varchar(10)`).
@@ -170,6 +177,8 @@ impl ArrayType {
             ScalarType::TimeTz(p) => DataType::TimeTz(p),
             ScalarType::Inet => DataType::Inet,
             ScalarType::Cidr => DataType::Cidr,
+            ScalarType::Oid => DataType::Oid,
+            ScalarType::Reg(k) => DataType::Reg(k),
             ScalarType::Json => DataType::Json,
             ScalarType::Jsonb => DataType::Jsonb,
             ScalarType::Jsonpath => DataType::Jsonpath,
@@ -212,6 +221,8 @@ impl ArrayType {
             ScalarType::TimeTz(_) => "time with time zone[]",
             ScalarType::Inet => "inet[]",
             ScalarType::Cidr => "cidr[]",
+            ScalarType::Oid => "oid[]",
+            ScalarType::Reg(k) => k.array_name(),
             ScalarType::Json => "json[]",
             ScalarType::Jsonb => "jsonb[]",
             ScalarType::Jsonpath => "jsonpath[]",
@@ -254,6 +265,8 @@ impl ArrayType {
             ScalarType::TimeTz(_) => "_timetz",
             ScalarType::Inet => "_inet",
             ScalarType::Cidr => "_cidr",
+            ScalarType::Oid => "_oid",
+            ScalarType::Reg(k) => k.array_udt(),
             ScalarType::Json => "_json",
             ScalarType::Jsonb => "_jsonb",
             ScalarType::Jsonpath => "_jsonpath",
@@ -328,6 +341,8 @@ impl DataType {
             DataType::TimeTz(p) => ScalarType::TimeTz(p),
             DataType::Inet => ScalarType::Inet,
             DataType::Cidr => ScalarType::Cidr,
+            DataType::Oid => ScalarType::Oid,
+            DataType::Reg(k) => ScalarType::Reg(k),
             DataType::Json => ScalarType::Json,
             DataType::Jsonb => ScalarType::Jsonb,
             DataType::Jsonpath => ScalarType::Jsonpath,
@@ -465,6 +480,8 @@ impl DataType {
             DataType::TimeTz(_) => "time with time zone",
             DataType::Inet => "inet",
             DataType::Cidr => "cidr",
+            DataType::Oid => "oid",
+            DataType::Reg(k) => k.name(),
             DataType::Timestamp(_) => "timestamp without time zone",
             DataType::Timestamptz(_) => "timestamp with time zone",
             DataType::Uuid => "uuid",
@@ -517,6 +534,8 @@ impl DataType {
             DataType::TimeTz(_) => "timetz",
             DataType::Inet => "inet",
             DataType::Cidr => "cidr",
+            DataType::Oid => "oid",
+            DataType::Reg(k) => k.name(),
             DataType::Timestamp(_) => "timestamp",
             DataType::Timestamptz(_) => "timestamptz",
             DataType::Uuid => "uuid",
@@ -569,6 +588,11 @@ impl DataType {
     /// `inet` albo `cidr`.
     pub(crate) fn is_net(self) -> bool {
         matches!(self.unwrap_domain(), DataType::Inet | DataType::Cidr)
+    }
+
+    /// `oid` albo `reg*`.
+    pub(crate) fn is_oid(self) -> bool {
+        matches!(self.unwrap_domain(), DataType::Oid | DataType::Reg(_))
     }
 
     /// Ten sam typ bez parametrów: `VARCHAR(5)` → `VARCHAR`, `NUMERIC(4,2)` → `NUMERIC`.
@@ -659,6 +683,7 @@ impl DataType {
             || (a.is_row() && b.is_row())
             || (a.is_clock() && b.is_clock())
             || (a.is_net() && b.is_net())
+            || ((a.is_oid() || b.is_oid()) && (a.is_oid() || a.is_int()) && (b.is_oid() || b.is_int()))
             || a.general() == b.general()
     }
 }
@@ -723,6 +748,10 @@ pub enum Value {
     Inet(Inet),
     /// Tablica (`integer[]` itd.). W `Box`, żeby nie powiększać `Value`.
     Array(Box<Array>),
+    /// Numer obiektu w `pg_catalog`.
+    Oid(u32),
+    /// `regclass`, `regtype`...: numer i nazwa obiektu.
+    Reg(Box<Reg>),
 }
 
 // `Value` jest w każdym wierszu i wyniku: nowe warianty nie mogą go powiększać (rzadkie i duże – w `Box`).
@@ -806,6 +835,8 @@ impl fmt::Display for Value {
             Value::Multirange(m) => write!(f, "{m}"),
             Value::TimeTz(t) => write!(f, "{t}"),
             Value::Inet(a) => write!(f, "{a}"),
+            Value::Oid(n) => write!(f, "{n}"),
+            Value::Reg(r) => write!(f, "{r}"),
         }
     }
 }
@@ -821,6 +852,8 @@ impl Value {
             Value::SmallInt(n) => Some(n.into()),
             Value::Integer(n) => Some(n.into()),
             Value::BigInt(n) => Some(n),
+            Value::Oid(n) => Some(n.into()),
+            Value::Reg(ref r) => Some(r.oid.into()),
             _ => None,
         }
     }
@@ -948,6 +981,8 @@ impl Value {
             Value::Uuid(_) => DataType::Uuid,
             Value::TimeTz(_) => DataType::TimeTz(6),
             Value::Inet(a) => if a.is_cidr() { DataType::Cidr } else { DataType::Inet },
+            Value::Oid(_) => DataType::Oid,
+            Value::Reg(r) => DataType::Reg(r.kind),
             Value::Json(_) => DataType::Json,
             Value::Jsonb(_) => DataType::Jsonb,
             Value::Jsonpath(_) => DataType::Jsonpath,
@@ -1139,6 +1174,15 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
             fit(Value::Numeric(n), t)
         }
         DataType::TimeTz(_) => fit(Value::TimeTz(datetime::parse_timetz(s)?), t),
+        // jak w PostgreSQL liczba ujemna zawija się (`-1` = 4294967295)
+        DataType::Oid => {
+            let bad = || sql_err("22P02", format!("invalid input syntax for type oid: \"{s}\""));
+            let n = trim(s).parse::<i128>().map_err(|_| bad())?;
+            let range = || sql_err("22003", format!("value \"{s}\" is out of range for type oid"));
+            let n = i64::try_from(n).map_err(|_| range())?;
+            u32::try_from(n).or_else(|_| i32::try_from(n).map(|n| n as u32)).map(Value::Oid).map_err(|_| range())
+        }
+        DataType::Reg(k) => super::pg::parse_reg(k, s),
         DataType::Inet | DataType::Cidr => Inet::parse(s, t == DataType::Cidr).map(Value::Inet),
         DataType::Uuid => parse_uuid(s).map(Value::Uuid).ok_or_else(|| invalid_input(t, s)),
         DataType::Json => Json::parse(s).map(Value::Json),
@@ -1413,6 +1457,8 @@ pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
         || rows
         || clocks
         || (from.is_net() && to.is_net())
+        || (from.is_oid() && (to.is_oid() || matches!(to, DataType::Integer | DataType::BigInt)))
+        || (from.is_int() && to.is_oid())
         || vec_array
         || moments
         || to.is_string()
@@ -1476,6 +1522,17 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
                 _ => Err(sql_err("22023", format!("cannot cast jsonb {} to type {}", root.type_name(), t.base_name()))),
             }
         }
+        (v, DataType::Oid) if v.as_i64().is_some() => {
+            let n = v.as_i64().unwrap_or_default();
+            // `int4` zawija się, `int8` musi się zmieścić
+            let small = matches!(v, Value::SmallInt(_) | Value::Integer(_));
+            u32::try_from(n).ok().or(small.then_some(n as u32)).map(Value::Oid).ok_or_else(|| sql_err("22003", "OID out of range"))
+        }
+        (v, DataType::Reg(k)) if v.as_i64().is_some() => super::pg::shown_reg(k, v.as_i64().unwrap_or_default()),
+        (Value::Oid(n), DataType::Integer) => Ok(Value::Integer(n as i32)),
+        (Value::Reg(r), DataType::Integer) => Ok(Value::Integer(r.oid as i32)),
+        (Value::Oid(n), DataType::BigInt) => Ok(Value::BigInt(n.into())),
+        (Value::Reg(r), DataType::BigInt) => Ok(Value::BigInt(r.oid.into())),
         (Value::Inet(a), DataType::Cidr) => Ok(Value::Inet(a.network())),
         (Value::Inet(a), DataType::Inet) => Ok(Value::Inet(a.as_inet())),
         (v @ (Value::Time(_) | Value::TimeTz(_)), DataType::TimeTz(_)) => fit(Value::TimeTz(as_timetz(&v)), to),

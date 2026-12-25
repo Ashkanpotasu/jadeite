@@ -613,11 +613,11 @@ impl<'a> Context<'a> {
         let checks = privileges::reader().is_some();
         let mut object = None;
         let mut hidden = None;
-        let (schema, table, kind) = if t.system() {
-            let (table, rows) = self.session.system(&t.name.name)?;
-            (t.alias.is_none().then(|| "information_schema".to_string()), Arc::new(table), NodeKind::Rows(Arc::new(rows)))
-        } else if let Some((table, kind)) = if t.qualified() { None } else { self.cte(&t.name.name)? } {
+        let (schema, table, kind) = if let Some((table, kind)) = if t.qualified() { None } else { self.cte(&t.name.name)? } {
             (None, table, kind)
+        } else if t.system() {
+            let (table, rows) = self.session.system(&t.name)?;
+            (t.alias.is_none().then(|| table.schema.clone()), Arc::new(table), NodeKind::Rows(Arc::new(rows)))
         } else {
             let found = match self.session.table(&t.name) {
                 Ok(table) if t.only && table.is_partitioned() => Ok(Arc::new(table.alone())),

@@ -100,7 +100,7 @@ The [full list](https://ashkanpotasu.github.io/jadeite/features/) has the detail
 ## Main limitations
 
 - One transaction writes at a time; any number can read.
-- Not supported: `pg_catalog`.
+- `pg_catalog` is read-only, and extensions cannot be installed.
 - The server speaks its own protocol, so psql and pgAdmin do not connect. DBeaver and DataGrip work with the driver JAR.
 - A key is at most 512 bytes. A value is at most 1 GiB and is held in memory whole.
 - A database is encrypted when it is created; an existing one can be encrypted only through a backup.

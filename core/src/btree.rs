@@ -826,6 +826,36 @@ impl<P: PageRead> BTree<P> {
         Err(Error::Corruption("tree too deep (cycle?)".into()))
     }
 
+    /// Liczba stron drzewa bez łańcuchów przepełnienia. Liści nie czyta: liczą je strony nad nimi.
+    pub fn pages(&mut self) -> Result<u64> {
+        let root = self.root();
+        if root == 0 {
+            return Ok(0);
+        }
+        let (mut level, mut total) = (vec![root], 1u64);
+        for _ in 0..=MAX_DEPTH {
+            let mut next = Vec::new();
+            for &id in &level {
+                crate::interrupt::check()?;
+                let buf = self.pager.read(id)?;
+                if buf[OFF_TYPE] != PageType::Internal as u8 {
+                    return Ok(total); // wszystkie liście są na tym samym poziomie
+                }
+                let l = Layout::read(buf, id, INT_HDR)?;
+                next.push(get_u64(buf, OFF_CHILD0));
+                for i in 0..l.n {
+                    next.push(int_cell_at(buf, id, &l, i)?.2);
+                }
+            }
+            total += next.len() as u64;
+            if total > self.pager.header().page_count {
+                return Err(Error::Corruption("tree has more pages than the file".into()));
+            }
+            level = next;
+        }
+        Err(Error::Corruption("tree too deep (cycle?)".into()))
+    }
+
     /// Poddrzewo `id`: (ile wpisów od `key` w prawo, ile wszystkich). `None` = za końcem.
     fn estimate_part(&mut self, id: PageId, key: Option<&[u8]>, depth: usize) -> Result<(f64, f64)> {
         if depth > MAX_DEPTH {

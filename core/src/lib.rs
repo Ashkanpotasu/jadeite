@@ -86,7 +86,7 @@ pub use interrupt::{Interrupt, check_interrupt};
 pub use sql::{Description, Notice, Mailbox, Open, Prepared, RowsEnums, RowsZone, Settled, SessionHandle, SettingsMark, catalog_scope, collect_notices, parse_jsonpath, value_offset};
 pub use sql::{
     Array, ArrayType, BitString, ColumnInfo, DataType, Dimension, HalfVec, Inet, IndexInfo, IndexMethod, IndexPart, Interval, IntervalFields, Json, Jsonb, KeyOpt, Multirange, Numeric, Range, RangeKind, Record,
-    Row, RowLock, Rows, SavepointCommand, SparseVec, StatementInfo, TimeTz, TsQuery, TsVector, Value, Vector,
+    Reg, RegKind, Row, RowLock, Rows, SavepointCommand, SparseVec, StatementInfo, TimeTz, TsQuery, TsVector, Value, Vector,
 };
 
 use btree::{BTree, Root, Source};

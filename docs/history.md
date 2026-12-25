@@ -1810,3 +1810,13 @@ Pierwszy z pięciu kroków uprawnień. Decyzje właściciela: role leżą w plik
 - Znalezione testami losowymi: klucz partycji z typem złożonym zapisywał uszkodzony wpis katalogu (teraz 0A000), `DROP OWNED` potykał się o polityki czytające inną usuwaną tabelę, `EXPLAIN` pokazywał `rows=-0`.
 - Narzędzia: Flyway `clean` usuwa wszystkie tabele jedną instrukcją, Liquibase `dropAll` najpierw tabele partycjonowane razem z partycjami (inaczej próbował usunąć partycję, której już nie było).
 - Testy: `tests/partitions.rs` (tabela partycjonowana wobec zwykłej z tymi samymi danymi), losowe partycje w `write_paths.rs`, `differential.rs` i `schema_changes.rs`, psucie stron, plik `format29_partitions.jdt`, sonda `partitions.sql`, wczytanie zrzutu z partycjami, Java `PartitionTest`.
+
+## 25c: `pg_catalog` (25 grudnia 2026)
+
+- **Skąd dane**: ok. 150 katalogów i widoków PostgreSQL 19 liczonych z naszego katalogu przy zapytaniu. Spis obiektów powstaje raz na wersję schematu, więc kolejne zapytania narzędzia (zwykle kilkanaście pod rząd) są szybkie. Wbudowane typy i funkcje mają prawdziwe numery z PostgreSQL, bo pytają o nie sterowniki.
+- **Numery obiektów**: skrót nazwy zamiast licznika w pliku. Dzięki temu stare pliki nie wymagają konwersji, a cena to nowy numer po zmianie nazwy. Obiekty `information_schema` mają numery poniżej 16384, bo narzędzia odróżniają tak obiekty użytkownika.
+- **Typy**: `oid` jest zwykłym typem (także w kolumnie i tablicy), `regclass` i podobne istnieją tylko w zapytaniach i kolumnach widoków.
+- **Zapisane wyrażenia nie czytają katalogu**: inaczej `CHECK` albo indeks zmieniałby wynik po cudzym `RENAME`. Widoki mogą, bez stałych nazywających obiekty użytkownika.
+- Przy okazji: `UNIQUE (...) INCLUDE (...)`, `tableoid`, prawdziwe `TG_RELID`, zakaz nazw kolumn systemowych, `regtype` z `pg_typeof`.
+- Sprawdzenie: 133 zapytania porównane z PostgreSQL 19 i zapytania wysyłane przez psql, pgjdbc i DBeavera. Losowe zmiany schematu sprawdzają, czy katalogi zgadzają się ze sobą; znalazły brakujące klasy GIN dla `cidr` i `varchar`, numery typów wektorowych po usunięciu schematu `public` i pomylone numery, gdy typ i indeks mają tę samą nazwę.
+- Testy: `tests/pg_catalog.rs`, `check_catalog` w `schema_changes.rs`, `oid` w testach skrajnych argumentów i psucia stron, plik `format29_oids.jdt`, Java `CatalogTest`, sonda `pg_catalog.sql`.

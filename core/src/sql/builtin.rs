@@ -11,12 +11,12 @@ use super::array::Array;
 use super::ast::BinOp;
 use super::collation::{Collation, Derivation};
 use super::datetime::{self, DAY};
-use super::enum_type;
 use super::expr::{Bound, Ty, Typed, coerce, output, typed};
 use super::func::{Call, Scalar, random, seed};
 use super::interval::{self, IntervalFields};
 use super::net::{self, NetFn};
 use super::numeric::Numeric;
+use super::oid::{Reg, RegKind};
 use super::routine;
 use super::settings;
 use super::types::{DataType, Value};
@@ -260,26 +260,20 @@ fn call(f: F, args: Vec<Bound>, t: DataType, d: Derivation) -> Typed {
     (Bound::Call(Box::new(Call { f: Scalar::Table(f), args, collation: Collation::default(), stable: false })), Ty::Is(t), d)
 }
 
-/// `pg_typeof`: nazwa typu jak w PostgreSQL, tyle że jako zwykły tekst (typu `regtype` nie mamy).
-/// Typ użytkownika ma schemat w nazwie tylko, gdy `search_path` (`visible`) go nie znajduje, jak w PostgreSQL.
-pub fn type_of(ty: Ty, visible: impl Fn(&str) -> Option<u32>) -> Typed {
-    let name = match ty {
-        Ty::Is(t) => {
-            let t = t.general();
-            match t.element().unwrap_or(t) {
-                DataType::Enum(id) | DataType::Domain(id) | DataType::Composite(id) => {
-                    let plain = enum_type::type_name_in(enum_type::current().as_deref(), t);
-                    match visible(plain.trim_end_matches("[]")) == Some(id) {
-                        true => plain,
-                        false => enum_type::display_type_name(t),
-                    }
-                }
-                _ => enum_type::display_type_name(t),
-            }
-        }
-        Ty::Unknown => "unknown".into(),
+/// `pg_typeof`: typ jako `regtype`. Spis obiektów jest potrzebny tylko typom użytkownika.
+pub fn type_of(ty: Ty, session: Option<&dyn super::expr::Lookup>) -> Result<Typed> {
+    let own = |t: DataType| matches!(t.element().unwrap_or(t), DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_));
+    let reg = match (ty, session) {
+        // zapisane wyrażenie nie widzi spisu, ale nazwę typu i tak zna
+        (Ty::Is(t), Some(s)) if own(t) => match s.dump() {
+            Ok(d) => d.reg(RegKind::Type, d.type_oid(t)),
+            Err(e) if e.sqlstate() == "0A000" => super::pg::own_reg(t),
+            Err(e) => return Err(e),
+        },
+        (Ty::Is(t), _) => super::pg::builtin_reg(t),
+        (Ty::Unknown, _) => Value::Reg(Box::new(Reg { kind: RegKind::Type, oid: 705, text: "unknown".into() })),
     };
-    typed(Bound::Const(Value::Text(name)), Ty::Is(TXT))
+    Ok(typed(Bound::Const(reg), Ty::Is(DataType::Reg(RegKind::Type))))
 }
 
 /// Wywołanie `typ(wartość)`, np. `date(x)`: w PostgreSQL to rzutowanie. Tylko nazwy, które nie są słowami kluczowymi.
@@ -1078,6 +1072,7 @@ mod tests {
                 DataType::TimeTz(_) => vec![Value::TimeTz(datetime::TimeTz { time: DAY, offset: -64_800 }), Value::TimeTz(datetime::TimeTz { time: 0, offset: 64_800 })],
                 DataType::Inet => ["0.0.0.0/0", "255.255.255.255", "::/0", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/127"].map(|s| Value::Inet(super::net::Inet::parse(s, false).unwrap())).to_vec(),
                 DataType::Cidr => vec![Value::Inet(super::net::Inet::parse("10.1/16", true).unwrap())],
+                DataType::Oid => vec![Value::Oid(0), Value::Oid(u32::MAX)],
                 DataType::Uuid => vec![Value::Uuid([0xff; 16]), Value::Uuid([0x97; 16])],
                 t => panic!("no sample for {t:?}"),
             }

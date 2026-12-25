@@ -40,7 +40,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.BOOLEAN -> Types.BOOLEAN;
             case Wire.SMALLINT -> Types.SMALLINT;
             case Wire.INTEGER -> Types.INTEGER;
-            case Wire.BIGINT -> Types.BIGINT;
+            case Wire.BIGINT, Wire.OID -> Types.BIGINT;
             case Wire.DOUBLE -> Types.DOUBLE;
             case Wire.REAL -> Types.REAL;
             case Wire.TEXT, Wire.VARCHAR -> Types.VARCHAR;
@@ -80,7 +80,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
         return switch (column(i).kind()) {
             case Wire.BOOLEAN -> "java.lang.Boolean";
             case Wire.SMALLINT, Wire.INTEGER -> "java.lang.Integer";
-            case Wire.BIGINT -> "java.lang.Long";
+            case Wire.BIGINT, Wire.OID -> "java.lang.Long";
             case Wire.DOUBLE -> "java.lang.Double";
             case Wire.REAL -> "java.lang.Float";
             case Wire.BYTEA -> "[B";
@@ -102,6 +102,7 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
             case Wire.SMALLINT -> 5;
             case Wire.INTEGER -> 10;
             case Wire.BIGINT -> 19;
+            case Wire.OID -> 10;
             case Wire.DOUBLE -> 17;
             case Wire.REAL -> 8;
             case Wire.VARCHAR, Wire.CHAR, Wire.BIT, Wire.VARBIT -> c.length() > 0 ? c.length() : Integer.MAX_VALUE;

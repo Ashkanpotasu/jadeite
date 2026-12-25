@@ -35,8 +35,17 @@ impl ObjectName {
         self.schema.as_ref().map(|s| s.text.as_str())
     }
 
+    /// Tabela z `information_schema` albo `pg_catalog`; ten drugi jest jak w PostgreSQL przeszukiwany przed `search_path`.
     pub fn is_system(&self) -> bool {
-        self.schema_str() == Some("information_schema")
+        match self.schema_str() {
+            Some(s) => s == "information_schema" || s == "pg_catalog",
+            None => super::pg::is_catalog(&self.name.text),
+        }
+    }
+
+    /// Czy to tabela z `pg_catalog`?
+    pub fn is_catalog(&self) -> bool {
+        self.is_system() && self.schema_str() != Some("information_schema")
     }
 }
 
@@ -865,6 +874,8 @@ impl CreateTable {
 pub struct Unique {
     pub name: Option<Name>,
     pub columns: Vec<Name>,
+    /// `INCLUDE (...)`: kolumny trzymane w indeksie, ale spoza klucza.
+    pub include: Vec<Name>,
     /// `NULLS NOT DISTINCT`: NULL jest równy NULL-owi.
     pub nulls_equal: bool,
     pub defer: Deferral,

@@ -44,12 +44,22 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - Primary keys, unique constraints, indexes, foreign keys in both directions, triggers, identity columns, `MERGE`, `ON CONFLICT`, `COPY` and row-level security work on the whole table.
   - Columns, indexes, constraints and triggers added to the partitioned table appear in its partitions. `ONLY` limits a statement to the table itself.
   - `importDump` loads partitioned tables from `pg_dump`. JDBC `getTables` lists them with the type `PARTITIONED TABLE`, like pgjdbc. Flyway `clean` and Liquibase `dropAll` remove them.
+- **`pg_catalog`**, read-only, as in PostgreSQL 19: `pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_type`, `pg_proc` and the rest, about 150 tables and views. Tools and queries written for PostgreSQL can read the schema the same way.
+  - Descriptions of objects: `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_viewdef`, `pg_get_functiondef`, `pg_get_triggerdef`, `pg_get_expr`, `format_type`, `obj_description`, `col_description`, `pg_get_serial_sequence`, `pg_partition_tree` and others.
+  - Sizes: `pg_relation_size`, `pg_total_relation_size`, `pg_database_size`, `pg_size_pretty`. Settings and time zones: `pg_settings`, `pg_timezone_names`.
+  - The type `oid`, also in columns and arrays (a `Long` in Java), and `regclass`, `regtype`, `regproc`, `regprocedure`, `regnamespace`, `regrole` and `regcollation` in queries: `'person'::regclass`.
+  - `tableoid` tells which table, or partition, a row comes from: `SELECT tableoid::regclass, * FROM sales`. `TG_RELID` is that number too.
+  - Object numbers are computed from names, so renaming an object changes its number. The file needs no conversion.
+- `UNIQUE (email) INCLUDE (name)`: extra columns in the index of a unique constraint, for queries that need nothing else from the table.
 - `ALTER FUNCTION | PROCEDURE | ROUTINE` changes `IMMUTABLE | STABLE | VOLATILE`, `STRICT` and `SECURITY` without repeating the body. Indexes that use the function are rebuilt when its results may change.
 - `ALTER VIEW ... SET (...)` and `RESET (...)` for `check_option` and `security_invoker`.
 - `information_schema.enabled_roles`, `applicable_roles` and `administrable_role_authorizations`.
 
 ### Changed
 
+- `pg_typeof` returns `regtype`, as in PostgreSQL, instead of text. It prints the same, but a comparison needs a cast: `pg_typeof(x)::text = 'integer'` or `pg_typeof(x) = 'integer'::regtype`.
+- A new column cannot be named `tableoid`, `ctid`, `xmin`, `xmax`, `cmin` or `cmax` (`42701`), as in PostgreSQL.
+- A name such as `pg_class` without a schema means the system catalog, even when your schema has a table of that name; write `public.pg_class` for yours.
 - `OWNER TO` takes effect. While the database has no roles it stays what it was in 0.12.0, a warning, so migrations and dumps with `OWNER TO postgres` still run. Once there is a role, an unknown name is an error (`42704`).
 - `importDump` and `RUNSCRIPT` execute `GRANT` and `REVOKE` when the role exists in the database; the others are still skipped and listed.
 - JDBC `getUserName()` returns the user of the connection, `jadeite` for the administrator, instead of an empty text. Flyway writes it to `installed_by`.

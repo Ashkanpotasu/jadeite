@@ -836,6 +836,10 @@ fn storable(ty: DataType, pos: usize) -> Result<()> {
     if ty == DataType::RegConfig || ty.element() == Some(DataType::RegConfig) {
         return Err(sql_err_at("0A000", "type regconfig is supported only in expressions, not as a stored value", pos));
     }
+    if let DataType::Reg(k) = ty.element().unwrap_or(ty) {
+        // PostgreSQL trzyma sam numer, a nasz nie przeżywa zmiany nazwy obiektu
+        return Err(sql_err_at("0A000", format!("type {} is supported only in expressions, not as a stored value", k.name()), pos).with_hint("Use a column of type oid or text."));
+    }
     if ty == DataType::Record || ty.element() == Some(DataType::Record) {
         return Err(sql_err_at("42P16", format!("a column cannot have pseudo-type {}", ty.shown()), pos));
     }
@@ -972,6 +976,7 @@ pub(super) fn own_sequence(w: &mut WriteView, env: Env, schema: &str, table: &st
 }
 
 fn new_column(w: &mut WriteView, env: Env, schema: &str, table: &str, col: &ColumnSpec) -> Result<Column> {
+    check_column_name(&col.name.text, col.name.pos)?;
     let name = &col.name.text;
     let (ty, enum_def) = resolve_type_name(w, env, &col.ty)?;
     storable(ty, col.name.pos)?;
@@ -1049,6 +1054,31 @@ fn new_primary_key(w: &mut WriteView, schema: &str, table: &str, columns: &mut [
 /// Indeks klucza głównego DEFERRABLE ([`Index::primary`]).
 fn deferred_key(t: &Table, name: String, columns: Vec<usize>, defer: Deferral) -> Index {
     Index { primary: true, ..constraint_index(t, name, columns, defer) }
+}
+
+/// Kolumny z `INCLUDE (...)`.
+fn included(t: &Table, names: &[Name]) -> Result<Vec<usize>> {
+    let mut out = Vec::new();
+    for n in names {
+        let c = t.column(&n.text).ok_or_else(|| sql_err_at("42703", format!("column \"{}\" does not exist", n.text), n.pos))?;
+        if out.contains(&c) {
+            return Err(sql_err_at("42701", format!("column \"{}\" specified twice in INCLUDE clause", n.text), n.pos));
+        }
+        if t.columns[c].is_virtual {
+            return Err(sql_err_at("0A000", "indexes on virtual generated columns are not supported", n.pos));
+        }
+        out.push(c);
+    }
+    Ok(out)
+}
+
+/// Kolumny ukryte PostgreSQL: tabela nie może mieć własnej o takiej nazwie.
+pub fn check_column_name(name: &str, pos: usize) -> Result<()> {
+    if matches!(name, "tableoid" | "ctid" | "xmin" | "cmin" | "xmax" | "cmax") {
+        let e = sql_err("42701", format!("column name \"{name}\" conflicts with a system column name"));
+        return Err(if pos > 0 { e.or_at(pos) } else { e });
+    }
+    Ok(())
 }
 
 /// Indeks ograniczenia na samych kolumnach, z ich sortowaniami.
@@ -1277,14 +1307,19 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable, 
     // najpierw nazwy podane jawnie, żeby wymyślona nazwa ich nie zajęła
     for u in c.unique.iter().filter(|u| u.name.is_some()).chain(c.unique.iter().filter(|u| u.name.is_none())) {
         let columns = key_columns(&t.columns, &u.columns, "unique constraint")?;
+        let include = included(t, &u.include)?;
         let name = match &u.name {
             Some(n) => {
                 free_name(w, &t.schema, n, false)?;
                 n.text.clone()
             }
-            None => pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, join_names(&t.columns, &columns, "_")), "key")?,
+            None => {
+                let all: Vec<_> = columns.iter().chain(&include).copied().collect();
+                pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, join_names(&t.columns, &all, "_")), "key")?
+            }
         };
-        let ix = constraint_index(t, name, columns, u.defer).with_nulls_equal(u.nulls_equal);
+        let mut ix = constraint_index(t, name, columns, u.defer).with_nulls_equal(u.nulls_equal);
+        ix.include = include;
         build_index(w, env, t, ix)?;
     }
     for x in c.exclude.iter().filter(|x| x.name.is_some()).chain(c.exclude.iter().filter(|x| x.name.is_none())) {
@@ -1908,6 +1943,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
         }
         Alter::RenameColumn(old, new) => {
             let c = column(t, old)?;
+            check_column_name(&new.text, new.pos)?;
             if t.column(&new.text).is_some() {
                 let msg = format!("column \"{}\" of relation \"{}\" already exists", new.text, t.name);
                 return Err(sql_err_at("42701", msg, new.pos));
@@ -2644,6 +2680,7 @@ fn btree_class(ty: DataType, n: &Name) -> Result<()> {
         "int2_ops" => ty == SmallInt,
         "int4_ops" => ty == Integer,
         "int8_ops" => ty == BigInt,
+        "oid_ops" => ty == Oid,
         "numeric_ops" => matches!(ty, Numeric(_)),
         "float4_ops" => ty == Real,
         "float8_ops" => ty == Double,
@@ -2741,6 +2778,7 @@ fn gist_class(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<()> {
         SmallInt => "gist_int2_ops",
         Integer => "gist_int4_ops",
         BigInt => "gist_int8_ops",
+        Oid => "gist_oid_ops",
         Numeric(_) => "gist_numeric_ops",
         Real => "gist_float4_ops",
         Double => "gist_float8_ops",
@@ -2871,15 +2909,7 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
     if let Some(pos) = virtual_column {
         return Err(sql_err_at("0A000", "indexes on virtual generated columns are not supported", pos));
     }
-    let mut include_cols = Vec::new();
-    for n in include {
-        let c = t.column(&n.text).ok_or_else(|| sql_err_at("42703", format!("column \"{}\" does not exist", n.text), n.pos))?;
-        if include_cols.contains(&c) {
-            let msg = format!("column \"{}\" specified twice in INCLUDE clause", n.text);
-            return Err(sql_err_at("42701", msg, n.pos));
-        }
-        include_cols.push(c);
-    }
+    let include_cols = included(t, include)?;
     let mut list = Vec::new();
     let mut opts = Vec::new();
     let mut colls = Vec::new();

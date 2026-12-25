@@ -16,7 +16,7 @@ does not support gives an error, usually `0A000` (feature not supported). See th
 | Window functions | `row_number`, `rank`, `lag`, `lead`, `sum(...) OVER`, `ROWS`/`RANGE`/`GROUPS` frames (0.6.0), `EXCLUDE` and windows based on another window (0.11.0), and more |
 | Constraints | `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`, foreign keys (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`); `UNIQUE NULLS NOT DISTINCT` (0.11.0); `EXCLUDE`, e.g. no overlapping bookings (0.12.0); foreign keys, `UNIQUE` (0.8.0) and `PRIMARY KEY` (0.10.0) can be `DEFERRABLE`, with `SET CONSTRAINTS`; `NOT VALID` and `VALIDATE CONSTRAINT` (0.11.0) |
 | Generated values | `GENERATED ... AS IDENTITY`, sequences (`nextval`, `setval`; `currval`, `lastval` and `ALTER COLUMN ... ADD GENERATED` since 0.10.0; `OWNED BY` since 0.11.0), generated columns `GENERATED ALWAYS AS (price * quantity) STORED` with `SET EXPRESSION` / `DROP EXPRESSION` (0.10.0), and `VIRTUAL` ones, computed when read (0.12.0) |
-| Indexes | `CREATE [UNIQUE] INDEX`, per-column `ASC`/`DESC`, `NULLS FIRST/LAST` and `INCLUDE` (0.5.0), on expressions (`lower(email)`, `(body->>'email')`), partial (`WHERE deleted_at IS NULL`), GIN (since 0.12.0 also on several columns and on ordinary types), HNSW, GiST on ranges (0.12.0); `LIKE 'abc%'` reads a range of the index (0.11.0) |
+| Indexes | `CREATE [UNIQUE] INDEX`, per-column `ASC`/`DESC`, `NULLS FIRST/LAST` and `INCLUDE` (0.5.0; in `UNIQUE` constraints 0.13.0), on expressions (`lower(email)`, `(body->>'email')`), partial (`WHERE deleted_at IS NULL`), GIN (since 0.12.0 also on several columns and on ordinary types), HNSW, GiST on ranges (0.12.0); `LIKE 'abc%'` reads a range of the index (0.11.0) |
 | User-defined functions | `CREATE [OR REPLACE] FUNCTION ... LANGUAGE sql` (one or more SQL statements, including DML and sequences in `VOLATILE` functions), overloading, recursion, default values, `OUT` / `INOUT` / `VARIADIC` parameters, named arguments, `STRICT`, `IMMUTABLE` / `STABLE` / `VOLATILE`, `RETURNS void`; `DROP FUNCTION` (0.9.0); bodies without quotes: `RETURN x + 1`, `BEGIN ATOMIC ... END` (0.11.0) |
 | Functions in table definitions | your own functions in `DEFAULT`, `CHECK`, index expressions and predicates, `ALTER COLUMN ... USING` and trigger `WHEN`; replacing a function rebuilds the indexes that use it (0.9.0) |
 | Functions returning rows | `RETURNS SETOF`, `RETURNS TABLE (...)`, a table's row or several `OUT` parameters; `RETURN NEXT`, `RETURN QUERY [EXECUTE]` in PL/pgSQL (0.9.0) |
@@ -151,6 +151,23 @@ DROP TABLE event_2026_01;                                           -- removes a
 - `LIST` is for values such as countries or tenants, `HASH` spreads rows evenly. A partition can be partitioned again.
 - A primary key or unique constraint must contain the partition key, as in PostgreSQL.
 - `ALTER TABLE event DETACH PARTITION event_2026_01` turns a partition into an ordinary table without copying rows, and `ATTACH PARTITION` does the opposite after checking them.
+
+### System catalog
+
+*0.13.0.* `pg_catalog` describes the database in the same tables and views as PostgreSQL 19, so queries of tools and scripts written for PostgreSQL work. It is read-only.
+
+```sql
+SELECT relname, pg_size_pretty(pg_total_relation_size(oid)) FROM pg_class WHERE relkind = 'r' AND relnamespace = 'public'::regnamespace;
+SELECT indexrelid::regclass, pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid = 'person'::regclass;
+SELECT tableoid::regclass, count(*) FROM sales GROUP BY 1;   -- rows in each partition
+```
+
+- `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_viewdef`, `pg_get_functiondef`, `pg_get_triggerdef`, `pg_get_expr`, `pg_get_partkeydef` and `format_type` print definitions; `obj_description` and `col_description` print comments.
+- `pg_tables`, `pg_indexes`, `pg_views`, `pg_sequences`, `pg_policies`, `pg_roles`, `pg_settings` and `pg_timezone_names` are easier to read.
+- `oid` is a type for columns, arrays and parameters; in Java it is a `Long`. `regclass`, `regtype`, `regproc` and the other `reg...` types turn names into numbers and back in queries.
+- `information_schema` and JDBC `DatabaseMetaData` work as before and are the better choice for new code.
+
+See [limitations](limitations.md) for the differences from PostgreSQL.
 
 ### Temporary tables
 

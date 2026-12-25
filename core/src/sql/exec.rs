@@ -384,7 +384,10 @@ impl<'a> Env<'a> {
             let msg = format!("relation \"{}\" cannot be the target of a modifying statement", name.name.text);
             return Err(sql_err_at("42809", msg, name.pos()));
         }
-        if name.is_system() && super::system::view(p, &name.name.text, self.search_path())?.is_some() {
+        if name.is_catalog() && super::pg::is_catalog(&name.name.text) {
+            return Err(sql_err_at("42501", format!("permission denied: \"{}\" is a system catalog", name.name.text), name.pos()));
+        }
+        if name.is_system() && super::system::columns(&name.name.text).is_some() {
             return Err(sql_err_at("42501", format!("permission denied for view {}", name.name.text), name.pos()));
         }
         if let Some(t) = self.shared.objects.resolve_table(p, self.private, self.search_path(), name)? {
@@ -398,7 +401,7 @@ impl<'a> Env<'a> {
         }
         if name.schema.is_none()
             && self.search_path().iter().any(|s| s == "information_schema")
-            && super::system::view(p, &name.name.text, self.search_path())?.is_some()
+            && super::system::columns(&name.name.text).is_some()
         {
             return Err(sql_err_at("42501", format!("permission denied for view {}", name.name.text), name.pos()));
         }
@@ -2985,6 +2988,12 @@ impl RunSubquery for ParamsOnly<'_> {
         unreachable!("ParamsOnly used only for pure expressions")
     }
     fn call_rows(&self, _f: &routine::Function, _args: Vec<Value>) -> Result<Vec<Vec<Value>>> {
+        unreachable!("ParamsOnly used only for pure expressions")
+    }
+    fn pages(&self, _root: u64) -> Result<u64> {
+        unreachable!("ParamsOnly used only for pure expressions")
+    }
+    fn graph_pages(&self, _ix: &super::catalog::Index) -> Result<u64> {
         unreachable!("ParamsOnly used only for pure expressions")
     }
 }

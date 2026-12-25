@@ -10,7 +10,7 @@ use super::ast::{Expr, FuncRef, ReturnType};
 use super::collation::Derivation;
 use super::exec::ColumnInfo;
 use super::interval::{self, Interval, IntervalFields};
-use super::expr::{Binder, Bound, Subqueries, Ty, Typed, coerce, eval, output};
+use super::expr::{Binder, Bound, Lookup, Subqueries, Ty, Typed, coerce, eval, output};
 use super::json::{self, Json, Jsonb, Kind, PNode, Spanned};
 use super::numeric::Numeric;
 use super::record::Shape;
@@ -44,6 +44,7 @@ pub fn is_srf(name: &str) -> bool {
             | "jsonb_path_query_tz"
             | "pg_listening_channels"
     ) || sqljson::is_set(name)
+        || super::pg::is_set(name)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -146,7 +147,7 @@ pub fn bind(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<D
 
 fn bind_one(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Derivation>)> {
     let name = f.name.name.text.as_str();
-    let builtin = f.name.schema_str().is_none_or(|s| s == "pg_catalog");
+    let builtin = f.name.schema_str().is_none_or(|s| s == "pg_catalog" || s == "information_schema" && super::pg::is_set(name));
     let from_json = match &f.json_table {
         Some(t) => Some(b.json_table(&f.args, t)?),
         None if builtin && !f.variadic && (sqljson::is_set(name) || sqljson::is_function(name) && !name.ends_with("_valid")) => Some(b.record_source(f)?),
@@ -161,11 +162,11 @@ fn bind_one(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<D
     if !builtin || !is_srf(name) {
         return scalar(b, f);
     }
-    bind_with(name, b.bind_all(&f.args)?, f.ordinality)
+    bind_with(b.session, name, b.bind_all(&f.args)?, f.ordinality)
 }
 
 /// Funkcja zwracająca wiersze ze związanymi już argumentami (wiązanie w środku kładłoby dużą ramkę stosu na każdym poziomie zagnieżdżenia).
-pub fn bind_with(name: &str, bound: Vec<Typed>, ordinality: bool) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Derivation>)> {
+pub fn bind_with(session: Option<&dyn Lookup>, name: &str, bound: Vec<Typed>, ordinality: bool) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Derivation>)> {
     // sortowania kolumn wyniku; puste = domyślne
     let mut derivs = Vec::new();
     let (func, args, columns) = match name {
@@ -192,6 +193,11 @@ pub fn bind_with(name: &str, bound: Vec<Typed>, ordinality: bool) -> Result<(Fun
             let shown = missing(name, &bound);
             let (e, ..) = super::builtin::bind(name, bound)?.ok_or(shown)?;
             (Func::Unnest, vec![e], vec![column(name, DataType::Text)])
+        }
+        _ if super::pg::is_set(name) => {
+            let session = session.ok_or_else(|| sql_err("0A000", format!("cannot use {name}() here")))?;
+            let (args, columns) = super::pg::set(session, name, bound)?;
+            (Func::Unnest, args, columns.into_iter().map(|(n, t)| column(n, t)).collect())
         }
         "regexp_matches" | "regexp_split_to_table" => {
             if !(2..=3).contains(&bound.len()) || bound.iter().any(|a| super::func::text(a.clone()).is_none()) {

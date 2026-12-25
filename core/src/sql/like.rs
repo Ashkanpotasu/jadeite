@@ -140,5 +140,5 @@ pub fn labels(t: &Table, ix: &Index) -> String {
             n => n,
         },
     };
-    ix.parts.iter().map(label).collect::<Vec<_>>().join("_")
+    ix.parts.iter().map(label).chain(ix.include.iter().map(|c| t.columns[*c].name.clone())).collect::<Vec<_>>().join("_")
 }

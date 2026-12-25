@@ -7,7 +7,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 
 - **Not yet supported:**
     - Tables: `INHERITS`, `WITHOUT OVERLAPS` in keys and `PERIOD` in foreign keys (use an `EXCLUDE` constraint instead, since 0.12.0). `CREATE TABLE ... AS` (0.10.0) does not take a query with a data change in `WITH`.
-    - [Partitioned tables](features.md#partitioned-tables) (0.13.0): `ATTACH PARTITION` needs the columns in the same order as in the partitioned table. A partition key cannot use composite types, arrays of your own types, your own collations or functions (`0A000`). There is no `tableoid`. Partitions are skipped by conditions with constants and parameters; in a join only when the rows are looked up through a key or an index.
+    - [Partitioned tables](features.md#partitioned-tables) (0.13.0): `ATTACH PARTITION` needs the columns in the same order as in the partitioned table. A partition key cannot use composite types, arrays of your own types, your own collations or functions (`0A000`). Partitions are skipped by conditions with constants and parameters; in a join only when the rows are looked up through a key or an index.
     - Your own types and operators: range `CREATE TYPE`, `CREATE OPERATOR` (`CREATE TYPE ... AS ENUM` and `CREATE DOMAIN` are supported since 0.10.0; arrays of domains over arrays return `0A000`, and `NOT VALID` is not supported for domain `NOT NULL` constraints).
     - `CREATE AGGREGATE` (0.12.0): no ordered-set or hypothetical-set aggregates and no `anyelement` arguments, and the name of a built-in function cannot be used (`0A000`). The options for parallel queries and moving windows are accepted with a warning and do nothing: a window with a moving start computes the aggregate again for each row.
     - Types: `money`, `xml`, `macaddr`.
@@ -18,12 +18,12 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
       show the join between the target and the `FROM` / `USING` source as a separate node.
     - Functions:
         - Numbers: `erf`, `erfc`, `gamma` and `lgamma`.
-        - System information: `pg_get_serial_sequence`, `pg_size_pretty`, `pg_backend_pid`, `txid_current`, `to_regclass` and `pg_input_is_valid`.
-        - `convert_to` and `convert_from` know only `UTF8`. `pg_typeof` returns text, not `regtype`.
+        - System information: `txid_current`, `pg_input_is_valid`, `pg_column_size`, `pg_identify_object` and `pg_sequence_parameters`.
+        - `convert_to` and `convert_from` know only `UTF8`.
     - Smaller syntax: strings such as `U&'\0041'` (use `E'\u0041'`), and a negative scale in `numeric(p, s)`.
     - `currval` and `lastval` (0.10.0) need a session (a JDBC connection, or `Db::session()` in Rust), and
       `currval` a constant name; after `ALTER SEQUENCE` or `TRUNCATE ... RESTART IDENTITY` they are undefined (`55000`) until the next `nextval`.
-- **`LISTEN` / `NOTIFY`** (0.12.0): notifications travel between connections of one process, or of one server. They need a session, like `currval`, and there is no `pg_backend_pid()`. They are kept in memory: when more than 64 MiB wait for a connection that listens but does not read them, `NOTIFY` to its channels fails (`54000`).
+- **`LISTEN` / `NOTIFY`** (0.12.0): notifications travel between connections of one process, or of one server. They need a session, like `currval`, and do not carry the number of the sender. They are kept in memory: when more than 64 MiB wait for a connection that listens but does not read them, `NOTIFY` to its channels fails (`54000`).
 - **Advisory locks** (0.11.0) and `setseed` need a session, like `currval`. The locks live in the memory of the process that opened the database. As in PostgreSQL, waiting for one has no time limit unless you set one (`setQueryTimeout`).
   A transaction that has already changed data keeps the only write slot while it waits, so take the advisory lock before the first change.
 - **Roles and privileges** (0.13.0): an embedded connection starts as the administrator, and its privileges are checked after `SET ROLE`. Logging in as a role needs [server mode](getting-started.md#log-in-as-a-role); who can read the file is not limited by roles.
@@ -40,7 +40,13 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **`ALTER SEQUENCE ... OWNED BY`** (0.11.0): a column can own one sequence, and a generated column none (`0A000`).
 - **Function bodies without quotes** (0.11.0): `RETURN ...` and `BEGIN ATOMIC` are checked when the function is created, but stored as text, so names are looked up again at each call. PostgreSQL links them to the tables, so there dropping such a table is refused.
 - **`USING hash`** (0.11.0) creates a B-tree index.
-- **No `pg_catalog`:** `pg_class` and similar tables do not exist; use `information_schema` or JDBC metadata.
+- **[`pg_catalog`](features.md#system-catalog)** (0.13.0) is read-only.
+    - Object numbers (`oid`) come from names: renaming a table changes its number, so do not store the numbers.
+    - `CHECK`, `DEFAULT`, indexes, generated columns, `WHEN` of triggers and defaults of function parameters cannot read the catalog (`0A000`). A view can, but it cannot contain a constant such as `'person'::regclass` for one of your own objects.
+    - Expressions are shown as you wrote them, so `pg_get_viewdef` and `pg_get_constraintdef` differ from PostgreSQL in brackets, casts and line breaks.
+    - `pg_operator`, `pg_amop` and `pg_amproc` are empty. There are no statistics (`pg_stats`), and views about replication, locks and progress have no rows. `ctid`, `xmin` and other system columns except `tableoid` cannot be read.
+    - Columns cannot have the type `regclass` or another `reg...` type (`0A000`); use `oid` or `text`. `name` is stored as `varchar(63)` and `"char"` as `varchar(1)`.
+    - There is no `server_version_num`, because Jadeite does not pretend to be a version of PostgreSQL.
 - **No extensions:** vectors are built in, so `CREATE EXTENSION vector` does nothing (0.10.0; earlier versions reject it). `btree_gist` and `btree_gin` are accepted in the same way (0.12.0). Other extensions, except `plpgsql`, give `0A000`.
 - **Also not supported:**
     - In `WITH RECURSIVE`, a query that refers to one listed after it.
@@ -79,8 +85,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **GiST indexes and `EXCLUDE`** (0.12.0): for ranges, multiranges and ordinary scalar types only (no text search or geometry), without `INCLUDE`. A query uses such an index when every ordinary column in it is compared with a constant by `=`; an index on `(room, during)` does not help a condition on `during` alone. Joins do not use it. `EXCLUDE ... (a WITH <>)` without any `=` or range part compares each new row with all others.
 - **`VIRTUAL` generated columns** (0.12.0) have PostgreSQL's restrictions: no user-defined types or functions, and no index, primary key, `UNIQUE` or foreign key on the column (`0A000`). Create an index on the expression instead: a condition on the column uses it.
   `SELECT b ... GROUP BY a`, where `b` is computed from `a`, is accepted, while PostgreSQL wants `b` in `GROUP BY`.
-- **Comments** (0.10.0): there is no `obj_description` or `col_description`, so read comments through JDBC `DatabaseMetaData` (`REMARKS`). It covers tables, views, columns, functions, procedures and types; comments on indexes, constraints,
-  sequences, triggers, collations and schemas are stored but cannot be read back yet. `COMMENT ON` for a `NOT NULL` constraint gives `42704`, because these constraints have no names here.
+- **Comments** (0.10.0): JDBC `DatabaseMetaData` (`REMARKS`) covers tables, views, columns, functions, procedures and types; read the others with `obj_description` or from `pg_description` (0.13.0).
+  `COMMENT ON` for a `NOT NULL` constraint gives `42704`, because these constraints have no names here.
 - **Temporary tables** (0.10.0): their rows are stored in the database file and its log until the session ends, so they are not faster than permanent tables. Creating or dropping one makes all sessions plan their
   cached queries again, so prefer `ON COMMIT DELETE ROWS` over creating a table for every request. With a connection pool, a temporary table lives as long as the physical connection, not until `close()`.
   They need a session: in Rust use `Db::session()`, because `Db::execute` gives `0A000`. A read-only transaction cannot write to them. Functions, types and collations cannot be temporary, and there is no `DISCARD`.
@@ -98,7 +104,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   but not in `CHECK`, `DEFAULT`, indexes and generated columns, and a view can only use it on `NULL` and text (`0A000`).
   Rows can be nested up to 24 levels. `CHECK` constraints and indexes cannot use the whole row of their table. When a view reads a column through a row value (`(q.r).name`), that column cannot be renamed (`0A000`).
 - **Time:** dates use ISO format only (no `'January 8, 1999'`, `'today'` or `'epoch'`), and zone offsets are limited to 18 hours. Outside UTC, a view, `CHECK`, `DEFAULT` or index expression
-  cannot contain a `timestamptz` literal without an offset (`0A000`). In Rust, a `Value` printed outside a query is always in UTC. There is no `pg_timezone_names` view. Time zone rules are part of the library: if a new
+  cannot contain a `timestamptz` literal without an offset (`0A000`). In Rust, a `Value` printed outside a query is always in UTC. Time zone rules are part of the library: if a new
   version changes the rules of a zone, recreate indexes on `AT TIME ZONE` expressions that use it.
 - **Special values:** `interval` has no infinity, and `numeric` has no `NaN` or infinity.
 - **Full-text search:** no custom configurations or dictionaries, and no `ts_stat`, `ts_rewrite`, `ts_debug`, `ts_lexize`, `ts_parse` or `tsvector_update_trigger` (use a generated column: `GENERATED ALWAYS AS (to_tsvector('english', body)) STORED`). `CREATE INDEX ... USING gist` on a `tsvector` is not supported; use `gin`.

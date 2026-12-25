@@ -76,7 +76,7 @@ pub fn parse(body: &str, head: &Header) -> Result<Code> {
         add("tg_when", Kind::Is(DataType::Text));
         add("tg_level", Kind::Is(DataType::Text));
         add("tg_op", Kind::Is(DataType::Text));
-        add("tg_relid", Kind::Is(DataType::Integer));
+        add("tg_relid", Kind::Is(DataType::Oid));
         add("tg_relname", Kind::Is(DataType::Text));
         add("tg_table_name", Kind::Is(DataType::Text));
         add("tg_table_schema", Kind::Is(DataType::Text));
@@ -97,6 +97,7 @@ pub fn parse(body: &str, head: &Header) -> Result<Code> {
         };
         e.add_context(ctx)
     };
+    let relid = body.to_ascii_lowercase().contains("tg_relid");
     let parser = Parser::new(body).map_err(wrap_compile_err)?;
     let levels = vec![Level { parent: None, label: Some(head.name.clone()), names }];
     let mut pl = Pl {
@@ -144,6 +145,7 @@ pub fn parse(body: &str, head: &Header) -> Result<Code> {
     let inputs = (0..head.params.len()).filter(|&i| head.params[i].mode.is_input()).collect();
     let mut code = Code::new(pl.vars, pl.levels, pl.conflict, pl.snippets, pl.args, void, pl.has_writes, pl.calls, pl.tables, body);
     (code.inputs, code.outputs) = (inputs, pl.outputs);
+    code.relid = relid;
     Ok(code)
 }
 

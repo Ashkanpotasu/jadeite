@@ -184,6 +184,7 @@ fn from_integer(n: i64, t: DataType) -> Result<Value> {
         DataType::Time(_) => Value::Time(n),
         DataType::Timestamp(_) => Value::Timestamp(n),
         DataType::Timestamptz(_) => Value::Timestamptz(n),
+        DataType::Oid => Value::Oid(u32::try_from(n).map_err(|_| corrupt())?),
         _ => return int_value(n, t).map_err(|_| corrupt()),
     };
     v.validate().map_err(|_| corrupt())?;
@@ -208,7 +209,7 @@ pub fn push_nullable_collated(out: &mut Vec<u8>, v: &Value, coll: &Collation) {
 /// Czy wartości tego typu są zapisywane jak liczby całkowite ([`integer`])?
 fn is_integer(t: DataType) -> bool {
     use DataType::*;
-    matches!(t.storage_type(), SmallInt | Integer | BigInt | Date | Time(_) | Timestamp(_) | Timestamptz(_))
+    matches!(t.storage_type(), SmallInt | Integer | BigInt | Oid | Date | Time(_) | Timestamp(_) | Timestamptz(_))
 }
 
 /// Największa liczba zapisana w samym pierwszym bajcie.
@@ -243,7 +244,7 @@ pub(super) fn push_option(out: &mut Vec<u8>, v: &Value, opt: KeyOpt, compact: bo
     match v {
         Value::Null if opt.nulls_first != opt.desc => out.push(0),
         Value::Null => out.push(if compact { 0xFF } else { 2 }),
-        Value::SmallInt(_) | Value::Integer(_) | Value::BigInt(_) | Value::Date(_) | Value::Time(_) | Value::Timestamp(_)
+        Value::SmallInt(_) | Value::Integer(_) | Value::BigInt(_) | Value::Oid(_) | Value::Date(_) | Value::Time(_) | Value::Timestamp(_)
         | Value::Timestamptz(_)
             if compact =>
         {

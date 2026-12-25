@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use super::ast::{Expr, ReturnType};
 use super::collation::Derivation;
-use super::expr::{Binder, Bound, Ty, Typed};
+use super::expr::{Binder, Bound, Lookup, Ty, Typed};
 use super::record::{Shape, from_row};
 use super::run::Cx;
 use super::srf::{self, Func, FuncScan, Scan};
@@ -47,7 +47,7 @@ impl Binder<'_> {
             return Ok(add(list, self.same_srf, scan, DataType::Record, Some(Derivation::Fields(shape))));
         }
         // argumenty przed dużą ramką stosu `expansion`, jak w `Binder::call`
-        expansion(list, self.same_srf, name, self.bind_all(args)?)
+        expansion(list, self.same_srf, self.session, name, self.bind_all(args)?)
     }
 
     /// Funkcja użytkownika zwracająca wiele wartości (`RETURNS SETOF typ`).
@@ -76,12 +76,12 @@ impl Binder<'_> {
 
 /// Dopisuje funkcję do listy zapytania (albo znajduje w niej taką samą).
 #[inline(never)]
-fn expansion(list: &RefCell<Vec<FuncScan>>, same: bool, name: &str, args: Vec<Typed>) -> Result<Typed> {
-    let (mut scan, columns, mut derivs) = srf::bind_with(name, args, false)?;
+fn expansion(list: &RefCell<Vec<FuncScan>>, same: bool, session: Option<&dyn Lookup>, name: &str, args: Vec<Typed>) -> Result<Typed> {
+    let (mut scan, columns, mut derivs) = srf::bind_with(session, name, args, false)?;
     let [column] = &columns[..] else {
         return Err(match scan.func {
             // w PostgreSQL `unnest` z kilkoma tablicami istnieje tylko w FROM
-            Func::Unnest => no_match("function unnest with several arrays exists only in FROM"),
+            Func::Unnest if !super::pg::is_set(name) => no_match("function unnest with several arrays exists only in FROM"),
             _ => {
                 let shape = Shape::of(&columns.into_iter().map(|c| (c.name, c.data_type)).collect::<Vec<_>>());
                 scan.shape = Some(shape.clone());

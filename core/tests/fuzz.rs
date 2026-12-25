@@ -254,10 +254,10 @@ fn collect(rows: jadeite::Rows<'_>) -> Result<Rows, Error> {
     Ok(out)
 }
 
-/// Zapytania, które mają prawo dać co innego jako widok: czas, `LIMIT` bez kolejności i lista obiektów (widać w niej sam widok).
+/// Zapytania, które mają prawo dać co innego jako widok: czas, `LIMIT` bez kolejności i katalog (widać w nim sam widok).
 fn unstable(sql: &str) -> bool {
     let s = sql.to_lowercase();
-    ["shuffle", "sample", "random", "now", "current", "localtime", "clock", "limit", "fetch", "information_schema", "today", "tomorrow", "yesterday", "allballs"].iter().any(|w| s.contains(w))
+    ["shuffle", "sample", "random", "now", "current", "localtime", "clock", "limit", "fetch", "information_schema", "pg_", "today", "tomorrow", "yesterday", "allballs"].iter().any(|w| s.contains(w))
 }
 
 /// Funkcja podająca się za `IMMUTABLE`, choć jej wynik się zmienia: indeks na niej ma prawo rozjechać się z tabelą (tak samo w PostgreSQL).

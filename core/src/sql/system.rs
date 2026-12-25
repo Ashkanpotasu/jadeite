@@ -97,10 +97,19 @@ pub fn catalog_scope<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Opis i wiersze tabeli systemowej; `None` = nie ma takiej.
-pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<Option<(Table, Vec<Vec<Value>>)>> {
-    // `#` przed nazwą kolumny = liczba całkowita, reszta to tekst
-    let columns = match name {
+/// Widoki `information_schema`, które zna [`columns`] (bez naszego `comments`).
+pub const NAMES: &[&str] = &[
+    "administrable_role_authorizations", "applicable_roles", "attributes", "check_constraints", "collations", "column_column_usage",
+    "column_domain_usage", "column_privileges", "columns", "constraint_column_usage", "domain_constraints", "domains", "enabled_roles",
+    "key_column_usage", "parameters", "referential_constraints", "role_column_grants", "role_routine_grants", "role_table_grants",
+    "role_udt_grants", "role_usage_grants", "routine_privileges", "routines", "schemata", "sequences", "table_constraints",
+    "table_privileges", "tables", "triggered_update_columns", "triggers", "udt_privileges", "usage_privileges", "user_defined_types",
+    "view_column_usage", "view_table_usage", "views",
+];
+
+/// Nazwy kolumn; `#` z przodu = liczba całkowita, reszta to tekst.
+fn spec(name: &str) -> Option<&'static str> {
+    Some(match name {
         "schemata" => "catalog_name schema_name schema_owner",
         "tables" => "table_catalog table_schema table_name table_type is_insertable_into is_typed",
         "columns" => {
@@ -194,13 +203,19 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
         "triggered_update_columns" => {
             "trigger_catalog trigger_schema trigger_name event_object_catalog event_object_schema event_object_table event_object_column"
         }
-        _ => match lists::columns(name) {
-            Some(c) => c,
-            None => return Ok(None),
-        },
-    };
+        _ => lists::columns(name)?,
+    })
+}
+
+/// Kolumny widoku; `None` = nie ma takiego.
+pub fn columns(name: &str) -> Option<Vec<Column>> {
     let column = |c: &str| Column::plain(c.trim_start_matches('#').into(), if c.starts_with('#') { DataType::Integer } else { DataType::Text });
-    let columns = columns.split_whitespace().map(column).collect();
+    Some(spec(name)?.split_whitespace().map(column).collect())
+}
+
+/// Opis i wiersze tabeli systemowej; `None` = nie ma takiej.
+pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<Option<(Table, Vec<Vec<Value>>)>> {
+    let Some(columns) = columns(name) else { return Ok(None) };
     let view = Table::in_schema(0, 0, "information_schema".into(), name.into(), columns, vec![], String::new(), vec![], vec![]);
 
     if name == "comments" {

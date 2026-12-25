@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use crate::sync::{Arc, RwLock};
 
+use super::oid::RegKind;
 use super::ast::*;
 use super::catalog::Table;
 use super::codec::Columns;
@@ -63,8 +64,23 @@ const NOT_BARE_ALIAS: &[&str] = &[
 
 /// Typy PostgreSQL, których jeszcze nie ma.
 const FUTURE_TYPES: &[&str] = &[
-    "xml", "money", "oid", "name", "nchar", "national",
+    "xml", "money", "nchar", "national",
 ];
+
+/// Zastrzeżone, ale wolno nimi nazwać funkcję albo typ.
+const FUNCTION_WORDS: &[&str] = &[
+    "authorization", "binary", "collation", "concurrently", "cross", "current_schema", "freeze", "full", "ilike", "inner", "is", "isnull", "join", "left",
+    "like", "natural", "notnull", "outer", "overlaps", "right", "similar", "tablesample", "verbose",
+];
+
+/// Słowa kluczowe z rodzajem jak w `pg_get_keywords` (`R`, `T`, `C`, `U`); zwykłych słów nie zbieramy, więc `U` to tylko część listy.
+pub fn keywords() -> Vec<(&'static str, char)> {
+    let mut out: Vec<_> = RESERVED.iter().map(|w| (*w, if FUNCTION_WORDS.contains(w) { 'T' } else { 'R' })).collect();
+    out.extend(QUOTED_WORDS.iter().map(|w| (*w, 'C')));
+    out.extend(NOT_BARE_ALIAS.iter().filter(|w| !QUOTED_WORDS.contains(w)).map(|w| (*w, 'U')));
+    out.sort_unstable();
+    out
+}
 
 /// Dlaczego klauzula nic nie robi – druga część ostrzeżenia ([`Parser::ignore`]).
 const ONE_FILE: &str = "the whole database is one file";
@@ -1114,7 +1130,11 @@ impl<'a> Parser<'a> {
         if !quoted && RESERVED.contains(&word.as_str()) {
             return Err(self.unexpected());
         }
+        let char = self.is_char_type();
         self.advance();
+        if char && !self.is_op(".") {
+            return Ok(TypeName::Builtin(DataType::Varchar(Some(1))));
+        }
         if self.eat_op(".") {
             let schema_name = Name { text: word, pos };
             let extension = matches!(self.peek(), Tok::Word(w) if matches!(w.as_str(), "vector" | "halfvec" | "sparsevec"));
@@ -1122,7 +1142,11 @@ impl<'a> Parser<'a> {
             if schema_name.text == "pg_catalog" || (extension && schema_name.text == "public") {
                 let bpos = self.pos();
                 let (Tok::Word(bword) | Tok::Quoted(bword)) = self.peek().clone() else { return Err(self.unexpected()) };
+                let char = self.is_char_type();
                 self.advance();
+                if char {
+                    return Ok(TypeName::Builtin(DataType::Varchar(Some(1))));
+                }
                 if let Some(ty) = self.builtin_type(&bword, bpos)? {
                     return Ok(TypeName::Builtin(ty));
                 }
@@ -1135,6 +1159,11 @@ impl<'a> Parser<'a> {
             return Ok(TypeName::Builtin(ty));
         }
         Ok(TypeName::Custom { name: ObjectName::unqualified(Name { text: word, pos }), array: false })
+    }
+
+    /// `"char"` w cudzysłowie: jednoznakowy typ z katalogu PostgreSQL, a nie `char(1)`.
+    fn is_char_type(&self) -> bool {
+        matches!(self.peek(), Tok::Quoted(w) if w == "char")
     }
 
     fn builtin_type(&mut self, word: &str, pos: usize) -> Result<Option<DataType>> {
@@ -1159,6 +1188,9 @@ impl<'a> Parser<'a> {
             },
             "text" => DataType::Text,
             "uuid" => DataType::Uuid,
+            "oid" => DataType::Oid,
+            // w PostgreSQL osobny typ katalogu, u nas tekst o tej samej długości
+            "name" => DataType::Varchar(Some(63)),
             "inet" => DataType::Inet,
             "cidr" => DataType::Cidr,
             "json" => DataType::Json,
@@ -1221,6 +1253,7 @@ impl<'a> Parser<'a> {
             w if let Some((kind, multi)) = RangeKind::by_name(w) => {
                 if multi { DataType::Multirange(kind) } else { DataType::Range(kind) }
             }
+            w if let Some(k) = RegKind::named(w) => DataType::Reg(k),
             w if FUTURE_TYPES.contains(&w) => {
                 return Err(sql_err_at("0A000", format!("type \"{w}\" is not supported yet"), pos));
             }
@@ -1988,6 +2021,10 @@ impl<'a> Parser<'a> {
         Ok(true)
     }
 
+    fn included(&mut self) -> Result<Vec<Name>> {
+        if self.eat_kw("include") { self.names() } else { Ok(Vec::new()) }
+    }
+
     /// `WITH (...)` i `USING INDEX TABLESPACE` za kluczem głównym albo UNIQUE.
     fn key_storage(&mut self) -> Result<()> {
         self.reject(&["include"])?;
@@ -2485,7 +2522,7 @@ impl<'a> Parser<'a> {
         self.expect_op("(")?;
         let IndexKeys { parts, opclasses, collations, options } = self.index_keys(None)?;
         self.expect_op(")")?;
-        let include = if self.eat_kw("include") { self.names()? } else { Vec::new() };
+        let include = self.included()?;
         let nulls_equal = self.nulls_equal()?;
         if let Some(pos) = hash {
             // to samo wolno, co w PostgreSQL, a szuka tego samego B+drzewo
@@ -2945,8 +2982,9 @@ impl<'a> Parser<'a> {
         if self.eat_kw("unique") {
             let nulls_equal = self.nulls_equal()?;
             let columns = self.key_names()?;
+            let include = self.included()?;
             self.key_storage()?;
-            t.unique.push(Unique { name: constraint, columns, nulls_equal, defer: self.deferral()? });
+            t.unique.push(Unique { name: constraint, columns, include, nulls_equal, defer: self.deferral()? });
             return Ok(());
         }
         if self.eat_kw("foreign") {
@@ -3030,8 +3068,9 @@ impl<'a> Parser<'a> {
                 }
             } else if self.eat_kw("unique") {
                 let nulls_equal = self.nulls_equal()?;
+                let include = self.included()?;
                 self.key_storage()?;
-                t.unique.push(Unique { name: constraint, columns: vec![name.clone()], nulls_equal, defer: self.deferral()? });
+                t.unique.push(Unique { name: constraint, columns: vec![name.clone()], include, nulls_equal, defer: self.deferral()? });
             } else if self.is_kw("check") {
                 self.check(t, constraint)?;
             } else if self.is_kw("references") {
@@ -5570,7 +5609,7 @@ impl<'a> Parser<'a> {
             return Ok((From::Select { select, alias, columns, lateral }, height));
         }
         let table = self.table_ref()?;
-        if self.is_op("(") && table.alias.is_none() && !table.system() {
+        if self.is_op("(") && table.alias.is_none() {
             return self.function_item(Some(table.name));
         }
         if self.is_op("(") {
@@ -6761,11 +6800,10 @@ impl Parser<'_> {
     }
 }
 
-/// `'s'::regclass` → `'s'`: typu `regclass` nie mamy, ale tak zapisuje nazwę sekwencji `pg_dump` i narzędzia PostgreSQL.
+/// `'s'::regclass` → `'s'`: tak zapisuje nazwę sekwencji `pg_dump`. Funkcje sekwencji i tak biorą nazwę, a zapisany DEFAULT nie może
+/// zależeć od spisu obiektów (`Lookup::dump`): czytałby cały katalog przy każdym wierszu.
 fn plain_sequence_name(e: &mut Expr) {
-    if let Expr::Cast { expr, to: TypeName::Custom { name, array: false }, .. } = e
-        && name.name.text == "regclass"
-        && name.schema.as_ref().is_none_or(|s| s.text == "pg_catalog")
+    if let Expr::Cast { expr, to: TypeName::Builtin(DataType::Reg(RegKind::Class)), .. } = e
         && matches!(**expr, Expr::String(_))
     {
         *e = std::mem::replace(&mut **expr, Expr::Null);

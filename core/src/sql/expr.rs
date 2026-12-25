@@ -32,6 +32,8 @@ use super::enum_type;
 use super::seqmem;
 use super::zone;
 use super::func::{self, Call};
+use super::oid::RegKind;
+use super::pg::{self, Dump, PgCall};
 use super::interval::{self, Interval, IntervalFields};
 use super::jsonfn::{self, JsonCall};
 use super::tsfn::{self, TsCall};
@@ -95,6 +97,8 @@ pub enum Bound {
     Advisory(Box<AdvisoryCall>),
     /// `current_user`, `pg_has_role` i podobne.
     Role(Box<RoleCall>),
+    /// Funkcja katalogu (`pg_get_indexdef`, `obj_description`) albo rzutowanie na `reg*`.
+    Pg(Box<PgCall>),
     /// Pary (warunek, wynik) i ELSE. Z `operand` zamiast warunków są wartości do porównania z nim.
     /// W `Box`, żeby nie powiększać każdego węzła wyrażenia.
     Case(Box<Case>),
@@ -534,6 +538,7 @@ impl Bound {
             Bound::RestorePoint(r) => vec![&mut r.name],
             Bound::Advisory(c) => c.args.iter_mut().collect(),
             Bound::Role(c) => c.args.iter_mut().collect(),
+            Bound::Pg(c) => c.args.iter_mut().collect(),
             Bound::IsNull { expr, .. } | Bound::IsBool { expr, .. } | Bound::Cast { expr, .. } => vec![expr],
             Bound::Func(_, e, arg) => std::iter::once(&mut **e).chain(arg.as_deref_mut()).collect(),
             Bound::Compare(_, _, l, r) | Bound::Math(_, _, l, r) | Bound::Concat(l, r) | Bound::NullIf(l, r, _) => {
@@ -599,7 +604,7 @@ impl Bound {
     pub fn is_immutable(&self) -> bool {
         !self.is_volatile()
             && !self.any(&|e| {
-                matches!(e, Bound::Role(_))
+                matches!(e, Bound::Role(_) | Bound::Pg(_))
                     || matches!(e, Bound::Call(c) if c.stable)
                     || matches!(e, Bound::Ts(c) if c.stable)
                     || matches!(e, Bound::User(c) if c.func.volatility != Volatility::Immutable)
@@ -622,7 +627,7 @@ impl Bound {
 
     /// Czy policzenie czyta bazę: podzapytanie albo funkcja użytkownika? Takie wyrażenie wymaga [`Subqueries`].
     pub fn has_subquery(&self) -> bool {
-        self.any(&|e| matches!(e, Bound::Subquery(_) | Bound::User(_)) || matches!(e, Bound::DomainCheck(d) if d.calls) || e.any_check(&Bound::has_subquery))
+        self.any(&|e| matches!(e, Bound::Subquery(_) | Bound::User(_)) || matches!(e, Bound::DomainCheck(d) if d.calls) || matches!(e, Bound::Pg(c) if c.reads_pages()) || e.any_check(&Bound::has_subquery))
     }
 
     /// Podmienia odwołania do kolumn wiersza, także te z wnętrza podzapytań. `level` mówi, gdzie
@@ -904,6 +909,9 @@ fn interval_result(op: BinOp, a: DataType, b: DataType) -> Option<DataType> {
 pub(super) fn unify(l: Typed, r: Typed) -> Result<(Typed, Typed)> {
     match (l.1, r.1) {
         (Ty::Unknown, Ty::Unknown) => Ok((coerce(l, DataType::Text)?, coerce(r, DataType::Text)?)),
+        // porównania `reg*` są w PostgreSQL operatorami typu `oid`, więc literał obok nich to numer, nie nazwa
+        (Ty::Unknown, Ty::Is(DataType::Reg(_))) => Ok((coerce(l, DataType::Oid)?, r)),
+        (Ty::Is(DataType::Reg(_)), Ty::Unknown) => Ok((l, coerce(r, DataType::Oid)?)),
         // `general`: porównanie z kolumną VARCHAR(5) nie ogranicza długości literału
         (Ty::Unknown, Ty::Is(t)) => Ok((coerce(l, t.storage_type().general())?, r)),
         (Ty::Is(t), Ty::Unknown) => Ok((l, coerce(r, t.storage_type().general())?)),
@@ -946,10 +954,10 @@ fn at<T>(r: Result<T>, pos: usize) -> Result<T> {
 /// Wspólny typ kilku argumentów (COALESCE): najszersza liczba, tekst albo najdokładniejszy czas.
 pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType, Derivation)> {
     let rank = |t: DataType| match t.storage_type().element().unwrap_or_else(|| t.storage_type()) {
-        DataType::SmallInt | DataType::Date | DataType::Time(_) | DataType::Cidr => 1,
+        DataType::SmallInt | DataType::Date | DataType::Time(_) | DataType::Cidr | DataType::Reg(_) => 1,
         DataType::Integer | DataType::Timestamp(_) | DataType::TimeTz(_) | DataType::Inet => 2,
         DataType::BigInt | DataType::Timestamptz(_) => 3,
-        DataType::Numeric(_) => 4,
+        DataType::Oid | DataType::Numeric(_) => 4,
         // jak w PostgreSQL: real z numeric daje real, z double – double
         DataType::Real => 5,
         DataType::Double => 6,
@@ -1012,6 +1020,13 @@ pub fn in_schema<T>(lookup: Option<&dyn Lookup>, schema: &str, f: impl FnOnce() 
     out
 }
 
+/// Numery obiektów zmieniają się razem z nazwą, a opis tabeli wczytuje się bez całego katalogu, więc zapisane wyrażenie (CHECK, DEFAULT, indeks,
+/// WHEN...) nie może od nich zależeć.
+#[cold]
+fn stored_catalog() -> Error {
+    sql_err("0A000", "cannot read the system catalogs in a stored expression")
+}
+
 /// Dostęp do katalogu podczas analizy instrukcji.
 pub struct Session<'a> {
     pager: RefCell<&'a mut (dyn PageRead + 'a)>,
@@ -1023,6 +1038,8 @@ pub struct Session<'a> {
     search_path: &'a [String],
     /// Ścieżka dla wyrażenia zapisanego w opisie obiektu ([`in_schema`]).
     stored_path: RefCell<Option<Vec<String>>>,
+    /// Ile takich wyrażeń jest właśnie wiązanych (jedno w drugim); nie widzą `pg_catalog`.
+    stored: Cell<u32>,
     used: RefCell<Vec<Arc<Sequence>>>,
     /// Punkty przywracania (`pg_create_restore_point`) – tylko w SELECT, który zbiera je po wykonaniu.
     points: Option<Arc<Mutex<Vec<String>>>>,
@@ -1030,12 +1047,14 @@ pub struct Session<'a> {
     recorder: Option<Recorder>,
     /// Użyto widoku, którego planu nie wolno zapamiętać (np. z `now()`).
     volatile: Cell<bool>,
+    /// Spis dla `pg_catalog`, wspólny dla całej instrukcji.
+    dump: RefCell<Option<Arc<Dump>>>,
 }
 
 impl<'a> Session<'a> {
     pub fn new(pager: &'a mut (dyn PageRead + 'a), objects: &'a Objects, private: bool, writer: bool) -> Session<'a> {
         let search_path = super::settings::default_search_path().as_ref();
-        Session { pager: RefCell::new(pager), objects, private, writer, search_path, stored_path: RefCell::new(None), used: RefCell::default(), points: None, recorder: None, volatile: Cell::new(false) }
+        Session { pager: RefCell::new(pager), objects, private, writer, search_path, stored_path: RefCell::new(None), stored: Cell::new(0), used: RefCell::default(), points: None, recorder: None, volatile: Cell::new(false), dump: RefCell::new(None) }
     }
 
     /// Ustawia aktywną ścieżkę wyszukiwania schematów (`search_path`).
@@ -1121,13 +1140,17 @@ pub trait Lookup {
     fn directory(&self, _ask: Ask) -> Result<Arc<Directory>> {
         Err(sql_err("0A000", "cannot ask about privileges in a stored expression"))
     }
+    /// Spis wszystkich obiektów dla `pg_catalog` i typów `reg*`.
+    fn dump(&self) -> Result<Arc<Dump>> {
+        Err(stored_catalog())
+    }
     /// Właściciel widoku: jego uprawnieniami czyta się tabele z zapytania widoku.
     fn view_owner(&self, _view: &View) -> Result<u32> {
         Ok(super::roles::ADMIN)
     }
     fn table(&self, name: &ObjectName) -> Result<Arc<Table>>;
-    /// Tabela z `information_schema` i jej wiersze.
-    fn system(&self, name: &Name) -> Result<(Table, Vec<Vec<Value>>)>;
+    /// Tabela z `information_schema` albo `pg_catalog` i jej wiersze.
+    fn system(&self, name: &ObjectName) -> Result<(Table, Vec<Vec<Value>>)>;
     /// Widok o tej nazwie.
     fn view(&self, _name: &ObjectName) -> Result<Option<Arc<View>>> {
         Ok(None)
@@ -1204,6 +1227,20 @@ impl Lookup for Session<'_> {
         Directory::load(&mut **p, ask, known, self.search_path).map(Arc::new)
     }
 
+    fn dump(&self) -> Result<Arc<Dump>> {
+        if self.stored.get() > 0 {
+            return Err(stored_catalog());
+        }
+        self.volatile.set(true);
+        let mut kept = self.dump.borrow_mut();
+        let d = match &*kept {
+            Some(d) => d.clone(),
+            None => kept.insert(self.objects.dump(&mut **self.pager.borrow_mut(), self.private, self.search_path)?).clone(),
+        };
+        pg::set_current(&d);
+        Ok(d)
+    }
+
     fn policies(&self, t: &Table) -> Result<Arc<[View]>> {
         self.objects.policies(&mut **self.pager.borrow_mut(), self.private, &t.schema, &t.name)
     }
@@ -1213,12 +1250,14 @@ impl Lookup for Session<'_> {
     }
 
     fn swap_path(&self, schema: Option<&str>) -> Option<Vec<String>> {
+        self.stored.set(self.stored.get() + 1);
         // zwykły przypadek (tabela w `public`, domyślna ścieżka) niczego nie kopiuje
         let plain = |s: &str| s == super::catalog::DEFAULT_SCHEMA && self.search_path.iter().filter(|p| *p != "$user").eq([s]);
         self.stored_path.replace(schema.filter(|s| !s.is_empty() && !plain(s)).map(stored_path))
     }
 
     fn restore_path(&self, path: Option<Vec<String>>) {
+        self.stored.set(self.stored.get() - 1);
         self.stored_path.replace(path);
     }
 
@@ -1266,10 +1305,18 @@ impl Lookup for Session<'_> {
         })
     }
 
-    fn system(&self, name: &Name) -> Result<(Table, Vec<Vec<Value>>)> {
-        super::system::view(&mut **self.pager.borrow_mut(), &name.text, self.search_path)?.ok_or_else(|| {
-            let msg = format!("relation \"information_schema.{}\" does not exist or is not supported", name.text);
-            sql_err_at("42P01", msg, name.pos)
+    fn system(&self, name: &ObjectName) -> Result<(Table, Vec<Vec<Value>>)> {
+        let table = &name.name.text;
+        let found = match name.is_catalog() {
+            true => {
+                let d = self.dump()?;
+                pg::view(&d, &mut **self.pager.borrow_mut(), table)?
+            }
+            false => super::system::view(&mut **self.pager.borrow_mut(), table, self.search_path)?,
+        };
+        found.ok_or_else(|| match name.is_catalog() {
+            true => sql_err_at("42P01", format!("relation \"pg_catalog.{table}\" does not exist"), name.pos()),
+            false => sql_err_at("42P01", format!("relation \"information_schema.{table}\" does not exist or is not supported"), name.pos()),
         })
     }
 
@@ -1591,7 +1638,7 @@ impl<'a> Binder<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn call(&self, schema: Option<&Name>, name: &str, args: &[Expr], star: bool, distinct: bool, variadic: bool, agg: Option<&AggSpec>, pos: usize) -> Result<Typed> {
-        let user_only = schema.is_some_and(|s| s.text != "pg_catalog");
+        let user_only = schema.is_some_and(|s| s.text != "pg_catalog" && !(s.text == "information_schema" && pg::is_set(name)));
         if schema.is_none() && name == "grouping" {
             return self.grouping(args);
         }
@@ -1672,6 +1719,10 @@ impl<'a> Binder<'a> {
         if user_only {
             return self.user_call(schema, name, CallArgs { args: bound, names: Vec::new(), variadic }, pos);
         }
+        if !variadic && pg::handles(name) {
+            let session = self.session.ok_or_else(|| sql_err("0A000", format!("cannot use {name}() here")))?;
+            return pg::bind(session, name, bound);
+        }
         let decay_args = |args: Vec<Typed>| -> Vec<Typed> {
             args.into_iter()
                 .map(|(e, t, d)| match t {
@@ -1725,10 +1776,7 @@ impl<'a> Binder<'a> {
                 started(); // znak, że wynik zależy od chwili wykonania (indeksy, zapamiętane plany)
                 constant(Value::Timestamptz(super::seqmem::statement_start()), DataType::Timestamptz(6))
             }
-            ("pg_typeof", 1) => Ok(builtin::type_of(bound[0].1, |name| {
-                let name = ObjectName::unqualified(Name { text: name.into(), pos });
-                self.session.and_then(|s| s.resolve_type(&name).ok().flatten()).map(|t| t.id())
-            })),
+            ("pg_typeof", 1) => builtin::type_of(bound[0].1, self.session),
             ("localtimestamp", 0) => constant(Value::Timestamp(zone::to_local(started())), DataType::Timestamp(6)),
             ("current_time", 0) => constant(Value::TimeTz(datetime::TimeTz::at(started())), DataType::TimeTz(6)),
             ("localtime", 0) => constant(Value::Time(zone::to_local(started()).rem_euclid(DAY)), DataType::Time(6)),
@@ -1799,7 +1847,7 @@ impl<'a> Binder<'a> {
             ("session_user", 0) => self.role_call(RoleFn::SessionUser, Vec::new()),
             ("system_user", 0) => self.role_call(RoleFn::SystemUser, Vec::new()),
             (n, count) if n == "pg_has_role" && matches!(count, 2 | 3) || Ask::named(n).is_some_and(|a| a.takes(count)) => {
-                let args = decay_args(bound);
+                let args = self.named_objects(n, decay_args(bound))?;
                 if !routine::fits(&[DataType::Text; 4][..args.len()], &args) {
                     return Err(missing());
                 }
@@ -1879,8 +1927,10 @@ impl<'a> Binder<'a> {
                 }
             }
             ("nextval" | "setval", n) if n == 1 && name == "nextval" || (n == 2 || n == 3) && name == "setval" => {
-                let Bound::Const(Value::Text(seq)) = &bound[0].0 else {
-                    return Err(sql_err("0A000", format!("{name}() supports only a constant sequence name")));
+                let seq = match &bound[0].0 {
+                    Bound::Const(Value::Text(s)) => s,
+                    Bound::Const(Value::Reg(r)) => &*r.text,
+                    _ => return Err(sql_err("0A000", format!("{name}() supports only a constant sequence name"))),
                 };
                 let (seq_schema, seq_name) = parse_regclass(seq)?;
                 let seq = self.sequence(seq_schema.as_deref(), &seq_name, name)?;
@@ -1905,8 +1955,8 @@ impl<'a> Binder<'a> {
                 }
                 let seq = match bound.first() {
                     None => None,
-                    Some((Bound::Const(Value::Text(s)), _, _)) => {
-                        let (schema, seq) = parse_regclass(s)?;
+                    Some((Bound::Const(v @ (Value::Text(_) | Value::Reg(_))), _, _)) => {
+                        let (schema, seq) = parse_regclass(&v.to_string())?;
                         let s = session.known_sequence(schema.as_deref(), &seq)?;
                         privileges::check_sequence(session, &s.0, privileges::USAGE | privileges::SELECT)?;
                         Some(s)
@@ -1962,6 +2012,43 @@ impl<'a> Binder<'a> {
         let types: Vec<_> = args.iter().map(|a| a.1.name()).collect();
         let missing = format!("function {name}({}) does not exist or is not supported", types.join(", "));
         builtin::bind(name, args)?.ok_or_else(|| no_match(missing))
+    }
+
+    /// Obiekty i role podane w `has_*_privilege` numerem (`oid`, `regclass`) zamienia na nazwy.
+    #[inline(never)]
+    fn named_objects(&self, function: &str, args: Vec<Typed>) -> Result<Vec<Typed>> {
+        let numeric = |a: &Typed| matches!(a.1, Ty::Is(t) if t.is_oid() || t.is_int());
+        if !args.iter().any(numeric) {
+            return Ok(args);
+        }
+        let session = self.session.ok_or_else(|| sql_err("0A000", format!("cannot use {function}() here")))?;
+        let ask = Ask::named(function);
+        let own = ask.map_or(2, Ask::arguments);
+        let first = args.len() - own;
+        let mut out: Vec<Typed> = Vec::with_capacity(args.len());
+        for (i, a) in args.into_iter().enumerate() {
+            if !numeric(&a) {
+                out.push(a);
+                continue;
+            }
+            let text = |e| typed(e, Ty::Is(DataType::Text));
+            out.push(match (ask, i.checked_sub(first)) {
+                (_, None) | (None, Some(0)) => text(pg::name_of(session, RegKind::Role, a.0)?),
+                (Some(Ask::Database), Some(0)) => text(pg::database_name(session, a.0)?),
+                (Some(Ask::Column), Some(1)) => text(pg::column_of(session, out[first].0.clone(), a.0)?),
+                (Some(ask), Some(0)) => {
+                    let kind = match ask {
+                        Ask::Schema => RegKind::Namespace,
+                        Ask::Function => RegKind::Procedure,
+                        Ask::Type => RegKind::Type,
+                        _ => RegKind::Class,
+                    };
+                    text(pg::name_of(session, kind, a.0)?)
+                }
+                _ => a,
+            });
+        }
+        Ok(out)
     }
 
     #[inline(never)]
@@ -2282,7 +2369,12 @@ impl<'a> Binder<'a> {
                 None => q.text.clone(),
             };
             let missing = || sql_err_at("42703", format!("column {shown}.{} does not exist", name.text), name.pos);
-            let i = t.table.column(&name.text).ok_or_else(missing)?;
+            let Some(i) = t.table.column(&name.text) else {
+                return match self.table_oid(t, name)? {
+                    Some(found) => Ok(Some(found)),
+                    None => Err(missing()),
+                };
+            };
             if twice(t, i) {
                 return Err(ambiguous());
             }
@@ -2308,7 +2400,30 @@ impl<'a> Binder<'a> {
         if repeated || found.next().is_some() {
             return Err(ambiguous());
         }
+        if first.is_none() && name.text == "tableoid" {
+            let mut found = None;
+            for t in self.tables {
+                if let Some(one) = self.table_oid(t, name)? && found.replace(one).is_some() {
+                    return Err(ambiguous());
+                }
+            }
+            return Ok(found);
+        }
         Ok(first)
+    }
+
+    /// Kolumna systemowa `tableoid` tabeli; widok, podzapytanie i funkcja jej nie mają.
+    #[cold]
+    #[inline(never)]
+    fn table_oid(&self, t: &ScopeTable, name: &Name) -> Result<Option<(Bound, DataType, Derivation)>> {
+        let (Some(s), "tableoid", false) = (self.session, name.text.as_str(), t.table.schema.is_empty()) else { return Ok(None) };
+        // opis z FROM bywa złożony z kolumn podzapytania albo widoku; prawdziwa tabela ma korzeń albo definicję partycji
+        if t.table.root == 0 && t.table.scheme.is_none() && t.table.schema != "pg_catalog" {
+            return Ok(None);
+        }
+        let columns = (0..t.table.columns.len()).map(|i| Bound::Column(t.offset + i)).collect();
+        let (e, _, d) = pg::table_oid(s, t.table, columns, matches!(t.row, TableRow::Nullable))?;
+        Ok(Some((e, DataType::Oid, d)))
     }
 
     pub fn column(&self, schema: Option<&Name>, table: Option<&Name>, name: &Name) -> Result<Typed> {
@@ -2619,6 +2734,10 @@ impl<'a> Binder<'a> {
     }
 
     pub(super) fn explicit_cast(&self, e: Typed, to: DataType) -> Result<Typed> {
+        if let DataType::Reg(_) = to.element().unwrap_or(to) {
+            let session = self.session.ok_or_else(|| sql_err("0A000", format!("cannot cast to {} here", to.shown())))?;
+            return pg::bind_reg(session, e, to);
+        }
         let storage_to = to.storage_type();
         let string = |t: DataType| t.is_string() || t.is_bits();
         let (e, ty, d) = match e.1 {
@@ -3092,6 +3211,10 @@ pub trait RunSubquery {
     fn call(&self, f: &Function, args: Vec<Value>) -> Result<Value>;
     /// To samo dla funkcji, która zwraca wiersze.
     fn call_rows(&self, f: &Function, args: Vec<Value>) -> Result<Vec<Vec<Value>>>;
+    /// Liczba stron drzewa; 0 = całego pliku.
+    fn pages(&self, root: u64) -> Result<u64>;
+    /// To samo dla indeksu HNSW.
+    fn graph_pages(&self, ix: &super::catalog::Index) -> Result<u64>;
 }
 
 /// Wynik porównania `left op ANY/ALL (values)` z logiką trójwartościową.
@@ -3302,6 +3425,7 @@ fn eval_rare<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<V
         Bound::RestorePoint(r) => Cow::Owned(restore_point(r, row, cx)?),
         Bound::Advisory(c) => Cow::Owned(c.run(row, cx)?),
         Bound::Role(c) => Cow::Owned(c.run(row, cx)?),
+        Bound::Pg(c) => Cow::Owned(c.run(row, cx)?),
         Bound::Json(c) => Cow::Owned(jsonfn::eval_json(c, row, cx)?),
         Bound::Call(c) => Cow::Owned(func::eval_call(c, row, cx)?),
         Bound::Ts(c) => Cow::Owned(tsfn::eval_ts(c, row, cx)?),

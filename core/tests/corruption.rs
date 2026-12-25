@@ -142,6 +142,11 @@ const SETUP: &[&str] = &[
     "COMMENT ON FUNCTION score_of(text) IS 'by name'",
     "COMMENT ON VIEW aux.note_v IS 'notes view'",
     "COMMENT ON TRIGGER person_cap_score ON person IS 'cap'",
+    "CREATE TABLE numbered (o oid PRIMARY KEY, many oid[])",
+    "INSERT INTO numbered SELECT g::text::oid, ARRAY[g::text::oid, NULL, 7] FROM generate_series(1, 40) g",
+    "CREATE INDEX ON numbered (many)",
+    "CREATE INDEX ON numbered USING gin (many)",
+    "CREATE VIEW seen_as AS SELECT 'pg_class'::regclass AS r, pg_typeof(o) AS t, tableoid AS n FROM numbered",
 ];
 
 const QUERIES: &[&str] = &[
@@ -206,6 +211,14 @@ const QUERIES: &[&str] = &[
     "SELECT * FROM sales ORDER BY day LIMIT 9",
     "SELECT * FROM sales WHERE day > '2026-01-10' AND kind = 'b'",
     "SELECT count(*) FROM sales_new",
+    "SELECT * FROM numbered WHERE o > 5 OR many @> '{7}'",
+    "SELECT * FROM seen_as",
+    "SELECT oid::regclass, pg_get_viewdef(oid), relacl FROM pg_class WHERE oid > 16383",
+    "SELECT attrelid::regclass, attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid > 16383",
+    "SELECT pg_get_indexdef(indexrelid), indclass, indkey FROM pg_index",
+    "SELECT pg_get_constraintdef(oid) FROM pg_constraint",
+    "SELECT oid::regprocedure, pg_get_functiondef(oid) FROM pg_proc WHERE oid > 16383 AND prokind <> 'a'",
+    "SELECT t.*, p.* FROM pg_depend t, pg_policies p, pg_trigger g LIMIT 200",
 ];
 
 const WRITES: &[&str] = &[

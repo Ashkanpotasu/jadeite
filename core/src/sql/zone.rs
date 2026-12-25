@@ -426,12 +426,24 @@ fn iana(name: &str) -> Option<Arc<Rules>> {
     Some(rules)
 }
 
+/// Strefy z bazy IANA w chwili `now`: nazwa, skrót, przesunięcie w sekundach, czy czas letni (`pg_timezone_names`).
+pub fn listed(now: i64) -> Vec<(&'static str, String, i64, bool)> {
+    let t = now.div_euclid(SECOND);
+    let one = |name: &'static str| {
+        let rules = iana(name)?;
+        let kind = &rules.kinds[rules.last_change(t).map_or(0, |c| c.1)];
+        Some((name, kind.name.clone(), kind.offset, kind.summer))
+    };
+    jiff_tzdb::available().filter_map(one).collect()
+}
+
 /// Rodzaj czasu w strefie, np. CET albo CEST.
 #[derive(Debug, PartialEq)]
 struct Kind {
     /// Sekundy na wschód od UTC.
     offset: i64,
     name: String,
+    summer: bool,
 }
 
 /// Historia zmian czasu w strefie i reguła na przyszłość.
@@ -572,7 +584,7 @@ fn posix(text: &str) -> Option<Rules> {
     let mut p = Posix(text);
     let name = p.name()?;
     let offset = -p.offset()?;
-    let mut rules = Rules { changes: vec![], kinds: vec![Kind { offset, name }], yearly: None };
+    let mut rules = Rules { changes: vec![], kinds: vec![Kind { offset, name, summer: false }], yearly: None };
     if p.0.is_empty() {
         return Some(rules);
     }
@@ -589,7 +601,7 @@ fn posix(text: &str) -> Option<Rules> {
     if !p.0.is_empty() {
         return None;
     }
-    rules.kinds.push(Kind { offset: summer, name });
+    rules.kinds.push(Kind { offset: summer, name, summer: true });
     let yearly = Yearly { start, end, standard: 0, summer: 1 };
     // czas letni dłuższy niż rok (`XXX3EDT4,0/0,J365/23`) trwa zawsze
     let gap = |y: i64, length: i64| yearly.end.in_year(y) - yearly.start.in_year(y) >= length * DAY_SECONDS + offset - summer;
@@ -683,7 +695,7 @@ fn tzif(data: &[u8]) -> Option<Rules> {
     for info in infos.as_chunks::<6>().0 {
         let offset = i32::from_be_bytes(info[..4].try_into().ok()?);
         let name = names.get(usize::from(info[5])..)?.split(|&b| b == 0).next()?;
-        kinds.push(Kind { offset: offset.into(), name: String::from_utf8(name.to_vec()).ok()? });
+        kinds.push(Kind { offset: offset.into(), name: String::from_utf8(name.to_vec()).ok()?, summer: info[4] != 0 });
     }
     let mut changes = Vec::with_capacity(times);
     for (at, &kind) in at.as_chunks::<8>().0.iter().zip(kind) {

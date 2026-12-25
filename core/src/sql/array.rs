@@ -77,9 +77,17 @@ pub struct Array {
     elem: DataType,
     dims: Vec<Dimension>,
     items: Vec<Value>,
+    /// `int2vector` i `oidvector` z `pg_catalog`: liczby w tekście są rozdzielone spacjami (`1 2`).
+    spaced: bool,
 }
 
 impl Array {
+    /// Wartość typu `int2vector` albo `oidvector`: liczona od zera.
+    pub(crate) fn spaced(elem: DataType, items: Vec<Value>) -> Array {
+        let dims = if items.is_empty() { Vec::new() } else { vec![Dimension { len: items.len() as u32, lower: 0 }] };
+        Array { elem, dims, items, spaced: true }
+    }
+
     /// Tablica jednowymiarowa z dolnym indeksem 1 (pusta lista = pusta tablica). Elementy muszą być typu `elem`
     /// albo NULL – sprawdza to wykonanie zapytania, które dostaje tablicę jako parametr.
     pub fn new(elem: DataType, items: Vec<Value>) -> Array {
@@ -87,7 +95,7 @@ impl Array {
             0 => Vec::new(),
             n => vec![Dimension { len: u32::try_from(n).unwrap_or(u32::MAX), lower: 1 }],
         };
-        Array { elem: elem.element().unwrap_or(elem).general(), dims, items }
+        Array { elem: elem.element().unwrap_or(elem).general(), dims, items, spaced: false }
     }
 
     /// Pusta tablica.
@@ -99,7 +107,7 @@ impl Array {
     pub fn with_dims(elem: DataType, dims: Vec<Dimension>, items: Vec<Value>) -> Result<Array> {
         check_dims(&dims, items.len())?;
         let dims = if items.is_empty() { Vec::new() } else { dims };
-        Ok(Array { elem: elem.element().unwrap_or(elem).general(), dims, items })
+        Ok(Array { elem: elem.element().unwrap_or(elem).general(), dims, items, spaced: false })
     }
 
     /// Typ elementów (bez parametrów, jak w PostgreSQL – długość `varchar(n)` należy do kolumny).
@@ -137,7 +145,7 @@ impl Array {
     /// Ta sama tablica z elementami zamienionymi przez `f` (rzutowanie) i nowym typem elementów.
     pub(crate) fn map(self, elem: DataType, mut f: impl FnMut(Value) -> Result<Value>) -> Result<Array> {
         let items = self.items.into_iter().map(|v| if v.is_null() { Ok(v) } else { f(v) }).collect::<Result<_>>()?;
-        Ok(Array { elem: elem.general(), dims: self.dims, items })
+        Ok(Array { elem: elem.general(), dims: self.dims, items, spaced: false })
     }
 
     /// Element pod indeksami (po jednym na wymiar); `None` = poza tablicą albo zła liczba indeksów (wynik NULL).
@@ -187,7 +195,7 @@ impl Array {
             let mut k = index.len();
             loop {
                 if k == 0 {
-                    return Array { elem: self.elem, dims, items };
+                    return Array { elem: self.elem, dims, items, spaced: false };
                 }
                 k -= 1;
                 if index[k] < ranges[k].1 {
@@ -587,7 +595,7 @@ impl Array {
     /// `array_replace(a, old, new)`: zamienia wszystkie wystąpienia `old` na `new` (dowolne wymiary).
     pub(crate) fn replace_with(&self, old: &Value, new: &Value, coll: &Collation) -> Array {
         let items = self.items.iter().map(|v| if same_element(v, old, coll) { new.clone() } else { v.clone() }).collect();
-        Array { elem: self.elem, dims: self.dims.clone(), items }
+        Array { elem: self.elem, dims: self.dims.clone(), items, spaced: false }
     }
 
     /// `array_to_string(a, delim [, null_str])`.
@@ -694,7 +702,7 @@ impl Array {
         }
         let mut items = alloc_vec(total)?;
         items.resize(total, val);
-        Ok(Array { elem: elem.element().unwrap_or(elem).general(), dims, items })
+        Ok(Array { elem: elem.element().unwrap_or(elem).general(), dims, items, spaced: false })
     }
 
     /// `trim_array(a, n)`: usuwa `n` ostatnich elementów wzdłuż pierwszego wymiaru.
@@ -718,7 +726,7 @@ impl Array {
             d.lower = 1;
         }
         let items = self.items[..new_len as usize * stride].to_vec();
-        Ok(Array { elem: self.elem, dims, items })
+        Ok(Array { elem: self.elem, dims, items, spaced: false })
     }
 
     /// `array_reverse(a)`: odwraca plastry wzdłuż pierwszego wymiaru.
@@ -731,7 +739,7 @@ impl Array {
         for chunk in self.items.chunks_exact(stride).rev() {
             items.extend_from_slice(chunk);
         }
-        Array { elem: self.elem, dims: self.dims.clone(), items }
+        Array { elem: self.elem, dims: self.dims.clone(), items, spaced: false }
     }
 
     /// `array_sort(a, desc, nulls_first)`: sortuje plastry wzdłuż pierwszego wymiaru.
@@ -747,7 +755,7 @@ impl Array {
                 (false, true) => if nulls_first { Ordering::Greater } else { Ordering::Less },
                 (false, false) => if desc { coll.compare_value(b, a) } else { coll.compare_value(a, b) },
             });
-            return Array { elem: self.elem, dims: self.dims.clone(), items };
+            return Array { elem: self.elem, dims: self.dims.clone(), items, spaced: false };
         }
         let stride = self.items.len() / self.dims[0].len as usize;
         let mut slices: Vec<&[Value]> = self.items.chunks_exact(stride).collect();
@@ -759,7 +767,7 @@ impl Array {
         for s in slices {
             items.extend_from_slice(s);
         }
-        Array { elem: self.elem, dims: self.dims.clone(), items }
+        Array { elem: self.elem, dims: self.dims.clone(), items, spaced: false }
     }
 
     /// `array_shuffle(a)`: losowo tasuje plastry wzdłuż pierwszego wymiaru.
@@ -778,7 +786,7 @@ impl Array {
         for idx in order {
             items.extend_from_slice(&self.items[idx * stride..(idx + 1) * stride]);
         }
-        Ok(Array { elem: self.elem, dims: self.dims.clone(), items })
+        Ok(Array { elem: self.elem, dims: self.dims.clone(), items, spaced: false })
     }
 
     /// `array_sample(a, n)`: losuje `n` plastrów bez powtórzeń wzdłuż pierwszego wymiaru.
@@ -803,7 +811,7 @@ impl Array {
         }
         let mut dims = self.dims.clone();
         dims[0] = Dimension { len: take as u32, lower: 1 };
-        Ok(Array { elem: self.elem, dims, items })
+        Ok(Array { elem: self.elem, dims, items, spaced: false })
     }
 
     /// Dokłada skalarny element (używane przez `array_agg(skalar)`).
@@ -1020,6 +1028,12 @@ pub(super) fn element_text(v: &Value) -> Cow<'_, str> {
 
 impl fmt::Display for Array {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.spaced {
+            for (i, v) in self.items.iter().enumerate() {
+                write!(f, "{}{v}", if i > 0 { " " } else { "" })?;
+            }
+            return Ok(());
+        }
         if self.dims.is_empty() {
             return f.write_str("{}");
         }
@@ -1085,7 +1099,7 @@ pub(crate) fn parse(s: &str, elem: DataType) -> Result<Array> {
     }
     let dims = if items.is_empty() { Vec::new() } else { dims };
     check_dims(&dims, items.len())?;
-    Ok(Array { elem: elem.general(), dims, items })
+    Ok(Array { elem: elem.general(), dims, items, spaced: false })
 }
 
 struct TextParser<'a> {
@@ -1372,7 +1386,7 @@ pub(crate) fn decode_with(
             _ => Value::Null,
         });
     }
-    Some(Array { elem: elem.general(), dims, items })
+    Some(Array { elem: elem.general(), dims, items, spaced: false })
 }
 
 #[cfg(test)]

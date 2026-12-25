@@ -230,12 +230,17 @@ impl Out {
                 // tekst liczy rdzeń, żeby Java nie powtarzała reguł cytowania i indeksów array_out
                 self.str(&a.to_string());
             }
+            // numer obiektu katalogu: w Javie zwykły `Long`
+            Value::Oid(n) => {
+                self.u8(4);
+                self.i64(i64::from(*n));
+            }
             Value::Enum(e) => {
                 self.u8(27);
                 self.str(&e.label);
             }
             // zakresy i adresy: tekst z nazwą typu w opisie kolumny, jak `ENUM`
-            Value::Range(_) | Value::Multirange(_) | Value::Inet(_) => {
+            Value::Range(_) | Value::Multirange(_) | Value::Inet(_) | Value::Reg(_) => {
                 self.u8(27);
                 self.str(&v.to_string());
             }
@@ -329,12 +334,13 @@ impl Out {
                 self.u8(26);
                 self.data_type_with(a.element(), enums);
             }
-            DataType::Enum(_) | DataType::Range(_) | DataType::Multirange(_) | DataType::Inet | DataType::Cidr => {
+            DataType::Enum(_) | DataType::Range(_) | DataType::Multirange(_) | DataType::Inet | DataType::Cidr | DataType::Reg(_) => {
                 self.u8(28);
                 let name = enums.wire_type_name(ty).unwrap_or_else(|| "enum".into());
                 self.str(&name);
             }
             DataType::Record => self.u8(29),
+            DataType::Oid => self.u8(32),
             DataType::Composite(_) => {
                 self.u8(30);
                 self.str(&enums.wire_type_name(ty).unwrap_or_default());
@@ -518,6 +524,7 @@ impl<'a> In<'a> {
                 (_, Value::Array(_)) => return Err(protocol("nested array value")),
                 (DataType::Char(_), Value::Text(s)) => Value::Char(s),
                 (DataType::Text | DataType::Varchar(_), Value::Char(s)) => Value::Text(s),
+                (DataType::Oid, Value::BigInt(n)) => Value::Oid(u32::try_from(n).map_err(|_| protocol("object number out of range"))?),
                 (e, v) if value_matches(e, &v) => v,
                 _ => return Err(protocol("array element type mismatch")),
             };
@@ -640,6 +647,7 @@ fn elem_kind(t: DataType) -> u8 {
         DataType::Timestamptz(_) => 12,
         DataType::Uuid => 13,
         DataType::TimeTz(_) => 31,
+        DataType::Oid => 32,
         DataType::Json => 14,
         DataType::Jsonb => 15,
         DataType::Real => 16,
@@ -654,7 +662,7 @@ fn elem_kind(t: DataType) -> u8 {
         DataType::VarBit(_) => 25,
         DataType::Jsonpath => 27,
         // elementy typu złożonego i zakresy też idą jako tekst razem z nazwą typu
-        DataType::Enum(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_) | DataType::Inet | DataType::Cidr => 28,
+        DataType::Enum(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_) | DataType::Inet | DataType::Cidr | DataType::Reg(_) => 28,
         DataType::Record => 29,
         _ => 5,
     }
@@ -677,6 +685,7 @@ fn elem_type(kind: u8) -> Result<DataType, Error> {
         12 => DataType::Timestamptz(6),
         13 => DataType::Uuid,
         31 => DataType::TimeTz(6),
+        32 => DataType::Oid,
         14 => DataType::Json,
         15 => DataType::Jsonb,
         16 => DataType::Real,

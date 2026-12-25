@@ -487,6 +487,65 @@ fn dump(db: &Db, s: &Session) -> Result<String, String> {
     Ok(out)
 }
 
+fn read(s: &Session, sql: &str) -> Result<Vec<String>, String> {
+    let rows = s.query(sql, &[]).and_then(|r| r.collect::<Result<Vec<_>, _>>()).map_err(|e| format!("{sql}: {} {e}", e.sqlstate()))?;
+    Ok(rows.iter().map(|r| format!("{:?}", r.values())).collect())
+}
+
+/// Katalogi zgadzają się między sobą: każdy numer jest jeden i wskazuje coś, co istnieje.
+fn check_catalog(s: &Session) -> Result<(), String> {
+    for wrong in [
+        "SELECT 'twice', oid::text FROM (SELECT 1 AS c, oid FROM pg_class UNION ALL SELECT 2, oid FROM pg_type UNION ALL SELECT 3, oid FROM pg_proc \
+         UNION ALL SELECT 4, oid FROM pg_constraint UNION ALL SELECT 5, oid FROM pg_trigger UNION ALL SELECT 6, oid FROM pg_namespace) x GROUP BY c, oid HAVING count(*) > 1",
+        "SELECT relname FROM pg_class c WHERE relnamespace NOT IN (SELECT oid FROM pg_namespace) OR relowner NOT IN (SELECT oid FROM pg_roles)",
+        "SELECT c.oid, c.relnatts, count(a.attrelid) FROM pg_class c LEFT JOIN pg_attribute a ON a.attrelid = c.oid GROUP BY c.oid, c.relnatts HAVING c.relnatts <> count(a.attrelid)",
+        "SELECT attrelid, attname FROM pg_attribute WHERE atttypid NOT IN (SELECT oid FROM pg_type) OR attrelid NOT IN (SELECT oid FROM pg_class)",
+        "SELECT indexrelid FROM pg_index WHERE indexrelid NOT IN (SELECT oid FROM pg_class WHERE relkind IN ('i', 'I')) OR indrelid NOT IN (SELECT oid FROM pg_class) \
+         OR EXISTS (SELECT 1 FROM unnest(indclass) c WHERE c NOT IN (SELECT oid FROM pg_opclass))",
+        "SELECT conname FROM pg_constraint WHERE conrelid <> 0 AND conrelid NOT IN (SELECT oid FROM pg_class) OR contype IN ('p', 'u', 'x', 'f') AND conindid NOT IN (SELECT oid FROM pg_class) \
+         OR contypid <> 0 AND contypid NOT IN (SELECT oid FROM pg_type) OR pg_get_constraintdef(oid) IS NULL",
+        "SELECT typname FROM pg_type WHERE typrelid <> 0 AND typrelid NOT IN (SELECT oid FROM pg_class) OR typbasetype <> 0 AND typbasetype NOT IN (SELECT oid FROM pg_type)",
+        "SELECT proname FROM pg_proc WHERE prorettype NOT IN (SELECT oid FROM pg_type) OR EXISTS (SELECT 1 FROM unnest(proargtypes) t WHERE t NOT IN (SELECT oid FROM pg_type))",
+        "SELECT tgname FROM pg_trigger WHERE tgrelid NOT IN (SELECT oid FROM pg_class) OR tgfoid NOT IN (SELECT oid FROM pg_proc)",
+        "SELECT polname FROM pg_policy WHERE polrelid NOT IN (SELECT oid FROM pg_class)",
+        "SELECT adrelid FROM pg_attrdef d WHERE NOT EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = d.adrelid AND a.attnum = d.adnum AND a.atthasdef)",
+        "SELECT inhrelid FROM pg_inherits WHERE inhrelid NOT IN (SELECT oid FROM pg_class) OR inhparent NOT IN (SELECT oid FROM pg_class)",
+        "SELECT * FROM pg_depend WHERE classid = 1259 AND objid NOT IN (SELECT oid FROM pg_class) OR refclassid = 1259 AND refobjid NOT IN (SELECT oid FROM pg_class) \
+         OR refclassid = 2606 AND refobjid NOT IN (SELECT oid FROM pg_constraint) OR refclassid = 1255 AND refobjid NOT IN (SELECT oid FROM pg_proc)",
+        "SELECT * FROM pg_description WHERE classoid = 1259 AND objoid NOT IN (SELECT oid FROM pg_class) OR classoid = 1247 AND objoid NOT IN (SELECT oid FROM pg_type)",
+        "SELECT table_name FROM information_schema.tables t WHERE NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = relnamespace WHERE relname = table_name AND nspname = table_schema)",
+        "SELECT c.oid::regclass FROM pg_class c WHERE relkind <> 'c' AND c.oid::regclass::text::regclass <> c.oid",
+        "SELECT c.oid::regtype FROM pg_type c WHERE typtype NOT IN ('p', 'c') AND typelem NOT IN (SELECT oid FROM pg_type WHERE typtype = 'c') AND typname <> 'char' AND c.oid::regtype::text::regtype <> c.oid AND c.oid > 16383",
+    ] {
+        if let Some(r) = read(s, wrong)?.first() {
+            return Err(format!("pg_catalog does not agree with itself: {r}\n  {wrong}"));
+        }
+    }
+    Ok(())
+}
+
+/// Definicje obiektów z `pg_catalog`.
+fn definitions(s: &Session) -> Result<String, String> {
+    let mut out = String::new();
+    for definitions in [
+        "SELECT oid::regclass::text, relkind FROM pg_class WHERE oid > 16383",
+        "SELECT relowner AS x_privileges, relname, relacl::text FROM pg_class WHERE oid > 16383",
+        "SELECT indexrelid::regclass::text, pg_get_indexdef(indexrelid) FROM pg_index",
+        "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid) FROM pg_constraint",
+        "SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal",
+        "SELECT oid::regprocedure::text, CASE prokind WHEN 'a' THEN NULL ELSE pg_get_functiondef(oid) END FROM pg_proc WHERE oid > 16383",
+        "SELECT attrelid::regclass::text, attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid > 16383",
+        "SELECT attacl::text AS x_privileges, attrelid::regclass::text, attname FROM pg_attribute WHERE attrelid > 16383",
+        "SELECT * FROM pg_policies",
+        "SELECT schemaname, viewname, definition FROM pg_views WHERE schemaname NOT IN ('pg_catalog', 'information_schema')",
+    ] {
+        let mut lines = read(s, definitions)?;
+        lines.sort();
+        writeln!(out, "{definitions}: {lines:?}").unwrap();
+    }
+    Ok(out)
+}
+
 /// Czy to polityki wierszy (`FORCE`) nie pozwoliły właścicielowi?
 fn limited(e: &Error) -> bool {
     e.to_string().contains("row-level security policy")
@@ -608,7 +667,8 @@ fn round(seed: u64) -> Result<usize, String> {
         let own = |db: &Db| {
             let s = db.session();
             act(&s, owner);
-            dump(db, &s)
+            check_catalog(&s)?;
+            Ok::<_, String>(dump(db, &s)? + &definitions(&s)?)
         };
         let before = own(&db)?;
         db.close().unwrap();
@@ -628,7 +688,7 @@ fn round(seed: u64) -> Result<usize, String> {
 fn farewell(db: &Db, rng: &mut Rng) -> Result<(), String> {
     let s = db.session();
     let step = |sql: &str| s.execute(sql, &[]).map(drop).map_err(|e| format!("{sql}: {} {e}", e.sqlstate()));
-    let contents = || dump(db, &s).map(|d| d.lines().filter(|l| !l.contains("_privileges")).map(String::from).collect::<Vec<_>>());
+    let contents = || dump(db, &s).and_then(|d| Ok(d + &definitions(&s)?)).map(|d| d.lines().filter(|l| !l.contains("_privileges")).map(String::from).collect::<Vec<_>>());
     step("RESET search_path")?;
     let before = contents()?;
     step("REASSIGN OWNED BY dev, other TO other")?;
@@ -647,6 +707,7 @@ fn farewell(db: &Db, rng: &mut Rng) -> Result<(), String> {
         }
     }
     db.check_integrity().map_err(|e| format!("integrity: {e}"))?;
+    check_catalog(&s)?;
     let whole = dump(db, &s)?;
     if let Err(e) = s.execute("DROP OWNED BY dev, other CASCADE", &[]) {
         // typ złożony administratora nie zawsze może stracić atrybut, tak samo jak przy DROP TYPE ... CASCADE
@@ -654,6 +715,7 @@ fn farewell(db: &Db, rng: &mut Rng) -> Result<(), String> {
         return if refused && whole == dump(db, &s)? { Ok(()) } else { Err(format!("DROP OWNED CASCADE: {} {e}", e.sqlstate())) };
     }
     step("DROP ROLE dev, other")?;
+    check_catalog(&s)?;
     dump(db, &s)?;
     db.check_integrity().map_err(|e| format!("integrity: {e}"))?;
     Ok(())

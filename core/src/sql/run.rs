@@ -10,7 +10,7 @@ use std::sync::Arc;
 use super::access::{self, Choice, Cursor, Estimates, Place, Wanted, choose_access, conjuncts, equality_access};
 use super::order;
 use super::ast::{BinOp, JoinKind, SetKind};
-use super::catalog::{Part, Table};
+use super::catalog::{Index, Part, Table};
 use super::interval::Interval;
 use super::codec::{ALL_COLUMNS, Columns, decode_columns, decode_row, push_nullable, push_nullable_collated, row_key};
 use super::collation::Collation;
@@ -35,9 +35,10 @@ use super::types::{DataType, Value, float_overflow, out_of_range, real};
 use super::settings::Settings;
 use super::window;
 use super::zone;
-use crate::btree::Source;
+use crate::btree::{BTree, Root, Source};
 use crate::error::{Error, Result, sql_err};
 use crate::interrupt;
+use crate::pager::PageRead;
 
 /// Kontekst wykonania: skąd czytać strony i wartości parametrów.
 pub struct Cx<'a> {
@@ -479,6 +480,15 @@ impl RunSubquery for Cx<'_> {
 
     fn param(&self, i: usize) -> &Value {
         self.params.get(i).unwrap_or(&Value::Null)
+    }
+
+    fn pages(&self, root: u64) -> Result<u64> {
+        let mut p = self.source.borrow_mut();
+        if root == 0 { Ok(p.header().page_count) } else { BTree::new(&mut *p, Root::Fixed(root)).pages() }
+    }
+
+    fn graph_pages(&self, ix: &Index) -> Result<u64> {
+        super::hnsw::pages(&mut *self.source.borrow_mut(), ix)
     }
 
     fn run(&self, q: &Subquery, left: Option<&Value>, row: &[Value]) -> Result<Value> {

@@ -65,6 +65,7 @@ fn scalar_class(ty: DataType) -> Option<&'static str> {
         SmallInt => "int2_ops",
         Integer => "int4_ops",
         BigInt => "int8_ops",
+        Oid => "oid_ops",
         Numeric(_) => "numeric_ops",
         Real => "float4_ops",
         Double => "float8_ops",
@@ -132,7 +133,7 @@ impl Ops {
         const SCALARS: &[&str] = &[
             "int2_ops", "int4_ops", "int8_ops", "numeric_ops", "float4_ops", "float8_ops", "bool_ops", "text_ops", "varchar_ops", "bpchar_ops",
             "bytea_ops", "date_ops", "time_ops", "timetz_ops", "timestamp_ops", "timestamptz_ops", "interval_ops", "uuid_ops", "enum_ops",
-            "bit_ops", "varbit_ops", "inet_ops", "cidr_ops",
+            "bit_ops", "varbit_ops", "inet_ops", "cidr_ops", "oid_ops",
         ];
         if let Some(ops) = ALL[..4].iter().copied().find(|o| o.name(ty) == name) {
             return Some(if ops.accepts(ty) { Ok(ops) } else { Err(()) });

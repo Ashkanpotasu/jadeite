@@ -379,7 +379,6 @@ fn shown_limits(l: &[Limit]) -> String {
 
 impl Bounds {
     /// Jak `pg_get_expr(relpartbound)`: `FOR VALUES FROM (1) TO (10)`, `DEFAULT`.
-    #[expect(dead_code, reason = "dla pg_catalog (25c)")]
     pub fn text(&self) -> String {
         match self {
             Bounds::Default => "DEFAULT".into(),
@@ -555,6 +554,7 @@ fn value_hash(v: &Value, coll: &Collation, seed: u64) -> u64 {
         Value::Boolean(b) => hash_u32(u32::from(*b), seed),
         Value::SmallInt(n) => hash_u32(i32::from(*n) as u32, seed),
         Value::Integer(n) => hash_u32(*n as u32, seed),
+        Value::Oid(n) => hash_u32(*n, seed),
         // PostgreSQL liczy dni i chwile od 2000-01-01, a my od 1970-01-01
         Value::Date(n) => hash_u32(n.wrapping_sub(EPOCH_DAYS) as u32, seed),
         Value::BigInt(n) | Value::Time(n) => long(*n),

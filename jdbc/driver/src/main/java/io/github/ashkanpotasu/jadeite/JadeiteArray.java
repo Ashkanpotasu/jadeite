@@ -277,7 +277,7 @@ final class JadeiteArray implements Array {
                     }
                     yield Integer.valueOf(el.toString().strip());
                 }
-                case Wire.BIGINT -> {
+                case Wire.BIGINT, Wire.OID -> {
                     if (el instanceof Long l) {
                         yield l;
                     }
@@ -597,6 +597,7 @@ final class JadeiteArray implements Array {
             case "int2", "smallint" -> Wire.SMALLINT;
             case "int4", "int", "integer" -> Wire.INTEGER;
             case "int8", "bigint" -> Wire.BIGINT;
+            case "oid" -> Wire.OID;
             case "float4", "real" -> Wire.REAL;
             case "float8", "double", "double precision", "float" -> Wire.DOUBLE;
             case "numeric", "decimal", "dec" -> Wire.NUMERIC;
@@ -638,6 +639,7 @@ final class JadeiteArray implements Array {
             case Wire.SMALLINT -> "int2";
             case Wire.INTEGER -> "int4";
             case Wire.BIGINT -> "int8";
+            case Wire.OID -> "oid";
             case Wire.DOUBLE -> "float8";
             case Wire.REAL -> "float4";
             case Wire.TEXT -> "text";
@@ -672,7 +674,7 @@ final class JadeiteArray implements Array {
             case Wire.BOOLEAN -> Types.BOOLEAN;
             case Wire.SMALLINT -> Types.SMALLINT;
             case Wire.INTEGER -> Types.INTEGER;
-            case Wire.BIGINT -> Types.BIGINT;
+            case Wire.BIGINT, Wire.OID -> Types.BIGINT;
             case Wire.DOUBLE -> Types.DOUBLE;
             case Wire.REAL -> Types.REAL;
             case Wire.TEXT, Wire.VARCHAR -> Types.VARCHAR;
@@ -695,7 +697,7 @@ final class JadeiteArray implements Array {
             case Wire.BOOLEAN -> Boolean.class;
             case Wire.SMALLINT -> Short.class;
             case Wire.INTEGER -> Integer.class;
-            case Wire.BIGINT -> Long.class;
+            case Wire.BIGINT, Wire.OID -> Long.class;
             case Wire.DOUBLE -> Double.class;
             case Wire.REAL -> Float.class;
             case Wire.BYTEA -> byte[].class;

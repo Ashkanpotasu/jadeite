@@ -58,6 +58,8 @@ pub struct Code {
     /// `RETURNS void`.
     pub void: bool,
     pub has_writes: bool,
+    /// Treść czyta `TG_RELID`; bez tego nie szukamy numeru tabeli.
+    pub relid: bool,
     pub calls: Vec<String>,
     pub tables: Vec<String>,
     pub body: Block,
@@ -408,7 +410,6 @@ pub struct TriggerMeta<'a> {
     pub when: &'a str,
     pub level: &'a str,
     pub op: &'a str,
-    pub table_id: u32,
     pub table_schema: &'a str,
     pub table_name: &'a str,
     pub args: &'a [String],
@@ -444,7 +445,7 @@ impl Code {
         body: Block,
     ) -> Code {
         let (inputs, outputs) = (Vec::new(), Vec::new());
-        Code { vars, levels, conflict, snippets, args, inputs, outputs, void, has_writes, calls, tables, body, layout: RwLock::default() }
+        Code { vars, levels, conflict, snippets, args, inputs, outputs, void, has_writes, calls, tables, body, relid: false, layout: RwLock::default() }
     }
 
     /// Parametry i `FOUND` na początku wywołania; wyjściowe zaczynają od NULL-a.
@@ -931,7 +932,10 @@ pub fn call_trigger(
     slots.push(Slot::Value(Value::Text(meta.when.to_string())));
     slots.push(Slot::Value(Value::Text(meta.level.to_string())));
     slots.push(Slot::Value(Value::Text(meta.op.to_string())));
-    slots.push(Slot::Value(Value::Integer(meta.table_id as i32)));
+    slots.push(Slot::Value(match code.relid {
+        true => Value::Oid(host.shared.objects.dump(&mut *source, host.private, settings.search_path())?.relation_oid(meta.table_schema, meta.table_name)),
+        false => Value::Null,
+    }));
     slots.push(Slot::Value(Value::Text(meta.table_name.to_string())));
     slots.push(Slot::Value(Value::Text(meta.table_name.to_string())));
     slots.push(Slot::Value(Value::Text(meta.table_schema.to_string())));

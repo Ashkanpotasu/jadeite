@@ -302,7 +302,7 @@ fn uuid_versions_and_regclass_names() {
     ] {
         assert_eq!(text(db.query(sql, &[])), expected, "{sql}");
     }
-    assert_eq!(text(db.query("SELECT 's.n'::regclass", &[])), "42704 type \"regclass\" does not exist");
+    assert_eq!(text(db.query("SELECT 's.n'::regclass", &[])), "s.n");
     assert!(db.execute("CREATE INDEX ON s.t (uuidv7())", &[]).map_err(code).unwrap_err().starts_with("42P17"));
 }
 

@@ -773,6 +773,20 @@ fn calling_session(func: &str) -> Result<(SessionHandle, SyncMode)> {
     found.ok_or_else(|| sql_err("0A000", format!("{func}() requires a session: execute it through Db::session()")))
 }
 
+/// Znane parametry według nazw: wartość i czy wolno ją zmienić (`pg_settings`). Poza sesją tylko stałe.
+pub(crate) fn listed() -> Result<Vec<(String, String, bool)>> {
+    let mut out: Vec<_> = FIXED.iter().map(|f| (f.0.to_string(), f.1.to_string(), f.2 == Other::Ignore)).collect();
+    if let Ok((handle, sync)) = calling_session("pg_settings") {
+        let now = handle.current();
+        for name in NAMES {
+            out.push((name.to_string(), now.show(name, sync)?, true));
+        }
+        out.push(("application_name".into(), now.show("application_name", sync).unwrap_or_default(), true));
+    }
+    out.sort_unstable_by_key(|s| s.0.to_lowercase());
+    Ok(out)
+}
+
 /// `current_setting(nazwa [, brak dozwolony])`; `None` = parametru nie ma.
 pub(crate) fn current_setting(name: &str, missing_ok: bool) -> Result<Option<String>> {
     let (handle, sync) = calling_session("current_setting")?;

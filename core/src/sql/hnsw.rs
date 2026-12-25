@@ -1574,6 +1574,21 @@ pub fn has_waste<P: PageRead>(p: P, ix: &Index) -> Result<bool> {
     Ok(false)
 }
 
+/// Liczba stron indeksu: strona główna, strony węzłów i drzewo mapy.
+pub fn pages<P: PageRead>(p: P, ix: &Index) -> Result<u64> {
+    let mut g = Graph::open(p, ix)?;
+    let (mut page, mut seen) = (g.meta.first, 0u64);
+    while page != 0 {
+        seen += 1;
+        if seen > g.p.header().page_count {
+            return Err(corrupt("cycle in the page list"));
+        }
+        page = get_u64(g.page(page)?, OFF_NEXT);
+    }
+    let map = g.meta.map;
+    Ok(1 + seen + BTree::new(&mut g.p, Root::Fixed(map)).pages()?)
+}
+
 /// Numer korzenia drzewa `klucz wiersza → węzeł` w grafie HNSW.
 pub fn map_root<P: PageRead>(p: P, ix: &Index) -> Result<PageId> {
     Ok(Graph::open(p, ix)?.meta.map)
