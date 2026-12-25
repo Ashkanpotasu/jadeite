@@ -374,7 +374,7 @@ impl Owner {
             && (c.old_table.is_some() || c.new_table.is_some())
         {
             if t.is_partitioned() {
-                return wrong("partitioned table", "ROW triggers with transition tables are not supported on partitioned tables.");
+                return no("ROW triggers with transition tables are not supported on partitioned tables");
             }
             if t.parent.is_some() {
                 return no("ROW triggers with transition tables are not supported on partitions");

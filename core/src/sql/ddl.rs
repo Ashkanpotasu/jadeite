@@ -1466,7 +1466,6 @@ pub fn drop_tables(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists:
         }
     }
     targets.sort_by_key(|t| std::cmp::Reverse(t.above.len()));
-    partitions::check_removable(w, &targets.iter().collect::<Vec<_>>())?;
     let going: Vec<(String, String)> = targets.iter().map(|t| (t.schema.clone(), t.name.clone())).collect();
     for t in &targets {
         env.check_unused(w, &t.schema, &t.name, "DROP TABLE")?;
@@ -1482,10 +1481,14 @@ pub fn drop_tables(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists:
         // kaskada poprzedniej tabeli mogła zmienić tę (np. usunąć domenę jednej z kolumn), więc opis jest czytany od nowa
         let Some(t) = &catalog::load(&mut *w, schema, name)? else { continue };
         view::before_drop(w, env, &t.schema, &t.name, None, cascade, &going)?;
+        // na wiersze partycji wskazują też klucze do tabel nad nią, o ile te zostają
+        let mut aims = vec![(t.schema.as_str(), t.name.as_str())];
+        aims.extend(t.above.iter().map(|a| (a.schema.as_str(), a.name.as_str())).filter(|a| !going.iter().any(|(s, n)| (s.as_str(), n.as_str()) == *a)));
+        let aimed = |f: &ForeignKey| aims.contains(&(f.schema.as_str(), f.table.as_str()));
         for mut other in catalog::load_all(w)? {
             // tabele usuwane tą samą instrukcją nie przeszkadzają
             let goes = going.iter().any(|(gs, gn)| *gs == other.schema && *gn == other.name);
-            if other.same_as(&t.schema, &t.name) || !other.foreign.iter().any(|f| f.schema == t.schema && f.table == t.name) {
+            if other.same_as(&t.schema, &t.name) || !other.foreign.iter().any(aimed) {
                 continue;
             }
             if !goes && !cascade {
@@ -1495,7 +1498,7 @@ pub fn drop_tables(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists:
             }
             env.check_unused(w, &other.schema, &other.name, "DROP TABLE")?;
             rowlock::table(other.id, &other.name)?;
-            other.foreign.retain(|f| !(f.schema == t.schema && f.table == t.name));
+            other.foreign.retain(|f| !aimed(f));
             catalog::save_table(w, &other)?;
         }
         for name in t.columns.iter().filter_map(|c| c.sequence.as_ref()) {

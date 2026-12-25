@@ -639,9 +639,7 @@ fn farewell(db: &Db, rng: &mut Rng) -> Result<(), String> {
     let first = if rng.next(2) == 0 { "other" } else { "dev, other" };
     if let Err(e) = s.execute(&format!("DROP OWNED BY {first}"), &[]) {
         // 22: widok ze stałą, która po zmianie nazwy etykiety przestała być poprawna, zgłasza to już przy wiązaniu
-        // 23503: partycji, na której wiersze wskazuje klucz obcy, nie da się usunąć osobno
-        let partition = e.sqlstate() == "23503" && e.to_string().contains("removing partition");
-        if e.sqlstate() != "2BP01" && !e.sqlstate().starts_with("22") && !partition {
+        if e.sqlstate() != "2BP01" && !e.sqlstate().starts_with("22") {
             return Err(format!("DROP OWNED: {} {e}", e.sqlstate()));
         }
         if whole != dump(db, &s)? {
@@ -652,7 +650,7 @@ fn farewell(db: &Db, rng: &mut Rng) -> Result<(), String> {
     let whole = dump(db, &s)?;
     if let Err(e) = s.execute("DROP OWNED BY dev, other CASCADE", &[]) {
         // typ złożony administratora nie zawsze może stracić atrybut, tak samo jak przy DROP TYPE ... CASCADE
-        let refused = e.sqlstate() == "2BP01" && e.to_string().contains("cannot alter type") || e.sqlstate().starts_with("22") || e.to_string().contains("removing partition");
+        let refused = e.sqlstate() == "2BP01" && e.to_string().contains("cannot alter type") || e.sqlstate().starts_with("22");
         return if refused && whole == dump(db, &s)? { Ok(()) } else { Err(format!("DROP OWNED CASCADE: {} {e}", e.sqlstate())) };
     }
     step("DROP ROLE dev, other")?;

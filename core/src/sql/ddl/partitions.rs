@@ -617,8 +617,18 @@ pub(super) fn alter_family(w: &mut WriteView, env: Env, t: &mut Table, a: &Alter
     if t.parent.is_some() {
         refuse_inherited(w, t, a)?;
     }
-    if only && !children(t).is_empty() {
+    let mut only = only && !children(t).is_empty();
+    if only {
         refuse_only(t, a)?;
+    }
+    if let (Alter::DropConstraint { name, .. }, true) = (a, only) {
+        // jak w PostgreSQL: warunek CHECK zostaje w partycjach jako ich własny, a klucze i tak znikają z całej rodziny
+        only = t.checks.iter().any(|k| k.name == name.text);
+        for c in children(t).iter().filter(|_| only) {
+            let mut c = child(w, env, c)?;
+            c.checks.iter_mut().filter(|k| k.name == name.text).for_each(|k| k.origin = Origin::Own);
+            catalog::save_table(w, &c)?;
+        }
     }
     step(w, env, t, a, only)
 }
@@ -847,9 +857,6 @@ fn refuse_only(t: &Table, a: &Alter) -> Result<()> {
             _ => Ok(()),
         },
         Alter::DropColumn { name, .. } => hinted("cannot drop column from only the partitioned table when partitions exist", name.pos),
-        Alter::DropConstraint { name, .. } if has_constraint(t, &name.text) => {
-            hinted("cannot remove constraint from only the partitioned table when partitions exist", name.pos)
-        }
         Alter::Type { column, .. } => no(format!("type of inherited column \"{}\" must be changed in child tables too", column.text), column.pos),
         Alter::RenameColumn(name, _) => no(format!("inherited column \"{}\" must be renamed in child tables too", name.text), name.pos),
         Alter::RenameConstraint(name, _) if t.checks.iter().any(|k| k.name == name.text) => {
@@ -1035,7 +1042,7 @@ pub(super) fn forget(w: &mut WriteView, c: &Table) -> Result<()> {
 }
 
 /// Czy na wiersze partycji `gone` nie wskazuje klucz obcy przez tabelę, do której należą? Musi być sprawdzone przed ich usunięciem.
-pub(super) fn check_removable(w: &mut WriteView, gone: &[&Table]) -> Result<()> {
+fn check_removable(w: &mut WriteView, gone: &[&Table]) -> Result<()> {
     let mut leaving: Vec<u32> = Vec::new();
     for t in gone {
         leaving.push(t.id);

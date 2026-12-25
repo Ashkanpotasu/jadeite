@@ -432,3 +432,23 @@ fn format29_file_opens() {
         let _ = std::fs::remove_file(format!("{}{end}", path.display()));
     }
 }
+
+#[test]
+fn referenced_partition_needs_cascade() {
+    let db = db(&[
+        "CREATE TABLE p (a int, CONSTRAINT low CHECK (a < 50), PRIMARY KEY (a)) PARTITION BY RANGE (a)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (90)",
+        "CREATE TABLE c (a int REFERENCES p)",
+        "INSERT INTO p VALUES (1), (11)",
+        "INSERT INTO c VALUES (11)",
+    ]);
+    assert!(error(&db, "DROP TABLE p1").starts_with("2BP01"));
+    run(&db, &["DROP TABLE p1 CASCADE", "INSERT INTO c VALUES (99)", "DROP TABLE p2"]);
+    assert_eq!(rows(&db, "SELECT a FROM c ORDER BY a"), ["11", "99"]);
+    // ONLY zdejmuje warunek z tabeli głównej, a partycjom zostawia go jako własny
+    run(&db, &["CREATE TABLE p3 PARTITION OF p FOR VALUES FROM (0) TO (90)", "ALTER TABLE ONLY p DROP CONSTRAINT low"]);
+    assert!(error(&db, "INSERT INTO p VALUES (60)").starts_with("23514"));
+    run(&db, &["ALTER TABLE p3 DROP CONSTRAINT low", "INSERT INTO p VALUES (60)", "ALTER TABLE ONLY p DROP CONSTRAINT p_pkey", "INSERT INTO p VALUES (60)"]);
+    db.check_integrity().unwrap();
+}
