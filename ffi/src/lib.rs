@@ -745,6 +745,25 @@ pub unsafe extern "C" fn jd_last_commit(conn: u64, out_len: *mut usize) -> *mut 
     })
 }
 
+/// Powiadomienia z kanałów, których połączenie słucha (`LISTEN`, protokół 26); gdy żadnego nie ma, czeka najwyżej `wait` milisekund.
+/// Czekanie nie zajmuje połączenia. Odpowiedź: `[liczba u32]` i na każde `[kanał str][treść str]`.
+///
+/// # Safety
+/// `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_notifications(conn: u64, wait: u32, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |out| {
+        let mailbox = lock(&*self::conn(conn)?).mailbox();
+        let list = mailbox.take(Duration::from_millis(wait.into()));
+        out.u32(list.len() as u32);
+        for n in &list {
+            out.str(&n.channel);
+            out.str(&n.payload);
+        }
+        Ok(())
+    })
+}
+
 /// Odtworzenie bazy z kopii i archiwum WAL (8e), bez połączenia. Żądanie: `[cel str][kopia str][archiwum str]
 /// [hasło opt_str][rodzaj u8]` i dalej dla rodzaju `1` (chwila) `[mikrosekundy od 1970 i64]`, `2` (numer) `[numer i64]`,
 /// `3` (punkt) `[nazwa str]`; `0` = do końca archiwum. Odpowiedź: `[numer u64][chwila: 0 | 1 + mikrosekundy i64][zastosowane u64]`.
@@ -939,6 +958,7 @@ pub unsafe extern "C" fn jd_call(
             18 => jd_prune_archive(first, first_len, out_len),
             19 => jd_execute_batch(handle, first, first_len, second, second_len, c, d, out_len),
             20 => jd_import(handle, first, first_len, a, b, out_len),
+            21 => jd_notifications(handle, a, out_len),
             _ => reply(out_len, |_| Err(sql_error("08P01", format!("invalid message from the JDBC driver: function {function}")))),
         }
     }
@@ -1061,7 +1081,8 @@ mod tests {
         assert_eq!(at(18, 0, &[9], &[], 0, 0), Err("08P01".into()));
         at(2, c, &[], &[], 0, 0).unwrap();
         assert_eq!(at(8, c, &[], &[], 0, 0), Err("08003".into()));
-        for unknown in [0, 21, u32::MAX] {
+        assert_eq!(at(21, c, &[], &[], 0, 0), Err("08003".into()));
+        for unknown in [0, 22, u32::MAX] {
             assert_eq!(at(unknown, 0, &[], &[], 0, 0), Err("08P01".into()));
         }
     }

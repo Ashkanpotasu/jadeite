@@ -11,7 +11,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
     - Types: `money`, `xml`, `inet`.
     - Queries: `TABLESAMPLE`, and subqueries in `RETURNING`. (`ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP`, `FETCH ... WITH TIES`,
       `EXCLUDE` in window frames and windows based on another window work since 0.11.0.)
-    - Statements: `LOCK TABLE`, `PREPARE`, `DECLARE CURSOR`, `LISTEN` / `NOTIFY`, `ANALYZE` (the planner does not need it).
+    - Statements: `LOCK TABLE`, `PREPARE`, `DECLARE CURSOR`, `ANALYZE` (the planner does not need it).
     - `EXPLAIN` options other than `ANALYZE`, `COSTS`, `TIMING`, `SUMMARY` and `FORMAT TEXT` (no `BUFFERS`, `VERBOSE` or JSON output). `EXPLAIN ANALYZE` counts the time of triggers and foreign keys in the data-changing node, and does not
       show the join between the target and the `FROM` / `USING` source as a separate node.
     - Functions:
@@ -21,6 +21,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
     - Smaller syntax: strings such as `U&'\0041'` (use `E'\u0041'`), and a negative scale in `numeric(p, s)`.
     - `currval` and `lastval` (0.10.0) need a session (a JDBC connection, or `Db::session()` in Rust), and
       `currval` a constant name; after `ALTER SEQUENCE` or `TRUNCATE ... RESTART IDENTITY` they are undefined (`55000`) until the next `nextval`.
+- **`LISTEN` / `NOTIFY`** (0.12.0): notifications travel between connections of one process, or of one server. They need a session, like `currval`, and there is no `pg_backend_pid()`. They are kept in memory: when more than 64 MiB wait for a connection that listens but does not read them, `NOTIFY` to its channels fails (`54000`).
 - **Advisory locks** (0.11.0) and `setseed` need a session, like `currval`. The locks live in the memory of the process that opened the database. As in PostgreSQL, waiting for one has no time limit unless you set one (`setQueryTimeout`).
   A transaction that has already changed data keeps the only write slot while it waits, so take the advisory lock before the first change.
 - **No roles or privileges:** no `CREATE ROLE`, `GRANT` or row-level security. Access is controlled by the file, its password and the server password.

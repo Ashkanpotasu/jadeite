@@ -201,6 +201,37 @@ try (OutputStream out = Files.newOutputStream(Path.of("report.csv"))) {
 - An existing file is replaced by `COPY ... TO 'file'`, as in PostgreSQL, but Jadeite's own database files are refused.
 - In server mode the path is on the server. It must stay inside the server directory (`42501`), and existing files are not replaced (`58P02`).
 
+### Notifications
+
+With `LISTEN` and `NOTIFY` (0.12.0) one connection tells others that something happened, so nobody has to poll a table. A sender uses plain SQL, for example a trigger:
+
+```sql
+CREATE FUNCTION order_added() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_notify('orders', NEW.id::text);
+    RETURN NEW;
+END $$;
+CREATE TRIGGER order_added AFTER INSERT ON orders FOR EACH ROW EXECUTE FUNCTION order_added();
+```
+
+The receiver keeps its own connection and waits in its own thread. No polling of the database happens in between:
+
+```java
+try (Connection connection = DriverManager.getConnection("jdbc:jadeite:app.jdt"); Statement st = connection.createStatement()) {
+    st.execute("LISTEN orders");
+    JadeiteConnection jc = connection.unwrap(JadeiteConnection.class);
+    while (!Thread.currentThread().isInterrupted()) {
+        for (JadeiteNotification n : jc.getNotifications(10_000)) { // waits up to 10 seconds
+            System.out.println(n.channel() + ": " + n.payload());
+        }
+    }
+}
+```
+
+- As in PostgreSQL, notifications are sent when the transaction commits, and a rollback discards them. A repeated notification in one transaction arrives once.
+- With auto-commit off, `LISTEN` also needs a `commit()`, and nothing arrives while the listening connection is inside a transaction.
+- Embedded, sender and receiver must be in the same process. In server mode they can be on different machines.
+
 ### Moving a PostgreSQL database into Jadeite
 
 Create a plain SQL dump and load it (0.11.0). The database file is created if it does not exist:

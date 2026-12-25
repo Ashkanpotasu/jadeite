@@ -37,6 +37,7 @@ final class Native {
     private static final int PRUNE_ARCHIVE = 18;
     private static final int EXECUTE_BATCH = 19;
     private static final int IMPORT = 20;
+    private static final int NOTIFICATIONS = 21;
 
     private static final byte[] NONE = {};
 
@@ -184,6 +185,11 @@ final class Native {
     /** Numer ostatniej zatwierdzonej transakcji. */
     static long lastCommit(long conn) throws SQLException {
         return call(LAST_COMMIT, conn).readLong();
+    }
+
+    /** Powiadomienia ({@code jd_notifications}); odpowiedź czyta {@link Engine#readNotifications}. */
+    static Wire.Reader notifications(long conn, int wait) throws SQLException {
+        return call(NOTIFICATIONS, conn, NONE, NONE, wait, 0, 0, 0);
     }
 
     /** Odtworzenie bazy ({@code jd_restore}); żądanie zakodowane przez wołającego. */

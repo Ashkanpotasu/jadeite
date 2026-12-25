@@ -87,19 +87,21 @@ pub(crate) fn current_session() -> Option<Arc<Temp>> {
 pub(crate) struct Reading {
     pub(crate) session: Option<Arc<Temp>>,
     pub(crate) whole: bool,
+    /// Czytanie skończyło się błędem.
+    pub(crate) failed: bool,
 }
 
 impl Reading {
     /// Wynik niezależny od sesji.
-    pub(crate) const NONE: Reading = Reading { session: None, whole: false };
+    pub(crate) const NONE: Reading = Reading { session: None, whole: false, failed: false };
 
     pub(crate) fn current() -> Reading {
-        Reading { session: current_session(), whole: false }
+        Reading { session: current_session(), whole: false, failed: false }
     }
 
     pub(crate) fn end(&self) {
         if self.whole && let Some(t) = &self.session {
-            t.advisory.end_statement();
+            t.end_statement(!self.failed);
         }
     }
 }

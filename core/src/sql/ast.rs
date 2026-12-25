@@ -382,6 +382,10 @@ pub enum Statement {
     /// `RESET nazwa`; `None` = `RESET ALL`.
     Reset { name: Option<Name> },
     Show { name: Name },
+    Listen(String),
+    /// `None` = `UNLISTEN *`.
+    Unlisten(Option<String>),
+    Notify { channel: String, payload: String },
     /// `SAVEPOINT`, `RELEASE [SAVEPOINT]`, `ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT]` – wykonuje je transakcja.
     Savepoint(crate::sql::SavepointCommand),
     /// `SET CONSTRAINTS`; `None` = ALL.

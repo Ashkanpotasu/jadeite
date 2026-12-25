@@ -89,7 +89,7 @@ fn no_effect(on: CommentOn) -> Statement {
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
 const FUTURE_STATEMENTS: &[&str] = &[
     "analyze", "begin", "checkpoint", "close", "cluster", "commit", "deallocate", "declare", "discard", "end", "execute", "fetch",
-    "grant", "listen", "lock", "move", "notify", "prepare", "release", "revoke", "rollback", "savepoint", "start", "unlisten",
+    "grant", "lock", "move", "prepare", "release", "revoke", "rollback", "savepoint", "start",
     "vacuum",
 ];
 
@@ -99,6 +99,8 @@ pub struct Parsed {
     pub params: usize,
     /// Używa `nextval`/`setval`, więc nawet SELECT musi działać w transakcji piszącej.
     pub sequences: bool,
+    /// Woła `pg_notify`.
+    pub notifies: bool,
     /// Pierwsza klauzula `FOR UPDATE`/`FOR SHARE`... w instrukcji (gdziekolwiek, także w podzapytaniu)
     /// i czy któraś ma `NOWAIT`. Taki SELECT też potrzebuje pisarza.
     pub lock: Option<(LockStrength, bool)>,
@@ -212,6 +214,7 @@ pub fn parse_many(sql: &str) -> Result<Vec<Parsed>> {
             stmt,
             params,
             sequences,
+            notifies: p.notifies,
             lock,
             reusable: false,
             reusable_exists: false,
@@ -656,7 +659,7 @@ fn parse_within(sql: &str, outer: usize) -> Result<Parsed> {
     p.outer = outer;
     while p.eat_op(";") {}
     if p.peek() == &Tok::Eof {
-        return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false, lock: None, reusable: false, reusable_exists: false, plan: RwLock::default(), change: RwLock::default(), temps: Vec::new(), ignored: Vec::new() });
+        return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false, notifies: false, lock: None, reusable: false, reusable_exists: false, plan: RwLock::default(), change: RwLock::default(), temps: Vec::new(), ignored: Vec::new() });
     }
     let stmt = p.statement()?;
     let more = p.eat_op(";");
@@ -688,7 +691,7 @@ fn parse_within(sql: &str, outer: usize) -> Result<Parsed> {
         _ => None,
     });
     let temps = temps.collect();
-    Ok(Parsed { stmt, params: p.params, sequences: p.sequences, lock: p.lock, reusable, reusable_exists, plan: RwLock::default(), change: RwLock::default(), temps, ignored: p.ignored })
+    Ok(Parsed { stmt, params: p.params, sequences: p.sequences, notifies: p.notifies, lock: p.lock, reusable, reusable_exists, plan: RwLock::default(), change: RwLock::default(), temps, ignored: p.ignored })
 }
 
 fn is_plain_exists(s: &Select) -> bool {
@@ -779,6 +782,7 @@ struct Parser<'a> {
     outer: usize,
     params: usize,
     sequences: bool,
+    notifies: bool,
     /// Ile razy wywołano dotąd funkcję zwracającą wiersze (poza FROM).
     srfs: usize,
     lock: Option<(LockStrength, bool)>,
@@ -830,7 +834,7 @@ fn function(name: &str, args: Vec<Expr>, pos: usize) -> Expr {
 
 impl<'a> Parser<'a> {
     fn new(sql: &'a str) -> Result<Parser<'a>> {
-        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, outer: 0, params: 0, sequences: false, srfs: 0, lock: None, tallest: 0, no_subquery: None, tables: Vec::new(), ignored: Vec::new(), sequence_name: None })
+        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, outer: 0, params: 0, sequences: false, notifies: false, srfs: 0, lock: None, tallest: 0, no_subquery: None, tables: Vec::new(), ignored: Vec::new(), sequence_name: None })
     }
 
     // ------------------------------------------------------------ tokeny
@@ -1443,6 +1447,7 @@ impl<'a> Parser<'a> {
                 Err(self.unsupported(&format!("{} {}", word.to_uppercase(), what.to_uppercase())))
             }
             "set" | "reset" | "show" => self.session_command(),
+            "listen" | "unlisten" | "notify" => self.notification(&word),
             "savepoint" => {
                 self.advance();
                 Ok(Statement::Savepoint(SavepointCommand::Create(self.name()?.text)))
@@ -1608,6 +1613,28 @@ impl<'a> Parser<'a> {
         }
         let list = Box::new(Select { with: list.with, recursive: list.recursive, ..Select::default() });
         Ok(Statement::With { list, body })
+    }
+
+    /// `LISTEN kanał`, `UNLISTEN kanał | *`, `NOTIFY kanał [, 'treść']`.
+    fn notification(&mut self, word: &str) -> Result<Statement> {
+        self.advance();
+        if word == "unlisten" && self.eat_op("*") {
+            return Ok(Statement::Unlisten(None));
+        }
+        let channel = self.name()?.text;
+        Ok(match word {
+            "listen" => Statement::Listen(channel),
+            "unlisten" => Statement::Unlisten(Some(channel)),
+            _ => {
+                let mut payload = String::new();
+                if self.eat_op(",") {
+                    let Tok::String(s) = self.peek().clone() else { return Err(self.unexpected()) };
+                    self.advance();
+                    payload = s;
+                }
+                Statement::Notify { channel, payload }
+            }
+        })
     }
 
     /// `SET`, `RESET`, `SHOW` – ustawienia sesji (wykonuje je [`Session`](crate::Session), nie executor).
@@ -6251,6 +6278,7 @@ impl<'a> Parser<'a> {
         };
         let builtin = schema.as_ref().is_none_or(|s| s.text == "pg_catalog");
         self.sequences |= builtin && matches!(name.text.as_str(), "nextval" | "setval" | "pg_create_restore_point");
+        self.notifies |= builtin && name.text == "pg_notify";
         let pos = schema.as_ref().unwrap_or(&name).pos;
         let agg = (!order.is_empty() || filter.is_some()).then(|| Box::new(AggSpec { order, within, filter }));
         let call = Expr::Call { schema, name: name.text, args, star, distinct, variadic, agg, pos };

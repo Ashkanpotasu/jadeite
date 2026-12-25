@@ -23,7 +23,7 @@ interface Engine {
     // Rodzaje komunikatów TCP (klient → serwer); odpowiedź ma postać bufora biblioteki natywnej: [status][treść].
     int HANDSHAKE = 0, OPEN = 1, CLOSE = 2, EXECUTE = 3, FETCH = 4, CURSOR_CLOSE = 5, COMMIT = 6, ROLLBACK = 7,
             SET = 8, BACKUP = 9, CHANGE_PASSWORD = 10, CHECKPOINT = 11, LAST_COMMIT = 12, INDEXES = 13, PING = 14, CANCEL = 15, DESCRIBE = 16,
-            STOP_KEEP_ALIVE = 17, IMPORT = 18;
+            STOP_KEEP_ALIVE = 17, IMPORT = 18, NOTIFICATIONS = 19;
 
     // Kroki wczytywania skryptu (`importScript`)
     int IMPORT_START = 0, IMPORT_DATA = 1, IMPORT_END = 2, IMPORT_ABORT = 3;
@@ -98,6 +98,25 @@ interface Engine {
 
     /** Numer ostatniej zatwierdzonej transakcji. */
     long lastCommit(long conn) throws SQLException;
+
+    /**
+     * Powiadomienia z kanałów, których połączenie słucha; gdy żadnego nie ma, czeka najwyżej {@code wait} milisekund. Silnik zdalny
+     * może wrócić wcześniej, z pustą listą.
+     */
+    List<JadeiteNotification> notifications(long conn, int wait) throws SQLException;
+
+    /** Czyta odpowiedź {@code jd_notifications}. */
+    static List<JadeiteNotification> readNotifications(Wire.Reader r) {
+        int n = r.readInt();
+        if (n < 0 || n > r.remaining()) {
+            throw new java.nio.BufferUnderflowException();
+        }
+        List<JadeiteNotification> list = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            list.add(new JadeiteNotification(r.readString(), r.readString()));
+        }
+        return list;
+    }
 
     /** Indeksy wszystkich tabel widziane przez połączenie (z jego niezatwierdzonymi zmianami). */
     List<Index> indexes(long conn) throws SQLException;

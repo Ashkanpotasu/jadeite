@@ -163,6 +163,7 @@ PostgreSQL functions with PostgreSQL result types and error codes:
   PostgreSQL (`now() - interval '1 day'`). Formatting: `to_char` (datetimes, numbers and, since 0.6.0, intervals), `to_date`, `to_timestamp`
   (pattern and epoch seconds) with PostgreSQL template patterns (0.5.0). Since 0.11.0 also `make_date`, `make_time`, `make_timestamp`, `make_timestamptz`, `date_bin`,
   `clock_timestamp`, `statement_timestamp`, `OVERLAPS` and `extract(julian ...)`.
+- **`LISTEN` / `NOTIFY`** (0.12.0): connections tell each other about changes instead of polling a table, also from triggers with `pg_notify`. See [Getting started](getting-started.md#notifications).
 - **Advisory locks** (0.11.0): `pg_advisory_lock`, `pg_try_advisory_lock`, `pg_advisory_unlock` and the `_shared` and `_xact_` variants, for example to let only one instance of an application run a job.
   Session locks end with the connection, `_xact_` locks with the transaction. Two sessions waiting for each other get `40P01`.
 - **Other** (0.11.0): `pg_typeof`, `num_nulls`, `num_nonnulls`, `pg_sleep`, `uuid_extract_version`, `uuid_extract_timestamp`, and type names called as functions, such as `date(x)`.

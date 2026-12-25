@@ -1671,3 +1671,16 @@ Wpis ograniczenia ma w wartości wszystkie porównywane części, więc konflikt
 
 **Testy:** `tests/exclusion.rs`: na losowych wierszach ograniczenie odrzuca dokładnie to, co warunek policzony wprost na całej tabeli, a wszystkie operatory dają z indeksem to samo co bez niego (600 rund); plik `format28_exclusion.jdt`; indeksy i ograniczenia w `write_paths.rs`, `schema_changes.rs`,
 `differential.rs` i `corruption.rs`; Java `ExclusionTest`; sonda `exclusion.sql`.
+
+## 24e: `LISTEN` i `NOTIFY` (25 grudnia 2026, praca nocna)
+
+Jedno połączenie mówi drugiemu „w kanale `zlecenia` coś się stało”, więc aplikacja nie musi co chwilę pytać tabeli. Bez zmiany formatu pliku: powiadomienia żyją tylko w pamięci procesu. W Javie `getNotifications(limit czasu)` jak w pgjdbc (decyzja właściciela), w procesie i po TCP.
+
+**Zasady z PostgreSQL:** `NOTIFY` i `LISTEN` działają dopiero po commicie, a rollback, powrót do savepointu i złapany wyjątek w PL/pgSQL je cofają. To samo powiadomienie wysłane w transakcji dwa razy przychodzi raz. Sesja dostaje też własne, ale nigdy w trakcie swojej transakcji.
+
+**Jak to działa (`src/notify.rs`):** sesja zbiera powiadomienia w `Notifier`. Przed commitem bierze „kolejkę do ogłaszania” (`Turn`), a oddaje ją po ogłoszeniu, więc kolejność powiadomień to kolejność commitów, a kto dostał powiadomienie o wierszu, ten już go widzi.
+Zwykły commit sprawdza tylko jeden znacznik. `NOTIFY` bez zmian danych nie czeka na pisarza. `SELECT pg_notify(...)` jest liczone od razu w całości, bo inaczej nieprzeczytany wynik niczego by nie wysłał.
+
+**Czekanie w Javie** idzie porcjami po 250 ms: dzięki temu zamknięcie połączenia i `Thread.interrupt()` je kończą, a po TCP nie wygląda ono na zerwane połączenie (`socketTimeout`). Obudzenie po powiadomieniu jest natychmiastowe.
+
+**Testy:** `tests/notifications.rs` (m.in. cztery wątki piszące: komplet, kolejność i widoczność wierszy), Java `NotificationTest` (w procesie i przez serwer), sonda `notify.sql`.

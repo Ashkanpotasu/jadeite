@@ -59,6 +59,8 @@ public final class JadeiteConnection implements Connection {
     private boolean autoCommit = true;
     private boolean readOnly;
     private int isolation = TRANSACTION_READ_COMMITTED;
+    /** Co tyle milisekund czekanie na powiadomienie sprawdza, czy połączenie jeszcze istnieje i czy wątku nie przerwano. */
+    private static final int WAIT_PART = 250;
     /** Kawałek skryptu przekazywany silnikowi. */
     private static final int IMPORT_CHUNK = 1 << 20;
 
@@ -163,6 +165,39 @@ public final class JadeiteConnection implements Connection {
      */
     public long lastCommit() throws SQLException {
         return engine.lastCommit(handle());
+    }
+
+    // ---- LISTEN / NOTIFY ----
+
+    /**
+     * Powiadomienia, które przyszły od ostatniego wywołania na kanały wybrane przez {@code LISTEN kanał}, od najstarszego. Nie czeka:
+     * gdy nic nie przyszło, zwraca pustą listę.
+     */
+    public List<JadeiteNotification> getNotifications() throws SQLException {
+        return engine.notifications(handle(), 0);
+    }
+
+    /**
+     * Jak {@link #getNotifications()}, ale gdy nic nie przyszło, czeka na pierwsze powiadomienie najwyżej {@code timeoutMillis}
+     * milisekund; po tym czasie zwraca pustą listę. {@code 0} = bez limitu, wartość ujemna = bez czekania (jak w sterowniku PostgreSQL).
+     *
+     * <p>Powiadomienia przychodzą tylko między transakcjami: przy {@code setAutoCommit(false)} samo {@code LISTEN} też wymaga
+     * {@code commit()}. Do słuchania najlepiej mieć osobne połączenie i wątek, który woła tę metodę w pętli; połączenie z puli wróci do niej
+     * nadal słuchając (kończy to {@code UNLISTEN *}). Zamknięcie połączenia z innego wątku przerywa czekanie błędem 08003, a przerwanie
+     * wątku ({@link Thread#interrupt()}) kończy je pustą listą i zostawia znacznik przerwania.
+     */
+    public List<JadeiteNotification> getNotifications(int timeoutMillis) throws SQLException {
+        if (timeoutMillis < 0) {
+            return getNotifications();
+        }
+        long start = System.nanoTime();
+        while (true) {
+            long left = timeoutMillis == 0 ? WAIT_PART : timeoutMillis - (System.nanoTime() - start) / 1_000_000;
+            List<JadeiteNotification> list = engine.notifications(handle(), (int) Math.max(0, Math.min(left, WAIT_PART)));
+            if (!list.isEmpty() || left <= 0 || Thread.currentThread().isInterrupted()) {
+                return list;
+            }
+        }
     }
 
     // ---- COPY ----

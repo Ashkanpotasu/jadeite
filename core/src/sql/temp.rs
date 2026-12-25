@@ -86,6 +86,8 @@ pub(crate) struct Temp {
     pub(crate) random: Mutex<Option<super::func::Seeded>>,
     /// Blokady doradcze sesji.
     pub(crate) advisory: crate::advisory::Holder,
+    /// `LISTEN` i `NOTIFY` sesji.
+    pub(crate) notifier: crate::notify::Notifier,
     /// Własne parametry aplikacji (`app.user`), które sesja kiedyś ustawiła.
     pub(crate) parameters: Mutex<std::collections::BTreeSet<String>>,
     /// Ustawienia tej sesji (dla `set_config`).
@@ -103,6 +105,7 @@ impl Temp {
             sequences: Mutex::default(),
             random: Mutex::default(),
             advisory: Default::default(),
+            notifier: Default::default(),
             parameters: Mutex::default(),
             control: OnceLock::new(),
         }
@@ -111,7 +114,27 @@ impl Temp {
     pub(crate) fn is_active(&self) -> bool {
         self.active.load(Relaxed)
     }
+
+    /// Koniec instrukcji; w autocommit także koniec transakcji.
+    pub(crate) fn end_statement(&self, ok: bool) {
+        self.advisory.end_statement();
+        self.notifier.end_statement(ok);
+    }
+
+    pub(crate) fn mark(&self) -> Mark {
+        Mark(self.advisory.mark(), self.notifier.mark())
+    }
+
+    /// `ROLLBACK TO SAVEPOINT`.
+    pub(crate) fn restore(&self, mark: &Mark) {
+        self.advisory.restore(&mark.0);
+        self.notifier.restore(mark.1);
+    }
 }
+
+/// To, co sesja robi do końca transakcji poza danymi (blokady `_xact_`, `NOTIFY`, `LISTEN`), w chwili savepointu.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Mark(crate::advisory::Mark, crate::notify::Mark);
 
 impl Drop for Temp {
     fn drop(&mut self) {

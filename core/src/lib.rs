@@ -32,6 +32,7 @@
 //! zamknięta po awarii: przy otwarciu zostanie z niego odtworzona.
 
 mod advisory;
+mod notify;
 mod backup;
 mod btree;
 mod cache;
@@ -75,11 +76,12 @@ pub use page::PAGE_SIZE;
 pub use script::{ImportOptions, Imported, Skipped};
 #[doc(hidden)]
 pub use script::Loader;
+pub use notify::Notification;
 pub use session::Session;
 #[doc(hidden)]
 pub use interrupt::{Interrupt, check_interrupt};
 #[doc(hidden)]
-pub use sql::{Description, Notice, Open, Prepared, RowsEnums, RowsZone, Settled, SessionHandle, SettingsMark, catalog_scope, collect_notices, parse_jsonpath, value_offset};
+pub use sql::{Description, Notice, Mailbox, Open, Prepared, RowsEnums, RowsZone, Settled, SessionHandle, SettingsMark, catalog_scope, collect_notices, parse_jsonpath, value_offset};
 pub use sql::{
     Array, ArrayType, BitString, ColumnInfo, DataType, Dimension, HalfVec, IndexInfo, IndexMethod, IndexPart, Interval, IntervalFields, Json, Jsonb, KeyOpt, Multirange, Numeric, Range, RangeKind, Record,
     Row, RowLock, Rows, SavepointCommand, SparseVec, StatementInfo, TsQuery, TsVector, Value, Vector,
@@ -197,6 +199,8 @@ pub struct Db {
     sql: sql::Shared,
     /// Blokady pojedynczych wierszy (`FOR UPDATE` w READ COMMITTED sterownika JDBC).
     locks: Arc<rowlock::Locks>,
+    /// `LISTEN`/`NOTIFY`: kto czego słucha.
+    hub: Arc<notify::Hub>,
 }
 
 impl Db {
@@ -250,7 +254,7 @@ impl Db {
     pub(crate) fn open_storage(db: Box<dyn Storage>, wal: Box<dyn Storage>, options: Options) -> Result<Db> {
         let pager = Pager::open(db, wal, &options)?;
         let locks = Arc::new(rowlock::Locks::new(pager.holder(), pager.busy_timeout()));
-        let db = Db { pager, sql: sql::Shared::default(), locks };
+        let db = Db { pager, sql: sql::Shared::default(), locks, hub: Arc::default() };
         db.bury_orphans();
         Ok(db)
     }
@@ -343,6 +347,8 @@ impl Db {
     fn autocommit<T>(&self, owner: u64, timeout: Option<Duration>, settings: &Settings, retry: bool, mut op: impl FnMut(&mut WriteView<'_>) -> Result<T>) -> Result<T> {
         loop {
             let mut view = self.writer(owner, timeout)?;
+            let notifier = settings.temp().map(|t| &t.notifier);
+            let before = notifier.map(|n| n.mark()).unwrap_or_default();
             let guard = rowlock::enter(&self.locks, owner, false, retry);
             let result = op(&mut view);
             let blocker = rowlock::take_retry();
@@ -350,11 +356,18 @@ impl Db {
             match (result, blocker) {
                 (Err(_), Some(b)) if retry => {
                     drop(view);
+                    if let Some(n) = notifier {
+                        n.restore(before); // instrukcja zacznie się od nowa, więc i jej powiadomienia
+                    }
                     self.locks.wait_owner(owner, b)?;
                 }
                 (result, _) => {
                     let value = result?;
+                    let turn = notifier.filter(|n| !n.in_block()).and_then(|n| n.turn());
                     view.commit_as(settings.waits_for_disk(self.pager.sync_mode()))?;
+                    if let Some(t) = turn {
+                        t.publish();
+                    }
                     return Ok(value);
                 }
             }
@@ -444,7 +457,8 @@ impl Db {
         if p.is_session_command() {
             return p.session_command(None, None, self.pager.sync_mode())?.ok_or_else(sql::no_rows)?.into_ready();
         }
-        self.query_prepared(&p, sql, params, &Settings::default(), rowlock::new_owner())
+        let rows = self.query_prepared(&p, sql, params, &Settings::default(), rowlock::new_owner())?;
+        if p.notifies() { rows.into_ready() } else { Ok(rows) } // bez sesji to błąd, i to od razu
     }
 
     fn query_prepared(&self, p: &sql::Prepared, sql: &str, params: &[Value], settings: &Settings, owner: u64) -> Result<Rows<'_>> {
@@ -1026,7 +1040,12 @@ impl<'db> Transaction<'db> {
         match self.view.take() {
             Some(_) if self.failed => Err(Error::TransactionAborted), // Drop widoku = rollback
             Some(v) => {
-                v.commit_as(self.scope.current().waits_for_disk(self.db.pager.sync_mode()))?;
+                let settings = self.scope.current();
+                let turn = settings.temp().and_then(|t| t.notifier.turn());
+                v.commit_as(settings.waits_for_disk(self.db.pager.sync_mode()))?;
+                if let Some(t) = turn {
+                    t.publish();
+                }
                 self.scope.commit(); // przy błędzie Drop zakresu przywraca ustawienia sprzed transakcji
                 Ok(())
             }

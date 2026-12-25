@@ -42,6 +42,7 @@ pub fn is_srf(name: &str) -> bool {
             | "string_to_table"
             | "jsonb_path_query"
             | "jsonb_path_query_tz"
+            | "pg_listening_channels"
     ) || sqljson::is_set(name)
 }
 
@@ -185,6 +186,11 @@ pub fn bind_with(name: &str, bound: Vec<Typed>, ordinality: bool) -> Result<(Fun
             let shown = missing(name, &bound);
             let (e, _, d) = super::arrayfn::bind_call("string_to_array", bound).map_err(|e| if e.sqlstate() == "42883" { shown } else { e })?;
             derivs = vec![d];
+            (Func::Unnest, vec![e], vec![column(name, DataType::Text)])
+        }
+        "pg_listening_channels" => {
+            let shown = missing(name, &bound);
+            let (e, ..) = super::builtin::bind(name, bound)?.ok_or(shown)?;
             (Func::Unnest, vec![e], vec![column(name, DataType::Text)])
         }
         "regexp_matches" | "regexp_split_to_table" => {

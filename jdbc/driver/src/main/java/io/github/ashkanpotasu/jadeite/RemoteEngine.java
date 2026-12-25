@@ -208,6 +208,14 @@ final class RemoteEngine implements Engine {
         return request(new Wire.Writer().u8(LAST_COMMIT).u64(conn)).readLong();
     }
 
+    /** Czeka porcjami krótszymi niż limit odpowiedzi serwera, żeby długie czekanie nie wyglądało na zerwane połączenie. */
+    @Override
+    public List<JadeiteNotification> notifications(long conn, int wait) throws SQLException {
+        int limit = networkTimeout();
+        int part = limit == 0 ? wait : Math.min(wait, limit / 2);
+        return Engine.readNotifications(request(new Wire.Writer().u8(NOTIFICATIONS).u64(conn).u32(part)));
+    }
+
     @Override
     public List<Index> indexes(long conn) throws SQLException {
         return Engine.readIndexes(request(new Wire.Writer().u8(INDEXES).u64(conn)));

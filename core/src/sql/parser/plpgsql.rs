@@ -660,7 +660,7 @@ impl Pl<'_> {
                 Ok(if is_commit { Stmt::Commit } else { Stmt::Rollback })
             }
             w if QUERY_START.contains(&w) => self.select(),
-            "create" | "alter" | "drop" | "truncate" | "refresh" | "reindex" | "comment" => {
+            "create" | "alter" | "drop" | "truncate" | "refresh" | "reindex" | "comment" | "listen" | "unlisten" | "notify" => {
                 // zmiana schematu: zmiennych nie widzi (jak w PostgreSQL), składnię sprawdzamy od razu
                 let text = self.text_until(&[";"])?.to_string();
                 super::parse(&text)?;

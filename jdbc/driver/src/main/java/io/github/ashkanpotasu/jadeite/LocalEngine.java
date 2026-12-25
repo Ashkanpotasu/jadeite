@@ -116,6 +116,11 @@ final class LocalEngine implements Engine {
     }
 
     @Override
+    public List<JadeiteNotification> notifications(long conn, int wait) throws SQLException {
+        return Engine.readNotifications(Native.notifications(conn, wait));
+    }
+
+    @Override
     public List<Index> indexes(long conn) throws SQLException {
         return Native.indexes(conn);
     }

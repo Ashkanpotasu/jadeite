@@ -1419,7 +1419,7 @@ impl Run<'_> {
         }
         let saved_deferred = mark.as_ref().and(self.host.deferred).map(|d| lock(d).clone());
         let session = super::seqmem::current_session();
-        let locks = session.as_ref().map(|s| s.advisory.mark());
+        let held = session.as_ref().map(|s| s.mark());
         self.subtx_depth += 1;
         let result = self.list(&b.body);
         self.subtx_depth -= 1;
@@ -1445,8 +1445,8 @@ impl Run<'_> {
         if let (Some(d), Some(saved)) = (self.host.deferred, saved_deferred) {
             *lock(d) = saved;
         }
-        if let (Some(s), Some(m)) = (&session, &locks) {
-            s.advisory.restore(m);
+        if let (Some(s), Some(m)) = (&session, &held) {
+            s.restore(m);
         }
         if !self.reraised {
             push_line_context(&mut caught, &self.owner, self.line);
@@ -2507,6 +2507,7 @@ impl Run<'_> {
             let verb = if commit { "commit" } else { "roll back" };
             return Err(sql_err("2D000", format!("cannot {verb} while a subtransaction is active")));
         }
+        let session = super::seqmem::current_session();
         let settings = self.cx.settings.clone();
         let now = OnceCell::from(*self.now.get_or_init(super::now));
         let mut source = self.cx.source.borrow_mut();
@@ -2535,7 +2536,11 @@ impl Run<'_> {
                 if let Some(d) = self.host.deferred {
                     *lock(d) = foreign::Deferred::default(); // tryby z SET CONSTRAINTS kończą się z transakcją
                 }
+                let turn = session.as_ref().and_then(|s| s.notifier.turn());
                 w.commit_and_continue(settings.waits_for_disk(w.sync_mode()))?;
+                if let Some(t) = turn {
+                    t.publish();
+                }
             } else {
                 if let Some(d) = self.host.deferred {
                     *lock(d) = foreign::Deferred::default();
@@ -2544,8 +2549,8 @@ impl Run<'_> {
             }
             Ok(())
         })?;
-        if let Some(s) = super::seqmem::current_session() {
-            s.advisory.end_statement(); // tu kończy się transakcja, choć instrukcja trwa dalej
+        if let Some(s) = &session {
+            s.end_statement(false); // powiadomienia zatwierdzonej transakcji już poszły; tu kończy się transakcja, choć instrukcja trwa dalej
         }
         drop(source);
         if !wrote {

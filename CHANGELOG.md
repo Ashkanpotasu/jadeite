@@ -30,6 +30,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - In `CREATE TABLE` and `ALTER TABLE ... ADD CONSTRAINT`, with the operators `=`, `<>`, `&&` and `-|-`, expressions, `WHERE (...)` and `DEFERRABLE`. `ON CONFLICT DO NOTHING` skips conflicting rows.
   - `CREATE EXTENSION btree_gist` is accepted; its operator classes are built in.
 - **GiST indexes on ranges**: `CREATE INDEX ON booking USING gist (during)` speeds up `&&`, `@>`, `<@`, `<<`, `>>`, `&<`, `&>`, `-|-` and `=` on ranges and multiranges, also together with ordinary columns compared with `=`.
+- **`LISTEN` / `NOTIFY`**: one connection tells others that something happened, for example that a job is waiting.
+  - `LISTEN`, `UNLISTEN`, `NOTIFY`, `pg_notify()` and `pg_listening_channels()` follow PostgreSQL's transaction rules: notifications are sent at commit, in commit order, and a rollback discards them. They also work in functions, procedures and triggers.
+  - JDBC: `JadeiteConnection.getNotifications()` and `getNotifications(timeoutMillis)`, as in pgjdbc, embedded and over a server connection. Rust: `Session::notifications`.
 - A correlated subquery can read the common column of a `FULL JOIN ... USING` in the outer query.
 
 ### Fixed

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::{backup, rowlock};
 use crate::sql::{self, Prepared, SessionHandle, Settings};
-use crate::{Db, Error, ReadTransaction, Result, Rows, StatementInfo, SyncMode, Transaction, Value};
+use crate::{Db, Error, Notification, ReadTransaction, Result, Rows, StatementInfo, SyncMode, Transaction, Value};
 
 /// Sesja: wykonuje SQL jak [`Db`], ale pamięta ustawienia zmienione przez `SET`
 /// (np. `SET TIME ZONE 'Europe/Warsaw'`), aż do końca sesji albo `RESET`. Odpowiednik jednego
@@ -55,7 +55,7 @@ impl Db {
     /// Nowa sesja z domyślnymi ustawieniami.
     pub fn session(&self) -> Session<'_> {
         let handle = SessionHandle::default();
-        handle.belongs_to(self.pager.sync_mode());
+        handle.belongs_to(self.pager.sync_mode(), &self.hub);
         self.attach(&handle)
     }
 
@@ -89,7 +89,7 @@ impl<'db> Session<'db> {
         }
         let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
         let result = self.db.execute_prepared(&p, sql, params, &self.handle.current(), owner);
-        self.handle.end_statement();
+        self.handle.end_statement(result.is_ok());
         result
     }
 
@@ -105,9 +105,11 @@ impl<'db> Session<'db> {
         let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
         let result = self.db.query_prepared(&p, sql, params, &self.handle.current(), owner);
         match result {
-            Ok(rows) if !rows.is_ready() => Ok(rows.whole_statement()),
+            // `SELECT pg_notify(...)` ma wysłać wszystko, nawet gdy nikt nie przeczyta wyniku
+            Ok(rows) if !rows.is_ready() && !p.notifies() => Ok(rows.whole_statement()),
             result => {
-                self.handle.end_statement();
+                let result = result.and_then(Rows::into_ready);
+                self.handle.end_statement(result.is_ok());
                 result
             }
         }
@@ -119,7 +121,7 @@ impl<'db> Session<'db> {
         let p = self.db.sql.prepare(sql, params)?;
         let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
         let result = self.db.run_prepared(&p, sql, params, &self.handle.current(), owner);
-        self.handle.end_statement();
+        self.handle.end_statement(result.is_ok());
         Ok(result?.1)
     }
 
@@ -187,6 +189,23 @@ impl<'db> Session<'db> {
                 (result, _) => return result.map(Some),
             }
         }
+    }
+
+    /// Powiadomienia z kanałów, których sesja słucha (`LISTEN kanał`), od najstarszego. Gdy nic nie przyszło, czeka najwyżej `wait`
+    /// (zero = bez czekania), a potem zwraca pustą listę. W trakcie transakcji tej sesji nic nie przychodzi, jak w PostgreSQL.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// let db = jadeite::Db::memory()?;
+    /// let (listener, sender) = (db.session(), db.session());
+    /// listener.execute("LISTEN orders", &[])?;
+    /// sender.execute("NOTIFY orders, '17'", &[])?;
+    /// let got = listener.notifications(Duration::from_secs(5));
+    /// assert_eq!((got[0].channel.as_str(), got[0].payload.as_str()), ("orders", "17"));
+    /// # Ok::<(), jadeite::Error>(())
+    /// ```
+    pub fn notifications(&self, wait: Duration) -> Vec<Notification> {
+        self.handle.mailbox().take(wait)
     }
 
     /// Transakcja czytająca z ustawieniami tej sesji – patrz [`Db::read`].

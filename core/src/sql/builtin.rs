@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use super::array::Array;
 use super::ast::BinOp;
 use super::collation::{Collation, Derivation};
 use super::datetime::{self, DAY};
@@ -21,7 +22,7 @@ use super::types::{DataType, Value};
 use super::zone::{self, Dependence, Zone};
 use super::{format, parser};
 use crate::error::{Error, Result, sql_err};
-use crate::interrupt;
+use crate::{interrupt, notify};
 
 const I4: DataType = DataType::Integer;
 const I8: DataType = DataType::BigInt;
@@ -53,6 +54,7 @@ pub enum F {
     /// To samo z `VARIADIC tablica`.
     CountNullsIn(bool),
     CurrentSetting, SetConfig,
+    Notify, NotifyUsage, Channels,
 }
 
 struct Sig {
@@ -103,6 +105,9 @@ const TABLE: &[Row] = &[
     ("reverse", &[BYT], BYT, F::Reverse),
     ("convert_to", &[TXT, TXT], BYT, F::ConvertTo), ("convert_from", &[BYT, TXT], TXT, F::ConvertFrom),
     ("pg_client_encoding", &[], TXT, F::Encoding),
+    ("pg_notify", &[TXT, TXT], TXT, F::Notify), ("pg_notification_queue_usage", &[], F8, F::NotifyUsage),
+    // tablica pod nazwą funkcji zwracającej wiersze (`srf.rs`)
+    ("pg_listening_channels", &[], TXTS, F::Channels),
     ("make_date", &[I4, I4, I4], DAT, F::MakeDate), ("make_time", &[I4, I4, F8], TIM, F::MakeTime),
     ("make_timestamp", &[I4, I4, I4, I4, I4, F8], TS, F::MakeTimestamp),
     ("make_timestamptz", &[I4, I4, I4, I4, I4, F8], TZ, F::MakeTimestamptz),
@@ -272,7 +277,7 @@ pub fn cast_target(name: &str) -> Option<DataType> {
 }
 
 pub fn is_volatile(f: F) -> bool {
-    matches!(f, F::SetConfig | F::RandomRange | F::RandomNormal | F::SetSeed | F::ClockTimestamp | F::TimeOfDay | F::Sleep | F::SleepFor | F::SleepUntil)
+    matches!(f, F::SetConfig | F::RandomRange | F::RandomNormal | F::SetSeed | F::ClockTimestamp | F::TimeOfDay | F::Sleep | F::SleepFor | F::SleepUntil | F::Notify | F::NotifyUsage | F::Channels)
 }
 
 // ---------------------------------------------------------------- obliczanie
@@ -285,6 +290,15 @@ pub fn eval(f: F, v: &[Value]) -> Result<Value> {
         F::SetConfig => {
             let Some(name) = v[0].as_str() else { return Err(sql_err("22004", "SET requires parameter name")) };
             return settings::set_config(name, v[1].as_str(), v[2] == Value::Boolean(true)).map(Value::Text);
+        }
+        F::Notify => {
+            let (channel, payload) = (v[0].as_str().unwrap_or_default(), v[1].as_str().unwrap_or_default());
+            notify::with_session("pg_notify()", |n| n.notify(channel, payload))?;
+            return Ok(Value::Text(String::new()));
+        }
+        F::Channels => {
+            let list = notify::with_session("pg_listening_channels()", |n| Ok(n.channels()))?;
+            return Ok(Value::Array(Box::new(Array::new(DataType::Text, list.into_iter().map(Value::Text).collect()))));
         }
         _ => {}
     }
@@ -446,6 +460,7 @@ pub fn eval(f: F, v: &[Value]) -> Result<Value> {
             }
         }
         F::Encoding => text("UTF8".into()),
+        F::NotifyUsage => Ok(Value::Double(0.0)),
         F::MakeDate => Ok(Value::Date(datetime::check_date(day(int(0), int(1), int(2))?)?)),
         F::MakeTime => time(int(0), int(1), x(2)).map(Value::Time),
         F::MakeTimestamp => Ok(Value::Timestamp(clock(v)?)),
@@ -488,7 +503,7 @@ pub fn eval(f: F, v: &[Value]) -> Result<Value> {
             sleep((interval::add_in_zone(now, i, &zone::session().unwrap_or(Zone::Fixed(0)))? - now) as f64 / 1e6).and_then(|()| done())
         }
         F::SleepUntil => sleep((v[0].as_moment().unwrap_or_default() - super::now()) as f64 / 1e6).and_then(|()| done()),
-        F::CountNulls(_) | F::Overlaps | F::SetConfig => unreachable!("handled above"),
+        F::CountNulls(_) | F::Overlaps | F::SetConfig | F::Notify | F::Channels => unreachable!("handled above"),
     }
 }
 

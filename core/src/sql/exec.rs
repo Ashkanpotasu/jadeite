@@ -199,6 +199,7 @@ impl Iterator for Rows<'_> {
         };
         if !matches!(result, Some(Ok(_))) {
             self.state = State::Done; // zwalnia snapshot od razu, nie dopiero w Drop
+            self.seen.failed |= result.is_some();
             self.seen.end();
         }
         result.map(|r| r.map(|values| Row { columns: self.columns.clone(), values }))
@@ -1042,6 +1043,10 @@ pub(super) fn execute_in_fn(w: &mut WriteView, env: Env, p: &Parsed) -> Result<O
             used.sequences.iter().try_for_each(|s| catalog::save_sequence(w, s))?;
             Ok(Outcome { count: 0, rows: Some(rows), ..Outcome::default() })
         }
+        Statement::Listen(_) | Statement::Unlisten(_) | Statement::Notify { .. } => {
+            crate::notify::with_session("LISTEN/NOTIFY", |n| crate::notify::run(n, &p.stmt))?;
+            Ok(Outcome::default())
+        }
         _ => Err(sql_err("0A000", "this statement is not supported in a function")),
     }
 }
@@ -1206,6 +1211,7 @@ fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Re
         }
         Statement::Explain(..) => return Err(sql_err("XX000", "nested EXPLAIN")), // parser na to nie pozwala
         Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } => return Err(super::settings::no_session()),
+        Statement::Listen(_) | Statement::Unlisten(_) | Statement::Notify { .. } => crate::notify::with_session("LISTEN/NOTIFY", |n| crate::notify::run(n, stmt))?,
         Statement::SetConstraints { names, deferred } => foreign::set_constraints(w, env, names.as_deref(), *deferred)?,
         Statement::Savepoint(c) => return Err(super::outside_transaction(c)),
         Statement::Select(s) => {

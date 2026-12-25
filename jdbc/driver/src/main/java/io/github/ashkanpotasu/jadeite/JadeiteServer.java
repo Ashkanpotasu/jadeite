@@ -15,6 +15,7 @@ import static io.github.ashkanpotasu.jadeite.Engine.DESCRIBE;
 import static io.github.ashkanpotasu.jadeite.Engine.IMPORT;
 import static io.github.ashkanpotasu.jadeite.Engine.INDEXES;
 import static io.github.ashkanpotasu.jadeite.Engine.LAST_COMMIT;
+import static io.github.ashkanpotasu.jadeite.Engine.NOTIFICATIONS;
 import static io.github.ashkanpotasu.jadeite.Engine.OPEN;
 import static io.github.ashkanpotasu.jadeite.Engine.PING;
 import static io.github.ashkanpotasu.jadeite.Engine.ROLLBACK;
@@ -84,6 +85,8 @@ public final class JadeiteServer implements AutoCloseable {
     private static final long HANDSHAKE_TIMEOUT_MS = 10_000;
     private static final long REJECT_TIMEOUT_MS = 2_000;
     // rate-limiting prób hasła: opóźnienie rośnie wykładniczo per adres, reset po sukcesie albo 60 s ciszy
+    /** Najdłuższe jedno czekanie na powiadomienia (w milisekundach); sterownik pyta w pętli. */
+    private static final int MAX_WAIT = 1_000;
     private static final long AUTH_BASE_DELAY_MS = 250;
     private static final long AUTH_MAX_DELAY_MS = 5_000;
     private static final long AUTH_RESET_WINDOW_NANOS = 60_000_000_000L;
@@ -773,6 +776,11 @@ public final class JadeiteServer implements AutoCloseable {
                 case CHECKPOINT -> Native.checkpoint(requireConn(r.readLong()));
                 case STOP_KEEP_ALIVE -> Native.stopKeepAlive(requireConn(r.readLong()));
                 case LAST_COMMIT -> w.u64(Native.lastCommit(requireConn(r.readLong())));
+                case NOTIFICATIONS -> {
+                    long c = requireConn(r.readLong());
+                    // porcjami: po zamknięciu serwera wątek nie może tu zostać na długo
+                    w.raw(Native.notifications(c, Math.min(Math.max(r.readInt(), 0), MAX_WAIT)).rest());
+                }
                 case INDEXES -> w.raw(Native.indexesRaw(requireConn(r.readLong())).rest());
                 case DESCRIBE -> {
                     long c = requireConn(r.readLong());

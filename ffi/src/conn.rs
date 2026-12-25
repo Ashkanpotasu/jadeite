@@ -628,6 +628,11 @@ impl Conn {
         }
     }
 
+    /// Skrzynka na powiadomienia: czeka się na niej już bez połączenia w ręku.
+    pub fn mailbox(&self) -> jadeite::Mailbox {
+        self.session.mailbox()
+    }
+
     pub fn commit(&mut self) -> Result<(), Error> {
         self.idle()?;
         if self.failed {

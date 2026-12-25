@@ -93,8 +93,10 @@ pub use numeric::Numeric;
 pub use record::Record;
 pub use bits::BitString;
 pub use range::{Multirange, Range, RangeKind};
-pub use settings::{SessionHandle, SettingsMark};
+pub use settings::{Mailbox, SessionHandle, SettingsMark};
 pub(crate) use settings::Marked;
+pub(crate) use ast::Statement;
+pub(crate) use seqmem::current_session;
 pub use system::catalog_scope;
 pub use routine::{Notice, collect_notices};
 pub(crate) use exec::copy_piece;
@@ -313,7 +315,16 @@ impl Prepared {
 
     /// `SET`, `RESET` albo `SHOW`: zmienia lub czyta ustawienia sesji, bez dotykania bazy.
     pub fn is_session_command(&self) -> bool {
-        matches!(self.0.stmt, ast::Statement::Set { .. } | ast::Statement::Reset { .. } | ast::Statement::Show { .. })
+        matches!(self.0.stmt, ast::Statement::Set { .. } | ast::Statement::Reset { .. } | ast::Statement::Show { .. }) || self.is_notification()
+    }
+
+    fn is_notification(&self) -> bool {
+        matches!(self.0.stmt, ast::Statement::Listen(_) | ast::Statement::Unlisten(_) | ast::Statement::Notify { .. })
+    }
+
+    /// Czy zapytanie woła wprost `pg_notify`?
+    pub(crate) fn notifies(&self) -> bool {
+        self.0.notifies
     }
 
     /// Wykonuje `SET`/`RESET`/`SHOW` – patrz [`settings::command`].
@@ -323,11 +334,17 @@ impl Prepared {
         local: Option<&mut Option<Settings>>,
         sync: SyncMode,
     ) -> Result<Option<Rows<'static>>> {
+        if self.is_notification() {
+            return Err(crate::notify::no_session("LISTEN/NOTIFY"));
+        }
         settings::command(&self.0.stmt, session, local, sync)
     }
 
     /// `SET`/`RESET`/`SHOW` w sesji o uchwycie `handle`.
     pub fn session_command_in(&self, handle: &SessionHandle, sync: SyncMode) -> Result<Option<Rows<'static>>> {
+        if self.is_notification() {
+            return handle.notify(&self.0.stmt).map(|()| None);
+        }
         handle.command(&self.0.stmt, sync)
     }
 

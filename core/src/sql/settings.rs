@@ -478,7 +478,7 @@ impl Drop for Block {
 pub struct SettingsMark(Marked, usize);
 
 /// Stan sesji w chwili savepointu: `SET`, `SET LOCAL` i blokady doradcze transakcji.
-pub(crate) type Marked = (Settings, Option<Settings>, crate::advisory::Mark);
+pub(crate) type Marked = (Settings, Option<Settings>, super::temp::Mark);
 
 /// Wspólny uchwyt ustawień jednej sesji: sesja, jej transakcje i połączenie JDBC widzą te same wartości.
 #[doc(hidden)]
@@ -513,8 +513,11 @@ impl SessionHandle {
     }
 
     /// Tryb zapisu bazy, do której należy sesja (domyślne `synchronous_commit` dla `current_setting`).
-    pub(crate) fn belongs_to(&self, sync: SyncMode) {
-        if let Some(c) = self.state().session.temp().and_then(|t| t.control.get()) {
+    pub(crate) fn belongs_to(&self, sync: SyncMode, hub: &Arc<crate::notify::Hub>) {
+        let st = self.state();
+        let Some(t) = st.session.temp() else { return };
+        t.notifier.belongs_to(hub);
+        if let Some(c) = t.control.get() {
             let _ = c.sync.set(sync);
         }
     }
@@ -534,6 +537,7 @@ impl SessionHandle {
         st.block = Some(Block { saved: st.session.clone(), local: None, owner: rowlock::new_owner(), locks: None });
         if let Some(t) = &st.session.temp {
             t.temp.advisory.begin_block();
+            t.temp.notifier.begin_block();
         }
         true
     }
@@ -549,21 +553,22 @@ impl SessionHandle {
         }
         if let Some(t) = &st.session.temp {
             t.temp.advisory.end_block();
+            t.temp.notifier.end_block(commit);
         }
     }
 
     /// Koniec instrukcji, której wynik jest już policzony.
-    pub(crate) fn end_statement(&self) {
+    pub(crate) fn end_statement(&self, ok: bool) {
         if let Some(t) = &self.state().session.temp {
-            t.temp.advisory.end_statement();
+            t.temp.end_statement(ok);
         }
     }
 
     /// Wartości sesji i `SET LOCAL` w chwili savepointu.
     pub(crate) fn mark(&self) -> Marked {
         let st = self.state();
-        let advisory = st.session.temp.as_ref().map(|t| t.temp.advisory.mark()).unwrap_or_default();
-        (st.session.clone(), st.block.as_ref().and_then(|b| b.local.clone()), advisory)
+        let mark = st.session.temp.as_ref().map(|t| t.temp.mark()).unwrap_or_default();
+        (st.session.clone(), st.block.as_ref().and_then(|b| b.local.clone()), mark)
     }
 
     /// Ustawienia do zapamiętania przy savepoincie, który sterownik JDBC tworzy przed pierwszym zapisem
@@ -606,15 +611,29 @@ impl SessionHandle {
     }
 
     /// ROLLBACK TO SAVEPOINT: `SET` i `SET LOCAL` wykonane po savepoincie znikają (jak w PostgreSQL).
-    pub(crate) fn restore(&self, (session, local, advisory): Marked) {
+    pub(crate) fn restore(&self, (session, local, mark): Marked) {
         let mut st = self.state();
         if let Some(t) = &session.temp {
-            t.temp.advisory.restore(&advisory);
+            t.temp.restore(&mark);
         }
         st.session = session;
         if let Some(b) = &mut st.block {
             b.local = local;
         }
+    }
+
+    /// Skrzynka na powiadomienia tej sesji. Czekanie na niej nie zajmuje sesji ani połączenia.
+    #[doc(hidden)]
+    pub fn mailbox(&self) -> Mailbox {
+        Mailbox(self.state().session.temp().map(|t| t.notifier.inbox()))
+    }
+
+    /// `LISTEN`, `UNLISTEN` albo `NOTIFY` w tej sesji: w bloku czeka na jego koniec, poza nim działa od razu.
+    pub(crate) fn notify(&self, stmt: &Statement) -> Result<()> {
+        let temp = self.current().temp_handle().ok_or_else(|| crate::notify::no_session("LISTEN/NOTIFY"))?;
+        let result = crate::notify::run(&temp.notifier, stmt);
+        temp.notifier.end_statement(result.is_ok());
+        result
     }
 
     /// `SET`, `RESET` albo `SHOW` w tej sesji (w bloku, jeśli trwa).
@@ -623,6 +642,15 @@ impl SessionHandle {
         let State { session, block, .. } = &mut *st;
         let local = block.as_mut().map(|b| &mut b.local);
         command(stmt, Some(session), local, sync)
+    }
+}
+
+#[doc(hidden)]
+pub struct Mailbox(Option<Arc<crate::notify::Inbox>>);
+
+impl Mailbox {
+    pub fn take(&self, wait: std::time::Duration) -> Vec<crate::Notification> {
+        self.0.as_ref().map(|i| i.take(wait)).unwrap_or_default()
     }
 }
 

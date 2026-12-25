@@ -477,6 +477,7 @@ fn parse_sql_body(body: &str, head: &Header) -> Result<(Code, bool, Vec<String>,
             Statement::Call { .. } | Statement::Do { .. } if is_proc => {
                 direct_writes = true;
             }
+            Statement::Listen(_) | Statement::Unlisten(_) | Statement::Notify { .. } => direct_writes = true,
             _ => return Err(sql_err("0A000", "this statement is not supported in a SQL function")),
         }
         check_query(p, args)?;
