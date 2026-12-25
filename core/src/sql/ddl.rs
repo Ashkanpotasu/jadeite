@@ -13,7 +13,7 @@ use super::collation::{self, Collation, CollationDef, Provider};
 use super::composite::{self, Attribute, CompositeDef};
 use super::domain::{self, DomainCheck, DomainDef};
 use super::enum_type::{self, EnumDef, EnumLabel};
-use super::exec::{Checks, ColumnInfo, Env, add_index_entry, bind_checks, bind_generated, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
+use super::exec::{self, Checks, Moment, ColumnInfo, Env, add_index_entry, bind_checks, bind_generated, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
 use super::plan::output_name;
 use super::routine::{self, Dependent, InUse};
 use super::expr::{Binder, Bound, ScopeTable, TableRow, Session, eval};
@@ -24,6 +24,7 @@ use super::parser::{parse_expr, rename_in_expr};
 use super::types::{DataType, Value};
 use super::codec::{decode_row, encode_row, index_prefix};
 use super::gin::Ops;
+use super::gist;
 use super::hnsw;
 use super::like;
 use super::temp;
@@ -1066,7 +1067,7 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
         return Ok(());
     }
     for mut ix in indexes {
-        let label = if ix.constraint { "key" } else { "idx" };
+        let label = if !ix.exclude.is_empty() { "excl" } else if ix.constraint { "key" } else { "idx" };
         ix.name = pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, like::labels(&t, &ix)), label)?;
         let ix = bound_index(w, &t, ix)?;
         build_index(w, env, &mut t, ix)?;
@@ -1204,6 +1205,32 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable, 
         };
         let ix = constraint_index(t, name, columns, u.defer).with_nulls_equal(u.nulls_equal);
         build_index(w, env, t, ix)?;
+    }
+    for x in c.exclude.iter().filter(|x| x.name.is_some()).chain(c.exclude.iter().filter(|x| x.name.is_none())) {
+        let IndexKeys { parts, options, opclasses, collations } = &x.keys;
+        let def = IndexDef {
+            unique: false,
+            method: x.method,
+            parts,
+            options,
+            include: &[],
+            nulls_equal: false,
+            opclasses,
+            collations,
+            with: &[],
+            predicate: x.predicate.as_ref(),
+            exclude: &x.operators,
+        };
+        let (mut ix, labels) = described_index(w, env, t, def, c.name.pos())?;
+        ix.name = match &x.name {
+            Some(n) => {
+                free_name(w, &t.schema, n, false)?;
+                n.text.clone()
+            }
+            None => pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, labels.join("_")), "excl")?,
+        };
+        ix.constraint = true;
+        build_index(w, env, t, ix.with_deferral(x.defer))?;
     }
     let names = c.checks.iter().map(|c| &c.0).chain(c.foreign.iter().map(|f| &f.0));
     let reserved: Vec<&str> = names.flatten().map(|n| n.text.as_str()).collect();
@@ -1845,7 +1872,7 @@ fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: 
         }
         new.indexes.iter().try_for_each(|ix| add_index_entry(w, env, &new, ix, &key, &row))
     })?;
-    new.indexes.iter().try_for_each(|ix| check_duplicates(w, &new, ix))?;
+    new.indexes.iter().filter(|ix| ix.defer != Deferral::Never).try_for_each(|ix| check_duplicates(w, env, &new, ix))?;
     for ix in &t.indexes {
         catalog::destroy_index_storage(&mut *w, ix)?;
     }
@@ -2360,11 +2387,14 @@ fn fill_index(w: &mut WriteView, env: Env, t: &Table, ix: &mut Index) -> Result<
             return Err(e);
         }
     }
-    check_duplicates(w, t, ix)
+    check_duplicates(w, env, t, ix)
 }
 
-/// UNIQUE DEFERRABLE: drzewo przyjmuje powtórzenia, więc istniejące wiersze sprawdzamy osobno (zawsze od razu, jak w PostgreSQL).
-fn check_duplicates(w: &mut WriteView, t: &Table, ix: &Index) -> Result<()> {
+/// `EXCLUDE` i UNIQUE DEFERRABLE: drzewo przyjmuje powtórzenia, więc istniejące wiersze sprawdzamy osobno (zawsze od razu, jak w PostgreSQL).
+fn check_duplicates(w: &mut WriteView, env: Env, t: &Table, ix: &Index) -> Result<()> {
+    if !ix.exclude.is_empty() {
+        return scan_rows(w, t, |w, _, row| exec::check_exclusion(w, env, t, ix, &row, Moment::Build));
+    }
     if ix.defer == Deferral::Never {
         return Ok(());
     }
@@ -2394,6 +2424,8 @@ pub struct IndexDef<'a> {
     pub collations: &'a [Option<ObjectName>],
     pub with: &'a [(Name, Option<String>)],
     pub predicate: Option<&'a (Expr, String)>,
+    /// Operatory ograniczenia `EXCLUDE` z miejscem w tekście; puste = zwykły `CREATE INDEX`.
+    pub exclude: &'a [(BinOp, usize)],
 }
 
 /// Klasa operatorów części indeksu HNSW: zawsze podana (typy wektorowe nie mają domyślnej, jak w pgvector).
@@ -2506,9 +2538,71 @@ fn resolve_index_collation(w: &mut WriteView, search: &[String], non_btree: bool
     Ok(Some((resolved.schema, resolved.name)))
 }
 
+/// Klasa operatorów części indeksu GiST: zakresy mają własną, a zwykłe typy te z rozszerzenia `btree_gist`.
+fn gist_class(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<()> {
+    use DataType::*;
+    storable(ty, pos)?;
+    let class = match ty.storage_type() {
+        Range(_) => "range_ops",
+        Multirange(_) => "multirange_ops",
+        SmallInt => "gist_int2_ops",
+        Integer => "gist_int4_ops",
+        BigInt => "gist_int8_ops",
+        Numeric(_) => "gist_numeric_ops",
+        Real => "gist_float4_ops",
+        Double => "gist_float8_ops",
+        Boolean => "gist_bool_ops",
+        Text | Varchar(_) => "gist_text_ops",
+        Char(_) => "gist_bpchar_ops",
+        Bytea => "gist_bytea_ops",
+        Date => "gist_date_ops",
+        Time(_) => "gist_time_ops",
+        Timestamp(_) => "gist_timestamp_ops",
+        Timestamptz(_) => "gist_timestamptz_ops",
+        Interval(..) => "gist_interval_ops",
+        Uuid => "gist_uuid_ops",
+        Enum(_) => "gist_enum_ops",
+        Bit(_) => "gist_bit_ops",
+        VarBit(_) => "gist_vbit_ops",
+        TsVector | TsQuery => return Err(sql_err_at("0A000", format!("GiST indexes on type {} are not supported yet", ty.base_name()), pos)),
+        _ => {
+            let msg = format!("data type {} has no default operator class for access method \"gist\"", ty.base_name());
+            return Err(sql_err_at("42704", msg, pos));
+        }
+    };
+    match opclass {
+        Some(n) if n.text != class && (n.text.starts_with("gist_") || matches!(n.text.as_str(), "range_ops" | "multirange_ops")) => {
+            Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {}", n.text, ty.base_name()), n.pos))
+        }
+        Some(n) if n.text != class => {
+            Err(sql_err_at("42704", format!("operator class \"{}\" does not exist for access method \"gist\"", n.text), n.pos))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Czy metoda indeksu ma dla typu `ty` ten operator (B+drzewo i skróty: tylko równość)?
+fn exclusion_op(method: AccessMethod, ty: DataType, (op, pos): (BinOp, usize)) -> Result<gist::Op> {
+    let name = ty.base_name();
+    let known = gist::Op::of(op).ok_or_else(|| sql_err_at("0A000", format!("operator {} is not supported in exclusion constraints", op.symbol()), pos))?;
+    let range = ty.range_kind().is_some();
+    if matches!(known, gist::Op::Overlaps | gist::Op::Adjacent) && !range && !ty.is_array() {
+        return Err(sql_err_at("42883", format!("operator does not exist: {name} {} {name}", known.text()), pos));
+    }
+    let member = match known {
+        gist::Op::Equal => true,
+        _ if method != AccessMethod::Gist => false,
+        gist::Op::NotEqual => !range,
+        _ => range,
+    };
+    if member {
+        return Ok(known);
+    }
+    let msg = format!("operator {}({name},{name}) is not a member of the operator family of this index", known.text());
+    Err(sql_err_at("42809", msg, pos).with_detail("The exclusion operator must be related to the index operator class for the constraint."))
+}
+
 pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exists: bool, table: &ObjectName, def: IndexDef) -> Result<()> {
-    let IndexDef { unique, method, parts, options, include, nulls_equal, opclasses, collations, with, predicate } = def;
-    let (gin, is_hnsw) = (method == AccessMethod::Gin, method == AccessMethod::Hnsw);
     let Some(t_arc) = env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), table)? else {
         if env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), table)?.is_some() {
             let mut e = sql_err_at("42809", format!("cannot create index on relation \"{}\"", table.name.text), table.pos());
@@ -2524,7 +2618,22 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
         return Ok(());
     }
     env.check_idle(w, &t.schema, &t.name, "CREATE INDEX")?;
-    let table_pos = table.pos();
+    let (mut ix, labels) = described_index(w, env, &t, def, table.pos())?;
+    ix.name = match name {
+        Some(n) => n.text.clone(),
+        None => pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, labels.join("_")), "idx")?,
+    };
+    build_index(w, env, &mut t, ix)?;
+    catalog::save_table(w, &t)
+}
+
+/// Opis indeksu bez nazwy i drzewa, już sprawdzony, oraz nazwy części (do nazwy wymyślanej jak w PostgreSQL).
+fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_pos: usize) -> Result<(Index, Vec<String>)> {
+    let IndexDef { unique, method, parts, options, include, nulls_equal, opclasses, collations, with, predicate, exclude } = def;
+    let (gin, is_hnsw, is_gist) = (method == AccessMethod::Gin, method == AccessMethod::Hnsw, method == AccessMethod::Gist);
+    if is_gist && unique {
+        return Err(sql_err_at("0A000", "access method \"gist\" does not support unique indexes", table_pos));
+    }
     if gin && unique {
         return Err(sql_err_at("0A000", "access method \"gin\" does not support unique indexes", table_pos));
     }
@@ -2537,12 +2646,12 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
     if is_hnsw && parts.len() > 1 {
         return Err(sql_err_at("0A000", "access method \"hnsw\" does not support multicolumn indexes", table_pos));
     }
-    if (gin || is_hnsw) && options.iter().any(|&(desc, nulls_first)| desc || nulls_first) {
-        let m = if gin { "gin" } else { "hnsw" };
+    if (gin || is_hnsw || is_gist) && options.iter().any(|&(desc, nulls_first)| desc || nulls_first) {
+        let m = if gin { "gin" } else if is_gist { "gist" } else { "hnsw" };
         let msg = format!("access method \"{m}\" does not support ASC/DESC or NULLS FIRST/LAST options");
         return Err(sql_err_at("0A000", msg, table_pos));
     }
-    if (gin || is_hnsw) && !include.is_empty() {
+    if (gin || is_hnsw || is_gist) && !include.is_empty() {
         return Err(sql_err_at("0A000", "INCLUDE is supported only for btree indexes", table_pos));
     }
     let mut virtual_column = None;
@@ -2576,22 +2685,30 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
     let mut list = Vec::new();
     let mut opts = Vec::new();
     let mut colls = Vec::new();
-    let mut labels = Vec::new(); // do nazwy wymyślanej jak w PostgreSQL
+    let mut labels = Vec::new();
     let mut ops = None;
     let mut vector_ops = None;
+    let mut operators = Vec::new();
     for (i, ((p, opclass), coll_name)) in parts.iter().zip(opclasses).zip(collations).enumerate() {
-        let opt = catalog::KeyOpt { desc: options[i].0, nulls_first: options[i].1 };
+        let opt = match exclude.is_empty() {
+            true => catalog::KeyOpt { desc: options[i].0, nulls_first: options[i].1 },
+            false => catalog::KeyOpt::ASC,
+        };
         match p {
             IndexPart::Column(n) => {
                 let c = t.column(&n.text).ok_or_else(|| sql_err_at("42703", format!("column \"{}\" does not exist", n.text), n.pos))?;
-                match is_hnsw {
-                    true => vector_ops = Some(hnsw_ops(t.columns[c].ty, opclass.as_ref(), n.pos)?),
-                    false => ops = index_ops(gin, t.columns[c].ty, opclass.as_ref(), n.pos)?,
+                match method {
+                    AccessMethod::Hnsw => vector_ops = Some(hnsw_ops(t.columns[c].ty, opclass.as_ref(), n.pos)?),
+                    AccessMethod::Gist => gist_class(t.columns[c].ty, opclass.as_ref(), n.pos)?,
+                    _ => ops = index_ops(gin, t.columns[c].ty, opclass.as_ref(), n.pos)?,
+                }
+                if let Some(&op) = exclude.get(i) {
+                    operators.push(exclusion_op(method, t.columns[c].ty, op)?);
                 }
                 let coll = resolve_index_collation(w, env.search_path(), gin || is_hnsw, t.columns[c].ty, coll_name.as_ref())?;
                 let coll = index_collation(!gin && !is_hnsw, opclass.as_ref(), &t.columns[c].collation, coll);
                 // powtórzona kolumna w indeksie nic nie wnosi
-                if !list.iter().any(|p| matches!(p, Part::Column(x) if *x == c)) {
+                if !exclude.is_empty() || !list.iter().any(|p| matches!(p, Part::Column(x) if *x == c)) {
                     list.push(Part::Column(c));
                     opts.push(opt);
                     colls.push(coll);
@@ -2602,11 +2719,15 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
                 let (expr, text) = names::anchored(w, env, &t.schema, &(expr.clone(), text.clone()))?;
                 let (_, ty, deriv, _) = {
                     let lookup = CatalogCollations::with_schema(w, &t.schema);
-                    catalog::bind_index_expr(&t, &expr, false, false, Some(&lookup)).map_err(|e| e.or_at(*pos))?
+                    catalog::bind_index_expr(t, &expr, false, false, Some(&lookup)).map_err(|e| e.or_at(*pos))?
                 };
-                match is_hnsw {
-                    true => vector_ops = Some(hnsw_ops(ty, opclass.as_ref(), *pos)?),
-                    false => ops = index_ops(gin, ty, opclass.as_ref(), *pos)?,
+                match method {
+                    AccessMethod::Hnsw => vector_ops = Some(hnsw_ops(ty, opclass.as_ref(), *pos)?),
+                    AccessMethod::Gist => gist_class(ty, opclass.as_ref(), *pos)?,
+                    _ => ops = index_ops(gin, ty, opclass.as_ref(), *pos)?,
+                }
+                if let Some(&op) = exclude.get(i) {
+                    operators.push(exclusion_op(method, ty, op)?);
                 }
                 let coll = resolve_index_collation(w, env.search_path(), gin || is_hnsw, ty, coll_name.as_ref())?;
                 let own = if coll.is_none() && ty.is_collatable() { deriv.resolve("index expression").unwrap_or_default() } else { Collation::default() };
@@ -2627,16 +2748,12 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
     let predicate = match predicate {
         Some(e) => {
             let (expr, text) = names::anchored(w, env, &t.schema, e)?;
-            catalog::bind_index_expr(&t, &expr, true, false, Some(&CatalogCollations::with_schema(w, &t.schema)))?;
+            catalog::bind_index_expr(t, &expr, true, false, Some(&CatalogCollations::with_schema(w, &t.schema)))?;
             Some(IndexExpr::new(text, expr))
         }
         None => None,
     };
-    let name = match name {
-        Some(n) => n.text.clone(),
-        None => pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, labels.join("_")), "idx")?,
-    };
-    let mut ix = Index::new(name, unique, false, list, predicate).with_options(opts).with_collations(colls).with_nulls_equal(nulls_equal);
+    let mut ix = Index::new(String::new(), unique, false, list, predicate).with_options(opts).with_collations(colls).with_nulls_equal(nulls_equal);
     ix.include = include_cols;
     if let Some(ops) = ops {
         ix = ix.with_gin(ops);
@@ -2644,9 +2761,10 @@ pub fn create_index(w: &mut WriteView, env: Env, name: Option<&Name>, if_not_exi
     if let Some(ops) = vector_ops {
         ix = ix.with_hnsw(hnsw::options(ops, with)?);
     }
-    let ix = bound_index(w, &t, ix)?;
-    build_index(w, env, &mut t, ix)?;
-    catalog::save_table(w, &t)
+    if is_gist || !exclude.is_empty() {
+        ix = ix.with_gist(operators);
+    }
+    Ok((bound_index(w, t, ix)?, labels))
 }
 
 pub fn drop_index(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: bool) -> Result<()> {
@@ -3571,10 +3689,11 @@ fn rebuild_type_indexes(w: &mut WriteView, env: Env, changed_type: &dyn Fn(DataT
         let mut changed = false;
         for i in 0..t.indexes.len() {
             let ix = &t.indexes[i];
-            if !ix.is_btree() && !ix.columns.iter().any(|&c| t.columns[c].ty.element().is_some_and(DataType::is_row)) {
+            let types = || (0..ix.parts.len()).map(|i| ix.part_type(&t, i));
+            if !ix.is_btree() && !ix.gist && !types().any(|ty| ty.element().is_some_and(DataType::is_row)) {
                 continue;
             }
-            let col_uses = ix.columns.iter().any(|&c| t.columns[c].ty.holds(changed_type));
+            let col_uses = types().any(|ty| ty.holds(changed_type));
             let expr_uses = !ix.exprs().next().is_none() || ix.predicate.is_some();
             if col_uses || expr_uses {
                 env.check_unused(w, &t.schema, &t.name, "ALTER TYPE")?;

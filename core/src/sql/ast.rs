@@ -586,6 +586,7 @@ pub enum AccessMethod {
     BTree,
     Gin,
     Hnsw,
+    Gist,
 }
 
 /// Część klucza w `CREATE INDEX`: kolumna albo wyrażenie (z tekstem, jak w CHECK).
@@ -623,6 +624,7 @@ pub struct CreateTable {
     /// Nazwa ograniczenia (jeśli podano) i kolumny klucza.
     pub primary_key: Option<(Option<Name>, Vec<Name>, Deferral)>,
     pub unique: Vec<Unique>,
+    pub exclude: Vec<Exclusion>,
     /// Nazwa (jeśli podano), warunek i jego tekst.
     pub checks: Vec<(Option<Name>, Expr, String)>,
     pub foreign: Vec<(Option<Name>, References)>,
@@ -635,6 +637,28 @@ pub struct Unique {
     pub columns: Vec<Name>,
     /// `NULLS NOT DISTINCT`: NULL jest równy NULL-owi.
     pub nulls_equal: bool,
+    pub defer: Deferral,
+}
+
+/// Części klucza indeksu z tym, co stoi przy każdej z nich (wszystkie listy tej samej długości).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct IndexKeys {
+    pub parts: Vec<IndexPart>,
+    pub opclasses: Vec<Option<Name>>,
+    pub collations: Vec<Option<ObjectName>>,
+    /// `(DESC, NULLS FIRST)`.
+    pub options: Vec<(bool, bool)>,
+}
+
+/// `EXCLUDE [USING metoda] (część WITH operator, ...) [WHERE (warunek)]`
+#[derive(Debug, Clone, PartialEq)]
+pub struct Exclusion {
+    pub name: Option<Name>,
+    pub method: AccessMethod,
+    pub keys: IndexKeys,
+    /// Operator każdej części i jego miejsce w tekście.
+    pub operators: Vec<(BinOp, usize)>,
+    pub predicate: Option<(Expr, String)>,
     pub defer: Deferral,
 }
 

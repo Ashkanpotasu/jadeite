@@ -293,6 +293,8 @@ pub enum Plan {
     Prefix(Vec<u8>),
     And(Vec<Plan>),
     Or(Vec<Plan>),
+    /// Indeks zakresów ([`super::gist`]).
+    Spans(super::gist::Query),
 }
 
 /// Część wspólna: warunki bez użytku znikają, `Empty` zeruje całość.
@@ -429,6 +431,7 @@ pub fn estimate(plan: &Plan, root: u64, source: &mut impl PageRead) -> Result<f6
             };
             BTree::new(source, Root::Fixed(root)).estimate(&start, end)?
         }
+        Plan::Spans(q) => q.estimate(root, source)?,
         Plan::And(list) => list.iter().map(|p| estimate(p, root, source)).try_fold(f64::INFINITY, |a, b| Ok::<_, Error>(a.min(b?)))?,
         Plan::Or(list) => list.iter().map(|p| estimate(p, root, source)).sum::<Result<f64>>()?,
     })
@@ -463,6 +466,7 @@ pub fn fetch(plan: &Plan, root: u64, source: &mut impl PageRead) -> Result<Vec<V
             keys.dedup();
             keys
         }
+        Plan::Spans(q) => q.fetch(root, source)?,
         Plan::And(list) => {
             let mut result: Option<Vec<Vec<u8>>> = None;
             for p in list {

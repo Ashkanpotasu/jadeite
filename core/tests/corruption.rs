@@ -44,6 +44,8 @@ const SETUP: &[&str] = &[
     "COMMENT ON COLUMN place.no IS 'number'",
     "CREATE TABLE booked (r int4range PRIMARY KEY, d daterange, n numrange UNIQUE, m tstzmultirange, list int8range[])",
     "CREATE INDEX booked_m ON booked (m, d DESC)",
+    "CREATE INDEX booked_g ON booked USING gist (d)",
+    "ALTER TABLE booked ADD CONSTRAINT booked_x EXCLUDE USING gist (n WITH =, int4range(lower(r), lower(r) + 1) WITH &&)",
     "INSERT INTO booked SELECT int4range(g, g + 5), daterange('2026-01-01', date '2026-01-02' + g), numrange(g, NULL, '()'), tstzmultirange(tstzrange('2026-01-01', NULL)), ARRAY[int8range(1, g + 1)] FROM generate_series(1, 30) g",
     "CREATE TABLE mood_log (id INT PRIMARY KEY, m mood NOT NULL, tags mood[], score posint, note non_empty DEFAULT 'ok')",
     "CREATE INDEX mood_log_m ON mood_log (m)",

@@ -307,6 +307,9 @@ pub fn index_entries(t: &Table, ix: &Index, row: &[Value], row_key: &[u8], cx: S
         return Ok(Entries::default());
     }
     let values = part_values(ix, row, cx)?;
+    if ix.gist {
+        return Ok(Entries { one: super::gist::entry(t, ix, &values, row_key), many: Vec::new() });
+    }
     if let Some(spec) = ix.hnsw {
         let one = match values.first() {
             Some(v) => super::hnsw::entry_value(spec.ops, v)?.map(|stored| (row_key.to_vec(), stored)),

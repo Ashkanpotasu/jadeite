@@ -16,7 +16,7 @@ use super::catalog::{self, ForeignKey, Index, Table};
 use super::codec::{index_prefix, index_target, push_key_collated, push_part};
 use super::collation::Collation;
 use super::access::equality_access;
-use super::exec::{Env, bind_checks, bind_generated, default_expr, delete_one_row, delete_rows, duplicate, key_text, matching_up_to, set_detail, update_one_row, update_rows};
+use super::exec::{self, Env, Moment, bind_checks, bind_generated, default_expr, delete_one_row, delete_rows, duplicate, key_text, matching_up_to, set_detail, update_one_row, update_rows};
 use super::routine;
 use super::run::{group_key, group_key_with};
 use super::expr::{Binder, Bound, Session, eval};
@@ -238,6 +238,10 @@ impl Effects {
         }
         for (i, ix) in t.indexes.iter().enumerate().filter(|(_, ix)| ix.defer != Deferral::Never) {
             let key = |(old, new): (Option<&[Value]>, &[Value])| {
+                if !ix.exclude.is_empty() {
+                    // cały wiersz: części mogą być wyrażeniami, a te policzy dopiero sprawdzenie
+                    return (old != Some(new)).then(|| new.to_vec());
+                }
                 let new = unique_key_of(new, ix)?;
                 (old.and_then(|o| unique_key_of(o, ix)).as_ref() != Some(&new)).then_some(new)
             };
@@ -461,7 +465,13 @@ impl KeyCheck {
     fn run(&self, w: &mut WriteView, env: Env) -> Result<()> {
         match self.constraint {
             Constraint::Foreign(i) => self.foreign(w, env, &self.table.foreign[i]),
-            Constraint::Unique(i) => self.unique(w, &self.table.indexes[i]),
+            Constraint::Unique(i) => {
+                let ix = &self.table.indexes[i];
+                match ix.exclude.is_empty() {
+                    true => self.unique(w, ix),
+                    false => self.keys.iter().try_for_each(|row| exec::check_exclusion(w, env, &self.table, ix, row, Moment::Late)),
+                }
+            }
         }
     }
 

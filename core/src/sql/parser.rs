@@ -73,7 +73,7 @@ const OWN_STORAGE: &str = "Jadeite chooses how data is stored itself";
 const OWN_ESTIMATES: &str = "the planner reads estimates straight from the data";
 const ALWAYS_LOGGED: &str = "every table survives a crash";
 
-const BUILT_IN_EXTENSIONS: &[&str] = &["vector", "plpgsql"];
+const BUILT_IN_EXTENSIONS: &[&str] = &["vector", "plpgsql", "btree_gist"];
 
 /// Parametry `WITH (...)` tabel i indeksów PostgreSQL (`autovacuum_` = wszystkie z tym przedrostkiem).
 const TABLE_PARAMETERS: &[&str] = &[
@@ -965,6 +965,23 @@ impl<'a> Parser<'a> {
     fn names(&mut self) -> Result<Vec<Name>> {
         self.expect_op("(")?;
         let list = self.comma_list(Self::name)?;
+        self.expect_op(")")?;
+        Ok(list)
+    }
+
+    /// Kolumny klucza; kluczy z okresem (`WITHOUT OVERLAPS`, `PERIOD`) jeszcze nie ma.
+    fn key_names(&mut self) -> Result<Vec<Name>> {
+        self.expect_op("(")?;
+        let list = self.comma_list(|p| {
+            if p.is_kw("period") && matches!(p.peek_at(1), Tok::Word(_) | Tok::Quoted(_)) {
+                return Err(p.unsupported("PERIOD in foreign keys"));
+            }
+            let n = p.name()?;
+            if p.is_kw("without") {
+                return Err(p.unsupported("WITHOUT OVERLAPS"));
+            }
+            Ok(n)
+        })?;
         self.expect_op(")")?;
         Ok(list)
     }
@@ -2347,44 +2364,15 @@ impl<'a> Parser<'a> {
                 "gin" => method = AccessMethod::Gin,
                 "hnsw" => method = AccessMethod::Hnsw,
                 "hash" => hash = Some(m.pos),
-                "gist" | "spgist" | "brin" | "ivfflat" => {
+                "gist" => method = AccessMethod::Gist,
+                "spgist" | "brin" | "ivfflat" => {
                     return Err(sql_err_at("0A000", format!("index method \"{}\" is not supported yet", m.text), m.pos));
                 }
                 _ => return Err(sql_err_at("42704", format!("access method \"{}\" does not exist", m.text), m.pos)),
             }
         }
         self.expect_op("(")?;
-        let mut opclasses = Vec::new();
-        let mut collations = Vec::new();
-        let mut options = Vec::new();
-        let parts = self.comma_list(|p| {
-            let part = p.index_part()?;
-            collations.push(if p.eat_kw("collate") { Some(p.collation_name(false)?) } else { None });
-            // klasa operatorów: nazwa, która nie jest ASC/DESC/NULLS
-            let named = match p.peek() {
-                Tok::Word(w) => !["asc", "desc", "nulls"].contains(&w.as_str()) && !RESERVED.contains(&w.as_str()),
-                Tok::Quoted(_) => true,
-                _ => false,
-            };
-            opclasses.push(if named { Some(p.operator_class()?) } else { None });
-            if p.is_op("(") {
-                return Err(p.unsupported("operator class parameters"));
-            }
-            let asc = p.eat_kw("asc");
-            let desc = !asc && p.eat_kw("desc");
-            let nulls_first = if p.eat_kw("nulls") {
-                if p.eat_kw("first") {
-                    true
-                } else {
-                    p.expect_kw("last")?;
-                    false
-                }
-            } else {
-                desc // jak w PostgreSQL: NULL jest „największy”
-            };
-            options.push((desc, nulls_first));
-            Ok(part)
-        })?;
+        let IndexKeys { parts, opclasses, collations, options } = self.index_keys(None)?;
         self.expect_op(")")?;
         let include = if self.eat_kw("include") { self.names()? } else { Vec::new() };
         let nulls_equal = self.nulls_equal()?;
@@ -2426,6 +2414,106 @@ impl<'a> Parser<'a> {
             false => None,
         };
         Ok(Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, include, nulls_equal, opclasses, collations, with, predicate })
+    }
+
+    /// Części klucza indeksu; przy `EXCLUDE` każda ma za sobą `WITH operator`.
+    fn index_keys(&mut self, mut operators: Option<&mut Vec<(BinOp, usize)>>) -> Result<IndexKeys> {
+        let mut keys = IndexKeys::default();
+        keys.parts = self.comma_list(|p| {
+            let part = p.index_part()?;
+            keys.collations.push(if p.eat_kw("collate") { Some(p.collation_name(false)?) } else { None });
+            // klasa operatorów: nazwa, która nie jest ASC/DESC/NULLS
+            let named = match p.peek() {
+                Tok::Word(w) => !["asc", "desc", "nulls"].contains(&w.as_str()) && !RESERVED.contains(&w.as_str()),
+                Tok::Quoted(_) => true,
+                _ => false,
+            };
+            keys.opclasses.push(if named { Some(p.operator_class()?) } else { None });
+            if p.is_op("(") {
+                return Err(p.unsupported("operator class parameters"));
+            }
+            let asc = p.eat_kw("asc");
+            let desc = !asc && p.eat_kw("desc");
+            let nulls_first = if p.eat_kw("nulls") {
+                if p.eat_kw("first") {
+                    true
+                } else {
+                    p.expect_kw("last")?;
+                    false
+                }
+            } else {
+                desc // jak w PostgreSQL: NULL jest „największy”
+            };
+            keys.options.push((desc, nulls_first));
+            if let Some(list) = &mut operators {
+                p.expect_kw("with")?;
+                list.push(p.exclusion_operator()?);
+            }
+            Ok(part)
+        })?;
+        Ok(keys)
+    }
+
+    /// Operator za `WITH` w `EXCLUDE`: symetryczny, bo konflikt działa w obie strony.
+    fn exclusion_operator(&mut self) -> Result<(BinOp, usize)> {
+        let pos = self.pos();
+        let long = self.is_kw("operator") && matches!(self.peek_at(1), Tok::Op("("));
+        if long {
+            self.advance();
+            self.advance();
+            if matches!(self.peek_at(1), Tok::Op(".")) {
+                self.name()?;
+                self.advance();
+            }
+        }
+        let op = match self.peek() {
+            Tok::Op("=") => BinOp::Eq,
+            Tok::Op("<>" | "!=") => BinOp::Ne,
+            Tok::Op("&&") => BinOp::TsAnd,
+            Tok::Op("-|-") => BinOp::Adjacent,
+            Tok::Op(o @ ("<" | ">" | "<=" | ">=" | "@>" | "<@" | "<<" | ">>" | "&<" | "&>")) => {
+                return Err(sql_err_at("42809", format!("operator {o} is not commutative"), pos)
+                    .with_detail("Only commutative operators can be used in exclusion constraints."));
+            }
+            Tok::Op(o) => return Err(sql_err_at("0A000", format!("operator {o} is not supported in exclusion constraints"), pos)),
+            _ => return Err(self.unexpected()),
+        };
+        self.advance();
+        if long {
+            self.expect_op(")")?;
+        }
+        Ok((op, pos))
+    }
+
+    /// `EXCLUDE ...`; słowo `EXCLUDE` jest już zjedzone.
+    fn exclude(&mut self, name: Option<Name>) -> Result<Exclusion> {
+        let mut method = AccessMethod::BTree;
+        if self.eat_kw("using") {
+            let m = self.name()?;
+            match m.text.as_str() {
+                "btree" | "hash" => {}
+                "gist" => method = AccessMethod::Gist,
+                "spgist" => return Err(sql_err_at("0A000", "index method \"spgist\" is not supported yet", m.pos)),
+                "gin" | "brin" | "hnsw" | "ivfflat" => {
+                    return Err(sql_err_at("0A000", format!("access method \"{}\" does not support exclusion constraints", m.text), m.pos));
+                }
+                _ => return Err(sql_err_at("42704", format!("access method \"{}\" does not exist", m.text), m.pos)),
+            }
+        }
+        self.expect_op("(")?;
+        let mut operators = Vec::new();
+        let keys = self.index_keys(Some(&mut operators))?;
+        self.expect_op(")")?;
+        self.key_storage()?;
+        let mut predicate = None;
+        if self.eat_kw("where") {
+            self.expect_op("(")?;
+            let start = self.pos();
+            let e = self.without_subqueries("index predicate", Self::expr)?;
+            predicate = Some((e, self.sql[start..self.toks[self.i - 1].end].to_string()));
+            self.expect_op(")")?;
+        }
+        Ok(Exclusion { name, method, keys, operators, predicate, defer: self.deferral()? })
     }
 
     /// `[NULLS [NOT] DISTINCT]`: czy NULL-e są równe
@@ -2538,7 +2626,7 @@ impl<'a> Parser<'a> {
         if !self.is_op("(") || self.bare_names() {
             return self.create_table_as(name, if_not_exists, temporary);
         }
-        let mut t = CreateTable { name, if_not_exists, temporary, on_commit: None, columns: Vec::new(), like: vec![], primary_key: None, unique: vec![], checks: vec![], foreign: vec![] };
+        let mut t = CreateTable { name, if_not_exists, temporary, on_commit: None, columns: Vec::new(), like: vec![], primary_key: None, unique: vec![], exclude: vec![], checks: vec![], foreign: vec![] };
         self.expect_op("(")?;
         if !self.is_op(")") {
             self.comma_list(|p| match p.eat_kw("like") {
@@ -2596,7 +2684,11 @@ impl<'a> Parser<'a> {
             return Ok(false);
         }
         if size(t).1 == before.1 {
-            let kind = if t.unique.is_empty() { "PRIMARY KEY" } else { "UNIQUE" };
+            let kind = match () {
+                _ if !t.unique.is_empty() => "UNIQUE",
+                _ if !t.exclude.is_empty() => "EXCLUDE",
+                _ => "PRIMARY KEY",
+            };
             return Err(sql_err_at("0A000", format!("{kind} constraints cannot be marked NOT VALID"), pos));
         }
         Ok(true)
@@ -2608,21 +2700,21 @@ impl<'a> Parser<'a> {
             let pos = self.pos();
             self.advance();
             self.expect_kw("key")?;
-            let cols = self.names()?;
+            let cols = self.key_names()?;
             self.key_storage()?;
             let defer = self.deferral()?;
             return self.set_primary_key(t, (constraint, cols, defer), pos);
         }
         if self.eat_kw("unique") {
             let nulls_equal = self.nulls_equal()?;
-            let columns = self.names()?;
+            let columns = self.key_names()?;
             self.key_storage()?;
             t.unique.push(Unique { name: constraint, columns, nulls_equal, defer: self.deferral()? });
             return Ok(());
         }
         if self.eat_kw("foreign") {
             self.expect_kw("key")?;
-            let columns = self.names()?;
+            let columns = self.key_names()?;
             return self.references(t, constraint, columns);
         }
         if self.is_kw("check") {
@@ -2633,7 +2725,12 @@ impl<'a> Parser<'a> {
                 _ => Err(sql_err_at("0A000", "CHECK constraints cannot be marked DEFERRABLE", pos)),
             };
         }
-        self.reject(&["exclude"])?;
+        if self.is_kw("exclude") && (self.is_kw_at(1, "using") || matches!(self.peek_at(1), Tok::Op("("))) {
+            self.advance();
+            let e = self.exclude(constraint)?;
+            t.exclude.push(e);
+            return Ok(());
+        }
         if constraint.is_some() {
             return Err(self.unexpected());
         }
@@ -3959,6 +4056,7 @@ impl<'a> Parser<'a> {
                 like: vec![],
                 primary_key: None,
                 unique: vec![],
+                exclude: vec![],
                 checks: vec![],
                 foreign: vec![],
             };

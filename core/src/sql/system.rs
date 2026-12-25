@@ -47,7 +47,7 @@ fn constraints(t: &Table) -> Vec<Constraint<'_>> {
     if !t.primary_key.is_empty() {
         out.push(Constraint { name: &t.pk_name, kind: "PRIMARY KEY", columns: t.primary_key.clone(), defer: Deferral::Never, nulls_distinct: None });
     }
-    for ix in t.indexes.iter().filter(|ix| ix.constraint) {
+    for ix in t.indexes.iter().filter(|ix| ix.constraint && ix.exclude.is_empty()) {
         out.push(Constraint { name: &ix.name, kind: ix.constraint_kind(), columns: ix.columns.clone(), defer: ix.defer, nulls_distinct: (!ix.primary).then_some(!ix.nulls_equal) });
     }
     for f in &t.foreign {

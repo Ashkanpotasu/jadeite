@@ -61,6 +61,7 @@ use super::exec::ColumnInfo;
 use super::codec::{Reader, key_is_lossless, put_varint};
 use super::expr::{Binder, Bound as BoundExpr, Lookup, ScopeTable, TableRow, Subqueries, eval_bool};
 use super::gin::Ops;
+use super::gist;
 use super::hnsw;
 use super::parser::parse_expr;
 use super::record::Shape;
@@ -204,7 +205,8 @@ const MATERIALIZED: u8 = 4;
 /// Wersja 10 (22e) ma na końcu komentarze.
 /// Wersja 11 (format 27) ma za nimi numery indeksów z `NULLS NOT DISTINCT`.
 /// Wersja 12 (też format 27) ma za nimi ograniczenia CHECK i klucze obce, których stare wiersze nie są sprawdzone (`NOT VALID`).
-const TABLE_VERSION: u8 = 12;
+/// Wersja 13 (format 28) ma za nimi indeksy zakresów i operatory ograniczeń `EXCLUDE`.
+const TABLE_VERSION: u8 = 13;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
 const PARTIAL: u8 = 4;
 /// Indeks GIN (format 14): za częściami bajt klasy operatorów ([`Ops::code`]).
@@ -342,6 +344,10 @@ pub struct Index {
     pub gin: Option<Ops>,
     /// Indeks HNSW (jedna część): klasa operatorów i parametry.
     pub hnsw: Option<hnsw::Spec>,
+    /// Indeks zakresów ([`super::gist`]).
+    pub gist: bool,
+    /// Ograniczenie `EXCLUDE`: operator każdej części (tylko z `gist`); puste = to nie jest takie ograniczenie.
+    pub exclude: Vec<gist::Op>,
     /// Krótki zapis klucza (format 22). Opisuje drzewo, które już jest w pliku: zmienić go wolno tylko razem z budową
     /// indeksu od nowa. Nowe indeksy B+drzewa mają go zawsze, GIN i HNSW nigdy.
     pub compact: bool,
@@ -428,6 +434,8 @@ impl Index {
             columns: Vec::new(),
             gin: None,
             hnsw: None,
+            gist: false,
+            exclude: Vec::new(),
             compact: true,
             collations: vec![None; n],
             part_collations: vec![Collation::default(); n],
@@ -457,12 +465,12 @@ impl Index {
         self
     }
 
-    /// Ten sam indeks z ograniczeniem UNIQUE sprawdzanym według `defer`.
     /// Rodzaj ograniczenia, z którego powstał indeks.
     pub fn constraint_kind(&self) -> &'static str {
         if self.primary { "PRIMARY KEY" } else { "UNIQUE" }
     }
 
+    /// Ten sam indeks z ograniczeniem sprawdzanym według `defer`.
     pub fn with_deferral(mut self, defer: Deferral) -> Index {
         self.unique &= defer == Deferral::Never;
         self.defer = defer;
@@ -471,7 +479,7 @@ impl Index {
 
     /// Czy wartości nie mogą się powtarzać, także gdy sprawdzane są z opóźnieniem?
     pub fn is_unique(&self) -> bool {
-        self.unique || self.defer != Deferral::Never
+        self.unique || self.defer != Deferral::Never && self.exclude.is_empty()
     }
 
     /// Opcje i-tej części klucza.
@@ -505,15 +513,24 @@ impl Index {
         self
     }
 
+    /// Ten sam indeks jako indeks zakresów; `exclude` = operatory ograniczenia `EXCLUDE`.
+    pub fn with_gist(mut self, exclude: Vec<gist::Op>) -> Index {
+        self.gist = true;
+        self.exclude = exclude;
+        self.compact = false;
+        self.refresh();
+        self
+    }
+
     /// Przełącza na UTC, gdy klucz indeksu zależy od strefy sesji (na czas życia wyniku).
     pub fn in_utc(&self) -> Option<zone::Entered> {
         let zoned = self.parts.iter().any(|p| matches!(p, Part::Expr(e) if !e.valid_here()));
         zoned.then(|| zone::enter(&None))
     }
 
-    /// Zwykły indeks B+drzewa (nie GIN, nie HNSW).
+    /// Zwykły indeks B+drzewa (nie GIN, nie HNSW, nie zakresów).
     pub fn is_btree(&self) -> bool {
-        self.gin.is_none() && self.hnsw.is_none()
+        self.gin.is_none() && self.hnsw.is_none() && !self.gist
     }
 
     /// Odświeża `columns` po zmianie części.
@@ -920,6 +937,9 @@ impl Table {
                     "42704",
                     format!("data type {} has no default operator class for access method \"btree\"", bad.base_name()),
                 ));
+            }
+            if ix.gist {
+                gist::check_types(self, ix)?;
             }
             let ty = ix.part_type(self, 0);
             if let Some(ops) = ix.gin
@@ -1453,6 +1473,13 @@ fn encode_table(t: &Table) -> Vec<u8> {
         out.push(kind);
         put_varint(&mut out, i as u64);
     }
+    let spans: Vec<_> = t.indexes.iter().enumerate().filter(|(_, ix)| ix.gist).collect();
+    put_varint(&mut out, spans.len() as u64);
+    for (i, ix) in spans {
+        put_varint(&mut out, i as u64);
+        out.push(u8::from(!ix.exclude.is_empty()));
+        out.extend(ix.exclude.iter().map(|o| o.code()));
+    }
     out
 }
 
@@ -1914,7 +1941,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
                 indexes[i].primary = true;
             }
             let slot = match kind {
-                0 | 2 => indexes.get_mut(i).filter(|ix| ix.constraint && !ix.unique && !ix.columns.is_empty()).map(|ix| &mut ix.defer),
+                0 | 2 => indexes.get_mut(i).filter(|ix| ix.constraint && !ix.unique && (kind == 0 || !ix.columns.is_empty())).map(|ix| &mut ix.defer),
                 1 => foreign.get_mut(i).map(|f| &mut f.defer),
                 _ => None,
             };
@@ -1989,6 +2016,26 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
                 return Err(corrupt());
             }
         }
+    }
+    if version >= 13 {
+        for _ in 0..r.len()? {
+            let i = r.len()?;
+            let ix = indexes.get_mut(i).ok_or_else(corrupt)?;
+            let exclude = match r.u8()? {
+                0 => Vec::new(),
+                1 => (0..ix.parts.len()).map(|_| gist::Op::from_code(r.u8()?).ok_or_else(corrupt)).collect::<Result<Vec<_>>>()?,
+                _ => return Err(corrupt()),
+            };
+            let plain = ix.is_btree() && ix.include.is_empty() && ix.options.iter().all(|o| *o == KeyOpt::ASC);
+            if !plain || ix.unique || ix.primary || ix.compact || ix.nulls_equal || ix.constraint == exclude.is_empty() {
+                return Err(corrupt());
+            }
+            *ix = ix.clone().with_gist(exclude);
+        }
+    }
+    // odkładane może być tylko ograniczenie: UNIQUE na samych kolumnach albo EXCLUDE
+    if indexes.iter().any(|ix| ix.defer != Deferral::Never && ix.columns.is_empty() && ix.exclude.is_empty()) {
+        return Err(corrupt());
     }
     if materialized.is_some() && !triggers.is_empty() {
         return Err(corrupt());

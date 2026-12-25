@@ -26,6 +26,10 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - All of PostgreSQL's operators (`@>`, `<@`, `&&`, `<<`, `>>`, `&<`, `&>`, `-|-`, `+`, `*`, `-`) and functions (`lower`, `upper`, `isempty`, `lower_inc`, `range_merge`, `unnest`, `range_agg`, `range_intersect_agg`...), with the same text form and errors.
   - Columns, arrays, domains, keys and ordinary indexes can use them.
   - JDBC: values are PostgreSQL's text, as in pgjdbc. Bind them with `setObject(i, "[2026-01-01,2026-02-01)", Types.OTHER)` or `createArrayOf("daterange", ...)`.
+- **`EXCLUDE` constraints**: `EXCLUDE USING gist (room WITH =, during WITH &&)` lets the database itself reject overlapping bookings (`23P01`, in JDBC an `SQLIntegrityConstraintViolationException`).
+  - In `CREATE TABLE` and `ALTER TABLE ... ADD CONSTRAINT`, with the operators `=`, `<>`, `&&` and `-|-`, expressions, `WHERE (...)` and `DEFERRABLE`. `ON CONFLICT DO NOTHING` skips conflicting rows.
+  - `CREATE EXTENSION btree_gist` is accepted; its operator classes are built in.
+- **GiST indexes on ranges**: `CREATE INDEX ON booking USING gist (during)` speeds up `&&`, `@>`, `<@`, `<<`, `>>`, `&<`, `&>`, `-|-` and `=` on ranges and multiranges, also together with ordinary columns compared with `=`.
 - A correlated subquery can read the common column of a `FULL JOIN ... USING` in the outer query.
 
 ### Fixed

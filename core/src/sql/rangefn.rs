@@ -58,7 +58,7 @@ fn kind_of(t: Ty) -> Option<(RangeKind, bool)> {
 /// Czy `name(args)` to funkcja z tego modułu? Nazwy bez zakresu w argumentach zostają dla innych (`lower(text)`, funkcje użytkownika).
 pub fn handles(name: &str, args: &[Typed]) -> bool {
     match name {
-        "lower" | "upper" | "isempty" | "lower_inc" | "upper_inc" | "lower_inf" | "upper_inf" | "range_merge" => args.iter().any(|a| kind_of(a.1).is_some()),
+        "lower" | "upper" | "isempty" | "lower_inc" | "upper_inc" | "lower_inf" | "upper_inf" | "range_merge" | "multirange" => args.iter().any(|a| kind_of(a.1).is_some()),
         _ => name.ends_with("range") && RangeKind::by_name(name).is_some(),
     }
 }
@@ -75,6 +75,9 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Option<Result<Typed>> {
         return if multi { new_multi(kind, args) } else { new_range(kind, args) };
     }
     let (kind, multi) = args.iter().find_map(|a| kind_of(a.1))?;
+    if name == "multirange" {
+        return if multi || args.len() != 1 { None } else { new_multi(kind, args) };
+    }
     let own = if multi { DataType::Multirange(kind) } else { DataType::Range(kind) };
     if name == "range_merge" && !multi && args.len() == 2 {
         let args = match args.into_iter().map(|a| coerce(a, own)).collect::<Result<Vec<_>>>() {

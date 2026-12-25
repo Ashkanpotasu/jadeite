@@ -20,6 +20,7 @@ use super::collation::{Collation, Derivation};
 use super::ddl::{self, join_names};
 use super::domain::{self, DomainMap, TypeChecks};
 use super::enum_type::{self, EnumMap};
+use super::gist;
 use super::matview;
 use super::explain;
 use super::expr::{Binder, Bound, Lookup, Merged, RunSubquery, ScopeTable, TableRow, Session, SharedRow, Subqueries, Subquery, SubqueryKind, Ty, assign, eval, eval_bool, in_schema, typed};
@@ -1169,7 +1170,7 @@ fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Re
             names.iter().try_for_each(|n| ddl::drop_sequence(w, env, n, *if_exists, *cascade))?;
         }
         Statement::CreateIndex { name, if_not_exists, unique, table, method, parts, options, include, nulls_equal, opclasses, collations, with, predicate } => {
-            let def = ddl::IndexDef { unique: *unique, method: *method, parts, options, include, nulls_equal: *nulls_equal, opclasses, collations, with, predicate: predicate.as_ref() };
+            let def = ddl::IndexDef { unique: *unique, method: *method, parts, options, include, nulls_equal: *nulls_equal, opclasses, collations, with, predicate: predicate.as_ref(), exclude: &[] };
             ddl::create_index(w, env, name.as_ref(), *if_not_exists, table, def)?;
         }
         Statement::RenameIndex { name, if_exists, new } => ddl::rename_index(w, env, name, *if_exists, new)?,
@@ -1507,12 +1508,58 @@ pub(super) fn checked_entries(w: &mut WriteView, env: Env, t: &Table, ix: &catal
     Ok(entries)
 }
 
-/// `Key (a, lower(b))=(1, x)` dla wiersza – do komunikatów o duplikatach.
-pub(super) fn index_key_text(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, row: &[Value]) -> String {
-    let names: Vec<&str> = ix.parts.iter().map(|p| match p {
+/// Części indeksu tak, jak je widać w komunikatach.
+fn index_part_names<'t>(t: &'t Table, ix: &'t catalog::Index) -> Vec<&'t str> {
+    let name = |p: &'t catalog::Part| match p {
         catalog::Part::Column(c) => t.columns[*c].name.as_str(),
         catalog::Part::Expr(e) => e.text.as_str(),
-    }).collect();
+    };
+    ix.parts.iter().map(name).collect()
+}
+
+/// Kiedy sprawdzane jest ograniczenie `EXCLUDE`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Moment {
+    /// Wiersz właśnie dostaje wpis w indeksie.
+    Write,
+    /// Odłożone: wiersz ma już wpis, o ile w międzyczasie nie zniknął.
+    Late,
+    /// Budowa indeksu na istniejących wierszach (mają już wpisy).
+    Build,
+}
+
+/// Wiersz, z którym `row` stoi w konflikcie według `EXCLUDE`: jego klucz oraz części obu.
+#[allow(clippy::type_complexity)]
+fn exclusion_conflict(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, row: &[Value], stored: bool) -> Result<Option<(Vec<u8>, Vec<Value>, Vec<Value>)>> {
+    let mine: Vec<Value> = {
+        let cx = ix.calls.then(|| env.cx_read_only(Source::Borrowed(w)));
+        let cx = cx.as_ref().map(|c| c as _);
+        if let Some(p) = &ix.predicate
+            && !p.holds(row, cx)?
+        {
+            return Ok(None);
+        }
+        part_values(ix, row, cx)?.into_iter().map(std::borrow::Cow::into_owned).collect()
+    };
+    Ok(gist::conflict(t, ix, &mine, stored, w)?.map(|(key, theirs)| (key, mine, theirs)))
+}
+
+pub(super) fn check_exclusion(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, row: &[Value], when: Moment) -> Result<()> {
+    let Some((_, mine, theirs)) = exclusion_conflict(w, env, t, ix, row, when != Moment::Write)? else { return Ok(()) };
+    let names = index_part_names(t, ix).join(", ");
+    let text = |v: &[Value]| format!("({names})=({})", v.iter().map(shown).collect::<Vec<_>>().join(", "));
+    let (msg, existing) = match when {
+        Moment::Build => (format!("could not create exclusion constraint \"{}\"", ix.name), ""),
+        _ => (format!("conflicting key value violates exclusion constraint \"{}\"", ix.name), "existing "),
+    };
+    let mut e = sql_err("23P01", msg);
+    set_detail(&mut e, format!("Key {} conflicts with {existing}key {}.", text(&mine), text(&theirs)));
+    Err(e)
+}
+
+/// `Key (a, lower(b))=(1, x)` dla wiersza – do komunikatów o duplikatach.
+pub(super) fn index_key_text(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, row: &[Value]) -> String {
+    let names = index_part_names(t, ix);
     let values: Vec<String> = match part_values(ix, row, Some(&env.cx_read_only(Source::Borrowed(w)))) {
         Ok(v) => v.iter().map(|v| shown(v)).collect(),
         Err(_) => vec!["?".into(); names.len()],
@@ -1526,6 +1573,9 @@ pub(super) fn add_index_entry(w: &mut WriteView, env: Env, t: &Table, ix: &catal
             super::hnsw::insert(&mut *w, ix, &k, &v)?;
         }
         return Ok(());
+    }
+    if !ix.exclude.is_empty() && ix.defer == Deferral::Never {
+        check_exclusion(w, env, t, ix, row, Moment::Write)?;
     }
     for (k, v) in checked_entries(w, env, t, ix, row, key)? {
         // wpis kończy się kluczem wiersza, więc powtórzyć się może tylko klucz indeksu UNIQUE
@@ -1792,7 +1842,7 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
                 if ix.defer != Deferral::Never {
                     return Err(no_arbiter());
                 }
-                if ix.unique && ix.is_btree() {
+                if ix.unique && ix.is_btree() || !ix.exclude.is_empty() {
                     out.push(Arbiter::Index(i));
                 }
             }
@@ -1885,6 +1935,9 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
     let action = match &oc.action {
         ConflictAction::Nothing => BoundConflictAction::Nothing,
         ConflictAction::Update { set: raw_set, filter: raw_filter } => {
+            if arbiters.iter().any(|a| matches!(a, Arbiter::Index(i) if !t.indexes[*i].exclude.is_empty())) {
+                return Err(sql_err_at("42809", "ON CONFLICT DO UPDATE not supported with exclusion constraints", oc.pos));
+            }
             let tables = [
                 ScopeTable { schema: Some(&target.table.schema), visible: vis, table: shape, offset: 0, row: TableRow::Rows },
                 ScopeTable { schema: None, visible: "excluded", table: shape, offset: width, row: TableRow::Rows },
@@ -1924,6 +1977,14 @@ fn find_conflict(
             }
             Arbiter::Index(i) => {
                 let ix = &t.indexes[i];
+                if !ix.exclude.is_empty() {
+                    let Some((existing_key, ..)) = exclusion_conflict(w, env, t, ix, row, false)? else { continue };
+                    let bytes = BTree::new(&mut *w, t.tree())
+                        .get(&existing_key)?
+                        .ok_or_else(|| Error::Corruption(format!("index \"{}\" points to a missing row", ix.name)))?;
+                    let existing = decode_row(t, &existing_key, &bytes)?;
+                    return Ok(Some((existing_key, existing)));
+                }
                 let (entry, has_null) = {
                     let cx = ix.calls.then(|| env.cx_read_only(Source::Borrowed(w)));
                     let cx = cx.as_ref().map(|c| c as _);

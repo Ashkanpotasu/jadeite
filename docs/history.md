@@ -1656,3 +1656,18 @@ Zakresy liczb całkowitych i dat są zawsze zapisywane jako `[a,b)`, więc równ
 
 **Testy:** `tests/ranges.rs`: każdy operator na losowych zakresach daje to samo co działanie na zbiorach punktów, kolejność w indeksie zgadza się z sortowaniem, plik `format28_ranges.jdt`; zakresy w `write_paths.rs`, `schema_changes.rs`, `differential.rs`, `corruption.rs`
 i `extreme_arguments.rs`; Java `RangeTest` (lokalnie i po TCP); sonda `range.sql` (ok. 290 wyrażeń).
+
+## 24d: `EXCLUDE` i indeks zakresów (25 grudnia 2026, praca nocna)
+
+`EXCLUDE USING gist (pokoj WITH =, okres WITH &&)`: baza sama pilnuje, żeby dwie rezerwacje tego samego pokoju się nie nakładały. Do tego `CREATE INDEX ... USING gist (okres)` przyspiesza `&&`, `@>`, `<@`, `<<` i podobne. Format 28 (niewydany).
+
+**Pomysł:** PostgreSQL ma do tego osobne drzewo GiST. U nas to zwykłe B+drzewo ze sprytnym kluczem. Sam początek zakresu nie wystarcza, bo długa rezerwacja mogła zacząć się dawno temu. Dlatego wpisy leżą w poziomach według długości (do 1, 2, 4, 8... jednostek),
+a w poziomie według początku. Szukając czegoś, co zachodzi na 10–12 stycznia, w poziomie „do 8 dni” wystarczy zajrzeć do początków od 2 do 12 stycznia. Poziomy, których w indeksie nie ma, są przeskakiwane.
+Dzięki temu WAL, rollback, `VACUUM` i sprawdzanie integralności działają bez nowego kodu.
+
+Wpis ograniczenia ma w wartości wszystkie porównywane części, więc konflikt sprawdza się bez czytania wierszy. `DEFERRABLE` korzysta z kolejki z 20f, a plan zapytania z drogi indeksów GIN (`Bitmap Index Scan`).
+
+**Znalezione w testach:** GIN na tablicy typów złożonych nie był budowany od nowa po `ADD`/`DROP ATTRIBUTE`, więc nie pasował do tabeli (błąd z 24b); brakowało funkcji `multirange(zakres)` (24c).
+
+**Testy:** `tests/exclusion.rs`: na losowych wierszach ograniczenie odrzuca dokładnie to, co warunek policzony wprost na całej tabeli, a wszystkie operatory dają z indeksem to samo co bez niego (600 rund); plik `format28_exclusion.jdt`; indeksy i ograniczenia w `write_paths.rs`, `schema_changes.rs`,
+`differential.rs` i `corruption.rs`; Java `ExclusionTest`; sonda `exclusion.sql`.

@@ -13,6 +13,9 @@ use super::codec::{VALUES, index_target, push_key_collated, push_part};
 use super::collation::Collation;
 use super::expr::{Bound, LikeExpr, Subqueries, cmp_with, eval};
 use super::gin::{self, Ops, Plan};
+use super::gist::{self, Relation};
+use super::func::Scalar;
+use super::rangefn::RangeFn;
 use super::hnsw;
 use super::settings;
 use super::zone;
@@ -330,6 +333,89 @@ fn gin_candidates(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Vec
         }
     }
     Ok(out)
+}
+
+/// Indeksy zakresów pomocne dla warunku: wszystkie części równe muszą mieć `= stała`, a część z zakresem może mieć jeden z operatorów
+/// zakresów ze stałą po drugiej stronie.
+fn gist_candidates(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Vec<Candidate>> {
+    let mut out = Vec::new();
+    'indexes: for (index, ix) in table.indexes.iter().enumerate().filter(|(_, ix)| ix.gist) {
+        if !usable(ix, parts, cx) {
+            continue;
+        }
+        let mut found = |plan| out.push(Candidate { fixed: 0, access: Access::Gin { index, plan: Box::new(plan) } });
+        let (mut prefix, mut never) = (Vec::new(), false);
+        for i in ix.gist_equal(table) {
+            let part = &ix.parts[i];
+            let mut value = None;
+            for p in parts {
+                let Bound::Compare(BinOp::Eq, c, l, r) = p else { continue };
+                let other = if is_part(part, l) { r } else if is_part(part, r) { l } else { continue };
+                if fits(BinOp::Eq, c, ix.part_collation(i)) {
+                    value = key_value(other, ix.part_type(table, i), cx)?;
+                }
+                if value.is_some() {
+                    break;
+                }
+            }
+            let Some(v) = value else { continue 'indexes };
+            never |= v.is_null();
+            push_part(&mut prefix, &v, ix, i);
+        }
+        if never {
+            found(Plan::Empty);
+            continue;
+        }
+        let ranged = ix.gist_range(table);
+        let plan = |(span, empty)| Plan::Spans(gist::Query { prefix: prefix.clone(), ranged: ranged.is_some(), span, empty });
+        let mut plans = Vec::new();
+        for p in parts {
+            let Some(i) = ranged else { break };
+            let Some((relation, other)) = gist_relation(&ix.parts[i], p) else { continue };
+            if !other.is_const() {
+                continue;
+            }
+            match eval(other, &[], cx)?.into_owned() {
+                Value::Null => plans.push(Plan::Empty),
+                v => plans.extend(gist::search(relation, &v, ix.part_type(table, i)).map(plan)),
+            }
+        }
+        if plans.is_empty() && !prefix.is_empty() {
+            plans.push(plan((Some((None, None)), true)));
+        }
+        match gin::and(plans) {
+            Plan::All => {}
+            plan => found(plan),
+        }
+    }
+    Ok(out)
+}
+
+/// Co człon WHERE mówi o części z zakresem i z czym ją porównuje.
+fn gist_relation<'b>(part: &Part, p: &'b Bound) -> Option<(Relation, &'b Bound)> {
+    let (left, right, a, b) = match p {
+        Bound::Compare(BinOp::Eq, _, a, b) => (Relation::Within, Relation::Within, &**a, &**b),
+        Bound::Call(c) => {
+            let (Scalar::Range(f), [a, b]) = (&c.f, &c.args[..]) else { return None };
+            // co wiadomo, gdy część indeksu stoi po lewej i po prawej
+            let (left, right) = match f {
+                RangeFn::Overlaps | RangeFn::Adjacent => (Relation::Touches, Relation::Touches),
+                RangeFn::Contains => (Relation::Contains, Relation::Within),
+                RangeFn::ContainsValue if is_part(part, a) => (Relation::Touches, Relation::Touches),
+                RangeFn::Before => (Relation::StartsBy, Relation::ReachesEnd),
+                RangeFn::NotRight => (Relation::StartsByEnd, Relation::ReachesEnd),
+                RangeFn::NotLeft => (Relation::ReachesStart, Relation::StartsBy),
+                _ => return None,
+            };
+            (left, right, a, b)
+        }
+        _ => return None,
+    };
+    match () {
+        _ if is_part(part, a) => Some((left, b)),
+        _ if is_part(part, b) => Some((right, a)),
+        _ => None,
+    }
 }
 
 /// Plan GIN dla jednego członu WHERE (`None` = człon nie dotyczy indeksu).
@@ -670,6 +756,7 @@ pub fn choose_access(table: &Table, filter: Option<&Bound>, wanted: Wanted, cx: 
     let mut found = if parts.is_empty() { Vec::new() } else { candidates(table, &parts, true, cx)? };
     if !parts.is_empty() {
         found.extend(gin_candidates(table, &parts, cx)?);
+        found.extend(gist_candidates(table, &parts, cx)?);
     }
     if let Some(i) = found.iter().position(Candidate::exact) {
         return Ok(by_index(table, found.swap_remove(i), wanted.order));

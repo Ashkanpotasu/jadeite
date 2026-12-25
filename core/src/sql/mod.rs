@@ -28,6 +28,7 @@ mod format;
 mod regex;
 mod jsonpath;
 mod gin;
+mod gist;
 mod hnsw;
 mod bits;
 mod builtin;
@@ -214,6 +215,8 @@ pub enum IndexMethod {
     Gin { opclass: String },
     /// Graf HNSW (wyszukiwanie wektorowe jak w pgvector) z klasą operatorów (`vector_l2_ops`, `vector_cosine_ops`...).
     Hnsw { opclass: String },
+    /// Indeks zakresów; także ograniczenie `EXCLUDE`.
+    Gist,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +251,7 @@ fn indexes(p: &mut dyn PageRead, settings: &Settings) -> Result<Vec<IndexInfo>> 
             let method = match (ix.gin, ix.hnsw) {
                 (Some(ops), _) => IndexMethod::Gin { opclass: ops.name().into() },
                 (_, Some(spec)) => IndexMethod::Hnsw { opclass: spec.ops.name().into() },
+                _ if ix.gist => IndexMethod::Gist,
                 _ => IndexMethod::BTree,
             };
             out.push(IndexInfo { schema: t.schema.clone(), table: t.name.clone(), name: ix.name.clone(), unique: ix.is_unique(), primary: ix.primary, parts, options: ix.options.clone(), predicate, method });
@@ -870,7 +874,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
                     let broken = |_| Error::Corruption(format!("index \"{}\" cannot be computed for a row of \"{}\"", ix.name, t.name));
                     list.extend(codec::index_entries(t, ix, &row, &k, cx.as_ref().map(|c| c as _)).map_err(broken)?);
                 }
-                for ix in t.indexes.iter().filter(|ix| ix.defer != ast::Deferral::Never) {
+                for ix in t.indexes.iter().filter(|ix| ix.defer != ast::Deferral::Never && ix.exclude.is_empty()) {
                     if let Some(key) = foreign::key_of(&row, &ix.columns)
                         && !unique.insert((&ix.name, codec::index_prefix(ix, &key)))
                     {
@@ -883,6 +887,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
             hnsw::check(&mut pager, ix, &mut c, std::mem::take(list))?;
         }
         catalog::check_indexes(&mut pager, t, entries)?;
+        t.indexes.iter().filter(|ix| !ix.exclude.is_empty()).try_for_each(|ix| gist::check(t, ix, &mut pager))?;
         for (f, key) in foreign_keys {
             let broken = || Error::Corruption(format!("foreign key \"{}\" of table \"{}\" is broken", f.name, t.name));
             let parent = tables.iter().find(|p| p.schema == f.schema && p.name == f.table).ok_or_else(broken)?;

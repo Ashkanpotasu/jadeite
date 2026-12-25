@@ -378,3 +378,21 @@ fn format28_file_opens() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
 }
+
+/// GIN na tablicy typów złożonych haszuje całe elementy, więc zmiana atrybutów musi go zbudować od nowa (błąd z 24b).
+#[test]
+fn attribute_changes_rebuild_gin_and_gist_indexes() {
+    let db = db(&[
+        "CREATE TYPE pt AS (x int, y int)",
+        "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+        "CREATE TABLE t (id int PRIMARY KEY, list pt[], m mood, r int4range, EXCLUDE USING gist (m WITH =, r WITH &&))",
+        "INSERT INTO t VALUES (1, ARRAY[ROW(1, 2)::pt], 'ok', '[1,5)'), (2, NULL, 'sad', '[1,5)')",
+        "CREATE INDEX ON t USING gin (list)",
+        "ALTER TYPE pt ADD ATTRIBUTE z int",
+        "ALTER TYPE mood ADD VALUE 'fine' BEFORE 'ok'",
+    ]);
+    db.check_integrity().unwrap();
+    run(&db, &["ALTER TYPE pt DROP ATTRIBUTE y"]);
+    db.check_integrity().unwrap();
+    assert!(error(&db, "INSERT INTO t VALUES (3, NULL, 'ok', '[4,6)')").starts_with("23P01 "));
+}
