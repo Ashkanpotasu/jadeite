@@ -63,6 +63,11 @@ pub fn handles(name: &str, args: &[Typed]) -> bool {
     }
 }
 
+/// `isempty('empty')`: nie wiadomo, czy literał jest zakresem, czy wielozakresem (42725, jak w PostgreSQL).
+pub fn is_ambiguous(name: &str, args: &[Typed]) -> bool {
+    matches!(name, "isempty" | "lower_inc" | "upper_inc" | "lower_inf" | "upper_inf") && matches!(args, [(_, Ty::Unknown, _)])
+}
+
 fn call(f: RangeFn, args: Vec<Bound>, t: DataType) -> Typed {
     let call = Call { f: Scalar::Range(f), args, collation: Collation::default(), stable: false };
     (Bound::Call(Box::new(call)), Ty::Is(t), Derivation::for_ty(Ty::Is(t)))
@@ -72,6 +77,10 @@ fn call(f: RangeFn, args: Vec<Bound>, t: DataType) -> Typed {
 #[inline(never)]
 pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Option<Result<Typed>> {
     if let Some((kind, multi)) = RangeKind::by_name(name) {
+        // `int4range('[1,5)')`: jeden literał bez typu to rzutowanie, jak przy każdej nazwie typu w PostgreSQL
+        if matches!(args[..], [(_, Ty::Unknown, _)]) {
+            return Some(coerce(args.remove(0), if multi { DataType::Multirange(kind) } else { DataType::Range(kind) }));
+        }
         return if multi { new_multi(kind, args) } else { new_range(kind, args) };
     }
     let (kind, multi) = args.iter().find_map(|a| kind_of(a.1))?;

@@ -1591,7 +1591,10 @@ impl<'a> Binder<'a> {
                 started(); // znak, że wynik zależy od chwili wykonania (indeksy, zapamiętane plany)
                 constant(Value::Timestamptz(super::seqmem::statement_start()), DataType::Timestamptz(6))
             }
-            ("pg_typeof", 1) => Ok(builtin::type_of(bound[0].1)),
+            ("pg_typeof", 1) => Ok(builtin::type_of(bound[0].1, |name| {
+                let name = ObjectName::unqualified(Name { text: name.into(), pos });
+                self.session.and_then(|s| s.resolve_type(&name).ok().flatten()).map(|t| t.id())
+            })),
             ("localtimestamp", 0) => constant(Value::Timestamp(zone::to_local(started())), DataType::Timestamp(6)),
             ("localtime", 0) => constant(Value::Time(zone::to_local(started()).rem_euclid(DAY)), DataType::Time(6)),
             ("current_date", 0) => constant(Value::Date(zone::to_local(started()).div_euclid(DAY) as i32), DataType::Date),
@@ -1778,6 +1781,11 @@ impl<'a> Binder<'a> {
             _ => match builtin::cast_target(name) {
                 Some(to) if bound.len() == 1 && !self.has_function(name)? => {
                     self.explicit_cast(bound.remove(0), to)
+                }
+                // literał może być zakresem albo wielozakresem
+                None if rangefn::is_ambiguous(name, &bound) && !self.has_function(name)? => {
+                    Err(sql_err("42725", format!("function {name}(unknown) is not unique"))
+                        .with_hint("Could not choose a best candidate function. You might need to add explicit type casts."))
                 }
                 _ => self.user_call(schema, name, CallArgs { args: bound, names: Vec::new(), variadic }, pos),
             },

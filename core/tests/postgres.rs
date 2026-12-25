@@ -32,7 +32,7 @@ fn result(session: &Session, expr: &str) -> String {
     };
     // wartość wypisana poza zapytaniem jest zawsze w UTC, więc tekst w strefie sesji musi policzyć samo zapytanie
     let rows = all(format!("SELECT {expr}")).and_then(|rows| match &rows[..] {
-        [row] if matches!(row[0], Value::Timestamptz(_) | Value::Array(_)) && row.len() == 1 => all(format!("SELECT (SELECT {expr})::text")),
+        [row] if matches!(row[0], Value::Timestamptz(_) | Value::Array(_) | Value::Range(_) | Value::Multirange(_)) && row.len() == 1 => all(format!("SELECT (SELECT {expr})::text")),
         _ => Ok(rows),
     });
     format_rows(rows)

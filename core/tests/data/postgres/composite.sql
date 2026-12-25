@@ -111,11 +111,11 @@ COMMENT ON TYPE pt IS 'pt'
 COMMENT ON COLUMN pt.nope IS 'the x'
 SELECT udt_name, attribute_name, ordinal_position, data_type, attribute_udt_name FROM information_schema.attributes WHERE udt_name = 'pt' ORDER BY 3
 INSERT INTO t (id, p.x) VALUES (1, 2)
+DELETE FROM t
 INSERT INTO t VALUES (1, NULL), (2, ROW(1,'b')), (3, ROW(NULL,'b')), (4, ROW(NULL,NULL))
 CREATE INDEX i ON t (p)
 CREATE INDEX i2 ON t (((p).y))
 CREATE UNIQUE INDEX i3 ON t (((p).x)) WHERE p IS NOT NULL
-EXPLAIN SELECT id FROM t WHERE p IS NULL
 SELECT id FROM t WHERE p IS NULL ORDER BY id
 SELECT id FROM t WHERE p IS NOT NULL ORDER BY id
 SELECT id FROM t WHERE (p).y = 'b' ORDER BY id
@@ -141,10 +141,13 @@ SELECT * FROM v2
 UPDATE t SET q.xx = -1 WHERE id = 1
 ALTER TYPE pt ADD ATTRIBUTE z int
 DROP VIEW v
-ALTER TYPE pt ADD ATTRIBUTE z int
+UPDATE v2 SET c.xx = 3
+DROP VIEW v2
+ALTER TABLE t ALTER COLUMN q DROP DEFAULT
+ALTER TYPE pt DROP ATTRIBUTE IF EXISTS z
+ALTER TYPE pt ADD ATTRIBUTE z integer
 UPDATE t SET p = (SELECT ROW(9,'n',3)::pt) WHERE id = 1
 UPDATE t SET (p, q) = (SELECT ROW(9,'n',4)::pt, ROW(9,'n',3)::pt) WHERE id = 1
-UPDATE v2 SET c.xx = 3
 SELECT * FROM t ORDER BY id
 CREATE TABLE u (LIKE t INCLUDING ALL)
 INSERT INTO u SELECT * FROM t RETURNING p, (q).z

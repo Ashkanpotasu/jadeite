@@ -248,9 +248,22 @@ fn call(f: F, args: Vec<Bound>, t: DataType, d: Derivation) -> Typed {
 }
 
 /// `pg_typeof`: nazwa typu jak w PostgreSQL, tyle że jako zwykły tekst (typu `regtype` nie mamy).
-pub fn type_of(ty: Ty) -> Typed {
+/// Typ użytkownika ma schemat w nazwie tylko, gdy `search_path` (`visible`) go nie znajduje, jak w PostgreSQL.
+pub fn type_of(ty: Ty, visible: impl Fn(&str) -> Option<u32>) -> Typed {
     let name = match ty {
-        Ty::Is(t) => enum_type::display_type_name(t.general()),
+        Ty::Is(t) => {
+            let t = t.general();
+            match t.element().unwrap_or(t) {
+                DataType::Enum(id) | DataType::Domain(id) | DataType::Composite(id) => {
+                    let plain = enum_type::type_name_in(enum_type::current().as_deref(), t);
+                    match visible(plain.trim_end_matches("[]")) == Some(id) {
+                        true => plain,
+                        false => enum_type::display_type_name(t),
+                    }
+                }
+                _ => enum_type::display_type_name(t),
+            }
+        }
         Ty::Unknown => "unknown".into(),
     };
     typed(Bound::Const(Value::Text(name)), Ty::Is(TXT))
