@@ -1,0 +1,4 @@
+# nieznany parametr to u nas zawsze 0A000, tak samo jak w `SET`
+ALTER ROLE jd_one SET no_such_parameter = 1;	ERROR 0A000
+# `column_default` to u nas tekst z instrukcji, a nie zapis odtworzony przez PostgreSQL
+SELECT column_default FROM information_schema.columns WHERE table_name = 'jd_t' AND column_name = 'who';	current_user

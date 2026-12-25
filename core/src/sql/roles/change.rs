@@ -214,6 +214,9 @@ pub fn drop(w: &mut WriteView, env: Env, specs: &[RoleSpec], if_exists: bool) ->
     }
     let mut gone: Vec<&Role> = Vec::new();
     for spec in specs {
+        if !matches!(spec, RoleSpec::Name(_)) {
+            return Err(sql_err("22023", "cannot use special role specifier in DROP ROLE"));
+        }
         let role = match (spec, resolve(&all, spec)) {
             (RoleSpec::Name(n), Err(_)) if if_exists => {
                 notice(format!("role \"{}\" does not exist, skipping", n.text));

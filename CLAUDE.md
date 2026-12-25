@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (25 grudnia 2026): 0.11.0 opublikowane w Maven Central, 0.12.0 otagowane (`v0.12.0`, commit `51ac907`), właściciel klika „Publish” po zielonym zadaniu `release` (sprawdź w Maven Central). Wersje w repozytorium podbite do `0.13.0-SNAPSHOT` (Java)
-i `0.13.0` (crate-y), format 29, protokół 26. Następny krok: 25a2 (plan 0.13.0 niżej). Po CI trzeba pobrać `roles.expected` i sprawdzić testem `postgres`.
+i `0.13.0` (crate-y), format 29, protokół 26. Następny krok: 25a2 (plan 0.13.0 niżej).
 **Decyzje z nocy** (Claude wybrał je sam, właściciel przejrzał i zatwierdził 25 grudnia 2026; kazał dorobić tylko trzy braki: `INSERT` do części kolumny, dowolny operator z `ANY`/`ALL`, `RENAME` funkcji i agregatów; zrobione tego samego dnia. Zgoda na samodzielne commity wygasła):
 - 24b: typy złożone można zagnieżdżać do 24 poziomów i 10 000 atrybutów razem (PostgreSQL nie ma takiego limitu); `ADD`/`DROP ATTRIBUTE` jest odrzucane (2BP01), gdy przestałby działać widok albo zapisane wyrażenie.
 - 24c: własnych zakresów (`CREATE TYPE ... AS RANGE`) nie ma (0A000), tylko 6 wbudowanych; granice bez `infinity`, bo nasze daty jej nie znają (zamiast niej brak granicy).

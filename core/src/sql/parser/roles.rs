@@ -237,7 +237,6 @@ impl Parser<'_> {
         if grant && self.eat_kw("with") {
             self.comma_list(|p| {
                 let name = p.name()?;
-                let pos = p.pos();
                 let value = match p.peek().clone() {
                     Tok::Word(w) if w == "option" || w == "true" => true,
                     Tok::Word(w) if w == "false" => false,
@@ -250,10 +249,8 @@ impl Parser<'_> {
                     "set" => &mut options.set,
                     other => return Err(sql_err_at("42601", format!("unrecognized role option \"{other}\""), name.pos)),
                 };
-                match slot.replace(value) {
-                    None => Ok(()),
-                    Some(_) => Err(sql_err_at("42601", "conflicting or redundant options", pos)),
-                }
+                *slot = Some(value); // powtórzona opcja: liczy się ostatnia, jak w PostgreSQL
+                Ok(())
             })?;
         }
         let by = if self.eat_kws(&["granted", "by"]) { Some(self.role_spec()?) } else { None };
