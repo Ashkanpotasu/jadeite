@@ -4,6 +4,7 @@
 Użycie: pg-expected.py <katalog> <psql...>   np. pg-expected.py core/tests/data/postgres psql -d jd
 """
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -33,7 +34,8 @@ def run(psql, sql, zone, search_path=None, statement_mode=False):
     out = p.stdout
     if out.endswith("\n"):
         out = out[:-1]
-    return escape(out)
+    # numer procesu przy powiadomieniach (NOTIFY) jest za każdym razem inny
+    return escape(re.sub(r"server process with PID \d+", "server process with PID N", out))
 
 
 def probe_psql_args(psql, db_name):

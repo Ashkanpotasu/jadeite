@@ -29,10 +29,10 @@ LISTEN a.b	ERROR 42601
 LISTEN 'c'	ERROR 42601
 NOTIFY orders, 5	ERROR 42601
 NOTIFY orders,	ERROR 42601
-DO $$ BEGIN LISTEN inner_one; NOTIFY inner_one, 'x'; PERFORM pg_notify('inner_one', 'y'); EXECUTE 'LISTEN inner_two'; END $$	Asynchronous notification "inner_one" with payload "x" received from server process with PID 11334.\nAsynchronous notification "inner_one" with payload "y" received from server process with PID 11334.
+DO $$ BEGIN LISTEN inner_one; NOTIFY inner_one, 'x'; PERFORM pg_notify('inner_one', 'y'); EXECUTE 'LISTEN inner_two'; END $$	Asynchronous notification "inner_one" with payload "x" received from server process with PID N.\nAsynchronous notification "inner_one" with payload "y" received from server process with PID N.
 SELECT * FROM pg_listening_channels()	
 CREATE FUNCTION f() RETURNS void LANGUAGE sql AS $$ LISTEN from_sql; NOTIFY from_sql, 'sql'; $$	
-SELECT f()	<NULL>\nAsynchronous notification "from_sql" with payload "sql" received from server process with PID 11340.
+SELECT f()	<NULL>\nAsynchronous notification "from_sql" with payload "sql" received from server process with PID N.
 SELECT * FROM pg_listening_channels()	
 CREATE FUNCTION g() RETURNS int STABLE LANGUAGE plpgsql AS $$ BEGIN NOTIFY orders; RETURN 1; END $$	
 SELECT g()	ERROR 0A000
