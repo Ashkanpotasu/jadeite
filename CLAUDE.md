@@ -20,7 +20,8 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (25 grudnia 2026): 0.11.0 opublikowane w Maven Central, 0.12.0 otagowane (`v0.12.0`, commit `51ac907`), właściciel klika „Publish” po zielonym zadaniu `release` (sprawdź w Maven Central). Wersje w repozytorium podbite do `0.13.0-SNAPSHOT` (Java)
-i `0.13.0` (crate-y), format 29, protokół 26. Następny krok: 25a3 (plan 0.13.0 niżej).
+i `0.13.0` (crate-y), format 29, protokół 26. Następny krok: 25a4 (plan 0.13.0 niżej).
+**Praca bez właściciela** (zgoda z 25 grudnia 2026, tylko na kroki 25): Claude Code sam robi commity i push, pobiera pliki `.expected` i poprawia różnice; bez wydań i tagów. zakres 25b–25e ustalony (plan 0.13.0 niżej).
 **Decyzje z nocy** (Claude wybrał je sam, właściciel przejrzał i zatwierdził 25 grudnia 2026; kazał dorobić tylko trzy braki: `INSERT` do części kolumny, dowolny operator z `ANY`/`ALL`, `RENAME` funkcji i agregatów; zrobione tego samego dnia. Zgoda na samodzielne commity wygasła):
 - 24b: typy złożone można zagnieżdżać do 24 poziomów i 10 000 atrybutów razem (PostgreSQL nie ma takiego limitu); `ADD`/`DROP ATTRIBUTE` jest odrzucane (2BP01), gdy przestałby działać widok albo zapisane wyrażenie.
 - 24c: własnych zakresów (`CREATE TYPE ... AS RANGE`) nie ma (0A000), tylko 6 wbudowanych; granice bez `infinity`, bo nasze daty jej nie znają (zamiast niej brak granicy).
@@ -214,13 +215,13 @@ Decyzje właściciela do 25a (25 grudnia 2026): role, uprawnienia i skróty hase
 1. **25a** Role, `GRANT`/`REVOKE` i uprawnienia do wierszy (RLS):
    - ✅ **25a1** role i członkostwo: `CREATE`/`ALTER`/`DROP ROLE | USER | GROUP`, `GRANT rola TO rola`, `SET ROLE`, `SET SESSION AUTHORIZATION`, `current_user`, `session_user`, `pg_has_role` (format 29; 25 grudnia 2026).
    - ✅ **25a2** właściciele i uprawnienia: `OWNER TO`, `GRANT`/`REVOKE` na obiektach i kolumnach, sprawdzanie w każdej instrukcji, `has_table_privilege` i podobne, `information_schema` (format 29; 25 grudnia 2026).
-   - **25a3** `ALTER DEFAULT PRIVILEGES`, `SECURITY DEFINER`, `security_invoker` w widokach, `REASSIGN OWNED`, `DROP OWNED`.
+   - ✅ **25a3** `ALTER DEFAULT PRIVILEGES`, `SECURITY DEFINER`, `security_invoker` w widokach, `REASSIGN OWNED`, `DROP OWNED`, `ALTER FUNCTION ... SECURITY | STRICT | IMMUTABLE`, `ALTER VIEW ... SET (...)` (format 29; 25 grudnia 2026).
    - **25a4** RLS: `CREATE`/`ALTER`/`DROP POLICY`, `ENABLE`/`FORCE ROW LEVEL SECURITY`.
    - **25a5** logowanie rolą po TCP, sterownik JDBC, wczytywanie uprawnień z `pg_dump`, Flyway, Liquibase i Hibernate.
-2. **25b** Partycje.
-3. **25c** Część `pg_catalog` potrzebna narzędziom.
-4. **25d** Kilku piszących naraz, wariant B z [`docs/writers.md`](docs/writers.md) (przed startem jeszcze raz potwierdź z właścicielem: duża zmiana w rdzeniu).
-5. **25e** `xml` i `money`.
+2. **25b** Partycje: pełne `RANGE`, `LIST` i `HASH` jak w PostgreSQL, w formacie 29 (decyzja z 25 grudnia 2026).
+3. **25c** `pg_catalog`, możliwie cały, tylko do odczytu (decyzja z 25 grudnia 2026, zamiast samej części dla narzędzi).
+4. **25d** Kilku piszących naraz, wariant B z [`docs/writers.md`](docs/writers.md) (właściciel potwierdził 25 grudnia 2026: robimy, za przełącznikiem, domyślnie wyłączone).
+5. **25e** `xml` (własny parser, bez nowej zależności; decyzja z 25 grudnia 2026) i `money`.
 
 Bez terminu: `CREATE OPERATOR`, własne konfiguracje pełnego tekstu.
 
@@ -339,7 +340,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/gist.rs` | Indeks zakresów i `EXCLUDE` (0.12.0, 24d): `Op`, zapis wpisu (`entry`, poziomy według długości), `Query` (szukanie i szacowanie; w planie jako `gin::Plan::Spans`), `conflict`, `check`; testy `tests/exclusion.rs` (`JADEITE_EXCLUDE_ROUNDS`/`SEED`), Java `ExclusionTest`, zgodność CI w `data/postgres/exclusion.sql` |
 | `src/sql/aggregate.rs` | `CREATE AGGREGATE` (0.12.0, 24g): `Definition` (stan, krok, funkcja końcowa), `behind_operator` (nazwy funkcji wewnętrznych PostgreSQL → operatory), `Binder::user_aggregate` → `AggKind::User`; w katalogu to `Function` z `Language::Internal`; testy `tests/user_aggregates.rs` (`JADEITE_AGGREGATE_ROUNDS`/`SEED`), zgodność CI w `data/postgres/aggregate.sql`; operatory z `ANY`/`ALL`: `tests/quantified.rs`, `data/postgres/quantified.sql` |
 | `src/sql/net.rs`, `datetime::TimeTz` | Adresy `inet`/`cidr` i godzina ze strefą `timetz` (0.12.0, 24f): `Inet` (tekst, klucz, zapis), `NetFn` i `bind_op` (operatory; funkcje są w tabeli `builtin.rs`); testy `tests/net_types.rs`, Java `NetTest`, zgodność CI w `data/postgres/{net,timetz}.sql` |
-| `src/sql/privileges.rs`, `privileges/{change,ddl,ask,lists}.rs`, `parser/roles.rs` | Właściciele i uprawnienia (0.13.0, 25a2): `Object` (klucz w katalogu), `Access`/`AccessMap` (właściciel i nadania; `rights`, `column_rights`, `owns`), osłony `Guard`, `readable` (kolumny bez prawa odczytu), `Writes`; `change` = `GRANT`/`REVOKE`/`OWNER TO`, `ddl` = kto może wykonać instrukcję DDL i sprzątanie po niej, `ask` = `has_*_privilege`, `lists` = `information_schema`; testy `tests/privileges.rs` (`JADEITE_PRIVILEGE_ROUNDS`/`SEED`), `schema_changes.rs` (co druga runda jako zwykły właściciel), Java `RoleTest`, zgodność CI w `data/postgres/privileges.sql` |
+| `src/sql/privileges.rs`, `privileges/{change,ddl,ask,lists,defaults,owned}.rs`, `parser/roles.rs` | Właściciele i uprawnienia (0.13.0, 25a2): `Object` (klucz w katalogu), `Access`/`AccessMap` (właściciel i nadania; `rights`, `column_rights`, `owns`), osłony `Guard`, `readable` (kolumny bez prawa odczytu), `Writes`; `change` = `GRANT`/`REVOKE`/`OWNER TO`, `ddl` = kto może wykonać instrukcję DDL i sprzątanie po niej, `ask` = `has_*_privilege`, `lists` = `information_schema`, `defaults` = `ALTER DEFAULT PRIVILEGES`, `owned` = `REASSIGN`/`DROP OWNED` (25a3); testy `tests/privileges.rs` (`JADEITE_PRIVILEGE_ROUNDS`/`SEED`), `schema_changes.rs` (co druga runda jako zwykły właściciel), Java `RoleTest`, zgodność CI w `data/postgres/{privileges,default_privileges}.sql` |
 | `src/sql/roles.rs`, `roles/change.rs`, `parser/roles.rs` | Role (0.13.0, 25a1): `Roles` (opis i członkostwo, `can` z `Via` = MEMBER/USAGE/SET), kto teraz działa (`Identity`, `acting`, `enter`), wybór roli (`choose`), `current_user` i `pg_has_role` (`RoleCall`); `change` = `CREATE`/`ALTER`/`DROP ROLE`, `GRANT`/`REVOKE` ról; testy `tests/roles.rs` (`JADEITE_ROLE_ROUNDS`/`SEED`), Java `RoleTest`, zgodność CI w `data/postgres/roles.sql` |
 | `src/sql/record.rs` | Wiersz jako wartość (0.11.0, 23e): `Shape` (pola), `Record`, budowa i czytanie pól (`row_constructor`, `bind_field`, `expand_row`, `whole_row`); testy `tests/records.rs`, zgodność CI w `data/postgres/records.sql` |
 | `src/sql/sqljson.rs`, `parser/json.rs` | SQL/JSON (0.11.0, 23f): `Bound::SqlJson`, `Target` (zamiana wartości z dokumentu na typ SQL z warunkiem domeny), `RowType` (typ wiersza tabeli), źródła w FROM (`Source::{Records, Table}`); testy `tests/sql_json.rs`, zgodność CI w `data/postgres/sql_json.sql` |
@@ -610,6 +611,8 @@ Wersja 29 (0.13.0, 25a1) dodała role (`sql/roles.rs`). Klucz `[12] nazwa` → `
 musi mieć SUPERUSER; nieznany numer, powtórzenie albo cykl → `Corruption`. Numery pozostałych ról idą z licznika sekwencji i typów i nie wracają.
 Także w wersji 29 (25a2) właściciele i uprawnienia. Klucz `[14]` + klucz obiektu w katalogu (baza: `[0]`) → `[wersja 1][właściciel u32 LE][0 = domyślne uprawnienia albo 1 + nadania][liczba kolumn varint; na każdą nazwa + nadania]`, nadania = `[liczba varint]` × `[komu u32 LE, 0xFFFFFFFF = PUBLIC][kto nadał u32 LE][prawa u16 LE][z prawem dalszego nadawania u16 LE]`.
 Brak wpisu = właścicielem jest administrator i obowiązują uprawnienia domyślne. Wpis bez obiektu, nieznana rola, prawo niepasujące do rodzaju obiektu → błąd w `check_database`.
+Także w wersji 29 (25a3) domyślne uprawnienia: klucz `[15] rola u32 BE, rodzaj u8 (1 tabele i widoki, 2 sekwencje, 3 funkcje, 4 typy, 5 schematy), schemat (pusty = cała baza)` → `[wersja 1][nadania jak wyżej, może być 0]`; wpis równy zwykłym uprawnieniom, z innym nadającym niż ta rola albo z rodzajem 5 i schematem → `Corruption`.
+Bit `128` we flagach funkcji = `SECURITY DEFINER`, bit `8` we flagach widoku = `security_invoker` (nigdy w zmaterializowanym).
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -1212,6 +1215,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   zapisu wierszy musi sprawdzić cel przez `Writes`**. Nowa instrukcja DDL: wpis w `privileges::ddl` (kto może), a gdy coś usuwa – `may_remove`, bo wpisy po usuniętych obiektach sprząta `tidy`. Nowa droga zmiany nazwy albo schematu przenosi wpis razem z kluczem obiektu. Nowy rodzaj obiektu dopisz do `Kind`. Funkcja sięgająca do plików: `check_file`.
   Szczegóły błędów z wartościami wiersza pokazuj tylko, gdy rola może czytać całą tabelę. Opis tabeli czytany poza instrukcją dekoduj z `CatalogCollations`, nie z mapami wątku (mogą być puste).
   Nieznana rola w `OWNER TO`: bez żadnych ról w bazie ostrzeżenie (migracje i zrzuty z `postgres`), inaczej 42704; w `GRANT` zawsze błąd, a w skrypcie pominięcie.
+- **Prawa właściciela i nowe obiekty (0.13.0, 25a3)**: funkcję `SECURITY DEFINER` uruchamia `Host::definer` (rola i ustawienia na czas wywołania), więc **nowe wejście wykonujące treść funkcji musi go wołać**. Nowy obiekt zgłaszaj zawsze przez `privileges::created`/`created_for`: tam dostaje domyślne uprawnienia. Opcje widoku są w `ViewOptions`; przenoś całość, gdy budujesz `View` od nowa.
+  `DROP OWNED` zna rodzaje obiektów po kluczu (`catalog::kind_of_key`); nowy rodzaj dopisz do `owned::remove_objects`. Typy usuwaj w kolejności z `ddl::users_first`. Czytając wpisy katalogu po znaczniku, odcinaj go przez `strip_prefix`, bo w uszkodzonym drzewie klucz może być pusty.
 - **Skrypty (0.11.0, 23g3, `script.rs`)**: to samo dzielenie na instrukcje jest też w Javie (`SqlText.split`), więc nową składnię ze średnikiem w środku dopisz w obu miejscach. Nowa instrukcja, której PostgreSQL używa tylko do administracji, trafia do `kind`.
   Porcje danych `COPY` to osobne instrukcje: gdy wynik `COPY` zacznie zależeć od czegoś jeszcze na końcu instrukcji, dopisz to do `can_split`. Po błędzie bez pomijania transakcja musi zostać przerwana (`Transaction::fail`).
 - **Klauzule i ustawienia bez skutku (0.11.0, 23g2)**: klauzulę PostgreSQL, która nie zmienia danych ani wyników, przyjmuj przez `Parser::ignore` (ostrzeżenie przy wykonaniu) i sprawdzaj nazwy obiektów; polityki RLS zawsze są błędem. Parametr PostgreSQL dopisz do `settings::FIXED` z wartością, która naprawdę obowiązuje.
@@ -1349,7 +1354,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - `COLLATE`: bez dostawcy `libc`, własnych reguł ICU (`rules`), `ALTER COLLATION` poza `SET SCHEMA`; `upper`/`lower` nie zależą od sortowania (w PostgreSQL z ICU np. turecki ma własne zasady);
   `LIKE`, `position` i `replace` przy sortowaniu niedeterministycznym są wolne (porównują wycinki) i nie używają indeksu.
 - JSON: `json_agg` i `json_object_agg` działają (20a); `id` z `.keyvalue()` to kolejny numer obiektu (PostgreSQL bierze go z układu swojego `jsonb`).
-- Uprawnienia (25a2): 42501 może wyprzedzić 42703; funkcja w zapisanym wyrażeniu i funkcja wyzwalacza są sprawdzane przy tworzeniu, nie przy użyciu, a `CREATE INDEX` z funkcją nie sprawdza jej wcale; właściciel widoku potrzebuje `SELECT` także przy samym INSERT przez widok; praw do wbudowanych typów i funkcji nie da się zmienić; `has_*` tylko z nazwami, nie w zapisanych wyrażeniach; metadane JDBC pokazują wszystko; brak `ALTER DEFAULT PRIVILEGES`, `SECURITY DEFINER`, `security_invoker` (25a3) i RLS (25a4).
+- Uprawnienia (25a2): 42501 może wyprzedzić 42703; funkcja w zapisanym wyrażeniu i funkcja wyzwalacza są sprawdzane przy tworzeniu, nie przy użyciu, a `CREATE INDEX` z funkcją nie sprawdza jej wcale; właściciel widoku potrzebuje `SELECT` także przy samym INSERT przez widok; praw do wbudowanych typów i funkcji nie da się zmienić; `has_*` tylko z nazwami, nie w zapisanych wyrażeniach; metadane JDBC pokazują wszystko; brak RLS (25a4). `ALTER FUNCTION ... VOLATILE` funkcji używanej w indeksie → 42P17 (PostgreSQL pozwala).
 - Role (25a1): `ALTER ROLE ALL` i hasła zahaszowane przez PostgreSQL → `0A000`; `SET ROLE` nie działa w funkcjach.
 - Agregaty: `ORDER BY` wewnątrz agregatu w funkcji okna (`OVER`) daje `0A000`.
 - Indeksy: bez `CONCURRENTLY`; `DESC`/`NULLS`/`INCLUDE` tylko w B+drzewie (nie GIN/HNSW); implikacja dla indeksów częściowych tylko z porównań
@@ -1358,8 +1363,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   w pamięci; `CONCURRENTLY` podmienia wszystkie wiersze (bez różnicowego scalania jak w PostgreSQL). `ALTER TABLE m ADD ...` daje `"m" is not
   a table` zamiast komunikatu PostgreSQL 15+ `ALTER action ... cannot be performed on relation` (tak samo dla widoków).
 - Tabele tymczasowe: dane idą przez plik i WAL jak zwykłe; każde `CREATE`/`DROP` unieważnia pamięć planów wszystkich sesji; potrzebna sesja (`Db::execute` → `0A000`); transakcja tylko do odczytu ich nie zmienia; brak `DISCARD`, tymczasowych funkcji i typów; kopia zapasowa zawiera cudze dane tymczasowe do pierwszego otwarcia.
-- Widoki: brak `RECURSIVE`, opcji `WITH (...)` ze skutkiem poza `check_option`, `ALTER VIEW` poza
-  `RENAME` i `SET SCHEMA`, reguł (zapis przez proste widoki albo wyzwalacze `INSTEAD OF`), wartości domyślnych kolumn widoku; `nextval`, parametry i `FOR UPDATE` w widoku → `0A000`; zmiana nazwy kolumny,
+- Widoki: brak `RECURSIVE`, opcji `WITH (...)` ze skutkiem poza `check_option` i `security_invoker`, `ALTER VIEW` poza
+  `RENAME`, `SET SCHEMA`, `OWNER TO` i `SET`/`RESET`, reguł (zapis przez proste widoki albo wyzwalacze `INSTEAD OF`), wartości domyślnych kolumn widoku; `nextval`, parametry i `FOR UPDATE` w widoku → `0A000`; zmiana nazwy kolumny,
   której widok używa w `JOIN ... USING` → `0A000`.
 - Podpowiedzi (`hint`) są tylko w części błędów (patrz „Podpowiedzi w błędach”); pozostałe podpowiedzi PostgreSQL można dopisać później.
 - `ORDER BY ... LIMIT` nad JOIN-em kończy wcześniej tylko, gdy wszystkie kolumny ORDER BY są z jednej tabeli (18s); równość z warunku JOIN-a

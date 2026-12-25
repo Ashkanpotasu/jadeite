@@ -15,6 +15,9 @@ pub fn may_remove(stmt: &Statement) -> bool {
         stmt,
         Statement::Privileges(_)
             | Statement::Owner { .. }
+            | Statement::DefaultPrivileges(_)
+            | Statement::ReassignOwned { .. }
+            | Statement::AlterRoutine { .. }
             | Statement::Comment { .. }
             | Statement::CreateTable(_)
             | Statement::CreateIndex { .. }
@@ -242,6 +245,7 @@ impl Rules<'_, '_> {
                 // `SET SCHEMA`: prawo do nowego schematu sprawdza samo przeniesienie
                 Alter::SetSchema(_)
                 | Alter::Owner(_)
+                | Alter::ViewOptions(_)
                 | Alter::Validate(_)
                 | Alter::NoEffect { .. }
                 | Alter::DropColumn { .. }
@@ -368,6 +372,9 @@ impl Rules<'_, '_> {
             | Statement::GrantRole { .. }
             | Statement::RevokeRole { .. }
             | Statement::Privileges(_)
+            | Statement::DefaultPrivileges(_)
+            | Statement::ReassignOwned { .. }
+            | Statement::DropOwned { .. }
             | Statement::Owner { .. } => Ok(()),
             Statement::CreateExtension | Statement::NoEffect { on: None, .. } => Ok(()),
             Statement::NoEffect { on: Some(on), .. } | Statement::Comment { on, .. } => self.comment(on),
@@ -411,6 +418,10 @@ impl Rules<'_, '_> {
             Statement::RenameRoutine { target, kind, .. } => {
                 let o = self.routine(target, *kind)?;
                 self.own_and_rename(o, true)
+            }
+            Statement::AlterRoutine { target, kind, .. } => {
+                let o = self.routine(target, *kind)?;
+                self.own_and_rename(o, false)
             }
             Statement::CreateType { .. } => Ok(()),
             Statement::CreateComposite { attributes, .. } => self.attributes(attributes),

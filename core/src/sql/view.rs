@@ -14,7 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::ast::{Alter, CheckOption, From, Name, ObjectName, Select, Statement, TRIG_DELETE, TRIG_INSERT, TRIG_UPDATE, TriggerTiming};
+use super::ast::{Alter, CheckOption, From, Name, ObjectName, Select, Statement, TRIG_DELETE, TRIG_INSERT, TRIG_UPDATE, TriggerTiming, ViewChange, ViewOptions};
 use super::routine::{self, Notice};
 use super::catalog::{self, Column, Dependency, Table, View, display_object};
 use super::collation::{Derivation, NamedCollation};
@@ -437,7 +437,7 @@ pub fn create_view(
     temporary: bool,
     names: &[Name],
     text: &str,
-    check: Option<CheckOption>,
+    options: ViewOptions,
 ) -> Result<()> {
     let rel = &name.name.text;
     let (columns, _, rec) = plan_recorded(w, env, &parse_query(text)?)?;
@@ -474,7 +474,7 @@ pub fn create_view(
             return Err(sql_err("42P17", format!("infinite recursion detected in rules for relation \"{rel}\"")));
         }
     }
-    let view = View::new(schema, rel.clone(), text, columns, deps, check, false).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
+    let view = View::new(schema, rel.clone(), text, columns, deps, options, false).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
     let view = match &old {
         Some(old) => view.replacing(old),
         None => {
@@ -482,15 +482,46 @@ pub fn create_view(
             view
         }
     };
-    if check.is_some() {
-        // jak w PostgreSQL sprawdzany jest tylko ten poziom (widok pod spodem – dopiero przy zapisie)
-        let _guard = privileges::names();
-        let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path());
-        let b = Binder::plain(&[], env.now, Some(&session));
-        if let Err(reason) = bind_level(&b, &view.query, true)? {
-            return Err(sql_err("0A000", "WITH CHECK OPTION is supported only on automatically updatable views").with_hint(reason));
-        }
+    check_options(w, env, &view)?;
+    catalog::save_view(w, &view)
+}
+
+/// `CHECK OPTION` ma sens tylko w widoku, przez który można pisać.
+fn check_options(w: &mut WriteView, env: Env, view: &View) -> Result<()> {
+    if view.options.check.is_none() {
+        return Ok(());
     }
+    // jak w PostgreSQL sprawdzany jest tylko ten poziom (widok pod spodem – dopiero przy zapisie)
+    let _guard = privileges::names();
+    let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path());
+    let b = Binder::plain(&[], env.now, Some(&session));
+    match bind_level(&b, &view.query, true)? {
+        Err(reason) => Err(sql_err("0A000", "WITH CHECK OPTION is supported only on automatically updatable views").with_hint(reason)),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// `ALTER VIEW ... SET (...)` i `RESET (...)`.
+pub fn alter_options(w: &mut WriteView, env: Env, name: &ObjectName, if_exists: bool, change: ViewChange) -> Result<()> {
+    let v = match env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), name) {
+        Ok(v) => v,
+        Err(Error::Sql(e)) if e.code == "3F000" && if_exists => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let Some(v) = v.filter(|v| !v.materialized) else {
+        if env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), name)?.is_some() {
+            return Err(not_a(&name.name, "view"));
+        }
+        return match if_exists {
+            true => Ok(()),
+            false => Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.name.text), name.pos())),
+        };
+    };
+    env.check_unused(w, &v.schema, &v.name, "ALTER VIEW")?;
+    let mut view = (*v).clone();
+    view.options.check = change.check.unwrap_or(view.options.check);
+    view.options.invoker = change.invoker.unwrap_or(view.options.invoker);
+    check_options(w, env, &view)?;
     catalog::save_view(w, &view)
 }
 
@@ -693,7 +724,7 @@ pub fn before_rename(w: &mut WriteView, env: Env, schema: &str, relation: &str, 
                 Some(old) => d.columns.iter_mut().filter(|c| *c == old).for_each(|c| *c = new.to_string()),
             }
         }
-        let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), deps, v.check, v.materialized)
+        let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), deps, v.options, v.materialized)
             .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
         catalog::save_view(w, &view.replacing(v))?;
     }
@@ -735,7 +766,7 @@ pub fn before_set_schema(w: &mut WriteView, env: Env, old_schema: &str, relation
         for d in deps.iter_mut().filter(|d| d.schema == old_schema && d.relation == relation) {
             d.schema = new_schema.to_string();
         }
-        let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), deps, v.check, v.materialized)
+        let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), deps, v.options, v.materialized)
             .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
         catalog::save_view(w, &view.replacing(v))?;
     }
@@ -790,7 +821,7 @@ pub fn before_schema_rename(w: &mut WriteView, env: Env, old_schema: &str, new_s
         for d in deps.iter_mut().filter(|d| d.schema == old_schema) {
             d.schema = new_schema.to_string();
         }
-        let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), deps, v.check, v.materialized)
+        let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), deps, v.options, v.materialized)
             .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
         catalog::save_view(w, &view.replacing(v))?;
     }
@@ -833,7 +864,7 @@ pub fn before_function_move(w: &mut WriteView, env: Env, from: [&str; 2], to: [&
             continue;
         }
         let text = apply(&v.text, edits)?;
-        let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), v.deps.clone(), v.check, v.materialized)
+        let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), v.deps.clone(), v.options, v.materialized)
             .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
         catalog::save_view(w, &view.replacing(v))?;
     }
@@ -888,7 +919,7 @@ fn rewrite_type_refs(w: &mut WriteView, env: Env, old_schema: &str, old_name: &s
             continue;
         }
         let text = apply(&v.text, edits)?;
-        let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), v.deps.clone(), v.check, v.materialized)
+        let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), v.deps.clone(), v.options, v.materialized)
             .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
         catalog::save_view(w, &view.replacing(v))?;
     }
@@ -917,7 +948,7 @@ pub fn before_collation_set_schema(w: &mut WriteView, env: Env, old_schema: &str
             continue;
         }
         let text = apply(&v.text, edits)?;
-        let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), v.deps.clone(), v.check, v.materialized)
+        let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), v.deps.clone(), v.options, v.materialized)
             .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
         catalog::save_view(w, &view.replacing(v))?;
     }
@@ -1014,7 +1045,7 @@ pub fn alter_view(
             let v = catalog::load_view(&mut *w, &v.schema, &v.name)?.ok_or_else(|| sql_err("XX000", "view disappeared"))?;
             catalog::drop_view(w, &v.schema, &v.name)?;
             privileges::moved(w, &catalog::view_key(&v.schema, &v.name), &catalog::view_key(&v.schema, &new.text))?;
-            let renamed = View::new(v.schema.clone(), new.text.clone(), v.text.clone(), v.columns.clone(), v.deps.clone(), v.check, v.materialized)
+            let renamed = View::new(v.schema.clone(), new.text.clone(), v.text.clone(), v.columns.clone(), v.deps.clone(), v.options, v.materialized)
                 .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
             catalog::save_view(w, &renamed.replacing(&v))
         }
@@ -1031,7 +1062,7 @@ pub fn alter_view(
             let v = catalog::load_view(&mut *w, &v.schema, &v.name)?.ok_or_else(|| sql_err("XX000", "view disappeared"))?;
             let mut columns = v.columns.clone();
             columns[i].name = new.text.clone();
-            let renamed = View::new(v.schema.clone(), v.name.clone(), v.text.clone(), columns, v.deps.clone(), v.check, v.materialized)
+            let renamed = View::new(v.schema.clone(), v.name.clone(), v.text.clone(), columns, v.deps.clone(), v.options, v.materialized)
                 .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
             catalog::save_view(w, &renamed.replacing(&v))?;
             privileges::column_renamed(w, &catalog::view_key(&v.schema, &v.name), &old.text, &new.text)
@@ -1279,8 +1310,8 @@ fn resolve(b: &Binder, v: &View, op: Op, instead: Instead, above: bool, depth: u
         e.with_hint(op.hint())
     })?;
     // jak w PostgreSQL: warunek tego widoku jest sprawdzany, gdy ma on CHECK OPTION albo leży pod CASCADED
-    let checked = v.check.is_some() || above;
-    let cascaded = v.check == Some(CheckOption::Cascaded) || above;
+    let checked = v.options.check.is_some() || above;
+    let cascaded = v.options.check == Some(CheckOption::Cascaded) || above;
     let mut w = match level.base {
         Base::Table(t) => {
             Writable { map: (0..t.columns.len()).collect(), shape: t.clone(), table: t, computed: vec![], origin: vec![], filter: vec![], checks: vec![], instead: None, writes: vec![] }

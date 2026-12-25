@@ -1486,6 +1486,9 @@ impl<'a> Parser<'a> {
             }
             "create" | "drop" | "alter" if ["role", "user", "group"].iter().any(|w| self.is_kw_at(1, w)) && !self.is_kw_at(2, "mapping") => self.role_statement(&word),
             "grant" | "revoke" => self.grant_or_revoke(word == "grant"),
+            "alter" if self.is_kw_at(1, "default") && self.is_kw_at(2, "privileges") => self.default_privileges(),
+            "reassign" if self.is_kw_at(1, "owned") => self.reassign_owned(),
+            "drop" if self.is_kw_at(1, "owned") => self.drop_owned(),
             "create" | "drop" | "alter" => {
                 let Tok::Word(what) = self.peek_at(1).clone() else {
                     self.advance();
@@ -2394,7 +2397,14 @@ impl<'a> Parser<'a> {
         if let Some(to) = self.owner_to()? {
             return Ok(Statement::Owner { on: CommentOn::Routine(target, kind), if_exists, to });
         }
-        Err(self.unsupported("this form of ALTER FUNCTION/PROCEDURE"))
+        let mut options = RoutineOptions::default();
+        let first = self.i;
+        while kind != RoutineKind::Aggregate && self.routine_option(kind == RoutineKind::Procedure, None, &mut options)? {}
+        if self.i == first {
+            return Err(self.unsupported("this form of ALTER FUNCTION/PROCEDURE"));
+        }
+        self.eat_kw("restrict");
+        Ok(Statement::AlterRoutine { target, kind, if_exists, options })
     }
 
     fn create_collation(&mut self) -> Result<Statement> {
@@ -3096,11 +3106,12 @@ impl<'a> Parser<'a> {
         self.expect_kw("view")?;
         let name = self.object_name()?;
         let columns = if self.is_op("(") { self.names()? } else { Vec::new() };
-        let mut check = None;
+        let mut given = ViewChange::default();
         if self.is_kw("with") && matches!(self.peek_at(1), Tok::Op("(")) {
             self.advance();
-            check = self.view_options()?;
+            given = self.view_options()?;
         }
+        let mut options = ViewOptions { check: given.check.flatten(), invoker: given.invoker.unwrap_or(false) };
         self.expect_kw("as")?;
         if !self.starts_query() {
             return Err(self.unexpected());
@@ -3117,13 +3128,13 @@ impl<'a> Parser<'a> {
             };
             self.expect_kw("check")?;
             self.expect_kw("option")?;
-            if check.is_some() {
+            if options.check.is_some() {
                 return Err(sql_err("22023", "parameter \"check_option\" specified more than once"));
             }
-            check = Some(option);
+            options.check = Some(option);
         }
         self.view_query_rules()?;
-        Ok(Statement::CreateView { name, or_replace, temporary, columns, query: Box::new(query), text, check })
+        Ok(Statement::CreateView { name, or_replace, temporary, columns, query: Box::new(query), text, options })
     }
 
     /// `CREATE [OR REPLACE] FUNCTION|PROCEDURE nazwa(argumenty) [RETURNS typ] ...`; części za typem stoją w dowolnej kolejności.
@@ -3297,12 +3308,14 @@ impl<'a> Parser<'a> {
                 self.result_type(&mut row_of)?
             })
         };
-        let (mut language, mut body, mut volatility, mut strict) = (None, None, None, None);
+        let (mut language, mut body, mut options) = (None, None, RoutineOptions::default());
         let mut inline = None;
         loop {
             let pos = self.pos();
             let twice = || sql_err_at("42601", "conflicting or redundant options", pos);
-            let proc_attr = || sql_err_at("42601", "invalid attribute in procedure definition", pos);
+            if self.routine_option(is_proc, Some(set), &mut options)? {
+                continue;
+            }
             let Tok::Word(word) = self.peek().clone() else { break };
             match word.as_str() {
                 "language" => {
@@ -3323,74 +3336,6 @@ impl<'a> Parser<'a> {
                     self.advance();
                     if body.replace(s).is_some() {
                         return Err(twice());
-                    }
-                }
-                "immutable" | "stable" | "volatile" => {
-                    if is_proc {
-                        return Err(proc_attr());
-                    }
-                    self.advance();
-                    let value = match word.as_str() {
-                        "immutable" => Volatility::Immutable,
-                        "stable" => Volatility::Stable,
-                        _ => Volatility::Volatile,
-                    };
-                    if volatility.replace(value).is_some() {
-                        return Err(twice());
-                    }
-                }
-                "strict" | "called" => {
-                    if is_proc {
-                        return Err(proc_attr());
-                    }
-                    self.advance();
-                    if word == "called" {
-                        ["on", "null", "input"].iter().try_for_each(|k| self.expect_kw(k))?;
-                    }
-                    if strict.replace(word == "strict").is_some() {
-                        return Err(twice());
-                    }
-                }
-                "returns" => {
-                    if is_proc {
-                        return Err(proc_attr());
-                    }
-                    self.advance();
-                    ["null", "on", "null", "input"].iter().try_for_each(|k| self.expect_kw(k))?;
-                    if strict.replace(true).is_some() {
-                        return Err(twice());
-                    }
-                }
-                // Nie ma tu kont użytkowników ani zapytań równoległych, więc te obietnice niczego nie zmieniają.
-                "external" | "security" => {
-                    self.eat_kw("external");
-                    self.expect_kw("security")?;
-                    if !self.eat_kw("invoker") {
-                        self.expect_kw("definer")?;
-                    }
-                }
-                "not" | "leakproof" => {
-                    self.eat_kw("not");
-                    self.expect_kw("leakproof")?;
-                }
-                "parallel" => {
-                    self.advance();
-                    let value = self.name()?;
-                    if !["safe", "restricted", "unsafe"].contains(&value.text.as_str()) {
-                        return Err(sql_err_at("42601", "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE", value.pos));
-                    }
-                }
-                "cost" => {
-                    self.advance();
-                    let Tok::Number(_) = self.peek() else { return Err(self.unexpected()) };
-                    self.advance();
-                }
-                "rows" => {
-                    self.advance();
-                    let Tok::Number(_) = self.peek() else { return Err(self.unexpected()) };
-                    self.advance();
-                    if !set {
-                        return Err(sql_err_at("22023", "ROWS is not applicable when function does not return a set", pos));
                     }
                 }
                 "return" | "begin" => {
@@ -3421,12 +3366,75 @@ impl<'a> Parser<'a> {
             other => return Err(sql_err_at("42704", format!("language \"{other}\" does not exist"), language.pos)),
         };
         let body = body.ok_or_else(|| sql_err("42P13", "no function body specified"))?;
-        let (volatility, strict) = if is_proc {
-            (Volatility::Volatile, false)
-        } else {
-            (volatility.unwrap_or(Volatility::Volatile), strict.unwrap_or(false))
-        };
-        Ok(Statement::CreateFunction(Box::new(CreateFunction { name, or_replace, args, returns, row_of, set, language, volatility, strict, body, inline: inline.is_some() })))
+        // procedura ma tylko `SECURITY`: resztę odrzuciło `routine_option`
+        let (volatility, strict) = (options.volatility.unwrap_or(Volatility::Volatile), options.strict.unwrap_or(false));
+        let definer = options.definer.unwrap_or(false);
+        Ok(Statement::CreateFunction(Box::new(CreateFunction { name, or_replace, args, returns, row_of, set, language, volatility, strict, definer, body, inline: inline.is_some() })))
+    }
+
+    /// Cecha funkcji wspólna dla `CREATE` i `ALTER`; `false` = stoi tu coś innego. `set`: czy funkcja zwraca wiersze (`ALTER` tego nie wie).
+    fn routine_option(&mut self, is_proc: bool, set: Option<bool>, out: &mut RoutineOptions) -> Result<bool> {
+        let pos = self.pos();
+        let once = |repeated: bool| if repeated { Err(sql_err_at("42601", "conflicting or redundant options", pos)) } else { Ok(()) };
+        let Tok::Word(word) = self.peek().clone() else { return Ok(false) };
+        if is_proc && ["immutable", "stable", "volatile", "strict", "called", "returns"].contains(&word.as_str()) {
+            return Err(sql_err_at("42601", "invalid attribute in procedure definition", pos));
+        }
+        match word.as_str() {
+            "immutable" | "stable" | "volatile" => {
+                self.advance();
+                let value = match word.as_str() {
+                    "immutable" => Volatility::Immutable,
+                    "stable" => Volatility::Stable,
+                    _ => Volatility::Volatile,
+                };
+                once(out.volatility.replace(value).is_some())?;
+            }
+            "strict" | "called" | "returns" => {
+                self.advance();
+                let rest: &[&str] = match word.as_str() {
+                    "called" => &["on", "null", "input"],
+                    "returns" => &["null", "on", "null", "input"],
+                    _ => &[],
+                };
+                rest.iter().try_for_each(|k| self.expect_kw(k))?;
+                once(out.strict.replace(word != "called").is_some())?;
+            }
+            "external" | "security" => {
+                self.eat_kw("external");
+                self.expect_kw("security")?;
+                let definer = self.eat_kw("definer");
+                if !definer {
+                    self.expect_kw("invoker")?;
+                }
+                once(out.definer.replace(definer).is_some())?;
+            }
+            // Nie ma tu równoległych zapytań, a koszt funkcji nie wpływa na plan, więc reszta niczego nie zmienia.
+            "not" | "leakproof" => {
+                self.eat_kw("not");
+                self.expect_kw("leakproof")?;
+            }
+            "parallel" => {
+                self.advance();
+                let value = self.name()?;
+                if !["safe", "restricted", "unsafe"].contains(&value.text.as_str()) {
+                    return Err(sql_err_at("42601", "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE", value.pos));
+                }
+            }
+            "cost" | "rows" => {
+                self.advance();
+                let Tok::Number(_) = self.peek() else { return Err(self.unexpected()) };
+                self.advance();
+                if word == "rows" {
+                    out.rows = true;
+                    if set == Some(false) {
+                        return Err(sql_err_at("22023", "ROWS is not applicable when function does not return a set", pos));
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     /// Treść ze standardu SQL, bez napisu: `RETURN wyrażenie` albo `BEGIN ATOMIC instrukcja; ... END`. Wynik to tekst, jaki stałby po `AS`.
@@ -4043,12 +4051,13 @@ impl<'a> Parser<'a> {
         Ok(Statement::DropView { names, if_exists, cascade, materialized })
     }
 
-    /// `WITH (nazwa [= wartość], ...)` widoku: z opcji PostgreSQL tylko `check_option`.
-    fn view_options(&mut self) -> Result<Option<CheckOption>> {
+    /// Opcje widoku z `WITH (nazwa [= wartość], ...)` albo `SET (...)`.
+    fn view_options(&mut self) -> Result<ViewChange> {
         self.expect_op("(")?;
-        let mut check = None;
+        let mut out = ViewChange::default();
+        let mut seen: Vec<String> = Vec::new();
         loop {
-            let name = self.name()?;
+            let name = self.name()?.text;
             let value = if self.eat_op("=") {
                 let v = match self.peek().clone() {
                     Tok::Word(w) | Tok::String(w) | Tok::Number(w) => w,
@@ -4059,14 +4068,14 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            match name.text.as_str() {
+            if seen.contains(&name) {
+                return Err(sql_err("22023", format!("parameter \"{name}\" specified more than once")));
+            }
+            match name.as_str() {
                 "check_option" => {
-                    if check.is_some() {
-                        return Err(sql_err("22023", "parameter \"check_option\" specified more than once"));
-                    }
-                    check = Some(match value.as_deref() {
-                        Some("local") => CheckOption::Local,
-                        Some("cascaded") => CheckOption::Cascaded,
+                    out.check = Some(match value.as_deref() {
+                        Some("local") => Some(CheckOption::Local),
+                        Some("cascaded") => Some(CheckOption::Cascaded),
                         v => {
                             let mut e = sql_err("22023", format!("invalid value for enum option \"check_option\": {}", v.unwrap_or("true")));
                             super::exec::set_detail(&mut e, "Valid values are \"local\" and \"cascaded\".".into());
@@ -4074,17 +4083,40 @@ impl<'a> Parser<'a> {
                         }
                     });
                 }
-                "security_barrier" => self.ignore(&name.text, "conditions of a view are always checked by the same query"),
-                "security_invoker" if matches!(value.as_deref(), Some("false" | "off" | "0")) => {}
-                "security_invoker" => return Err(self.unsupported("security_invoker")),
+                "security_barrier" | "security_invoker" => {
+                    let text = value.as_deref().unwrap_or("true");
+                    let Ok(super::types::Value::Boolean(on)) = super::types::parse_text(text, DataType::Boolean) else {
+                        return Err(sql_err("22023", format!("invalid value for boolean option \"{name}\": {text}")));
+                    };
+                    if name == "security_invoker" {
+                        out.invoker = Some(on);
+                    } else {
+                        self.ignore(&name, "conditions of a view are always checked by the same query");
+                    }
+                }
                 other => return Err(sql_err("22023", format!("unrecognized parameter \"{other}\""))),
             }
+            seen.push(name);
             if !self.eat_op(",") {
                 break;
             }
         }
         self.expect_op(")")?;
-        Ok(check)
+        Ok(out)
+    }
+
+    /// Nazwy opcji z `ALTER VIEW ... RESET (...)`: wracają do wartości domyślnych.
+    fn reset_view_options(&mut self) -> Result<ViewChange> {
+        let mut out = ViewChange::default();
+        for name in self.names()? {
+            match name.text.as_str() {
+                "check_option" => out.check = Some(None),
+                "security_invoker" => out.invoker = Some(false),
+                "security_barrier" => {}
+                other => return Err(sql_err("22023", format!("unrecognized parameter \"{other}\""))),
+            }
+        }
+        Ok(out)
     }
 
     /// `ALTER [MATERIALIZED] VIEW [IF EXISTS] nazwa RENAME [COLUMN] ...` lub `SET SCHEMA` (`MATERIALIZED` już przeczytane).
@@ -4098,6 +4130,12 @@ impl<'a> Parser<'a> {
         if let Some(to) = self.owner_to()? {
             let on = if materialized { CommentOn::MatView(name) } else { CommentOn::View(name) };
             return Ok(Statement::Owner { on, if_exists, to });
+        }
+        if !materialized && matches!(self.peek_at(1), Tok::Op("(")) && (self.is_kw("set") || self.is_kw("reset")) {
+            let set = self.is_kw("set");
+            self.advance();
+            let change = if set { self.view_options()? } else { self.reset_view_options()? };
+            return Ok(Statement::AlterView { name, if_exists, action: Alter::ViewOptions(change), materialized });
         }
         if !self.eat_kw("rename") {
             let what = if materialized { "this form of ALTER MATERIALIZED VIEW" } else { "this form of ALTER VIEW" };

@@ -54,7 +54,7 @@ use crate::sync::{Arc, Mutex, RwLock};
 
 use super::aggregate::{Definition, Step};
 use super::routine::{self, Function, Header, Param};
-use super::ast::{ArgMode, Language, ObjectName, OnCommit, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions};
+use super::ast::{ArgMode, Language, ObjectName, OnCommit, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions, ViewOptions};
 use super::privileges::{self, AccessMap, Kind, Object};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
 use super::composite::{self, Attribute, CompositeDef};
@@ -191,6 +191,8 @@ const RETURNS_RECORD: u8 = 16;
 const RETURNS_SET: u8 = 32;
 /// Wynikiem jest wiersz tabeli, której nazwa stoi za typem wyniku.
 const ROW_OF: u8 = 64;
+/// Od formatu 29.
+const SECURITY_DEFINER: u8 = 128;
 const ARG_MODES: [ArgMode; 5] = [ArgMode::In, ArgMode::Out, ArgMode::InOut, ArgMode::Variadic, ArgMode::Table];
 /// Bit przy trybie parametru: za typem stoi tekst wartości domyślnej.
 const ARG_DEFAULT: u8 = 0x80;
@@ -203,6 +205,8 @@ const CHECK_LOCAL: u8 = 1;
 const CHECK_CASCADED: u8 = 2;
 /// Widok zmaterializowany: dane leżą w tabeli o tej samej nazwie, tu są tekst i zależności.
 const MATERIALIZED: u8 = 4;
+/// Od formatu 29; nigdy razem z [`MATERIALIZED`].
+const SECURITY_INVOKER: u8 = 8;
 /// Wersja 6 (format 23): na końcu opcjonalne sortowania części indeksów (`[liczba][ix][część][nazwa]`).
 /// Wersja 7 (też format 23): za nimi ograniczenia DEFERRABLE.
 /// Wersja 8 (format 24): za nimi wyzwalacze tabeli.
@@ -1193,6 +1197,11 @@ pub(super) fn key_in_schema(key: &[u8], old: &str, new: &str) -> Option<Vec<u8>>
     let tag = *key.first().filter(|t| **t != SCHEMA_MARKER[0])?;
     let rest = key.strip_prefix(schema_prefix(tag, old).as_slice())?;
     Some([&schema_prefix(tag, new), rest].concat())
+}
+
+/// Schemat i nazwa (dla funkcji razem z typami argumentów w postaci zapisu) spod klucza obiektu, który leży w schemacie.
+pub(super) fn parts_of_key(key: &[u8]) -> Result<(&str, &[u8])> {
+    split_key(key, key[0])
 }
 
 /// Schemat obiektu spod tego klucza; `None` = to sam schemat albo baza.
@@ -2703,7 +2712,7 @@ pub struct View {
     pub deps: Vec<Dependency>,
     /// Plan zapytania z tym widokiem może trafić do pamięci planów (jak [`Parsed`](super::parser::Parsed)).
     pub reusable: bool,
-    pub check: Option<CheckOption>,
+    pub options: ViewOptions,
     /// Widok zmaterializowany (dane w tabeli o tej samej nazwie).
     pub materialized: bool,
     /// `INSTEAD OF` oraz `BEFORE`/`AFTER ... FOR EACH STATEMENT`, w kolejności nazw.
@@ -2722,14 +2731,14 @@ impl View {
         text: String,
         columns: Vec<ColumnInfo>,
         deps: Vec<Dependency>,
-        check: Option<CheckOption>,
+        options: ViewOptions,
         materialized: bool,
     ) -> Option<View> {
         let parsed = super::parser::parse(&text).ok()?;
         let reusable = parsed.reusable;
         let super::ast::Statement::Select(query) = parsed.stmt else { return None };
         let column_comments = vec![None; columns.len()];
-        Some(View { schema, name, text, query: *query, columns, deps, reusable, check, materialized, triggers: Vec::new(), comment: None, column_comments })
+        Some(View { schema, name, text, query: *query, columns, deps, reusable, options, materialized, triggers: Vec::new(), comment: None, column_comments })
     }
 
     /// Przejmuje z poprzedniej postaci tego widoku to, czego nie ma w jego zapytaniu: wyzwalacze i komentarze.
@@ -2750,11 +2759,12 @@ impl View {
 }
 
 fn encode_view(v: &View) -> Vec<u8> {
-    let flags = match v.check {
+    let flags = match v.options.check {
         None => 0,
         Some(CheckOption::Local) => CHECK_LOCAL,
         Some(CheckOption::Cascaded) => CHECK_CASCADED,
-    } | if v.materialized { MATERIALIZED } else { 0 };
+    } | if v.materialized { MATERIALIZED } else { 0 }
+        | if v.options.invoker { SECURITY_INVOKER } else { 0 };
     let mut out = vec![VIEW_VERSION, flags];
     put_str(&mut out, &v.text);
     put_varint(&mut out, v.columns.len() as u64);
@@ -2791,14 +2801,15 @@ pub fn decode_view(schema: &str, name: &str, data: &[u8]) -> Result<View> {
         return Err(corrupt());
     }
     let flags = r.u8()?;
-    let check = match flags & !MATERIALIZED {
+    let check = match flags & !(MATERIALIZED | SECURITY_INVOKER) {
         0 => None,
         CHECK_LOCAL => Some(CheckOption::Local),
         CHECK_CASCADED => Some(CheckOption::Cascaded),
         _ => return Err(corrupt()),
     };
     let materialized = flags & MATERIALIZED != 0;
-    if materialized && check.is_some() {
+    let options = ViewOptions { check, invoker: flags & SECURITY_INVOKER != 0 };
+    if materialized && options != ViewOptions::default() {
         return Err(corrupt());
     }
     let text = r.string()?;
@@ -2841,7 +2852,7 @@ pub fn decode_view(schema: &str, name: &str, data: &[u8]) -> Result<View> {
     if !r.0.is_empty() || columns.is_empty() || materialized && !triggers.is_empty() {
         return Err(corrupt());
     }
-    let v = View::new(schema.to_string(), name.to_string(), text, columns, deps, check, materialized).ok_or_else(corrupt)?;
+    let v = View::new(schema.to_string(), name.to_string(), text, columns, deps, options, materialized).ok_or_else(corrupt)?;
     Ok(View { triggers, comment, column_comments, ..v })
 }
 
@@ -2985,7 +2996,7 @@ fn encode_function(f: &Function) -> Vec<u8> {
         ReturnType::Procedure => IS_PROCEDURE,
         ReturnType::Record => RETURNS_RECORD,
     };
-    flags |= u8::from(f.strict) | if f.set { RETURNS_SET } else { 0 } | if f.row_of.is_some() { ROW_OF } else { 0 };
+    flags |= u8::from(f.strict) | if f.set { RETURNS_SET } else { 0 } | if f.row_of.is_some() { ROW_OF } else { 0 } | if f.definer { SECURITY_DEFINER } else { 0 };
     let mut out = vec![FUNCTION_VERSION, language, volatility, flags];
     if let ReturnType::Value(ty) = f.return_type {
         put_type(&mut out, ty);
@@ -3054,7 +3065,7 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
     };
     let flags = r.u8()?;
     let kind = flags & (RETURNS_VOID | RETURNS_TRIGGER | IS_PROCEDURE | RETURNS_RECORD);
-    if flags & 0x80 != 0 || flags & ROW_OF != 0 && kind != RETURNS_RECORD || flags & RETURNS_SET != 0 && !matches!(kind, 0 | RETURNS_RECORD) {
+    if flags & ROW_OF != 0 && kind != RETURNS_RECORD || flags & RETURNS_SET != 0 && !matches!(kind, 0 | RETURNS_RECORD) {
         return Err(corrupt());
     }
     let returns = match kind {
@@ -3114,6 +3125,7 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
     let head = Header { schema: schema.to_string(), name: owner, params, returns, set: flags & RETURNS_SET != 0, row_of };
     let mut f = Function::new(head, volatility, flags & 1 != 0, language, body).map_err(malformed)?;
     f.comment = comment;
+    f.definer = flags & SECURITY_DEFINER != 0;
     if function_key(&f) != key {
         return Err(corrupt());
     }

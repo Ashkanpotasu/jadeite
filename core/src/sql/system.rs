@@ -457,7 +457,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
                     text("MODIFIES"),
                     is_null_call,
                     yes(true),
-                    text("INVOKER"),
+                    text(if f.definer { "DEFINER" } else { "INVOKER" }),
                 ]].concat());
             }
         }
@@ -548,7 +548,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
         }
         "views" => {
             for (n, v) in views.iter().enumerate() {
-                let check = match v.check {
+                let check = match v.options.check {
                     None => "NONE",
                     Some(CheckOption::Local) => "LOCAL",
                     Some(CheckOption::Cascaded) => "CASCADED",

@@ -240,8 +240,8 @@ pub fn drop(w: &mut WriteView, env: Env, specs: &[RoleSpec], if_exists: bool) ->
     let is_gone = |id: u32| gone.iter().any(|g| g.id == id);
     for g in &gone {
         let mut uses = Vec::new();
+        let named = |list: &[super::super::privileges::Grant]| list.iter().any(|x| x.grantee == g.id || x.grantor == g.id);
         for (key, a) in &env.shared.objects.access(w, env.private)?.0 {
-            let named = |list: &[super::super::privileges::Grant]| list.iter().any(|x| x.grantee == g.id || x.grantor == g.id);
             let what = catalog::describe_key(&mut *w, key)?;
             if a.owner == g.id {
                 uses.push(format!("owner of {what}"));
@@ -250,6 +250,13 @@ pub fn drop(w: &mut WriteView, env: Env, specs: &[RoleSpec], if_exists: bool) ->
             }
             if a.owner != g.id {
                 uses.extend(a.columns.iter().filter(|c| named(c.1)).map(|c| format!("privileges for column {} of {what}", c.0)));
+            }
+        }
+        for d in super::super::privileges::defaults::load(&mut *w)? {
+            if d.owner == g.id {
+                uses.push(format!("owner of {}", d.describe(&all)?));
+            } else if named(&d.list) {
+                uses.push(format!("privileges for {}", d.describe(&all)?));
             }
         }
         if !uses.is_empty() {
@@ -399,6 +406,17 @@ pub fn revoke(w: &mut WriteView, env: Env, revoked: &[RoleSpec], members: &[Role
             if g.admin {
                 orphans(w, env, role, member, cascade)?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// `DROP OWNED`: członkostwa nadane przez te role znikają.
+pub fn forget_grantor(w: &mut WriteView, env: Env, ids: &[u32]) -> Result<()> {
+    while let Some(g) = roles(w, env)?.memberships.iter().find(|g| ids.contains(&g.grantor)).copied() {
+        remove_membership(w, &g)?;
+        if g.admin {
+            orphans(w, env, g.role, g.member, true)?;
         }
     }
     Ok(())

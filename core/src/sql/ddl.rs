@@ -220,25 +220,35 @@ pub(super) fn drop_schema_contents(w: &mut WriteView, env: Env, s: &str, pos: us
     if !coll_names.is_empty() {
         drop_collation(w, env, &coll_names, true, true)?;
     }
-    // Domeny użytkownika (przed enumami, bo mogą od nich zależeć)
-    let dom_names: Vec<ObjectName> = domains
+    let domains = domains.into_iter().map(|d| UserType::Domain(Arc::new(d)));
+    let types = domains.chain(composites.into_iter().map(|c| UserType::Composite(Arc::new(c)))).chain(enums.into_iter().map(|e| UserType::Enum(Arc::new(e))));
+    let type_names = users_first(w, types.collect())?
         .into_iter()
-        .map(|d| ObjectName::qualified(Name { text: s.to_string(), pos }, Name { text: d.name, pos }))
-        .collect();
-    if !dom_names.is_empty() {
-        drop_domain(w, env, &dom_names, true, true)?;
-    }
-    // Typy użytkownika: złożone przed enumami, które mogą mieć w atrybutach
-    let type_names: Vec<ObjectName> = composites
-        .into_iter()
-        .map(|c| c.name)
-        .chain(enums.into_iter().map(|e| e.name))
-        .map(|name| ObjectName::qualified(Name { text: s.to_string(), pos }, Name { text: name, pos }))
-        .collect();
+        .map(|t| ObjectName::qualified(Name { text: s.to_string(), pos }, Name { text: t.name().to_string(), pos }))
+        .collect::<Vec<_>>();
     if !type_names.is_empty() {
         drop_type(w, env, &type_names, true, true)?;
     }
     Ok(())
+}
+
+/// Kolejność usuwania typów: najpierw te, które używają innych. Odwrotnie typ złożony traciłby po kolei atrybuty, a na to może nie pozwolić
+/// zapisane wyrażenie, choć i tak zaraz znika.
+pub(super) fn users_first(w: &mut WriteView, mut list: Vec<UserType>) -> Result<Vec<UserType>> {
+    let all = catalog::load_all_types(&mut *w)?;
+    let mut uses: HashMap<u32, Vec<u32>> = HashMap::new();
+    for d in &all.domains {
+        uses.insert(d.id, raw_user_type_id_of(d.base_type).into_iter().collect());
+    }
+    for c in &all.composites {
+        uses.insert(c.id, c.attributes.iter().filter_map(|a| raw_user_type_id_of(a.ty)).collect());
+    }
+    // zagnieżdżenie typów ma limit, więc rekurencja jest płytka
+    fn depth(uses: &HashMap<u32, Vec<u32>>, id: u32) -> usize {
+        uses.get(&id).map_or(0, |l| l.iter().map(|&u| depth(uses, u) + 1).max().unwrap_or(0))
+    }
+    list.sort_by_cached_key(|t| std::cmp::Reverse(depth(&uses, t.id())));
+    Ok(list)
 }
 
 /// Przenosi albo przemianowuje typ użytkownika razem z jego nazwą w zapisanych wyrażeniach.
@@ -730,6 +740,10 @@ fn move_routine(w: &mut WriteView, env: Env, mut f: routine::Function, target: &
     } else if let Some(d) = routine::first_dependent(w, env, &f)? {
         // w tekście jest sama nazwa, więc nie widać, który z wariantów trzeba by poprawić
         return Err(refused(format!("other functions have the same name and {d} depends on it")));
+    } else {
+        // jej własne wyrażenia były szukane w starym schemacie
+        let none = Moves::default();
+        f.rewrite(|text| none.text(w, &old_schema, target, text))?;
     }
     catalog::drop_function(w, &f)?;
     let old_key = catalog::function_key(&f);
@@ -1453,9 +1467,10 @@ pub fn drop_tables(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists:
             catalog::save_table(w, &other)?;
         }
         for name in t.columns.iter().filter_map(|c| c.sequence.as_ref()) {
-            let goes = |table: (&str, &str), _: &str| going.iter().any(|(gs, gn)| (gs.as_str(), gn.as_str()) == table);
-            let others = sequence_dependents(w, &t.schema, name, &goes)?;
-            if !cascade && let Some(d) = others.first() {
+            // Kolumny innych usuwanych tabel nie przeszkadzają, ale też tracą DEFAULT: zanim same znikną, ich wyrażenia mogą być jeszcze wiązane.
+            let others = sequence_dependents(w, &t.schema, name, &|table, _| t.same_as(table.0, table.1))?;
+            let goes = |d: &Dependent| matches!(d, Dependent::Default { schema, table, .. } if going.iter().any(|(s, n)| s == schema && n == table));
+            if !cascade && let Some(d) = others.iter().find(|d| !goes(d)) {
                 let mut e = sql_err("2BP01", format!("cannot drop table {} because other objects depend on it", catalog::display_object(&t.schema, &t.name)));
                 set_detail(&mut e, format!("{d} depends on sequence {}", catalog::display_object(&t.schema, name)));
                 return Err(e.with_hint(CASCADE_HINT));
@@ -1595,7 +1610,7 @@ pub(super) fn alter_matview(w: &mut WriteView, env: Env, t: &mut Table, action: 
     // `before_rename` poprawia tylko widoki zależne; zapytanie tego widoku nie czyta jego samego, więc tekst zostaje
     catalog::drop_view(w, &v.schema, &v.name)?;
     let columns = v.columns.iter().zip(&t.columns).map(|(c, n)| ColumnInfo { name: n.name.clone(), data_type: c.data_type }).collect();
-    let renamed = View::new(t.schema.clone(), t.name.clone(), v.text, columns, v.deps, None, true)
+    let renamed = View::new(t.schema.clone(), t.name.clone(), v.text, columns, v.deps, ViewOptions::default(), true)
         .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
     catalog::save_view(w, &renamed)
 }
@@ -1629,6 +1644,8 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             let n = |text: &str| Name { text: text.to_string(), pos: 0 };
             return privileges::change::set_relation_owner(w, env, &ObjectName::qualified(n(&t.schema), n(&t.name)), false, to);
         }
+        // opcje ma tylko zwykły widok, a ten nie ma opisu tabeli
+        Alter::ViewOptions(_) => return Err(sql_err("42809", format!("\"{}\" is not a view", t.name))),
         Alter::Validate(name) => return validate_constraint(w, env, t, name),
         Alter::Add { if_not_exists, element, not_valid } => {
             if let Some(col) = element.columns.first() {

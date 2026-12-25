@@ -324,13 +324,13 @@ pub fn load(p: &mut dyn PageRead) -> Result<Roles> {
     let mut out = Roles::default();
     for entry in entries(p, ROLE_TAG) {
         let (k, v) = entry?;
-        let name = std::str::from_utf8(&k[1..]).map_err(|_| Error::Corruption("invalid role name in the catalog".into()))?;
+        let name = k.strip_prefix(&[ROLE_TAG]).and_then(|k| std::str::from_utf8(k).ok()).ok_or_else(|| Error::Corruption("invalid role name in the catalog".into()))?;
         let role = decode(name, &v)?;
         if role.id == ADMIN { out.list[0] = role } else { out.list.push(role) }
     }
     for entry in entries(p, MEMBER_TAG) {
         let (k, v) = entry?;
-        let mut r = Reader(&k[1..]);
+        let mut r = Reader(k.strip_prefix(&[MEMBER_TAG]).ok_or_else(|| Error::Corruption("malformed role membership in the catalog".into()))?);
         let mut id = || r.array().map(u32::from_be_bytes);
         let (role, member, grantor) = (id()?, id()?, id()?);
         r.finish()?;

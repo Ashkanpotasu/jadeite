@@ -627,3 +627,42 @@ fn renamed_function_is_followed() {
         ("SELECT 9::d", "23514"),
     ]);
 }
+
+/// Znalezione przy 25a3: przeniesiony wariant funkcji albo agregatu szukał swoich funkcji w nowym schemacie.
+#[test]
+fn moved_overload_keeps_its_own_expressions() {
+    let db = Db::memory().unwrap();
+    let s = db.session();
+    for sql in [
+        "CREATE SCHEMA s1", "CREATE FUNCTION s1.plus(s int, x int) RETURNS int LANGUAGE sql AS 'SELECT s + x'",
+        "CREATE AGGREGATE s1.a(int) (SFUNC = plus, STYPE = int, INITCOND = 7)", "CREATE AGGREGATE s1.a(int, int) (SFUNC = s1.plus3, STYPE = int, INITCOND = 7)",
+    ] {
+        // drugi wariant potrzebuje własnej funkcji kroku
+        if sql.contains("plus3") {
+            s.execute("CREATE FUNCTION s1.plus3(s int, x int, y int) RETURNS int LANGUAGE sql AS 'SELECT s + x + y'", &[]).unwrap();
+        }
+        s.execute(sql, &[]).unwrap();
+    }
+    s.execute("ALTER AGGREGATE s1.a(int) SET SCHEMA public", &[]).unwrap();
+    let row = s.query("SELECT a(1)", &[]).unwrap().next().unwrap().unwrap();
+    assert_eq!(row[0].to_string(), "8");
+    s.execute("DROP FUNCTION s1.plus(int, int) CASCADE", &[]).unwrap();
+    db.check_integrity().unwrap();
+}
+
+/// Znalezione przy 25a3: tabela usuwana tą samą instrukcją brała numery z sekwencji, której już nie było.
+#[test]
+fn tables_sharing_a_sequence_are_dropped_together() {
+    for order in ["g, u", "u, g"] {
+        let db = Db::memory().unwrap();
+        let s = db.session();
+        for sql in [
+            "CREATE SEQUENCE sq", "CREATE TABLE g (id int)", "CREATE TABLE u (id int DEFAULT nextval('sq') PRIMARY KEY, n int DEFAULT nextval('sq'))",
+            "ALTER SEQUENCE sq OWNED BY g.id", "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", "ALTER TABLE u ADD CHECK (f() > 0)",
+            &format!("DROP TABLE {order}"),
+        ] {
+            s.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        db.check_integrity().unwrap();
+    }
+}

@@ -348,7 +348,7 @@ impl Moves {
     }
 
     /// Tekst należący do obiektu ze schematu `home`, który po zmianie będzie w `new_home`.
-    fn text(&self, p: &mut dyn PageRead, home: &str, new_home: &str, text: &str) -> Result<Option<String>> {
+    pub fn text(&self, p: &mut dyn PageRead, home: &str, new_home: &str, text: &str) -> Result<Option<String>> {
         let path = stored_path(home);
         let mut edits = Vec::new();
         for f in find(text)? {

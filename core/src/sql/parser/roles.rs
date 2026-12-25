@@ -1,6 +1,6 @@
 //! `CREATE`/`ALTER`/`DROP ROLE | USER | GROUP`, `GRANT rola TO rola`, `REVOKE` i `SET ROLE` (0.13.0, 25a1).
 
-use super::super::ast::{GrantOn, Privileges, RoleChange, RoleGrant, RoleOption, RoleSpec};
+use super::super::ast::{DefaultPrivileges, FutureKind, GrantOn, Privileges, RoleChange, RoleGrant, RoleOption, RoleSpec};
 use super::super::roles::{BYPASSRLS, CREATEDB, CREATEROLE, INHERIT, LOGIN, REPLICATION, SUPERUSER};
 use super::*;
 
@@ -264,7 +264,20 @@ impl Parser<'_> {
     /// `GRANT`/`REVOKE` na obiektach; pierwsze słowo jest już przeczytane.
     fn privileges(&mut self, grant: bool) -> Result<Statement> {
         let mut option = !grant && self.eat_kws(&["grant", "option", "for"]);
-        let list = self.comma_list(|p| {
+        let list = self.right_list()?;
+        self.expect_kw("on")?;
+        let on = self.grant_on()?;
+        self.expect_kw(if grant { "to" } else { "from" })?;
+        let roles = self.grantees()?;
+        option |= grant && self.eat_kws(&["with", "grant", "option"]);
+        let by = if self.eat_kws(&["granted", "by"]) { Some(self.role_spec()?) } else { None };
+        let cascade = !grant && self.cascade();
+        Ok(Statement::Privileges(Box::new(Privileges { grant, list, on, roles, option, by, cascade })))
+    }
+
+    /// `SELECT, UPDATE (a, b), ...` albo `ALL [PRIVILEGES]`.
+    fn right_list(&mut self) -> Result<Vec<(Option<Name>, Vec<Name>)>> {
+        self.comma_list(|p| {
             let pos = p.pos();
             let Tok::Word(w) = p.peek().clone() else { return Err(p.unexpected()) };
             p.advance();
@@ -280,11 +293,12 @@ impl Parser<'_> {
                 p.expect_op(")")?;
             }
             Ok((name, columns))
-        })?;
-        self.expect_kw("on")?;
-        let on = self.grant_on()?;
-        self.expect_kw(if grant { "to" } else { "from" })?;
-        let roles = self.comma_list(|p| {
+        })
+    }
+
+    /// Role po `TO` i `FROM`; `None` = PUBLIC.
+    fn grantees(&mut self) -> Result<Vec<Option<RoleSpec>>> {
+        self.comma_list(|p| {
             if p.is_kw("group") && matches!(p.peek_at(1), Tok::Word(_)) {
                 p.advance();
             }
@@ -292,11 +306,70 @@ impl Parser<'_> {
                 true => Ok(None),
                 false => p.role_spec().map(Some),
             }
-        })?;
+        })
+    }
+
+    /// `ALTER DEFAULT PRIVILEGES [FOR ROLE ...] [IN SCHEMA ...] GRANT | REVOKE ...`.
+    pub(super) fn default_privileges(&mut self) -> Result<Statement> {
+        self.i += 3;
+        let (mut owners, mut schemas) = (Vec::new(), Vec::new());
+        loop {
+            let pos = self.pos();
+            let given = if self.eat_kw("for") {
+                if !self.eat_kw("role") {
+                    self.expect_kw("user")?;
+                }
+                !std::mem::replace(&mut owners, self.comma_list(Self::role_spec)?).is_empty()
+            } else if self.eat_kws(&["in", "schema"]) {
+                !std::mem::replace(&mut schemas, self.comma_list(Self::name)?).is_empty()
+            } else {
+                break;
+            };
+            if given {
+                return Err(sql_err_at("42601", "conflicting or redundant options", pos));
+            }
+        }
+        let grant = self.eat_kw("grant");
+        if !grant {
+            self.expect_kw("revoke")?;
+        }
+        let mut option = !grant && self.eat_kws(&["grant", "option", "for"]);
+        let list = self.right_list()?;
+        self.expect_kw("on")?;
+        if self.is_kw("large") {
+            return Err(self.unsupported("ALTER DEFAULT PRIVILEGES ... ON LARGE OBJECTS"));
+        }
+        let on = match self.peek() {
+            Tok::Word(w) if w == "tables" => FutureKind::Tables,
+            Tok::Word(w) if w == "sequences" => FutureKind::Sequences,
+            Tok::Word(w) if w == "functions" || w == "routines" => FutureKind::Functions,
+            Tok::Word(w) if w == "types" => FutureKind::Types,
+            Tok::Word(w) if w == "schemas" => FutureKind::Schemas,
+            _ => return Err(self.unexpected()),
+        };
+        self.advance();
+        self.expect_kw(if grant { "to" } else { "from" })?;
+        let roles = self.grantees()?;
         option |= grant && self.eat_kws(&["with", "grant", "option"]);
-        let by = if self.eat_kws(&["granted", "by"]) { Some(self.role_spec()?) } else { None };
         let cascade = !grant && self.cascade();
-        Ok(Statement::Privileges(Box::new(Privileges { grant, list, on, roles, option, by, cascade })))
+        Ok(Statement::DefaultPrivileges(Box::new(DefaultPrivileges { owners, schemas, grant, list, on, roles, option, cascade })))
+    }
+
+    /// `REASSIGN OWNED BY rola[, ...] TO rola`.
+    pub(super) fn reassign_owned(&mut self) -> Result<Statement> {
+        self.i += 2;
+        self.expect_kw("by")?;
+        let roles = self.comma_list(Self::role_spec)?;
+        self.expect_kw("to")?;
+        Ok(Statement::ReassignOwned { roles, to: self.role_spec()? })
+    }
+
+    /// `DROP OWNED BY rola[, ...] [CASCADE | RESTRICT]`.
+    pub(super) fn drop_owned(&mut self) -> Result<Statement> {
+        self.i += 2;
+        self.expect_kw("by")?;
+        let roles = self.comma_list(Self::role_spec)?;
+        Ok(Statement::DropOwned { roles, cascade: self.cascade() })
     }
 
     fn grant_on(&mut self) -> Result<GrantOn> {

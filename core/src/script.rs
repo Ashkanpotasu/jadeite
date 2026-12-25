@@ -841,7 +841,6 @@ enum Kind {
 }
 
 const POLICIES: &str = "Jadeite does not support row-level security yet";
-const DEFAULTS: &str = "Jadeite does not support default privileges yet";
 const LABELS: &str = "Jadeite does not support security labels";
 const REPLICATION: &str = "Jadeite has no logical replication";
 const STATISTICS: &str = "Jadeite keeps no planner statistics";
@@ -874,7 +873,8 @@ fn kind(sql: &str) -> Kind {
         ("alter", _) if words.windows(2).any(|w| w[0] == "owner" && w[1] == "to") => Kind::Roles,
         ("set", "session") if word(2) == "authorization" => Kind::Roles,
         ("security", "label") => Kind::Skip(LABELS),
-        ("alter", "default") if is(&["alter", "default", "privileges"]) => Kind::Skip(DEFAULTS),
+        ("alter", "default") if is(&["alter", "default", "privileges"]) => Kind::Roles,
+        ("reassign" | "drop", "owned") => Kind::Roles,
         ("alter" | "create" | "drop", "policy") => Kind::Skip(POLICIES),
         ("alter", "table") if words.ends_with(&["row", "level", "security"].map(String::from)) => Kind::Skip(POLICIES),
         ("comment", "on") if word(2) == "policy" => Kind::Skip(POLICIES),

@@ -32,7 +32,7 @@ does not support gives an error, usually `0A000` (feature not supported). See th
 | Comments | `COMMENT ON TABLE`, `COLUMN`, `VIEW`, `INDEX`, `FUNCTION`, `SCHEMA`, `TYPE` and more (0.10.0); returned in `REMARKS` by JDBC `DatabaseMetaData`, set by Hibernate `@Comment` and Liquibase `remarks` |
 | Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW`: `search_path` (0.10.0), `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0) and the `hnsw.*` parameters; your own parameters (`SET app.user = 'anna'`), `set_config` and `current_setting` (0.11.0) |
 | Roles (0.13.0) | `CREATE` / `ALTER` / `DROP ROLE`, `GRANT role TO role`, `SET ROLE`, `SET SESSION AUTHORIZATION`, `current_user`, `session_user`, `pg_has_role` |
-| Privileges (0.13.0) | `GRANT` / `REVOKE` on tables, columns, sequences, functions, types, schemas and the database, `WITH GRANT OPTION`, `PUBLIC`, `OWNER TO`, `has_table_privilege(...)` and similar functions, `information_schema.table_privileges`; see [Roles and privileges](#roles-and-privileges) |
+| Privileges (0.13.0) | `GRANT` / `REVOKE` on tables, columns, sequences, functions, types, schemas and the database, `WITH GRANT OPTION`, `PUBLIC`, `OWNER TO`, `ALTER DEFAULT PRIVILEGES`, `SECURITY DEFINER`, `security_invoker` views, `REASSIGN OWNED`, `DROP OWNED`, `has_table_privilege(...)` and similar functions, `information_schema.table_privileges`; see [Roles and privileges](#roles-and-privileges) |
 | Scrollable results | JDBC `TYPE_SCROLL_INSENSITIVE` (0.10.0) |
 | Metadata | `information_schema` across all schemas (tables, columns, constraints, sequences, views, routines, triggers, collations...); JDBC `DatabaseMetaData` includes `getFunctions`, `getFunctionColumns`, `getProcedures`, `getProcedureColumns` (0.9.0) and schema-aware `getIndexInfo` / key metadata (0.10.0) |
 | Errors | SQLSTATE codes as in PostgreSQL (`23505`, `23503`, `42P01`, `25P02`...), with `Where:` line context for functions and triggers (0.9.0) |
@@ -103,6 +103,10 @@ RESET ROLE;
 - `RESET ROLE` gives the administrator's rights back, so `SET ROLE` protects against mistakes in your own statements, not against somebody who can run any SQL on the same connection. There is no login as a role yet.
 - A role without `GRANT ... ON` can only use the schema `public`, call functions and use types. The privileges are stored in the database file.
 - A view reads its tables with the privileges of its owner: give a role the view and it sees only those rows and columns.
+  With `CREATE VIEW ... WITH (security_invoker = true)` the view reads with the privileges of whoever asks.
+- A function runs with the privileges of its caller, or of its owner when it is created with `SECURITY DEFINER`. The second kind lets a role do one exact thing without access to the tables.
+- `ALTER DEFAULT PRIVILEGES IN SCHEMA app GRANT SELECT ON TABLES TO clerk` also covers tables created later, for example by the next migration. It applies to objects created by the role that ran it, or by the role after `FOR ROLE`.
+- Before `DROP ROLE clerk`, use `REASSIGN OWNED BY clerk TO boss` and then `DROP OWNED BY clerk`: the first hands over the objects, the second takes back the privileges. `DROP OWNED` on its own also deletes the role's objects.
 - Without `SET ROLE` nothing changes: a database without roles works as before.
 
 ### Temporary tables

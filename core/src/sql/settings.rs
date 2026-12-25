@@ -457,6 +457,14 @@ impl Settings {
         self.acting.as_ref().map_or(Identity::ADMIN, |a| a.identity())
     }
 
+    /// Te same ustawienia w funkcji `SECURITY DEFINER`: `"$user"` na ścieżce znaczy w niej schemat właściciela.
+    pub(crate) fn for_definer(&self, id: u32, name: &str) -> Settings {
+        let mut s = self.clone();
+        let session = self.acting.as_ref().and_then(|a| a.session.clone());
+        s.act_as(Some(Acting { session, role: Some((id, name.into())) }));
+        s
+    }
+
     fn act_as(&mut self, acting: Option<Acting>) {
         self.acting = acting.map(Arc::new);
         self.refresh_path();

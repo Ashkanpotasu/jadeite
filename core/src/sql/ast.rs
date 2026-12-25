@@ -204,6 +204,31 @@ pub enum GrantOn {
     AllRoutines(Vec<Name>, RoutineKind),
 }
 
+/// `ALTER DEFAULT PRIVILEGES`: uprawnienia do obiektów, które dopiero powstaną.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DefaultPrivileges {
+    /// `FOR ROLE`: czyich nowych obiektów to dotyczy; puste = bieżącej roli.
+    pub owners: Vec<RoleSpec>,
+    /// `IN SCHEMA`; puste = cała baza.
+    pub schemas: Vec<Name>,
+    pub grant: bool,
+    pub list: Vec<(Option<Name>, Vec<Name>)>,
+    pub on: FutureKind,
+    pub roles: Vec<Option<RoleSpec>>,
+    pub option: bool,
+    pub cascade: bool,
+}
+
+/// Rodzaj przyszłych obiektów.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FutureKind {
+    Tables,
+    Sequences,
+    Functions,
+    Types,
+    Schemas,
+}
+
 /// Opcja `CREATE ROLE` i `ALTER ROLE`.
 #[derive(Clone, PartialEq)]
 pub enum RoleOption {
@@ -496,6 +521,9 @@ pub enum Statement {
     RevokeRole { roles: Vec<RoleSpec>, members: Vec<RoleSpec>, option: Option<RoleGrant>, by: Option<RoleSpec>, cascade: bool },
     /// `GRANT`/`REVOKE ... ON obiekt`.
     Privileges(Box<Privileges>),
+    DefaultPrivileges(Box<DefaultPrivileges>),
+    ReassignOwned { roles: Vec<RoleSpec>, to: RoleSpec },
+    DropOwned { roles: Vec<RoleSpec>, cascade: bool },
     /// `ALTER ... OWNER TO` (dla `ALTER TABLE`: [`Alter::Owner`]).
     Owner { on: CommentOn, if_exists: bool, to: RoleSpec },
     Listen(String),
@@ -513,6 +541,8 @@ pub enum Statement {
     SetSchema { kind: SchemaObjKind, name: ObjectName, args: Option<Vec<TypeName>>, if_exists: bool, schema: Name },
     /// `ALTER FUNCTION | PROCEDURE | ROUTINE | AGGREGATE ... RENAME TO`.
     RenameRoutine { target: FunctionRef, kind: RoutineKind, to: Name },
+    /// `ALTER FUNCTION ... SECURITY DEFINER`, `STRICT`, `IMMUTABLE`...
+    AlterRoutine { target: FunctionRef, kind: RoutineKind, if_exists: bool, options: RoutineOptions },
     /// Rozszerzenie wbudowane (`vector`, `plpgsql`): instrukcja nic nie robi.
     CreateExtension,
     /// Instrukcja, która w Jadeite nic nie zmienia (np. `SET LOGGED`): sprawdza tylko, czy obiekt istnieje.
@@ -537,7 +567,7 @@ pub enum Statement {
     CreateTable(CreateTable),
     DropTable { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     /// `CREATE [OR REPLACE] VIEW nazwa [(kolumny)] AS zapytanie [WITH ... CHECK OPTION]`; `text` = tekst zapytania.
-    CreateView { name: ObjectName, or_replace: bool, temporary: bool, columns: Vec<Name>, query: Box<Select>, text: String, check: Option<CheckOption> },
+    CreateView { name: ObjectName, or_replace: bool, temporary: bool, columns: Vec<Name>, query: Box<Select>, text: String, options: ViewOptions },
     /// `CREATE MATERIALIZED VIEW nazwa [(kolumny)] AS zapytanie [WITH [NO] DATA]`; `data` = `WITH DATA`.
     CreateMatView { name: ObjectName, if_not_exists: bool, columns: Vec<Name>, query: Box<Select>, text: String, data: bool },
     /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] nazwa [WITH [NO] DATA]`.
@@ -886,6 +916,8 @@ pub enum Alter {
     Identity { column: Name, generated: Option<Identity>, increment: Option<i64>, restart: Option<Option<i64>> },
     RenameTable(Name),
     SetSchema(Name),
+    /// `ALTER VIEW ... SET (...)` i `RESET (...)`.
+    ViewOptions(ViewChange),
     RenameColumn(Name, Name),
     RenameConstraint(Name, Name),
     /// `ALTER CONSTRAINT nazwa [NOT] DEFERRABLE ...` klucza obcego.
@@ -918,6 +950,21 @@ pub struct ColumnSpec {
     pub is_virtual: bool,
     /// `None` w parze = SERIAL (zwykła wartość domyślna z własnej sekwencji).
     pub sequence: Option<(Option<Identity>, SequenceOptions)>,
+}
+
+/// Opcje widoku z `WITH (...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ViewOptions {
+    pub check: Option<CheckOption>,
+    /// `security_invoker`: tabele widoku czyta się z prawami tego, kto pyta, a nie właściciela widoku.
+    pub invoker: bool,
+}
+
+/// Opcje widoku podane w instrukcji; `None` = nie było o nich mowy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ViewChange {
+    pub check: Option<Option<CheckOption>>,
+    pub invoker: Option<bool>,
 }
 
 /// `WITH [LOCAL | CASCADED] CHECK OPTION` widoku: nowy wiersz zapisany przez widok musi być w nim widoczny.
@@ -1612,9 +1659,21 @@ pub struct CreateFunction {
     pub language: Language,
     pub volatility: Volatility,
     pub strict: bool,
+    /// `SECURITY DEFINER`: funkcja działa z prawami właściciela.
+    pub definer: bool,
     pub body: String,
     /// Treść z `RETURN` albo `BEGIN ATOMIC`: sprawdzana zawsze, także przy `check_function_bodies = off`.
     pub inline: bool,
+}
+
+/// Cechy funkcji, które da się zmienić przez `ALTER FUNCTION`; `None` = nie podano.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RoutineOptions {
+    pub volatility: Option<Volatility>,
+    pub strict: Option<bool>,
+    pub definer: Option<bool>,
+    /// Podano `ROWS`, które ma sens tylko dla funkcji zwracającej wiersze.
+    pub rows: bool,
 }
 
 /// `CREATE [OR REPLACE] AGGREGATE` (0.12.0).

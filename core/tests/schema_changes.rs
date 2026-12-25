@@ -258,6 +258,22 @@ const CHANGES: &[&str] = &[
     "ALTER DOMAIN {d} OWNER TO other",
     "ALTER SEQUENCE {q} OWNER TO other",
     "ALTER SCHEMA {s} OWNER TO other",
+    "ALTER DEFAULT PRIVILEGES GRANT SELECT, DELETE ON TABLES TO other",
+    "ALTER DEFAULT PRIVILEGES IN SCHEMA {s} GRANT INSERT ON TABLES TO PUBLIC",
+    "ALTER DEFAULT PRIVILEGES IN SCHEMA {s} GRANT USAGE ON SEQUENCES TO other WITH GRANT OPTION",
+    "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC",
+    "ALTER DEFAULT PRIVILEGES REVOKE ALL ON TABLES FROM other",
+    "REASSIGN OWNED BY other TO dev",
+    "DROP OWNED BY other{k}",
+    "ALTER FUNCTION {f}(int) SECURITY DEFINER",
+    "ALTER FUNCTION {f}(int) SECURITY INVOKER STRICT",
+    "ALTER FUNCTION {f}(int) CALLED ON NULL INPUT",
+    "ALTER FUNCTION {f}(int) VOLATILE",
+    "ALTER FUNCTION {f}(int) IMMUTABLE",
+    "ALTER VIEW {v} SET (security_invoker = true)",
+    "ALTER VIEW {v} RESET (security_invoker, check_option)",
+    "ALTER VIEW {v} SET (check_option = local)",
+    "CREATE VIEW {s}.{n} WITH (security_invoker) AS SELECT * FROM {r}",
     "SET search_path = {s}, public",
     "SET search_path = {s}",
     "RESET search_path",
@@ -501,7 +517,7 @@ fn round(seed: u64) -> Result<usize, String> {
                 }
                 if let Err(e) = &result
                     && owner && e.sqlstate() == "42501"
-                    && !sql.contains("OWNER TO")
+                    && !["OWNER TO", "OWNED BY other"].iter().any(|w| sql.contains(w))
                 {
                     return fail(format!("the owner is refused: {e}"));
                 }
@@ -538,9 +554,45 @@ fn round(seed: u64) -> Result<usize, String> {
             return Err(format!("reopening changed the database:\n{}\n  history:\n    {}", difference(&before, &after), history.join(";\n    ")));
         }
     }
+    farewell(&db, &mut rng).map_err(|e| format!("{e}\n  history:\n    {}", history.join(";\n    ")))?;
     db.close().unwrap();
     clean();
     Ok(done)
+}
+
+/// Na koniec wszystko zmienia właściciela, a potem znika razem z rolami: nie może po nich zostać żaden ślad.
+fn farewell(db: &Db, rng: &mut Rng) -> Result<(), String> {
+    let s = db.session();
+    let step = |sql: &str| s.execute(sql, &[]).map(drop).map_err(|e| format!("{sql}: {} {e}", e.sqlstate()));
+    let contents = || dump(db, &s).map(|d| d.lines().filter(|l| !l.contains("_privileges")).map(String::from).collect::<Vec<_>>());
+    step("RESET search_path")?;
+    let before = contents()?;
+    step("REASSIGN OWNED BY dev, other TO other")?;
+    if before != contents()? {
+        return Err("REASSIGN OWNED changed the data".into());
+    }
+    let whole = dump(db, &s)?;
+    let first = if rng.next(2) == 0 { "other" } else { "dev, other" };
+    if let Err(e) = s.execute(&format!("DROP OWNED BY {first}"), &[]) {
+        // 22: widok ze stałą, która po zmianie nazwy etykiety przestała być poprawna, zgłasza to już przy wiązaniu
+        if e.sqlstate() != "2BP01" && !e.sqlstate().starts_with("22") {
+            return Err(format!("DROP OWNED: {} {e}", e.sqlstate()));
+        }
+        if whole != dump(db, &s)? {
+            return Err("a failed DROP OWNED had an effect".into());
+        }
+    }
+    db.check_integrity().map_err(|e| format!("integrity: {e}"))?;
+    let whole = dump(db, &s)?;
+    if let Err(e) = s.execute("DROP OWNED BY dev, other CASCADE", &[]) {
+        // typ złożony administratora nie zawsze może stracić atrybut, tak samo jak przy DROP TYPE ... CASCADE
+        let refused = e.sqlstate() == "2BP01" && e.to_string().contains("cannot alter type") || e.sqlstate().starts_with("22");
+        return if refused && whole == dump(db, &s)? { Ok(()) } else { Err(format!("DROP OWNED CASCADE: {} {e}", e.sqlstate())) };
+    }
+    step("DROP ROLE dev, other")?;
+    dump(db, &s)?;
+    db.check_integrity().map_err(|e| format!("integrity: {e}"))?;
+    Ok(())
 }
 
 fn difference(a: &str, b: &str) -> String {

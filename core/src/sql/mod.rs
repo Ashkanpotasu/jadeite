@@ -517,6 +517,9 @@ impl Shared {
         let name = |r: &RoleSpec| if let RoleSpec::Name(n) = r { Some(n.text.clone()) } else { None };
         let names: Vec<String> = match &prepared.stmt {
             Statement::Privileges(g) => g.roles.iter().flatten().chain(&g.by).filter_map(name).collect(),
+            Statement::DefaultPrivileges(d) => d.owners.iter().chain(d.roles.iter().flatten()).filter_map(name).collect(),
+            Statement::ReassignOwned { roles, to } => roles.iter().chain([to]).filter_map(name).collect(),
+            Statement::DropOwned { roles, .. } => roles.iter().filter_map(name).collect(),
             Statement::Owner { to, .. } if !unused => name(to).into_iter().collect(),
             Statement::AlterTable { actions, .. } if !unused => actions.iter().filter_map(|a| if let Alter::Owner(r) = a { name(r) } else { None }).collect(),
             Statement::SetRole { role: Some(r), .. } => vec![r.text.clone()],
@@ -845,6 +848,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
     let all_roles = roles::load(&mut pager)?;
     all_roles.check()?;
     privileges::load(&mut pager)?.check(&mut pager, &all_roles)?;
+    privileges::defaults::check(&mut pager, &all_roles)?;
     let types = catalog::load_all_types(&mut pager)?;
     let catalog::Types { enums, domains, composites } = &types;
     let enum_map = (!enums.is_empty()).then(|| Arc::new(enums.iter().cloned().map(|d| (d.id, Arc::new(d))).collect::<enum_type::EnumMap>()));

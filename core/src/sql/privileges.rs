@@ -26,7 +26,9 @@ use crate::sync::Arc;
 pub mod ask;
 pub mod change;
 pub mod ddl;
+pub mod defaults;
 pub mod lists;
+pub mod owned;
 
 const ACCESS_TAG: u8 = 14;
 const ACCESS_VERSION: u8 = 1;
@@ -392,7 +394,9 @@ pub fn load(p: &mut dyn PageRead) -> Result<AccessMap> {
     let mut out = AccessMap::default();
     for entry in it {
         let (k, v) = entry?;
-        out.0.insert(k[1..].to_vec(), decode(&k[1..], &v)?);
+        // w uszkodzonym drzewie klucz może nie należeć do zakresu
+        let key = k.strip_prefix(prefix).ok_or_else(malformed)?;
+        out.0.insert(key.to_vec(), decode(key, &v)?);
     }
     Ok(out)
 }
@@ -444,7 +448,7 @@ pub fn tidy<P: PageWrite>(w: &mut P) -> Result<()> {
             }
         }
     }
-    Ok(())
+    defaults::tidy(w)
 }
 
 /// Obiekt zmienia klucz (nazwę albo schemat).
@@ -465,6 +469,7 @@ pub fn schema_renamed<P: PageWrite>(w: &mut P, old: &str, new: &str) -> Result<(
             moved(w, &key, &to)?;
         }
     }
+    defaults::schema_renamed(w, old, new)?;
     moved(w, &catalog::schema_key(old), &catalog::schema_key(new))
 }
 
@@ -484,7 +489,8 @@ pub fn created<P: PageWrite>(w: &mut P, key: &[u8]) -> Result<()> {
 }
 
 pub fn created_for<P: PageWrite>(w: &mut P, key: &[u8], owner: u32) -> Result<()> {
-    if owner == ADMIN { Ok(()) } else { save(w, key, &Access { owner, ..Access::default() }) }
+    let acl = defaults::initial(w, key, owner)?;
+    if owner == ADMIN && acl.is_none() { Ok(()) } else { save(w, key, &Access { owner, acl, ..Access::default() }) }
 }
 
 /// Sekwencja kolumny należy do właściciela tabeli, także gdy kolumnę dodaje ktoś inny (administrator).
@@ -494,7 +500,11 @@ pub fn follow<P: PageWrite>(w: &mut P, sequence: &[u8], table: &[u8]) -> Result<
     }
     let owner = read(&mut *w, table)?.map_or(ADMIN, |a| a.owner);
     let old = read(&mut *w, sequence)?.unwrap_or_default();
-    if old.owner == owner { Ok(()) } else { save(w, sequence, &Access { owner, ..old }) }
+    if old.owner == owner {
+        return Ok(());
+    }
+    let acl = defaults::initial(w, sequence, owner)?;
+    save(w, sequence, &Access { owner, acl, ..Access::default() })
 }
 
 // ---------------------------------------------------------------- w czyim imieniu sprawdzamy
@@ -506,6 +516,8 @@ pub enum Guard {
     Acting,
     /// Zapytanie widoku: tabele czyta jego właściciel, a funkcje woła bieżąca rola.
     Owner(u32),
+    /// Zapytanie widoku z `security_invoker`: tabele też czyta bieżąca rola, ale o schematy nie pytamy, bo nazwy wybrał twórca widoku.
+    Invoker,
     /// Tylko schematy: `CREATE VIEW` i sprawdzanie treści funkcji. Uprawnienia do tabel liczą się dopiero przy użyciu.
     Names,
     /// Zapisane wyrażenie (DEFAULT, CHECK domeny) liczone dla bieżącej roli: tylko funkcje i sekwencje, bo nazwy wybrał ten, kto je zapisał.
@@ -550,16 +562,20 @@ pub fn stored() -> Guarded {
     guard(if GUARD.get() == Guard::Trusted { Guard::Trusted } else { Guard::Stored })
 }
 
-/// Zapytanie widoku `v`: jego tabele czyta właściciel.
+/// Zapytanie widoku `v`: jego tabele czyta właściciel albo (`security_invoker`) bieżąca rola, także pod innym widokiem.
 pub fn as_owner(session: &dyn Lookup, v: &catalog::View) -> Result<Guarded> {
     let now = GUARD.get();
-    Ok(guard(if matches!(now, Guard::Acting | Guard::Owner(_)) { Guard::Owner(session.view_owner(v)?) } else { now }))
+    Ok(guard(match now {
+        Guard::Names | Guard::Stored | Guard::Trusted => now,
+        Guard::Acting | Guard::Owner(_) | Guard::Invoker if v.options.invoker => Guard::Invoker,
+        Guard::Acting | Guard::Owner(_) | Guard::Invoker => Guard::Owner(session.view_owner(v)?),
+    }))
 }
 
 /// Kto musi mieć uprawnienie do tabeli; `None` = nikt (administrator albo praca silnika).
 pub fn reader() -> Option<u32> {
     let who = match GUARD.get() {
-        Guard::Acting => acting().current,
+        Guard::Acting | Guard::Invoker => acting().current,
         Guard::Owner(id) => id,
         Guard::Names | Guard::Stored | Guard::Trusted => return None,
     };
@@ -569,7 +585,7 @@ pub fn reader() -> Option<u32> {
 /// Kto musi mieć `EXECUTE` i prawa do sekwencji: w widoku także ten, kto go czyta.
 pub fn caller() -> Option<u32> {
     let who = acting().current;
-    (who != ADMIN && matches!(GUARD.get(), Guard::Acting | Guard::Owner(_) | Guard::Stored)).then_some(who)
+    (who != ADMIN && matches!(GUARD.get(), Guard::Acting | Guard::Owner(_) | Guard::Invoker | Guard::Stored)).then_some(who)
 }
 
 /// Kto musi mieć `USAGE` do schematu nazwy podanej w instrukcji.

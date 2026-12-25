@@ -26,7 +26,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Advisory locks** (0.11.0) and `setseed` need a session, like `currval`. The locks live in the memory of the process that opened the database. As in PostgreSQL, waiting for one has no time limit unless you set one (`setQueryTimeout`).
   A transaction that has already changed data keeps the only write slot while it waits, so take the advisory lock before the first change.
 - **Roles and privileges** (0.13.0): checked after `SET ROLE`. A connection starts as the administrator, and nobody can log in as a role yet. Role passwords, connection limits and `ALTER ROLE ... SET` are stored but not used. Access to the whole database is controlled by the file, its password and the server password.
-    - Not there yet (`0A000`): row-level security, `ALTER DEFAULT PRIVILEGES`, `SECURITY DEFINER`, `security_invoker` views, `REASSIGN OWNED` and `DROP OWNED`.
+    - Not there yet (`0A000`): row-level security.
+    - A function used in an index must stay `IMMUTABLE`: `ALTER FUNCTION ... VOLATILE` is then an error (`42P17`), which PostgreSQL does not report.
     - Built-in types and functions always belong to everyone; their privileges cannot be changed. The `has_*_privilege` functions take names, not OIDs or column numbers, and do not work in `DEFAULT`, `CHECK` and indexes.
     - A function used in `CHECK`, an index or a generated column is checked when it is put there, not again for every row. A trigger function is checked by `CREATE TRIGGER`.
     - A query that is wrong in two ways may report the missing privilege where PostgreSQL reports the unknown column, and the owner of a view needs `SELECT` on the columns the view reads also for an `INSERT` through it.
@@ -81,8 +82,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Temporary tables** (0.10.0): their rows are stored in the database file and its log until the session ends, so they are not faster than permanent tables. Creating or dropping one makes all sessions plan their
   cached queries again, so prefer `ON COMMIT DELETE ROWS` over creating a table for every request. With a connection pool, a temporary table lives as long as the physical connection, not until `close()`.
   They need a session: in Rust use `Db::session()`, because `Db::execute` gives `0A000`. A read-only transaction cannot write to them. Functions, types and collations cannot be temporary, and there is no `DISCARD`.
-- **Views:** no `RECURSIVE` views, and the only `WITH (...)` option with an effect is `check_option` (`security_barrier` is accepted with a warning since 0.11.0, `security_invoker = true` is `0A000`). `ALTER VIEW` supports
-  only `RENAME`, `SET SCHEMA` (0.10.0) and `OWNER TO` (0.13.0). Writing works through simple views or `INSTEAD OF` triggers (0.9.0); there are no rules, and view columns
+- **Views:** no `RECURSIVE` views, and the only `WITH (...)` options with an effect are `check_option` and `security_invoker` (0.13.0); `security_barrier` is accepted with a warning. `ALTER VIEW` supports
+  only `RENAME`, `SET SCHEMA` (0.10.0), `OWNER TO` and `SET` / `RESET` of these options (0.13.0). Writing works through simple views or `INSTEAD OF` triggers (0.9.0); there are no rules, and view columns
   have no defaults of their own. A column that a view uses in `JOIN ... USING` cannot be renamed yet (`0A000`).
   A view cannot use `nextval`, parameters or `FOR UPDATE`. `information_schema.views.view_definition` is the
   stored query text (with `*` expanded and columns qualified), not PostgreSQL's reformatted text. Views can be

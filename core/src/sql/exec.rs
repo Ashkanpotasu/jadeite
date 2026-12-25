@@ -1217,11 +1217,15 @@ fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<
         Statement::GrantRole { roles, members, options, by } => roles::change::grant(w, env, roles, members, *options, by.as_ref())?,
         Statement::RevokeRole { roles, members, option, by, cascade } => roles::change::revoke(w, env, roles, members, *option, by.as_ref(), *cascade)?,
         Statement::Privileges(p) => privileges::change::run(w, env, p)?,
+        Statement::DefaultPrivileges(p) => privileges::defaults::alter(w, env, p)?,
+        Statement::ReassignOwned { roles, to } => privileges::owned::reassign(w, env, roles, to)?,
+        Statement::DropOwned { roles, cascade } => privileges::owned::drop(w, env, roles, *cascade)?,
         Statement::Owner { on, if_exists, to } => privileges::change::set_owner(w, env, on, *if_exists, to)?,
         Statement::CreateSchema { name, if_not_exists, owner } => ddl::create_schema(w, env, name.as_ref(), *if_not_exists, owner.as_ref())?,
         Statement::DropSchema { names, if_exists, cascade } => ddl::drop_schema(w, env, names, *if_exists, *cascade)?,
         Statement::AlterSchemaRename { name, new_name } => ddl::alter_schema_rename(w, env, name, new_name)?,
         Statement::RenameRoutine { target, kind, to } => ddl::rename_routine(w, env, target, *kind, to)?,
+        Statement::AlterRoutine { target, kind, if_exists, options } => routine::alter(w, env, target, *kind, *if_exists, *options)?,
         Statement::SetSchema { kind, name, args, if_exists, schema } => ddl::set_schema(w, env, *kind, name, args.as_deref(), *if_exists, schema)?,
         Statement::Comment { on, text } => super::comment::set(w, env, on, text.as_deref())?,
         Statement::CreateType { name, labels } => ddl::create_type(w, env, name, labels)?,
@@ -1241,8 +1245,8 @@ fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<
         Statement::AlterTable { name, if_exists, actions } => {
             ddl::alter_table(w, env, name, *if_exists, actions)?;
         }
-        Statement::CreateView { name, or_replace, temporary, columns, query: _, text, check } => {
-            view::create_view(w, env, name, *or_replace, *temporary, columns, text, *check)?;
+        Statement::CreateView { name, or_replace, temporary, columns, query: _, text, options } => {
+            view::create_view(w, env, name, *or_replace, *temporary, columns, text, *options)?;
         }
         Statement::CreateMatView { name, if_not_exists, columns, query: _, text, data } => {
             matview::create(w, env, name, *if_not_exists, columns, text, *data)?;
@@ -1252,6 +1256,7 @@ fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<
         Statement::AlterView { name, if_exists, action, materialized } => {
             match action {
                 Alter::SetSchema(new_schema) => ddl::set_view_schema(w, env, name, *if_exists, new_schema, *materialized)?,
+                Alter::ViewOptions(change) => view::alter_options(w, env, name, *if_exists, *change)?,
                 Alter::RenameTable(new) => view::alter_view(w, env, name, *if_exists, (None, new), Some(*materialized))?,
                 Alter::RenameColumn(old, new) => view::alter_view(w, env, name, *if_exists, (Some(old), new), Some(*materialized))?,
                 _ => return Err(sql_err("0A000", "this form of ALTER VIEW is not supported yet")),

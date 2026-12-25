@@ -161,4 +161,35 @@ class RoleTest {
             assertEquals("anna", one(c, "SELECT current_user"));
         }
     }
+
+    /** Funkcja {@code SECURITY DEFINER} i widok działają z prawami właściciela, {@code security_invoker} z prawami pytającego. */
+    @Test
+    void functionsAndViewsOfTheOwner() throws SQLException {
+        try (Connection c = DriverManager.getConnection("jdbc:jadeite:mem:"); Statement s = c.createStatement()) {
+            s.execute("CREATE ROLE anna");
+            s.execute("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO anna");
+            s.execute("CREATE TABLE secret (id int PRIMARY KEY)");
+            s.execute("CREATE TABLE seen (id int PRIMARY KEY)");
+            s.execute("REVOKE SELECT ON secret FROM anna");
+            s.execute("CREATE VIEW mine WITH (security_invoker = true) AS SELECT * FROM secret");
+            s.execute("CREATE VIEW theirs AS SELECT * FROM secret");
+            s.execute("CREATE PROCEDURE add(INOUT x int) LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN INSERT INTO secret VALUES (x); x := x + 1; END $$");
+            s.execute("SET ROLE anna");
+            for (int i = 1; i <= 3; i++) {
+                try (var call = c.prepareCall("{call add(?)}")) {
+                    call.setInt(1, i);
+                    call.registerOutParameter(1, java.sql.Types.INTEGER);
+                    call.execute();
+                    assertEquals(i + 1, call.getInt(1));
+                }
+                assertEquals("anna", one(c, "SELECT current_user"));
+                refused(() -> one(c, "SELECT count(*) FROM mine"));
+                assertEquals(String.valueOf(i), one(c, "SELECT count(*) FROM theirs"));
+            }
+            assertEquals("0", one(c, "SELECT count(*) FROM seen"));
+            s.execute("RESET ROLE");
+            s.execute("DROP OWNED BY anna");
+            s.execute("DROP ROLE anna");
+        }
+    }
 }

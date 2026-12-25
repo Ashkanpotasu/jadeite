@@ -220,7 +220,7 @@ impl Rename<'_> {
         let mut v = old.clone();
         let mut changed = false;
         if let Some(text) = text {
-            v = View::new(v.schema, v.name, text, v.columns, v.deps, v.check, v.materialized)
+            v = View::new(v.schema, v.name, text, v.columns, v.deps, v.options, v.materialized)
                 .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?
                 .replacing(old);
             changed = true;

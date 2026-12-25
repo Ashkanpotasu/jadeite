@@ -1773,3 +1773,12 @@ Pierwszy z pięciu kroków uprawnień. Decyzje właściciela: role leżą w plik
 - Pliki po stronie bazy (`COPY`, `BACKUP TO`, `RUNSCRIPT`) i punkty przywracania tylko dla administratorów. `DatabaseMetaData.getTablePrivileges` i `getColumnPrivileges` oddają nadania (wcześniej pusto).
 - Znalezione testem losowym: sprzątanie wpisów po `DROP` czytało opis tabeli bez typów użytkownika, więc tabela z kolumną `ENUM` i uprawnieniami wyglądała na uszkodzoną.
 - Testy: losowe nadania wobec modelu (ponad milion instrukcji), losowe zmiany schematu jako zwykły właściciel, wspólne plany z kilku ról, plik `format29_privileges.jdt`, psucie stron, JDBC w procesie i przez TCP; jednorazowo cały zestaw testów z wyłączonym skrótem dla administratora.
+
+## 25a3: domyślne uprawnienia, prawa właściciela i `DROP OWNED` (25 grudnia 2026)
+
+- **`ALTER DEFAULT PRIVILEGES`**: wpis dla całej bazy zastępuje zwykłe uprawnienia domyślne, wpis dla schematu do nich dokłada; oba liczą się tylko przy tworzeniu obiektu. Osobny rodzaj wpisu w katalogu (format 29).
+- **`SECURITY DEFINER`**: na czas wywołania zmienia się rola w zmiennej wątku i ustawienia (`"$user"` znaczy schemat właściciela), `COMMIT` w takiej procedurze daje 2D000. Doszło `ALTER FUNCTION ... SECURITY | STRICT | IMMUTABLE...`.
+- **`security_invoker`**: osobna osłona `Guard::Invoker`; pod innym widokiem też liczy się pytający. Doszło `ALTER VIEW ... SET/RESET (...)`.
+- **`REASSIGN OWNED`, `DROP OWNED`**: `DROP OWNED` zawsze usuwa tak jak `CASCADE`, a bez tego słowa porównuje potem katalog i cofa się, gdy ucierpiało coś cudzego. Dzięki temu kolejność obiektów nie ma znaczenia.
+- Znalezione testem losowym (błędy także w 0.12.0): `DROP TABLE a, b` przy wspólnej sekwencji, usuwanie typów złożonych w złej kolejności, przeniesiony wariant agregatu tracił swoje funkcje. Długi test uszkodzeń znalazł panikę przy pustym kluczu wpisów ról i uprawnień.
+- Testy: model losowych `ALTER DEFAULT PRIVILEGES`, widok `security_invoker` w modelu uprawnień, na koniec każdej rundy `schema_changes.rs` przekazanie i usunięcie wszystkiego razem z rolami, plik `format29_defaults.jdt`, sonda `default_privileges.sql`.

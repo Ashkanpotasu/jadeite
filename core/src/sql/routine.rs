@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use crate::sync::{Arc, Mutex, OnceLock};
 
 use super::aggregate::{self, Definition};
-use super::ast::{ArgMode, AstReturnType, CreateFunction, Expr, FunctionRef, Language, Name, ObjectName, ReturnType, RoutineKind, Select, SelectItem, Statement, TypeName, Volatility};
+use super::ast::{ArgMode, AstReturnType, CreateFunction, Expr, FunctionRef, Language, Name, ObjectName, ReturnType, RoutineKind, RoutineOptions, Select, SelectItem, Statement, TypeName, Volatility};
 use super::enum_type;
 use super::catalog::{self, CatalogCollations};
 use super::ddl::CASCADE_HINT;
@@ -23,6 +23,7 @@ use super::privileges;
 use super::plan::{self, Context};
 use super::plpgsql;
 use super::record::{self, Shape};
+use super::roles;
 use super::run::{Cx, Query};
 use super::settings::Settings;
 use super::types::{DataType, Value, can_cast, cast};
@@ -181,6 +182,8 @@ pub struct Function {
     pub volatility: Volatility,
     /// `STRICT`: gdy któryś argument jest NULL-em, wynik to NULL bez wywołania.
     pub strict: bool,
+    /// `SECURITY DEFINER`: działa z prawami właściciela, a nie tego, kto ją woła.
+    pub definer: bool,
     pub language: Language,
     pub body: String,
     pub comment: catalog::Comment,
@@ -357,7 +360,7 @@ impl Function {
         let inputs = params.iter().filter(|p| p.mode.is_input()).map(|p| (p.name.clone(), p.ty)).collect();
         let vars = Vars { owner: name, list: inputs };
         let outs = Arc::new(outs);
-        Ok(Function { schema, vars, params, return_type, returns, set, row_of, outs, volatility, strict, language, body, comment: None, direct_writes, calls, tables, code })
+        Ok(Function { schema, vars, params, return_type, returns, set, row_of, outs, volatility, strict, definer: false, language, body, comment: None, direct_writes, calls, tables, code })
     }
 
     /// Agregat: jego treścią są zapisane wyrażenia ([`Definition`]).
@@ -376,6 +379,7 @@ impl Function {
             outs: Arc::new(vec![(name, returns)]),
             volatility: Volatility::Volatile, // zależy od funkcji, które woła
             strict: false,
+            definer: false,
             language: Language::Internal,
             body: String::new(),
             comment: None,
@@ -1186,6 +1190,12 @@ impl<'a> InUse<'a> {
     }
 }
 
+/// Ustawienia i rola funkcji `SECURITY DEFINER`.
+struct Definer {
+    settings: Settings,
+    _role: roles::Entered,
+}
+
 /// To, czego treść funkcji potrzebuje od instrukcji, w której ją wywołano.
 pub struct Host<'a> {
     pub shared: &'a Shared,
@@ -1242,6 +1252,18 @@ impl<'a> Host<'a> {
         self.reading.as_ref().map(|t| InUse { what: Reading::Unqualified(t.clone()), outer: self.in_use })
     }
 
+    /// Funkcja `SECURITY DEFINER` działa jako jej właściciel, dopóki żyje wynik. Zwykła niczego nie zmienia.
+    fn definer(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function) -> Result<Option<Box<Definer>>> {
+        if !f.definer {
+            return Ok(None);
+        }
+        let objects = &self.shared.objects;
+        let owner = objects.owner(&mut *source, self.private, || privileges::Object::function(f))?;
+        let roles = objects.roles(&mut *source, self.private)?;
+        let settings = settings.for_definer(owner, roles.name_of(owner)?);
+        Ok(Some(Box::new(Definer { settings, _role: roles::enter(roles::Identity { current: owner, ..roles::acting() }) })))
+    }
+
     /// Wykonuje procedurę (`CALL`).
     #[inline(never)]
     /// Wynik to wartości parametrów `OUT`.
@@ -1250,10 +1272,13 @@ impl<'a> Host<'a> {
         let base = self.base.unwrap_or_else(stack_base);
         check_stack(base)?;
         let _guard = Guard::new();
+        let definer = self.definer(source, settings, f)?;
+        let settings = definer.as_ref().map_or(settings, |d| &d.settings);
         let _acting = privileges::guard(privileges::Guard::Acting);
         let now = *self.now.get_or_init(super::now);
         let link = self.link();
-        let host = Host { tx_control: self.tx_control, in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, false) };
+        // po COMMIT-cie transakcja należałaby do wołającego, więc PostgreSQL też tego zabrania
+        let host = Host { tx_control: self.tx_control && definer.is_none(), in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, false) };
         match &f.code {
             Code::PlPgSql(code) => plpgsql::call_procedure(&host, source, settings, &f.signature(), code, args, now, base),
             Code::SqlMany(stmts) => {
@@ -1286,6 +1311,8 @@ impl<'a> Host<'a> {
         let base = self.base.unwrap_or_else(stack_base);
         check_stack(base)?;
         let _guard = Guard::new();
+        let definer = self.definer(source, settings, f)?;
+        let settings = definer.as_ref().map_or(settings, |d| &d.settings);
         let _acting = privileges::guard(privileges::Guard::Acting);
         let now = *self.now.get_or_init(super::now);
         let ro = self.read_only_fn || f.volatility != Volatility::Volatile;
@@ -1310,6 +1337,8 @@ impl<'a> Host<'a> {
         let base = self.base.unwrap_or_else(stack_base);
         check_stack(base)?;
         let _guard = Guard::new();
+        let definer = self.definer(source, settings, f)?;
+        let settings = definer.as_ref().map_or(settings, |d| &d.settings);
         let _acting = privileges::guard(privileges::Guard::Acting);
         let now = *self.now.get_or_init(super::now);
         let ro = self.read_only_fn || f.volatility != Volatility::Volatile;
@@ -1342,6 +1371,8 @@ impl<'a> Host<'a> {
         let base = self.base.unwrap_or_else(stack_base);
         check_stack(base)?;
         let _guard = Guard::new();
+        let definer = self.definer(source, settings, f)?;
+        let settings = definer.as_ref().map_or(settings, |d| &d.settings);
         let _acting = privileges::guard(privileges::Guard::Acting);
         let now = *self.now.get_or_init(super::now);
         let ro = self.read_only_fn || f.volatility != Volatility::Volatile;
@@ -1785,6 +1816,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         _ => Vec::new(),
     };
     new.comment = old.as_ref().and_then(|o| o.comment.clone());
+    new.definer = c.definer;
     let checked = c.inline || !env.settings.unchecked_bodies;
     // treść może wołać tę samą funkcję, więc najpierw zapis, potem sprawdzenie; błąd i tak cofa całą instrukcję
     catalog::save_function(w, &new)?;
@@ -1833,6 +1865,35 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         && !(same_defaults && old.body == new.body && old.language == new.language && old.volatility == new.volatility && old.strict == new.strict)
     {
         rebuild_indexes(w, env, &schema, &name.name.text)?;
+    }
+    Ok(())
+}
+
+/// `ALTER FUNCTION ... SECURITY DEFINER`, `STRICT`, `IMMUTABLE` i podobne.
+pub fn alter(w: &mut WriteView, env: Env, target: &FunctionRef, kind: RoutineKind, if_exists: bool, options: RoutineOptions) -> Result<()> {
+    let mut f = match resolve_target(w, env, target, kind) {
+        Ok(Some(f)) => f,
+        Ok(None) if if_exists => return Ok(()),
+        Err(Error::Sql(e)) if e.code == "3F000" && if_exists => return Ok(()),
+        Ok(None) => return Err(missing(target, kind)),
+        Err(e) => return Err(e),
+    };
+    if f.is_aggregate() {
+        return Err(sql_err_at("42809", format!("\"{}\" is an aggregate function", f.name()), target.name.pos()));
+    }
+    if f.is_procedure() && (options.volatility.is_some() || options.strict.is_some() || options.rows) {
+        return Err(sql_err("42P13", "invalid attribute in procedure definition"));
+    }
+    if options.rows && !f.set {
+        return Err(sql_err("22023", "ROWS is not applicable when function does not return a set"));
+    }
+    let before = (f.volatility, f.strict);
+    f.volatility = options.volatility.unwrap_or(f.volatility);
+    f.strict = options.strict.unwrap_or(f.strict);
+    f.definer = options.definer.unwrap_or(f.definer);
+    catalog::save_function(w, &f)?;
+    if before != (f.volatility, f.strict) {
+        rebuild_indexes(w, env, &f.schema, f.name())?;
     }
     Ok(())
 }

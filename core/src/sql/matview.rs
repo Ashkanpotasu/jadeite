@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use super::ast::{Name, ObjectName};
+use super::ast::{Name, ObjectName, ViewOptions};
 use super::catalog::{self, Table, View};
 use super::codec::encode_row;
 use super::exec::{Env, replace_rows, set_detail};
@@ -46,7 +46,7 @@ pub fn create(w: &mut WriteView, env: Env, name: &ObjectName, if_not_exists: boo
     if again.len() != columns.len() || again.iter().zip(&columns).any(|(a, c)| a.data_type != c.data_type) {
         return Err(sql_err("XX000", format!("materialized view \"{rel}\" changed its columns when its text was normalized")));
     }
-    let v = View::new(schema.clone(), rel.clone(), text, columns, rec.deps(), None, true).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
+    let v = View::new(schema.clone(), rel.clone(), text, columns, rec.deps(), ViewOptions::default(), true).ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
     let rows = if data { Some(rows(w, env, &v, true)?) } else { None };
     // kolumny dostają sortowania z zapytania, jak w zwykłym widoku
     let table_columns = derived_with(rel, &[], v.columns.clone(), &derivs, 0)?.columns.clone();

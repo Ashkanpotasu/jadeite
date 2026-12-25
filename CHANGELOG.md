@@ -25,14 +25,27 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `has_table_privilege`, `has_column_privilege`, `has_any_column_privilege`, `has_schema_privilege`, `has_sequence_privilege`, `has_function_privilege`, `has_type_privilege` and `has_database_privilege`.
   - `information_schema.table_privileges`, `column_privileges`, `routine_privileges`, `usage_privileges`, `udt_privileges` and the `role_*_grants` views. The other views show a role only the objects it may use. JDBC `getTablePrivileges` and `getColumnPrivileges` return the grants.
   - As in PostgreSQL, everyone may use the schema `public` but only its owner may create tables there: `GRANT CREATE ON SCHEMA public TO anna`.
-  - Row-level security, `ALTER DEFAULT PRIVILEGES` and `SECURITY DEFINER` are not there yet (`0A000`).
+  - `ALTER DEFAULT PRIVILEGES [FOR ROLE ...] [IN SCHEMA ...] GRANT | REVOKE` sets the privileges of tables, sequences, functions, types and schemas created later.
+  - `SECURITY DEFINER` functions and procedures run with the privileges of their owner. `information_schema.routines.security_type` shows which they are.
+  - `CREATE VIEW ... WITH (security_invoker = true)`: the view reads its tables with the privileges of whoever asks.
+  - `REASSIGN OWNED BY anna TO ben` and `DROP OWNED BY anna [CASCADE]` hand over or remove everything a role owns, so that the role itself can be dropped.
+  - Row-level security is not there yet (`0A000`).
+- `ALTER FUNCTION | PROCEDURE | ROUTINE` changes `IMMUTABLE | STABLE | VOLATILE`, `STRICT` and `SECURITY` without repeating the body. Indexes that use the function are rebuilt when its results may change.
+- `ALTER VIEW ... SET (...)` and `RESET (...)` for `check_option` and `security_invoker`.
 - `information_schema.enabled_roles`, `applicable_roles` and `administrable_role_authorizations`.
 
 ### Changed
 
 - `OWNER TO` takes effect. While the database has no roles it stays what it was in 0.12.0, a warning, so migrations and dumps with `OWNER TO postgres` still run. Once there is a role, an unknown name is an error (`42704`).
 - `importDump` and `RUNSCRIPT` execute `GRANT` and `REVOKE` when the role exists in the database; the others are still skipped and listed.
-- `CREATE VIEW ... WITH (security_invoker = true)` is an error (`0A000`) instead of a warning, because the view would read its tables with the wrong privileges.
+- `security_invoker` and `SECURITY DEFINER` take effect; until 0.12.0 they were accepted and ignored.
+- `importDump` executes `ALTER DEFAULT PRIVILEGES` when the roles exist in the database.
+
+### Fixed
+
+- `DROP TABLE a, b` could fail (`42P01`) when a column of one table took its numbers from a sequence owned by the other.
+- `DROP SCHEMA ... CASCADE` could fail when a composite type was used by another one or by a table in a different schema.
+- `ALTER AGGREGATE ... SET SCHEMA` for one of several aggregates with the same name could leave it unable to find its own functions.
 
 ## [0.12.0] – 2026-12-25
 

@@ -14,7 +14,7 @@ use super::*;
 use crate::error::sql_err_at;
 use crate::pager::WriteView;
 
-fn known(w: &mut WriteView, env: Env) -> Result<Known> {
+pub(super) fn known(w: &mut WriteView, env: Env) -> Result<Known> {
     let objects = &env.shared.objects;
     Ok((objects.roles(w, env.private)?, objects.access(w, env.private)?))
 }
@@ -30,14 +30,14 @@ fn options(roles: &Roles, list: &[Grant], who: u32, owner: u32) -> u16 {
     list.iter().filter(|g| closure.contains(&g.grantee)).fold(0, |p, g| p | g.options)
 }
 
-struct List<'a> {
-    roles: &'a Roles,
-    owner: u32,
-    list: Vec<Grant>,
+pub(super) struct List<'a> {
+    pub roles: &'a Roles,
+    pub owner: u32,
+    pub list: Vec<Grant>,
 }
 
 impl List<'_> {
-    fn add(&mut self, new: Grant) -> Result<()> {
+    pub fn add(&mut self, new: Grant) -> Result<()> {
         if new.options != 0 {
             self.check_circle(&new)?;
         }
@@ -66,8 +66,16 @@ impl List<'_> {
         }
     }
 
+    /// Odbiera rolom `ids` wszystko, kto by tego nie nadał, razem z tym, co nadały dalej.
+    pub fn forget(&mut self, ids: &[u32]) -> Result<()> {
+        while let Some(g) = self.list.iter().find(|g| ids.contains(&g.grantee)).copied() {
+            self.remove(&g, true)?;
+        }
+        Ok(())
+    }
+
     /// Odbiera `old.privs` i `old.options`; prawa nadane dalej dzięki odebranym znikają (`cascade`) albo nie pozwalają na zmianę.
-    fn remove(&mut self, old: &Grant, cascade: bool) -> Result<()> {
+    pub fn remove(&mut self, old: &Grant, cascade: bool) -> Result<()> {
         let Some(i) = self.list.iter().position(|g| (g.grantee, g.grantor) == (old.grantee, old.grantor)) else { return Ok(()) };
         let g = &mut self.list[i];
         let lost = g.options & (old.options | old.privs);
@@ -152,7 +160,7 @@ fn user_type(w: &mut WriteView, env: Env, n: &ObjectName) -> Result<UserType> {
     found.ok_or_else(|| crate::error::unknown_type(n))
 }
 
-fn existing_schema(w: &mut WriteView, n: &Name) -> Result<()> {
+pub(super) fn existing_schema(w: &mut WriteView, n: &Name) -> Result<()> {
     match catalog::schema_exists(&mut *w, &n.text)? {
         true => Ok(()),
         false => Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", n.text), n.pos)),
@@ -274,7 +282,7 @@ pub fn right_name(right: u16) -> &'static str {
     NAMES.iter().find(|n| n.1 & right != 0).map_or("", |n| n.0)
 }
 
-fn right(name: &Name) -> Result<u16> {
+pub(super) fn right(name: &Name) -> Result<u16> {
     let found = NAMES.iter().find(|n| n.0.eq_ignore_ascii_case(&name.text)).map(|n| n.1).or((name.text == "temp").then_some(TEMP));
     found.ok_or_else(|| sql_err_at("42601", format!("unrecognized privilege type \"{}\"", name.text), name.pos))
 }
@@ -555,18 +563,22 @@ fn change_owner(w: &mut WriteView, env: Env, o: &Object, new: u32) -> Result<()>
 pub fn hand_over(a: &mut Access, new: u32) {
     let old = std::mem::replace(&mut a.owner, new);
     for list in a.acl.iter_mut().chain(a.columns.values_mut()) {
-        let mut merged: Vec<Grant> = Vec::new();
-        for g in std::mem::take(list) {
-            let swap = |id: u32| if id == old { new } else { id };
-            let g = Grant { grantee: swap(g.grantee), grantor: swap(g.grantor), ..g };
-            match merged.iter_mut().find(|m| (m.grantee, m.grantor) == (g.grantee, g.grantor)) {
-                Some(m) => {
-                    m.privs |= g.privs;
-                    m.options |= g.options;
-                }
-                None => merged.push(g),
-            }
-        }
-        *list = merged;
+        let swap = |id: u32| if id == old { new } else { id };
+        *list = merge(std::mem::take(list).into_iter().map(|g| Grant { grantee: swap(g.grantee), grantor: swap(g.grantor), ..g }));
     }
+}
+
+/// Nadania od tej samej roli dla tej samej roli stają się jednym.
+pub(super) fn merge(list: impl Iterator<Item = Grant>) -> Vec<Grant> {
+    let mut merged: Vec<Grant> = Vec::new();
+    for g in list {
+        match merged.iter_mut().find(|m| (m.grantee, m.grantor) == (g.grantee, g.grantor)) {
+            Some(m) => {
+                m.privs |= g.privs;
+                m.options |= g.options;
+            }
+            None => merged.push(g),
+        }
+    }
+    merged
 }
