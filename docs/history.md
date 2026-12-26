@@ -1878,3 +1878,14 @@ Zrzut bazy Pagila wczytywał się w 25f bez dwóch instrukcji z 482. Obie dotycz
 - **`USING gist` na `tsvector`** buduje GIN i ostrzega, tak jak `USING hash` buduje B+drzewo. GiST w PostgreSQL trzyma skrót słów i odsiewa pomyłki na wierszu, GIN trzyma same słowa: wynik zapytań jest ten sam, a osobna budowa indeksu nic by aplikacji nie dała. `pg_get_indexdef` pokazuje prawdę, czyli `USING gin`.
 - `tsvector_update_trigger_column` → 0A000: nazwę konfiguracji bierze z kolumny typu `regconfig`, a takich kolumn nie mamy.
 - Testy: `tests/tsvector_trigger.rs` (losowe zmiany w zwykłej i partycjonowanej tabeli wobec wektora liczonego osobno), tabela z tym wyzwalaczem w `schema_changes.rs`, sonda `tsvector_trigger.sql`.
+
+## 26b: drobne instrukcje i oryginalny generator jOOQ (26 grudnia 2026)
+
+- **`PREPARE` i `EXECUTE`**: sesja pamięta tekst instrukcji i typy parametrów, a `EXECUTE` zamienia się w tę instrukcję z podstawionymi wartościami i idzie zwykłą drogą. Dzięki temu plany z pamięci, blokady i wyniki porcjami działają bez osobnego kodu.
+- **`LOCK TABLE`**: u nas pisze jedna transakcja naraz, więc blokadą jest sam pisarz trzymany do końca transakcji. Mocne tryby czekają jeszcze na tych, którzy zajęli wiersze przez `FOR UPDATE`. Czytelnicy nigdy nie czekają, w PostgreSQL przy `ACCESS EXCLUSIVE` tak.
+- **`TABLESAMPLE`**: o tym, czy wiersz jest w próbie, decyduje skrót jego klucza i ziarna, jak losowanie przypisane do wiersza na stałe. Próba jest więc ta sama przez indeks, w JOIN-ie i przy pełnym odczycie.
+- **`ON CONFLICT DO SELECT`** (nowość PostgreSQL 19), `DISCARD`, `SHOW ALL`, `ANALYZE` bez skutku, ok. 25 funkcji. Numer z `txid_current` to numer commitu, którym transakcja się stanie, dlatego funkcja potrzebuje pisarza. `erf` i `gamma` liczy crate `libm`, bo wynik ma być ten sam na każdym systemie.
+- **Oryginalny generator jOOQ** (`PostgresDatabase`) po dodaniu `_pg_truetypid` kończył się bez błędu, ale bez enumów, domen i funkcji: błędy zapytań tylko loguje, a możliwości bazy sprawdza w `information_schema.tables`. Podsłuchanie zapytań pośrednikiem na połączeniu pokazało, czego brakuje: tabel systemowych
+  w `tables` i `columns`, `specific_name` z numerem funkcji, `nameconcatoid` i pustych kolumn długości w `routines` i `parameters`. Teraz daje te same klasy co nasz.
+- Znalezione przy okazji: `json::regtype` wypisywał się w cudzysłowie, a `'left(text,int)'::regprocedure` było błędem składni.
+- Testy: `tests/prepared.rs`, `EXECUTE` w `write_paths.rs`, `DO SELECT` w `differential.rs`, Java `PrepareTest` i `JooqGeneratorTest`, sonda `prepared.sql`.

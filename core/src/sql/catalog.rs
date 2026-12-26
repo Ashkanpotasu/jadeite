@@ -934,6 +934,8 @@ pub struct Table {
     pub computes: bool,
     /// Kolumny, których nie może czytać rola wiążąca instrukcję (0.13.0, 25a2). Tylko w opisie zrobionym na czas wiązania, nigdy w pamięci.
     pub denied: Option<Arc<privileges::Denied>>,
+    /// `TABLESAMPLE`: które wiersze czytać. Tylko w opisie zrobionym na czas zapytania.
+    pub sample: Option<super::sample::Sample>,
     /// `ENABLE ROW LEVEL SECURITY` (0.13.0, 25a4): o widocznych wierszach decydują polityki.
     pub row_security: bool,
     /// `FORCE ROW LEVEL SECURITY`: polityki dotyczą też właściciela.
@@ -1099,7 +1101,7 @@ impl Table {
     ) -> Table {
         checks.sort_by(|a, b| a.name.cmp(&b.name));
         let (stored, foreign, triggers) = (vec![], vec![], vec![]);
-        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows, comment: None, pk_comments: [None, None], oid: 0, pk_oids: [0, 0], virtuals: Arc::default(), computes: false, denied: None, row_security: false, force_security: false, scheme: None, leaves: None, parent: None, above: Arc::default(), pk_parent: None };
+        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows, comment: None, pk_comments: [None, None], oid: 0, pk_oids: [0, 0], virtuals: Arc::default(), computes: false, denied: None, sample: None, row_security: false, force_security: false, scheme: None, leaves: None, parent: None, above: Arc::default(), pk_parent: None };
         t.layout();
         t
     }

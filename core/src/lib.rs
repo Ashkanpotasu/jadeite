@@ -469,6 +469,9 @@ impl Db {
         if p.is_select() || p.is_explain() {
             return Err(sql::unexpected_rows());
         }
+        if p.locks_tables().is_some() {
+            return Err(sql::lock_outside_transaction());
+        }
         if p.copies_to_file() && !p.writes() {
             let snap = self.pager.snapshot();
             if !self.sql.calls_writer(&mut snap.view(), false, p)? {
@@ -507,7 +510,7 @@ impl Db {
             return self.run_prepared(p, sql, params, settings, owner)?.1.ok_or_else(sql::no_rows)?.into_ready();
         }
         if !p.returns_rows() {
-            return Err(sql::no_rows());
+            return Err(if p.runs_prepared() { p.outside_session() } else { sql::no_rows() });
         }
         if !p.writes() {
             let snap = self.pager.snapshot();
@@ -516,13 +519,14 @@ impl Db {
             }
         }
         // `FOR UPDATE` blokuje tylko na czas instrukcji: wiersze sprawdza z cudzymi blokadami (NOWAIT, SKIP LOCKED), nie zapisuje ich
-        let nowait = p.lock().is_some_and(|l| l.nowait).then_some(Duration::ZERO);
+        let lock = p.lock().filter(|l| l.nowait);
+        let nowait = lock.map(|_| Duration::ZERO);
         let rows = self.autocommit(owner, nowait, settings, true, |view| {
             let rows = self.sql.run(view, p, sql, params, None, settings, None, false)?.1.ok_or_else(sql::no_rows)?;
             rows.into_ready()
         });
         rows.map_err(|e| match e {
-            Error::Busy if nowait.is_some() => sql::lock_not_available(),
+            Error::Busy if let Some(l) = lock => crate::error::sql_err("55P03", l.unavailable()),
             e => e,
         })
     }
@@ -681,6 +685,14 @@ impl ReadTransaction<'_> {
         self.db.sql.settle_in(&mut self.snap.view(), false, sql, params, open, &settings, settled)
     }
 
+    /// `EXECUTE` zamienione na przygotowaną instrukcję i wartości jej parametrów.
+    #[doc(hidden)]
+    pub fn expand(&self, sql: &str, params: &[Value]) -> Result<(String, Vec<Value>)> {
+        let settings = self.session.as_ref().map(SessionHandle::current).unwrap_or_default();
+        let p = self.db.sql.prepare(sql, params)?;
+        self.db.sql.expand(&mut self.snap.view(), false, &p, sql, params, &settings)
+    }
+
     /// SELECT na tym snapshocie – patrz [`Db::query`]. Także `SHOW`; `SET` wykonuje sesja
     /// ([`Session::execute`]).
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows<'_>> {
@@ -696,6 +708,10 @@ impl ReadTransaction<'_> {
                 None => p.session_command(None, None, self.db.pager.sync_mode(), Some(known))?,
             };
             return rows.ok_or_else(sql::no_rows)?.into_ready();
+        }
+        if p.runs_prepared() {
+            let (text, values) = self.expand(sql, params)?;
+            return self.query(&text, &values);
         }
         let settings = self.session.as_ref().map(SessionHandle::current).unwrap_or_default();
         self.db.sql.query(Source::View(self.snap.view()), &p, sql, params, Some(self.started), &settings)
@@ -961,7 +977,7 @@ impl<'db> Transaction<'db> {
         let (db, started) = (self.db, self.started);
         let p = self.prepare(sql, params)?;
         if p.drives_transaction() {
-            return self.drive(&p, params);
+            return self.drive(&p, sql, params);
         }
         self.sql(|view, scope, deferred| {
             if p.is_select() || p.is_explain() {
@@ -974,6 +990,14 @@ impl<'db> Transaction<'db> {
                 return Err(sql::backup_in_transaction());
             }
             if p.is_session_command() {
+                if p.is_prepare() {
+                    let private = view.schema_changed();
+                    db.sql.define(view, private, &p, sql, &scope.current())?;
+                    return Ok(0);
+                }
+                if p.discards_all() {
+                    return Err(sql::discard_in_transaction());
+                }
                 scope.command(&p, db.pager.sync_mode(), db.sql.role_source(view))?;
                 return Ok(0);
             }
@@ -981,10 +1005,26 @@ impl<'db> Transaction<'db> {
         })
     }
 
-    /// `SAVEPOINT` i podobne oraz `RUNSCRIPT`. Osobno i pod jednym warunkiem: drugi warunek w `execute` zwalniał `UPDATE` po kluczu o 9%.
+    /// `EXECUTE` zamienione na przygotowaną instrukcję i wartości jej parametrów. Błąd przerywa transakcję.
+    #[doc(hidden)]
+    #[cold]
+    pub fn expand(&mut self, sql: &str, params: &[Value]) -> Result<(String, Vec<Value>)> {
+        let db = self.db;
+        let p = self.prepare(sql, params)?;
+        self.sql(|view, scope, _| {
+            let private = view.schema_changed();
+            db.sql.expand(view, private, &p, sql, params, &scope.current())
+        })
+    }
+
+    /// `SAVEPOINT` i podobne, `EXECUTE` oraz `RUNSCRIPT`. Osobno i pod jednym warunkiem: drugi warunek w `execute` zwalniał `UPDATE` po kluczu o 9%.
     #[cold]
     #[inline(never)]
-    fn drive(&mut self, p: &Prepared, params: &[Value]) -> Result<u64> {
+    fn drive(&mut self, p: &Prepared, sql: &str, params: &[Value]) -> Result<u64> {
+        if p.runs_prepared() {
+            let (text, values) = self.expand(sql, params)?;
+            return self.execute(&text, &values);
+        }
         match p.savepoint() {
             Some(c) => self.savepoint_command(c).map(|()| 0),
             None => self.run_script(p, params),
@@ -998,6 +1038,10 @@ impl<'db> Transaction<'db> {
     pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Rows<'static>> {
         let (db, started) = (self.db, self.started);
         let p = self.prepare(sql, params)?;
+        if p.runs_prepared() {
+            let (text, values) = self.expand(sql, params)?;
+            return self.query(&text, &values);
+        }
         self.sql(|view, scope, deferred| {
             if !p.returns_rows() && !p.is_call() {
                 return Err(sql::no_rows());
@@ -1012,6 +1056,10 @@ impl<'db> Transaction<'db> {
     /// Instrukcja ze skryptu ([`Loader`]): liczba zmienionych wierszy; wynik zapytania przepada.
     pub(crate) fn script_statement(&mut self, sql: &str, params: &[Value]) -> Result<u64> {
         let p = self.prepare(sql, params)?;
+        if p.runs_prepared() {
+            let (text, values) = self.expand(sql, params)?;
+            return self.script_statement(&text, &values);
+        }
         if p.is_call() || !p.returns_rows() {
             return self.execute(sql, params);
         }
@@ -1038,11 +1086,10 @@ impl<'db> Transaction<'db> {
     #[doc(hidden)]
     pub fn prepare_for_batch(&mut self, sql: &str, params: &[Value]) -> Result<Option<sql::Prepared>> {
         let p = self.prepare(sql, params)?;
-        if p.savepoint().is_some()
+        if p.drives_transaction()
             || p.is_select()
             || p.is_vacuum()
             || p.is_backup()
-            || p.is_script()
             || p.is_session_command()
             || p.is_call()
             || p.returns_rows()

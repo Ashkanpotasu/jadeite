@@ -9,7 +9,7 @@
 //! Numery leżą w opisach obiektów (`Table::oid` i podobne), więc zostają po zmianie nazwy. Tylko to, czego użytkownik nie nazywa albo co jest wbudowane
 //! (role, typy wektorów, ograniczenia NOT NULL), ma numer wyliczony ze skrótu.
 
-mod columns;
+pub mod columns;
 mod defs;
 mod func;
 mod procs;
@@ -36,7 +36,7 @@ use crate::pager::PageRead;
 use crate::sync::{Arc, OnceLock, Weak};
 
 pub use columns::is_catalog;
-pub use func::{PgCall, bind, bind_reg, column_of, database_name, handles, is_set, name_of, set, table_oid};
+pub use func::{PgCall, bind, bind_reg, column_of, database_name, handles, in_information_schema, is_set, name_of, set, table_oid};
 pub use rows::view;
 
 pub const PG_CATALOG: &str = "pg_catalog";
@@ -757,7 +757,7 @@ impl Dump {
                 "float4" => return "real".into(),
                 "float8" => return "double precision".into(),
                 // słowa kluczowe, ale typ stoi bez cudzysłowu
-                "numeric" | "interval" => return t.name.clone(),
+                "numeric" | "interval" | "json" => return t.name.clone(),
                 _ => {}
             }
         }

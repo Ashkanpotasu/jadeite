@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use super::super::catalog::{self, Column, Table, View};
 use super::super::domain::DomainDef;
-use super::super::system::{full, text, yes};
+use super::super::system::{full, specific_name, text, yes};
 use super::super::temp;
 use super::super::types::Value;
 use super::*;
@@ -92,8 +92,8 @@ impl Seen {
             "column_domain_usage" => rows.retain(|r| self.owns(&user_type(r, 1))),
             "sequences" => rows.retain(|r| self.any(&Object::sequence(&cell(r, 1), &cell(r, 2)), SELECT | UPDATE | USAGE)),
             "routines" | "parameters" => {
-                let functions: BTreeMap<_, _> = catalog::load_all_functions(p)?.iter().map(|f| ((f.schema.clone(), f.signature()), Object::function(f))).collect();
-                let secret = if name == "routines" { 12 } else { 12.min(rows.first().map_or(0, |r| r.len() - 1)) };
+                let functions: BTreeMap<_, _> = catalog::load_all_functions(p)?.iter().map(|f| ((f.schema.clone(), specific_name(f)), Object::function(f))).collect();
+                let secret = 12; // `routine_definition` albo `parameter_default`
                 rows.retain_mut(|r| {
                     let Some(o) = functions.get(&(cell(r, 1), cell(r, 2))) else { return false };
                     if !self.owns(o) {
@@ -163,7 +163,7 @@ impl Seen {
             "routine_privileges" | "role_routine_grants" => {
                 for f in catalog::load_all_functions(p)? {
                     let o = Object::function(&f);
-                    add(&o, &self.access.of(&o).grants(&o), EXECUTE, &[full(&f.schema, &f.signature()), full(&f.schema, f.name())].concat(), &none)?;
+                    add(&o, &self.access.of(&o).grants(&o), EXECUTE, &[full(&f.schema, &specific_name(&f)), full(&f.schema, f.name())].concat(), &none)?;
                 }
             }
             "udt_privileges" | "role_udt_grants" => {

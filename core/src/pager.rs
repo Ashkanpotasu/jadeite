@@ -251,6 +251,10 @@ pub(crate) trait PageRead: Send {
     fn has_private_schema(&self) -> bool {
         false
     }
+    /// Numer trwającej transakcji piszącej (`txid_current`). Odczyt go nie ma.
+    fn transaction_number(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Nieznana pozycja komórki w zapamiętanym liściu.
@@ -359,6 +363,9 @@ impl<T: PageRead + ?Sized> PageRead for &mut T {
     }
     fn has_private_schema(&self) -> bool {
         (**self).has_private_schema()
+    }
+    fn transaction_number(&self) -> Option<u64> {
+        (**self).transaction_number()
     }
 }
 
@@ -637,6 +644,8 @@ pub(crate) struct Pager {
     writer: Mutex<WriterSlot>,
     /// Właściciel blokad wierszy, który trzyma pisarza (0 = nieznany); ustawia `Db`, zeruje oddanie pisarza.
     holder: Arc<AtomicU64>,
+    /// Największy numer transakcji wydany brudnopisowi ([`WriteView::number`]).
+    given_numbers: AtomicU64,
     sync_lock: Mutex<()>,
     sync_state: Mutex<SyncState>,
     /// Przybył commit, na który czeka [`Pager::gather`].
@@ -790,6 +799,7 @@ impl Pager {
                 last_handover: None,
             }),
             holder: Arc::default(),
+            given_numbers: AtomicU64::new(0),
             sync_lock: Mutex::new(()),
             sync_state: Mutex::new(SyncState { durable_lsn: 0, waiting: VecDeque::new(), group: 0, sync_time: Duration::ZERO, gathering: false }),
             commit_arrived: Condvar::new(),
@@ -1010,6 +1020,7 @@ impl Pager {
             leaf: LeafMemos::default(),
             points: Vec::new(),
             sequences: Vec::new(),
+            number: AtomicU64::new(0),
         };
         self.check_poisoned()?; // przy błędzie `view` oddaje stan pisarza w Drop
         Ok(view)
@@ -1036,6 +1047,7 @@ impl Pager {
             leaf: LeafMemos::default(),
             points: Vec::new(),
             sequences: Vec::new(),
+            number: AtomicU64::new(0),
         }
     }
 
@@ -1609,11 +1621,17 @@ pub(crate) struct ReadSnapshot<'a> {
     pages: PageMap<Arc<PageBuf>>,
     last: Option<(PageId, Arc<PageBuf>)>,
     private_schema: bool,
+    /// Numer transakcji, z której powstał.
+    number: u64,
 }
 
 impl PageRead for ReadSnapshot<'_> {
     fn has_private_schema(&self) -> bool {
         self.private_schema
+    }
+
+    fn transaction_number(&self) -> Option<u64> {
+        Some(self.number)
     }
 
     fn read(&mut self, id: PageId) -> Result<&PageBuf> {
@@ -1668,7 +1686,7 @@ impl<'a> WriteView<'a> {
                 pages.insert(id, self.pager.load_pending(f)?);
             }
         }
-        Ok(ReadSnapshot { pager: self.pager, lsn: self.base_lsn, header: self.header, pages, last: None, private_schema: self.schema_changed() })
+        Ok(ReadSnapshot { pager: self.pager, lsn: self.base_lsn, header: self.header, pages, last: None, private_schema: self.schema_changed(), number: self.number() })
     }
 }
 
@@ -1713,6 +1731,8 @@ pub(crate) struct WriteView<'a> {
     points: Vec<String>,
     /// Sekwencje użyte w tej transakcji: numer i ostatni stan. Powrót do savepointu ich nie cofa.
     sequences: Vec<(u32, SequenceBytes)>,
+    /// Numer wydany przez [`number`](Self::number), 0 = jeszcze żaden.
+    number: AtomicU64,
 }
 
 /// Stan sekwencji w postaci z katalogu.
@@ -1755,6 +1775,27 @@ impl WriteView<'_> {
         }
         self.dirty.insert(id, buf);
         Ok(())
+    }
+
+    /// Numer tej transakcji (`txid_current`), ten sam aż do jej końca. Jedyny pisarz dostanie przy commicie kolejny numer, więc jest znany z góry.
+    /// Brudnopisów bywa kilka naraz i nie wiadomo, który skończy pierwszy, dlatego one biorą numery ze wspólnego licznika.
+    pub fn number(&self) -> u64 {
+        let own = self.number.load(Ordering::Relaxed);
+        if own != 0 {
+            return own;
+        }
+        let next = self.header.commit + 1;
+        let given = &self.pager.given_numbers;
+        let number = if self.log.is_none() && given.load(Ordering::Relaxed) == 0 {
+            next
+        } else {
+            // liczbę zmienia tylko ten, kto trzyma pisarza
+            let n = next.max(given.load(Ordering::Relaxed) + 1);
+            given.store(n, Ordering::Relaxed);
+            n
+        };
+        self.number.store(number, Ordering::Relaxed);
+        number
     }
 
     /// Dodaje punkt przywracania; zwraca numer transakcji, która go zapisze. Punkt trafia do WAL przed
@@ -2037,6 +2078,7 @@ impl WriteView<'_> {
         self.leaf.clear();
         self.points.clear();
         self.sequences.clear();
+        self.number = AtomicU64::new(0);
         self.st = Some(st);
     }
 }
@@ -2063,6 +2105,7 @@ fn flush_points_on_rollback(pager: &Pager, st: &mut WriterState, points: Vec<Str
         leaf: LeafMemos::default(),
         points,
         sequences: Vec::new(),
+        number: AtomicU64::new(0),
     };
     match view.commit_inner(st, pager.sync == SyncMode::Full) {
         Ok(_) => {}
@@ -2373,6 +2416,10 @@ impl PageRead for WriteView<'_> {
     fn write_with(&mut self, f: &mut dyn FnMut(&mut WriteView<'_>) -> Result<()>) -> Result<bool> {
         f(self)?;
         Ok(true)
+    }
+
+    fn transaction_number(&self) -> Option<u64> {
+        Some(self.number())
     }
 
     fn has_private_schema(&self) -> bool {

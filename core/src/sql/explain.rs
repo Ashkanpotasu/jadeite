@@ -604,10 +604,18 @@ fn describe_table(t: &Arc<Table>, filter: Option<&Bound>, joined: Option<&[usize
         let inner = list.iter().map(one).collect::<Result<Vec<_>>>()?;
         let name = if order.is_empty() { "Append" } else { "Merge Append" };
         let rows = inner.iter().filter_map(|l| l.1).fold(0.0, |all, n| all + n); // `sum` z pustej listy daje -0
-        return Ok((format!("{name} on {}", t.name), Some(rows), inner));
+        return Ok(sampled(t, format!("{name} on {}", t.name), Some(rows), inner));
     }
     let (text, rows) = describe_access(t, &access, reverse, cx)?;
-    Ok((text, rows, Vec::new()))
+    Ok(sampled(t, text, rows, Vec::new()))
+}
+
+/// Opis tabeli z `TABLESAMPLE`.
+fn sampled(t: &Table, text: String, rows: Option<f64>, inner: Vec<(String, Option<f64>)>) -> Described {
+    match &t.sample {
+        None => (text, rows, inner),
+        Some(s) => (format!("Sample {text}"), rows.map(|n| (n * s.fraction()).round()), inner),
+    }
 }
 
 fn describe_access(t: &Table, access: &Access, reverse: bool, cx: &Cx) -> Result<(String, Option<f64>)> {

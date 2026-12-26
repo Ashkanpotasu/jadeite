@@ -2065,9 +2065,9 @@ fn information_schema() {
     let mut tx = db.begin().unwrap();
     tx.execute("DROP TABLE c", &[]).unwrap();
     let count = |r: jadeite::Rows| r.count();
-    assert_eq!(count(tx.query("SELECT 1 FROM information_schema.tables", &[]).unwrap()), 1);
+    assert_eq!(count(tx.query("SELECT 1 FROM information_schema.tables WHERE table_schema = 'public'", &[]).unwrap()), 1);
     tx.commit().unwrap();
-    assert_eq!(count(old.query("SELECT 1 FROM information_schema.tables", &[]).unwrap()), 2);
+    assert_eq!(count(old.query("SELECT 1 FROM information_schema.tables WHERE table_schema = 'public'", &[]).unwrap()), 2);
 }
 
 /// Plik zapisany przez prawdziwą wersję z formatem 5 (faza 5b).
@@ -4205,7 +4205,7 @@ fn session_settings_like_postgres() {
     let e = sql_error(s.execute("SET hnsw.nope = 1", &[]));
     assert_eq!((e.code, e.detail.as_deref()), ("42602", Some("\"hnsw\" is a reserved prefix.")));
     assert_eq!(code_of(s.execute("SET shared_buffers = '4MB'", &[])), "0A000");
-    assert_eq!(code_of(s.execute("SHOW ALL", &[])), "0A000");
+    assert_eq!(code_of(s.execute("SHOW ALL", &[])), "0100E");
     assert_eq!(code_of(s.execute("SHOW hnsw.ef_search", &[])), "0100E"); // wiersze przez execute
     assert!(s.query("SET hnsw.ef_search = 3", &[]).is_err());
     assert_eq!(get(&s, "hnsw.ef_search"), "50");
@@ -5696,7 +5696,7 @@ fn materialized_views_like_postgres() {
     db.check_integrity().unwrap();
 
     // information_schema jak w PostgreSQL: bez widoków zmaterializowanych
-    let names = "SELECT table_name FROM information_schema.tables ORDER BY 1";
+    let names = "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 1";
     assert_eq!(show(&db, names), "over_empty; over_m; t");
     assert_eq!(show(&db, "SELECT count(*) FROM information_schema.columns WHERE table_name = 'sums'"), "0");
     assert_eq!(show(&db, "SELECT table_name FROM information_schema.views ORDER BY 1"), "over_empty; over_m");
@@ -5719,7 +5719,7 @@ fn materialized_views_like_postgres() {
     assert_eq!(show(&db, "SELECT count(*) FROM over_m"), "3");
     // CASCADE z tabeli usuwa widoki zmaterializowane razem z ich danymi i indeksami
     run(&db, "DROP TABLE t CASCADE");
-    assert_eq!(show(&db, "SELECT count(*) FROM information_schema.tables"), "0");
+    assert_eq!(show(&db, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'"), "0");
     assert_eq!(code(&db, "SELECT * FROM sums"), "42P01");
     run(&db, "CREATE TABLE sums (x INT)"); // nazwa i indeksy zwolnione
     run(&db, "CREATE INDEX m_g ON sums (x)");

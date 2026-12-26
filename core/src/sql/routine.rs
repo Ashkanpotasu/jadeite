@@ -2517,9 +2517,9 @@ fn rebuild_indexes_with(w: &mut WriteView, env: Env, uses: &dyn Fn(&Bound) -> bo
     Ok(())
 }
 
-/// Czy wyrażenie woła funkcję użytkownika?
+/// Czy wyrażenie woła funkcję użytkownika albo pyta o numer transakcji? Takie trzeba liczyć z kontekstem wykonania.
 pub fn is_used(e: &Bound) -> bool {
-    e.any(&|e| matches!(e, Bound::User(_)) || matches!(e, Bound::DomainCheck(d) if d.calls) || e.any_check(&Bound::has_subquery))
+    e.any(&|e| matches!(e, Bound::User(_)) || e.asks_transaction() || matches!(e, Bound::DomainCheck(d) if d.calls) || e.any_check(&Bound::has_subquery))
 }
 
 /// Sprawdza opisy funkcji w katalogu (dla `check_integrity`); typy `ENUM` i `DOMAIN` muszą istnieć.

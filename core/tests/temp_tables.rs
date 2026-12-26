@@ -146,7 +146,7 @@ fn other_sessions_and_missing_sessions() {
     }
     let (mut a, mut b) = (db.session(), db.session());
     a.run("CREATE TEMP TABLE t (id INT)");
-    let schema = a.one("SELECT table_schema FROM information_schema.tables");
+    let schema = a.one("SELECT table_schema FROM information_schema.tables WHERE table_name = 't'");
     assert!(schema.starts_with("pg_temp_"));
     assert_eq!(a.one(&format!("SELECT count(*) FROM {schema}.t")), "0");
     let read = "cannot access temporary tables of other sessions";
@@ -158,7 +158,7 @@ fn other_sessions_and_missing_sessions() {
     b.fails("SELECT * FROM pg_temp.t", "42P01", "relation \"pg_temp.t\" does not exist");
     b.run(&format!("SET search_path = {schema}, public"));
     b.fails("SELECT * FROM t", "42P01", "relation \"t\" does not exist");
-    for sql in ["SELECT count(*) FROM information_schema.tables", "SELECT count(*) FROM information_schema.columns", "SELECT count(*) FROM information_schema.schemata WHERE schema_name LIKE 'pg_temp%'"] {
+    for sql in ["SELECT count(*) FROM information_schema.tables WHERE table_name = 't'", "SELECT count(*) FROM information_schema.columns WHERE table_name = 't'", "SELECT count(*) FROM information_schema.schemata WHERE schema_name LIKE 'pg_temp%'"] {
         assert_eq!((a.one(sql), b.one(sql)), ("1".into(), "0".into()), "{sql}");
     }
     a.run("ALTER TABLE t ADD PRIMARY KEY (id)");

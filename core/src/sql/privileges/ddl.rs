@@ -372,6 +372,12 @@ impl Rules<'_, '_> {
             | Statement::Unlisten(_)
             | Statement::Notify { .. }
             | Statement::Savepoint(_)
+            | Statement::Prepare(_)
+            | Statement::Execute(_)
+            | Statement::Deallocate(_)
+            | Statement::Discard(_)
+            | Statement::LockTable(_)
+            | Statement::Analyze(_)
             | Statement::SetConstraints { .. } => Ok(()),
             // własne reguły mają `roles::change` i `privileges::change`
             Statement::CreateRole { .. }

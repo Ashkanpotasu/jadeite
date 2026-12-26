@@ -732,6 +732,11 @@ impl SessionHandle {
         result
     }
 
+    /// `RESET ALL`.
+    pub(crate) fn reset_all(&self) {
+        self.state().session.reset_all();
+    }
+
     /// Zwykły `SET` z funkcji `set_config`.
     fn set(&self, stmt: &Statement, sync: SyncMode) -> Result<()> {
         let mut st = self.state();
@@ -787,9 +792,15 @@ fn calling_session(func: &str) -> Result<(SessionHandle, SyncMode)> {
 
 /// Znane parametry według nazw: wartość i czy wolno ją zmienić (`pg_settings`). Poza sesją tylko stałe.
 pub(crate) fn listed() -> Result<Vec<(String, String, bool)>> {
+    match calling_session("pg_settings") {
+        Ok((handle, sync)) => all(Some((&handle.current(), sync))),
+        Err(_) => all(None),
+    }
+}
+
+fn all(session: Option<(&Settings, SyncMode)>) -> Result<Vec<(String, String, bool)>> {
     let mut out: Vec<_> = FIXED.iter().map(|f| (f.0.to_string(), f.1.to_string(), f.2 == Other::Ignore)).collect();
-    if let Ok((handle, sync)) = calling_session("pg_settings") {
-        let now = handle.current();
+    if let Some((now, sync)) = session {
         for name in NAMES {
             out.push((name.to_string(), now.show(name, sync)?, true));
         }
@@ -925,6 +936,12 @@ pub(crate) fn command(
                 session.act_as(new);
             }
             Ok(None)
+        }
+        Statement::Show { name } if name.text == "all" => {
+            let current = local.and_then(|l| l.clone()).unwrap_or(base);
+            let columns = ["name", "setting", "description"].map(|n| ColumnInfo { name: n.into(), data_type: DataType::Text });
+            let rows = all(Some((&current, sync)))?.into_iter().map(|(name, value, _)| vec![Value::Text(name), Value::Text(value), Value::Text(String::new())]);
+            Ok(Some(Rows::ready(columns.into(), rows.collect())))
         }
         Statement::Show { name } => {
             let current = local.and_then(|l| l.clone()).unwrap_or(base);

@@ -323,7 +323,7 @@ fn drop_collation_cascades_across_tables() {
         "DROP COLLATION ci CASCADE",
     ]);
     t.reopen();
-    assert_eq!(t.show("SELECT table_name, column_name FROM information_schema.columns ORDER BY table_name, ordinal_position"),
+    assert_eq!(t.show("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' ORDER BY table_name, ordinal_position"),
         "a|n b|id b|d z|id z|s");
     t.run("INSERT INTO b VALUES (2, 'bad')");
     t.run("INSERT INTO b (id) VALUES (3)");

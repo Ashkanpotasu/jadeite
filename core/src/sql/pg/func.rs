@@ -2,8 +2,11 @@
 //! z chwili wiązania, bo przy liczeniu wiersza źródło stron może być zajęte.
 
 use super::super::array::Array;
-use super::super::expr::{Bound, Lookup, Subqueries, Ty, Typed, coerce, eval, typed};
+use super::super::ast::BinOp;
+use super::super::collation::{Collation, Derivation};
+use super::super::expr::{Bound, Case, Lookup, Subqueries, Ty, Typed, coerce, eval, typed};
 use super::super::numeric::Numeric;
+use super::super::record;
 use super::super::routine;
 use super::super::types::{DataType, cast};
 use super::super::xmlmap::{self, Map, What};
@@ -67,10 +70,24 @@ pub enum F {
     /// Nazwa kolumny o numerze z drugiego argumentu.
     ColumnOf,
     DatabaseName,
+    /// `information_schema._pg_*`: co znaczy parametr typu (`atttypmod`).
+    Typmod(Typmod),
+    InputValid,
     /// `table_to_xml` i podobne.
     Xml(Map),
     /// Kolumna funkcji zwracającej wiersze jako tablica ([`set`]).
     Column(Set, usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Typmod {
+    CharLength,
+    OctetLength,
+    Precision,
+    Radix,
+    Scale,
+    DateTime,
+    Interval,
 }
 
 /// Funkcje katalogu, które zwracają wiersze.
@@ -83,6 +100,10 @@ pub enum Set {
     Keywords,
     PartitionTree,
     PartitionAncestors,
+    // dalej funkcje z zawsze jednym wierszem
+    InputError,
+    Identify,
+    SequenceParameters,
 }
 
 const OID: DataType = DataType::Oid;
@@ -155,6 +176,7 @@ const TABLE: &[Row] = &[
     ("inet_client_addr", &[], NET, F::Nothing), ("inet_client_port", &[], I4, F::Nothing),
     ("inet_server_addr", &[], NET, F::Nothing), ("inet_server_port", &[], I4, F::Nothing),
     ("pg_my_temp_schema", &[], OID, F::TempSchema), ("pg_is_other_temp_schema", &[OID], BOO, F::No),
+    ("pg_input_is_valid", &[TXT, TXT], BOO, F::InputValid),
     ("pg_describe_object", &[OID, OID, I4], TXT, F::Describe),
     ("pg_sequence_last_value", &[REL], I8, F::LastValue),
     ("pg_relation_is_updatable", &[REL, BOO], I4, F::Updatable),
@@ -173,8 +195,37 @@ const TABLE: &[Row] = &[
     ("database_to_xml_and_xmlschema", &[BOO, BOO, TXT], DataType::Xml, F::Xml(Map { what: What::Database, data: true, schema: true })),
 ];
 
+/// Funkcje pomocnicze ze schematu `information_schema`, o które pytają narzędzia (np. generator jOOQ).
+#[rustfmt::skip]
+const STANDARD: &[Row] = &[
+    ("_pg_char_max_length", &[OID, I4], I4, F::Typmod(Typmod::CharLength)), ("_pg_char_octet_length", &[OID, I4], I4, F::Typmod(Typmod::OctetLength)),
+    ("_pg_numeric_precision", &[OID, I4], I4, F::Typmod(Typmod::Precision)), ("_pg_numeric_precision_radix", &[OID, I4], I4, F::Typmod(Typmod::Radix)),
+    ("_pg_numeric_scale", &[OID, I4], I4, F::Typmod(Typmod::Scale)), ("_pg_datetime_precision", &[OID, I4], I4, F::Typmod(Typmod::DateTime)),
+    ("_pg_interval_type", &[OID, I4], TXT, F::Typmod(Typmod::Interval)),
+];
+
+/// `_pg_truetypid(a, t)` i `_pg_truetypmod(a, t)`: typ kolumny (wiersz `pg_attribute`), a przy domenie typ pod nią (wiersz `pg_type`).
+const TRUE_TYPE: [(&str, &str, &str); 2] = [("_pg_truetypid", "typbasetype", "atttypid"), ("_pg_truetypmod", "typtypmod", "atttypmod")];
+
+pub fn in_information_schema(name: &str) -> bool {
+    name == "_pg_expandarray" || STANDARD.iter().any(|r| r.0 == name) || TRUE_TYPE.iter().any(|r| r.0 == name)
+}
+
+fn true_type(name: &str, args: &[Typed]) -> Result<Option<Typed>> {
+    let Some(&(_, base, own)) = TRUE_TYPE.iter().find(|r| r.0 == name) else { return Ok(None) };
+    let [(column, _, Derivation::Fields(a)), (ty, _, Derivation::Fields(t))] = args else { return Ok(None) };
+    let field = |e: &Bound, shape: &record::Shape, name: &str| shape.fields.iter().position(|f| f.name == name).map(|i| record::field_at(e.clone(), shape, i));
+    let (Some(own), Some(kind), Some(base)) = (field(column, a, own), field(ty, t, "typtype"), field(ty, t, base)) else { return Ok(None) };
+    if own.1 != base.1 {
+        return Ok(None);
+    }
+    let result = own.1;
+    let domain = Bound::Compare(BinOp::Eq, Collation::default(), Box::new(kind.0), Box::new(Bound::Const(Value::Text("d".into()))));
+    Ok(Some(typed(Bound::Case(Box::new(Case::choice(domain, base.0, own.0))), result)))
+}
+
 fn variants(name: &str) -> impl Iterator<Item = &'static Row> {
-    TABLE.iter().filter(move |r| r.0 == name)
+    TABLE.iter().chain(STANDARD).filter(move |r| r.0 == name)
 }
 
 fn set_named(name: &str) -> Option<Set> {
@@ -185,6 +236,9 @@ fn set_named(name: &str) -> Option<Set> {
         "pg_get_keywords" => Set::Keywords,
         "pg_partition_tree" => Set::PartitionTree,
         "pg_partition_ancestors" => Set::PartitionAncestors,
+        "pg_input_error_info" => Set::InputError,
+        "pg_identify_object" => Set::Identify,
+        "pg_sequence_parameters" => Set::SequenceParameters,
         _ => return None,
     })
 }
@@ -203,20 +257,25 @@ pub fn set(session: &dyn Lookup, name: &str, args: Vec<Typed>) -> Result<(Vec<Bo
         let types: Vec<_> = args.iter().map(|a| a.1.name()).collect();
         no_match(format!("function {name}({}) does not exist", types.join(", ")))
     };
-    let (wanted, columns): (Option<DataType>, Vec<SetColumn>) = match set {
+    let (wanted, columns): (Vec<DataType>, Vec<SetColumn>) = match set {
         Set::ExpandArray(_) => {
             let [(_, Ty::Is(t), _)] = &args[..] else { return Err(missing()) };
             let elem = t.element().ok_or_else(missing)?;
             set = Set::ExpandArray(elem);
-            (Some(*t), vec![("x", elem), ("n", I4)])
+            (vec![*t], vec![("x", elem), ("n", I4)])
         }
-        Set::AclExplode => (Some(TXT.array_of()), vec![("grantor", OID), ("grantee", OID), ("privilege_type", TXT), ("is_grantable", BOO)]),
-        Set::OptionsToTable => (Some(TXT.array_of()), vec![("option_name", TXT), ("option_value", TXT)]),
-        Set::Keywords => (None, vec![("word", TXT), ("catcode", TXT), ("barelabel", BOO), ("catdesc", TXT), ("baredesc", TXT)]),
-        Set::PartitionTree => (Some(REL), vec![("relid", REL), ("parentrelid", REL), ("isleaf", BOO), ("level", I4)]),
-        Set::PartitionAncestors => (Some(REL), vec![("relid", REL)]),
+        Set::AclExplode => (vec![TXT.array_of()], vec![("grantor", OID), ("grantee", OID), ("privilege_type", TXT), ("is_grantable", BOO)]),
+        Set::OptionsToTable => (vec![TXT.array_of()], vec![("option_name", TXT), ("option_value", TXT)]),
+        Set::Keywords => (vec![], vec![("word", TXT), ("catcode", TXT), ("barelabel", BOO), ("catdesc", TXT), ("baredesc", TXT)]),
+        Set::PartitionTree => (vec![REL], vec![("relid", REL), ("parentrelid", REL), ("isleaf", BOO), ("level", I4)]),
+        Set::PartitionAncestors => (vec![REL], vec![("relid", REL)]),
+        Set::InputError => (vec![TXT, TXT], vec![("message", TXT), ("detail", TXT), ("hint", TXT), ("sql_error_code", TXT)]),
+        Set::Identify => (vec![OID, OID, I4], vec![("type", TXT), ("schema", TXT), ("name", TXT), ("identity", TXT)]),
+        Set::SequenceParameters => (
+            vec![OID],
+            vec![("start_value", I8), ("minimum_value", I8), ("maximum_value", I8), ("increment", I8), ("cycle_option", BOO), ("cache_size", I8), ("data_type", OID)],
+        ),
     };
-    let wanted: Vec<_> = wanted.into_iter().collect();
     if args.len() != wanted.len() || !routine::fits(&wanted, &args) {
         return Err(missing());
     }
@@ -271,6 +330,9 @@ fn call(f: F, args: Vec<Bound>, dump: &Arc<Dump>, ty: DataType) -> Typed {
 }
 
 pub fn bind(session: &dyn Lookup, name: &str, args: Vec<Typed>) -> Result<Typed> {
+    if let Some(found) = true_type(name, &args)? {
+        return Ok(found);
+    }
     let dump = session.dump()?;
     let mut left: Vec<&Row> = variants(name).filter(|r| r.1.len() == args.len() && routine::fits(r.1, &args)).collect();
     routine::narrow(&mut left, |r| r.1, &args);
@@ -439,6 +501,108 @@ impl Dump {
             * crate::page::PAGE_SIZE as i64)
     }
 
+    /// `pg_input_is_valid`: błąd, który dałoby wczytanie tekstu jako wartości typu; `Err` = nie ma takiego typu.
+    fn input_error(&self, text: &str, type_name: &str, cx: Subqueries) -> Result<Option<Box<crate::error::SqlError>>> {
+        self.parse_type(type_name)?;
+        let cx = cx.ok_or_else(|| sql_err("0A000", "cannot check a value here"))?;
+        let ty = cx.query(&format!("SELECT CAST(NULL AS {type_name})"), false)?.0.first().map_or(TXT, |c| c.1);
+        let reg = matches!(ty.element().unwrap_or(ty), DataType::Reg(_));
+        let read = match reg {
+            true => self.convert(&Value::Text(text.into()), ty).map(drop),
+            // sam tekst sprawdza długość (`varchar(3)`), a rzutowanie warunki domeny
+            false => super::super::types::parse_text(text, ty).map(drop).and_then(|()| match ty.has_domain() {
+                true => cx.query(&format!("SELECT CAST({} AS {type_name})", super::super::format::quote_literal(text)), true).map(drop),
+                false => Ok(()),
+            }),
+        };
+        match read {
+            Ok(()) => Ok(None),
+            Err(crate::error::Error::Sql(e)) if reg || matches!(e.code.get(..2), Some("22" | "23")) => Ok(Some(e)),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn sequence_parameters(&self, oid: u32) -> Result<Vec<Value>> {
+        let Some(r) = self.relation(oid) else { return Err(sql_err("42P01", format!("relation with OID {oid} does not exist"))) };
+        let Rel::Sequence(i) = r.is else { return Err(sql_err("42809", format!("\"{}\" is not a sequence", r.name))) };
+        let q = &self.sequences[i];
+        let o = &q.options;
+        Ok(vec![Value::BigInt(o.start), Value::BigInt(o.min), Value::BigInt(o.max), Value::BigInt(o.increment), Value::Boolean(o.cycle), Value::BigInt(1), Value::Oid(rows::sequence_type(q))])
+    }
+
+    /// Rodzaj, schemat, nazwa (gdy sama wskazuje obiekt) i pełny zapis obiektu.
+    fn identify(&self, class: u32, oid: u32, column: i32) -> Option<(&'static str, Option<String>, Option<String>, String)> {
+        let class = &self.relation(class)?.name;
+        let whole = |schema: &str, name: &str| format!("{}.{}", quote_ident(schema), quote_ident(name));
+        let on_table = |ty, name: &str, schema: &str, table: &str| (ty, None, None, format!("{} on {}", quote_ident(name), whole(schema, table)));
+        Some(match class.as_str() {
+            "pg_class" => {
+                let r = self.relation(oid)?;
+                let ty = match r.is {
+                    Rel::Table(t) if self.tables[t].materialized.is_some() => ["materialized view", "materialized view column"],
+                    Rel::Table(_) | Rel::System(_) => ["table", "table column"],
+                    Rel::Key(_) | Rel::Index(..) => ["index", "index column"],
+                    Rel::View(_) | Rel::Information(_) => ["view", "view column"],
+                    Rel::Sequence(_) => ["sequence", "sequence column"],
+                    Rel::Composite(_) => ["composite type", "composite type column"],
+                };
+                let name = whole(&r.schema, &r.name);
+                match column {
+                    0 => (ty[0], Some(quote_ident(&r.schema)), Some(quote_ident(&r.name)), name),
+                    n => (ty[1], Some(quote_ident(&r.schema)), Some(quote_ident(&r.name)), format!("{name}.{}", quote_ident(&rows::column_name(self, r.is, n)?))),
+                }
+            }
+            "pg_type" => {
+                let t = self.type_row(oid)?;
+                let shown = if t.schema == PG_CATALOG { self.format_type(oid, None) } else { whole(&t.schema, &t.name) };
+                ("type", Some(quote_ident(&t.schema)), Some(quote_ident(&t.name)), shown)
+            }
+            "pg_proc" => {
+                let p = self.proc(oid)?;
+                let args: Vec<_> = p.args.iter().map(|t| self.format_type(*t, None)).collect();
+                let ty = match p.kind {
+                    'p' => "procedure",
+                    'a' => "aggregate",
+                    _ => "function",
+                };
+                (ty, Some(quote_ident(&p.schema)), None, format!("{}({})", whole(&p.schema, &p.name), args.join(",")))
+            }
+            "pg_namespace" => {
+                let name = quote_ident(&self.schemas.iter().find(|s| s.0 == oid)?.1);
+                ("schema", None, Some(name.clone()), name)
+            }
+            "pg_authid" => {
+                let name = quote_ident(&self.roles.list.iter().find(|r| self.role_oid(r.id) == oid)?.name);
+                ("role", None, Some(name.clone()), name)
+            }
+            "pg_constraint" => {
+                let c = self.constraints.iter().find(|c| c.oid == oid)?;
+                let (ty, schema, owner) = match c.is {
+                    Rule::Domain(i, _) | Rule::DomainNotNull(i) => ("domain constraint", &self.types.domains[i].schema, &self.types.domains[i].name),
+                    Rule::Key(i) | Rule::Index(i, _) | Rule::Foreign(i, _) | Rule::Check(i, _) | Rule::NotNull(i, _) => ("table constraint", &self.tables[i].schema, &self.tables[i].name),
+                    Rule::Trigger(i) => {
+                        let t = &self.tables[self.triggers[i].owner];
+                        ("table constraint", &t.schema, &t.name)
+                    }
+                };
+                let (ty, _, name, identity) = on_table(ty, &c.name, schema, owner);
+                (ty, Some(quote_ident(schema)), name, identity)
+            }
+            "pg_trigger" => {
+                let t = self.triggers.iter().find(|t| t.oid == oid)?;
+                let (schema, name, trigger) = if t.view {
+                    let v = &self.views[t.owner];
+                    (&v.schema, &v.name, &v.triggers[t.at].name)
+                } else {
+                    let v = &self.tables[t.owner];
+                    (&v.schema, &v.name, &v.triggers[t.at].name)
+                };
+                on_table("trigger", trigger, schema, name)
+            }
+            _ => return None,
+        })
+    }
+
     fn describe(&self, class: u32, oid: u32, column: i32) -> Option<String> {
         let class = &self.relation(class)?.name;
         Some(match class.as_str() {
@@ -466,11 +630,56 @@ impl Dump {
     }
 }
 
+/// `interval day to second(3)` → `DAY TO SECOND(3)`, a `interval(3)` → nic.
+fn interval_fields(shown: &str) -> Option<String> {
+    let rest = shown.strip_prefix("interval")?.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '(' | ')')).trim();
+    (!rest.is_empty()).then(|| rest.to_uppercase())
+}
+
+/// Granice i skala zapisane w `atttypmod`, według numeru typu.
+fn typmod(what: Typmod, ty: u32, m: i32) -> Value {
+    let chars = matches!(ty, 1042 | 1043);
+    let n = match what {
+        Typmod::CharLength if m == -1 => None,
+        Typmod::CharLength if chars => Some(m - 4),
+        Typmod::CharLength => matches!(ty, 1560 | 1562).then_some(m),
+        Typmod::OctetLength if ty == 25 || chars => Some(if m == -1 { 1 << 30 } else { (m - 4).saturating_mul(4) }),
+        Typmod::OctetLength => None,
+        Typmod::Precision => match ty {
+            21 => Some(16),
+            23 => Some(32),
+            20 => Some(64),
+            1700 if m != -1 => Some(((m - 4) >> 16) & 0xFFFF),
+            700 => Some(24),
+            701 => Some(53),
+            _ => None,
+        },
+        Typmod::Radix => match ty {
+            20 | 21 | 23 | 700 | 701 => Some(2),
+            1700 => Some(10),
+            _ => None,
+        },
+        Typmod::Scale => match ty {
+            20 | 21 | 23 => Some(0),
+            1700 if m != -1 => Some((m - 4) & 0x7FF),
+            _ => None,
+        },
+        Typmod::DateTime => match ty {
+            1082 => Some(0),
+            1083 | 1114 | 1184 | 1266 => Some(if m < 0 { 6 } else { m }),
+            1186 => Some(if m < 0 || m & 0xFFFF == 0xFFFF { 6 } else { m & 0xFFFF }),
+            _ => None,
+        },
+        Typmod::Interval => None,
+    };
+    n.map_or(Value::Null, Value::Integer)
+}
+
 impl PgCall {
     /// Czy liczenie czyta strony bazy?
     pub fn reads_pages(&self) -> bool {
         match self.f {
-            F::Size | F::TableSize | F::IndexesSize | F::TotalSize | F::DatabaseSize | F::Xml(_) => true,
+            F::Size | F::TableSize | F::IndexesSize | F::TotalSize | F::DatabaseSize | F::Xml(_) | F::InputValid | F::Column(Set::InputError, _) => true,
             // klucz podziału może wołać funkcje użytkownika
             F::Partition(_) => self.dump.tables.iter().any(|t| t.scheme.as_ref().is_some_and(|s| s.calls)),
             _ => false,
@@ -485,7 +694,7 @@ impl PgCall {
         }
         match self.f {
             F::Partition(at) => return self.partition(at, &v, cx),
-            F::Column(set, n) => return self.column(set, n, &v),
+            F::Column(set, n) => return self.column(set, n, &v, cx),
             F::FormatType => {
                 let Some(oid) = v[0].as_i64() else { return Ok(Value::Null) };
                 return Ok(Value::Text(d.format_type(oid as u32, v[1].as_i64().map(|m| m as i32))));
@@ -511,6 +720,9 @@ impl PgCall {
         };
         match self.f {
             F::Xml(map) => xmlmap::eval(d, map, &v, cx),
+            F::InputValid => Ok(Value::Boolean(d.input_error(s(0), s(1), cx)?.is_none())),
+            F::Typmod(Typmod::Interval) if oid == 1186 => text(interval_fields(&d.format_type(oid, Some(int(1) as i32)))),
+            F::Typmod(what) => Ok(typmod(what, oid, int(1) as i32)),
             F::Cast(to) => d.convert(&v[0], to),
             F::To(kind) => match d.parse(kind, s(0)) {
                 Ok(0) if s(0).trim() == "-" => Ok(d.reg(kind, 0)),
@@ -671,7 +883,7 @@ impl PgCall {
     }
 
     /// Kolumna `n` funkcji zwracającej wiersze.
-    fn column(&self, set: Set, n: usize, v: &[Value]) -> Result<Value> {
+    fn column(&self, set: Set, n: usize, v: &[Value], cx: Subqueries) -> Result<Value> {
         let d = &*self.dump;
         let mut rows: Vec<Vec<Value>> = Vec::new();
         let text = |s: &str| Value::Text(s.into());
@@ -703,6 +915,29 @@ impl PgCall {
                     rows.push(vec![text(word), Value::Text(code.into()), Value::Boolean(bare), text(kind), text(label)]);
                 }
             }
+            Set::InputError => {
+                let missing = v.iter().any(Value::is_null);
+                let e = if missing { None } else { d.input_error(v[0].as_str().unwrap_or_default(), v[1].as_str().unwrap_or_default(), cx)? };
+                rows.push(match e {
+                    Some(e) => {
+                        let some = |s: &Option<String>| s.as_deref().map_or(Value::Null, text);
+                        vec![text(&e.message), some(&e.detail), some(&e.hint), text(e.code)]
+                    }
+                    None => vec![Value::Null; 4],
+                });
+            }
+            Set::Identify => {
+                let part = |i: usize| v[i].as_i64().map(|n| n as u32);
+                let found = part(0).zip(part(1)).zip(v[2].as_i64()).and_then(|((class, oid), column)| d.identify(class, oid, column as i32));
+                rows.push(found.map_or_else(|| vec![Value::Null; 4], |(ty, schema, name, identity)| {
+                    let some = |s: Option<String>| s.map_or(Value::Null, Value::Text);
+                    vec![text(ty), some(schema), some(name), Value::Text(identity)]
+                }));
+            }
+            Set::SequenceParameters => rows.push(match v[0].as_i64() {
+                Some(n) => d.sequence_parameters(n as u32)?,
+                None => vec![Value::Null; 7],
+            }),
             Set::PartitionTree | Set::PartitionAncestors => {
                 let Some(start) = v.first().and_then(Value::as_i64).and_then(|n| d.relation(n as u32)) else { return Ok(empty(self.element(set, n))) };
                 let reg = |oid: u32| if oid == 0 { Value::Null } else { d.reg(RegKind::Class, oid) };
@@ -735,6 +970,9 @@ impl PgCall {
             (Set::AclExplode, 0 | 1) => OID,
             (Set::AclExplode, 3) | (Set::Keywords | Set::PartitionTree, 2) => BOO,
             (Set::PartitionTree | Set::PartitionAncestors, _) => REL,
+            (Set::SequenceParameters, 4) => BOO,
+            (Set::SequenceParameters, 6) => OID,
+            (Set::SequenceParameters, _) => I8,
             _ => TXT,
         }
     }

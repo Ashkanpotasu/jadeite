@@ -752,6 +752,11 @@ fn random_change(rng: &mut Rng) -> (String, Vec<Value>) {
         1 => return ("UPDATE t SET b = b + 1 WHERE a = $1".into(), vec![int(n)]),
         2 => return ("DELETE FROM t WHERE id = $1".into(), vec![int(id)]),
         3 => return ("DELETE FROM t WHERE a = $1 AND id > $2".into(), vec![int(n), int(id)]),
+        4 if rng.below(2) == 0 => format!(
+            "INSERT INTO t AS o SELECT id, k, a, b FROM {source} x ON CONFLICT (id) DO SELECT{} WHERE {} RETURNING old.*, new.id, o.k",
+            rng.pick(&["", " FOR UPDATE", " FOR KEY SHARE"]),
+            change_filter(rng, "o.")
+        ),
         4 => format!("INSERT INTO t SELECT id, k, a, b, 's' || a % 10, repeat('p', a * 5), ARRAY[a % 8, b::int % 8] FROM {source} x ON CONFLICT DO NOTHING{returning}"),
         5 => format!(
             "INSERT INTO t AS o SELECT id, k, a, b, 's1', repeat('q', a * 4), '{{1}}' FROM {source} x ON CONFLICT (id) DO UPDATE SET a = {}, b = EXCLUDED.b, pad = EXCLUDED.pad WHERE {}{returning}",

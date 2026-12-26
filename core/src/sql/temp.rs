@@ -91,6 +91,8 @@ pub(crate) struct Temp {
     pub(crate) notifier: crate::notify::Notifier,
     /// Własne parametry aplikacji (`app.user`), które sesja kiedyś ustawiła.
     pub(crate) parameters: Mutex<std::collections::BTreeSet<String>>,
+    /// Instrukcje z `PREPARE`.
+    pub(crate) prepared: super::prepared::Statements,
     /// Ustawienia tej sesji (dla `set_config`).
     pub(crate) control: OnceLock<super::settings::Control>,
 }
@@ -108,6 +110,7 @@ impl Temp {
             advisory: Default::default(),
             notifier: Default::default(),
             parameters: Mutex::default(),
+            prepared: Mutex::default(),
             control: OnceLock::new(),
         }
     }

@@ -3776,7 +3776,7 @@ fn expr_uses_collation(e: &Expr, schema: &str, name: &str) -> bool {
 
 fn from_uses_collation(f: &From, schema: &str, name: &str) -> bool {
     match f {
-        From::Table(_) => false,
+        From::Table(t) => t.sample.as_ref().is_some_and(|s| s.args.iter().chain(&s.seed).any(|e| expr_uses_collation(e, schema, name))),
         From::Select { select, .. } => select_uses_collation(select, schema, name),
         From::Join { left, right, on, .. } => {
             from_uses_collation(left, schema, name)
@@ -4615,7 +4615,7 @@ fn expr_uses_type(e: &Expr, schema: &str, name: &str) -> bool {
 
 fn from_uses_type(f: &From, schema: &str, name: &str) -> bool {
     match f {
-        From::Table(_) => false,
+        From::Table(t) => t.sample.as_ref().is_some_and(|s| s.args.iter().chain(&s.seed).any(|e| expr_uses_type(e, schema, name))),
         From::Select { select, .. } => select_uses_type(select, schema, name),
         From::Join { left, right, on, .. } => {
             from_uses_type(left, schema, name)

@@ -331,7 +331,7 @@ impl Locks {
     /// Przed czekaniem na pisarza: zakleszczenie, gdy pisarz czeka (pośrednio) na `owner`.
     pub(crate) fn enter_writer_wait(&self, owner: u64) -> Result<()> {
         let mut st = self.state();
-        let writer = self.writer.load(Ordering::Acquire);
+        let writer = AtomicU64::load(&self.writer, Ordering::Acquire);
         if writer != 0 && writer != owner && st.reaches(writer, owner, writer) {
             return Err(deadlock());
         }
@@ -486,14 +486,14 @@ pub(crate) fn take_whole() -> bool {
     FLAGS.with(|f| f.whole.replace(false))
 }
 
-/// Instrukcja `FOR UPDATE`, której wierszy nie da się zablokować pojedynczo. Bez zapisywania blokad nic się nie dzieje.
+/// Instrukcja, która musi mieć bazę dla siebie: `FOR UPDATE`, którego wierszy nie da się zablokować pojedynczo, albo `LOCK TABLE`. Bez zapisywania blokad nic się nie dzieje.
 pub(crate) fn whole() -> Result<()> {
     let register = CTX.with_borrow(|c| c.as_ref().is_some_and(|c| c.keep != Keep::Nothing));
     if !register {
         return Ok(());
     }
     FLAGS.with(|f| f.whole.set(true));
-    Err(sql_err("XX000", "this FOR UPDATE needs the whole database"))
+    Err(sql_err("XX000", "this lock needs the whole database"))
 }
 
 /// Wiersz zwracany przez `FOR UPDATE`: `true` = wolno go zwrócić, `false` = pominąć (`SKIP LOCKED`).
@@ -584,6 +584,11 @@ pub(crate) fn row_id(table_id: u32, next: u64) -> u64 {
         *free = id.saturating_add(1);
         id
     })
+}
+
+/// Czy ktoś inny ma zajęte wiersze tej tabeli (`LOCK TABLE ... NOWAIT`)?
+pub(crate) fn is_held(table_id: u32) -> bool {
+    CTX.with_borrow(|c| c.as_ref().is_some_and(|c| c.locks.state().rows.iter().any(|((t, ..), l)| *t == table_id && l.iter().any(|(o, _)| *o != c.owner))))
 }
 
 /// Zmiana całej tabeli (TRUNCATE, ALTER, DROP): czeka, aż nikt inny nie ma w niej blokad.

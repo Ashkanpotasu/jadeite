@@ -61,10 +61,11 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
     /** Funkcje, procedury i agregaty jako gotowe do {@code DROP FUNCTION}/{@code PROCEDURE}/{@code AGGREGATE} nazwy z typami argumentów. */
     private List<String[]> routines() throws SQLException {
         List<String[]> out = new ArrayList<>();
-        for (var row : jdbcTemplate.queryForList("SELECT routine_type AS kind, routine_name AS name, specific_name AS signature"
-                + " FROM information_schema.routines WHERE routine_schema = ?", name)) {
-            String sig = database.quote(name, row.get("name")) + row.get("signature").substring(row.get("name").length());
-            String kind = row.get("kind") == null ? "AGGREGATE" : row.get("kind"); // jak w PostgreSQL: agregat jest na liście bez rodzaju
+        for (var row : jdbcTemplate.queryForList("SELECT CASE prokind WHEN 'p' THEN 'PROCEDURE' WHEN 'a' THEN 'AGGREGATE' ELSE 'FUNCTION' END AS kind, proname AS name,"
+                + " array_to_string(ARRAY(SELECT format_type(t, NULL) FROM unnest(proargtypes) t), ', ') AS args"
+                + " FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE nspname = ?", name)) {
+            String sig = database.quote(name, row.get("name")) + "(" + row.get("args") + ")";
+            String kind = row.get("kind");
             out.add(new String[]{kind, "AGGREGATE".equals(kind) && sig.endsWith("()") ? sig.substring(0, sig.length() - 1) + "*)" : sig});
         }
         return out;

@@ -16,6 +16,7 @@ use super::exec::ColumnInfo;
 use super::expand::{self, Expansion};
 use super::explain;
 use super::expr::{self, AggKind, Aggregate, Binder, Bound, Lookup, Merged, ScopeTable, TableRow, Typed, coerce, common_type, comparable};
+use super::sample::Sample;
 use super::sets::{Cte, Ctes, Recursive, SetPlan, derived_with, set_query, with_query};
 use super::srf::{self, FuncScan};
 use super::types::{DataType, Value, parse_text};
@@ -640,7 +641,11 @@ impl<'a> Context<'a> {
                         object = Some(Object::table(&table));
                         shown = privileges::readable(self.session, || Object::table(&table), shown, true)?;
                     }
-                    (table.schema.clone(), table.name.clone(), shown, NodeKind::Table(table))
+                    let read = match &t.sample {
+                        None => table.clone(),
+                        Some(s) => Arc::new(Table { sample: Some(Sample::bind(&self.plain(), s)?), ..(*table).clone() }),
+                    };
+                    (table.schema.clone(), table.name.clone(), shown, NodeKind::Table(read))
                 }
                 Err(Error::Sql(e)) if e.code == "42P01" => match self.session.view(&t.name)? {
                     Some(v) => {
@@ -660,6 +665,9 @@ impl<'a> Context<'a> {
             }
             (t.alias.is_none().then_some(rel_schema), table, kind)
         };
+        if t.sample.is_some() && !matches!(kind, NodeKind::Table(_)) {
+            return Err(sql_err_at("0A000", "TABLESAMPLE clause can only be applied to tables and materialized views", t.name.pos()));
+        }
         Ok(Leaf { schema, visible, table, kind, pos: t.name.pos(), row: TableRow::Rows, object, policy: hidden })
     }
 

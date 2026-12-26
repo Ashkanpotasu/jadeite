@@ -420,6 +420,16 @@ impl Conn {
         if self.failed && !matches!(info.savepoint, Some(SavepointCommand::RollbackTo(_))) {
             return Err(aborted());
         }
+        if info.executes {
+            let (text, values) = if let Some(w) = &mut self.writer {
+                w.with_dependent_mut(|_, tx| tx.as_mut().ok_or(Error::TransactionAborted)?.expand(sql, params))?
+            } else if let Some(r) = &self.reader {
+                r.with_dependent(|_, r| r.expand(sql, params))?
+            } else {
+                self.db.attach(&self.session).read().expand(sql, params)?
+            };
+            return self.run(&text, &values);
+        }
         if let Some(command) = &info.savepoint {
             if self.autocommit {
                 let what = match command {
@@ -634,7 +644,7 @@ impl Conn {
     fn begin(&mut self, lock: Option<RowLock>) -> Result<(), Error> {
         let writer = if lock.is_some_and(|l| l.nowait) {
             Writer::try_new(self.db_arc(), |db| db.attach(&self.session).try_begin().map(Some)).map_err(|e| match e {
-                Error::Busy => sql_error("55P03", "could not obtain lock on row: another transaction is writing"),
+                Error::Busy => sql_error("55P03", lock.map_or("", |l| l.unavailable())),
                 e => e,
             })?
         } else if lock.is_none() && self.isolation == Isolation::ReadCommitted {

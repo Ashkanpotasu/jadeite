@@ -49,7 +49,7 @@ use crate::rowlock::{self, Mode};
 pub(crate) use copy::{copy_piece, copy_to, open_script};
 pub use describe::{Description, Open, Settled};
 pub(super) use spots::{Change, Spots};
-pub(super) use describe::{describe, expected_type, infer, preferred_moment, unset};
+pub(super) use describe::{describe, describing, expected_type, infer, preferred_moment, unset};
 
 // ---------------------------------------------------------------- wynik zapytania
 
@@ -366,7 +366,7 @@ impl<'a> Env<'a> {
     }
 
     /// Wiązanie wyrażeń zmiany danych (bez kolumn tabeli).
-    fn binder<'b>(&'b self, session: &'b (dyn Lookup + 'b)) -> Binder<'b> {
+    pub(super) fn binder<'b>(&'b self, session: &'b (dyn Lookup + 'b)) -> Binder<'b> {
         Binder { ctes: self.ctes, vars: self.vars, ..Binder::plain(self.params, self.now, Some(session)) }
     }
 
@@ -377,6 +377,28 @@ impl<'a> Env<'a> {
             Relation::Table(found) if t.only && found.is_partitioned() => Relation::Table(Arc::new(found.alone())),
             r => r,
         })
+    }
+
+    /// Tabela albo widok dla `LOCK TABLE` i `ANALYZE`; `stored` = także widok zmaterializowany.
+    pub(super) fn lockable(&self, w: &mut WriteView, name: &ObjectName, stored: bool) -> Result<Relation> {
+        let refused = |what: &str| {
+            let e = sql_err_at("42809", format!("cannot lock relation \"{}\"", name.name.text), name.pos());
+            Err(e.with_detail(format!("This operation is not supported for {what}.")))
+        };
+        if let Some(t) = self.shared.objects.resolve_table(w, self.private, self.search_path(), name)? {
+            return match t.materialized {
+                Some(_) if !stored => refused("materialized views"),
+                _ => Ok(Relation::Table(t)),
+            };
+        }
+        let found = self.relation(w, name);
+        if !stored
+            && matches!(&found, Err(e) if e.sqlstate() == "42P01")
+            && self.shared.objects.resolve_sequence(w, self.private, self.search_path(), name.schema_str(), &name.name.text)?.is_some()
+        {
+            return refused("sequences");
+        }
+        found
     }
 
     fn relation<P: PageRead>(&self, p: &mut P, name: &ObjectName) -> Result<Relation> {
@@ -426,7 +448,7 @@ impl<'a> Env<'a> {
     }
 }
 
-enum Relation {
+pub(super) enum Relation {
     Table(Arc<Table>),
     View(Arc<View>),
 }
@@ -621,8 +643,14 @@ impl Target {
             if seen { rules.checks(b, PolicyCommand::Select, true, out) } else { Ok(()) }
         };
         match kind {
-            Kind::Insert { updates } => {
+            Kind::Insert { updates, selects } => {
                 new(PolicyCommand::Insert, read, &mut out.insert)?;
+                if let Some(locks) = selects {
+                    rules.checks(b, PolicyCommand::Select, true, &mut out.old_update)?;
+                    if locks {
+                        rules.checks(b, PolicyCommand::Update, true, &mut out.old_update)?;
+                    }
+                }
                 if updates {
                     rules.checks(b, PolicyCommand::Update, true, &mut out.old_update)?;
                     if read {
@@ -652,6 +680,12 @@ impl Target {
     fn may_write(&self, c: usize, right: u16) -> Result<()> {
         self.writes().map_or(Ok(()), |w| w.column(c, right))?;
         self.view.as_ref().map_or(Ok(()), |v| v.may_write(c, right))
+    }
+
+    /// `DO SELECT FOR UPDATE`: blokada wymaga prawa zmiany choć jednej kolumny.
+    fn may_lock(&self) -> Result<()> {
+        self.writes().map_or(Ok(()), |w| w.any(privileges::UPDATE))?;
+        self.view.as_ref().map_or(Ok(()), |v| v.may(privileges::UPDATE))
     }
 
     fn may_insert(&self, columns: &[usize]) -> Result<()> {
@@ -766,8 +800,8 @@ impl Target {
 /// Co instrukcja zapisuje ([`Target::row_checks`]).
 #[derive(Clone, Copy)]
 enum Kind {
-    /// `updates`: z `ON CONFLICT DO UPDATE`.
-    Insert { updates: bool },
+    /// `updates`: z `ON CONFLICT DO UPDATE`; `selects`: z `DO SELECT`, `true` = z blokadą.
+    Insert { updates: bool, selects: Option<bool> },
     Update,
     Merge { inserts: bool, updates: bool, deletes: bool, returning: bool },
 }
@@ -1299,7 +1333,7 @@ pub(crate) fn execute(w: &mut WriteView, env: Env, p: &Parsed) -> Result<Outcome
 /// liczbę wstawionych wierszy.
 #[inline(never)]
 fn create_table_as(w: &mut WriteView, env: Env, p: &Parsed, c: &CreateTableAs) -> Result<u64> {
-    let Statement::Select(s) = &c.query else { return Err(sql_err("XX000", "CREATE TABLE AS without a query")) };
+    let Statement::Select(s) = &c.query else { return Err(super::prepared::no_session()) };
     let schema = super::temp::relation_schema(w, env, &c.name, c.temporary)?;
     let name = &c.name.name;
     if !ddl::free_name(w, &schema, name, c.if_not_exists)? {
@@ -1450,6 +1484,11 @@ fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<
         Statement::DropCollation { names, if_exists, cascade } => ddl::drop_collation(w, env, names, *if_exists, *cascade)?,
         Statement::Reindex(what) => ddl::reindex(w, env, what)?,
         Statement::Vacuum(what) => ddl::vacuum(w, env, what)?,
+        Statement::Analyze(tables) => super::prepared::analyze(w, env, tables)?,
+        Statement::LockTable(l) => super::prepared::lock_table(w, env, l)?,
+        Statement::Discard(Discard::Temp) => super::prepared::discard_temp(w, env)?,
+        // wykonuje je sesja; przez executor idą tylko z miejsc, które jej nie mają
+        Statement::Prepare(_) | Statement::Execute(_) | Statement::Deallocate(_) | Statement::Discard(_) => return Err(super::prepared::no_session()),
         Statement::CreateFunction(c) => routine::create(w, env, c)?,
         Statement::CreateAggregate(c) => super::aggregate::create(w, env, c)?,
         Statement::DropFunction { list, if_exists, cascade, kind } => routine::drop_functions(w, env, list, *if_exists, *cascade, *kind)?,
@@ -2221,13 +2260,25 @@ enum BoundConflictAction {
         view_base: Option<Bound>,
         view_rest: Option<Bound>,
     },
+    Select {
+        lock: Option<Mode>,
+        filter: Option<Bound>,
+        view_base: Option<Bound>,
+        view_rest: Option<Bound>,
+    },
 }
 
 impl BoundConflict {
+    /// Czy każdy istniejący wiersz wolno trafić najwyżej raz? `DO SELECT` bez blokady może oddać ten sam wiersz kilka razy.
+    fn tracks(&self) -> bool {
+        matches!(self.action, BoundConflictAction::Update { .. } | BoundConflictAction::Select { lock: Some(_), .. })
+    }
+
     fn has_subquery(&self) -> bool {
         match &self.action {
             BoundConflictAction::Nothing => false,
             BoundConflictAction::Update { set, filter, .. } => set.iter().map(|s| &s.1).chain(filter).any(Bound::has_subquery),
+            BoundConflictAction::Select { filter, .. } => filter.as_ref().is_some_and(Bound::has_subquery),
         }
     }
 }
@@ -2355,31 +2406,64 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
             out
         }
     };
+    let tables = [
+        ScopeTable { schema: Some(&target.table.schema), visible: vis, table: shape, offset: 0, row: TableRow::Rows },
+        ScopeTable { schema: None, visible: "excluded", table: target.shape(), offset: width, row: TableRow::Rows },
+    ];
+    let ub = Binder { tables: &tables, ..*b };
+    let bind_filter = |raw: &Option<Expr>| {
+        let mut e = raw.as_ref().map(|f| ub.boolean(f, "WHERE")).transpose()?;
+        e.iter_mut().for_each(|e| remap_conflict(target, e, width));
+        Ok::<_, Error>(e)
+    };
+    let one_row = |what: &str| match arbiters.iter().any(|a| matches!(a, Arbiter::Index(i) if !t.indexes[*i].exclude.is_empty())) {
+        true => Err(sql_err_at("42809", format!("ON CONFLICT DO {what} not supported with exclusion constraints"), oc.pos)),
+        false => Ok(()),
+    };
     let action = match &oc.action {
         ConflictAction::Nothing => BoundConflictAction::Nothing,
-        ConflictAction::Update { set: raw_set, filter: raw_filter } => {
-            if arbiters.iter().any(|a| matches!(a, Arbiter::Index(i) if !t.indexes[*i].exclude.is_empty())) {
-                return Err(sql_err_at("42809", "ON CONFLICT DO UPDATE not supported with exclusion constraints", oc.pos));
-            }
-            let tables = [
-                ScopeTable { schema: Some(&target.table.schema), visible: vis, table: shape, offset: 0, row: TableRow::Rows },
-                ScopeTable { schema: None, visible: "excluded", table: target.shape(), offset: width, row: TableRow::Rows },
-            ];
-            let ub = Binder { tables: &tables, ..*b };
-            let set = bind_assignments(&ub, b, target, raw_set, &|e| remap_conflict(target, e, width))?;
-            let filter = raw_filter
-                .as_ref()
-                .map(|f| {
-                    let mut e = ub.boolean(f, "WHERE")?;
-                    remap_conflict(target, &mut e, width);
-                    Ok::<_, Error>(e)
-                })
-                .transpose()?;
-            let (view_base, view_rest) = target.filters(None);
+        ConflictAction::Update { set, filter } => {
+            one_row("UPDATE")?;
+            let set = bind_assignments(&ub, b, target, set, &|e| remap_conflict(target, e, width))?;
+            let (filter, (view_base, view_rest)) = (bind_filter(filter)?, target.filters(None));
             BoundConflictAction::Update { set, filter, view_base, view_rest }
+        }
+        ConflictAction::Select { lock, filter } => {
+            one_row("SELECT")?;
+            if lock.is_some() {
+                target.may_lock()?;
+            }
+            let (filter, (view_base, view_rest)) = (bind_filter(filter)?, target.filters(None));
+            BoundConflictAction::Select { lock: lock.map(Mode::of), filter, view_base, view_rest }
         }
     };
     Ok(BoundConflict { arbiters, any: oc.target.is_none(), action })
+}
+
+/// Drugi raz ten sam wiersz w `ON CONFLICT`.
+fn conflict_twice(action: &str) -> Error {
+    sql_err("21000", format!("ON CONFLICT DO {action} command cannot affect row a second time"))
+        .with_hint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values.")
+}
+
+/// Istniejący wiersz i proponowany (`EXCLUDED`) obok siebie, jeśli istniejący spełnia warunki widoku i `WHERE` z `ON CONFLICT`.
+fn conflict_row(
+    target: &Target,
+    (view_base, view_rest, filter): (&Option<Bound>, &Option<Bound>, &Option<Bound>),
+    existing: &[Value],
+    proposed: &[Value],
+    cx: &Cx,
+) -> Result<Option<Vec<Value>>> {
+    let holds = |f: &Option<Bound>, row: &[Value]| f.as_ref().map_or(Ok(true), |f| Ok::<_, Error>(eval_bool(f, row, Some(cx))? == Some(true)));
+    if !holds(view_base, existing)? {
+        return Ok(None);
+    }
+    let mut both = target.extend(existing, Some(cx))?.into_owned();
+    if !holds(view_rest, &both)? {
+        return Ok(None);
+    }
+    both.extend_from_slice(&target.extend(proposed, Some(cx))?);
+    Ok(holds(filter, &both)?.then_some(both))
 }
 
 /// Szuka istniejącego wiersza kolidującego z jednym z arbitrów `ON CONFLICT`.
@@ -2576,7 +2660,11 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         .transpose()?;
     let mut returning = Returning::new(&b, &target, visible(&ins.table), &ins.returning)?;
     let updates = conflict.as_ref().is_some_and(|c| matches!(c.action, BoundConflictAction::Update { .. }));
-    let limits = target.row_checks(&b, Kind::Insert { updates })?;
+    let selects = match conflict.as_ref().map(|c| &c.action) {
+        Some(BoundConflictAction::Select { lock, .. }) => Some(lock.is_some()),
+        _ => None,
+    };
+    let limits = target.row_checks(&b, Kind::Insert { updates, selects })?;
     let used = session.into_used();
     if noting(env) {
         let exprs = rows.iter().flatten().collect();
@@ -2589,11 +2677,11 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         _ => Vec::new(),
     };
     t.add_generated(&mut upd_cols);
-    let track_affected = matches!(conflict, Some(BoundConflict { action: BoundConflictAction::Update { .. }, .. }));
+    let track_affected = conflict.as_ref().is_some_and(BoundConflict::tracks);
     let has_triggers = t.triggers.iter().any(|tr| !tr.disabled);
     if has_triggers {
         trigger::fire_before_statement(w, env, &t, Event::Insert, &[])?;
-        if track_affected {
+        if updates {
             trigger::fire_before_statement(w, env, &t, Event::Update, &upd_cols)?;
         }
     }
@@ -2623,7 +2711,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     // do weryfikacji kluczy obcych i wyzwalaczy AFTER po całej instrukcji
     let mut written: Vec<Change> = Vec::new();
     let mut affected: HashSet<Vec<u8>> = HashSet::new();
-    let need_fk = track_affected || spots.has_effects();
+    let need_fk = updates || spots.has_effects();
     for exprs in rows {
         for (&c, e) in targets.iter().zip(exprs) {
             row[c] = match e {
@@ -2670,55 +2758,41 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         if let Some((oc, (existing_key, existing_row))) = found {
             match &oc.action {
                 BoundConflictAction::Nothing => continue,
+                BoundConflictAction::Select { lock, filter, view_base, view_rest } => {
+                    if let Some(mode) = lock {
+                        let whole = spots.whole_key(at, existing_key.clone());
+                        // wiersz dodany przez tę samą instrukcję
+                        if affected.contains(&whole) || env.is_touched(&t, &whole) {
+                            return Err(conflict_twice("SELECT"));
+                        }
+                        let leaf = &spots.at(w, env, at)?.t;
+                        rowlock::write(leaf.id, &leaf.name, &existing_key, *mode)?;
+                    }
+                    let cx = env.cx_rw(read, w);
+                    policy::enforce(&limits.old_update, Subject::Conflict, &t, &existing_row, Some(&cx))?;
+                    let Some(mut both) = conflict_row(&target, (view_base, view_rest, filter), &existing_row, &row, &cx)? else { continue };
+                    both.truncate(target.extended_width());
+                    returning.add(&both, Some(&both), Some(&both))?;
+                    count += 1;
+                    continue;
+                }
                 BoundConflictAction::Update { set, filter, view_base, view_rest } => {
                     let existing_key = spots.whole_key(at, existing_key);
                     if affected.contains(&existing_key) || env.is_touched(&t, &existing_key) {
-                        return Err(sql_err("21000", "ON CONFLICT DO UPDATE command cannot affect row a second time")
-                            .with_hint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values."));
+                        return Err(conflict_twice("UPDATE"));
                     }
                     // warunek widoku (jeśli wstawiamy przez widok z WHERE) + warunek DO UPDATE WHERE
-                    let (matches, new_row) = {
+                    let new_row = {
                         let cx = env.cx_rw(read, w);
                         // najpierw polityki: funkcja z warunku nie może zobaczyć wiersza, do którego rola nie ma prawa
                         policy::enforce(&limits.old_update, Subject::Conflict, &t, &existing_row, Some(&cx))?;
-                        let view_ok = match view_base {
-                            Some(f) => eval_bool(f, &existing_row, Some(&cx))? == Some(true),
-                            None => true,
-                        };
-                        if !view_ok {
-                            (false, Vec::new())
-                        } else {
-                            let existing_ext = target.extend(&existing_row, Some(&cx))?;
-                            let view_rest_ok = match view_rest {
-                                Some(f) => eval_bool(f, &existing_ext, Some(&cx))? == Some(true),
-                                None => true,
-                            };
-                            if !view_rest_ok {
-                                (false, Vec::new())
-                            } else {
-                                let proposed_ext = target.extend(&row, Some(&cx))?;
-                                let mut combined = Vec::with_capacity(existing_ext.len() + proposed_ext.len());
-                                combined.extend_from_slice(&existing_ext);
-                                combined.extend_from_slice(&proposed_ext);
-                                let cond_ok = match filter {
-                                    Some(f) => eval_bool(f, &combined, Some(&cx))? == Some(true),
-                                    None => true,
-                                };
-                                if !cond_ok {
-                                    (false, Vec::new())
-                                } else {
-                                    let mut new = existing_row.clone();
-                                    for (c, e) in set {
-                                        new[*c] = eval(e, &combined, Some(&cx))?.into_owned();
-                                    }
-                                    (true, new)
-                                }
-                            }
+                        let Some(both) = conflict_row(&target, (view_base, view_rest, filter), &existing_row, &row, &cx)? else { continue };
+                        let mut new = existing_row.clone();
+                        for (c, e) in set {
+                            new[*c] = eval(e, &both, Some(&cx))?.into_owned();
                         }
+                        new
                     };
-                    if !matches {
-                        continue;
-                    }
                     let Some(mut new_row) = spots.fire(w, env, at, Event::Update, Some(&existing_row), Some(new_row))? else { continue };
                     let spot = spots.at(w, env, at)?;
                     spot.generated.fill(w, env, &mut new_row, None)?;
@@ -2774,7 +2848,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
     let mut effects = Effects::default();
     spots.settle(w, env, written, &mut effects)?;
     if has_triggers {
-        if track_affected {
+        if updates {
             effects.end_statement(&t, Event::Update, &upd_cols);
         }
         effects.end_statement(&t, Event::Insert, &[]);
@@ -3070,6 +3144,9 @@ impl RunSubquery for ParamsOnly<'_> {
         unreachable!("ParamsOnly used only for pure expressions")
     }
     fn graph_pages(&self, _ix: &super::catalog::Index) -> Result<u64> {
+        unreachable!("ParamsOnly used only for pure expressions")
+    }
+    fn transaction_number(&self) -> Option<u64> {
         unreachable!("ParamsOnly used only for pure expressions")
     }
 }

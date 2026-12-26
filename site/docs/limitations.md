@@ -11,24 +11,27 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
     - Your own types and operators: range `CREATE TYPE`, `CREATE OPERATOR` (`CREATE TYPE ... AS ENUM` and `CREATE DOMAIN` are supported since 0.10.0; arrays of domains over arrays return `0A000`, and `NOT VALID` is not supported for domain `NOT NULL` constraints).
     - `CREATE AGGREGATE` (0.12.0): no ordered-set or hypothetical-set aggregates and no `anyelement` arguments, and the name of a built-in function cannot be used (`0A000`). The options for parallel queries and moving windows are accepted with a warning and do nothing: a window with a moving start computes the aggregate again for each row.
     - Types: `macaddr`, geometric types.
-    - Queries: `TABLESAMPLE`, and subqueries in `RETURNING`. (`ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP`, `FETCH ... WITH TIES`,
+    - Queries: subqueries in `RETURNING`. (`ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP`, `FETCH ... WITH TIES`,
       `EXCLUDE` in window frames and windows based on another window work since 0.11.0.)
-    - Statements: `LOCK TABLE`, `PREPARE`, `DECLARE CURSOR`, `ANALYZE` (the planner does not need it).
+    - Statements: `DECLARE CURSOR`. `ANALYZE` is accepted since 0.14.0 and does nothing, because the planner does not need statistics.
     - `EXPLAIN` options other than `ANALYZE`, `COSTS`, `TIMING`, `SUMMARY` and `FORMAT TEXT` (no `BUFFERS`, `VERBOSE` or JSON output). `EXPLAIN ANALYZE` counts the time of triggers and foreign keys in the data-changing node, and does not
       show the join between the target and the `FROM` / `USING` source as a separate node.
     - Functions:
-        - Numbers: `erf`, `erfc`, `gamma` and `lgamma`.
-        - System information: `txid_current`, `pg_input_is_valid`, `pg_column_size`, `pg_identify_object` and `pg_sequence_parameters`.
+        - `txid_current` and `pg_current_xact_id` (0.14.0) return the number of the commit the transaction will become, so they take the write slot and fail in a read-only transaction (`25006`). The number of a transaction that was rolled back or changed nothing can be used again.
+        - `pg_column_size` (0.14.0) returns the size in Jadeite's own format, which is usually smaller than in PostgreSQL. `pg_input_is_valid` and `pg_input_error_info` do not work in `DEFAULT`, `CHECK` and indexes.
         - `convert_to` and `convert_from` know only `UTF8`.
     - Smaller syntax: strings such as `U&'\0041'` (use `E'\u0041'`), and a negative scale in `numeric(p, s)`.
     - `currval` and `lastval` (0.10.0) need a session (a JDBC connection, or `Db::session()` in Rust), and
       `currval` a constant name; after `ALTER SEQUENCE` or `TRUNCATE ... RESTART IDENTITY` they are undefined (`55000`) until the next `nextval`.
 - **`LISTEN` / `NOTIFY`** (0.12.0): notifications travel between connections of one process, or of one server. They need a session, like `currval`, and do not carry the number of the sender. They are kept in memory: when more than 64 MiB wait for a connection that listens but does not read them, `NOTIFY` to its channels fails (`54000`).
+- **`PREPARE` / `EXECUTE`** (0.14.0) need a session, like `currval`. `nextval` in the arguments of `EXECUTE` is an error (`25006`); put it in the prepared statement. In Java, `PreparedStatement` is the better choice: it is as fast and safer to use.
+- **`LOCK TABLE`** (0.14.0) stops other writers, but never readers, not even in `ACCESS EXCLUSIVE` mode: they see the state before your transaction, as always. Without `concurrentWrites=true` only one transaction writes at a time, so every mode stops all writers until the transaction ends.
+- **`TABLESAMPLE`** (0.14.0): `SYSTEM` chooses single rows like `BERNOULLI`, not whole pages, so it is not faster. Both read the whole table. The arguments cannot contain subqueries or your own functions (`0A000`).
 - **Advisory locks** (0.11.0) and `setseed` need a session, like `currval`. The locks live in the memory of the process that opened the database. As in PostgreSQL, waiting for one has no time limit unless you set one (`setQueryTimeout`).
   A transaction that has already changed data keeps the only write slot while it waits, so take the advisory lock before the first change.
 - **Roles and privileges** (0.13.0): an embedded connection starts as the administrator, and its privileges are checked after `SET ROLE`. Logging in as a role needs [server mode](getting-started.md#log-in-as-a-role); who can read the file is not limited by roles.
     - There are no predefined roles (`pg_read_all_data`...), no `ALTER ROLE ALL`, and MD5 password hashes are refused. Dropping or disabling a role does not close its open connections; a dropped role loses its privileges at once.
-    - Row-level security: `COPY ... FROM` into a table whose policies limit you is an error (`0A000`), as in PostgreSQL; use `INSERT`. `SELECT ... FOR UPDATE` through a view checks the policies for reading only, not those for `UPDATE`. There is no `pg_policies` view yet.
+    - Row-level security: `COPY ... FROM` into a table whose policies limit you is an error (`0A000`), as in PostgreSQL; use `INSERT`. `SELECT ... FOR UPDATE` through a view checks the policies for reading only, not those for `UPDATE`.
     - A function used in an index must stay `IMMUTABLE`: `ALTER FUNCTION ... VOLATILE` is then an error (`42P17`), which PostgreSQL does not report.
     - Built-in types and functions always belong to everyone; their privileges cannot be changed. The `has_*_privilege` functions take names, not OIDs or column numbers, and do not work in `DEFAULT`, `CHECK` and indexes.
     - A function used in `CHECK`, an index or a generated column is checked when it is put there, not again for every row. A trigger function is checked by `CREATE TRIGGER`.
@@ -46,6 +49,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
     - Expressions are shown as you wrote them, so `pg_get_viewdef` and `pg_get_constraintdef` differ from PostgreSQL in brackets, casts and line breaks.
     - `pg_operator`, `pg_amop` and `pg_amproc` are empty. There are no statistics (`pg_stats`), and views about replication, locks and progress have no rows. `ctid`, `xmin` and other system columns except `tableoid` cannot be read.
     - Columns cannot have the type `regclass` or another `reg...` type (`0A000`); use `oid` or `text`. `name` is stored as `varchar(63)` and `"char"` as `varchar(1)`.
+    - `information_schema.tables` and `columns` list the system tables too (0.14.0), as in PostgreSQL, but `information_schema.schemata` and `views` list only your own objects and `information_schema`.
     - There is no `server_version_num`, because Jadeite does not pretend to be a version of PostgreSQL.
 - **No extensions:** vectors are built in, so `CREATE EXTENSION vector` does nothing (0.10.0; earlier versions reject it). `btree_gist` and `btree_gin` are accepted in the same way (0.12.0). Other extensions, except `plpgsql`, give `0A000`.
 - **Also not supported:**
@@ -91,7 +95,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   `COMMENT ON` for a `NOT NULL` constraint gives `42704`, because these constraints have no names here.
 - **Temporary tables** (0.10.0): their rows are stored in the database file and its log until the session ends, so they are not faster than permanent tables. Creating or dropping one makes all sessions plan their
   cached queries again, so prefer `ON COMMIT DELETE ROWS` over creating a table for every request. With a connection pool, a temporary table lives as long as the physical connection, not until `close()`.
-  They need a session: in Rust use `Db::session()`, because `Db::execute` gives `0A000`. A read-only transaction cannot write to them. Functions, types and collations cannot be temporary, and there is no `DISCARD`.
+  They need a session: in Rust use `Db::session()`, because `Db::execute` gives `0A000`. A read-only transaction cannot write to them. Functions, types and collations cannot be temporary.
 - **Views:** no `RECURSIVE` views, and the only `WITH (...)` options with an effect are `check_option` and `security_invoker` (0.13.0); `security_barrier` is accepted with a warning. `ALTER VIEW` supports
   only `RENAME`, `SET SCHEMA` (0.10.0), `OWNER TO` and `SET` / `RESET` of these options (0.13.0). Writing works through simple views or `INSTEAD OF` triggers (0.9.0); there are no rules, and view columns
   have no defaults of their own. A column that a view uses in `JOIN ... USING` cannot be renamed yet (`0A000`).
@@ -116,7 +120,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   nondeterministic (case-insensitive) collation compare piece by piece, so they are slow on long text and do not use an index. Regular
   expressions and `ILIKE` reject such collations, as in PostgreSQL.
 - **SQL/JSON** (0.11.0): `RETURNING` and the columns of `JSON_TABLE` do not accept the row type of a table. A column of a table whose row type a view uses (`jsonb_populate_record(NULL::my_table, ...)`) cannot be renamed while the view exists (`0A000`).
-- **`SET`** supports `search_path` (0.10.0), `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0) and the `hnsw.*` parameters. `SHOW ALL` is not supported.
+- **`SET`** supports `search_path` (0.10.0), `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0), `lc_monetary` (0.13.0) and the `hnsw.*` parameters.
 - **Size limits:** a primary key or index key is at most 512 bytes; a value is at most 1 GiB and is held in memory
   whole (no BLOB streaming).
 
@@ -159,8 +163,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 ## JDBC
 
 - **Not yet supported:** updatable result sets, `TYPE_SCROLL_SENSITIVE`, and `{fn ...}` escapes.
-- **jOOQ code generator:** use `io.github.ashkanpotasu.jadeite.jooq.JadeiteDatabase` (see [Getting started](getting-started.md#other-java-frameworks)); `org.jooq.meta.postgres.PostgresDatabase`
-  needs internal PostgreSQL functions that Jadeite does not have. `DSLContext.meta()` works since 0.13.0. Indexes on expressions are left out, and a function that returns `SETOF` a single value (`SETOF bigint`) becomes an ordinary function, not a table. `vector` and `tsvector` columns have the type `Object`.
+- **jOOQ code generator:** `io.github.ashkanpotasu.jadeite.jooq.JadeiteDatabase` is the recommended class (see [Getting started](getting-started.md#other-java-frameworks)); jOOQ's own `org.jooq.meta.postgres.PostgresDatabase`
+  works since 0.14.0. `DSLContext.meta()` works since 0.13.0. With Jadeite's class, indexes on expressions are left out, and a function that returns `SETOF` a single value (`SETOF bigint`) becomes an ordinary function, not a table. `vector` and `tsvector` columns have the type `Object`.
 - **Several statements in one call** (0.10.0) work with `execute`, `executeUpdate`, `executeQuery` and `PreparedStatement` batches, but not in a `CallableStatement`. Their rows are kept in memory.
 - **Scrollable result sets** (0.10.0) keep all their rows in memory; use the default forward-only type for large results.
 - **Named parameters in `CallableStatement`** (0.10.0) work for `?` placeholders in procedure and function calls. If overloaded routines put the name in different places, you get `42725`; use the index or `name => ?`.

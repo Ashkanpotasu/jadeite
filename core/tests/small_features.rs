@@ -164,10 +164,15 @@ fn extensions_and_unsupported_statements() {
     }
     assert_eq!(code(db.execute("CREATE EXTENSION IF NOT EXISTS postgis", &[]).unwrap_err()), "0A000 extension \"postgis\" is not available");
     assert!(code(db.execute("CREATE EXTENSION vector SCHEMA ext", &[]).unwrap_err()).starts_with("0A000"));
-    for sql in ["PREPARE p AS SELECT 1", "EXECUTE p", "DEALLOCATE p", "DECLARE c CURSOR FOR SELECT 1", "FETCH 1 FROM c", "MOVE c", "CLOSE c", "DISCARD ALL"] {
+    for sql in ["DECLARE c CURSOR FOR SELECT 1", "FETCH 1 FROM c", "MOVE c", "CLOSE c"] {
         let got = code(db.execute(sql, &[]).unwrap_err());
         assert!(got.starts_with("0A000 ") && got.ends_with("is not supported yet"), "{sql}: {got}");
     }
+    for sql in ["PREPARE p AS SELECT 1", "EXECUTE p", "CREATE TABLE z AS EXECUTE p", "DEALLOCATE p"] {
+        let got = code(db.execute(sql, &[]).unwrap_err());
+        assert!(got.starts_with("0A000 prepared statements require a session"), "{sql}: {got}");
+    }
+    assert!(code(db.query("EXPLAIN ANALYZE EXECUTE p", &[]).map(|_| ()).unwrap_err()).starts_with("0A000 prepared statements require a session"));
     // `rows` nadal może być nazwą tabeli
     db.execute("CREATE TABLE rows (id int PRIMARY KEY)", &[]).unwrap();
     assert_eq!(text(db.query("SELECT * FROM rows", &[])), "");
@@ -236,7 +241,7 @@ fn create_table_as() {
         ("CREATE TABLE z AS SELECT 1 / 0 AS x", "22012 division by zero"),
         ("CREATE TABLE z ON COMMIT DROP AS SELECT 1", "42P16 ON COMMIT can only be used on temporary tables"),
         ("CREATE TABLE z AS WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x", "0A000 CREATE TABLE AS with a data-modifying statement in WITH is not supported yet"),
-        ("CREATE TABLE z AS EXECUTE q", "0A000 EXECUTE is not supported yet"),
+        ("CREATE TABLE z AS EXECUTE q", "0A000 prepared statements require a session: execute them through Db::session()"),
     ] {
         assert_eq!(run(sql), Err(want.to_string()), "{sql}");
     }

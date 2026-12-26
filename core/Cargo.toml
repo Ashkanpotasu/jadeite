@@ -14,6 +14,7 @@ icu_collator = "=2.4.1"
 icu_locale_core = "=2.4.0"
 icu_normalizer = "=2.4.0"
 jiff-tzdb = "1.0.0"
+libm = "0.2.16"
 lz4_flex = { version = "1.0.0", default-features = false, features = ["std"] }
 sha2 = { version = "=0.11.3", default-features = false }
 snowball_stemmers_rs = "=1.1.0"

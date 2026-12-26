@@ -1372,6 +1372,14 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                 ]);
             }
         }
+        "pg_prepared_statements" => {
+            out = start("name statement prepare_time parameter_types result_types from_sql generic_plans custom_plans");
+            let types = |list: &[DataType]| Value::Array(Box::new(Array::new(DataType::Reg(RegKind::Type), list.iter().map(|ty| d.reg(RegKind::Type, d.type_oid(*ty))).collect())));
+            for (name, s) in super::super::seqmem::current_session().iter().flat_map(|t| crate::cache::lock(&t.prepared).clone()) {
+                let uses = s.uses.load(crate::sync::atomic::Ordering::Relaxed) as i64;
+                out.push([t(name), t(&s.source), Value::Timestamptz(s.since), types(&s.types), s.results.as_deref().map_or(Value::Null, types), b(true), i8(0), i8(uses)]);
+            }
+        }
         "pg_stat_activity" => {
             out = start("datid datname pid leader_pid usesysid usename application_name backend_start xact_start query_start state_change state query backend_type");
             let who = acting().session;
@@ -1438,7 +1446,7 @@ fn default_oid(r: &Relation, column: usize) -> u32 {
 }
 
 /// Typ sekwencji wynika z jej granic (`AS integer` nie jest zapisane osobno).
-fn sequence_type(s: &Sequence) -> u32 {
+pub fn sequence_type(s: &Sequence) -> u32 {
     let within = |n: i64| s.options.max <= n && s.options.min >= -n - 1;
     match () {
         _ if within(i16::MAX.into()) && (s.options.max == i16::MAX.into() || s.options.min == i16::MIN.into()) => 21,

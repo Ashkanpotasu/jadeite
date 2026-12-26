@@ -12,6 +12,22 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 - **`tsvector_update_trigger`**, the built-in trigger function of PostgreSQL that keeps a `tsvector` column up to date: `CREATE TRIGGER t BEFORE INSERT OR UPDATE ON film FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger(fulltext, 'pg_catalog.english', title, description)`. An unqualified call now means this function, also when the database has its own function with the same name; existing triggers keep the function they were created with.
 - `CREATE INDEX ... USING gist` on a `tsvector` column. The index is built as GIN, which finds the same rows, and the statement gives a warning. Together with the trigger function, a `pg_dump` file of the Pagila sample database now loads completely.
+- **`INSERT ... ON CONFLICT DO SELECT`** (new in PostgreSQL 19): returns the existing row instead of changing it, so "find or create" is one statement: `INSERT INTO tag (name) VALUES ('java') ON CONFLICT (name) DO SELECT RETURNING id`. Also with `FOR UPDATE` and `WHERE`.
+- **`PREPARE`, `EXECUTE` and `DEALLOCATE`**, also in `CREATE TABLE ... AS EXECUTE` and `EXPLAIN EXECUTE`, and the view `pg_prepared_statements`.
+- **`LOCK TABLE`** with all modes and `NOWAIT`, **`DISCARD ALL | PLANS | SEQUENCES | TEMP`**, `SHOW ALL`, and `ANALYZE`, which is accepted and does nothing.
+- **`TABLESAMPLE BERNOULLI | SYSTEM (percent) [REPEATABLE (seed)]`** reads a random part of a table.
+- Functions: `erf`, `erfc`, `gamma`, `lgamma`, `txid_current`, `pg_current_xact_id` (both also with `_if_assigned`), `pg_input_is_valid`, `pg_input_error_info`, `pg_column_size`, `pg_identify_object`, `pg_sequence_parameters`, `nameconcatoid` and the helpers of `information_schema` (`_pg_truetypid`, `_pg_numeric_precision`...).
+- jOOQ's own code generator for PostgreSQL (`org.jooq.meta.postgres.PostgresDatabase`) now works. Jadeite's `JadeiteDatabase` is still there.
+
+### Changed
+
+- `information_schema.tables` and `information_schema.columns` also list the system tables of `pg_catalog` and `information_schema`, as in PostgreSQL. If you list all tables, add `WHERE table_schema NOT IN ('pg_catalog', 'information_schema')`. JDBC `getTables` and `getColumns` did not change.
+- `specific_name` in `information_schema.routines`, `parameters` and `routine_privileges` is the name with the number of the function (`total_16412`), as in PostgreSQL. It was the name with argument types; use `oid::regprocedure` from `pg_proc` for that. JDBC metadata still returns the types in `SPECIFIC_NAME`.
+
+### Fixed
+
+- `'json'::regtype` and `format_type` printed `"json"` in quotes.
+- `'left(text,int)'::regprocedure` and other names that are SQL keywords gave a syntax error.
 
 ## [0.13.0] – 2026-12-26
 

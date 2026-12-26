@@ -56,23 +56,34 @@ class JooqGeneratorTest {
 
     /** Osobno, żeby klasy jOOQ 3.21 (Java 21) nie były potrzebne do wczytania testu na Javie 17. */
     private static final class Generate {
-        static void run(String url, Path target) throws Exception {
+        static void run(String url, String database, Path target) throws Exception {
             org.jooq.codegen.GenerationTool.generate(new org.jooq.meta.jaxb.Configuration().withLogging(org.jooq.meta.jaxb.Logging.ERROR)
                     .withJdbc(new org.jooq.meta.jaxb.Jdbc().withDriver(JadeiteDriver.class.getName()).withUrl(url))
                     .withGenerator(new org.jooq.meta.jaxb.Generator()
-                            .withDatabase(new org.jooq.meta.jaxb.Database().withName("io.github.ashkanpotasu.jadeite.jooq.JadeiteDatabase")
-                                    .withExcludes("information_schema.*"))
+                            .withDatabase(new org.jooq.meta.jaxb.Database().withName(database)
+                                    .withExcludes("information_schema.*|pg_catalog.*"))
                             .withTarget(new org.jooq.meta.jaxb.Target().withPackageName("gen").withDirectory(target.toString()))));
         }
     }
 
     @Test
     void generatedClassesMatchTheSchema(@TempDir Path dir) throws Exception {
+        check(dir, "io.github.ashkanpotasu.jadeite.jooq.JadeiteDatabase", "");
+    }
+
+    /** Generator jOOQ dla PostgreSQL czyta {@code pg_catalog}; nieudane zapytania tylko loguje, więc brak klasy = błąd u nas. */
+    @Test
+    void theGeneratorForPostgresWorksToo(@TempDir Path dir) throws Exception {
+        check(dir, "org.jooq.meta.postgres.PostgresDatabase", ".nullable(false)");
+    }
+
+    /** @param sequence co generator dopisuje do typu sekwencji */
+    private static void check(Path dir, String database, String sequence) throws Exception {
         assumeTrue(classesLoad(), "this jOOQ needs a newer Java");
         String url = "jdbc:jadeite:mem:jooq";
         try (Connection c = DriverManager.getConnection(url); Statement s = c.createStatement()) {
             s.execute(SCHEMA);
-            Generate.run(url, dir);
+            Generate.run(url, database, dir);
         }
         compile(dir);
         Path shop = dir.resolve("gen/shop");
@@ -99,7 +110,7 @@ class JooqGeneratorTest {
         String indexes = Files.readString(shop.resolve("Indexes.java"));
         assertHas(indexes, "Orders.ORDERS.AT.desc(), Orders.ORDERS.STATUS }, false");
         assertFalse(indexes.contains("customer_lower") || indexes.contains("_pkey"), indexes);
-        assertHas(Files.readString(shop.resolve("Sequences.java")), "SQLDataType.BIGINT, 1000", "SQLDataType.BIGINT, null, null, null, null, false");
+        assertHas(Files.readString(shop.resolve("Sequences.java")), "SQLDataType.BIGINT" + sequence + ", 1000", "SQLDataType.BIGINT" + sequence + ", null, null, null, null, false");
 
         String total = Files.readString(shop.resolve("routines/Total.java"));
         assertHas(total, "Parameter<BigDecimal> RETURN_VALUE", "Parameter<Long> C", "Parameter<Status> S");

@@ -162,6 +162,13 @@ pub struct Case {
     collation: Collation,
 }
 
+impl Case {
+    /// `CASE WHEN when THEN then ELSE otherwise END`.
+    pub fn choice(when: Bound, then: Bound, otherwise: Bound) -> Case {
+        Case { operand: None, whens: vec![(when, then)], otherwise, collation: Collation::default() }
+    }
+}
+
 /// Podzapytanie w wyrażeniu.
 #[derive(Debug, Clone)]
 pub struct Subquery {
@@ -632,7 +639,12 @@ impl Bound {
 
     /// Czy policzenie czyta bazę: podzapytanie albo funkcja użytkownika? Takie wyrażenie wymaga [`Subqueries`].
     pub fn has_subquery(&self) -> bool {
-        self.any(&|e| matches!(e, Bound::Subquery(_) | Bound::User(_)) || matches!(e, Bound::DomainCheck(d) if d.calls) || matches!(e, Bound::Pg(c) if c.reads_pages()) || e.any_check(&Bound::has_subquery))
+        self.any(&|e| matches!(e, Bound::Subquery(_) | Bound::User(_)) || matches!(e, Bound::DomainCheck(d) if d.calls) || matches!(e, Bound::Pg(c) if c.reads_pages()) || e.asks_transaction() || e.any_check(&Bound::has_subquery))
+    }
+
+    /// Czy to samo wywołanie `txid_current()` albo podobnej funkcji?
+    pub fn asks_transaction(&self) -> bool {
+        matches!(self, Bound::Call(c) if matches!(c.f, func::Scalar::Table(builtin::F::Transaction { .. })))
     }
 
     /// Podmienia odwołania do kolumn wiersza, także te z wnętrza podzapytań. `level` mówi, gdzie
@@ -1642,7 +1654,7 @@ impl<'a> Binder<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn call(&self, schema: Option<&Name>, name: &str, args: &[Expr], star: bool, distinct: bool, variadic: bool, agg: Option<&AggSpec>, pos: usize) -> Result<Typed> {
-        let user_only = schema.is_some_and(|s| s.text != "pg_catalog" && !(s.text == "information_schema" && pg::is_set(name)));
+        let user_only = schema.is_some_and(|s| s.text != "pg_catalog" && !(s.text == "information_schema" && pg::in_information_schema(name)));
         if schema.is_none() && name == "grouping" {
             return self.grouping(args);
         }
@@ -1722,11 +1734,12 @@ impl<'a> Binder<'a> {
     /// w trakcie wiązania argumentów, czyli na każdym poziomie zagnieżdżenia (na Windows x64 ramki są największe).
     #[inline(never)]
     fn call_with(&self, schema: Option<&Name>, name: &str, mut bound: Vec<Typed>, variadic: bool, pos: usize) -> Result<Typed> {
-        let user_only = schema.is_some_and(|s| s.text != "pg_catalog");
+        let standard = schema.is_some_and(|s| s.text == "information_schema") && pg::in_information_schema(name);
+        let user_only = schema.is_some_and(|s| s.text != "pg_catalog") && !standard;
         if user_only {
             return self.user_call(schema, name, CallArgs { args: bound, names: Vec::new(), variadic }, pos);
         }
-        if !variadic && pg::handles(name) {
+        if !variadic && (standard || pg::handles(name)) {
             let session = self.session.ok_or_else(|| sql_err("0A000", format!("cannot use {name}() here")))?;
             return pg::bind(session, name, bound);
         }
@@ -3229,6 +3242,8 @@ pub trait RunSubquery {
     fn pages(&self, root: u64) -> Result<u64>;
     /// To samo dla indeksu HNSW.
     fn graph_pages(&self, ix: &super::catalog::Index) -> Result<u64>;
+    /// Numer trwającej transakcji piszącej.
+    fn transaction_number(&self) -> Option<u64>;
 }
 
 /// Wynik porównania `left op ANY/ALL (values)` z logiką trójwartościową.

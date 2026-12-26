@@ -462,7 +462,9 @@ fn dump(db: &Db, s: &Session) -> Result<String, String> {
         ("routine_privileges", "grantee, specific_schema, specific_name"),
         ("triggers", "trigger_schema, trigger_name, event_manipulation, event_object_table, action_condition, action_statement"),
     ] {
-        let rows = s.query(&format!("SELECT {columns} FROM information_schema.{table}"), &[]).map_err(|e| format!("{table}: {e}"))?;
+        // tabele systemowe się nie zmieniają
+        let own = if matches!(table, "tables" | "columns") { " WHERE table_schema NOT IN ('pg_catalog', 'information_schema')" } else { "" };
+        let rows = s.query(&format!("SELECT {columns} FROM information_schema.{table}{own}"), &[]).map_err(|e| format!("{table}: {e}"))?;
         let mut lines = Vec::new();
         for r in rows {
             lines.push(format!("{table}: {:?}", r.map_err(|e| format!("{table}: {e}"))?.values()));

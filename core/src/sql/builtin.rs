@@ -63,6 +63,10 @@ pub enum F {
     CountNullsIn(bool),
     CurrentSetting, SetConfig,
     Notify, NotifyUsage, Channels,
+    Erf, Erfc, Gamma, Lgamma,
+    /// `txid_current` i `txid_current_if_assigned`; liczy je `func::eval_call`.
+    Transaction { assign: bool },
+    ColumnSize, NameWithOid,
     /// Funkcje i operatory adresów.
     Net(NetFn),
     Money(MoneyFn),
@@ -96,8 +100,11 @@ const TABLE: &[Row] = &[
     ("asinh", &[F8], F8, F::Asinh), ("acosh", &[F8], F8, F::Acosh), ("atanh", &[F8], F8, F::Atanh), ("cot", &[F8], F8, F::Cot),
     ("sind", &[F8], F8, F::Sind), ("cosd", &[F8], F8, F::Cosd), ("tand", &[F8], F8, F::Tand), ("cotd", &[F8], F8, F::Cotd),
     ("asind", &[F8], F8, F::Asind), ("acosd", &[F8], F8, F::Acosd), ("atand", &[F8], F8, F::Atand), ("atan2d", &[F8, F8], F8, F::Atan2d),
+    ("erf", &[F8], F8, F::Erf), ("erfc", &[F8], F8, F::Erfc), ("gamma", &[F8], F8, F::Gamma), ("lgamma", &[F8], F8, F::Lgamma),
+    ("txid_current", &[], I8, F::Transaction { assign: true }), ("txid_current_if_assigned", &[], I8, F::Transaction { assign: false }),
+    ("pg_current_xact_id", &[], I8, F::Transaction { assign: true }), ("pg_current_xact_id_if_assigned", &[], I8, F::Transaction { assign: false }),
     ("translate", &[TXT, TXT, TXT], TXT, F::Translate),
-    ("quote_ident", &[TXT], TXT, F::QuoteIdent), ("quote_literal", &[TXT], TXT, F::QuoteLiteral),
+    ("nameconcatoid", &[TXT, DataType::Oid], TXT, F::NameWithOid), ("quote_ident", &[TXT], TXT, F::QuoteIdent), ("quote_literal", &[TXT], TXT, F::QuoteLiteral),
     ("quote_nullable", &[TXT], TXT, F::QuoteNullable), ("unistr", &[TXT], TXT, F::Unistr),
     ("normalize", &[TXT], TXT, F::Normalize), ("normalize", &[TXT, TXT], TXT, F::Normalize),
     ("is_normalized", &[TXT], BOO, F::IsNormalized), ("is_normalized", &[TXT, TXT], BOO, F::IsNormalized),
@@ -157,6 +164,8 @@ const TABLE: &[Row] = &[
 ];
 
 /// Funkcje z dowolną liczbą argumentów dowolnego typu.
+/// Funkcje z argumentem dowolnego typu, więc spoza [`TABLE`].
+const ANY: &[&str] = &["pg_column_size"];
 const VARIADIC: &[&str] = &["num_nulls", "num_nonnulls"];
 
 fn variants(name: &str) -> &'static [Sig] {
@@ -172,7 +181,7 @@ fn variants(name: &str) -> &'static [Sig] {
 }
 
 pub fn is_function(name: &str) -> bool {
-    VARIADIC.contains(&name) || !variants(name).is_empty()
+    VARIADIC.contains(&name) || ANY.contains(&name) || !variants(name).is_empty()
 }
 
 /// Wariant na `bytea` funkcji, którą na tekście obsługuje inny moduł (`length`, `substring`...).
@@ -197,7 +206,7 @@ fn choose(name: &str, args: &[Typed]) -> Result<Option<&'static Sig>> {
 /// Czy funkcja użytkownika z argumentami typu `types` pasuje lepiej niż nasza?
 pub fn yields_to(name: &str, args: &[Typed], types: &[DataType]) -> bool {
     match choose(name, args) {
-        _ if VARIADIC.contains(&name) => false,
+        _ if VARIADIC.contains(&name) || ANY.contains(&name) => false,
         Ok(None) => true,
         Ok(Some(ours)) if ours.args == types => false,
         Ok(Some(ours)) => {
@@ -217,6 +226,10 @@ pub fn bind(name: &str, mut args: Vec<Typed>) -> Result<Option<Typed>> {
         }
         let args = args.into_iter().map(|a| output(a).map(|(e, _)| e)).collect::<Result<_>>()?;
         return Ok(Some(call(F::CountNulls(name == "num_nonnulls"), args, I4, Derivation::None)));
+    }
+    if ANY.contains(&name) && args.len() == 1 {
+        let (e, _) = output(args.remove(0))?;
+        return Ok(Some(call(F::ColumnSize, vec![e], I4, Derivation::None)));
     }
     if matches!(name, "quote_literal" | "quote_nullable")
         && let [(_, Ty::Is(t), _)] = args[..]
@@ -316,7 +329,7 @@ pub fn cast_target(name: &str) -> Option<DataType> {
 }
 
 pub fn is_volatile(f: F) -> bool {
-    matches!(f, F::SetConfig | F::RandomRange | F::RandomNormal | F::SetSeed | F::ClockTimestamp | F::TimeOfDay | F::Sleep | F::SleepFor | F::SleepUntil | F::Notify | F::NotifyUsage | F::Channels)
+    matches!(f, F::SetConfig | F::RandomRange | F::RandomNormal | F::SetSeed | F::ClockTimestamp | F::TimeOfDay | F::Sleep | F::SleepFor | F::SleepUntil | F::Notify | F::NotifyUsage | F::Channels | F::Transaction { .. })
 }
 
 // ---------------------------------------------------------------- obliczanie
@@ -410,6 +423,19 @@ pub fn eval(f: F, v: &[Value]) -> Result<Value> {
         }
         F::Sinh | F::Cosh | F::Tanh | F::Asinh | F::Acosh | F::Atanh | F::Cot | F::Sind | F::Cosd | F::Tand | F::Cotd | F::Asind | F::Acosd
         | F::Atand => Ok(Value::Double(trig(f, x(0))?)),
+        F::Erf => Ok(Value::Double(libm::erf(x(0)))),
+        F::Erfc => Ok(Value::Double(libm::erfc(x(0)))),
+        F::Gamma | F::Lgamma => gamma(f, x(0)).map(Value::Double),
+        F::ColumnSize => {
+            let mut bytes = Vec::new();
+            super::codec::put_value(&mut bytes, &v[0]);
+            Ok(count(bytes.len()))
+        }
+        F::NameWithOid => match v[1] {
+            Value::Oid(oid) => Ok(Value::Text(super::system::name_with_oid(s(0), oid))),
+            _ => Err(Error::Corruption("nameconcatoid without a number".into())),
+        },
+        F::Transaction { .. } => unreachable!("computed by func::eval_call"),
         F::Atan2d => Ok(Value::Double(x(0).atan2(x(1)) / 1f64.atan() * 45.0)),
         F::Translate => {
             let (from, to): (Vec<char>, Vec<char>) = (s(1).chars().collect(), s(2).chars().collect());
@@ -687,6 +713,25 @@ fn random_range(low: &Value, high: &Value) -> Result<Value> {
 }
 
 /// Funkcje w stopniach liczone jak w PostgreSQL, żeby okrągłe kąty dawały okrągłe wyniki (`sind(30)` = 0.5).
+/// Bieguny (zero i ujemne liczby całkowite) są przepełnieniem, jak w PostgreSQL.
+fn gamma(f: F, x: f64) -> Result<f64> {
+    let overflow = || sql_err("22003", "value out of range: overflow");
+    if x.is_nan() {
+        return Ok(x);
+    }
+    if f == F::Lgamma {
+        let r = libm::lgamma(x);
+        return if r.is_infinite() && x.is_finite() { Err(overflow()) } else { Ok(r) };
+    }
+    let r = libm::tgamma(x);
+    match r {
+        _ if x == f64::INFINITY => Ok(x),
+        _ if r.is_infinite() || r.is_nan() => Err(overflow()),
+        0.0 => Err(sql_err("22003", "value out of range: underflow")),
+        _ => Ok(r),
+    }
+}
+
 fn trig(f: F, x: f64) -> Result<f64> {
     const RAD: f64 = 0.017_453_292_519_943_295;
     let sin30 = |x: f64| (x * RAD).sin() / (30.0 * RAD).sin() / 2.0;
@@ -1099,7 +1144,7 @@ mod tests {
                 t => panic!("no sample for {t:?}"),
             }
         };
-        for &(_, args, _, f) in TABLE.iter().filter(|r| !r.0.starts_with("pg_sleep")) {
+        for &(_, args, _, f) in TABLE.iter().filter(|r| !r.0.starts_with("pg_sleep") && !matches!(r.3, F::Transaction { .. })) {
             for k in 0..20 {
                 let pick = |(i, t): (usize, &DataType)| {
                     let s = samples(*t);

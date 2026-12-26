@@ -240,6 +240,8 @@ pub const PROCS: &str = "\
 3529 enum_last anyenum anyenum fsff
 3530 enum_range anyarray anyenum,anyenum fsff
 3531 enum_range anyarray anyenum fsff
+6219 erf float8 float8 fitf
+6220 erfc float8 float8 fitf
 2519 every bool bool aiff
 1347 exp float8 float8 fitf
 1732 exp numeric numeric fitf
@@ -286,6 +288,7 @@ pub const PROCS: &str = "\
 3539 format text text,any fsff
 3540 format text text fsff
 1081 format_type text oid,int4 fsff
+6383 gamma float8 float8 fitf
 5044 gcd int4 int4,int4 fitf
 5045 gcd int8 int8,int8 fitf
 5048 gcd numeric numeric,numeric fitf
@@ -573,6 +576,7 @@ pub const PROCS: &str = "\
 1713 length int4 bytea,name fstf
 2010 length int4 bytea fitf
 3711 length int4 tsvector fitf
+6384 lgamma float8 float8 fitf
 1569 like bool text,text fitf
 1571 like bool name,text fitf
 2007 like bool bytea,bytea fitf
@@ -665,6 +669,7 @@ pub const PROCS: &str = "\
 407 name name text fitf
 409 name name bpchar fitf
 1400 name name varchar fitf
+266 nameconcatoid name name,oid fitf
 34 namein name cstring fitf
 35 nameout cstring name fitf
 2422 namerecv name internal fstf
@@ -748,6 +753,7 @@ pub const PROCS: &str = "\
 1264 pg_char_to_encoding int4 name fstf
 810 pg_client_encoding name - fstf
 3815 pg_collation_is_visible bool oid fstf
+1269 pg_column_size int4 any fstf
 2034 pg_conf_load_time timestamptz - fstf
 2093 pg_conversion_is_visible bool oid fstf
 3098 pg_create_restore_point pg_lsn text fvtf
@@ -791,7 +797,10 @@ pub const PROCS: &str = "\
 2708 pg_has_role bool oid,oid,text fstf
 2709 pg_has_role bool name,text fstf
 2710 pg_has_role bool oid,text fstf
+3839 pg_identify_object record oid,oid,int4 fstf
 2998 pg_indexes_size int8 regclass fvtf
+6211 pg_input_error_info record text,text fstf
+6210 pg_input_is_valid bool text,text fstf
 3810 pg_is_in_recovery bool - fvtf
 2855 pg_is_other_temp_schema bool oid fstf
 315 pg_jit_available bool - fvtf
@@ -822,6 +831,7 @@ pub const PROCS: &str = "\
 2325 pg_relation_size int8 regclass fvtf
 2332 pg_relation_size int8 regclass,text fvtf
 4032 pg_sequence_last_value int8 regclass fvtf
+3078 pg_sequence_parameters record oid fstf
 3334 pg_size_bytes int8 text fitf
 2288 pg_size_pretty text int8 fitf
 3166 pg_size_pretty text numeric fitf
@@ -1214,6 +1224,8 @@ pub const PROCS: &str = "\
 3611 tsvectorout cstring tsvector fitf
 3639 tsvectorrecv tsvector internal fitf
 3638 tsvectorsend bytea tsvector fitf
+2943 txid_current int8 - fstf
+3348 txid_current_if_assigned int8 - fstf
 6198 unistr text text fitf
 109 unknownin unknown cstring fitf
 110 unknownout cstring unknown fitf

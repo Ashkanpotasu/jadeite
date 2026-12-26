@@ -12,6 +12,7 @@ use super::order;
 use super::ast::{BinOp, JoinKind, SetKind};
 use super::catalog::{Index, Part, Table};
 use super::interval::Interval;
+use super::sample::Sample;
 use super::codec::{ALL_COLUMNS, Columns, decode_columns, decode_row, push_nullable, push_nullable_collated, row_key};
 use super::collation::Collation;
 use super::plan::LockPlan;
@@ -364,9 +365,35 @@ impl<'a> Cx<'a> {
         filter: Option<&Bound>,
         decode: impl Fn(Place, &[u8], &[u8]) -> Result<(R, Vec<Value>)>,
     ) -> Result<Option<(R, Vec<Value>)>> {
+        if let Some(s) = &t.sample {
+            return self.next_sampled(cursor, t, s, filter, decode);
+        }
         loop {
             let Some(found) = cursor.next_with(t, &mut *self.source.borrow_mut(), &decode)? else { return Ok(None) };
             if self.accepts(filter, &found.1)? {
+                return Ok(Some(found));
+            }
+        }
+    }
+
+    /// Jak [`Cx::next_entry`] przy `TABLESAMPLE`: o próbie decyduje klucz wiersza, więc wychodzi ta sama każdą drogą dostępu.
+    #[cold]
+    #[inline(never)]
+    fn next_sampled<R>(
+        &self,
+        cursor: &mut Cursor,
+        t: &Table,
+        sample: &Sample,
+        filter: Option<&Bound>,
+        decode: impl Fn(Place, &[u8], &[u8]) -> Result<(R, Vec<Value>)>,
+    ) -> Result<Option<(R, Vec<Value>)>> {
+        let decode = |p: Place, k: &[u8], v: &[u8]| if sample.takes(p.table.id, k) { decode(p, k, v).map(Some) } else { Ok(None) };
+        loop {
+            interrupt::check()?;
+            let Some(found) = cursor.next_with(t, &mut *self.source.borrow_mut(), decode)? else { return Ok(None) };
+            if let Some(found) = found
+                && self.accepts(filter, &found.1)?
+            {
                 return Ok(Some(found));
             }
         }
@@ -498,6 +525,13 @@ impl RunSubquery for Cx<'_> {
 
     fn graph_pages(&self, ix: &Index) -> Result<u64> {
         super::hnsw::pages(&mut *self.source.borrow_mut(), ix)
+    }
+
+    fn transaction_number(&self) -> Option<u64> {
+        match &self.writer {
+            Some(w) => w.borrow().transaction_number(),
+            None => self.source.borrow().transaction_number(),
+        }
     }
 
     fn run(&self, q: &Subquery, left: Option<&Value>, row: &[Value]) -> Result<Value> {

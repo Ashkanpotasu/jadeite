@@ -104,8 +104,12 @@ impl<'db> Session<'db> {
     pub fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
         let p = self.db.sql.prepare(sql, params)?;
         if p.is_session_command() && !p.is_select() {
-            self.command(&p)?;
+            self.command(&p, sql)?;
             return Ok(0);
+        }
+        if p.runs_prepared() {
+            let (text, values) = self.expand(&p, sql, params)?;
+            return self.execute(&text, &values);
         }
         if let Some(path) = p.backup_target(params)? {
             self.check_superuser("back up the database")?;
@@ -127,9 +131,28 @@ impl<'db> Session<'db> {
         result
     }
 
+    /// `EXECUTE` zamienione na przygotowaną instrukcję i wartości jej parametrów.
+    #[cold]
+    fn expand(&self, p: &Prepared, sql: &str, params: &[Value]) -> Result<(String, Vec<Value>)> {
+        self.db.sql.expand(&mut self.db.pager.snapshot().view(), false, p, sql, params, &self.handle.current())
+    }
+
     /// `SET`, `RESET`, `SHOW`, `LISTEN` i podobne.
-    fn command(&self, p: &Prepared) -> Result<Option<Rows<'static>>> {
+    fn command(&self, p: &Prepared, sql: &str) -> Result<Option<Rows<'static>>> {
         let snap = self.db.pager.snapshot();
+        if p.is_prepare() {
+            return self.db.sql.define(&mut snap.view(), false, p, sql, &self.handle.current()).map(|()| None);
+        }
+        if p.discards_all() {
+            if self.handle.block_owner().is_some() {
+                return Err(sql::discard_in_transaction());
+            }
+            p.session_command_in(&self.handle, self.db.pager.sync_mode(), self.db.sql.role_source(&mut snap.view()))?;
+            if let Some(t) = self.handle.current().temp() {
+                t.advisory.release_all(self.db.sql.advisory());
+            }
+            return self.execute("DISCARD TEMP", &[]).map(|_| None);
+        }
         p.session_command_in(&self.handle, self.db.pager.sync_mode(), self.db.sql.role_source(&mut snap.view()))
     }
 
@@ -140,7 +163,11 @@ impl<'db> Session<'db> {
             if !p.is_select() {
                 return Err(sql::no_rows());
             }
-            return self.command(&p)?.ok_or_else(sql::no_rows)?.into_ready();
+            return self.command(&p, sql)?.ok_or_else(sql::no_rows)?.into_ready();
+        }
+        if p.runs_prepared() {
+            let (text, values) = self.expand(&p, sql, params)?;
+            return self.query(&text, &values);
         }
         let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
         let result = self.db.query_prepared(&p, sql, params, &self.handle.current(), owner);
@@ -235,7 +262,7 @@ impl<'db> Session<'db> {
     pub fn lock_rows(&self, sql: &str, params: &[Value]) -> Result<Option<Rows<'static>>> {
         let p = self.db.sql.prepare(sql, params)?;
         let Some(owner) = self.handle.block_owner() else { return Ok(None) };
-        if p.lock().is_none() || p.has_modifying_cte() || p.changes_state() || self.db.sql.calls_writer(&mut self.db.pager.snapshot().view(), false, &p)? {
+        if p.lock().is_none() || p.locks_tables().is_some() || p.has_modifying_cte() || p.changes_state() || self.db.sql.calls_writer(&mut self.db.pager.snapshot().view(), false, &p)? {
             return Ok(None);
         }
         let locks = &self.db.locks;
@@ -246,7 +273,7 @@ impl<'db> Session<'db> {
                 locks.pass_gate(owner)?;
             }
             let mut view = self.db.take_writer(owner, nowait).map_err(|e| match e {
-                Error::Busy if nowait.is_some() => sql::lock_not_available(),
+                Error::Busy if nowait.is_some() => crate::error::sql_err("55P03", p.lock().map_or("", |l| l.unavailable())),
                 e => e,
             })?;
             let guard = rowlock::enter(locks, owner, Keep::Selected, true);

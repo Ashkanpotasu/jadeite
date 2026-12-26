@@ -395,7 +395,7 @@ fn old_files_accept_comments() {
         let file = TempFile::new(version);
         std::fs::copy(&source, &file.0).unwrap();
         let db = Db::open(&file.0).unwrap();
-        let sql = "SELECT table_schema, table_name FROM information_schema.tables WHERE table_type = 'BASE TABLE' ORDER BY 1, 2 LIMIT 1";
+        let sql = "SELECT table_schema, table_name FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND table_schema <> 'pg_catalog' ORDER BY 1, 2 LIMIT 1";
         let table = db.query(sql, &[]).unwrap().next().unwrap().unwrap();
         run(&db, &format!("COMMENT ON TABLE {}.{} IS 'old'", table[0], table[1]));
         run(&db, "COMMENT ON SCHEMA public IS 'standard public schema'");

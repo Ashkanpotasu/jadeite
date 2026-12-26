@@ -34,6 +34,11 @@ pub(in crate::sql) fn unset(i: usize) -> Typed {
     })
 }
 
+/// Czy instrukcja jest tylko opisywana (parametry mogą nie mieć wartości)?
+pub(in crate::sql) fn describing() -> bool {
+    TYPES.with_borrow(Option::is_some)
+}
+
 /// Kontekst nadał parametrowi typ. Liczy się pierwszy.
 pub(in crate::sql) fn infer(i: usize, ty: DataType) {
     TYPES.with_borrow_mut(|t| {
@@ -231,19 +236,19 @@ impl Open {
     }
 }
 
-pub(in crate::sql) fn describe<P: PageRead>(p: &mut P, env: Env, stmt: &Statement, returns_rows: bool) -> Result<Description> {
-    struct Reset;
-    impl Drop for Reset {
+pub(in crate::sql) fn describe<P: PageRead>(p: &mut P, env: Env, stmt: &Statement, returns_rows: bool, types: &[Option<DataType>]) -> Result<Description> {
+    // opis `EXECUTE` opisuje w środku przygotowaną instrukcję
+    struct Restore(Option<Vec<Option<DataType>>>);
+    impl Drop for Restore {
         fn drop(&mut self) {
-            TYPES.set(None);
+            TYPES.set(self.0.take());
         }
     }
-    TYPES.set(Some(env.params.iter().map(Value::data_type).collect()));
-    let _reset = Reset;
+    let _restore = Restore(TYPES.replace(Some(types.to_vec())));
     let columns = statement(p, env, stmt)?;
     let params = TYPES.take().unwrap_or_default().into_iter().map(|t| t.unwrap_or(DataType::Text)).collect();
     // `CALL` daje wiersz tylko wtedy, gdy procedura ma parametry `OUT`
-    let returns_rows = returns_rows || matches!(stmt, Statement::Call { .. }) && !columns.is_empty();
+    let returns_rows = returns_rows || matches!(stmt, Statement::Call { .. } | Statement::Execute(_)) && !columns.is_empty();
     Ok(Description { params, columns: returns_rows.then_some(columns), enums: enum_type::current(), domains: domain::current() })
 }
 
@@ -280,6 +285,7 @@ pub(super) fn statement<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> R
             Ok(Vec::new())
         }
         Statement::Copy(c) => super::copy::describe_source(p, env, c).map(|()| super::copy::columns()),
+        Statement::Execute(x) => crate::sql::prepared::describe(p, env, x),
         Statement::CreateTableAs(c) => statement(p, env, &c.query).map(|_| Vec::new()),
         _ => Ok(Vec::new()), // pozostałe instrukcje nie mają wyrażeń, w których parametr dostałby typ
     }

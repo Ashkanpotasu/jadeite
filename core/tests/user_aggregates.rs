@@ -209,9 +209,10 @@ fn dependencies_and_names() {
     run(&db, &["CREATE FUNCTION add(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT 0'"]);
     assert_eq!(one(&db, "SELECT tools.total(n), total0(n) FROM t"), "29|29");
     assert_eq!(
-        one(&db, "SELECT routine_schema, specific_name, routine_type, data_type, external_language FROM information_schema.routines WHERE routine_type IS NULL ORDER BY 1, 2"),
+        one(&db, "SELECT routine_schema, replace(p.oid::regprocedure::text, 'tools.', ''), routine_type, data_type, external_language FROM information_schema.routines \
+              JOIN pg_proc p ON specific_name = nameconcatoid(proname, p.oid) WHERE routine_type IS NULL ORDER BY 1, 2"),
         "public|listed(text)|NULL|ARRAY|INTERNAL;public|loose(integer)|NULL|integer|INTERNAL;public|rows_seen()|NULL|bigint|INTERNAL;\
-         public|total0(integer)|NULL|integer|INTERNAL;public|weighted(integer, integer)|NULL|numeric|INTERNAL;tools|total(integer)|NULL|integer|INTERNAL"
+         public|total0(integer)|NULL|integer|INTERNAL;public|weighted(integer,integer)|NULL|numeric|INTERNAL;tools|total(integer)|NULL|integer|INTERNAL"
     );
     db.check_integrity().unwrap();
     run(&db, &["DROP FUNCTION tools.add CASCADE"]);

@@ -987,6 +987,14 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
             return Ok(best.unwrap_or(Value::Null));
         }
         Scalar::Random => return Ok(Value::Double(random()?)),
+        Scalar::Table(super::builtin::F::Transaction { assign }) => {
+            // bez pisarza numeru nie ma: `txid_current()` samo wymaga pisarza, więc zostaje tu tylko transakcja tylko do odczytu
+            return match cx.and_then(|cx| cx.transaction_number()) {
+                Some(n) => Ok(Value::BigInt(n as i64)),
+                None if assign => Err(sql_err("25006", "cannot assign a transaction number in a read-only transaction")),
+                None => Ok(Value::Null),
+            };
+        }
         Scalar::Table(f) => return super::builtin::eval(f, &v),
         Scalar::Range(f) => return super::rangefn::eval(f, v),
         // `format(wzorzec, VARIADIC tablica)`: elementy tablicy to kolejne argumenty

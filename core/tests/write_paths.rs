@@ -178,6 +178,13 @@ fn state(db: &Db, done: jadeite::Result<()>) -> String {
     out
 }
 
+/// `PREPARE` i `EXECUTE`: tekst jest wykonywany drugi raz, już jako zapamiętana instrukcja.
+fn prepared(db: &Db, sql: &str) -> jadeite::Result<()> {
+    let s = db.session();
+    s.execute(&format!("PREPARE p AS {sql}"), &[])?;
+    s.execute("EXECUTE p", &[]).map(drop)
+}
+
 fn inserts(db: &Db, path: usize, rows: &[Row]) -> Option<jadeite::Result<()>> {
     let names = COLUMNS.join(", ");
     let run = |sql: String, params: &[Value]| Some(db.execute(&sql, params).map(drop));
@@ -194,6 +201,7 @@ fn inserts(db: &Db, path: usize, rows: &[Row]) -> Option<jadeite::Result<()>> {
         4 => run(format!("DO $$ BEGIN INSERT INTO t ({names}) VALUES {}; END $$", lists(rows)), &[]),
         5 => run(format!("WITH c AS (SELECT 1) INSERT INTO t ({names}) VALUES {} RETURNING t, old", lists(rows)), &[]),
         6 => query(format!("WITH c AS (INSERT INTO t ({names}) VALUES {} RETURNING *) SELECT count(*) FROM c", lists(rows))),
+        10 => Some(prepared(db, &format!("INSERT INTO t ({names}) VALUES {} RETURNING id", lists(rows)))),
         _ if rows.len() > 1 => None,
         7 => run(format!("INSERT INTO t ({names}) SELECT {}", rows[0].join(", ")), &[]),
         8 => {
@@ -223,6 +231,7 @@ fn updates(db: &Db, path: usize, id: &str, from: usize, new: &Row) -> Option<jad
         4 => run(format!("DO $$ BEGIN UPDATE t SET {set} WHERE id = {id}; END $$")),
         5 => query(format!("WITH c AS (UPDATE t SET {set} WHERE id = {id} RETURNING *) SELECT count(*) FROM c")),
         6 => run(format!("UPDATE t SET {set} WHERE id + 0 = {id}")),
+        7 => Some(prepared(db, &format!("UPDATE t SET {set} WHERE id = {id}"))),
         _ => {
             db.execute("CREATE VIEW v AS SELECT * FROM t WHERE id > 0", &[]).unwrap();
             run(format!("UPDATE v SET {set} WHERE id = {id}"))
@@ -257,7 +266,7 @@ fn every_write_path_gives_the_same_result() {
         let start: Vec<Row> = (0..rng.next(6)).map(|_| row(&mut rng)).collect();
         let new: Vec<Row> = (0..if rng.chance(2) { 1 } else { 1 + rng.next(4) }).map(|_| row(&mut rng)).collect();
         let (id, from) = (rng.pick(&["1", "2", "3", "5"]), usize::from(!rng.chance(4)));
-        for (kind, paths) in [("insert", 10), ("update", 8)] {
+        for (kind, paths) in [("insert", 11), ("update", 9)] {
             let mut wanted = None;
             for path in 0..paths {
                 let db = database(&schema, &start);

@@ -147,6 +147,7 @@ Tried since 0.10.0 with an application that uses schemas, an enum, a domain, tri
     ```
 
     The database must already have its schema, so run Flyway or Liquibase first. The generator warns about the database version ("Database version is older"); ignore it.
+    Since 0.14.0 jOOQ's own `org.jooq.meta.postgres.PostgresDatabase` works too; exclude `pg_catalog.*` as well then.
 - **Jdbi** 3 and **MyBatis** work as with any JDBC driver.
 
 ## Time zone

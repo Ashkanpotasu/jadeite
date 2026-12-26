@@ -1996,6 +1996,13 @@ impl PageRead for Source<'_> {
     fn has_private_schema(&self) -> bool {
         matches!(self, Source::Borrowed(p) if p.has_private_schema())
     }
+
+    fn transaction_number(&self) -> Option<u64> {
+        match self {
+            Source::Borrowed(p) => p.transaction_number(),
+            _ => None,
+        }
+    }
 }
 
 impl<'a> Iter<'a> {

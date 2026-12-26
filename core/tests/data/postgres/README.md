@@ -20,6 +20,7 @@ Role należą w PostgreSQL do całego serwera, nie do bazy, więc plik, który j
 Gdy pierwsza niepusta linia pliku to `-- mode: statements`, każda linia jest uruchamiana jako pełna instrukcja SQL
 (bez dopisywania `SELECT`), w osobnej, świeżej bazie (`jd_probe` w CI, `Db::memory()` w teście). Służy to do sondowania
 funkcji, procedur, bloków `DO` i wyzwalaczy (`routines.sql`, `triggers.sql`, `schemas.sql`, `plpgsql.sql`) oraz zapytań, tabel i zależności (`queries.sql`, `ddl.sql`, `dependencies.sql`).
+`;; ` w linii rozdziela kilka instrukcji wykonywanych w jednej transakcji i sesji (`prepared.sql`); wyniki idą jeden pod drugim.
 
 Sortowania `jd_ci` (bez wielkości liter), `jd_ai` (także bez akcentów) i `jd_num` (liczby w tekście według wartości) tworzy
 przed uruchomieniem zadanie CI, a w Jadeite test.

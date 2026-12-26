@@ -645,6 +645,14 @@ pub enum Statement {
     Reindex(Reindex),
     /// `VACUUM [(opcje)] [tabela ...]`.
     Vacuum(Vacuum),
+    /// `ANALYZE [(opcje)] [tabela ...]`: nic nie robi, sprawdza tylko nazwy.
+    Analyze(Vec<ObjectName>),
+    Prepare(Box<Prepare>),
+    Execute(Box<Execute>),
+    /// `DEALLOCATE [PREPARE] nazwa | ALL`.
+    Deallocate(Option<String>),
+    Discard(Discard),
+    LockTable(LockTable),
     CreateFunction(Box<CreateFunction>),
     CreateAggregate(Box<CreateAggregate>),
     /// `DROP FUNCTION|PROCEDURE|ROUTINE [IF EXISTS] nazwa [(typy)], ... [CASCADE | RESTRICT]`.
@@ -746,6 +754,63 @@ pub enum Reindex {
     Schema(Name),
     /// Wszystkie tabele (`DATABASE`, `SYSTEM` – nie ma tabel systemowych, więc nic).
     Everything { system: bool },
+}
+
+/// `PREPARE nazwa [(typ, ...)] AS instrukcja`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prepare {
+    pub name: String,
+    pub types: Vec<TypeName>,
+    /// Tekst za `AS`, już sprawdzony przez parser.
+    pub text: String,
+    /// Gdzie ten tekst się zaczyna.
+    pub start: usize,
+}
+
+/// `EXECUTE nazwa [(wyrażenie, ...)]` i jego miejsce w tekście, w które wejdzie przygotowana instrukcja.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Execute {
+    pub name: String,
+    pub args: Vec<Expr>,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Co zapomina `DISCARD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Discard {
+    All,
+    Plans,
+    Sequences,
+    Temp,
+}
+
+/// `LOCK [TABLE] [ONLY] nazwa [, ...] [IN tryb MODE] [NOWAIT]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LockTable {
+    pub tables: Vec<ObjectName>,
+    pub mode: TableLock,
+    pub nowait: bool,
+}
+
+/// Tryby `LOCK TABLE`, od najsłabszego.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TableLock {
+    AccessShare,
+    RowShare,
+    RowExclusive,
+    ShareUpdateExclusive,
+    Share,
+    ShareRowExclusive,
+    Exclusive,
+    AccessExclusive,
+}
+
+impl TableLock {
+    /// Czy przy tym trybie nikt inny nie może zmieniać wierszy?
+    pub fn stops_writers(self) -> bool {
+        self >= TableLock::Share
+    }
 }
 
 /// `VACUUM [(opcje)] [tabela [(kolumna ...)] ...]`.
@@ -1081,6 +1146,15 @@ pub struct TableRef {
     pub alias: Option<String>,
     /// `ONLY`: bez wierszy z partycji.
     pub only: bool,
+    /// `TABLESAMPLE metoda (argumenty) [REPEATABLE (ziarno)]`.
+    pub sample: Option<Box<TableSample>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableSample {
+    pub method: ObjectName,
+    pub args: Vec<Expr>,
+    pub seed: Option<Expr>,
 }
 
 impl TableRef {
@@ -1217,6 +1291,11 @@ pub enum ConflictAction {
     Nothing,
     Update {
         set: Vec<Assignment>,
+        filter: Option<Expr>,
+    },
+    /// `DO SELECT [FOR UPDATE...] [WHERE ...]`: istniejący wiersz trafia do `RETURNING`.
+    Select {
+        lock: Option<LockStrength>,
         filter: Option<Expr>,
     },
 }

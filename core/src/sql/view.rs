@@ -1247,6 +1247,9 @@ fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Resu
     if r.system() {
         return Ok(Err(SINGLE));
     }
+    if r.sample.is_some() {
+        return Ok(Err("Views containing TABLESAMPLE are not automatically updatable."));
+    }
     let (base, shape) = match session.view(&r.name)? {
         Some(v) if v.materialized => return Ok(Err(SINGLE)),
         Some(v) => {

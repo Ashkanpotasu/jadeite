@@ -394,16 +394,17 @@ fn returning_calls_functions() {
 fn metadata() {
     let db = db(&[TAX, "CREATE FUNCTION tax(a int[], real) RETURNS varchar(5)[] STRICT LANGUAGE sql AS $$ SELECT '{}'::text[] $$"]);
     assert_eq!(
-        rows(&db, "SELECT routine_name, specific_name, routine_type, data_type, type_udt_name, external_language, is_deterministic, is_null_call FROM information_schema.routines ORDER BY 2 DESC"),
-        ["tax|tax(numeric, integer)|FUNCTION|numeric|numeric|SQL|YES|NO", "tax|tax(integer[], real)|FUNCTION|ARRAY|_varchar|SQL|NO|YES"]
+        rows(&db, "SELECT routine_name, p.oid::regprocedure, specific_name = nameconcatoid(proname, p.oid), routine_type, data_type, type_udt_name, external_language, is_deterministic, is_null_call \
+             FROM information_schema.routines JOIN pg_proc p ON specific_name = proname || '_' || p.oid ORDER BY 2::text DESC"),
+        ["tax|tax(numeric,integer)|true|FUNCTION|numeric|numeric|SQL|YES|NO", "tax|tax(integer[],real)|true|FUNCTION|ARRAY|_varchar|SQL|NO|YES"]
     );
     assert_eq!(
-        rows(&db, "SELECT specific_name, ordinal_position, parameter_mode, parameter_name, data_type, udt_name FROM information_schema.parameters ORDER BY 1 DESC, 2"),
-        ["tax(numeric, integer)|1|IN|price|numeric|numeric", "tax(numeric, integer)|2|IN|rate|integer|int4", "tax(integer[], real)|1|IN|a|ARRAY|_int4", "tax(integer[], real)|2|IN|NULL|real|float4"]
+        rows(&db, "SELECT ordinal_position, parameter_mode, parameter_name, data_type, udt_name FROM information_schema.parameters ORDER BY specific_name, 1"),
+        ["1|IN|price|numeric|numeric", "2|IN|rate|integer|int4", "1|IN|a|ARRAY|_int4", "2|IN|NULL|real|float4"]
     );
 }
 
-/// `specific_name` musi się nadawać do `DROP FUNCTION` dla każdego typu (tak usuwa funkcje Flyway).
+/// `regprocedure` i `specific_name` z metadanych JDBC nadają się do `DROP FUNCTION` dla każdego typu.
 #[test]
 fn every_type_as_an_argument() {
     let types = [
@@ -418,7 +419,14 @@ fn every_type_as_an_argument() {
         assert_eq!(one(&db, &format!("SELECT f(NULL::{t})")), "NULL", "{t}");
     }
     db.check_integrity().unwrap();
-    for signature in rows(&db, "SELECT specific_name FROM information_schema.routines") {
+    let shown = jadeite::catalog_scope(|| rows(&db, "SELECT specific_name FROM information_schema.routines"));
+    let sorted = |mut names: Vec<String>| {
+        names.sort();
+        names
+    };
+    let short = shown.iter().map(|s| s.replace(", ", ",")).collect();
+    assert_eq!(sorted(rows(&db, "SELECT oid::regprocedure FROM pg_proc WHERE proname = 'f'")), sorted(short));
+    for signature in shown {
         db.execute(&format!("DROP FUNCTION {signature}"), &[]).unwrap_or_else(|e| panic!("{signature}: {e}"));
     }
     assert_eq!(one(&db, "SELECT count(*) FROM information_schema.routines"), "0");

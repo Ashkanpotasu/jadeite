@@ -38,8 +38,34 @@ fn result(session: &Session, expr: &str) -> String {
     format_rows(rows)
 }
 
+/// Kilka instrukcji rozdzielonych `;;`: jedna transakcja, jak przy `psql -c 'a; b'`. Wyniki idą jeden pod drugim.
+fn statements_result(session: &Session, parts: &str) -> String {
+    let mut tx = session.begin().unwrap();
+    let mut out = Vec::new();
+    for stmt in parts.split(";; ") {
+        let rows = session.describe(stmt).and_then(|i| {
+            // o wyniku `EXECUTE` decyduje przygotowana instrukcja
+            let reads = i.returns_rows || i.executes && tx.describe(stmt, &[])?.columns.is_some_and(|c| !c.is_empty());
+            match reads {
+                true => tx.query(stmt, &[]).map(|r| format_rows(r.map(|row| row.map(|x| x.values().to_vec())).collect())),
+                false => tx.execute(stmt, &[]).map(|_| String::new()),
+            }
+        });
+        match rows {
+            Ok(r) if r.starts_with("ERROR ") => return r,
+            Ok(r) if r.is_empty() => {}
+            Ok(r) => out.push(r),
+            Err(e) => return format!("ERROR {}", e.sqlstate()),
+        }
+    }
+    tx.commit().map_or_else(|e| format!("ERROR {}", e.sqlstate()), |()| out.join("\\n"))
+}
+
 /// Wynik całej instrukcji SQL w trybie `-- mode: statements`.
 fn statement_result(session: &Session, stmt: &str) -> String {
+    if stmt.contains(";; ") {
+        return statements_result(session, stmt);
+    }
     // `COPY` z plikami: w PostgreSQL leżą w /tmp serwera, u nas w katalogu tymczasowym (na Windowsie /tmp nie ma)
     let local = stmt.replace("'/tmp/", &format!("'{}/", std::env::temp_dir().display()));
     let stmt = if stmt.starts_with("COPY") { local.as_str() } else { stmt };

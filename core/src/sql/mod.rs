@@ -69,6 +69,8 @@ pub(crate) use roles::{Logins, RoleSource, change::in_script, wrong_login};
 pub(crate) use encode::plain_base64 as decode_base64;
 mod rowcmp;
 mod run;
+mod prepared;
+mod sample;
 mod seqmem;
 mod sets;
 mod settings;
@@ -118,6 +120,7 @@ pub(crate) use settings::Marked;
 pub(crate) use ast::Statement;
 pub(crate) use seqmem::current_session;
 pub use system::catalog_scope;
+pub(crate) use prepared::{discard_in_transaction, lock_outside_transaction};
 pub use routine::{Notice, collect_notices};
 pub(crate) use exec::copy_piece;
 pub(crate) use routine::{emit_notice, forget_notices, notice_count, warn};
@@ -207,7 +210,10 @@ pub struct StatementInfo {
     /// `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT` – tylko w transakcji ([`Transaction::savepoint`](crate::Transaction::savepoint)).
     pub savepoint: Option<SavepointCommand>,
     /// `SET ROLE` albo `SET SESSION AUTHORIZATION`: w trwającej transakcji piszącej wykonaj je w niej, bo może używać roli, którą utworzyła.
+    /// To samo dotyczy `PREPARE`: może czytać tabelę, którą utworzyła ta transakcja.
     pub role: bool,
+    /// `EXECUTE` instrukcji z `PREPARE`. Co ona robi, wie dopiero sesja, więc reszta opisu jest wtedy tylko przypuszczeniem.
+    pub executes: bool,
 }
 
 /// Opis indeksu ([`Db::indexes`](crate::Db::indexes)) – dla `DatabaseMetaData.getIndexInfo` w sterowniku JDBC.
@@ -285,12 +291,6 @@ fn indexes(p: &mut dyn PageRead, settings: &Settings) -> Result<Vec<IndexInfo>> 
     Ok(out)
 }
 
-/// `FOR UPDATE NOWAIT`, gdy pisze ktoś inny: pisarz mógł zmienić właśnie ten wiersz, więc NOWAIT nie czeka także na niego.
-pub fn lock_not_available() -> crate::Error {
-    sql_err("55P03", "could not obtain lock on row: another transaction is writing")
-}
-
-
 /// Blokada wierszy w SELECT. Naraz pisze jedna transakcja, więc blokadą jest sama transakcja pisząca:
 /// SELECT ... FOR UPDATE ją bierze (czekając do `busy_timeout`, z `NOWAIT` – wcale) i trzyma do końca.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +299,16 @@ pub struct RowLock {
     pub clause: &'static str,
     /// Któraś klauzula ma `NOWAIT`: zamiast czekać na innego pisarza – błąd 55P03.
     pub nowait: bool,
+}
+
+impl RowLock {
+    /// Komunikat 55P03, gdy pisze ktoś inny: mógł zmienić właśnie ten wiersz albo tę tabelę, więc `NOWAIT` nie czeka także na niego.
+    pub fn unavailable(&self) -> &'static str {
+        match self.clause {
+            "LOCK TABLE" => "could not obtain lock on relation: another transaction is writing",
+            _ => "could not obtain lock on row: another transaction is writing",
+        }
+    }
 }
 
 /// Instrukcja gotowa do wykonania (sparsowana, z właściwą liczbą parametrów).
@@ -338,11 +348,19 @@ impl Prepared {
 
     /// `SET`, `RESET` albo `SHOW`: zmienia lub czyta ustawienia sesji, bez dotykania bazy.
     pub fn is_session_command(&self) -> bool {
-        matches!(self.0.stmt, ast::Statement::Set { .. } | ast::Statement::Reset { .. } | ast::Statement::Show { .. } | ast::Statement::SetRole { .. }) || self.is_notification()
+        matches!(self.0.stmt, ast::Statement::Set { .. } | ast::Statement::Reset { .. } | ast::Statement::Show { .. } | ast::Statement::SetRole { .. })
+            || self.is_notification()
+            || self.is_forgetting()
+            || self.is_prepare()
     }
 
     fn is_notification(&self) -> bool {
         matches!(self.0.stmt, ast::Statement::Listen(_) | ast::Statement::Unlisten(_) | ast::Statement::Notify { .. })
+    }
+
+    /// `DEALLOCATE` i `DISCARD`; ten z `TEMP` usuwa tabele, więc jest zwykłą zmianą schematu.
+    fn is_forgetting(&self) -> bool {
+        matches!(&self.0.stmt, ast::Statement::Deallocate(_) | ast::Statement::Discard(ast::Discard::All | ast::Discard::Plans | ast::Discard::Sequences))
     }
 
     /// Czy zapytanie woła wprost `pg_notify`?
@@ -366,6 +384,9 @@ impl Prepared {
         if self.is_notification() {
             return Err(crate::notify::no_session("LISTEN/NOTIFY"));
         }
+        if self.is_forgetting() || self.is_prepare() {
+            return Err(prepared::no_session());
+        }
         settings::command(&self.0.stmt, session, local, sync, known)
     }
 
@@ -373,6 +394,9 @@ impl Prepared {
     pub(crate) fn session_command_in(&self, handle: &SessionHandle, sync: SyncMode, known: RoleSource) -> Result<Option<Rows<'static>>> {
         if self.is_notification() {
             return handle.notify(&self.0.stmt).map(|()| None);
+        }
+        if self.is_forgetting() {
+            return handle.forget(&self.0.stmt, sync, known).map(|()| None);
         }
         handle.command(&self.0.stmt, sync, known)
     }
@@ -461,7 +485,7 @@ impl Prepared {
 
     /// Instrukcja, którą wykonuje sama transakcja, a nie executor.
     pub fn drives_transaction(&self) -> bool {
-        matches!(self.0.stmt, ast::Statement::Savepoint(_) | ast::Statement::RunScript { .. })
+        matches!(self.0.stmt, ast::Statement::Savepoint(_) | ast::Statement::RunScript { .. }) || self.runs_prepared()
     }
 
     /// `RUNSCRIPT` – wykonuje je transakcja, instrukcja po instrukcji.
@@ -495,6 +519,7 @@ impl Prepared {
     pub fn lock(&self) -> Option<RowLock> {
         match (&self.0.stmt, self.0.lock) {
             (ast::Statement::Select(_), Some((strength, nowait))) => Some(RowLock { clause: strength.clause(), nowait }),
+            (ast::Statement::LockTable(l), _) if l.nowait => Some(RowLock { clause: "LOCK TABLE", nowait: true }),
             _ => None,
         }
     }
@@ -590,7 +615,7 @@ impl Shared {
         if !writes {
             writes = self.calls_writer(p, false, &prepared)?;
         }
-        Ok(StatementInfo { params: prepared.0.params, returns_rows: prepared.returns_rows(), writes, lock: prepared.lock(), session, constraints, backup: prepared.is_backup(), call: prepared.is_call(), savepoint, role: prepared.sets_role() })
+        Ok(StatementInfo { params: prepared.0.params, returns_rows: prepared.returns_rows(), writes, lock: prepared.lock(), session, constraints, backup: prepared.is_backup(), call: prepared.is_call(), savepoint, role: prepared.sets_role() || prepared.is_prepare(), executes: prepared.runs_prepared() })
     }
 
     pub fn prepare(&self, sql: &str, params: &[Value]) -> Result<Prepared> {
@@ -680,6 +705,13 @@ impl Shared {
     /// Typy parametrów i kolumny wyniku bez wykonania instrukcji. `private`: transakcja zmieniła schemat.
     pub fn describe_in<P: PageRead>(&self, p: &mut P, private: bool, sql: &str, params: &[Value], settings: &Settings) -> Result<Description> {
         let prepared = self.prepare(sql, params)?;
+        let types: Vec<_> = params.iter().map(Value::data_type).collect();
+        self.describe_typed(p, private, &prepared, sql, params, &types, settings)
+    }
+
+    /// Jak [`describe_in`](Self::describe_in), z typami parametrów znanymi mimo braku wartości.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn describe_typed<P: PageRead>(&self, p: &mut P, private: bool, prepared: &Prepared, sql: &str, params: &[Value], types: &[Option<DataType>], settings: &Settings) -> Result<Description> {
         let clock = OnceCell::new();
         routine::enter();
         let _zone = (settings.zone.is_some() || !zone::is_default()).then(|| zone::enter(&settings.zone));
@@ -688,7 +720,7 @@ impl Shared {
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
         composite::check_params(params)?;
         let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
-        exec::describe(p, env, &prepared.0.stmt, prepared.returns_rows()).map_err(|e| e.with_char_position(sql))
+        exec::describe(p, env, &prepared.0.stmt, prepared.returns_rows(), types).map_err(|e| e.with_char_position(sql))
     }
 
     /// Wstawia do `params` (na razie NULL-e) wartości `open`, których typ wyznacza instrukcja – patrz [`Open`].

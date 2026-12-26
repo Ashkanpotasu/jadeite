@@ -361,7 +361,7 @@ public final class JadeiteDatabase extends AbstractDatabase {
 
     /** Funkcje, procedury i agregaty (bez rodzaju) bez funkcji wyzwalaczy; {@code returns_rows}: wynik ma kilka kolumn, więc w jOOQ jest tabelą. Kolumny za {@code overload} czyta klasa bazowa {@link JadeiteRoutine}. */
     private static final String ROUTINES = """
-            SELECT r.*, r.type_udt_schema AS udt_schema, r.type_udt_name AS udt_name,
+            SELECT specific_schema, specific_name, routine_schema, routine_name, routine_type, data_type, type_udt_schema, type_udt_name, row_type, r.type_udt_schema AS udt_schema, r.type_udt_name AS udt_name,
               routine_type IS NOT DISTINCT FROM 'FUNCTION' AND (row_type OR data_type = 'record') AS returns_rows,
               CASE WHEN count(*) OVER (PARTITION BY routine_name) > 1 THEN row_number() OVER (PARTITION BY routine_name ORDER BY specific_name) END AS overload,
               routine_type IS NULL AS is_agg, NULL::integer AS character_maximum_length, NULL::integer AS numeric_precision, NULL::integer AS numeric_scale

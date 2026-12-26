@@ -7,8 +7,10 @@ use super::ast::{Action, ArgMode, CheckOption, Deferral, Identity, Language, Ret
 use super::catalog::{self, Column, Table, Types};
 use super::expr::{Binder, Session};
 use super::interval::IntervalFields;
+use super::pg::columns::CATALOGS;
 use super::privileges::{self, Kind, Object, lists};
 use super::roles::Via;
+use super::routine::Function;
 use super::temp;
 use super::types::{DataType, Value};
 use crate::error::Result;
@@ -189,11 +191,15 @@ fn spec(name: &str) -> Option<&'static str> {
         "routines" => {
             "specific_catalog specific_schema specific_name routine_catalog routine_schema routine_name routine_type data_type \
              type_udt_catalog type_udt_schema type_udt_name routine_body routine_definition external_language is_deterministic \
-             sql_data_access is_null_call schema_level_routine security_type"
+             sql_data_access is_null_call schema_level_routine security_type module_catalog module_schema module_name udt_catalog udt_schema udt_name \
+             #character_maximum_length #character_octet_length #numeric_precision #numeric_precision_radix #numeric_scale \
+             #datetime_precision interval_type #interval_precision"
         }
         "parameters" => {
             "specific_catalog specific_schema specific_name #ordinal_position parameter_mode is_result as_locator parameter_name \
-             data_type udt_catalog udt_schema udt_name parameter_default"
+             data_type udt_catalog udt_schema udt_name parameter_default \
+             #character_maximum_length #character_octet_length #numeric_precision #numeric_precision_radix #numeric_scale \
+             #datetime_precision interval_type #interval_precision"
         }
         "triggers" => {
             "trigger_catalog trigger_schema trigger_name event_manipulation event_object_catalog event_object_schema \
@@ -438,7 +444,6 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
                 }
             }
         }
-        // `specific_name` w PostgreSQL to nazwa z numerem wewnętrznym; u nas nazwa z typami, gotowa do `DROP FUNCTION`
         "routines" => {
             for f in catalog::load_all_functions(p)? {
                 let (routine_type, data_type, udt_schema, udt_name) = match f.return_type {
@@ -464,7 +469,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
                     Language::PlPgSql => "PLPGSQL",
                     Language::Internal => "INTERNAL",
                 };
-                rows.push([&full(&f.schema, &f.signature())[..], &full(&f.schema, f.name()), &[routine_type, data_type], &[udt_catalog, udt_schema, udt_name], &[
+                rows.push([&full(&f.schema, &specific_name(&f))[..], &full(&f.schema, f.name()), &[routine_type, data_type], &[udt_catalog, udt_schema, udt_name], &[
                     text(if f.language == Language::Sql { "SQL" } else { "EXTERNAL" }),
                     text(if f.is_aggregate() { "aggregate_dummy" } else { &f.body }),
                     text(language),
@@ -552,7 +557,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
                         ArgMode::InOut => "INOUT",
                         ArgMode::Out | ArgMode::Table => "OUT",
                     };
-                    rows.push([&full(&f.schema, &f.signature())[..], &[int(Some(i as u32 + 1)), text(mode), yes(false), yes(false), name], &[
+                    rows.push([&full(&f.schema, &specific_name(&f))[..], &[int(Some(i as u32 + 1)), text(mode), yes(false), yes(false), name], &[
                         text(data_type),
                         text(CATALOG),
                         text(udt_schema),
@@ -659,11 +664,63 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
             }
         }
     }
+    // PostgreSQL nie podaje długości ani precyzji parametrów i wyników: te kolumny ma zawsze puste
+    if matches!(name, "routines" | "parameters") {
+        rows.iter_mut().for_each(|r| r.resize(view.columns.len(), Value::Null));
+    }
     // sterownik JDBC pokazuje w metadanych wszystko, tak jak pgjdbc, które czyta `pg_class`
     if !catalog_scope {
         seen.filter(p, name, &views, domains, &mut rows)?;
+        // jak w PostgreSQL `tables` i `columns` pokazują każdemu także tabele systemowe; po nich np. generator jOOQ poznaje, co baza potrafi
+        match name {
+            "tables" => rows.extend(system_relations().map(|(schema, name, kind)| [&full(schema, name)[..], &[text(kind), yes(kind == "BASE TABLE"), yes(false)]].concat())),
+            "columns" => system_columns(&types, &mut rows),
+            _ => {}
+        }
     }
     Ok(Some((view, rows)))
+}
+
+/// `specific_name` funkcji: nazwa z numerem (jak `nameconcatoid` w PostgreSQL), a w metadanych JDBC czytelna nazwa z typami argumentów.
+pub(super) fn specific_name(f: &Function) -> String {
+    if CATALOG_SCOPE.get() { f.signature() } else { name_with_oid(f.name(), f.oid) }
+}
+
+/// Nazwa skrócona tak, żeby z numerem zmieściła się w 63 bajtach.
+pub fn name_with_oid(name: &str, oid: u32) -> String {
+    let suffix = format!("_{oid}");
+    let end = (0..=name.len().min(63 - suffix.len())).rev().find(|i| name.is_char_boundary(*i)).unwrap_or(0);
+    format!("{}{suffix}", &name[..end])
+}
+
+/// Tabele i widoki systemowe: schemat, nazwa i rodzaj.
+fn system_relations() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    let kind = |view| if view { "VIEW" } else { "BASE TABLE" };
+    let catalogs = CATALOGS.iter().map(move |c| ("pg_catalog", c.name, kind(c.view)));
+    catalogs.chain(NAMES.iter().map(|n| ("information_schema", *n, "VIEW")))
+}
+
+/// Kolumny tabel systemowych.
+fn system_columns(types: &Types, rows: &mut Vec<Vec<Value>>) {
+    for c in CATALOGS {
+        for (i, (column, spec)) in super::pg::columns::columns(c).iter().zip(c.specs()).enumerate() {
+            let mut row = column_row("pg_catalog", c.name, i, column, None, !c.view, types);
+            // typy, których nie mamy, są u nas tekstem albo liczbą, ale tu mają swoją nazwę
+            if column.ty.is_array() {
+                row[24] = text(spec.ty.strip_suffix("[]").map_or(spec.ty.to_string(), |e| format!("_{e}")));
+            } else if column.ty.udt_name() != spec.ty {
+                row[7] = text(if spec.ty == "char" { "\"char\"" } else { spec.ty });
+                row[8..14].fill(Value::Null);
+                row[24] = text(spec.ty);
+            }
+            rows.push(row);
+        }
+    }
+    for name in NAMES {
+        for (i, column) in columns(name).unwrap_or_default().iter().enumerate() {
+            rows.push(column_row("information_schema", name, i, column, None, false, types));
+        }
+    }
 }
 
 /// `data_type`, `udt_schema` i `udt_name`. Typy pgvector są w PostgreSQL typami rozszerzenia (w schemacie `public`).

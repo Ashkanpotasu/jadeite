@@ -99,9 +99,7 @@ const INDEX_PARAMETERS: &[&str] = &["autosummarize", "buffering", "deduplicate_i
 
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
 const FUTURE_STATEMENTS: &[&str] = &[
-    "analyze", "begin", "checkpoint", "close", "cluster", "commit", "deallocate", "declare", "discard", "end", "execute", "fetch",
-    "lock", "move", "prepare", "release", "rollback", "savepoint", "start",
-    "vacuum",
+    "begin", "checkpoint", "close", "cluster", "commit", "declare", "end", "fetch", "move", "release", "rollback", "savepoint", "start",
 ];
 
 pub struct Parsed {
@@ -199,7 +197,7 @@ pub enum ChangeKind {
 const VIEW_KINDS: &[&str] = &["recursive", "materialized"];
 
 const NOT_REUSABLE: &[&str] = &[
-    "now", "transaction_timestamp", "statement_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_time", "current_date", "nextval", "setval", "currval", "lastval", "pg_create_restore_point", "information_schema", "with",
+    "now", "transaction_timestamp", "statement_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_time", "current_date", "nextval", "setval", "currval", "lastval", "tablesample", "pg_create_restore_point", "information_schema", "with",
 ];
 
 pub fn parse(sql: &str) -> Result<Parsed> {
@@ -478,7 +476,12 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
     }
     fn walk_from(f: &From, calls: &mut Vec<String>, tables: &mut Vec<String>) {
         match f {
-            From::Table(t) => push_unique(tables, &t.name.name.text),
+            From::Table(t) => {
+                push_unique(tables, &t.name.name.text);
+                if let Some(s) = &t.sample {
+                    s.args.iter().chain(&s.seed).for_each(|x| walk_expr(x, calls, tables));
+                }
+            }
             From::Select { select, .. } => walk_select(select, calls, tables),
             From::Join { left, right, on, .. } => {
                 walk_from(left, calls, tables);
@@ -583,6 +586,9 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
                     if let Some(f) = filter {
                         walk_expr(f, calls, tables);
                     }
+                }
+                if let ConflictAction::Select { filter: Some(f), .. } = &oc.action {
+                    walk_expr(f, calls, tables);
                 }
             }
             walk_items(&i.returning, calls, tables);
@@ -774,7 +780,7 @@ fn parse_whole<T>(text: &str, part: impl FnOnce(&mut Parser) -> Result<T>) -> Re
 }
 
 pub fn parse_name(text: &str) -> Result<ObjectName> {
-    parse_whole(text, |p| p.object_name()).map_err(|e| if e.sqlstate() == "42601" { sql_err("42602", "invalid name syntax") } else { e })
+    parse_whole(text, |p| p.stored_name()).map_err(|e| if e.sqlstate() == "42601" { sql_err("42602", "invalid name syntax") } else { e })
 }
 
 pub fn parse_type(text: &str) -> Result<TypeName> {
@@ -787,7 +793,7 @@ pub fn parse_signature(text: &str) -> Result<FunctionRef> {
         return Err(sql_err("22P02", "expected a left parenthesis"));
     }
     parse_whole(text, |p| {
-        let name = p.object_name()?;
+        let name = p.stored_name()?;
         let args = p.drop_args()?.into_iter().filter(|a| a.mode.is_input()).map(|a| a.ty).collect();
         Ok(FunctionRef { name, args: Some(args) })
     })
@@ -992,6 +998,22 @@ impl<'a> Parser<'a> {
         Ok(Name { text, pos })
     }
 
+    /// Nazwa obiektu podana jako dana (`'left(text,int)'::regprocedure`): słowa kluczowe są tu zwykłymi nazwami.
+    fn stored_name(&mut self) -> Result<ObjectName> {
+        for i in [self.i, self.i + 2] {
+            if let Some(t) = self.toks.get_mut(i)
+                && let Tok::Word(w) = &t.tok
+                && RESERVED.contains(&w.as_str())
+            {
+                t.tok = Tok::Quoted(w.clone());
+            }
+            if self.toks.get(self.i + 1).is_none_or(|t| t.tok != Tok::Op(".")) {
+                break;
+            }
+        }
+        self.object_name()
+    }
+
     /// Nazwa obiektu SQL: `nazwa` albo `schemat.nazwa` (bez sprawdzania istnienia schematu – zrobi to binder/DDL).
     fn object_name(&mut self) -> Result<ObjectName> {
         let first = self.name()?;
@@ -1093,7 +1115,7 @@ impl<'a> Parser<'a> {
             true => Some(self.name()?.text),
             false => self.alias(&["set", "values", "overriding", "default"])?,
         };
-        Ok(TableRef { name, alias, only })
+        Ok(TableRef { name, alias, only, sample: None })
     }
 
     /// Typ kolumny albo rzutowania; `typ[]`, `typ[n][]`, `typ ARRAY`, `typ ARRAY[n]` to tablica (rozmiary
@@ -1395,7 +1417,7 @@ impl<'a> Parser<'a> {
             "explain" => {
                 self.advance();
                 let options = self.explain_options()?;
-                if !self.starts_query() && !self.starts_data_change() {
+                if !self.starts_query() && !self.starts_data_change() && !self.is_kw("execute") {
                     return Err(self.unexpected());
                 }
                 Ok(Statement::Explain(options, Box::new(self.statement()?)))
@@ -1442,6 +1464,23 @@ impl<'a> Parser<'a> {
             "comment" => self.comment_on(),
             "reindex" => self.reindex(),
             "vacuum" => self.vacuum(),
+            "analyze" | "analyse" => self.analyze(),
+            "prepare" => self.prepare(),
+            "execute" => self.execute(),
+            "deallocate" => {
+                self.advance();
+                if self.is_kw("prepare") && !matches!(self.peek_at(1), Tok::Eof | Tok::Op(";")) {
+                    self.advance();
+                }
+                Ok(Statement::Deallocate(if self.eat_kw("all") { None } else { Some(self.name()?.text) }))
+            }
+            "discard" => {
+                self.advance();
+                let kinds = [("all", Discard::All), ("plans", Discard::Plans), ("sequences", Discard::Sequences), ("temporary", Discard::Temp), ("temp", Discard::Temp)];
+                let found = kinds.iter().find(|(w, _)| self.eat_kw(w)).map(|k| k.1);
+                found.map(Statement::Discard).ok_or_else(|| self.unexpected())
+            }
+            "lock" => self.lock_table(),
             "backup" => self.backup(),
             "copy" => self.copy(),
             "runscript" => self.run_script(),
@@ -1751,7 +1790,9 @@ impl<'a> Parser<'a> {
                 return Ok(Statement::Show { name: Name { text: "TimeZone".into(), pos: self.pos() } });
             }
             if self.is_kw("all") {
-                return Err(self.unsupported("SHOW ALL"));
+                let pos = self.pos();
+                self.advance();
+                return Ok(Statement::Show { name: Name { text: "all".into(), pos } });
             }
             return Ok(Statement::Show { name: self.parameter_name()? });
         }
@@ -2756,11 +2797,13 @@ impl<'a> Parser<'a> {
         let on_commit = self.on_commit()?;
         self.tablespace()?;
         self.expect_kw("as")?;
-        self.reject(&["execute"])?;
-        if !self.starts_query() {
+        let query = if self.is_kw("execute") {
+            self.execute()?
+        } else if self.starts_query() {
+            Statement::Select(Box::new(self.select()?))
+        } else {
             return Err(self.unexpected());
-        }
-        let query = Statement::Select(Box::new(self.select()?));
+        };
         if matches!(&query, Statement::Select(s) if s.with.iter().any(|c| c.dml.is_some())) {
             return Err(sql_err("0A000", "CREATE TABLE AS with a data-modifying statement in WITH is not supported yet"));
         }
@@ -4213,6 +4256,35 @@ impl<'a> Parser<'a> {
             let _ = self.eat_kw("verbose");
             analyze = self.eat_kw("analyze") || self.eat_kw("analyse");
         }
+        Ok(Statement::Vacuum(Vacuum { tables: self.vacuumed(analyze)?, truncate }))
+    }
+
+    /// `ANALYZE [VERBOSE | (opcje)] [tabela [(kolumny)], ...]`.
+    fn analyze(&mut self) -> Result<Statement> {
+        self.advance();
+        if self.eat_op("(") {
+            loop {
+                let option = self.option_name()?;
+                match option.text.as_str() {
+                    "buffer_usage_limit" => self.advance(),
+                    "verbose" | "skip_locked" => {
+                        let _ = ["true", "on", "false", "off"].iter().any(|w| self.eat_kw(w));
+                    }
+                    o => return Err(sql_err_at("42601", format!("unrecognized ANALYZE option \"{o}\""), option.pos)),
+                }
+                if !self.eat_op(",") {
+                    break;
+                }
+            }
+            self.expect_op(")")?;
+        } else {
+            self.eat_kw("verbose");
+        }
+        Ok(Statement::Analyze(self.vacuumed(true)?))
+    }
+
+    /// Tabele z `VACUUM` i `ANALYZE`.
+    fn vacuumed(&mut self, analyze: bool) -> Result<Vec<ObjectName>> {
         let mut tables = Vec::new();
         if !matches!(self.peek(), Tok::Eof) && !self.is_op(";") {
             loop {
@@ -4231,7 +4303,71 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok(Statement::Vacuum(Vacuum { tables, truncate }))
+        Ok(tables)
+    }
+
+    /// `PREPARE nazwa [(typ, ...)] AS zapytanie albo zmiana danych`. Parametry `$n` należą do tamtej instrukcji, nie do `PREPARE`.
+    fn prepare(&mut self) -> Result<Statement> {
+        self.advance();
+        let name = self.name()?.text;
+        let types = if self.eat_op("(") {
+            let types = self.comma_list(Self::type_name)?;
+            self.expect_op(")")?;
+            types
+        } else {
+            Vec::new()
+        };
+        self.expect_kw("as")?;
+        if !self.starts_query() && !self.starts_data_change() {
+            return Err(self.unexpected());
+        }
+        let start = self.pos();
+        self.statement()?;
+        let text = self.sql[start..self.toks[self.i - 1].end].to_string();
+        (self.params, self.sequences, self.notifies, self.lock) = (0, false, false, None);
+        Ok(Statement::Prepare(Box::new(Prepare { name, types, text, start })))
+    }
+
+    fn execute(&mut self) -> Result<Statement> {
+        let start = self.pos();
+        self.advance();
+        let name = self.name()?.text;
+        let mut args = Vec::new();
+        if self.eat_op("(") {
+            let outer = self.no_subquery.replace("EXECUTE parameter");
+            args = self.comma_list(Self::expr)?;
+            self.no_subquery = outer;
+            self.expect_op(")")?;
+        }
+        Ok(Statement::Execute(Box::new(Execute { name, args, start, end: self.toks[self.i - 1].end })))
+    }
+
+    fn lock_table(&mut self) -> Result<Statement> {
+        self.advance();
+        self.eat_kw("table");
+        let tables = self.comma_list(|p| {
+            p.eat_kw("only");
+            let name = p.object_name()?;
+            p.eat_op("*");
+            Ok(name)
+        })?;
+        let mut mode = TableLock::AccessExclusive;
+        if self.eat_kw("in") {
+            let modes: [(&[&str], TableLock); 8] = [
+                (&["access", "share"], TableLock::AccessShare),
+                (&["row", "share"], TableLock::RowShare),
+                (&["row", "exclusive"], TableLock::RowExclusive),
+                (&["share", "update", "exclusive"], TableLock::ShareUpdateExclusive),
+                (&["share", "row", "exclusive"], TableLock::ShareRowExclusive),
+                (&["share"], TableLock::Share),
+                (&["exclusive"], TableLock::Exclusive),
+                (&["access", "exclusive"], TableLock::AccessExclusive),
+            ];
+            let found = modes.iter().find(|(words, _)| self.eat_kws(words)).map(|m| m.1);
+            mode = found.ok_or_else(|| self.unexpected())?;
+            self.expect_kw("mode")?;
+        }
+        Ok(Statement::LockTable(LockTable { tables, mode, nowait: self.eat_kw("nowait") }))
     }
 
     /// Nazwa opcji: słowa zastrzeżone z `REINDEX`/`VACUUM`, których [`Self::name`] samo nie przyjmie.
@@ -4905,10 +5041,37 @@ impl<'a> Parser<'a> {
             let set = self.assignments()?;
             let filter = self.where_clause()?;
             ConflictAction::Update { set, filter }
+        } else if self.eat_kw("select") {
+            if target.is_none() {
+                return Err(sql_err_at("42601", "ON CONFLICT DO SELECT requires inference specification or constraint name", pos));
+            }
+            let lock = if self.eat_kw("for") { Some(self.lock_strength()?) } else { None };
+            let filter = self.where_clause()?;
+            if !self.is_kw("returning") {
+                return Err(sql_err_at("42601", "ON CONFLICT DO SELECT requires a RETURNING clause", pos));
+            }
+            ConflictAction::Select { lock, filter }
         } else {
-            return Err(sql_err_at("42601", "expected NOTHING or UPDATE after DO", self.pos()));
+            return Err(sql_err_at("42601", "expected NOTHING, SELECT or UPDATE after DO", self.pos()));
         };
         Ok(Some(OnConflict { target, action, pos }))
+    }
+
+    /// Siła blokady za słowem `FOR`.
+    fn lock_strength(&mut self) -> Result<LockStrength> {
+        Ok(if self.eat_kw("update") {
+            LockStrength::Update
+        } else if self.eat_kw("share") {
+            LockStrength::Share
+        } else if self.eat_kw("no") {
+            self.expect_kw("key")?;
+            self.expect_kw("update")?;
+            LockStrength::NoKeyUpdate
+        } else {
+            self.expect_kw("key")?;
+            self.expect_kw("share")?;
+            LockStrength::KeyShare
+        })
     }
 
     fn expr_or_default(&mut self) -> Result<Option<Expr>> {
@@ -5016,7 +5179,7 @@ impl<'a> Parser<'a> {
             true => Some(self.name()?.text),
             false => self.alias(&["using"])?,
         };
-        let table = TableRef { name, alias, only };
+        let table = TableRef { name, alias, only, sample: None };
         self.expect_kw("using")?;
         let (source, _) = self.table_item()?;
         self.expect_kw("on")?;
@@ -5305,7 +5468,7 @@ impl<'a> Parser<'a> {
         let pos = self.pos();
         self.advance();
         let (name, only) = self.only_table()?;
-        let table = TableRef { name, alias: None, only };
+        let table = TableRef { name, alias: None, only, sample: None };
         if !table.system() {
             self.tables.push(table.name.name.text.clone());
         }
@@ -5483,19 +5646,7 @@ impl<'a> Parser<'a> {
     /// `FOR {UPDATE | NO KEY UPDATE | SHARE | KEY SHARE} [OF t, ...] [NOWAIT | SKIP LOCKED]`, powtarzane.
     fn locks(&mut self, s: &mut Select) -> Result<()> {
         while self.eat_kw("for") {
-            let strength = if self.eat_kw("update") {
-                LockStrength::Update
-            } else if self.eat_kw("share") {
-                LockStrength::Share
-            } else if self.eat_kw("no") {
-                self.expect_kw("key")?;
-                self.expect_kw("update")?;
-                LockStrength::NoKeyUpdate
-            } else {
-                self.expect_kw("key")?;
-                self.expect_kw("share")?;
-                LockStrength::KeyShare
-            };
+            let strength = self.lock_strength()?;
             let mut of = Vec::new();
             if self.eat_kw("of") {
                 of = self.comma_list(|p| {
@@ -5527,7 +5678,6 @@ impl<'a> Parser<'a> {
         self.check_height(self.depth)?;
         let (mut left, mut height) = self.table_item()?;
         loop {
-            self.reject(&["tablesample"])?;
             let natural = self.eat_kw("natural");
             let cross = self.eat_kw("cross");
             if natural && cross {
@@ -5612,7 +5762,7 @@ impl<'a> Parser<'a> {
             let columns = if alias.is_some() && self.is_op("(") { self.names()? } else { Vec::new() };
             return Ok((From::Select { select, alias, columns, lateral }, height));
         }
-        let table = self.table_ref()?;
+        let mut table = self.table_ref()?;
         if self.is_op("(") && table.alias.is_none() {
             return self.function_item(Some(table.name));
         }
@@ -5622,7 +5772,28 @@ impl<'a> Parser<'a> {
         if !table.system() {
             self.tables.push(table.name.name.text.clone());
         }
-        Ok((From::Table(table), 1))
+        let mut height = 1;
+        if self.eat_kw("tablesample") {
+            let method = self.object_name()?;
+            self.expect_op("(")?;
+            let mut argument = |p: &mut Self| {
+                let (e, h) = p.expr_bp(0)?;
+                height = height.max(h);
+                Ok(e)
+            };
+            let args = self.comma_list(&mut argument)?;
+            self.expect_op(")")?;
+            let seed = if self.eat_kw("repeatable") {
+                self.expect_op("(")?;
+                let seed = argument(self)?;
+                self.expect_op(")")?;
+                Some(seed)
+            } else {
+                None
+            };
+            table.sample = Some(Box::new(TableSample { method, args, seed }));
+        }
+        Ok((From::Table(table), height))
     }
 
     /// Funkcja w FROM (nazwa przeczytana, nawias jeszcze nie).
@@ -6765,7 +6936,7 @@ impl<'a> Parser<'a> {
             None
         };
         let builtin = schema.as_ref().is_none_or(|s| s.text == "pg_catalog");
-        self.sequences |= builtin && matches!(name.text.as_str(), "nextval" | "setval" | "pg_create_restore_point");
+        self.sequences |= builtin && matches!(name.text.as_str(), "nextval" | "setval" | "pg_create_restore_point" | "txid_current" | "pg_current_xact_id");
         self.notifies |= builtin && name.text == "pg_notify";
         let pos = schema.as_ref().unwrap_or(&name).pos;
         let agg = (!order.is_empty() || filter.is_some()).then(|| Box::new(AggSpec { order, within, filter }));
