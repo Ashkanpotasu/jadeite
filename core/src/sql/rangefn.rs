@@ -260,6 +260,11 @@ fn first_or_empty(ranges: &[Range], kind: RangeKind) -> Range {
     }
 }
 
+/// `a && b`
+pub fn overlaps(a: Bound, b: Bound) -> Bound {
+    call(RangeFn::Overlaps, vec![a, b], DataType::Boolean).0
+}
+
 pub fn eval(f: RangeFn, mut v: Vec<Value>) -> Result<Value> {
     match f {
         RangeFn::New(kind) => return new_value(kind, &mut v),

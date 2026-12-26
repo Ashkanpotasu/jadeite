@@ -142,7 +142,6 @@ fn definition_errors() {
     }
     assert!(error(&db, "ALTER TABLE t ADD EXCLUDE USING gist (r WITH &&) NOT VALID").starts_with("0A000 "));
     assert!(error(&db, "CREATE UNIQUE INDEX ON t USING gist (r)").starts_with("0A000 "));
-    assert!(error(&db, "CREATE TABLE p (id int, v daterange, PRIMARY KEY (id, v WITHOUT OVERLAPS))").starts_with("0A000 "));
     // `exclude` i `period` to nadal zwykłe nazwy
     run(&db, &["CREATE TABLE named (exclude int, period int, UNIQUE (period), PRIMARY KEY (exclude))"]);
 }

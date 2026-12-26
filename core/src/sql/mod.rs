@@ -286,7 +286,7 @@ fn indexes(p: &mut dyn PageRead, settings: &Settings) -> Result<Vec<IndexInfo>> 
                 _ if ix.gist => IndexMethod::Gist,
                 _ => IndexMethod::BTree,
             };
-            out.push(IndexInfo { schema: t.schema.clone(), table: t.name.clone(), name: ix.name.clone(), unique: ix.is_unique(), primary: ix.primary, parts, options: ix.options.clone(), predicate, method });
+            out.push(IndexInfo { schema: t.schema.clone(), table: t.name.clone(), name: ix.name.clone(), unique: ix.is_unique() || ix.period, primary: ix.primary, parts, options: ix.options.clone(), predicate, method });
         }
     }
     Ok(out)
@@ -1094,6 +1094,10 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
         for (f, key) in foreign_keys {
             let broken = || Error::Corruption(format!("foreign key \"{}\" of table \"{}\" is broken", f.name, t.name));
             let parent = tables.iter().find(|p| p.schema == f.schema && p.name == f.table).ok_or_else(broken)?;
+            // pusty okres mógł powstać przez zmianę wiersza: jak w PostgreSQL skracanie okresu niczego nie sprawdza
+            if f.period && key.last().is_some_and(|v| range::list(v).is_empty()) {
+                continue;
+            }
             if !foreign::parent_exists(&mut pager, parent, f, &key)? {
                 return Err(broken());
             }

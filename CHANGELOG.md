@@ -25,6 +25,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **Cursors in SQL**: `DECLARE name [SCROLL | NO SCROLL] CURSOR [WITH HOLD] FOR query`, `FETCH` and `MOVE` in every direction (`NEXT`, `PRIOR`, `ABSOLUTE 5`, `BACKWARD ALL`...), `CLOSE` and the view `pg_cursors`. A cursor lives until the end of its transaction; `WITH HOLD` keeps it after the commit.
 - **`UPDATE` and `DELETE ... WHERE CURRENT OF cursor`** change the row on which the cursor stands, in SQL and in PL/pgSQL.
 - **`refcursor`** for variables, arguments and results of functions, so a function can open a cursor and return it. In JDBC `getObject` on such a column or `OUT` parameter returns a `ResultSet` with the rows, and `registerOutParameter(1, Types.REF_CURSOR)` works. As with the PostgreSQL driver, turn autocommit off first.
+- **Keys with a period of validity**: `PRIMARY KEY (item, valid WITHOUT OVERLAPS)`, also `UNIQUE`, allows many rows for one `item` as long as their ranges do not overlap (`23P01`). `FOREIGN KEY (item, PERIOD during) REFERENCES price (item, PERIOD valid)` requires that the referenced rows together cover the whole period.
 - `extract(week FROM interval)`.
 - jOOQ's own code generator for PostgreSQL (`org.jooq.meta.postgres.PostgresDatabase`) now works. Jadeite's `JadeiteDatabase` is still there.
 
@@ -41,6 +42,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 - `MOVE FORWARD 0` in PL/pgSQL set `FOUND` to false and `ROW_COUNT` to 0 when the cursor stood on a row; now true and 1, as in PostgreSQL.
 - `date_part('hour', a_date)` returned an error; it is now 0, as in PostgreSQL.
+- The detail of the error about a foreign key with incompatible column types has the wording of PostgreSQL 19.
 - `'json'::regtype` and `format_type` printed `"json"` in quotes.
 - `'left(text,int)'::regprocedure` and other names that are SQL keywords gave a syntax error.
 

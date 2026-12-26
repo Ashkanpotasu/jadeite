@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (26 grudnia 2026): tag `v0.13.0` wypchnięty, właściciel publikuje 0.13.0 tego dnia (mimo limitu Maven Central, `RELEASING.md`; gdyby portal odmówił, popraw datę w `CHANGELOG.md`, `RELEASING.md` i tabeli wersji).
-Wersje w repozytorium podbite do `0.14.0-SNAPSHOT` (Java) i `0.14.0` (crate-y), format 30 (niewydany, więc kolejne kroki 0.14.0 go nie podbijają), protokół 27 (wydany, następna zmiana to 28). Kroki 26a–26d gotowe.
+Wersje w repozytorium podbite do `0.14.0-SNAPSHOT` (Java) i `0.14.0` (crate-y), format 30 (niewydany, więc kolejne kroki 0.14.0 go nie podbijają), protokół 27 (wydany, następna zmiana to 28). Kroki 26a–26e gotowe.
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
 (domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
@@ -34,7 +34,7 @@ Wersje w repozytorium podbite do `0.14.0-SNAPSHOT` (Java) i `0.14.0` (crate-y), 
 **Decyzje z nocy** (Claude wybrał je sam, właściciel przejrzał i zatwierdził 25 grudnia 2026; kazał dorobić tylko trzy braki: `INSERT` do części kolumny, dowolny operator z `ANY`/`ALL`, `RENAME` funkcji i agregatów; zrobione tego samego dnia. Zgoda na samodzielne commity wygasła):
 - 24b: typy złożone można zagnieżdżać do 24 poziomów i 10 000 atrybutów razem (PostgreSQL nie ma takiego limitu); `ADD`/`DROP ATTRIBUTE` jest odrzucane (2BP01), gdy przestałby działać widok albo zapisane wyrażenie.
 - 24c: własnych zakresów (`CREATE TYPE ... AS RANGE`) nie ma (0A000), tylko 6 wbudowanych.
-- 24d: indeks `gist` tylko dla zakresów i zwykłych typów (bez geometrii; `tsvector` od 0.14.0 jako GIN); klasy z `btree_gist` są wbudowane, więc nie trzeba rozszerzenia (w PostgreSQL trzeba); `WITHOUT OVERLAPS` i `PERIOD` → 0A000.
+- 24d: indeks `gist` tylko dla zakresów i zwykłych typów (bez geometrii; `tsvector` od 0.14.0 jako GIN); klasy z `btree_gist` są wbudowane, więc nie trzeba rozszerzenia (w PostgreSQL trzeba).
 - 24e: powiadomienia tylko w obrębie procesu (albo serwera), w pamięci; ponad 64 MiB nieodebranych dla jednej sesji → `NOTIFY` daje 54000; bez numeru nadawcy.
 - 24f: `<<`, `<<=` itd. na adresach nie używają indeksu (brak klasy `gist` dla `inet`); `getColumnType` dla `timetz` to `TIME_WITH_TIMEZONE`, jak u nas przy `timestamptz` (pgjdbc: `TIME`); `macaddr` nie ma.
 - 24g: typy znane PostgreSQL, a u nas nie (`xml`, `macaddr`, `anyelement`...), dają 0A000 zamiast 42704; klasy z `btree_gin` są wbudowane (jak `btree_gist`); agregaty z `ORDER BY` w argumentach, `HYPOTHETICAL` i z `anyelement` → 0A000, nazwy wbudowanej funkcji nie można przeciążyć; opcje dla równoległości i ruchomych okien przyjmowane bez skutku.
@@ -242,10 +242,10 @@ Format pliku rośnie do 30 (zgoda właściciela), przy pierwszym kroku, który t
 2. ✅ **26b** Drobne instrukcje: `PREPARE`/`EXECUTE`/`DEALLOCATE`, `LOCK TABLE`, `DISCARD`, `ANALYZE`, `SHOW ALL`, `TABLESAMPLE`, `INSERT ... ON CONFLICT DO SELECT`, oryginalny generator jOOQ dla PostgreSQL, brakujące drobne funkcje (bez zmiany formatu; 26 grudnia 2026).
 3. ✅ **26c** Daty i liczby: `infinity` w datach, zakresach i `interval`, `NaN` i nieskończoność w `numeric`, zapis dat typu `'today'` i `'January 8, 1999'` (format 30; 26 grudnia 2026).
 4. ✅ **26d** Kursory poza funkcją: `DECLARE CURSOR`, `FETCH`, `MOVE`, `CLOSE`, `WHERE CURRENT OF`, `refcursor` (także w JDBC; bez zmiany formatu i protokołu; 26 grudnia 2026).
-5. **26e** Klucze z okresem ważności: `WITHOUT OVERLAPS` i `PERIOD`.
-6. **26f** Własne typy zakresów, `CREATE OPERATOR`, `macaddr` oraz braki widoków (właściciel, 26 grudnia 2026): `CREATE RECURSIVE VIEW`, `ALTER VIEW ... ALTER COLUMN ... SET/DROP DEFAULT`, `RENAME COLUMN` kolumny z `JOIN ... USING`.
+5. ✅ **26e** Klucze z okresem ważności: `WITHOUT OVERLAPS` i `PERIOD` (format 30; 26 grudnia 2026).
+6. **26f** Własne typy zakresów, `CREATE OPERATOR`, `macaddr` oraz braki widoków (właściciel, 26 grudnia 2026): `CREATE RECURSIVE VIEW`, `ALTER VIEW ... ALTER COLUMN ... SET/DROP DEFAULT`, `RENAME COLUMN` kolumny z `JOIN ... USING`; propozycja: `ADD CONSTRAINT ... USING INDEX`.
 7. **26g** Własne konfiguracje pełnego tekstu: słowniki, stop-słowa, `ts_stat`, `ts_debug`, kolumny `regconfig` i `tsvector_update_trigger_column`.
-8. **26h** Audyt, próby z aplikacjami, próba przejścia z 0.13.0, dokumenty do wydania.
+8. **26h** Audyt (w nim: `DROP CONSTRAINT` klucza głównego a widok z `GROUP BY` po tym kluczu), próby z aplikacjami, próba przejścia z 0.13.0, dokumenty do wydania.
 
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)
 
@@ -385,6 +385,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/prepared.rs` | `PREPARE`, `EXECUTE`, `DEALLOCATE`, `DISCARD`, `LOCK TABLE` (0.14.0, 26b): instrukcje leżą w `Temp` sesji, a `Shared::expand` zamienia `EXECUTE` w zwykły tekst z parametrami; testy `tests/prepared.rs`, Java `PrepareTest`, zgodność CI w `data/postgres/prepared.sql` |
 | `src/sql/cursor.rs`, `parser/cursor.rs` | Kursory sesji (0.14.0, 26d): `Cursors` (w `Temp`; bez sesji w zmiennej wątku), `Content` (wiersze), `Walk` (poruszanie się), `CURRENT OF` (`row_keys`, `current_of`); testy `tests/cursors.rs` (`JADEITE_CURSOR_ROUNDS`/`SEED`), Java `CursorTest`, zgodność CI w `data/postgres/cursors.sql` |
 | `src/sql/sample.rs` | `TABLESAMPLE` (0.14.0, 26b): o wierszu decyduje skrót klucza i ziarna, więc próba nie zależy od sposobu odczytu |
+| `tests/periods.rs` | Klucze z okresem ważności (0.14.0, 26e): `WITHOUT OVERLAPS` i `PERIOD`, losowo wobec modelu (`JADEITE_PERIOD_ROUNDS`/`SEED`); kod w `foreign.rs` (`find_period_rows`, `foreign_period`), `gist::covering`, `ddl::key_index`; Java `PeriodTest`, zgodność CI w `data/postgres/periods.sql` |
 | `tests/dump_syntax.rs` | Składnia z `pg_dump` (0.11.0, 23g2): klauzule bez skutku, ustawienia, `OWNED BY`, `NOT VALID`, treść funkcji bez napisu; zgodność CI w `data/postgres/dump.sql` |
 | `src/script.rs` | Wczytywanie skryptów i plików `pg_dump` (0.11.0, 23g3): `Loader` (podział na instrukcje z kawałków pliku, dane `COPY`, pomijanie błędów, raport), `kind` = co ze skryptu pominąć albo odrzucić; testy `tests/script.rs` (`JADEITE_SCRIPT_ROUNDS`) |
 | `src/sql/rowcmp.rs` | Krotki (0.7.0, 19d): `(a, b) op (c, d)`, `IN`, `IS NULL` zamieniane przy wiązaniu na zwykłe porównania; `(a, b) IN (SELECT ...)` = `SubqueryKind::CompareRow`; zgodność CI w `data/postgres/{rows,row_subquery}.sql` |
@@ -665,6 +666,7 @@ za mały, powtórzony albo jeszcze niewydany → `Corruption`.
 Także w wersji 29 (25e) kod typu `39` (`money`: w wierszu grosze zigzag-varint, w kluczu i64 BE z odwróconym bitem znaku; klucz odtwarza wartość) i `40` (`xml`: w wierszu `[długość varint][tekst]`, sprawdzany przy zapisie, przy odczycie tylko UTF-8; nie może być kluczem ani częścią indeksu).
 Wersja 30 (0.14.0, 26c) dodała wartości specjalne. `infinity`/`-infinity`: `date` = skrajny `i32`, `timestamp(tz)` = skrajny `i64`, `interval` = wszystkie trzy pola skrajne; zapis bez zmian. `numeric`: w wierszu skala `2^20` (`-Infinity`), `2^20 + 1` (`Infinity`) albo `2^20 + 2` (`NaN`) i bajt `0`,
 w kluczu `00 00 00 00 00 FF`, `02 FF FF FF FF 00` i `02 FF FF FF FF 01 00`. Taki wiersz może dopisać zwykły INSERT, więc starszy plik dostaje numer 30 z pierwszym commitem, nie dopiero przy CREATE/ALTER.
+Także w wersji 30 (26e) klucze z okresem: na liście indeksów zakresów rodzaj `2` = `UNIQUE`, `3` = `PRIMARY KEY` z `WITHOUT OVERLAPS` (bez operatorów, bo zawsze same `=` i na końcu `&&`; tylko same kolumny, bez WHERE), a opis tabeli 17 ma za partycjami, a przed numerami obiektów `[liczba varint][numery kluczy obcych z PERIOD varint]`. Zła kombinacja → `Corruption`.
 Także w wersji 30 (26d) kod typu `41` (`refcursor`): tylko w opisach funkcji i kolumn widoków, kolumna tabeli → 0A000.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
@@ -1187,6 +1189,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **`gist` a NULL (24f)**: wiersz z NULL-em w dowolnej części nie ma wpisu w tym indeksie; plan może go użyć tylko, gdy `access::never_null` jest prawdą dla każdej części.
 - **`EXCLUDE` i indeks `gist` (0.12.0, 24d)**: to ograniczenie ma `Index::constraint`, ale nie jest unikalne: `is_unique()` = `false`, `Index::columns` puste, a „czy to EXCLUDE” mówi niepuste `exclude`. Konflikt sprawdza `exec::check_exclusion` przy dodawaniu wpisu (`add_index_entry`) albo, przy DEFERRABLE, `foreign::KeyCheck` (pamięta całe wiersze).
   Indeks jest nadzbiorem (granice bywają zaokrąglone), więc wiersz zawsze sprawdza cały WHERE. Nowy typ z zakresem musi trafić do `gist::place`, i to rosnąco.
+- **Klucze z okresem (0.14.0, 26e, `Index::period`)**: to indeks `EXCLUDE`, więc `is_unique()` = `false`, `Index::columns` i `Table::primary_key` puste. Kolumny ograniczenia czytaj przez `Index::key_columns`, „do czego może wskazywać klucz obcy” przez `Table::referenced_key`, a „co wyznacza resztę wiersza” przez `Table::determining_key`.
+  Miejsce, które pokazuje ograniczenia unikalne, sprawdza `is_unique() || period`. Klucz obcy z `PERIOD` (`ForeignKey::period`) może mieć kilka wierszy wskazywanych naraz i pokrycie liczy się z ich sumy, więc nie wolno iść drogą „znajdź jeden wiersz”. Pustego okresu pilnuje `check_row` (przez `check_period`).
 - **SQL/JSON (0.11.0, 23f, `sqljson.rs`)**: `ON ERROR` zastępuje tylko błędy danych (`is_soft`: kody 22 i 23), twarde zgłaszaj przez zewnętrzny `Result`. **Warunki domen ukryte w `SqlJson` i `RecordOp::Cast` widzi tylko `Bound::any_check`, nie `any`** (ich kolumna 0 to sprawdzana wartość), więc nowe pytanie o całe
   wyrażenie („czy woła funkcję”, „czy jest niezmienne”) musi sprawdzić oba. Funkcje parsera i wiązania są rozdzielone (`inline(never)`) z powodu stosu; nie łącz ich.
 - **`COPY` (0.11.0, 23g1, `exec/copy.rs`)**: `Writer` to kolejna droga zapisu wierszy obok `insert` i `InsertPlan`: **nowe sprawdzenie przy INSERT dopisz też w nim**. `COPY TO` z samego SELECT-u jest odczytem (`Prepared::is_reading_copy`) i działa na snapshocie, a z `RETURNING` albo funkcją piszącą
@@ -1468,6 +1472,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Skrypty (`RUNSCRIPT`, `importDump`): tylko tekst SQL w UTF-8 i jedna baza; z poleceń psql znane są `\restrict` i `\unrestrict`; `ROLLBACK` i savepointy w skrypcie to błąd. Dane tabeli z wyzwalaczami, z kluczem obcym do samej siebie albo w CSV są w całości w pamięci.
 - `BETWEEN SYMMETRIC` nie używa indeksu.
 - Kursory (26d): cały wynik w pamięci; `BINARY` bez skutku; `WHERE CURRENT OF` tylko z kluczem głównym, nie przez widok ani po `OPEN ... FOR EXECUTE`; `DECLARE` poza transakcją z błędnym zapytaniem daje 25P01, nie błąd zapytania.
+- Klucze z okresem (26e): `PERIOD` tylko z `NO ACTION` (jak PostgreSQL); `WITHOUT OVERLAPS` bez `INCLUDE` i `NULLS NOT DISTINCT`; brak `ADD CONSTRAINT ... USING INDEX`; przy partycjach błąd podaje nazwę tabeli głównej, nie partycji.
 - 26b: `TABLESAMPLE SYSTEM` wybiera wiersze, nie strony, i czyta całą tabelę; `txid_current` w transakcji tylko do odczytu → 25006, a numer transakcji wycofanej albo bez zmian może wrócić; `pg_column_size` to nasz rozmiar; `nextval` w argumentach `EXECUTE` → 25006; `LOCK TABLE` nie zatrzymuje czytelników.
 - SQL: brak `ALTER INDEX` poza `RENAME TO`; brak podzapytań w `RETURNING`; agregat w oknie z `EXCLUDE` jest liczony od nowa dla każdego wiersza;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;

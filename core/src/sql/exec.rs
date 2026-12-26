@@ -1764,8 +1764,10 @@ fn check_row(w: &mut WriteView, env: Env, t: &Table, checks: &Checks, row: &[Val
         let msg = format!("null value in column \"{}\" of relation \"{}\" violates not-null constraint", t.columns[c].name, t.name);
         return failed("23502", msg);
     }
+    // także gdy wiersz przez NULL w innej kolumnie nie ma wpisu w indeksie
+    let periods = || t.indexes.iter().try_for_each(|ix| check_period(t, ix, row));
     if list.is_empty() && domains.is_empty() {
-        return Ok(());
+        return periods();
     }
     let cx = calls.then(|| env.cx_read_only(Source::Borrowed(w)));
     for (c, checks) in domains {
@@ -1776,7 +1778,7 @@ fn check_row(w: &mut WriteView, env: Env, t: &Table, checks: &Checks, row: &[Val
             return failed("23514", format!("new row for relation \"{}\" violates check constraint \"{}\"", t.name, t.checks[i].name));
         }
     }
-    Ok(())
+    periods()
 }
 
 pub(super) fn bind_checks(w: &mut WriteView, t: &Table, env: Env) -> Result<Checks> {
@@ -1878,7 +1880,20 @@ fn exclusion_conflict(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Inde
     Ok(gist::conflict(t, ix, &mine, stored, w)?.map(|(key, theirs)| (key, mine, theirs)))
 }
 
+/// Klucz z okresem nie przyjmuje pustego okresu: nie zachodziłby na nic, więc mógłby się powtarzać.
+fn check_period(t: &Table, ix: &catalog::Index, row: &[Value]) -> Result<()> {
+    let Some(catalog::Part::Column(c)) = ix.parts.last().filter(|_| ix.period) else { return Ok(()) };
+    match &row[*c] {
+        Value::Null => Ok(()),
+        v if !super::range::list(v).is_empty() => Ok(()),
+        _ => Err(sql_err("23514", format!("empty WITHOUT OVERLAPS value found in column \"{}\" in relation \"{}\"", t.columns[*c].name, t.name))),
+    }
+}
+
 pub(super) fn check_exclusion(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, row: &[Value], when: Moment) -> Result<()> {
+    if when == Moment::Build {
+        check_period(t, ix, row)?;
+    }
     let Some((_, mine, theirs)) = exclusion_conflict(w, env, t, ix, row, when != Moment::Write)? else { return Ok(()) };
     let names = index_part_names(t, ix).join(", ");
     let text = |v: &[Value]| format!("({names})=({})", v.iter().map(shown).collect::<Vec<_>>().join(", "));
@@ -1937,6 +1952,7 @@ pub(super) fn add_index_entry(w: &mut WriteView, env: Env, t: &Table, ix: &catal
         }
         return Ok(());
     }
+    check_period(t, ix, row)?;
     if !ix.exclude.is_empty() && ix.defer == Deferral::Never {
         check_exclusion(w, env, t, ix, row, Moment::Write)?;
     }
@@ -2330,7 +2346,7 @@ fn bind_conflict(b: &Binder, target: &Target, vis: &str, oc: &OnConflict) -> Res
         None => all_arbiters(t)?,
         Some(ConflictTarget::Constraint(name)) => {
             // jak w PostgreSQL wskazanie ograniczenia czyta jego kolumny
-            let key = t.indexes.iter().find(|ix| ix.constraint && ix.name == name.text).map_or(&t.primary_key, |ix| &ix.columns);
+            let key = t.indexes.iter().find(|ix| ix.constraint && ix.name == name.text).map_or_else(|| t.primary_key.clone(), catalog::Index::key_columns);
             match &shape.denied {
                 Some(d) if target.view.is_some() || key.is_empty() => d.read.mark(),
                 _ => key.iter().try_for_each(|&c| shape.may_read(c))?,
@@ -2582,7 +2598,8 @@ pub(super) fn update_one_row(
     let new_key = if t.primary_key.is_empty() { key.to_vec() } else { checked_key(t, new)? };
     let key_changed = new_key != key
         || t.primary_key.iter().any(|&c| old[c] != new[c])
-        || t.indexes.iter().any(|ix| ix.unique && ix.columns.iter().any(|&c| old[c] != new[c]));
+        || t.indexes.iter().any(|ix| ix.unique && ix.columns.iter().any(|&c| old[c] != new[c]))
+        || t.indexes.iter().any(|ix| ix.period && ix.key_columns().iter().any(|&c| old[c] != new[c]));
     rowlock::write(t.id, &t.name, key, if key_changed { Mode::Update } else { Mode::NoKeyUpdate })?;
     if new_key != key {
         BTree::new(&mut *w, t.tree()).delete(key)?;
@@ -2966,7 +2983,7 @@ fn rewrite_rows<'r>(
     let pk_touched = !t.primary_key.is_empty() && set.iter().any(|c| t.primary_key.contains(c));
     if rowlock::active() {
         // zmiana kolumny klucza (głównego albo unikalnego, na który mogą wskazywać klucze obce) to mocniejsza blokada
-        let key = |c: &usize| t.primary_key.contains(c) || t.indexes.iter().any(|ix| ix.unique && ix.columns.contains(c));
+        let key = |c: &usize| t.primary_key.contains(c) || t.indexes.iter().any(|ix| ix.identifies_by(*c));
         let mode = if set.iter().any(key) { Mode::Update } else { Mode::NoKeyUpdate };
         rows.clone().try_for_each(|(key, _, _)| rowlock::write(t.id, &t.name, key, mode))?;
     }

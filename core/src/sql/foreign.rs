@@ -12,12 +12,15 @@ use std::collections::{HashMap, HashSet};
 use crate::sync::{Arc, Mutex};
 
 use super::ast::{Action, BinOp, Deferral, ObjectName, TriggerTiming};
-use super::catalog::{self, ForeignKey, Index, Table};
+use super::catalog::{self, ForeignKey, Index, Part, Table};
 use super::codec::{index_prefix, index_target, push_key_collated, push_part};
 use super::collation::Collation;
 use super::access::equality_access;
 use super::exec::{self, Change, Env, Moment, Spots, bind_checks, bind_generated, default_expr, delete_one_row, delete_rows, duplicate, key_text, matching_up_to, set_detail, update_one_row, update_rows};
+use super::gist;
 use super::privileges;
+use super::range;
+use super::rangefn;
 use super::routine;
 use super::run::{group_key, group_key_with};
 use super::expr::{Binder, Bound, Session, eval};
@@ -96,27 +99,42 @@ pub fn unique_key_of(row: &[Value], ix: &Index) -> Option<Vec<Value>> {
 
 /// Czy w tabeli docelowej jest wiersz o tym kluczu?
 pub fn parent_exists<P: PageRead>(p: P, parent: &Table, f: &ForeignKey, key: &[Value]) -> Result<bool> {
-    Ok(parent_row(p, parent, f, key)?.is_some())
+    Ok(parent_rows(p, parent, f, key)?.is_some())
 }
 
-/// Tabela (albo partycja), w której leży wiersz o tym kluczu obcym, i klucz tego wiersza.
-pub fn parent_row<'t, P: PageRead>(p: P, parent: &'t Table, f: &ForeignKey, key: &[Value]) -> Result<Option<(&'t Table, Vec<u8>)>> {
+/// Tabela (albo partycja) i klucze jej wierszy.
+type Found<'t> = (&'t Table, Vec<Vec<u8>>);
+
+/// Tabela (albo partycja), w której leży wiersz o tym kluczu obcym, i klucz tego wiersza. Przy kluczu z `PERIOD` wierszy może być kilka:
+/// wszystkie, których okresy razem pokrywają okres z klucza; `None` = nie pokrywają.
+pub fn parent_rows<'t, P: PageRead>(p: P, parent: &'t Table, f: &ForeignKey, key: &[Value]) -> Result<Option<Found<'t>>> {
     let target = parent.positions(&f.target)?;
     if parent.is_partitioned() {
         // unikalność obejmuje kolumny podziału, więc sam klucz wyznacza partycję
         let mut row = vec![Value::Null; parent.columns.len()];
         for (&c, v) in target.iter().zip(key) {
-            row[c] = cast(v.clone(), parent.columns[c].ty, false)?;
+            match cast(v.clone(), parent.columns[c].ty, false) {
+                Ok(v) => row[c] = v,
+                // `bigint` spoza zakresu kolumny docelowej: takiego wiersza na pewno nie ma
+                Err(Error::Sql(e)) if e.code == "22003" => return Ok(None),
+                Err(e) => return Err(e),
+            }
         }
         let leaves = parent.loaded_leaves()?;
         return match leaves.find(&row, None)? {
-            Some(i) => parent_row(p, leaves.leaf(i)?, f, key),
+            Some(i) => parent_rows(p, leaves.leaf(i)?, f, key),
             None => Ok(None),
         };
     }
-    let (root, index, order) = parent
-        .unique_key(&target)
-        .ok_or_else(|| Error::Corruption(format!("foreign key \"{}\" points to columns that are not unique", f.name)))?;
+    let not_unique = || Error::Corruption(format!("foreign key \"{}\" points to columns that are not unique", f.name));
+    if f.period {
+        let ix = parent.period_key(&target).ok_or_else(not_unique)?;
+        let wanted = |c: &usize| key.iter().zip(&target).find(|(_, t)| *t == c).map_or(Value::Null, |(v, _)| v.clone());
+        let values: Vec<_> = ix.key_columns().iter().map(wanted).collect();
+        let covering = gist::covering(parent, ix, &values, &mut { p })?;
+        return Ok(covering.map(|rows| (parent, rows)));
+    }
+    let (root, index, order) = parent.unique_key(&target).ok_or_else(not_unique)?;
     let mut k = Vec::with_capacity(16);
     for (i, (v, _)) in order.iter().filter_map(|c| key.iter().zip(&target).find(|(_, t)| *t == c)).enumerate() {
         match index {
@@ -125,10 +143,10 @@ pub fn parent_row<'t, P: PageRead>(p: P, parent: &'t Table, f: &ForeignKey, key:
         }
     }
     let Some(value) = BTree::new(p, root).get(&k)? else { return Ok(None) };
-    Ok(Some((parent, match index {
+    Ok(Some((parent, vec![match index {
         Some(ix) => index_target(parent, ix, &k, &value)?.as_slice().to_vec(),
         None => k,
-    })))
+    }])))
 }
 
 /// Czy na tabelę (albo na tabelę partycjonowaną, do której należy) wskazuje klucz obcy?
@@ -172,6 +190,60 @@ fn find_rows(w: &mut WriteView, t: &Arc<Table>, columns: &[usize], keys: &[&Vec<
         out.extend(matching_up_to(w, t, Some(&filter(key)), &|_| true, limit - out.len())?);
     }
     Ok(out)
+}
+
+/// Wiersze wskazujące, które mogą mieć coś wspólnego z kluczami z okresem: te same wartości pozostałych kolumn i okres spełniający `fits` wobec
+/// okresu któregoś klucza. `overlapping` = `fits` jest prawdą tylko dla okresów, które na siebie zachodzą, więc może pomóc indeks.
+fn find_period_rows(
+    w: &mut WriteView,
+    t: &Arc<Table>,
+    columns: &[usize],
+    keys: &[&Vec<Value>],
+    overlapping: bool,
+    fits: &dyn Fn(&Value, &Value) -> bool,
+) -> Result<Vec<Vec<Value>>> {
+    let (Some(first), Some((&period, scalars))) = (keys.first(), columns.split_last()) else { return Ok(Vec::new()) };
+    let collations = collations(t, scalars);
+    let filter = |key: &[Value]| {
+        let eq = |(c, v): (&usize, &Value)| {
+            Bound::Compare(BinOp::Eq, t.columns[*c].collation.clone(), Box::new(Bound::Column(*c)), Box::new(Bound::Const(v.clone())))
+        };
+        let mut all: Vec<_> = scalars.iter().zip(key).map(eq).collect();
+        if let (true, Some(v)) = (overlapping, key.last()) {
+            all.push(rangefn::overlaps(Bound::Column(period), Bound::Const(v.clone())));
+        }
+        Bound::And(all)
+    };
+    let mut wanted: HashMap<Vec<u8>, Vec<&Vec<Value>>> = HashMap::new();
+    for key in keys {
+        wanted.entry(group_key_with(&key[..scalars.len()], &collations)).or_default().push(key);
+    }
+    let hit = |row: &[Value]| {
+        key_of(row, columns).is_some_and(|k| {
+            let same = wanted.get(&group_key_with(&k[..scalars.len()], &collations));
+            same.is_some_and(|keys| keys.iter().any(|key| fits(&k[scalars.len()], &key[scalars.len()])))
+        })
+    };
+    let spans = |ix: &Index| ix.gist && ix.gist_equal(t).all(|i| matches!(ix.parts[i], Part::Column(c) if scalars.contains(&c)));
+    if !t.indexes.iter().any(spans) && equality_access(t, &filter(first), None)?.is_none() {
+        return Ok(matching_up_to(w, t, None, &hit, usize::MAX)?.into_iter().map(|r| r.1).collect());
+    }
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    for key in keys {
+        for (id, row) in matching_up_to(w, t, Some(&filter(key)), &hit, usize::MAX)? {
+            if seen.insert(id) {
+                out.push(row);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Czy okres `new` mieści się w `old`, a reszta klucza jest ta sama? Skrócony okres pokrywa to, co pokrywało cały, więc jak w PostgreSQL
+/// nie trzeba go sprawdzać.
+fn shrinks(old: &[Value], new: &[Value], collations: &[Collation]) -> bool {
+    let n = new.len() - 1;
+    group_key_with(&old[..n], collations) == group_key_with(&new[..n], collations) && range::contains(range::list(&old[n]), range::list(&new[n]))
 }
 
 pub fn missing_parent(child: &Table, f: &ForeignKey, key: &[Value]) -> Error {
@@ -248,7 +320,9 @@ impl Effects {
         for (i, f) in t.foreign.iter().enumerate() {
             let key = |(old, new): (Option<&[Value]>, &[Value])| {
                 let new = key_of(new, &f.columns)?;
-                (old.and_then(|o| key_of(o, &f.columns)).as_ref() != Some(&new)).then_some(new)
+                let old = old.and_then(|o| key_of(o, &f.columns));
+                let same = old.as_ref() == Some(&new) || f.period && old.is_some_and(|old| shrinks(&old, &new, &collations(t, &f.columns)));
+                (!same).then_some(new)
             };
             let keys: Vec<_> = rows.clone().filter_map(key).collect();
             if !keys.is_empty() {
@@ -563,6 +637,14 @@ impl Effects {
     }
 }
 
+/// Czy klucz obcy ma na co wskazywać? Wiersz docelowy nie może potem zniknąć ani zmienić klucza, dopóki trwa ta transakcja (jak `FOR KEY SHARE`
+/// w PostgreSQL), a jeśli ktoś ma na nim `FOR UPDATE`, trzeba na niego poczekać.
+fn holds_parent(w: &mut WriteView, parent: &Table, f: &ForeignKey, key: &[Value]) -> Result<bool> {
+    let Some((t, rows)) = parent_rows(&mut *w, parent, f, key)? else { return Ok(false) };
+    rows.iter().try_for_each(|row| rowlock::write(t.id, &t.name, row, Mode::KeyShare))?;
+    Ok(true)
+}
+
 impl KeyCheck {
     fn is_postponed(&self, d: &Deferred) -> bool {
         let (name, defer, _) = described(&self.table, self.constraint);
@@ -590,11 +672,12 @@ impl KeyCheck {
             if self.keys.len() > 1 && !seen.insert(group_key(key)) {
                 continue;
             }
-            match parent_row(&mut *w, &parent, f, key)? {
-                // wiersz nadrzędny nie może zniknąć ani zmienić klucza, dopóki ktoś inny ma na nim FOR UPDATE (jak FOR KEY SHARE w PostgreSQL)
-                Some((t, row)) => rowlock::write(t.id, &t.name, &row, Mode::KeyShare)?,
-                None => missing.push(key),
+            if !holds_parent(w, &parent, f, key)? {
+                missing.push(key);
             }
+        }
+        if f.period {
+            return if missing.is_empty() { Ok(()) } else { self.foreign_period(w, &parent, f, &missing) };
         }
         // wiersz wskazujący mogła w międzyczasie usunąć kaskada albo dalsza część transakcji
         let Some((_, row)) = find_rows(w, &self.table, &f.columns, &missing, 1)?.pop() else { return Ok(()) };
@@ -606,6 +689,41 @@ impl KeyCheck {
             Cause::Written => missing_parent(&self.table, f, key),
             _ => still_referenced(&self.table, f, key),
         })
+    }
+
+    /// Klucz z okresem: `missing` to klucze, których okresów tabela docelowa nie pokrywa w całości.
+    fn foreign_period(&self, w: &mut WriteView, parent: &Table, f: &ForeignKey, missing: &[&Vec<Value>]) -> Result<()> {
+        let written = self.cause == Cause::Written;
+        let last = f.columns.len() - 1;
+        let collations = collations(&self.table, &f.columns[..last]);
+        // Zapis: wiersz mógł w międzyczasie zniknąć albo skrócić okres, a tego osobno nie sprawdzamy (`shrinks`).
+        // Zmiana tabeli docelowej: obchodzą nas wiersze, których okres zahacza o ten, który zniknął.
+        let fits = |own: &Value, key: &Value| {
+            let (own, key) = (range::list(own), range::list(key));
+            if written { range::contains(key, own) } else { range::overlaps(own, key) }
+        };
+        for row in find_period_rows(w, &self.table, &f.columns, missing, !written, &fits)? {
+            let own = key_of(&row, &f.columns).unwrap_or_default();
+            let scalars = group_key_with(&own[..last], &collations);
+            for key in missing.iter().filter(|k| group_key_with(&k[..last], &collations) == scalars) {
+                if !fits(&own[last], &key[last]) {
+                    continue;
+                }
+                let broken = match written {
+                    true if own[last] == key[last] => true,
+                    true => !range::list(&own[last]).is_empty() && !holds_parent(w, parent, f, &own)?,
+                    false => {
+                        let mut common = own.clone();
+                        common[last] = range::common(&own[last], &key[last])?;
+                        !holds_parent(w, parent, f, &common)?
+                    }
+                };
+                if broken {
+                    return Err(if written { missing_parent(&self.table, f, &own) } else { still_referenced(&self.table, f, key) });
+                }
+            }
+        }
+        Ok(())
     }
 
     fn unique(&self, w: &mut WriteView, ix: &Index) -> Result<()> {

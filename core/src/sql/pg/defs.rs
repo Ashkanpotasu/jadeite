@@ -109,7 +109,7 @@ impl Dump {
         let Some(ix) = ix else {
             return Some(format!("CREATE UNIQUE INDEX {} ON {only}{table} USING btree ({})", quote_ident(&t.pk_name), names(t, &t.primary_key)));
         };
-        let mut out = format!("CREATE {}INDEX {} ON {only}{table} USING {} (", if ix.is_unique() { "UNIQUE " } else { "" }, quote_ident(&ix.name), method(ix));
+        let mut out = format!("CREATE {}INDEX {} ON {only}{table} USING {} (", if ix.is_unique() || ix.period { "UNIQUE " } else { "" }, quote_ident(&ix.name), method(ix));
         for i in 0..ix.parts.len() {
             if i > 0 {
                 out += ", ";
@@ -146,7 +146,7 @@ impl Dump {
             Rule::Key(t) => format!("PRIMARY KEY ({})", names(&self.tables[t], &self.tables[t].primary_key)),
             Rule::Index(t, i) => {
                 let (t, ix) = (&self.tables[t], &self.tables[t].indexes[i]);
-                if !ix.exclude.is_empty() {
+                if !ix.exclude.is_empty() && !ix.period {
                     let at = |n: usize| self.index_key(Rel::Index(self.place(t), i), n).unwrap_or_default();
                     let parts: Vec<_> = ix.exclude.iter().enumerate().map(|(n, o)| format!("{} WITH {}", at(n), o.text())).collect();
                     let filter = ix.predicate.as_ref().map_or_else(String::new, |p| format!(" WHERE ({})", p.text));
@@ -154,7 +154,7 @@ impl Dump {
                 }
                 let mut out = String::from(if ix.primary { "PRIMARY KEY" } else { "UNIQUE" });
                 out += if ix.nulls_equal { " NULLS NOT DISTINCT" } else { "" };
-                out += &format!(" ({})", names(t, &ix.columns));
+                out += &format!(" ({}{})", names(t, &ix.key_columns()), if ix.period { " WITHOUT OVERLAPS" } else { "" });
                 if !ix.include.is_empty() {
                     out += &format!(" INCLUDE ({})", names(t, &ix.include));
                 }
@@ -162,8 +162,14 @@ impl Dump {
             }
             Rule::Foreign(t, i) => {
                 let (t, f) = (&self.tables[t], &self.tables[t].foreign[i]);
-                let target: Vec<_> = f.target.iter().map(|c| quote_ident(c)).collect();
-                let mut out = format!("FOREIGN KEY ({}) REFERENCES {}({})", names(t, &f.columns), self.relation_text(&f.schema, &f.table), target.join(", "));
+                let list = |columns: Vec<&str>| {
+                    let last = columns.len() - 1;
+                    let one = |(i, c): (usize, &&str)| format!("{}{}", if f.period && i == last { "PERIOD " } else { "" }, quote_ident(c));
+                    columns.iter().enumerate().map(one).collect::<Vec<_>>().join(", ")
+                };
+                let own = list(f.columns.iter().map(|&c| t.columns[c].name.as_str()).collect());
+                let target = list(f.target.iter().map(String::as_str).collect());
+                let mut out = format!("FOREIGN KEY ({own}) REFERENCES {}({target})", self.relation_text(&f.schema, &f.table));
                 for (what, a) in [("UPDATE", f.on_update), ("DELETE", f.on_delete)] {
                     if a != Action::Nothing {
                         out += &format!(" ON {what} {}", action(a));

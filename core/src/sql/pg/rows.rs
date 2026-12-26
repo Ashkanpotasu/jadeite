@@ -884,7 +884,7 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                     o(d.relation_oid(&table.schema, &table.name)),
                     i2(keys + include.len()),
                     i2(keys),
-                    b(ix.is_none_or(Index::is_unique)),
+                    b(ix.is_none_or(|ix| ix.is_unique() || ix.period)),
                     b(ix.is_some_and(|ix| ix.nulls_equal)),
                     b(ix.is_none_or(|ix| ix.primary)),
                     b(ix.is_some_and(|ix| !ix.exclude.is_empty())),
@@ -904,7 +904,7 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
         "pg_constraint" => {
             out = start(
                 "oid conname connamespace contype condeferrable condeferred conenforced convalidated conrelid contypid conindid conparentid confrelid confupdtype \
-                 confdeltype confmatchtype conislocal coninhcount connoinherit conkey confkey conexclop conbin",
+                 confdeltype confmatchtype conislocal coninhcount connoinherit conperiod conkey confkey conexclop conbin",
             );
             for k in &d.constraints {
                 let table = match k.is {
@@ -917,7 +917,7 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                     _ => None,
                 };
                 let space = table.map(|t| &t.schema).or(domain.map(|x| &x.schema)).map_or("", |s| s);
-                let (mut kind, mut defer, mut valid, mut inherited) = ('c', Deferral::Never, true, false);
+                let (mut kind, mut defer, mut valid, mut inherited, mut period) = ('c', Deferral::Never, true, false, false);
                 let (mut index, mut target, mut target_columns, mut operators, mut text) = (0, 0, Value::Null, Value::Null, Value::Null);
                 let mut keys: Vec<usize> = Vec::new();
                 let mut actions = [c(' '), c(' '), c(' ')];
@@ -928,7 +928,8 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                     }
                     (Rule::Index(_, j), Some(t)) => {
                         let ix = &t.indexes[j];
-                        kind = if ix.primary { 'p' } else if ix.exclude.is_empty() { 'u' } else { 'x' };
+                        kind = if ix.primary { 'p' } else if ix.exclude.is_empty() || ix.period { 'u' } else { 'x' };
+                        period = ix.period;
                         keys = ix.parts.iter().filter_map(|p| if let Part::Column(c) = p { Some(*c) } else { None }).collect();
                         (defer, inherited) = (ix.defer, ix.parent.is_some());
                         index = d.relation_oid(&t.schema, &ix.name);
@@ -946,12 +947,12 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                         let f = &t.foreign[j];
                         (kind, keys, defer, valid, inherited) = ('f', f.columns.clone(), f.defer, !f.not_valid, f.inherited);
                         target = d.relation_oid(&f.schema, &f.table);
+                        period = f.period;
                         actions = [action(f.on_update), action(f.on_delete), c('s')];
                         if let Some(x) = d.tables.iter().find(|x| x.same_as(&f.schema, &f.table)) {
                             let places: Vec<_> = f.target.iter().filter_map(|c| x.column(c)).collect();
-                            // indeks, na którym opiera się klucz: klucz główny albo UNIQUE na tych samych kolumnach
-                            let same = |l: &[usize]| l.len() == places.len() && l.iter().all(|c| places.contains(c));
-                            let name = if same(&x.primary_key) { Some(&x.pk_name) } else { x.indexes.iter().find(|ix| ix.is_unique() && same(&ix.columns)).map(|ix| &ix.name) };
+                            // ograniczenie, na którym opiera się klucz
+                            let name = x.referenced_key(&places, f.period);
                             index = name.map_or(0, |n| d.relation_oid(&x.schema, n));
                             target_columns = self::numbers(&places);
                         }
@@ -992,6 +993,7 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                     b(!inherited),
                     i2(i16::from(inherited)),
                     b(!matches!(kind, 'c' | 'n')),
+                    b(period),
                     self::numbers(&keys),
                     target_columns,
                     operators,

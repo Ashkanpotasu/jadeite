@@ -18,6 +18,8 @@ use super::{ddl, names, sets};
 /// Klucz główny wzoru: nazwy kolumn i komentarze (indeksu, ograniczenia).
 pub struct Key {
     pub columns: Vec<String>,
+    /// Klucz z `WITHOUT OVERLAPS`.
+    pub period: bool,
     pub defer: Deferral,
     pub comments: [Comment; 2],
 }
@@ -108,12 +110,12 @@ pub fn copy(w: &mut WriteView, env: Env, like: &Like, schema: &str, table: &str,
         if !from.primary_key.is_empty() {
             let names = from.primary_key.iter().map(|&c| from.columns[c].name.clone()).collect();
             let comments = [0, 1].map(|i| keep(&from.pk_comments[i]));
-            key = Some(Key { columns: names, defer: Deferral::Never, comments });
+            key = Some(Key { columns: names, period: false, defer: Deferral::Never, comments });
         }
         for old in &from.indexes {
             if old.primary {
-                let names = old.columns.iter().map(|&c| from.columns[c].name.clone()).collect();
-                key = Some(Key { columns: names, defer: old.defer, comments: [keep(&old.comment), keep(&old.constraint_comment)] });
+                let names = old.key_columns().iter().map(|&c| from.columns[c].name.clone()).collect();
+                key = Some(Key { columns: names, period: old.period, defer: old.defer, comments: [keep(&old.comment), keep(&old.constraint_comment)] });
                 continue;
             }
             let mut ix = Index { root: 0, compact: old.is_btree(), comment: keep(&old.comment), constraint_comment: keep(&old.constraint_comment), oid: 0, constraint_oid: 0, ..old.clone() };

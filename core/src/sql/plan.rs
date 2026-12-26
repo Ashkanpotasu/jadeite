@@ -1337,7 +1337,7 @@ impl Context<'_> {
             let distinct_keys = keys.len();
             let calls = grouping_calls(&mut aggregates, &keys)?;
             for t in tables {
-                let key = &t.table.primary_key;
+                let key = t.table.determining_key();
                 if !key.is_empty()
                     && key.iter().all(|c| {
                         let found = keys.iter().zip(&key_collations).position(|(k, kc)| *k == Bound::Column(t.offset + c) && *kc == t.table.columns[*c].collation);

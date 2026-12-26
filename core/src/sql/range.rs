@@ -734,6 +734,15 @@ impl From<Multirange> for Value {
     }
 }
 
+/// Część wspólna dwóch okresów tego samego typu.
+pub(crate) fn common(a: &Value, b: &Value) -> Result<Value> {
+    Ok(match (a, b) {
+        (Value::Range(a), Value::Range(b)) => Value::Range(a.intersect(b).into()),
+        (Value::Multirange(a), Value::Multirange(b)) => Value::Multirange(a.intersect(b)?.into()),
+        _ => Value::Null,
+    })
+}
+
 /// Zakresy z wartości: zakres jako lista z najwyżej jednym elementem.
 pub(crate) fn list(v: &Value) -> &[Range] {
     match v {

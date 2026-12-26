@@ -51,8 +51,8 @@ fn constraints(t: &Table) -> Vec<Constraint<'_>> {
     if !t.primary_key.is_empty() {
         out.push(Constraint { name: &t.pk_name, kind: "PRIMARY KEY", columns: t.primary_key.clone(), defer: Deferral::Never, nulls_distinct: None });
     }
-    for ix in t.indexes.iter().filter(|ix| ix.constraint && ix.exclude.is_empty()) {
-        out.push(Constraint { name: &ix.name, kind: ix.constraint_kind(), columns: ix.columns.clone(), defer: ix.defer, nulls_distinct: (!ix.primary).then_some(!ix.nulls_equal) });
+    for ix in t.indexes.iter().filter(|ix| ix.constraint && (ix.exclude.is_empty() || ix.period)) {
+        out.push(Constraint { name: &ix.name, kind: ix.constraint_kind(), columns: ix.key_columns(), defer: ix.defer, nulls_distinct: (!ix.primary).then_some(!ix.nulls_equal) });
     }
     for f in &t.foreign {
         out.push(Constraint { name: &f.name, kind: "FOREIGN KEY", columns: f.columns.clone(), defer: f.defer, nulls_distinct: None });
@@ -612,7 +612,11 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
                     let target = match foreign.and_then(|f| Some((f, find(&f.schema, &f.table)?))) {
                         Some((f, p)) => {
                             let cols = p.positions(&f.target)?;
-                            p.unique_key(&cols).map(|(_, ix, key)| (p, ix.map_or(&p.pk_name, |ix| &ix.name), key, cols.clone()))
+                            let key = match f.period {
+                                true => p.period_key(&cols).map(|ix| (&ix.name, ix.key_columns())),
+                                false => p.unique_key(&cols).map(|(_, ix, key)| (ix.map_or(&p.pk_name, |ix| &ix.name), key.to_vec())),
+                            };
+                            key.map(|(name, key)| (p, name, key, cols.clone()))
                         }
                         None => None,
                     };

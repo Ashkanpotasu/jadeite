@@ -111,6 +111,10 @@ const SETUP: &[&str] = &[
     "INSERT INTO s1.bill VALUES (1, 2.5, '<a/>'), (2, NULL, NULL)",
     "CREATE VIEW xv AS SELECT id, xmlelement(name e, xmlattributes(a, id AS n), k) AS k, xmlforest(b, a) AS a FROM s1.bill",
     "CREATE VIEW mw AS SELECT id, a, k, f(a) AS b FROM s1.m WHERE k > 0",
+    "CREATE TABLE s1.price (id int, a int4range, k int, PRIMARY KEY (id, a WITHOUT OVERLAPS))",
+    "INSERT INTO s1.price VALUES (1, '[1,5)', 1), (1, '[5,9)', 2), (2, '(,)', 3)",
+    "CREATE TABLE s2.sale (id int PRIMARY KEY, k int, a int4range, b int4range, FOREIGN KEY (k, PERIOD a) REFERENCES s1.price (id, PERIOD a), UNIQUE (k, b WITHOUT OVERLAPS) DEFERRABLE)",
+    "INSERT INTO s2.sale VALUES (1, 1, '[2,8)', '[1,2)'), (2, 2, '(,)', NULL), (3, NULL, NULL, '[1,2)')",
 ];
 
 /// `{t}` tabela, `{v}` widok, `{r}` dowolna relacja, `{c}` kolumna, `{n}` nowa nazwa, `{s}` schemat, `{f}` funkcja, `{e}` typ, `{d}` domena,
@@ -255,6 +259,10 @@ const CHANGES: &[&str] = &[
     "ALTER TABLE {t} ADD CONSTRAINT {n} EXCLUDE USING gist ({c} WITH =, id WITH <>)",
     "ALTER TABLE {t} ADD EXCLUDE USING gist (int4range(id, id + 1) WITH &&, ({x}) WITH =) WHERE ({b}) DEFERRABLE",
     "CREATE INDEX {n} ON {t} ({c} text_pattern_ops)",
+    "ALTER TABLE {t} ADD UNIQUE (id, {c} WITHOUT OVERLAPS)",
+    "ALTER TABLE {t} ADD PRIMARY KEY ({c}, a WITHOUT OVERLAPS)",
+    "ALTER TABLE {t} ADD FOREIGN KEY ({c}, PERIOD a) REFERENCES s1.price",
+    "ALTER TABLE s2.sale ADD FOREIGN KEY (k, PERIOD b) REFERENCES {t} NOT VALID",
     "CREATE FUNCTION {s}.{n}(x int) RETURNS int IMMUTABLE RETURN x + 9",
     "ALTER DOMAIN {d} DROP CONSTRAINT pos_check",
     "ALTER DOMAIN {d} SET NOT NULL",

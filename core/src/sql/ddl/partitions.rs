@@ -195,8 +195,8 @@ pub(super) fn check_covers(t: &Table, kind: &str, columns: &[usize], operators: 
 pub(super) fn check_index(t: &Table, ix: &Index) -> Result<()> {
     let kind = match () {
         () if ix.primary => "PRIMARY KEY",
-        () if !ix.exclude.is_empty() => "EXCLUDE",
-        () if ix.is_unique() => "UNIQUE",
+        () if !ix.exclude.is_empty() && !ix.period => "EXCLUDE",
+        () if ix.period || ix.is_unique() => "UNIQUE",
         () => return Ok(()),
     };
     let columns: Vec<usize> = ix.parts.iter().map(|p| if let Part::Column(c) = p { *c } else { usize::MAX }).collect();
@@ -472,7 +472,7 @@ fn same_index(a: &Index, b: &Index) -> bool {
     a.parts.len() == b.parts.len()
         && a.parts.iter().zip(&b.parts).all(part)
         && predicate
-        && (a.is_unique(), a.primary, a.defer, a.nulls_equal, a.gist) == (b.is_unique(), b.primary, b.defer, b.nulls_equal, b.gist)
+        && (a.is_unique(), a.primary, a.defer, a.nulls_equal, a.gist, a.period) == (b.is_unique(), b.primary, b.defer, b.nulls_equal, b.gist, b.period)
         && (!a.constraint || b.constraint)
         && a.options == b.options
         && a.include == b.include
@@ -483,7 +483,7 @@ fn same_index(a: &Index, b: &Index) -> bool {
 }
 
 fn same_foreign(a: &ForeignKey, b: &ForeignKey) -> bool {
-    (&a.columns, &a.schema, &a.table, &a.target, a.on_delete, a.on_update) == (&b.columns, &b.schema, &b.table, &b.target, b.on_delete, b.on_update)
+    (&a.columns, &a.schema, &a.table, &a.target, a.period, a.on_delete, a.on_update) == (&b.columns, &b.schema, &b.table, &b.target, b.period, b.on_delete, b.on_update)
 }
 
 /// Daje partycji `c` odpowiedniki indeksów, warunków, kluczy obcych i wyzwalaczy tabeli `p`, których nie było w `old` (`None` = wszystkich),
@@ -546,9 +546,9 @@ fn primary_key(w: &mut WriteView, env: Env, old: Option<&Table>, p: &Table, c: &
     if how == How::Attach && let Some(&i) = p.primary_key.iter().find(|&&i| !c.columns[i].not_null) {
         return Err(unmarked(c, i));
     }
-    let names = p.primary_key.iter().map(|&i| at_start(&p.columns[i].name)).collect();
+    let columns = p.primary_key.iter().map(|&i| at_start(&p.columns[i].name)).collect();
     let mut new = c.clone();
-    (new.primary_key, new.pk_name) = new_primary_key(w, &c.schema, &c.name, &mut new.columns, &(None, names, Deferral::Never))?;
+    (new.primary_key, new.pk_name) = new_primary_key(w, &c.schema, &c.name, &mut new.columns, &PrimaryKey { name: None, columns, period: false, defer: Deferral::Never })?;
     new.pk_parent = Some(p.pk_name.clone());
     check_covers(&new, "PRIMARY KEY", &new.primary_key, &[])?;
     catalog::register_index(w, &c.schema, &new.pk_name, &c.name)?;
@@ -573,7 +573,7 @@ fn index(w: &mut WriteView, env: Env, p: &Table, ix: &Index, c: &mut Table, how:
     }
     if ix.primary {
         only_key(c)?;
-        for &i in &ix.columns {
+        for i in ix.key_columns() {
             if !c.columns[i].not_null {
                 if how == How::Attach {
                     return Err(unmarked(c, i));
@@ -591,14 +591,11 @@ fn index(w: &mut WriteView, env: Env, p: &Table, ix: &Index, c: &mut Table, how:
         }
     }
     new.predicate = new.predicate.as_ref().map(|e| to.index_expr(w, e)).transpose()?;
-    let (base, label) = match () {
-        () if ix.primary => (c.name.clone(), "pkey"),
-        () => {
-            let label = if !ix.exclude.is_empty() { "excl" } else if ix.constraint { "key" } else { "idx" };
-            (format!("{}_{}", c.name, like::labels(c, ix)), label)
-        }
+    let base = match () {
+        () if ix.primary => c.name.clone(),
+        () => format!("{}_{}", c.name, like::labels(c, ix)),
     };
-    new.name = pick_name(w, &c.schema, &c.name, &base, label)?;
+    new.name = pick_name(w, &c.schema, &c.name, &base, ix.name_label())?;
     let new = bound_index(w, c, new)?;
     build_index(w, env, c, new)
 }
@@ -742,7 +739,7 @@ fn follow(w: &mut WriteView, env: Env, (old, p): (&Table, &Table), c: &mut Table
             false => Ok(()),
         },
         Alter::NotNull { column: name, set: false } => match column(c, name)? {
-            i if c.primary_key.contains(&i) || c.indexes.iter().any(|ix| ix.primary && ix.columns.contains(&i)) => Ok(()),
+            i if c.primary_key.contains(&i) || c.indexes.iter().any(|ix| ix.primary && ix.key_columns().contains(&i)) => Ok(()),
             _ => same(w, c),
         },
         Alter::Trigger { .. } | Alter::NotNull { .. } | Alter::Type { .. } | Alter::Default { .. } | Alter::Expression { .. } | Alter::RenameColumn(..) => same(w, c),
@@ -1094,7 +1091,7 @@ fn check_removable(w: &mut WriteView, gone: &[&Table]) -> Result<()> {
             let parent = load(w, &f.schema, &f.table)?;
             scan_rows(w, &other, |w, _, row| {
                 let Some(key) = key_of(&row, &f.columns) else { return Ok(()) };
-                let Some((home, _)) = super::super::foreign::parent_row(w, &parent, f, &key)? else { return Ok(()) };
+                let Some((home, _)) = super::super::foreign::parent_rows(w, &parent, f, &key)? else { return Ok(()) };
                 if !leaving.contains(&home.id) {
                     return Ok(());
                 }

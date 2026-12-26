@@ -351,6 +351,30 @@ pub fn conflict(t: &Table, ix: &Index, mine: &[Value], stored: bool, source: &mu
     Ok(hit.filter(|_| !stored || same > 0))
 }
 
+/// Klucze wierszy, które mają te same wartości części równych co `wanted`, a ich okresy razem pokrywają okres z `wanted` (ostatnia część);
+/// `None` = nie pokrywają. Bierze wszystkie wiersze zachodzące na ten okres. Tylko dla kluczy z okresem ([`Index::period`]).
+pub fn covering(t: &Table, ix: &Index, wanted: &[Value], source: &mut impl PageRead) -> Result<Option<Vec<Vec<u8>>>> {
+    let Some((period, scalars)) = wanted.split_last() else { return Ok(None) };
+    let Some(span) = span(period) else { return Ok(None) };
+    let query = Query { prefix: equal_prefix(t, ix, wanted), ranged: true, span: Some(span), empty: false };
+    let (mut rows, mut periods) = (Vec::new(), Vec::new());
+    query.each(ix.root, source, |key, val| {
+        crate::interrupt::check()?;
+        let mut r = Reader(val);
+        let theirs = (0..wanted.len()).map(|i| r.value(ix.part_type(t, i))).collect::<Result<Vec<_>>>()?;
+        if (0..scalars.len()).all(|i| related(ix, i, &wanted[i], &theirs[i])) && range::overlaps(range::list(period), range::list(&theirs[scalars.len()])) {
+            rows.push(key.to_vec());
+            periods.extend_from_slice(range::list(&theirs[scalars.len()]));
+        }
+        Ok(true)
+    })?;
+    let covered = match periods.first() {
+        Some(first) => range::contains(range::Multirange::new(first.kind(), periods.clone())?.ranges(), range::list(period)),
+        None => false,
+    };
+    Ok(covered.then_some(rows))
+}
+
 fn related(ix: &Index, i: usize, a: &Value, b: &Value) -> bool {
     let equal = || ix.part_collation(i).compare_value(a, b).is_eq();
     match ix.exclude[i] {

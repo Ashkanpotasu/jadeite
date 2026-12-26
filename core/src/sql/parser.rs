@@ -1059,21 +1059,30 @@ impl<'a> Parser<'a> {
         Ok(list)
     }
 
-    /// Kolumny klucza; kluczy z okresem (`WITHOUT OVERLAPS`, `PERIOD`) jeszcze nie ma.
-    fn key_names(&mut self) -> Result<Vec<Name>> {
+    /// Kolumny klucza głównego albo UNIQUE; `true` = ostatnia jest okresem (`WITHOUT OVERLAPS`).
+    fn key_names(&mut self) -> Result<(Vec<Name>, bool)> {
         self.expect_op("(")?;
-        let list = self.comma_list(|p| {
-            if p.is_kw("period") && matches!(p.peek_at(1), Tok::Word(_) | Tok::Quoted(_)) {
-                return Err(p.unsupported("PERIOD in foreign keys"));
-            }
-            let n = p.name()?;
-            if p.is_kw("without") {
-                return Err(p.unsupported("WITHOUT OVERLAPS"));
-            }
-            Ok(n)
-        })?;
+        let list = self.comma_list(Self::name)?;
+        let period = self.eat_kws(&["without", "overlaps"]);
         self.expect_op(")")?;
-        Ok(list)
+        Ok((list, period))
+    }
+
+    /// Kolumny jednej strony klucza obcego; `true` = ostatnia jest okresem (`PERIOD`).
+    fn reference_names(&mut self) -> Result<(Vec<Name>, bool)> {
+        self.expect_op("(")?;
+        let mut list = vec![self.name()?];
+        let mut period = false;
+        while !period && self.eat_op(",") {
+            // `period` może też być zwykłą nazwą kolumny
+            period = self.is_kw("period") && matches!(self.peek_at(1), Tok::Word(_) | Tok::Quoted(_));
+            if period {
+                self.advance();
+            }
+            list.push(self.name()?);
+        }
+        self.expect_op(")")?;
+        Ok((list, period))
     }
 
     fn comma_list<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
@@ -2089,6 +2098,14 @@ impl<'a> Parser<'a> {
         if self.eat_kw("include") { self.names() } else { Ok(Vec::new()) }
     }
 
+    /// `PRIMARY KEY USING INDEX nazwa` i `UNIQUE USING INDEX nazwa`.
+    fn reject_existing_index(&self) -> Result<()> {
+        if self.is_kw("using") && self.is_kw_at(1, "index") {
+            return Err(self.unsupported("a constraint from an existing index (USING INDEX)"));
+        }
+        Ok(())
+    }
+
     /// `WITH (...)` i `USING INDEX TABLESPACE` za kluczem głównym albo UNIQUE.
     fn key_storage(&mut self) -> Result<()> {
         if self.is_kw("with") && matches!(self.peek_at(1), Tok::Op("(")) {
@@ -3040,23 +3057,25 @@ impl<'a> Parser<'a> {
             let pos = self.pos();
             self.advance();
             self.expect_kw("key")?;
-            let cols = self.key_names()?;
+            self.reject_existing_index()?;
+            let (columns, period) = self.key_names()?;
             self.reject(&["include"])?;
             self.key_storage()?;
             let defer = self.deferral()?;
-            return self.set_primary_key(t, (constraint, cols, defer), pos);
+            return self.set_primary_key(t, PrimaryKey { name: constraint, columns, period, defer }, pos);
         }
         if self.eat_kw("unique") {
+            self.reject_existing_index()?;
             let nulls_equal = self.nulls_equal()?;
-            let columns = self.key_names()?;
+            let (columns, period) = self.key_names()?;
             let include = self.included()?;
             self.key_storage()?;
-            t.unique.push(Unique { name: constraint, columns, include, nulls_equal, defer: self.deferral()? });
+            t.unique.push(Unique { name: constraint, columns, period, include, nulls_equal, defer: self.deferral()? });
             return Ok(());
         }
         if self.eat_kw("foreign") {
             self.expect_kw("key")?;
-            let columns = self.key_names()?;
+            let columns = self.reference_names()?;
             return self.references(t, constraint, columns);
         }
         if self.is_kw("check") {
@@ -3122,7 +3141,7 @@ impl<'a> Parser<'a> {
             } else if self.eat_kws(&["primary", "key"]) {
                 self.key_storage()?;
                 let defer = self.deferral()?;
-                self.set_primary_key(t, (constraint, vec![name.clone()], defer), pos)?;
+                self.set_primary_key(t, PrimaryKey { name: constraint, columns: vec![name.clone()], period: false, defer }, pos)?;
             } else if self.eat_kw("default") {
                 let start = self.pos();
                 // NOT i porównania poza nawiasem należą już do następnych ograniczeń kolumny
@@ -3137,11 +3156,11 @@ impl<'a> Parser<'a> {
                 let nulls_equal = self.nulls_equal()?;
                 // INCLUDE jest tylko w ograniczeniu tabeli, jak w PostgreSQL
                 self.key_storage()?;
-                t.unique.push(Unique { name: constraint, columns: vec![name.clone()], include: Vec::new(), nulls_equal, defer: self.deferral()? });
+                t.unique.push(Unique { name: constraint, columns: vec![name.clone()], period: false, include: Vec::new(), nulls_equal, defer: self.deferral()? });
             } else if self.is_kw("check") {
                 self.check(t, constraint)?;
             } else if self.is_kw("references") {
-                self.references(t, constraint, vec![name.clone()])?;
+                self.references(t, constraint, (vec![name.clone()], false))?;
             } else if self.eat_kw("generated") {
                 let kind = if self.eat_kw("always") {
                     Identity::Always
@@ -3255,10 +3274,10 @@ impl<'a> Parser<'a> {
     }
 
     /// `REFERENCES tabela (kolumny) ON DELETE ... ON UPDATE ...`
-    fn references(&mut self, t: &mut CreateTable, name: Option<Name>, columns: Vec<Name>) -> Result<()> {
+    fn references(&mut self, t: &mut CreateTable, name: Option<Name>, (columns, period): (Vec<Name>, bool)) -> Result<()> {
         self.expect_kw("references")?;
         let table = self.object_name()?;
-        let target = if self.is_op("(") { self.names()? } else { Vec::new() };
+        let (target, target_period) = if self.is_op("(") { self.reference_names()? } else { (Vec::new(), false) };
         let (mut on_delete, mut on_update) = (Action::Nothing, Action::Nothing);
         loop {
             if self.eat_kw("match") {
@@ -3273,7 +3292,7 @@ impl<'a> Parser<'a> {
             }
         }
         let defer = self.deferral()?;
-        t.foreign.push((name, References { columns, table, target, on_delete, on_update, defer }));
+        t.foreign.push((name, References { columns, table, target, period: (period, target_period), on_delete, on_update, defer }));
         Ok(())
     }
 
@@ -4924,7 +4943,7 @@ impl<'a> Parser<'a> {
         Ok(out)
     }
 
-    fn set_primary_key(&self, t: &mut CreateTable, key: (Option<Name>, Vec<Name>, Deferral), pos: usize) -> Result<()> {
+    fn set_primary_key(&self, t: &mut CreateTable, key: PrimaryKey, pos: usize) -> Result<()> {
         if t.primary_key.replace(key).is_some() {
             let msg = format!("multiple primary keys for table \"{}\" are not allowed", t.name.name.text);
             return Err(sql_err_at("42P16", msg, pos));

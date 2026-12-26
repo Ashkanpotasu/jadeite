@@ -1910,3 +1910,14 @@ Zrzut bazy Pagila wczytywał się w 25f bez dwóch instrukcji z 482. Obie dotycz
 - **Protokół bez zmian**: `refcursor` idzie do Javy jak `ENUM`, czyli tekst z nazwą typu, a `getObject` wysyła `FETCH ALL IN "nazwa"`, tak jak pgjdbc.
 - Poprawione przy okazji: `FOR r IN kursor` zakłada własną zmienną `r`, a `MOVE FORWARD 0` na wierszu daje `ROW_COUNT` 1. Nasz test z 0.9.0 oczekiwał zera, bo nikt tego nie sprawdził z PostgreSQL.
 - Testy: `tests/cursors.rs` (losowe przejścia wobec modelu, `JADEITE_CURSOR_ROUNDS`/`SEED`), Java `CursorTest`, sonda `cursors.sql`.
+
+## 26e: klucze z okresem ważności (26 grudnia 2026)
+
+- **Po co**: cennik, w którym jeden towar ma wiele cen, ale w każdym dniu tylko jedną. `PRIMARY KEY (item, valid WITHOUT OVERLAPS)` pilnuje, żeby okresy na siebie nie zachodziły, a `FOREIGN KEY (item, PERIOD during)`, żeby sprzedaż miała cenę przez cały swój okres (może ją złożyć z kilku wierszy cennika).
+- **Klucz to `EXCLUDE` pod inną nazwą**: ten sam indeks zakresów, `=` na zwykłych kolumnach i `&&` na okresie, ze znacznikiem `Index::period`. Klucz główny ma dodatkowo `Index::primary`, a wiersze leżą według ukrytych numerów, jak przy `PRIMARY KEY DEFERRABLE`, bo okres nie jest równością i nie może układać tabeli.
+- **Klucz obcy** zbiera wiersze tabeli wskazywanej, które zachodzą na okres, i sprawdza, czy ich suma go zawiera. Przy zmianie wiersza wskazywanego liczy się tylko część wspólna starego okresu i okresu wiersza wskazującego: ona musi dalej być pokryta. Skrócenie okresu wiersza wskazującego niczego nie sprawdza, więc można go nawet opróżnić; tak działa PostgreSQL.
+- **Pusty okres** jest zawsze błędem (23514), także gdy przez NULL w innej kolumnie wiersz nie ma wpisu w indeksie. To jedyny błąd, który wyłapało dopiero uruchomienie testu regresji PostgreSQL (`without_overlaps.sql`) na naszej bazie; reszta komunikatów i wyników zgodziła się, poza partycjami (PostgreSQL podaje w błędzie nazwę partycji) i rzeczami, których jeszcze nie ma (`INHERITS`, własne zakresy, `USING INDEX`).
+- `GROUP BY item, valid` pozwala czytać pozostałe kolumny, jak przy zwykłym kluczu głównym (`Table::determining_key`).
+- Bez zmiany protokołu; w pliku dwa nowe rodzaje indeksu zakresów i lista kluczy obcych z okresem (format 30, niewydany).
+- Znalezione przy okazji, do 26h: `DROP CONSTRAINT` klucza głównego nie zauważa widoku, który przez `GROUP BY` na nim polega; taki widok potem daje błąd 42803 (PostgreSQL odmawia albo usuwa widok przy `CASCADE`).
+- Testy: `tests/periods.rs` (losowe zmiany wobec modelu na zbiorach dni, `JADEITE_PERIOD_ROUNDS`/`SEED`), Java `PeriodTest`, sonda `periods.sql`, plik `format30_periods.jdt`.

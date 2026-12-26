@@ -910,8 +910,7 @@ pub struct CreateTable {
     pub on_commit: Option<OnCommit>,
     pub columns: Vec<ColumnSpec>,
     pub like: Vec<Like>,
-    /// Nazwa ograniczenia (jeśli podano) i kolumny klucza.
-    pub primary_key: Option<(Option<Name>, Vec<Name>, Deferral)>,
+    pub primary_key: Option<PrimaryKey>,
     pub unique: Vec<Unique>,
     pub exclude: Vec<Exclusion>,
     /// Nazwa (jeśli podano), warunek i jego tekst.
@@ -943,11 +942,23 @@ impl CreateTable {
     }
 }
 
+/// Klucz główny tabeli albo kolumny.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrimaryKey {
+    pub name: Option<Name>,
+    pub columns: Vec<Name>,
+    /// `WITHOUT OVERLAPS` przy ostatniej kolumnie: ten sam klucz może mieć wiele wierszy, byle ich okresy na siebie nie zachodziły.
+    pub period: bool,
+    pub defer: Deferral,
+}
+
 /// Ograniczenie UNIQUE tabeli albo kolumny.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Unique {
     pub name: Option<Name>,
     pub columns: Vec<Name>,
+    /// Jak w [`PrimaryKey`].
+    pub period: bool,
     /// `INCLUDE (...)`: kolumny trzymane w indeksie, ale spoza klucza.
     pub include: Vec<Name>,
     /// `NULLS NOT DISTINCT`: NULL jest równy NULL-owi.
@@ -1012,6 +1023,8 @@ pub struct References {
     pub table: ObjectName,
     /// Puste = klucz główny tabeli docelowej.
     pub target: Vec<Name>,
+    /// `PERIOD` przy ostatniej kolumnie: tej tabeli i tabeli docelowej.
+    pub period: (bool, bool),
     pub on_delete: Action,
     pub on_update: Action,
     pub defer: Deferral,

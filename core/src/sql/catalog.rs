@@ -227,7 +227,8 @@ const SECURITY_INVOKER: u8 = 8;
 /// Wersja 13 (format 28) ma za nimi indeksy zakresów i operatory ograniczeń `EXCLUDE`.
 /// Wersja 14 (format 29) ma na końcu bajt flag: [`ROW_SECURITY`], [`FORCE_ROW_SECURITY`].
 /// Wersja 15 (też format 29) ma za nim partycje ([`put_partitions`]).
-const TABLE_VERSION: u8 = 16;
+/// Wersja 17 (format 30) ma za nimi numery kluczy obcych z `PERIOD`.
+const TABLE_VERSION: u8 = 17;
 const ROW_SECURITY: u8 = 1;
 const FORCE_ROW_SECURITY: u8 = 2;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
@@ -373,6 +374,9 @@ pub struct Index {
     pub gist: bool,
     /// Ograniczenie `EXCLUDE`: operator każdej części (tylko z `gist`); puste = to nie jest takie ograniczenie.
     pub exclude: Vec<gist::Op>,
+    /// Klucz z okresem (`WITHOUT OVERLAPS`, 0.14.0): PRIMARY KEY albo UNIQUE, którego ostatnia kolumna jest zakresem. To indeks zakresów
+    /// z `exclude` = same `=` i na końcu `&&`; `columns` jest puste, kolumny daje [`Index::key_columns`].
+    pub period: bool,
     /// Krótki zapis klucza (format 22). Opisuje drzewo, które już jest w pliku: zmienić go wolno tylko razem z budową
     /// indeksu od nowa. Nowe indeksy B+drzewa mają go zawsze, GIN i HNSW nigdy.
     pub compact: bool,
@@ -466,6 +470,7 @@ impl Index {
             hnsw: None,
             gist: false,
             exclude: Vec::new(),
+            period: false,
             compact: true,
             collations: vec![None; n],
             part_collations: vec![Collation::default(); n],
@@ -553,6 +558,42 @@ impl Index {
         self.compact = false;
         self.refresh();
         self
+    }
+
+    /// Ten sam indeks jako klucz z okresem w ostatniej kolumnie.
+    pub fn with_period(self) -> Index {
+        let mut ops = vec![gist::Op::Equal; self.parts.len()];
+        ops.last_mut().into_iter().for_each(|o| *o = gist::Op::Overlaps);
+        Index { unique: false, period: true, ..self.with_gist(ops) }
+    }
+
+    /// Kolumny ograniczenia PRIMARY KEY albo UNIQUE, także z okresem (wtedy jest ostatni); puste dla każdego innego indeksu niż zwykły.
+    pub fn key_columns(&self) -> Vec<usize> {
+        match self.period {
+            true => self.parts.iter().filter_map(|p| if let Part::Column(c) = p { Some(*c) } else { None }).collect(),
+            false => self.columns.clone(),
+        }
+    }
+
+    /// Czy klucz obcy może opierać się na tym indeksie, a więc zmiana kolumny `c` zmienia klucz wiersza?
+    pub fn identifies_by(&self, c: usize) -> bool {
+        self.unique && self.columns.contains(&c) || self.period && self.parts.iter().any(|p| matches!(p, Part::Column(x) if *x == c))
+    }
+
+    /// Zobacz [`Table::period_key`].
+    pub fn has_period_key(&self, columns: &[usize]) -> bool {
+        let own = self.key_columns();
+        self.period && own.len() == columns.len() && own.last() == columns.last() && columns.iter().all(|c| own.contains(c))
+    }
+
+    /// Końcówka nazwy wymyślanej dla indeksu.
+    pub fn name_label(&self) -> &'static str {
+        match () {
+            () if self.primary => "pkey",
+            () if !self.exclude.is_empty() && !self.period => "excl",
+            () if self.constraint => "key",
+            () => "idx",
+        }
     }
 
     /// Przełącza na UTC, gdy klucz indeksu zależy od strefy sesji (na czas życia wyniku).
@@ -860,6 +901,8 @@ pub struct ForeignKey {
     pub on_delete: Action,
     pub on_update: Action,
     pub defer: Deferral,
+    /// `PERIOD`: ostatnia kolumna jest zakresem i musi go w całości pokrywać suma zakresów wierszy docelowych o tych samych pozostałych.
+    pub period: bool,
     /// Jak w [`Check`].
     pub not_valid: bool,
     pub comment: Comment,
@@ -1200,6 +1243,25 @@ impl Table {
                 && ix.columns.iter().enumerate().all(|(i, &c)| ix.part_collation(i) == &self.columns[c].collation)
         })?;
         Some((Root::Fixed(ix.root), Some(ix), &ix.columns))
+    }
+
+    /// Klucz z okresem (`WITHOUT OVERLAPS`) złożony dokładnie z tych kolumn: okres musi być ostatni, reszta w dowolnej kolejności.
+    pub fn period_key(&self, columns: &[usize]) -> Option<&Index> {
+        self.indexes.iter().find(|ix| ix.defer == Deferral::Never && ix.has_period_key(columns))
+    }
+
+    /// Kolumny klucza głównego, które wyznaczają resztę wiersza (`GROUP BY` po nich pozwala czytać pozostałe); puste przy kluczu odkładanym.
+    pub fn determining_key(&self) -> Vec<usize> {
+        let period = || self.indexes.iter().find(|ix| ix.primary && ix.period && ix.defer == Deferral::Never);
+        if self.primary_key.is_empty() { period().map(Index::key_columns).unwrap_or_default() } else { self.primary_key.clone() }
+    }
+
+    /// Ograniczenie, na którym może się oprzeć klucz obcy do tych kolumn; `period` = z okresem w ostatniej.
+    pub fn referenced_key(&self, columns: &[usize], period: bool) -> Option<&str> {
+        match period {
+            true => self.period_key(columns).map(|ix| ix.name.as_str()),
+            false => self.unique_key(columns).map(|(_, ix, _)| ix.map_or(self.pk_name.as_str(), |ix| &ix.name)),
+        }
     }
 
     /// Czy po zapisie wierszy trzeba sprawdzać klucze ([`super::foreign::Effects::written`])?
@@ -1818,11 +1880,20 @@ fn encode_table(t: &mut Table) -> Vec<u8> {
     put_varint(&mut out, spans.len() as u64);
     for (i, ix) in spans {
         put_varint(&mut out, i as u64);
-        out.push(u8::from(!ix.exclude.is_empty()));
-        out.extend(ix.exclude.iter().map(|o| o.code()));
+        // 0 = zwykły, 1 = EXCLUDE i operatory, 2 i 3 (wersja 17) = UNIQUE i PRIMARY KEY z WITHOUT OVERLAPS
+        match ix.period {
+            true => out.push(2 + u8::from(ix.primary)),
+            false => {
+                out.push(u8::from(!ix.exclude.is_empty()));
+                out.extend(ix.exclude.iter().map(|o| o.code()));
+            }
+        }
     }
     out.push(if t.row_security { ROW_SECURITY } else { 0 } | if t.force_security { FORCE_ROW_SECURITY } else { 0 });
     put_partitions(&mut out, t);
+    let periods: Vec<_> = t.foreign.iter().enumerate().filter(|(_, f)| f.period).map(|(i, _)| i as u64).collect();
+    put_varint(&mut out, periods.len() as u64);
+    periods.into_iter().for_each(|i| put_varint(&mut out, i));
     put_oids(&mut out, t.oids());
     out
 }
@@ -2506,7 +2577,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             let target = columns.iter().map(|_| r.string()).collect::<Result<_>>()?;
             let mut action = || ACTIONS.get(usize::from(r.u8()?)).copied().ok_or_else(corrupt);
             let (on_delete, on_update) = (action()?, action()?);
-            foreign.push(ForeignKey { name, columns, schema: DEFAULT_SCHEMA.to_string(), table, target, on_delete, on_update, defer: Deferral::Never, not_valid: false, comment: None, oid: 0, inherited: false });
+            foreign.push(ForeignKey { name, columns, schema: DEFAULT_SCHEMA.to_string(), table, target, on_delete, on_update, defer: Deferral::Never, period: false, not_valid: false, comment: None, oid: 0, inherited: false });
         }
     }
     let kind = if version < 5 { 0 } else { r.u8()? };
@@ -2624,8 +2695,20 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
     if version >= 13 {
         for _ in 0..r.len()? {
             let i = r.len()?;
+            let kind = r.u8()?;
+            let other_key = !primary_key.is_empty() || indexes.iter().enumerate().any(|(j, ix)| j != i && ix.primary);
             let ix = indexes.get_mut(i).ok_or_else(corrupt)?;
-            let exclude = match r.u8()? {
+            if let (2 | 3, 17..) = (kind, version) {
+                let nullable = ix.columns.iter().any(|&c| columns.get(c).is_none_or(|c| !c.not_null));
+                let misplaced = if kind == 3 { other_key || nullable } else { ix.primary };
+                let plain = ix.is_btree() && ix.include.is_empty() && ix.options.iter().all(|o| *o == KeyOpt::ASC);
+                if !plain || misplaced || ix.columns.len() < 2 || ix.unique || ix.compact || ix.nulls_equal || !ix.constraint {
+                    return Err(corrupt());
+                }
+                *ix = Index { primary: kind == 3, ..ix.clone().with_period() };
+                continue;
+            }
+            let exclude = match kind {
                 0 => Vec::new(),
                 1 => (0..ix.parts.len()).map(|_| gist::Op::from_code(r.u8()?).ok_or_else(corrupt)).collect::<Result<Vec<_>>>()?,
                 _ => return Err(corrupt()),
@@ -2682,6 +2765,16 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             if again {
                 return Err(corrupt());
             }
+        }
+    }
+    if version >= 17 {
+        for _ in 0..r.len()? {
+            let i = r.len()?;
+            let f = foreign.get_mut(i).filter(|f| !f.period && f.columns.len() > 1).ok_or_else(corrupt)?;
+            if (f.on_delete, f.on_update) != (Action::Nothing, Action::Nothing) {
+                return Err(corrupt());
+            }
+            f.period = true;
         }
     }
     let mut numbers = Reader(r.0);

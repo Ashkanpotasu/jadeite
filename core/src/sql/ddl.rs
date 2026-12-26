@@ -1047,10 +1047,13 @@ fn resolve_column_collation(w: &mut WriteView, search: &[String], ty: DataType, 
 }
 
 /// Kolumny i nazwa klucza głównego; kolumny dostają NOT NULL.
-fn new_primary_key(w: &mut WriteView, schema: &str, table: &str, columns: &mut [Column], (name, cols, _): &(Option<Name>, Vec<Name>, Deferral)) -> Result<(Vec<usize>, String)> {
-    let key = key_columns(columns, cols, "primary key constraint")?;
+fn new_primary_key(w: &mut WriteView, schema: &str, table: &str, columns: &mut [Column], pk: &PrimaryKey) -> Result<(Vec<usize>, String)> {
+    let key = key_columns(columns, &pk.columns, "primary key constraint")?;
+    if pk.period {
+        check_period_key(columns, &key, &pk.columns)?;
+    }
     key.iter().for_each(|&i| columns[i].not_null = true);
-    let name = match name {
+    let name = match &pk.name {
         Some(n) if n.text == table => return Err(sql_err_at("42P07", format!("relation \"{table}\" already exists"), n.pos)),
         Some(n) => {
             free_name(w, schema, n, false)?;
@@ -1061,9 +1064,34 @@ fn new_primary_key(w: &mut WriteView, schema: &str, table: &str, columns: &mut [
     Ok((key, name))
 }
 
-/// Indeks klucza głównego DEFERRABLE ([`Index::primary`]).
-fn deferred_key(t: &Table, name: String, columns: Vec<usize>, defer: Deferral) -> Index {
-    Index { primary: true, ..constraint_index(t, name, columns, defer) }
+/// Klucz z okresem (`WITHOUT OVERLAPS`): co najmniej dwie kolumny, ostatnia jest zakresem, a indeks zakresów zna wszystkie typy.
+fn check_period_key(columns: &[Column], key: &[usize], names: &[Name]) -> Result<()> {
+    if key.len() < 2 {
+        return Err(sql_err("42601", "constraint using WITHOUT OVERLAPS needs at least two columns"));
+    }
+    for (i, (&c, name)) in key.iter().zip(names).enumerate() {
+        let ty = columns[c].ty;
+        if i + 1 == key.len() {
+            if ty.range_kind().is_none() {
+                return Err(sql_err_at("42804", format!("column \"{}\" in WITHOUT OVERLAPS is not a range or multirange type", name.text), name.pos));
+            }
+        } else {
+            gist_class(ty, None, name.pos)?;
+            exclusion_op(AccessMethod::Gist, ty, (BinOp::Eq, name.pos))?;
+        }
+    }
+    Ok(())
+}
+
+/// Czy klucz główny musi być osobnym indeksem ([`Index::primary`]), a nie układem wierszy tabeli?
+fn separate_key(pk: &PrimaryKey) -> bool {
+    pk.period || pk.defer != Deferral::Never
+}
+
+/// Indeks klucza głównego, który nie układa wierszy tabeli ([`separate_key`]).
+fn key_index(t: &Table, name: String, columns: Vec<usize>, pk: &PrimaryKey) -> Index {
+    let ix = Index { primary: true, ..constraint_index(t, name, columns, pk.defer) };
+    if pk.period { ix.with_period() } else { ix }
 }
 
 /// Kolumny z `INCLUDE (...)`.
@@ -1138,8 +1166,8 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
             checks.extend(copied.checks.into_iter().map(|check| (check, pos)));
             indexes.extend(copied.indexes);
             if let Some(k) = copied.key {
-                let names = k.columns.into_iter().map(|text| Name { text, pos }).collect();
-                if primary_key.replace((None, names, k.defer)).is_some() {
+                let columns = k.columns.into_iter().map(|text| Name { text, pos }).collect();
+                if primary_key.replace(PrimaryKey { name: None, columns, period: k.period, defer: k.defer }).is_some() {
                     return Err(sql_err_at("42P16", format!("multiple primary keys for table \"{table}\" are not allowed"), pos));
                 }
                 key_comments = k.comments;
@@ -1157,11 +1185,14 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
         Some(pk) => new_primary_key(w, &schema, table, &mut columns, pk)?,
         None => Default::default(),
     };
-    let defer = primary_key.as_ref().map_or(Deferral::Never, |pk| pk.2);
-    let (key, late_key) = if defer == Deferral::Never { (key, None) } else { (Default::default(), Some(key)) };
+    let separate = primary_key.as_ref().filter(|pk| separate_key(pk));
+    let (key, late_key) = match separate {
+        None => (key, None),
+        Some(pk) => (Default::default(), Some((key, pk))),
+    };
     let mut t = catalog::create(w, &env.shared.objects, &schema, table, columns, key)?;
-    if let Some((columns, name)) = late_key {
-        let mut ix = deferred_key(&t, name, columns, defer);
+    if let Some(((columns, name), pk)) = late_key {
+        let mut ix = key_index(&t, name, columns, pk);
         [ix.comment, ix.constraint_comment] = std::mem::take(&mut key_comments);
         build_index(w, env, &mut t, ix)?;
     }
@@ -1188,8 +1219,7 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
         return Ok(());
     }
     for mut ix in indexes {
-        let label = if !ix.exclude.is_empty() { "excl" } else if ix.constraint { "key" } else { "idx" };
-        ix.name = pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, like::labels(&t, &ix)), label)?;
+        ix.name = pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, like::labels(&t, &ix)), ix.name_label())?;
         let ix = bound_index(w, &t, ix)?;
         build_index(w, env, &mut t, ix)?;
     }
@@ -1317,6 +1347,16 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable, 
     // najpierw nazwy podane jawnie, żeby wymyślona nazwa ich nie zajęła
     for u in c.unique.iter().filter(|u| u.name.is_some()).chain(c.unique.iter().filter(|u| u.name.is_none())) {
         let columns = key_columns(&t.columns, &u.columns, "unique constraint")?;
+        if u.period {
+            check_period_key(&t.columns, &columns, &u.columns)?;
+            // PostgreSQL przyjmuje, ale przy takim kluczu nic to nie zmienia: NULL i tak nie pasuje do niczego
+            if u.nulls_equal {
+                return Err(sql_err_at("0A000", "NULLS NOT DISTINCT is not supported together with WITHOUT OVERLAPS", c.name.pos()));
+            }
+            if let Some(n) = u.include.first() {
+                return Err(sql_err_at("0A000", "INCLUDE is supported only for btree indexes", n.pos));
+            }
+        }
         let include = included(t, &u.include)?;
         let name = match &u.name {
             Some(n) => {
@@ -1330,6 +1370,9 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable, 
         };
         let mut ix = constraint_index(t, name, columns, u.defer).with_nulls_equal(u.nulls_equal);
         ix.include = include;
+        if u.period {
+            ix = ix.with_period();
+        }
         build_index(w, env, t, ix)?;
     }
     for x in c.exclude.iter().filter(|x| x.name.is_some()).chain(c.exclude.iter().filter(|x| x.name.is_none())) {
@@ -1370,7 +1413,63 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable, 
     catalog::save_table(w, t)
 }
 
+/// Kolumny, na które wskazuje klucz obcy: podane albo z klucza głównego. Muszą być kluczem tabeli `parent`; sprawdza też `PERIOD` po obu stronach.
+fn referenced_columns(parent: &Table, r: &References) -> Result<Vec<usize>> {
+    let pos = r.table.pos();
+    let bad = |msg: &str| Err(sql_err_at("42830", msg, pos));
+    let lacks_own = "foreign key uses PERIOD on the referenced table but not the referencing table";
+    let (own, theirs) = r.period;
+    if theirs && !own {
+        return bad(lacks_own);
+    }
+    if r.target.is_empty() {
+        if !parent.primary_key.is_empty() {
+            return match !own && parent.is_complete(&parent.pk_name) {
+                true => Ok(parent.primary_key.clone()),
+                false => bad(&no_key(parent)),
+            };
+        }
+        return match parent.indexes.iter().find(|ix| ix.primary) {
+            Some(ix) if ix.defer != Deferral::Never => {
+                Err(sql_err_at("55000", format!("cannot use a deferrable primary key for referenced table \"{}\"", parent.name), pos))
+            }
+            Some(ix) if ix.period && !own => bad(lacks_own),
+            Some(ix) if ix.period && parent.is_complete(&ix.name) => Ok(ix.key_columns()),
+            Some(_) => bad(&no_key(parent)),
+            None => Err(sql_err_at("42704", format!("there is no primary key for referenced table \"{}\"", parent.name), pos)),
+        };
+    }
+    if own && !theirs {
+        return bad("foreign key uses PERIOD on the referencing table but not the referenced table");
+    }
+    let target = key_columns(&parent.columns, &r.target, "foreign key constraint")?;
+    if target.len() != r.columns.len() && r.period == (false, false) {
+        return Ok(target); // liczbę kolumn sprawdza wołający, przed szukaniem klucza
+    }
+    if parent.referenced_key(&target, own).is_some_and(|name| parent.is_complete(name)) {
+        return Ok(target);
+    }
+    let same = |ix: &Index| {
+        let key = ix.key_columns();
+        key.len() == target.len() && target.iter().all(|c| key.contains(c))
+    };
+    if parent.indexes.iter().any(|ix| ix.defer != Deferral::Never && if own { ix.has_period_key(&target) } else { same(ix) }) {
+        return Err(sql_err_at("55000", format!("cannot use a deferrable unique constraint for referenced table \"{}\"", parent.name), pos));
+    }
+    if !own && parent.indexes.iter().any(|ix| ix.period && same(ix)) {
+        return bad("foreign key must use PERIOD when referencing a primary key using WITHOUT OVERLAPS");
+    }
+    bad(&no_key(parent))
+}
+
+fn no_key(parent: &Table) -> String {
+    format!("there is no unique constraint matching given keys for referenced table \"{}\"", parent.name)
+}
+
 fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Name>, reserved: &[&str], r: &References, validate: bool) -> Result<()> {
+    if r.period.0 == r.period.1 && (1..r.target.len()).any(|i| r.target[..i].iter().any(|n| n.text == r.target[i].text)) {
+        return Err(sql_err_at("42830", "foreign key referenced-columns list must not contain duplicates", r.table.pos()));
+    }
     let columns = key_columns(&t.columns, &r.columns, "foreign key constraint")?;
     if columns.iter().any(|&c| t.columns[c].generated) {
         let bad = match (r.on_update, r.on_delete) {
@@ -1407,29 +1506,16 @@ fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Nam
         _ => Ok(()),
     };
     allowed.map_err(|m| sql_err_at("42P16", m, r.table.pos()))?;
-    let target = match r.target.is_empty() {
-        true if parent.primary_key.is_empty() && has_primary_key(&parent) => {
-            let msg = format!("cannot use a deferrable primary key for referenced table \"{}\"", parent.name);
-            return Err(sql_err_at("55000", msg, r.table.pos()));
-        }
-        true if parent.primary_key.is_empty() => {
-            return Err(sql_err_at("42704", format!("there is no primary key for referenced table \"{}\"", parent.name), r.table.pos()));
-        }
-        true => parent.primary_key.clone(),
-        false => key_columns(&parent.columns, &r.target, "foreign key constraint")?,
-    };
+    let target = referenced_columns(&parent, r)?;
     if target.len() != columns.len() {
         return Err(sql_err_at("42830", "number of referencing and referenced columns for foreign key disagree", r.table.pos()));
     }
-    let usable = parent.unique_key(&target).is_some_and(|(_, ix, _)| parent.is_complete(ix.map_or(&parent.pk_name, |ix| &ix.name)));
-    if !usable {
-        let same = |ix: &Index| ix.columns.len() == target.len() && target.iter().all(|c| ix.columns.contains(c));
-        if parent.indexes.iter().any(|ix| ix.defer != Deferral::Never && same(ix)) {
-            let msg = format!("cannot use a deferrable unique constraint for referenced table \"{}\"", parent.name);
-            return Err(sql_err_at("55000", msg, r.table.pos()));
+    if r.period.0 {
+        for (action, what) in [(r.on_update, "UPDATE"), (r.on_delete, "DELETE")] {
+            if action != Action::Nothing {
+                return Err(sql_err_at("0A000", format!("unsupported ON {what} action for foreign key constraint using PERIOD"), r.table.pos()));
+            }
         }
-        let msg = format!("there is no unique constraint matching given keys for referenced table \"{}\"", parent.name);
-        return Err(sql_err_at("42830", msg, r.table.pos()));
     }
     let name = constraint_name(t, name, reserved, &format!("{}_{}", t.name, join_names(&t.columns, &columns, "_")), "fkey")?;
     for (&c, &p) in columns.iter().zip(&target) {
@@ -1457,7 +1543,7 @@ fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Nam
         let code = if a.comparable(b) && !matches!(base, DataType::Enum(_)) { "0A000" } else { "42804" };
         let mut e = sql_err_at(code, format!("foreign key constraint \"{name}\" cannot be implemented"), r.table.pos());
         let (ca, cb) = (&t.columns[c].name, &parent.columns[p].name);
-        set_detail(&mut e, format!("Key columns \"{ca}\" and \"{cb}\" are of incompatible types: {} and {}.", a.shown(), b.shown()));
+        set_detail(&mut e, format!("Key columns \"{ca}\" of the referencing table and \"{cb}\" of the referenced table are of incompatible types: {} and {}.", a.shown(), b.shown()));
         return Err(e);
     }
     let f = ForeignKey {
@@ -1469,6 +1555,7 @@ fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Nam
         on_delete: r.on_delete,
         on_update: r.on_update,
         defer: r.defer,
+        period: r.period.0,
         not_valid: !validate,
         comment: None,
         oid: 0,
@@ -1763,10 +1850,10 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 if has_primary_key(t) {
                     return Err(sql_err("42P16", format!("multiple primary keys for table \"{}\" are not allowed", t.name)));
                 }
-                if pk.2 != Deferral::Never {
+                if separate_key(pk) {
                     let (columns, name) = new_primary_key(w, &t.schema, &t.name, &mut t.columns.clone(), pk)?;
                     // powtórzenia przed NULL-ami, jak w PostgreSQL
-                    let ix = deferred_key(t, name, columns.clone(), pk.2);
+                    let ix = key_index(t, name, columns.clone(), pk);
                     build_index(w, env, t, ix)?;
                     scan_rows(w, t, |_, _, row| match columns.iter().find(|&&c| row[c].is_null()) {
                         Some(&c) => Err(contains_nulls(t, c)),
@@ -1868,7 +1955,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 one.columns.iter_mut().enumerate().for_each(|(i, col)| col.not_null = i == c);
                 scan_rows(w, t, |_, _, row| if one.null_violation(&row)?.is_some() { Err(contains_nulls(t, c)) } else { Ok(()) })?;
             }
-            if !set && (t.primary_key.contains(&c) || t.indexes.iter().any(|ix| ix.primary && ix.columns.contains(&c))) {
+            if !set && (t.primary_key.contains(&c) || t.indexes.iter().any(|ix| ix.primary && ix.key_columns().contains(&c))) {
                 return Err(sql_err_at("42P16", format!("column \"{}\" is in a primary key", name.text), name.pos));
             }
             if !set && t.columns[c].identity.is_some() {
@@ -2462,7 +2549,7 @@ fn update_referrers(
 fn release_referrers(w: &mut WriteView, env: Env, t: &mut Table, cascade: bool, what: &str) -> Result<()> {
     let base = t.clone();
     let broken = |f: &ForeignKey| {
-        f.schema == base.schema && f.table == base.name && base.positions(&f.target).map_or(true, |cols| base.unique_key(&cols).is_none())
+        f.schema == base.schema && f.table == base.name && base.positions(&f.target).map_or(true, |cols| base.referenced_key(&cols, f.period).is_none())
     };
     let others: Vec<Table> = catalog::load_all(w)?.into_iter().filter(|o| !o.same_as(&base.schema, &base.name)).collect();
     if !cascade && let Some(o) = others.iter().chain([&base]).find(|o| o.foreign.iter().any(broken)) {

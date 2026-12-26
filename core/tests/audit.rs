@@ -589,7 +589,7 @@ fn foreign_keys_between_a_domain_and_its_base() {
         ("SELECT inet '1.1.1.1' << ANY (ARRAY[cidr '1.1.1.0/24'])", "true"),
     ]);
     match db.execute("CREATE TABLE bad (m mood REFERENCES pr)", &[]) {
-        Err(Error::Sql(e)) => assert_eq!(e.detail.as_deref(), Some("Key columns \"m\" and \"h\" are of incompatible types: mood and hours.")),
+        Err(Error::Sql(e)) => assert_eq!(e.detail.as_deref(), Some("Key columns \"m\" of the referencing table and \"h\" of the referenced table are of incompatible types: mood and hours.")),
         r => panic!("{r:?}"),
     }
 }
