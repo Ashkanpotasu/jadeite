@@ -1062,6 +1062,7 @@ impl Table {
                 }
             };
         }
+        s.calls = s.keys.iter().any(|k| matches!(&k.part, Part::Expr(e) if routine::is_used(&e.bound)));
         s.arrange();
         if !s.is_sound() {
             return Err(Error::Corruption(format!("malformed partitions of table \"{}\"", self.name)));
@@ -1929,7 +1930,7 @@ fn read_scheme(r: &mut Reader, columns: &[Column], lookup: Option<&dyn Lookup>, 
         let ty = read_type(r).ok_or_else(corrupt)?;
         enums.push(match (ty, lookup) {
             (DataType::Enum(id), Some(l)) => Some(l.enum_by_id(id)?.ok_or_else(corrupt)?),
-            (DataType::Domain(_) | DataType::Composite(_), _) => return Err(corrupt()),
+            (DataType::Domain(_), _) => return Err(corrupt()),
             _ => None,
         });
         let collation = match r.u8()? {

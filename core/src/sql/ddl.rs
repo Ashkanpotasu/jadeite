@@ -438,6 +438,14 @@ fn move_collations(t: &mut Table, to: NewHome) -> bool {
             changed = true;
         }
     }
+    if let Some(s) = &mut t.scheme {
+        for (schema, name) in Arc::make_mut(s).keys.iter_mut().filter_map(|k| k.collation.as_mut()) {
+            if let Some(new) = to(schema, name) {
+                *schema = new;
+                changed = true;
+            }
+        }
+    }
     changed
 }
 
@@ -3625,6 +3633,15 @@ fn drop_whole_view(w: &mut WriteView, env: Env, schema: &str, name: &str, materi
     view::drop_views(w, env, &[target], true, true, materialized)
 }
 
+/// `CASCADE` przy usuwaniu czegoś, od czego zależy cała tabela. Mogła już zniknąć razem z inną.
+pub(super) fn drop_whole_table(w: &mut WriteView, env: Env, schema: &str, table: &str) -> Result<()> {
+    if catalog::load_one(&mut *w, schema, table)?.is_none() {
+        return Ok(());
+    }
+    let name = |text: &str| Name { text: text.to_string(), pos: 0 };
+    drop_tables(w, env, &[ObjectName::qualified(name(schema), name(table))], true, true)
+}
+
 /// Usuwa ze wszystkich tabel kolumny i indeksy, które wskażą `column` i `index` (`DROP TYPE`/`DROP COLLATION ... CASCADE`).
 /// `tables` = opisy sprzed usuwania.
 fn drop_columns(
@@ -3642,9 +3659,8 @@ fn drop_columns(
     // kolumny z klucza podziału nie da się usunąć osobno, więc jak w PostgreSQL znika cała tabela
     for t in tables {
         let keyed = |s: &super::partition::Scheme| (0..t.columns.len()).any(|c| column(&t.columns[c]) && s.uses_column(t, c));
-        if t.scheme.as_ref().is_some_and(|s| keyed(s)) && catalog::load_one(&mut *w, &t.schema, &t.name)?.is_some() {
-            let name = |text: &str| Name { text: text.to_string(), pos: 0 };
-            drop_tables(w, env, &[ObjectName::qualified(name(&t.schema), name(&t.name))], true, true)?;
+        if t.scheme.as_ref().is_some_and(|s| keyed(s)) {
+            drop_whole_table(w, env, &t.schema, &t.name)?;
         }
     }
     for old in tables {
@@ -4082,10 +4098,14 @@ fn replace_composite(w: &mut WriteView, env: Env, def: &CompositeDef) -> Result<
         env.check_unused(w, &t.schema, &t.name, "ALTER TYPE")?;
         rowlock::table(t.id, &t.name)?;
     }
+    if let Some(UserType::Composite(old)) = catalog::load_type(&mut *w, &def.schema, &def.name)? {
+        partitions::check_attributes(w, &old, def)?;
+    }
     catalog::save_composite(w, def)?;
     refresh_types(w, env)?;
     verify_uses(w, env, def)?;
-    rebuild_type_indexes(w, env, &holds)
+    rebuild_type_indexes(w, env, &holds)?;
+    partitions::recheck(w, env, &|_| true)
 }
 
 /// Czy widoki i zapisane wyrażenia dalej działają po zmianie atrybutów?
@@ -4106,8 +4126,12 @@ fn not_inside_itself(def: &CompositeDef, a: &Attribute, pos: usize) -> Result<()
 /// `CASCADE` przy usuwaniu typu albo sortowania: typ złożony traci atrybuty, które go używają.
 fn drop_attributes(w: &mut WriteView, env: Env, def: &CompositeDef, gone: &dyn Fn(&Attribute) -> bool) -> Result<()> {
     let Some(UserType::Composite(now)) = catalog::load_type(&mut *w, &def.schema, &def.name)? else { return Ok(()) };
-    let mut now = (*now).clone();
+    let old = (*now).clone();
+    let mut now = old.clone();
     now.attributes.retain(|a| !gone(a));
+    for t in partitions::blocked(w, &old, &now)? {
+        drop_whole_table(w, env, &t.schema, &t.name)?;
+    }
     replace_composite(w, env, &now)
 }
 

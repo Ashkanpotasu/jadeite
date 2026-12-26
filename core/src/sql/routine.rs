@@ -2129,6 +2129,8 @@ pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exis
 pub(super) enum Dependent {
     /// Kolumna generowana, której wyrażenie woła funkcję.
     Generated { schema: String, table: String, column: String },
+    /// Tabela partycjonowana, której klucz podziału tego używa; jak w PostgreSQL znika cała.
+    Table { schema: String, table: String },
     /// Widok albo (przy pustym schemacie) polityka dostępu do wierszy.
     View { schema: String, name: String, materialized: bool },
     Default { schema: String, table: String, column: String },
@@ -2149,6 +2151,7 @@ impl std::fmt::Display for Dependent {
             Dependent::View { schema, name, .. } if schema.is_empty() => write!(f, "policy {}", catalog::display_object(schema, name)),
             Dependent::View { schema, name, materialized: false } => write!(f, "view {}", catalog::display_object(schema, name)),
             Dependent::View { schema, name, materialized: true } => write!(f, "materialized view {}", catalog::display_object(schema, name)),
+            Dependent::Table { schema, table } => write!(f, "table {}", catalog::display_object(schema, table)),
             Dependent::Generated { schema, table, column } => write!(f, "column {column} of table {}", catalog::display_object(schema, table)),
             Dependent::Default { schema, table, column } => write!(f, "default value for column {column} of table {}", catalog::display_object(schema, table)),
             Dependent::Check { schema, table, name } => write!(f, "constraint {name} on table {}", catalog::display_object(schema, table)),
@@ -2165,7 +2168,8 @@ impl std::fmt::Display for Dependent {
 impl Dependent {
     fn table(&self) -> Option<(&str, &str)> {
         match self {
-            Dependent::View { .. }
+            Dependent::Table { .. }
+            | Dependent::View { .. }
             | Dependent::ViewTrigger { .. }
             | Dependent::Domain { .. }
             | Dependent::DomainCheck { .. }
@@ -2252,6 +2256,10 @@ pub(super) fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Ve
             }
         }
         t.bind_indexes(Some(&CatalogCollations::with_schema(w, &t.schema)))?;
+        let in_key = |k: &super::partition::Key| matches!(&k.part, catalog::Part::Expr(e) if calls_function(&e.bound, &signature));
+        if t.scheme.as_ref().is_some_and(|s| s.keys.iter().any(in_key)) {
+            out.push(Dependent::Table { schema: schema.clone(), table: table.clone() });
+        }
         let uses = |ix: &&catalog::Index| ix.exprs().any(|e| calls_function(&e.bound, &signature));
         out.extend(t.indexes.iter().filter(uses).map(|ix| Dependent::Index { schema: schema.clone(), table: table.clone(), name: ix.name.clone() }));
     }
@@ -2323,6 +2331,9 @@ pub(super) fn drop_list(w: &mut WriteView, env: Env, list: &[Dependent]) -> Resu
             drop_dependents(w, env, &f, true)?;
             catalog::drop_function(w, &f)?;
         }
+        if let Dependent::Table { schema, table } = d {
+            super::ddl::drop_whole_table(w, env, schema, table)?;
+        }
         // poprzedni widok z listy mógł już pociągnąć ten za sobą
         if let Dependent::View { schema, name, materialized } = d
             && catalog::load_view(&mut *w, schema, name)?.is_some()
@@ -2380,7 +2391,8 @@ pub(super) fn drop_list(w: &mut WriteView, env: Env, list: &[Dependent]) -> Resu
         let mut gone = Vec::new();
         for d in parts {
             match d {
-                Dependent::View { .. }
+                Dependent::Table { .. }
+                | Dependent::View { .. }
                 | Dependent::ViewTrigger { .. }
                 | Dependent::Domain { .. }
                 | Dependent::DomainCheck { .. }
@@ -2447,6 +2459,7 @@ pub fn rebuild_label_indexes(w: &mut WriteView, env: Env) -> Result<()> {
 
 /// Buduje od nowa indeksy, w których któreś wyrażenie spełnia `uses`.
 fn rebuild_indexes_with(w: &mut WriteView, env: Env, uses: &dyn Fn(&Bound) -> bool) -> Result<()> {
+    super::ddl::partitions::recheck(w, env, uses)?;
     for mut t in catalog::load_all_unbound(w)? {
         // przy okazji błąd, gdy funkcja z indeksu przestała być IMMUTABLE
         t.bind_indexes(Some(&CatalogCollations::with_schema(w, &t.schema)))?;

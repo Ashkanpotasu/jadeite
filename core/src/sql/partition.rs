@@ -16,7 +16,7 @@ use super::catalog::{Part, Table};
 use super::codec::push_key_collated;
 use super::collation::Collation;
 use super::exec::{failing_row, set_detail, shown};
-use super::expr::eval;
+use super::expr::{Subqueries, eval};
 use super::types::{DataType, Value};
 use crate::error::{Error, Result, sql_err};
 use crate::sync::Arc;
@@ -72,6 +72,8 @@ pub struct Scheme {
     pub children: Vec<Child>,
     /// LIST: wartości rosnąco z numerem partycji.
     listed: Vec<(Value, usize)>,
+    /// Któreś wyrażenie klucza woła funkcję użytkownika, więc do wyboru partycji potrzebny jest dostęp do bazy ([`calls`]).
+    pub calls: bool,
 }
 
 /// Partycja widziana z dołu: tabela nadrzędna i miejsce w jej podziale.
@@ -92,6 +94,8 @@ pub struct Above {
 pub struct Leaves {
     pub list: Vec<Arc<Table>>,
     top: Level,
+    /// [`Scheme::calls`] na którymś poziomie.
+    calls: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -123,7 +127,7 @@ fn compare(coll: &Collation, a: &Value, b: &Value) -> Ordering {
 
 impl Scheme {
     pub fn new(strategy: Strategy, keys: Vec<Key>, children: Vec<Child>) -> Scheme {
-        Scheme { strategy, keys, children, listed: Vec::new() }
+        Scheme { strategy, keys, children, listed: Vec::new(), calls: false }
     }
 
     /// Układa partycje w kolejności granic. Wołaj po związaniu części klucza (kolejność zależy od ich sortowań).
@@ -161,19 +165,20 @@ impl Scheme {
     }
 
     /// Wartości klucza podziału dla wiersza.
-    pub fn values(&self, row: &[Value]) -> Result<Vec<Value>> {
+    pub fn values(&self, row: &[Value], cx: Subqueries) -> Result<Vec<Value>> {
         let value = |k: &Key| match &k.part {
             Part::Column(c) => Ok(row[*c].clone()),
-            Part::Expr(e) => Ok(eval(&e.bound, row, None)?.into_owned()),
+            Part::Expr(e) => Ok(eval(&e.bound, row, cx)?.into_owned()),
         };
         self.keys.iter().map(value).collect()
     }
 
-    pub fn route(&self, row: &[Value]) -> Result<Option<usize>> {
+    /// `cx` jest potrzebne tylko, gdy [`Scheme::calls`].
+    pub fn route(&self, row: &[Value], cx: Subqueries) -> Result<Option<usize>> {
         Ok(match (self.strategy, &self.keys[..]) {
             // częsty przypadek bez kopiowania wartości
             (Strategy::Range | Strategy::List, [Key { part: Part::Column(c), .. }]) => self.find(std::slice::from_ref(&row[*c])),
-            _ => self.find(&self.values(row)?),
+            _ => self.find(&self.values(row, cx)?),
         })
     }
 
@@ -391,18 +396,22 @@ impl Bounds {
 
 impl Leaves {
     pub fn new(list: Vec<Arc<Table>>, top: Level) -> Leaves {
-        Leaves { list, top }
+        fn any(l: &Level) -> bool {
+            l.scheme.calls || l.steps.iter().any(|s| matches!(s, Step::Down(next) if any(next)))
+        }
+        let calls = any(&top);
+        Leaves { list, top, calls }
     }
 
     /// Żadnych partycji (`ONLY`).
     pub fn none(name: &str, scheme: &Arc<Scheme>) -> Leaves {
         let scheme = Scheme::new(scheme.strategy, scheme.keys.clone(), Vec::new());
-        Leaves { list: Vec::new(), top: Level { name: name.to_string(), scheme: Arc::new(scheme), steps: Vec::new() } }
+        Leaves { list: Vec::new(), top: Level { name: name.to_string(), scheme: Arc::new(scheme), steps: Vec::new() }, calls: false }
     }
 
     /// Patrz [`Table::computing`].
     pub fn computing(&self) -> Leaves {
-        Leaves { list: self.list.iter().map(|t| Arc::new(t.computing())).collect(), top: self.top.clone() }
+        Leaves { list: self.list.iter().map(|t| Arc::new(t.computing())).collect(), top: self.top.clone(), calls: self.calls }
     }
 
     pub fn top(&self) -> &Level {
@@ -410,25 +419,25 @@ impl Leaves {
     }
 
     /// Partycja z danymi, do której należy wiersz.
-    pub fn route(&self, t: &Table, row: &[Value]) -> Result<usize> {
-        self.descend(row)?.or_else(|level| {
+    pub fn route(&self, t: &Table, row: &[Value], cx: Subqueries) -> Result<usize> {
+        self.descend(row, cx)?.or_else(|level| {
             let mut e = sql_err("23514", format!("no partition of relation \"{}\" found for row", level.name));
-            let key = level.scheme.described(t, &level.scheme.values(row)?);
+            let key = level.scheme.described(t, &level.scheme.values(row, cx)?);
             set_detail(&mut e, format!("Partition key of the failing row contains {key}."));
             Err(e)
         })
     }
 
     /// Jak [`route`](Self::route), ale `None`, gdy takiej partycji nie ma.
-    pub fn find(&self, row: &[Value]) -> Result<Option<usize>> {
-        Ok(self.descend(row)?.ok())
+    pub fn find(&self, row: &[Value], cx: Subqueries) -> Result<Option<usize>> {
+        Ok(self.descend(row, cx)?.ok())
     }
 
     /// Numer partycji albo poziom, na którym zabrakło pasującej.
-    fn descend(&self, row: &[Value]) -> Result<std::result::Result<usize, &Level>> {
+    fn descend(&self, row: &[Value], cx: Subqueries) -> Result<std::result::Result<usize, &Level>> {
         let mut level = &self.top;
         loop {
-            match level.scheme.route(row)?.map(|i| &level.steps[i]) {
+            match level.scheme.route(row, cx)?.map(|i| &level.steps[i]) {
                 Some(Step::Leaf(i)) => return Ok(Ok(*i)),
                 Some(Step::Down(next)) => level = next,
                 None => return Ok(Err(level)),
@@ -464,9 +473,14 @@ pub fn place<'t, 'k>(t: &'t Table, key: &'k [u8]) -> Result<(&'t Table, &'k [u8]
     }
 }
 
+/// Czy wybór partycji dla wiersza `t` (w dół i w górę) woła funkcje użytkownika?
+pub fn calls(t: &Table) -> bool {
+    t.leaves.as_ref().is_some_and(|l| l.calls) || t.above.iter().any(|a| a.scheme.calls)
+}
+
 /// Czy wiersz zapisywany wprost do partycji mieści się w jej granicach (i w granicach partycji nad nią)?
-pub fn check_place(t: &Table, row: &[Value]) -> Result<()> {
-    if fits(t, row)? {
+pub fn check_place(t: &Table, row: &[Value], cx: Subqueries) -> Result<()> {
+    if fits(t, row, cx)? {
         return Ok(());
     }
     let mut e = sql_err("23514", format!("new row for relation \"{}\" violates partition constraint", t.name));
@@ -475,9 +489,9 @@ pub fn check_place(t: &Table, row: &[Value]) -> Result<()> {
 }
 
 /// Czy wiersz mieści się w granicach partycji `t` na wszystkich poziomach?
-pub fn fits(t: &Table, row: &[Value]) -> Result<bool> {
+pub fn fits(t: &Table, row: &[Value], cx: Subqueries) -> Result<bool> {
     for a in t.above.iter() {
-        if a.scheme.route(row)? != Some(a.at) {
+        if a.scheme.route(row, cx)? != Some(a.at) {
             return Ok(false);
         }
     }
@@ -529,7 +543,8 @@ pub enum LeafIndex {
 // ---------------------------------------------------------------- skrót
 
 /// Skrót wartości klucza podziału HASH, **taki sam jak w PostgreSQL**: `pg_dump` zapisuje dane każdej partycji osobno, więc przy innym
-/// podziale zrzutu nie dałoby się wczytać. Dotyczy to liczb, tekstów, dat, `uuid`, `bytea` i `boolean`; pozostałe typy mają skrót własny.
+/// podziale zrzutu nie dałoby się wczytać. Dotyczy to liczb, tekstów, dat, `uuid`, `bytea` i `boolean` oraz tablic i typów złożonych z nich
+/// zbudowanych; pozostałe typy mają skrót własny.
 fn row_hash(keys: &[Key], values: &[Value]) -> u64 {
     const SEED: u64 = 0x7A5B_2236_7996_DCFD;
     let mut hash = 0u64;
@@ -574,12 +589,19 @@ fn value_hash(v: &Value, coll: &Collation, seed: u64) -> u64 {
         Value::Uuid(b) => hash_bytes(b, seed),
         // numer etykiety jest stały, a jej miejsce w kolejności nie
         Value::Enum(l) => hash_u32(l.label_id, seed),
+        Value::Array(a) => a.elements().iter().fold(1, |h, v| joined(h, v, coll, seed)),
+        Value::Record(r) => r.values().iter().enumerate().fold(0, |h, (i, v)| joined(h, v, &r.collation(i).unwrap_or_default(), seed)),
         v => {
             let mut key = Vec::new();
             push_key_collated(&mut key, v, coll);
             hash_bytes(&key, seed)
         }
     }
+}
+
+/// Skrót tablicy albo typu złożonego po dołożeniu kolejnej wartości.
+fn joined(hash: u64, v: &Value, coll: &Collation, seed: u64) -> u64 {
+    hash.wrapping_mul(31).wrapping_add(if v.is_null() { 0 } else { value_hash(v, coll, seed) })
 }
 
 const EPOCH_DAYS: i32 = 10_957;

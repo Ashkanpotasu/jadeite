@@ -1766,6 +1766,15 @@ fn entries_of(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, row: 
     index_entries(t, ix, row, key, Some(&env.cx_read_only(Source::Borrowed(w))))
 }
 
+/// Wybór partycji dla wiersza tabeli `t`: `f` dostaje dostęp do bazy, gdy klucz podziału woła funkcje użytkownika.
+pub(super) fn routed<R>(w: &mut WriteView, env: Env, t: &Table, f: impl FnOnce(Subqueries) -> Result<R>) -> Result<R> {
+    with_calls(w, env, partition::calls(t), f)
+}
+
+pub(super) fn with_calls<R>(w: &mut WriteView, env: Env, calls: bool, f: impl FnOnce(Subqueries) -> Result<R>) -> Result<R> {
+    if calls { f(Some(&env.cx_read_only(Source::Borrowed(w)))) } else { f(None) }
+}
+
 pub(super) fn checked_entries(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<Entries> {
     let entries = entries_of(w, env, t, ix, row, key)?;
     if let Some((k, _)) = entries.iter().find(|(k, _)| k.len() > MAX_KEY_SIZE) {
@@ -2465,7 +2474,7 @@ pub(super) fn update_one_row(
     new: &[Value],
 ) -> Result<Vec<u8>> {
     check_unmodified(w, env, t, key, old, "updated")?;
-    partition::check_place(t, new)?;
+    routed(w, env, t, |cx| partition::check_place(t, new, cx))?;
     check_row(w, env, t, checks, new)?;
     let new_key = if t.primary_key.is_empty() { key.to_vec() } else { checked_key(t, new)? };
     let key_changed = new_key != key
@@ -2627,7 +2636,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
                 row[*c] = eval(e, &[], None)?.into_owned();
             }
         }
-        let at = spots.route(&row)?;
+        let at = spots.route(w, env, &row)?;
         if spots.has_triggers(at)? {
             let Some(new_row) = spots.enter(w, env, row.clone())? else { continue };
             row = new_row.1;
@@ -2710,7 +2719,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
                     spot.generated.fill(w, env, &mut new_row, None)?;
                     enforce(w, read, env, &t, &limits.update, Subject::New, &new_row)?;
                     let place = (spot.t.clone(), partition::place(&t, &existing_key)?.1);
-                    if spots.route(&new_row)? != at {
+                    if spots.route(w, env, &new_row)? != at {
                         return Err(sql_err("0A000", "invalid ON UPDATE specification")
                             .with_detail("The result tuple would appear in a different partition than the original tuple."));
                     }
@@ -2872,7 +2881,7 @@ fn rewrite_rows<'r>(
     let mut entries = Vec::new();
     let mut encoded = Vec::new();
     for (key, old, new) in rows {
-        partition::check_place(t, new)?;
+        routed(w, env, t, |cx| partition::check_place(t, new, cx))?;
         check_row(w, env, t, checks, new)?;
         let new_key = if pk_touched { Some(checked_key(t, new)?) } else { None };
         env.touch(t, key);

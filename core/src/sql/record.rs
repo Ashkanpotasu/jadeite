@@ -177,7 +177,7 @@ impl Record {
     }
 
     /// Sortowanie pola, o ile jest inne niż domyślne.
-    fn collation(&self, i: usize) -> Option<Collation> {
+    pub fn collation(&self, i: usize) -> Option<Collation> {
         self.shape.fields.get(i)?.collation()
     }
 

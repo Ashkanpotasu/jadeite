@@ -321,10 +321,8 @@ fn partitions_follow_their_table() {
 }
 
 #[test]
-fn unsupported_keys_are_refused() {
-    let db = db(&["CREATE TYPE duo AS (a int)", "CREATE TYPE mood AS ENUM ('sad', 'ok')", "CREATE DOMAIN pos AS int CHECK (VALUE > 0)", "CREATE TABLE plain (a int)"]);
-    assert_eq!(error(&db, "CREATE TABLE t (x duo) PARTITION BY LIST (x)"), "0A000 type duo in a partition key is not supported yet");
-    assert_eq!(error(&db, "CREATE TABLE t (x mood[]) PARTITION BY HASH (x)"), "0A000 type mood[] in a partition key is not supported yet");
+fn enum_and_domain_keys() {
+    let db = db(&["CREATE TYPE mood AS ENUM ('sad', 'ok')", "CREATE DOMAIN pos AS int CHECK (VALUE > 0)", "CREATE TABLE plain (a int)"]);
     assert_eq!(error(&db, "CREATE TABLE t PARTITION OF plain DEFAULT"), "42P17 \"plain\" is not partitioned");
     // etykieta i domena mogą być kluczem, a granica idzie za zmianą nazwy etykiety
     run(&db, &[
@@ -336,6 +334,102 @@ fn unsupported_keys_are_refused() {
     ]);
     assert_eq!(rows(&db, "SELECT * FROM t11"), ["fine|5"]);
     assert!(error(&db, "INSERT INTO t VALUES ('sad', 5)").starts_with("23514 no partition of relation \"t\" found for row"));
+}
+
+/// Typy złożone, tablice typów użytkownika, własne sortowania i własne funkcje w kluczu podziału, także po ponownym otwarciu pliku.
+#[test]
+fn keys_from_user_objects() {
+    let path = std::env::temp_dir().join(format!("jadeite-partkeys-{}.jdt", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let db = Db::open(&path).unwrap();
+    run(&db, &[
+        "CREATE SCHEMA lib",
+        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'glad')",
+        "CREATE TYPE duo AS (a int, m mood)",
+        "CREATE COLLATION lib.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+        "CREATE FUNCTION lib.region(t text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT upper(left(t, 2))'",
+        "CREATE FUNCTION wrap(x int) RETURNS duo LANGUAGE sql IMMUTABLE AS 'SELECT x / 10, NULL::mood'",
+        "CREATE TABLE c (d duo, n int) PARTITION BY RANGE (d)",
+        "CREATE TABLE c1 PARTITION OF c FOR VALUES FROM ('(1,sad)') TO ('(5,ok)')",
+        "CREATE TABLE c2 PARTITION OF c FOR VALUES FROM ('(5,ok)') TO (MAXVALUE) PARTITION BY HASH (d)",
+        "CREATE TABLE c20 PARTITION OF c2 FOR VALUES WITH (MODULUS 2, REMAINDER 0)",
+        "CREATE TABLE c21 PARTITION OF c2 FOR VALUES WITH (MODULUS 2, REMAINDER 1)",
+        "INSERT INTO c SELECT ROW(i, 'ok')::duo, i FROM generate_series(1, 40) i",
+        "CREATE TABLE l (m mood[], n int) PARTITION BY LIST (m)",
+        "CREATE TABLE l1 PARTITION OF l FOR VALUES IN ('{sad,ok}', '{}')",
+        "CREATE TABLE l2 PARTITION OF l DEFAULT",
+        "INSERT INTO l VALUES ('{sad,ok}', 1), ('{glad}', 2), ('{}', 3), (NULL, 4)",
+        "CREATE TABLE i (t text) PARTITION BY LIST (t COLLATE lib.ci)",
+        "CREATE TABLE i1 PARTITION OF i FOR VALUES IN ('Abc')",
+        "CREATE TABLE i2 PARTITION OF i DEFAULT",
+        "INSERT INTO i VALUES ('ABC'), ('abc'), ('x')",
+        "CREATE TABLE f (id int, code text) PARTITION BY LIST (lib.region(code))",
+        "CREATE TABLE f1 PARTITION OF f FOR VALUES IN ('PL', 'DE')",
+        "CREATE TABLE f2 PARTITION OF f DEFAULT",
+        "INSERT INTO f VALUES (1, 'pl-12'), (2, 'us-1'), (3, 'De'), (4, NULL)",
+        "CREATE TABLE w (id int) PARTITION BY RANGE (wrap(id))",
+        "CREATE TABLE w1 PARTITION OF w FOR VALUES FROM (MINVALUE) TO ('(3,sad)')",
+        "CREATE TABLE w2 PARTITION OF w DEFAULT",
+        "INSERT INTO w SELECT generate_series(1, 60)",
+    ]);
+    let check = |db: &Db| {
+        assert_eq!(rows(db, "SELECT count(*), max(n) FROM c1"), ["4|4"]);
+        assert_eq!(rows(db, "SELECT count(*) FROM c WHERE d = '(7,ok)'"), ["1"]);
+        assert_eq!(rows(db, "SELECT (SELECT count(*) > 5 FROM c20), (SELECT count(*) > 5 FROM c21)"), ["true|true"]);
+        assert_eq!(rows(db, "SELECT n FROM l1 ORDER BY n"), ["1", "3"]);
+        assert_eq!(rows(db, "SELECT n FROM l WHERE m = '{glad}'"), ["2"]);
+        assert_eq!(rows(db, "SELECT count(*) FROM i1"), ["2"]);
+        assert_eq!(rows(db, "SELECT id FROM f1 ORDER BY id"), ["1", "3"]);
+        assert_eq!(rows(db, "SELECT count(*) FROM w1"), ["29"]);
+        assert_eq!(rows(db, "SELECT tableoid::regclass, count(*) FROM w GROUP BY 1 ORDER BY 1::text"), ["w1|29", "w2|31"]);
+        db.check_integrity().unwrap();
+    };
+    check(&db);
+    assert_eq!(rows(&db, "SELECT pg_get_partkeydef('f'::regclass), pg_get_partkeydef('i'::regclass)"), ["LIST (lib.region(code))|LIST (t COLLATE lib.ci)"]);
+    // zapytanie z funkcją czyta tylko pasującą partycję
+    assert!(!rows(&db, "EXPLAIN SELECT * FROM f WHERE lib.region(code) = 'PL'").join("\n").contains("f2"));
+    // zapis wprost do partycji, przeniesienie wiersza i błąd z wartością klucza
+    assert!(error(&db, "INSERT INTO f1 VALUES (9, 'us')").starts_with("23514 new row for relation \"f1\" violates partition constraint"));
+    run(&db, &["UPDATE f SET code = 'us' WHERE id = 1", "UPDATE f SET code = 'pl' WHERE id = 1", "UPDATE f1 SET code = 'plx' WHERE id = 1"]);
+    assert!(error(&db, "UPDATE f1 SET code = 'us' WHERE id = 1").starts_with("23514"));
+    run(&db, &["ALTER TABLE w DETACH PARTITION w1", "ALTER TABLE w ATTACH PARTITION w1 FOR VALUES FROM (MINVALUE) TO ('(3,sad)')"]);
+    assert_eq!(error(&db, "CREATE TABLE w3 PARTITION OF w FOR VALUES FROM ('(3,sad)') TO ('(4,sad)')"), "23514 updated partition constraint for default partition \"w2\" would be violated by some row");
+    check(&db);
+    db.close().unwrap();
+    let db = Db::open(&path).unwrap();
+    check(&db);
+    // zmiany nazw idą za obiektami
+    run(&db, &[
+        "ALTER SCHEMA lib RENAME TO tools", "ALTER FUNCTION tools.region(text) RENAME TO area", "ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'",
+        "ALTER TYPE mood ADD VALUE 'mad' BEFORE 'sad'", "ALTER TYPE duo RENAME ATTRIBUTE a TO b", "ALTER TYPE duo RENAME TO pair", "ALTER COLLATION tools.ci SET SCHEMA public",
+    ]);
+    assert_eq!(rows(&db, "SELECT pg_get_partkeydef('f'::regclass), pg_get_partkeydef('i'::regclass)"), ["LIST (tools.area(code))|LIST (t COLLATE ci)"]);
+    assert_eq!(rows(&db, "SELECT count(*) FROM c WHERE d = '(7,fine)'"), ["1"]);
+    db.check_integrity().unwrap();
+    db.close().unwrap();
+    let db = Db::open(&path).unwrap();
+    assert_eq!(rows(&db, "SELECT id FROM f1 ORDER BY id"), ["1", "3"]);
+    // zmiana, po której wiersze należałyby gdzie indziej, jest odrzucana
+    let wrong = "CREATE OR REPLACE FUNCTION tools.area(t text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT lower(t)'";
+    assert_eq!(error(&db, wrong), "55000 the partition key of table \"f\" would have a different value for some rows / A row of partition \"f1\" would belong to another partition.");
+    run(&db, &["CREATE OR REPLACE FUNCTION tools.area(t text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT left(upper(t), 2)'"]);
+    assert!(error(&db, "ALTER FUNCTION tools.area(text) VOLATILE").starts_with("42P17"));
+    let used = "0A000 cannot alter type \"pair\" because the partition key of table \"";
+    assert!(error(&db, "ALTER TYPE pair DROP ATTRIBUTE b").starts_with(used));
+    assert!(error(&db, "ALTER TYPE pair ADD ATTRIBUTE z int").starts_with(used));
+    db.check_integrity().unwrap();
+    // bez CASCADE odmowa, z CASCADE znika cała tabela
+    assert_eq!(error(&db, "DROP FUNCTION tools.area(text)"), "2BP01 cannot drop function tools.area(text) because other objects depend on it / table f depends on function tools.area(text)");
+    assert!(error(&db, "DROP COLLATION ci").starts_with("2BP01"));
+    assert!(error(&db, "DROP TYPE mood").starts_with("2BP01"));
+    run(&db, &["DROP FUNCTION tools.area(text) CASCADE", "DROP COLLATION ci CASCADE"]);
+    assert_eq!(rows(&db, "SELECT relname FROM pg_class WHERE relkind IN ('r', 'p') AND relname ~ '^[fi][12]?$'"), Vec::<String>::new());
+    run(&db, &["DROP TYPE pair CASCADE", "DROP TYPE mood CASCADE"]);
+    assert_eq!(rows(&db, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'"), ["0"]);
+    db.check_integrity().unwrap();
+    drop(db);
+    std::fs::remove_file(&path).unwrap();
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
 }
 
 #[test]

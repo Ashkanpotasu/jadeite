@@ -99,11 +99,13 @@ impl<'a> Spots<'a> {
     }
 
     /// Miejsce dla nowego wiersza.
-    pub fn route(&self, row: &[Value]) -> Result<usize> {
+    pub fn route(&self, w: &mut WriteView, env: Env, row: &[Value]) -> Result<usize> {
         let Some(l) = self.leaves else { return Ok(0) };
         // partycja, która sama jest podzielona: wiersz spoza niej nie ma czego szukać na niższych poziomach
-        partition::check_place(self.top, row)?;
-        l.route(self.top, row)
+        routed(w, env, self.top, |cx| {
+            partition::check_place(self.top, row, cx)?;
+            l.route(self.top, row, cx)
+        })
     }
 
     /// Miejsce i klucz przeczytanego wiersza.
@@ -137,10 +139,10 @@ impl<'a> Spots<'a> {
 
     /// Miejsce nowego wiersza i sam wiersz po wyzwalaczach `BEFORE INSERT`.
     pub fn enter(&mut self, w: &mut WriteView, env: Env, row: Vec<Value>) -> Result<Option<(usize, Vec<Value>)>> {
-        let i = self.route(&row)?;
+        let i = self.route(w, env, &row)?;
         let Some(row) = self.fire(w, env, i, Event::Insert, None, Some(row))? else { return Ok(None) };
-        if self.leaves.is_some() && !self.table(i)?.triggers.is_empty() && !partition::fits(self.table(i)?, &row)? {
-            let t = self.table(i)?;
+        let t = self.table(i)?;
+        if self.leaves.is_some() && !t.triggers.is_empty() && !routed(w, env, t, |cx| partition::fits(t, &row, cx))? {
             return Err(sql_err("0A000", "moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported")
                 .with_detail(format!("Before executing the triggers, the row was to be in partition \"{}.{}\".", t.schema, t.name)));
         }
@@ -196,7 +198,7 @@ impl<'a> Spots<'a> {
         if self.instead {
             return Ok(Some(Change::at(i, None, Some(new))));
         }
-        let to = self.route(&new)?;
+        let to = self.route(w, env, &new)?;
         if to == i {
             let place = self.at(w, env, i)?;
             let new_key = update_one_row(w, env, &place.t, &place.checks, key, old, &new)?;
@@ -235,7 +237,7 @@ impl<'a> Spots<'a> {
     pub fn update(&mut self, w: &mut WriteView, env: Env, rows: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)>) -> Result<Vec<Change>> {
         let mut places = Vec::with_capacity(rows.len());
         for (key, _, new) in &rows {
-            places.push((split_key(key)?.0, self.route(new)?));
+            places.push((split_key(key)?.0, self.route(w, env, new)?));
         }
         let rows: Vec<_> = rows.into_iter().map(|(mut key, old, new)| (key.split_off(size_of::<u32>()), old, new)).collect();
         for ((from, to), (key, old, _)) in places.iter().zip(&rows) {
@@ -357,7 +359,7 @@ impl Spot {
     /// Ograniczenia nowego wiersza.
     pub fn check(&self, w: &mut WriteView, env: Env, row: &[Value]) -> Result<()> {
         check_row(w, env, &self.t, &self.checks, row)?;
-        if self.direct { partition::check_place(&self.t, row) } else { Ok(()) }
+        if self.direct { routed(w, env, &self.t, |cx| partition::check_place(&self.t, row, cx)) } else { Ok(()) }
     }
 
     /// Sprawdza ograniczenia i zapisuje wiersz.

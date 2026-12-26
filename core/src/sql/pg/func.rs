@@ -454,7 +454,12 @@ impl Dump {
 impl PgCall {
     /// Czy liczenie czyta strony bazy?
     pub fn reads_pages(&self) -> bool {
-        matches!(self.f, F::Size | F::TableSize | F::IndexesSize | F::TotalSize | F::DatabaseSize)
+        match self.f {
+            F::Size | F::TableSize | F::IndexesSize | F::TotalSize | F::DatabaseSize => true,
+            // klucz podziału może wołać funkcje użytkownika
+            F::Partition(_) => self.dump.tables.iter().any(|t| t.scheme.as_ref().is_some_and(|s| s.calls)),
+            _ => false,
+        }
     }
 
     pub fn run(&self, row: &[Value], cx: Subqueries) -> Result<Value> {
@@ -464,7 +469,7 @@ impl PgCall {
             v.push(eval(a, row, cx)?.into_owned());
         }
         match self.f {
-            F::Partition(at) => return self.partition(at, &v),
+            F::Partition(at) => return self.partition(at, &v, cx),
             F::Column(set, n) => return self.column(set, n, &v),
             F::FormatType => {
                 let Some(oid) = v[0].as_i64() else { return Ok(Value::Null) };
@@ -732,7 +737,7 @@ impl PgCall {
         }))
     }
 
-    fn partition(&self, at: usize, row: &[Value]) -> Result<Value> {
+    fn partition(&self, at: usize, row: &[Value], cx: Subqueries) -> Result<Value> {
         // jak przy całym wierszu tabeli po stronie NULL-i złączenia: same NULL-e = nie ma wiersza
         let d = &*self.dump;
         let Some(mut t) = d.tables.get(at) else { return Ok(Value::Null) };
@@ -740,7 +745,7 @@ impl PgCall {
             return Ok(Value::Null);
         }
         while let Some(s) = &t.scheme {
-            let next = s.route(row)?.map(|i| &s.children[i]);
+            let next = s.route(row, cx)?.map(|i| &s.children[i]);
             match next.and_then(|c| d.tables.iter().find(|x| x.same_as(&c.schema, &c.name))) {
                 Some(x) => t = x,
                 None => return Ok(Value::Null),

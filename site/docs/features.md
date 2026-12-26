@@ -150,6 +150,7 @@ DROP TABLE event_2026_01;                                           -- removes a
 - The application uses `event` like any other table. Use partitions when you regularly delete old data or when most queries need only one part of a very large table; for a small table they only add work.
 - `LIST` is for values such as countries or tenants, `HASH` spreads rows evenly. A partition can be partitioned again.
 - A primary key or unique constraint must contain the partition key, as in PostgreSQL.
+- The key can also be an expression with your own `IMMUTABLE` function: `PARTITION BY LIST (region(code))`.
 - `ALTER TABLE event DETACH PARTITION event_2026_01` turns a partition into an ordinary table without copying rows, and `ATTACH PARTITION` does the opposite after checking them.
 
 ### System catalog

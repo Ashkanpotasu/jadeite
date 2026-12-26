@@ -40,6 +40,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - The administrator, roles with `BYPASSRLS` and, without `FORCE`, the owner of the table are not limited. `SET row_security = off` turns a silently shortened result into an error, and `row_security_active('note')` tells whether you are limited.
 - **Partitioned tables**, with the rules of PostgreSQL 19: `PARTITION BY RANGE | LIST | HASH`, `CREATE TABLE ... PARTITION OF`, `DEFAULT` partitions, partitions of partitions, `ATTACH PARTITION`, `DETACH PARTITION` and `ALTER INDEX ... ATTACH PARTITION`.
   - A query reads only the partitions that can hold matching rows, also with parameters; `EXPLAIN` shows which. Dropping an old month is one `DROP TABLE` instead of a long `DELETE`.
+  - The partition key can use columns, expressions, your own types, collations and `IMMUTABLE` functions: `PARTITION BY LIST (region(code))`.
   - Rows go to the right partition by themselves, and an `UPDATE` of the partition key moves them. A row without a partition gives `23514`.
   - Primary keys, unique constraints, indexes, foreign keys in both directions, triggers, identity columns, `MERGE`, `ON CONFLICT`, `COPY` and row-level security work on the whole table.
   - Columns, indexes, constraints and triggers added to the partitioned table appear in its partitions. `ONLY` limits a statement to the table itself.

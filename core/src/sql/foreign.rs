@@ -109,7 +109,7 @@ pub fn parent_row<'t, P: PageRead>(p: P, parent: &'t Table, f: &ForeignKey, key:
             row[c] = cast(v.clone(), parent.columns[c].ty, false)?;
         }
         let leaves = parent.loaded_leaves()?;
-        return match leaves.find(&row)? {
+        return match leaves.find(&row, None)? {
             Some(i) => parent_row(p, leaves.leaf(i)?, f, key),
             None => Ok(None),
         };

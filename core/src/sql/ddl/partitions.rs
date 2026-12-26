@@ -7,6 +7,7 @@
 
 use super::*;
 use super::super::catalog::{Origin, Trigger};
+use super::super::exec::{routed, with_calls};
 use super::super::expr::parse_regclass;
 use super::super::parser::quote_ident;
 use super::super::lexer::{Tok, tokenize};
@@ -71,15 +72,11 @@ pub(super) fn split(w: &mut WriteView, env: Env, t: &mut Table, by: &PartitionBy
                 (Part::Column(c), t.columns[c].ty.storage_type(), n.pos)
             }
             IndexPart::Expr { expr, text, pos } => {
-                let (bound, ty) = key_expression(w, env, t, expr, text).map_err(|e| e.or_at(*pos))?;
-                (Part::Expr(IndexExpr { bound, ty, ..*IndexExpr::new(text.clone(), expr.clone()) }.into()), ty, *pos)
+                let (expr, text) = names::anchored(w, env, &t.schema, &(expr.clone(), text.clone()))?;
+                let (bound, ty) = key_expression(w, t, &expr).map_err(|e| e.or_at(*pos))?;
+                (Part::Expr(IndexExpr { bound, ty, ..*IndexExpr::new(text, expr) }.into()), ty, *pos)
             }
         };
-        // granice partycji są zapisane jako wartości, a zmiana atrybutów albo etykiet typu musiałaby je przepisać
-        let unsupported = if ty.element().is_some() { catalog::is_user_type(ty) } else { matches!(ty, DataType::Composite(_)) };
-        if unsupported {
-            return Err(sql_err_at("0A000", format!("type {} in a partition key is not supported yet", ty.shown()), pos));
-        }
         if by.strategy == Strategy::Hash {
             storable(ty, pos)?;
             if ty.require(true).is_err() {
@@ -93,12 +90,6 @@ pub(super) fn split(w: &mut WriteView, env: Env, t: &mut Table, by: &PartitionBy
             btree_class(ty, n)?;
         }
         let collation = resolve_index_collation(w, env.search_path(), false, ty, coll.as_ref())?;
-        if let (Some((schema, _)), Some(n)) = (&collation, coll)
-            && schema != "pg_catalog"
-        {
-            return Err(sql_err_at("0A000", "a user-defined collation in a partition key is not supported yet", n.pos())
-                .with_hint("Put the collation on the column instead."));
-        }
         keys.push(Key { part, ty, collation, coll: Collation::default() });
     }
     BTree::new(&mut *w, Root::Fixed(t.root)).destroy()?;
@@ -115,16 +106,12 @@ pub(super) fn split(w: &mut WriteView, env: Env, t: &mut Table, by: &PartitionBy
     t.indexes.iter().try_for_each(|ix| check_index(t, ix))
 }
 
-/// Wyrażenie w kluczu podziału: tylko wbudowane, bo jego wynik wyznacza miejsce wiersza i nie może się zmienić razem z obiektem użytkownika.
-fn key_expression(w: &mut WriteView, env: Env, t: &Table, expr: &Expr, text: &str) -> Result<(Bound, DataType)> {
-    let user = || sql_err("0A000", "user-defined objects in partition key expressions are not supported yet");
+/// Wyrażenie w kluczu podziału. Jego wynik wyznacza miejsce wiersza, więc zmian w funkcjach i typach, których używa, pilnuje [`recheck`].
+fn key_expression(w: &mut WriteView, t: &Table, expr: &Expr) -> Result<(Bound, DataType)> {
     let mut columns = Vec::new();
     expr.visit_columns(&mut |_, n| columns.extend(t.column(&n.text)));
     if let Some(&c) = columns.iter().find(|&&c| t.columns[c].generated) {
         return Err(sql_err("42P17", "cannot use generated column in partition key").with_detail(format!("Column \"{}\" is a generated column.", t.columns[c].name)));
-    }
-    if columns.iter().any(|&c| catalog::is_user_type(t.columns[c].ty)) || names::uses_objects(w, env, &t.schema, text)? {
-        return Err(user());
     }
     let lookup = CatalogCollations::with_schema(w, &t.schema);
     let (bound, ty, _, _) = catalog::bind_index_expr(t, expr, false, false, Some(&lookup)).map_err(|e| match e {
@@ -137,10 +124,51 @@ fn key_expression(w: &mut WriteView, env: Env, t: &Table, expr: &Expr, text: &st
     if used.is_empty() {
         return Err(sql_err("42P17", "cannot use constant expression as partition key"));
     }
-    if catalog::is_user_type(ty) {
-        return Err(user());
+    Ok((bound, ty.storage_type()))
+}
+
+/// Po zmianie funkcji, domeny albo etykiet: czy wiersze dalej leżą w partycjach, które wyznacza klucz podziału? `uses` wskazuje wyrażenia,
+/// których wynik mógł się zmienić. PostgreSQL tego nie sprawdza i wiersze w złej partycji przestają się znajdować.
+pub fn recheck(w: &mut WriteView, env: Env, uses: &dyn Fn(&Bound) -> bool) -> Result<()> {
+    for mut t in catalog::load_all_unbound(w)?.into_iter().filter(Table::is_partitioned) {
+        t.bind_indexes(Some(&CatalogCollations::with_schema(w, &t.schema)))?;
+        let changed = |s: &Arc<Scheme>| s.keys.iter().any(|k| matches!(&k.part, Part::Expr(e) if uses(&e.bound)));
+        if !t.scheme.as_ref().is_some_and(changed) {
+            continue;
+        }
+        env.check_idle(w, &t.schema, &t.name, "ALTER TABLE")?;
+        let t = load(w, &t.schema, &t.name)?;
+        each_leaf(w, &t, &mut |w, leaf| {
+            scan_rows(w, leaf, |w, _, row| match routed(w, env, leaf, |cx| partition::fits(leaf, &row, cx))? {
+                true => Ok(()),
+                false => Err(sql_err("55000", format!("the partition key of table \"{}\" would have a different value for some rows", t.name))
+                    .with_detail(format!("A row of partition \"{}\" would belong to another partition.", leaf.name))),
+            })
+        })?;
     }
-    Ok((bound, ty))
+    Ok(())
+}
+
+/// Czy atrybuty typu złożonego można zmienić na `new`? Bez któregoś z nich granice partycji mogłyby się zrównać, a skrót zależy od wszystkich.
+pub(super) fn check_attributes(w: &mut WriteView, old: &CompositeDef, new: &CompositeDef) -> Result<()> {
+    match blocked(w, old, new)?.first() {
+        Some(t) => Err(sql_err("0A000", format!("cannot alter type \"{}\" because the partition key of table \"{}\" uses it", old.name, t.name))),
+        None => Ok(()),
+    }
+}
+
+/// Tabele, których klucz podziału nie przeżyje takiej zmiany atrybutów.
+pub(super) fn blocked(w: &mut WriteView, old: &CompositeDef, new: &CompositeDef) -> Result<Vec<Table>> {
+    let lost = |a: &CompositeDef, b: &CompositeDef| a.attributes.iter().any(|x| !b.attributes.iter().any(|y| y.number == x.number));
+    let (gone, added) = (lost(old, new), lost(new, old));
+    let mut all = catalog::load_all_unbound(w)?;
+    all.retain(|t| {
+        t.scheme.as_ref().is_some_and(|s| {
+            let holds = s.keys.iter().any(|k| k.ty.holds(&|t| t == DataType::Composite(old.id)));
+            holds && (gone || added && s.strategy == Strategy::Hash)
+        })
+    });
+    Ok(all)
 }
 
 /// Unikalności pilnuje każda partycja osobno, więc klucz musi mówić, w której z nich leży wiersz.
@@ -295,7 +323,7 @@ fn slot(w: &mut WriteView, env: Env, parent: Table, (schema, name): (&str, &str)
     if let Some(d) = scheme.default_child().filter(|&d| d != at) {
         let default = child(w, env, &scheme.children[d])?;
         each_leaf(w, &default, &mut |w, leaf| {
-            scan_rows(w, leaf, |_, _, row| match scheme.route(&row)? == Some(at) {
+            scan_rows(w, leaf, |w, _, row| match with_calls(w, env, scheme.calls, |cx| scheme.route(&row, cx))? == Some(at) {
                 true => Err(sql_err("23514", format!("updated partition constraint for default partition \"{}\" would be violated by some row", leaf.name))),
                 false => Ok(()),
             })
@@ -913,7 +941,7 @@ fn attach(w: &mut WriteView, env: Env, p: &mut Table, name: &ObjectName, spec: &
     }
     let slot = slot(w, env, p.clone(), (&c.schema, &c.name), spec, pos)?;
     each_leaf(w, &c, &mut |w, leaf| {
-        scan_rows(w, leaf, |_, _, row| match slot.scheme.route(&row)? == Some(slot.at) && partition::fits(p, &row)? {
+        scan_rows(w, leaf, |w, _, row| match with_calls(w, env, slot.scheme.calls || partition::calls(p), |cx| Ok(slot.scheme.route(&row, cx)? == Some(slot.at) && partition::fits(p, &row, cx)?))? {
             true => Ok(()),
             false => Err(sql_err("23514", format!("partition constraint of relation \"{}\" is violated by some row", leaf.name))),
         })

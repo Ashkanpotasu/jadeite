@@ -170,6 +170,11 @@ impl Rename<'_> {
             changed |= self.triggers(&mut t.triggers, old, env, &session)?;
         }
         let lookup = CatalogCollations::with_schema(w, &old.schema);
+        for k in t.scheme.iter_mut().flat_map(|s| &mut Arc::make_mut(s).keys) {
+            if let Part::Expr(p) = &mut k.part {
+                changed |= self.expr((&mut p.expr, &mut p.text), &mut |e| catalog::bind_index_expr(old, e, false, true, Some(&lookup)).map(drop))?;
+            }
+        }
         for ix in &mut t.indexes {
             for p in &mut ix.parts {
                 if let Part::Expr(p) = p {

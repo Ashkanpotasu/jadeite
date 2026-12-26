@@ -884,16 +884,17 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
     BTree::new(&mut pager, Root::Catalog).check(&mut c)?;
     let schemas = catalog::load_schemas(&mut pager)?;
     let schema_set: std::collections::HashSet<&str> = schemas.iter().map(String::as_str).collect();
-    let all_roles = roles::load(&mut pager)?;
-    all_roles.check()?;
-    privileges::load(&mut pager)?.check(&mut pager, &all_roles)?;
-    privileges::defaults::check(&mut pager, &all_roles)?;
     let types = catalog::load_all_types(&mut pager)?;
     let catalog::Types { enums, domains, composites } = &types;
     let enum_map = (!enums.is_empty()).then(|| Arc::new(enums.iter().cloned().map(|d| (d.id, Arc::new(d))).collect::<enum_type::EnumMap>()));
     let domain_map = types.clone().domain_map()?;
     let _enums = enum_type::enter(enum_map);
     let _domains = domain::enter(domain_map.clone());
+    // opisy tabel czytają wartości typów użytkownika (granice partycji), więc dopiero po ustawieniu typów
+    let all_roles = roles::load(&mut pager)?;
+    all_roles.check()?;
+    privileges::load(&mut pager)?.check(&mut pager, &all_roles)?;
+    privileges::defaults::check(&mut pager, &all_roles)?;
     for e in enums {
         if !schema_set.contains(e.schema.as_str()) {
             return Err(Error::Corruption(format!("type \"{}\" belongs to missing schema \"{}\"", e.name, e.schema)));
@@ -986,7 +987,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
         }
         let (mut entries, mut foreign_keys) = (vec![Vec::new(); t.indexes.len()], Vec::new());
         let mut unique = std::collections::HashSet::new(); // UNIQUE DEFERRABLE: drzewo samo nie pilnuje powtórzeń
-        let calls = t.indexes.iter().any(|ix| ix.calls);
+        let calls = t.indexes.iter().any(|ix| ix.calls) || partition::calls(t);
         let mut after = None;
         // porcjami: funkcja z indeksu czyta tę samą bazę, po której idzie iterator
         while let Some(batch) = next_rows(&mut pager, t, &mut after)? {
@@ -999,7 +1000,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
                 if t.columns.iter().zip(&row).any(|(c, v)| c.is_virtual && !v.is_null()) {
                     return Err(Error::Corruption(format!("a row of table \"{}\" stores a value of a virtual column", t.name)));
                 }
-                if !t.above.is_empty() && !partition::fits(t, &row)? {
+                if !t.above.is_empty() && !partition::fits(t, &row, cx.as_ref().map(|c| c as _)).map_err(|e| Error::Corruption(format!("partition key cannot be computed for a row of \"{}\": {e}", t.name)))? {
                     return Err(Error::Corruption(format!("a row does not belong to partition \"{}\"", t.name)));
                 }
                 foreign_keys.extend(t.foreign.iter().filter(|f| !f.not_valid).filter_map(|f| Some((f, foreign::key_of(&row, &f.columns)?))));

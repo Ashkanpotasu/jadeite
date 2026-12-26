@@ -756,7 +756,7 @@ impl<'t> Writer<'t> {
 
     /// `false` = wiersz pominął wyzwalacz.
     fn write(&mut self, w: &mut WriteView, env: Env, mut row: Vec<Value>) -> Result<bool> {
-        let mut at = self.spots.route(&row)?;
+        let mut at = self.spots.route(w, env, &row)?;
         if self.spots.has_triggers(at)? {
             let Some(new) = self.spots.enter(w, env, row)? else { return Ok(false) };
             (at, row) = new;

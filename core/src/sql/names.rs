@@ -12,6 +12,7 @@
 
 use crate::error::Result;
 use crate::pager::{PageRead, WriteView};
+use crate::sync::Arc;
 
 use super::ast::Expr;
 use super::catalog::{self, Part};
@@ -218,6 +219,15 @@ pub(super) fn dependents(w: &mut WriteView, kind: Kind, schema: &str, name: &str
                 }
             }
         }
+        for k in t.scheme.iter().flat_map(|s| &s.keys) {
+            let named = |c: &(String, String)| kind == Kind::Collation && c.0 == schema && c.1 == name;
+            let in_text = matches!(&k.part, Part::Expr(e) if wanted.is_in(w, &t.schema, &e.text)?);
+            if in_text || k.collation.as_ref().is_some_and(named) {
+                let (schema, table) = part();
+                out.push(Dependent::Table { schema, table });
+                break;
+            }
+        }
         for tr in &t.triggers {
             if let Some((_, text)) = &tr.when
                 && wanted.is_in(w, &t.schema, text)?
@@ -257,20 +267,6 @@ pub(super) fn dependents(w: &mut WriteView, kind: Kind, schema: &str, name: &str
         }
     }
     Ok(out)
-}
-
-/// Czy tekst używa funkcji, typu, sortowania albo sekwencji utworzonych przez użytkownika?
-pub fn uses_objects(w: &mut WriteView, env: Env, schema: &str, text: &str) -> Result<bool> {
-    for f in find(text)? {
-        let found = match &f.schema {
-            Some(s) => exists(w, s, &f)?,
-            None => resolve(w, env.search_path(), &f)?.or(resolve(w, &stored_path(schema), &f)?).is_some(),
-        };
-        if found {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Tekst wyrażenia ze schematami przy nazwach spoza schematu `schema`. `None` = bez zmian.
@@ -409,6 +405,11 @@ pub fn moved(w: &mut WriteView, moves: &Moves) -> Result<()> {
         }
         for (e, text) in t.triggers.iter_mut().filter_map(|tr| tr.when.as_mut()) {
             fix(e, text)?;
+        }
+        for k in t.scheme.iter_mut().flat_map(|s| &mut Arc::make_mut(s).keys) {
+            if let Part::Expr(e) = &mut k.part {
+                fix(&mut e.expr, &mut e.text)?;
+            }
         }
         for ix in &mut t.indexes {
             for p in &mut ix.parts {
