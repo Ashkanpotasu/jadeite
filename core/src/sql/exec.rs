@@ -194,7 +194,7 @@ impl Iterator for Rows<'_> {
             state => {
                 super::routine::enter();
                 // UTC jest zwykle już ustawione, a zmiana strefy kosztuje
-                let _zone = (self.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&self.zone));
+                let _zone = (self.zone.is_some() || !zone::is_default()).then(|| zone::enter(&self.zone));
                 let _acting = roles::enter(self.acting);
                 let _enums = self.enums.as_ref().map(|_| enum_type::enter(self.enums.clone()));
                 let _domains = self.domains.as_ref().map(|_| domain::enter(self.domains.clone()));

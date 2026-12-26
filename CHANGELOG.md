@@ -61,6 +61,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `table_to_xml`, `query_to_xml`, `schema_to_xml` and `database_to_xml` turn tables and query results into XML; the `..._to_xmlschema` and `..._to_xml_and_xmlschema` variants describe them as XML Schema. The output has the same shape as in PostgreSQL.
   - In JDBC the column is a `java.sql.SQLXML`, with DOM, SAX, StAX and stream sources and results. External entities are never loaded.
 - **`money`**, exact to the cent, printed as `$1,234.56`. It works in keys, indexes, arrays, `sum`, `min` and `max`. In JDBC use `getBigDecimal` and `setBigDecimal`; `getObject` returns a `Double`, like pgjdbc.
+- **Other currencies for `money`**: `SET lc_monetary = 'pl_PL'` prints and reads amounts as `1 234,56 zł`, `'de_DE'` as `1.234,56 €`; over 30 countries. As in PostgreSQL, only the text changes: amounts are not converted, and the default is the dollar.
 - `UNIQUE (email) INCLUDE (name)`: extra columns in the index of a unique constraint, for queries that need nothing else from the table.
 - `ALTER FUNCTION | PROCEDURE | ROUTINE` changes `IMMUTABLE | STABLE | VOLATILE`, `STRICT` and `SECURITY` without repeating the body. Indexes that use the function are rebuilt when its results may change.
 - `ALTER VIEW ... SET (...)` and `RESET (...)` for `check_option` and `security_invoker`.

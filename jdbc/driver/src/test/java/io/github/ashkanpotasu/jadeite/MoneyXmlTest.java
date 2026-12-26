@@ -90,6 +90,32 @@ class MoneyXmlTest {
             assertEquals(0, r.getDouble(1));
             assertTrue(r.wasNull());
         }
+        // inna waluta zmienia tylko tekst; liczby są te same
+        try (Statement s = c.createStatement()) {
+            s.execute("SET lc_monetary = 'pl_PL.UTF-8'");
+            try (var p = c.prepareStatement("UPDATE bill SET amount = ? WHERE id = 3")) {
+                p.setObject(1, "-2 500,75 zł", Types.OTHER);
+                assertEquals(1, p.executeUpdate());
+            }
+            try (ResultSet r = s.executeQuery("SELECT amount, parts, ROW(amount) FROM bill ORDER BY id")) {
+                assertTrue(r.next());
+                assertEquals("1\u202f234,56 zł", r.getString(1));
+                assertEquals("1\u202f234,56 zł", r.getObject(1, String.class));
+                assertEquals(1234.56, r.getObject(1));
+                assertEquals(new BigDecimal("1234.56"), r.getBigDecimal(1));
+                assertEquals(1234L, r.getLong(1));
+                assertArrayEquals(new Object[] {"1,50 zł", null, "2,00 zł"}, (Object[]) r.getArray(2).getArray());
+                assertTrue(r.next());
+                assertTrue(r.next());
+                assertEquals(new BigDecimal("-2500.75"), r.getBigDecimal(1));
+            }
+            assertEquals("22023", assertThrows(SQLException.class, () -> s.execute("SET lc_monetary = 'ja_JP'")).getSQLState());
+            s.execute("RESET lc_monetary");
+            try (ResultSet r = s.executeQuery("SELECT amount FROM bill WHERE id = 3")) {
+                assertTrue(r.next());
+                assertEquals("-$2,500.75", r.getString(1));
+            }
+        }
         try (ResultSet r = c.getMetaData().getColumns(null, null, "bill", "amount")) {
             assertTrue(r.next());
             assertEquals(Types.DOUBLE, r.getInt("DATA_TYPE"));

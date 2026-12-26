@@ -837,8 +837,7 @@ pub fn coerce((e, ty, d): Typed, t: DataType) -> Result<Typed> {
     let next_d = if d == Derivation::None { Derivation::for_ty(Ty::Is(t)) } else { d };
     match (e, ty) {
         (Bound::Const(Value::Text(s)), Ty::Unknown) => {
-            let moment = zone::holds_moment(t) || t.holds(&|t| matches!(t, DataType::TimeTz(_)));
-            let v = if moment { zone::literal(&s, || parse_text(&s, t))? } else { parse_text(&s, t)? };
+            let v = if zone::reads_session(t) { zone::literal(&s, || parse_text(&s, t))? } else { parse_text(&s, t)? };
             Ok((Bound::Const(v), Ty::Is(t), next_d))
         }
         (e, Ty::Unknown) => {

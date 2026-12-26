@@ -14,6 +14,7 @@ use super::roles::{self, Acting, Identity, RoleSource, Seat};
 use super::routine;
 use super::temp::{Temp, TempPath};
 use super::types::{DataType, Value};
+use super::money::{self, Currency};
 use super::zone::SessionZone;
 use crate::SyncMode;
 use crate::error::{Error, Result, sql_err};
@@ -84,7 +85,7 @@ impl Default for Hnsw {
 }
 
 /// Parametry, które znamy (jak w PostgreSQL wielkość liter nie ma znaczenia).
-const NAMES: [&str; 9] = ["TimeZone", "row_security", "check_function_bodies", "synchronous_commit", "search_path", "hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier"];
+const NAMES: [&str; 10] = ["TimeZone", "lc_monetary", "row_security", "check_function_bodies", "synchronous_commit", "search_path", "hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier"];
 
 /// Co zrobić z inną wartością parametru, który istnieje tylko w PostgreSQL.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -351,6 +352,7 @@ impl Settings {
             "row_security" => if self.rows_off { "off" } else { "on" }.into(),
             "synchronous_commit" => self.sync_commit.unwrap_or(if sync == SyncMode::Full { "on" } else { "off" }).into(),
             "TimeZone" => self.zone.as_ref().map_or("UTC", |z| &z.name).into(),
+            "lc_monetary" => self.zone.as_ref().and_then(|z| z.money()).map_or(money::DOLLAR, |m| m.name).into(),
             "search_path" => format_search_path(self.listed()),
             "hnsw.ef_search" => self.hnsw.ef_search.to_string(),
             "hnsw.iterative_scan" => match self.hnsw.iterative_scan {
@@ -427,7 +429,17 @@ impl Settings {
                 };
                 *(if key == "row_security" { &mut self.rows_off } else { &mut self.unchecked_bodies }) = off;
             }
-            "TimeZone" => self.zone = value.map_or(Ok(None), SessionZone::find)?,
+            "TimeZone" => {
+                let zone = value.map_or(Ok(None), SessionZone::find)?;
+                self.zone = match self.zone.as_ref().and_then(|z| z.money()) {
+                    None => zone,
+                    money => SessionZone::with_money(zone.as_deref(), money),
+                };
+            }
+            "lc_monetary" => {
+                let money = value.map_or(Ok(None), Currency::find)?;
+                self.zone = SessionZone::with_money(self.zone.as_deref(), money);
+            }
             "synchronous_commit" => self.sync_commit = value.map(|v| sync_commit(key, v)).transpose()?,
             "hnsw.ef_search" => self.hnsw.ef_search = value.map_or(Ok(default.ef_search), |v| int(key, v, 1, 1000))?,
             "hnsw.max_scan_tuples" => {

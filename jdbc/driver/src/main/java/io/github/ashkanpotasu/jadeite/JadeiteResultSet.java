@@ -449,7 +449,13 @@ final class JadeiteResultSet implements ResultSet {
         return new SQLDataException("Bad value for type " + type + " : " + Wire.text(v), "22003");
     }
 
-    /** Tekst liczby; z kwoty {@code money} ({@code -$1,234.50}) znika znak dolara i przecinki. */
+    /** Wartość kolumny; kwota {@code money} jako liczba, niezależnie od waluty w jej tekście. */
+    private Object number(int i) throws SQLException {
+        Object v = value(i);
+        return v instanceof Wire.Money m ? m.amount() : v;
+    }
+
+    /** Tekst liczby; z tekstu kwoty ({@code -$1,234.50}) znika znak dolara i przecinki. */
     private static String plain(String s) {
         String t = s.strip();
         return t.startsWith("$") || t.startsWith("-$") ? t.replace("$", "").replace(",", "") : t;
@@ -486,7 +492,7 @@ final class JadeiteResultSet implements ResultSet {
 
     /** Liczba całkowita z zakresu [min, max]; ułamek jest obcinany (jak w sterowniku PostgreSQL). */
     private long whole(int i, String type, long min, long max) throws SQLException {
-        Object v = value(i);
+        Object v = number(i);
         BigDecimal d;
         if (v == null) {
             return 0;
@@ -545,7 +551,7 @@ final class JadeiteResultSet implements ResultSet {
 
     @Override
     public double getDouble(int i) throws SQLException {
-        Object v = value(i);
+        Object v = number(i);
         if (v == null) {
             return 0;
         }
@@ -576,7 +582,7 @@ final class JadeiteResultSet implements ResultSet {
 
     @Override
     public BigDecimal getBigDecimal(int i) throws SQLException {
-        Object v = value(i);
+        Object v = number(i);
         if (v == null) {
             return null;
         }
@@ -747,13 +753,11 @@ final class JadeiteResultSet implements ResultSet {
     @Override
     public Object getObject(int i) throws SQLException {
         Object v = value(i);
-        if (v instanceof String s && columns[i - 1].kind() == Wire.ENUM) {
-            if (Wire.isText(columns[i - 1], "money")) {
-                return getDouble(i);
-            }
-            if (Wire.isText(columns[i - 1], "xml")) {
-                return new JadeiteSQLXML(s);
-            }
+        if (v instanceof Wire.Money m) {
+            return m.amount().doubleValue();
+        }
+        if (v instanceof String s && Wire.isText(columns[i - 1], "xml")) {
+            return new JadeiteSQLXML(s);
         }
         return jdbcObject(v);
     }

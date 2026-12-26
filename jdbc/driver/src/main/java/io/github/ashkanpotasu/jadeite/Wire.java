@@ -65,6 +65,14 @@ final class Wire {
         }
     }
 
+    /** Kwota {@code money}: dokładna wartość i tekst w walucie sesji ({@code lc_monetary}). W tablicy i typie złożonym jest samym tekstem. */
+    record Money(BigDecimal amount, String text) {
+        @Override
+        public String toString() {
+            return text;
+        }
+    }
+
     /**
      * Wartość {@code interval}: części jak w PostgreSQL (miesiące, dni i mikrosekundy osobno) i tekst policzony przez rdzeń.
      * Na zewnątrz sterownik oddaje tekst albo {@link Duration}/{@link Period}.
@@ -468,6 +476,7 @@ final class Wire {
                 case 18 -> new Interval(b.getInt(), b.getInt(), b.getLong(), readString());
                 case 25 -> readArray();
                 case 28 -> readStruct();
+                case 32 -> new Money(BigDecimal.valueOf(b.getLong(), 2), readString());
                 case 31 -> {
                     long us = b.getLong();
                     LocalTime t = us >= MICROS_PER_DAY ? LocalTime.MAX : LocalTime.ofNanoOfDay(us * 1000);
@@ -486,9 +495,15 @@ final class Wire {
             }
             Object[] attributes = new Object[n];
             for (int i = 0; i < n; i++) {
-                attributes[i] = readValue();
+                attributes[i] = readPart();
             }
             return new JadeiteStruct(typeName, attributes, text);
+        }
+
+        /** Element tablicy albo atrybut typu złożonego. */
+        private Object readPart() {
+            Object v = readValue();
+            return v instanceof Money m ? m.text() : v;
         }
 
         private JadeiteArray readArray() {
@@ -514,7 +529,7 @@ final class Wire {
             }
             Object[] items = new Object[total];
             for (int i = 0; i < total; i++) {
-                items[i] = readValue();
+                items[i] = readPart();
             }
             String text = readString();
             return JadeiteArray.fromWire(elemKind, elemTypeName, dims, lowers, items, text);

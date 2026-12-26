@@ -465,3 +465,112 @@ fn format29_file_opens() {
         let _ = std::fs::remove_file(format!("{}{end}", path.display()));
     }
 }
+
+// ---------------------------------------------------------------- waluty (`lc_monetary`)
+
+/// Wiersze zapytania wykonanego w sesji. Kwotę zamieniaj na tekst w SQL: poza instrukcją wartość wypisuje się w dolarach.
+fn in_session(s: &jadeite::Session, sql: &str) -> Vec<String> {
+    let rows = s.query(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    rows.map(|r| r.unwrap_or_else(|e| panic!("{sql}: {e}")).values().iter().map(text).collect::<Vec<_>>().join("|")).collect()
+}
+
+fn session_error(s: &jadeite::Session, sql: &str) -> String {
+    let done = if sql.starts_with("SELECT") { s.query(sql, &[]).and_then(|r| r.collect::<Result<Vec<_>, _>>().map(drop)) } else { s.execute(sql, &[]).map(drop) };
+    done.expect_err(sql).sqlstate().into()
+}
+
+/// Ta sama kwota w każdej walucie: tekst wraca do tej samej liczby groszy, a liczba nie zależy od waluty.
+#[test]
+fn every_currency_reads_what_it_writes() {
+    let db = db(&[]);
+    let s = db.session();
+    let names = match s.execute("SET lc_monetary = 'xx_XX'", &[]) {
+        Err(Error::Sql(e)) => {
+            assert_eq!((e.code, &*e.message), ("22023", "invalid value for parameter \"lc_monetary\": \"xx_XX\""));
+            e.hint.unwrap().trim_start_matches("Available values: ").trim_end_matches('.').to_string()
+        }
+        other => panic!("{other:?}"),
+    };
+    let mut seen = 0;
+    for name in names.split(", ").skip(1) {
+        s.execute(&format!("SET lc_monetary = '{name}.UTF-8'"), &[]).unwrap();
+        assert_eq!(in_session(&s, "SHOW lc_monetary"), [name]);
+        let sql = "SELECT count(*) FROM (SELECT (n * 7919 - 5000000)::numeric / 100 AS n FROM generate_series(1, 2000) n
+                   UNION ALL VALUES (92233720368547758.07), (-92233720368547758.08), (0), (-0.01)) t
+                   WHERE n::money::text::money::numeric = n AND replace(n::money::text, chr(8239), ' ')::money = n::money AND n::money::numeric = n";
+        assert_eq!(in_session(&s, sql), ["2004"], "{name}");
+        seen += 1;
+    }
+    assert!(seen > 30, "{names}");
+}
+
+#[test]
+fn currency_belongs_to_the_session() {
+    let db = db(&["CREATE TABLE bill (id int PRIMARY KEY, amount money)", "INSERT INTO bill VALUES (1, 1234.56), (2, -0.5)"]);
+    let (pl, us) = (db.session(), db.session());
+    pl.execute("SET lc_monetary = 'pl_PL'", &[]).unwrap();
+    // ten sam tekst SQL: plan z pamięci nie może przejść do sesji w innej walucie
+    for _ in 0..3 {
+        assert_eq!(in_session(&pl, "SELECT amount::text FROM bill ORDER BY id"), ["1\u{202f}234,56 zł", "-0,50 zł"]);
+        assert_eq!(in_session(&us, "SELECT amount::text FROM bill ORDER BY id"), ["$1,234.56", "-$0.50"]);
+        assert_eq!(in_session(&pl, "SELECT id FROM bill WHERE amount = '1 234,56 zł'"), ["1"]);
+        assert_eq!(in_session(&us, "SELECT id FROM bill WHERE amount = '$1,234.56'"), ["1"]);
+    }
+    for (value, amount) in [("12,5", "12.50"), ("(1\u{a0}000zł)", "-1000.00"), ("7 zł -", "-7.00"), ("- zł 0,005", "-0.01"), ("3", "3.00")] {
+        assert_eq!(in_session(&pl, &format!("SELECT '{value}'::money::numeric")), [amount], "{value}");
+    }
+    for bad in ["$1", "12.5", "1,5,5", "1 euro"] {
+        assert_eq!(session_error(&pl, &format!("SELECT '{bad}'::money")), "22P02", "{bad}");
+    }
+    assert_eq!(in_session(&pl, "SELECT to_json(amount), '{\"1,5\"}'::money[]::text, cash_words(amount) FROM bill WHERE id = 2"), [
+        "\"-0,50 zł\"|{\"1,50 zł\"}|Minus zero dollars and fifty cents",
+    ]);
+    // strefa i waluta są niezależne
+    let noon = "SELECT timestamptz '2024-07-01 12:00Z'::text, 1::money::text";
+    pl.execute("SET TIME ZONE 'Europe/Warsaw'", &[]).unwrap();
+    assert_eq!(in_session(&pl, noon), ["2024-07-01 14:00:00+02|1,00 zł"]);
+    pl.execute("RESET lc_monetary", &[]).unwrap();
+    assert_eq!(in_session(&pl, noon), ["2024-07-01 14:00:00+02|$1.00"]);
+    pl.execute("SET lc_monetary = 'de_DE'", &[]).unwrap();
+    pl.execute("RESET TIME ZONE", &[]).unwrap();
+    assert_eq!(in_session(&pl, noon), ["2024-07-01 12:00:00+00|1,00 €"]);
+    assert_eq!(in_session(&pl, "SHOW TIME ZONE"), ["UTC"]);
+    // zasięg jak przy każdym ustawieniu
+    let mut tx = pl.begin().unwrap();
+    tx.execute("SET LOCAL lc_monetary = 'en_GB'", &[]).unwrap();
+    let inside: Vec<_> = tx.query("SELECT 1::money::text", &[]).unwrap().map(|r| text(&r.unwrap()[0])).collect();
+    assert_eq!(inside, ["£1.00"]);
+    tx.commit().unwrap();
+    assert_eq!(in_session(&pl, "SELECT current_setting('lc_monetary'), 1::money::text"), ["de_DE|1,00 €"]);
+    for default in ["C", "POSIX", "en_US.utf8", ""] {
+        pl.execute(&format!("SET lc_monetary = '{default}'"), &[]).unwrap();
+        assert_eq!(in_session(&pl, "SHOW lc_monetary"), ["en_US"]);
+    }
+}
+
+/// To, co zapisane w pliku, znaczy to samo w każdej walucie.
+#[test]
+fn stored_expressions_do_not_depend_on_the_currency() {
+    let db = db(&["CREATE TABLE bill (id int PRIMARY KEY, amount money, n numeric)", "INSERT INTO bill VALUES (1, 1234.56, 1), (2, 10, 2)"]);
+    let s = db.session();
+    s.execute("CREATE VIEW big AS SELECT id FROM bill WHERE amount > '1,000.00'", &[]).unwrap();
+    s.execute("SET lc_monetary = 'de_DE'", &[]).unwrap();
+    assert_eq!(in_session(&s, "SELECT id FROM big"), ["1"]);
+    for sql in [
+        "CREATE VIEW v AS SELECT id FROM bill WHERE amount > '1.000,00'",
+        "ALTER TABLE bill ADD CHECK (amount < '9.999')",
+        "ALTER TABLE bill ALTER amount SET DEFAULT '1,50 €'",
+    ] {
+        assert_eq!(session_error(&s, sql), "0A000", "{sql}");
+    }
+    s.execute("ALTER TABLE bill ALTER amount SET DEFAULT '7'", &[]).unwrap();
+    s.execute("CREATE INDEX ON bill (amount) WHERE amount > '5'", &[]).unwrap();
+    for sql in [
+        "CREATE INDEX ON bill ((amount::text))", "CREATE INDEX ON bill ((amount::numeric))", "CREATE INDEX ON bill ((n::money))",
+        "CREATE INDEX ON bill ((ARRAY[amount]::text[]))", "ALTER TABLE bill ADD g text GENERATED ALWAYS AS (amount::text) STORED",
+        "CREATE INDEX ON bill (id) WHERE amount > 1::money",
+    ] {
+        assert_eq!(session_error(&s, sql), "42P17", "{sql}");
+    }
+    db.check_integrity().unwrap();
+}

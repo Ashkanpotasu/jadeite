@@ -103,7 +103,7 @@ const SETUP: &[&str] = &[
     "CREATE TABLE s1.called (id int, a int, m mood) PARTITION BY RANGE (f(a), (m::text::mood))",
     "CREATE TABLE called1 PARTITION OF s1.called FOR VALUES FROM (0, 'sad') TO (5000, 'ok')",
     "INSERT INTO s1.called VALUES (1, 1, 'ok'), (2, 3, 'sad')",
-    "CREATE TABLE s1.bill (id int PRIMARY KEY, a money UNIQUE, k xml, b text GENERATED ALWAYS AS (a::text) STORED, CHECK (a > '-5'))",
+    "CREATE TABLE s1.bill (id int PRIMARY KEY, a money UNIQUE, k xml, b text GENERATED ALWAYS AS (cash_words(a)) STORED, CHECK (a > '-5'))",
     "INSERT INTO s1.bill VALUES (1, 2.5, '<a/>'), (2, NULL, NULL)",
     "CREATE VIEW xv AS SELECT id, xmlelement(name e, xmlattributes(a, id AS n), k) AS k, xmlforest(b, a) AS a FROM s1.bill",
     "CREATE VIEW mw AS SELECT id, a, k, f(a) AS b FROM s1.m WHERE k > 0",

@@ -240,9 +240,15 @@ impl Out {
                 self.str(&e.label);
             }
             // zakresy i adresy: tekst z nazwą typu w opisie kolumny, jak `ENUM`
-            Value::Range(_) | Value::Multirange(_) | Value::Inet(_) | Value::Money(_) | Value::Xml(_) | Value::Reg(_) => {
+            Value::Range(_) | Value::Multirange(_) | Value::Inet(_) | Value::Xml(_) | Value::Reg(_) => {
                 self.u8(27);
                 self.str(&v.to_string());
+            }
+            // kwota: grosze i tekst, bo zapis tekstu zależy od `lc_monetary`, a Java ma z niego robić liczby
+            Value::Money(m) => {
+                self.u8(32);
+                self.i64(m.0);
+                self.str(&m.to_string());
             }
             // typ złożony: tekst i wartości atrybutów (dla `java.sql.Struct`)
             Value::Record(r) if let ty @ DataType::Composite(_) = r.data_type() => {

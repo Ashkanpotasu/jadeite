@@ -637,7 +637,7 @@ impl Shared {
     ) -> Result<Rows<'a>> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         routine::enter();
-        let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
+        let _zone = (settings.zone.is_some() || !zone::is_default()).then(|| zone::enter(&settings.zone));
         let _acting = roles::enter(settings.identity());
         let _seen = seqmem::enter(settings);
         let (enums, domains) = self.objects.type_maps(&mut source, false)?;
@@ -682,7 +682,7 @@ impl Shared {
         let prepared = self.prepare(sql, params)?;
         let clock = OnceCell::new();
         routine::enter();
-        let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
+        let _zone = (settings.zone.is_some() || !zone::is_default()).then(|| zone::enter(&settings.zone));
         let _acting = roles::enter(settings.identity());
         let (enums, domains) = self.objects.type_maps(p, private)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
@@ -731,7 +731,7 @@ impl Shared {
     ) -> Result<(u64, Option<Rows<'static>>)> {
         let clock = started.map_or_else(OnceCell::new, OnceCell::from);
         routine::enter();
-        let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
+        let _zone = (settings.zone.is_some() || !zone::is_default()).then(|| zone::enter(&settings.zone));
         let _acting = roles::enter(settings.identity());
         let _seen = seqmem::enter(settings);
         let changed = w.schema_changed();
@@ -796,7 +796,7 @@ impl Shared {
     /// Wykonuje `op` w transakcji piszącej, ale poza instrukcją SQL.
     fn alone<T>(&self, w: &mut WriteView, settings: &Settings, clock: OnceCell<i64>, op: impl FnOnce(&mut WriteView, exec::Env) -> Result<T>) -> Result<T> {
         routine::enter();
-        let _zone = (settings.zone.is_some() || !zone::is_utc()).then(|| zone::enter(&settings.zone));
+        let _zone = (settings.zone.is_some() || !zone::is_default()).then(|| zone::enter(&settings.zone));
         let _acting = roles::enter(settings.identity());
         let _seen = seqmem::enter(settings);
         let changed = w.schema_changed();

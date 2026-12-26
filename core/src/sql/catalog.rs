@@ -424,7 +424,7 @@ pub struct IndexExpr {
     pub bound: BoundExpr,
     pub ty: DataType,
     pub derivation: Derivation,
-    /// Wynik zależy od strefy sesji: indeks jest zawsze liczony w UTC, więc sesja w innej strefie go nie używa.
+    /// Wynik zależy od strefy albo waluty sesji: indeks jest zawsze liczony w UTC i w dolarach, więc inna sesja go nie używa.
     pub zone: Dependence,
 }
 
@@ -435,7 +435,7 @@ impl IndexExpr {
 
     /// Czy w strefie tej sesji wyrażenie ma wartość zapisaną w indeksie?
     pub fn valid_here(&self) -> bool {
-        self.zone == Dependence::None || zone::is_utc()
+        self.zone == Dependence::None || zone::is_default()
     }
 
     /// Czy wiersz spełnia warunek indeksu częściowego (liczony w UTC, jak cały indeks)?

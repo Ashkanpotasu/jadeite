@@ -1,4 +1,5 @@
-//! Typ `money` (0.13.0, 25e): kwota jako liczba groszy (centów) w `i64`, tekst jak w PostgreSQL z ustawieniem `lc_monetary = C`: `$1,234.56`.
+//! Typ `money` (0.13.0, 25e): kwota jako liczba groszy (centów) w `i64`. W pliku jest sama liczba, a znak waluty dopisuje dopiero tekst:
+//! domyślnie dolar (`$1,234.56`), po `SET lc_monetary = 'pl_PL'` złotówka (`1 234,56 zł`). Zmiana waluty niczego nie przelicza, jak w PostgreSQL.
 
 use super::ast::BinOp;
 use super::builtin::F;
@@ -6,24 +7,102 @@ use super::collation::{Collation, Derivation};
 use super::expr::{Bound, Ty, Typed, coerce, no_operator};
 use super::func::{Call, Scalar};
 use super::types::{DataType, Value, cast};
+use super::zone;
 use crate::error::{Error, Result, sql_err};
 
 /// Kwota w setnych częściach waluty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Money(pub i64);
 
+/// Zapis kwot w jednym kraju (`lc_monetary`). Tylko waluty z dwoma miejscami po przecinku, bo tyle trzyma plik.
+#[derive(Debug)]
+pub struct Currency {
+    pub name: &'static str,
+    symbol: &'static str,
+    /// Symbol po kwocie (zawsze z odstępem) czy przed nią?
+    after: bool,
+    /// Odstęp między symbolem przed kwotą a kwotą.
+    space: bool,
+    decimal: char,
+    group: char,
+}
+
+impl PartialEq for Currency {
+    fn eq(&self, other: &Currency) -> bool {
+        self.name == other.name
+    }
+}
+
+/// Wąska spacja, której się nie łamie: tak grupuje cyfry większość krajów Europy.
+const THIN: char = '\u{202f}';
+
+const fn before(name: &'static str, symbol: &'static str, space: bool, group: char, decimal: char) -> Currency {
+    Currency { name, symbol, after: false, space, decimal, group }
+}
+
+const fn after(name: &'static str, symbol: &'static str, group: char) -> Currency {
+    Currency { name, symbol, after: true, space: true, decimal: ',', group }
+}
+
+/// Nazwa domyślnego zapisu.
+pub const DOLLAR: &str = "en_US";
+static DEFAULT: Currency = before(DOLLAR, "$", false, ',', '.');
+
+static CURRENCIES: &[Currency] = &[
+    after("cs_CZ", "Kč", THIN), after("da_DK", "kr.", '.'), after("de_AT", "€", '.'), before("de_CH", "CHF", true, '\u{2019}', '.'),
+    after("de_DE", "€", '.'), after("el_GR", "€", '.'), before("en_AU", "$", false, ',', '.'), before("en_CA", "$", false, ',', '.'),
+    before("en_GB", "£", false, ',', '.'), before("en_IE", "€", false, ',', '.'), before("en_NZ", "$", false, ',', '.'), after("es_ES", "€", '.'),
+    after("et_EE", "€", THIN), after("fi_FI", "€", THIN), after("fr_BE", "€", THIN), after("fr_FR", "€", THIN), after("hr_HR", "€", '.'),
+    after("hu_HU", "Ft", THIN), after("it_IT", "€", '.'), after("lt_LT", "€", THIN), after("lv_LV", "€", THIN), after("nb_NO", "kr", THIN),
+    before("nl_BE", "€", true, '.', ','), before("nl_NL", "€", true, '.', ','), after("pl_PL", "zł", THIN), before("pt_BR", "R$", true, '.', ','),
+    after("pt_PT", "€", '.'), after("ro_RO", "lei", '.'), after("sk_SK", "€", THIN), after("sl_SI", "€", '.'), after("sv_SE", "kr", THIN),
+    before("tr_TR", "₺", false, '.', ','), after("uk_UA", "₴", THIN),
+];
+
+impl Currency {
+    /// Wartość `SET lc_monetary`, np. `pl_PL` albo `pl_PL.UTF-8`; `None` = dolar (`C`, `POSIX`, `en_US` albo pusty napis).
+    pub fn find(value: &str) -> Result<Option<&'static Currency>> {
+        let name = value.split(['.', '@']).next().unwrap_or_default().trim().replace('-', "_");
+        if ["", "C", "POSIX", DOLLAR].iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            return Ok(None);
+        }
+        CURRENCIES.iter().find(|c| c.name.eq_ignore_ascii_case(&name)).map(Some).ok_or_else(|| {
+            let names: Vec<_> = CURRENCIES.iter().map(|c| c.name).collect();
+            super::settings::invalid("lc_monetary", value).with_hint(format!("Available values: C, {DOLLAR}, {}.", names.join(", ")))
+        })
+    }
+
+    /// Kwota w zapisie obowiązującym w tej sesji.
+    fn current() -> &'static Currency {
+        zone::currency().unwrap_or(&DEFAULT)
+    }
+
+    /// Czy znak rozdziela grupy cyfr? Wąskiej spacji i `’` nie ma na klawiaturze, więc zwykła spacja i apostrof też.
+    fn groups(&self, c: char) -> bool {
+        c == self.group || (self.group == THIN && matches!(c, ' ' | '\u{a0}')) || (self.group == '\u{2019}' && c == '\'')
+    }
+}
+
 impl std::fmt::Display for Money {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let c = Currency::current();
         let n = self.0.unsigned_abs();
         let whole = (n / 100).to_string();
-        f.write_str(if self.0 < 0 { "-$" } else { "$" })?;
-        for (i, c) in whole.chars().enumerate() {
-            if i > 0 && (whole.len() - i) % 3 == 0 {
-                f.write_str(",")?;
-            }
-            write!(f, "{c}")?;
+        if self.0 < 0 {
+            f.write_str("-")?;
         }
-        write!(f, ".{:02}", n % 100)
+        if !c.after {
+            f.write_str(c.symbol)?;
+            f.write_str(if c.space { " " } else { "" })?;
+        }
+        for (i, digit) in whole.chars().enumerate() {
+            if i > 0 && (whole.len() - i) % 3 == 0 {
+                write!(f, "{}", c.group)?;
+            }
+            write!(f, "{digit}")?;
+        }
+        write!(f, "{}{:02}", c.decimal, n % 100)?;
+        if c.after { write!(f, " {}", c.symbol) } else { Ok(()) }
     }
 }
 
@@ -32,13 +111,15 @@ fn out_of_range() -> Error {
 }
 
 impl Money {
-    /// Tekst jak w `cash_in`: `$` i przecinki są dowolne, minus na początku albo na końcu, nawias też znaczy minus.
+    /// Tekst jak w `cash_in`: znak waluty i grupowanie cyfr są dowolne, minus na początku albo na końcu, nawias też znaczy minus.
+    /// Znaki czyta według waluty sesji: przy `de_DE` kropka rozdziela tysiące, więc `1.50` to 150 euro.
     pub fn parse(text: &str) -> Result<Money> {
-        let space = |c: char| c.is_ascii_whitespace() || c == '\x0b';
+        let currency = Currency::current();
+        let space = |c: char| c.is_ascii_whitespace() || matches!(c, '\x0b' | '\u{a0}' | THIN);
         let range = || sql_err("22003", format!("value \"{text}\" is out of range for type money"));
         let symbol = |s: &mut &str| {
             *s = s.trim_start_matches(space);
-            *s = s.strip_prefix('$').unwrap_or(s).trim_start_matches(space);
+            *s = s.strip_prefix(currency.symbol).unwrap_or(s).trim_start_matches(space);
         };
         let mut s = text;
         symbol(&mut s);
@@ -52,32 +133,38 @@ impl Money {
         symbol(&mut s);
         let (mut value, mut decimals) = (0i64, None::<u32>);
         // liczone na minusie, bo najmniejsza kwota nie ma dodatniego odpowiednika
-        let push = |value: i64, digit: u8| value.checked_mul(10).and_then(|v| v.checked_sub((digit - b'0').into())).ok_or_else(range);
-        while let Some(&c) = s.as_bytes().first() {
-            match c {
-                b'0'..=b'9' if decimals.is_none_or(|d| d < 2) => {
-                    value = push(value, c)?;
+        let push = |value: i64, digit: u32| value.checked_mul(10).and_then(|v| v.checked_sub(digit.into())).ok_or_else(range);
+        while let Some(c) = s.chars().next() {
+            match c.to_digit(10) {
+                Some(digit) if decimals.is_none_or(|d| d < 2) => {
+                    value = push(value, digit)?;
                     decimals = decimals.map(|d| d + 1);
                 }
-                b'.' if decimals.is_none() => decimals = Some(0),
-                b',' => {}
+                None if c == currency.decimal && decimals.is_none() => decimals = Some(0),
+                None if currency.groups(c) => {}
                 _ => break,
             }
-            s = &s[1..];
+            s = &s[c.len_utf8()..];
         }
         if matches!(s.as_bytes().first(), Some(b'5'..=b'9')) {
             value = value.checked_sub(1).ok_or_else(range)?;
         }
         for _ in decimals.unwrap_or(0)..2 {
-            value = push(value, b'0')?;
+            value = push(value, 0)?;
         }
-        for c in s.trim_start_matches(|c: char| c.is_ascii_digit()).chars() {
+        s = s.trim_start_matches(|c: char| c.is_ascii_digit());
+        while let Some(c) = s.chars().next() {
+            if let Some(rest) = s.strip_prefix(currency.symbol) {
+                s = rest;
+                continue;
+            }
             match c {
                 '-' => negative = true,
-                ')' | '+' | '$' => {}
+                ')' | '+' => {}
                 c if space(c) => {}
                 _ => return Err(sql_err("22P02", format!("invalid input syntax for type money: \"{text}\""))),
             }
+            s = &s[c.len_utf8()..];
         }
         let value = if negative { Some(value) } else { value.checked_neg() };
         value.map(Money).ok_or_else(range)

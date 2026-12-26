@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use crate::sync::{Arc, PoisonError, RwLock};
 
 use super::datetime::{DAY, civil_from_days, days_from_civil};
+use super::money::Currency;
 use super::types::{DataType, Value};
 use crate::error::{Result, sql_err};
 
@@ -101,17 +102,23 @@ impl Zone {
 
 // ---------------------------------------------------------------- strefa sesji
 
-/// Strefa sesji inna niż UTC (`SET TIME ZONE`).
+/// Ustawienia sesji, od których zależy tekst wartości: strefa (`SET TIME ZONE`) i zapis kwot (`SET lc_monetary`), gdy choć jedno
+/// jest inne niż domyślne (UTC, dolar). Idą razem, bo potrzebne są w tych samych miejscach: w pamięci planów, w wyniku i w wątku.
 #[derive(Debug)]
 pub struct SessionZone {
     /// Nazwa pokazywana przez `SHOW TIME ZONE`.
     pub name: String,
     rules: Arc<Rules>,
+    /// `None` = dolar.
+    money: Option<&'static Currency>,
 }
+
+/// Nazwa strefy domyślnej.
+const UTC: &str = "UTC";
 
 impl PartialEq for SessionZone {
     fn eq(&self, other: &SessionZone) -> bool {
-        self.name == other.name
+        self.name == other.name && self.money == other.money
     }
 }
 
@@ -157,7 +164,25 @@ impl SessionZone {
         if rules.kinds.iter().any(|k| k.offset.abs() > 18 * 3600) {
             return Err(out_of_range());
         }
-        Ok((name != "UTC").then(|| Arc::new(SessionZone { name, rules })))
+        Ok((name != UTC).then(|| Arc::new(SessionZone { name, rules, money: None })))
+    }
+
+    /// Strefa `zone` (`None` = UTC) z kwotami zapisywanymi jak `money`; `None` = wszystko domyślne.
+    pub fn with_money(zone: Option<&SessionZone>, money: Option<&'static Currency>) -> Option<Arc<SessionZone>> {
+        let (name, rules) = match zone {
+            Some(z) if !z.is_utc() => (z.name.clone(), z.rules.clone()),
+            _ if money.is_none() => return None,
+            _ => (UTC.to_string(), Arc::new(posix("UTC0")?)),
+        };
+        Some(Arc::new(SessionZone { name, rules, money }))
+    }
+
+    pub fn money(&self) -> Option<&'static Currency> {
+        self.money
+    }
+
+    fn is_utc(&self) -> bool {
+        self.name == UTC
     }
 
     /// Przesunięcie (sekundy na wschód od UTC) w chwili `us`.
@@ -255,7 +280,7 @@ pub fn is_storing() -> bool {
 /// Zamienia literał na wartość zgodnie z [`Literals`].
 pub fn literal(text: &str, read: impl Fn() -> Result<Value>) -> Result<Value> {
     let mode = LITERALS.get();
-    if mode == Literals::Session || is_utc() {
+    if mode == Literals::Session || is_default() {
         return read();
     }
     let in_utc = {
@@ -263,8 +288,17 @@ pub fn literal(text: &str, read: impl Fn() -> Result<Value>) -> Result<Value> {
         read()
     };
     if mode == Literals::Stored && let Ok(v) = read() && in_utc.as_ref().ok() != Some(&v) {
-        return Err(sql_err("0A000", format!("literal \"{text}\" depends on the session time zone and cannot be stored"))
-            .with_hint("Add an explicit offset or time zone to the literal, or use SET TIME ZONE 'UTC'."));
+        let zoned = {
+            let _dollars = enter(&CURRENT.with_borrow(|z| SessionZone::with_money(z.as_deref(), None)));
+            read().ok() == Some(v)
+        };
+        return Err(if zoned && !is_utc() {
+            sql_err("0A000", format!("literal \"{text}\" depends on the session time zone and cannot be stored"))
+                .with_hint("Add an explicit offset or time zone to the literal, or use SET TIME ZONE 'UTC'.")
+        } else {
+            sql_err("0A000", format!("literal \"{text}\" depends on lc_monetary and cannot be stored"))
+                .with_hint("Use a number, for example 12.50::numeric::money, or RESET lc_monetary.")
+        });
     }
     in_utc
 }
@@ -287,7 +321,7 @@ pub fn depends(how: Dependence) {
 }
 
 /// `timestamptz`, tablica albo zakres takich wartości lub typ złożony z takim atrybutem: ich tekst zależy od strefy.
-pub fn holds_moment(t: DataType) -> bool {
+fn holds_moment(t: DataType) -> bool {
     match t {
         DataType::Domain(_) | DataType::Array(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_) => {
             t.holds(&|t| matches!(t, DataType::Timestamptz(_)))
@@ -296,11 +330,22 @@ pub fn holds_moment(t: DataType) -> bool {
     }
 }
 
+/// Kwota (także w środku): jej tekst zależy od `lc_monetary`.
+fn holds_money(t: DataType) -> bool {
+    t == DataType::Money || t.holds(&|t| t == DataType::Money)
+}
+
+/// Czy literał typu `t` może znaczyć co innego w innej strefie albo walucie?
+pub fn reads_session(t: DataType) -> bool {
+    holds_moment(t) || t.holds(&|t| matches!(t, DataType::TimeTz(_) | DataType::Money))
+}
+
 /// Zależność, gdy wartość typu `from` zamienia się na `to` albo się z nim porównuje.
 pub fn depends_on_types(from: DataType, to: DataType) {
     let clock = |t: DataType| t.holds(&|t| matches!(t, DataType::TimeTz(_)));
     // godzina bez strefy (także z tekstu) dostaje strefę sesji i dzisiejszą datę
-    if holds_moment(from) != holds_moment(to) || (clock(to) && !clock(from)) {
+    // jak w PostgreSQL każda zamiana kwoty jest STABLE, także na liczbę
+    if holds_moment(from) != holds_moment(to) || (clock(to) && !clock(from)) || holds_money(from) != holds_money(to) {
         depends(Dependence::Session);
     }
 }
@@ -314,12 +359,22 @@ pub fn watch<T>(bind: impl FnOnce() -> T) -> (T, Dependence) {
 
 /// Czy sesja jest w UTC (domyślnie tak)?
 pub fn is_utc() -> bool {
+    CURRENT.with_borrow(|z| z.as_ref().is_none_or(|z| z.is_utc()))
+}
+
+/// Czy sesja jest w UTC i pisze kwoty w dolarach?
+pub fn is_default() -> bool {
     CURRENT.with_borrow(Option::is_none)
+}
+
+/// Zapis kwot w tej sesji; `None` = dolar.
+pub fn currency() -> Option<&'static Currency> {
+    CURRENT.with_borrow(|z| z.as_ref().and_then(|z| z.money))
 }
 
 /// Strefa sesji; `None` = UTC.
 pub fn session() -> Option<Zone> {
-    CURRENT.with_borrow(|z| z.as_ref().map(|z| Zone::Named(z.rules.clone())))
+    CURRENT.with_borrow(|z| z.as_ref().filter(|z| !z.is_utc()).map(|z| Zone::Named(z.rules.clone())))
 }
 
 /// Przesunięcie strefy sesji (sekundy) i jej skrót w chwili `us`.

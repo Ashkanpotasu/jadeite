@@ -1,4 +1,0 @@
-# Świadome różnice wobec PostgreSQL: instrukcja<TAB>wynik w Jadeite. Każda z powodem.
-
-# W PostgreSQL zapis kwoty zależy od ustawienia `lc_monetary`, więc rzutowanie nie jest niezmienne; u nas zawsze daje to samo.
-CREATE TABLE g (a int, b money GENERATED ALWAYS AS (a::money) STORED);	
