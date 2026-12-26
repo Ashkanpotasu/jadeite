@@ -234,11 +234,26 @@ Decyzje właściciela do 25a (25 grudnia 2026): role, uprawnienia i skróty hase
 5. ✅ **25e** `money` i `xml`: funkcje SQL/XML, `xpath`, `XMLTABLE`, `java.sql.SQLXML` (format 29; własny parser, bez nowej zależności; 26 grudnia 2026).
 6. ✅ **25f** Audyt, próba przejścia z 0.12.0, próby z aplikacjami, odzyskana szybkość prostych zmian danych, `lz4_flex` 1.0 (26 grudnia 2026).
 
-### Plan 0.14.0 (zbierany)
+### Plan 0.14.0 (decyzja właściciela, 26 grudnia 2026): reszta SQL, na którą trafiają aplikacje
+
+Format pliku rośnie do 30 (zgoda właściciela), przy pierwszym kroku, który tego potrzebuje.
 
 1. ✅ **26a** Braki z Pagili: `tsvector_update_trigger` i `USING gist` na `tsvector`; cały zrzut wczytuje się bez pominięć (bez zmiany formatu; 26 grudnia 2026).
+2. **26b** Drobne instrukcje: `PREPARE`/`EXECUTE`/`DEALLOCATE`, `LOCK TABLE`, `DISCARD`, `TABLESAMPLE`, `INSERT ... ON CONFLICT DO SELECT`, `pg_policies`, `information_schema._pg_truetypid` (oryginalny generator jOOQ), brakujące drobne funkcje (`erf`, `gamma`, `txid_current`, `pg_input_is_valid`...).
+3. **26c** Daty i liczby: `infinity` w datach, zakresach i `interval`, `NaN` i nieskończoność w `numeric`, zapis dat typu `'today'` i `'January 8, 1999'`.
+4. **26d** Kursory poza funkcją: `DECLARE CURSOR`, `FETCH`, `MOVE`, `CLOSE`, `refcursor` (także w JDBC).
+5. **26e** Klucze z okresem ważności: `WITHOUT OVERLAPS` i `PERIOD`.
+6. **26f** Własne typy zakresów, `CREATE OPERATOR`, `macaddr`.
+7. **26g** Własne konfiguracje pełnego tekstu: słowniki, stop-słowa, `ts_stat`, `ts_debug`, kolumny `regconfig` i `tsvector_update_trigger_column`.
+8. **26h** Audyt, próby z aplikacjami, próba przejścia z 0.13.0, dokumenty do wydania.
 
-Bez terminu: `INSERT ... ON CONFLICT DO SELECT` (nowość PostgreSQL 19, zauważona przy 25a4), `CREATE OPERATOR`, własne konfiguracje pełnego tekstu, a z prób 25f: `information_schema._pg_truetypid` (oryginalny generator jOOQ).
+### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)
+
+- **0.15.0:** typy geometryczne (`point`, `line`, `lseg`, `box`, `path`, `polygon`, `circle`) z indeksem `gist`, dziedziczenie tabel (`INHERITS`), rozszerzenia. Rozszerzenia piszemy sami i wbudowujemy, jak `vector` (`CREATE EXTENSION` tylko je włącza): bibliotek C z PostgreSQL nie da się wczytać. Propozycja listy, do
+  potwierdzenia przed krokiem: `pgcrypto`, `uuid-ossp`, `citext`, `pg_trgm`, `unaccent`, `hstore`, `ltree`, `fuzzystrmatch`, `tablefunc`; bez PostGIS.
+- **0.16.0:** duże dane i szybkość: strumieniowe BLOB-y, sortowanie i duże wyniki na dysku zamiast w pamięci, mniejsze indeksy GIN, szybsza budowa HNSW, `CREATE INDEX CONCURRENTLY`.
+- **0.17.0:** stabilizacja, bez dużych nowości: przegląd publicznego API Javy i Rusta, decyzja o domyślnym `concurrentWrites`, długi fuzzing, naprawianie uszkodzonych plików, dokumentacja.
+- **1.0.0:** 0.17 z poprawkami, po sprawdzeniu w prawdziwych aplikacjach. Znaczy: API się nie psuje, a plik z 1.0 otworzy każda wersja 1.x. Nie znaczy „wszystko, co ma PostgreSQL”.
 
 Poza planem: dialekt MariaDB, Java 8/11.
 
