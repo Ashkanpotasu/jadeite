@@ -40,6 +40,7 @@ const CLASSES: &[(&str, &str, &str, &str, bool)] = &[
     ("btree", "enum_ops", "enum_ops", "anyenum", true), ("btree", "float4_ops", "float_ops", "float4", true), ("btree", "float8_ops", "float_ops", "float8", true),
     ("btree", "inet_ops", "network_ops", "inet", true), ("btree", "int2_ops", "integer_ops", "int2", true), ("btree", "int4_ops", "integer_ops", "int4", true),
     ("btree", "int8_ops", "integer_ops", "int8", true), ("btree", "interval_ops", "interval_ops", "interval", true), ("btree", "jsonb_ops", "jsonb_ops", "jsonb", true),
+    ("btree", "macaddr_ops", "macaddr_ops", "macaddr", true), ("btree", "macaddr8_ops", "macaddr8_ops", "macaddr8", true),
     ("btree", "money_ops", "money_ops", "money", true), ("btree", "multirange_ops", "multirange_ops", "anymultirange", true), ("btree", "numeric_ops", "numeric_ops", "numeric", true),
     ("btree", "oid_ops", "oid_ops", "oid", true), ("btree", "range_ops", "range_ops", "anyrange", true), ("btree", "record_ops", "record_ops", "record", true),
     ("btree", "text_ops", "text_ops", "text", true), ("btree", "text_pattern_ops", "text_pattern_ops", "text", false), ("btree", "time_ops", "time_ops", "time", true),
@@ -666,7 +667,7 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                         c(ty.map_or('i', |t| t.align)),
                         c(ty.map_or('x', |t| t.storage)),
                         b(a.not_null),
-                        b(of.is_some_and(|(t, c)| column_default(t, c).is_some())),
+                        b(of.is_some_and(|(t, c)| column_default(t, c).is_some()) || view_default(d, r.is, n).is_some()),
                         identity,
                         t(generated),
                         b(!part),
@@ -682,6 +683,13 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
             for (r, table) in tables() {
                 for (n, c) in table.columns.iter().enumerate() {
                     if let Some(s) = column_default(table, c) {
+                        out.push([o(default_oid(r, n)), o(r.oid), i2(n + 1), t(s)]);
+                    }
+                }
+            }
+            for r in d.relations.iter().filter(|r| matches!(r.is, Rel::View(_))) {
+                for n in 0..d.attributes(r.is).len() {
+                    if let Some(s) = view_default(d, r.is, n) {
                         out.push([o(default_oid(r, n)), o(r.oid), i2(n + 1), t(s)]);
                     }
                 }
@@ -1263,6 +1271,11 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                 }
                 add(1247, d.row_type_oid(&table.schema, &table.name), RELATION, r.oid, 0, 'i');
             }
+            for r in d.relations.iter().filter(|r| matches!(r.is, Rel::View(_))) {
+                for n in (0..d.attributes(r.is).len()).filter(|&n| view_default(d, r.is, n).is_some()) {
+                    add(2604, default_oid(r, n), RELATION, r.oid, n + 1, 'a');
+                }
+            }
             for (r, table, ix) in indexes() {
                 // indeks ograniczenia należy do niego, a zwykły do kolumn
                 let rule = d.constraints.iter().find(|k| match (k.is, r.is) {
@@ -1447,6 +1460,12 @@ fn blank_counters(out: &mut Out, columns: &[Column]) {
             }
         }
     }
+}
+
+/// Wartość domyślna kolumny widoku.
+fn view_default(d: &Dump, r: Rel, n: usize) -> Option<&str> {
+    let Rel::View(i) = r else { return None };
+    d.views[i].defaults.get(n)?.as_ref().map(|(_, text)| text.as_str())
 }
 
 fn default_oid(r: &Relation, column: usize) -> u32 {

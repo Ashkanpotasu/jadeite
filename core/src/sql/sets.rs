@@ -116,8 +116,14 @@ impl Ctes<'_> {
 
 /// Opis wyniku zapytania jako tabeli; `names` zastępują początkowe nazwy kolumn.
 pub fn derived_with(visible: &str, names: &[Name], columns: Vec<ColumnInfo>, derivs: &[Derivation], pos: usize) -> Result<Arc<Table>> {
+    derived(visible, names, columns, derivs, pos, false)
+}
+
+/// To samo dla zapytania z WITH (`with`), którego dotyczy inny komunikat.
+fn derived(visible: &str, names: &[Name], columns: Vec<ColumnInfo>, derivs: &[Derivation], pos: usize, with: bool) -> Result<Arc<Table>> {
     if names.len() > columns.len() {
-        let msg = format!("table \"{visible}\" has {} columns available but {} columns specified", columns.len(), names.len());
+        let kind = if with { "WITH query" } else { "table" };
+        let msg = format!("{kind} \"{visible}\" has {} columns available but {} columns specified", columns.len(), names.len());
         return Err(sql_err_at("42P10", msg, pos));
     }
     let column = |(i, c): (usize, ColumnInfo)| {
@@ -335,7 +341,7 @@ impl<'a> Ctes<'a> {
         if height > MAX_CHAIN {
             return Err(sql_err_at("54001", "stack depth limit exceeded: too many WITH queries depend on each other", c.name.pos));
         }
-        let table = derived_with(&c.name.text, &c.columns, columns, &plan.item_derivations, c.name.pos)?;
+        let table = derived(&c.name.text, &c.columns, columns, &plan.item_derivations, c.name.pos, true)?;
         let plan = Arc::new(plan);
         // użyte raz działa jak podzapytanie w FROM: warunki wchodzą do środka
         let kind = match c.inline && !recursive && !plan.is_volatile() {
@@ -351,7 +357,7 @@ impl<'a> Ctes<'a> {
     pub fn rows(&self, c: &With, returned: Option<Returned>) -> Result<()> {
         let def = match returned {
             Some((columns, derivs, rows)) => {
-                let table = derived_with(&c.name.text, &c.columns, columns, &derivs, c.name.pos)?;
+                let table = derived(&c.name.text, &c.columns, columns, &derivs, c.name.pos, true)?;
                 let rows = Arc::new(rows);
                 explain::name_rows(&rows, &c.name.text);
                 Def::Ready { table, kind: NodeKind::Rows(rows), height: c.height }
@@ -377,7 +383,7 @@ fn recursive(cx: Context, scope: &Ctes, c: &With) -> Result<(SelectPlan, Vec<Col
     let mut plans = first.iter().map(|s| select(cx, s, &[])).collect::<Result<Vec<_>>>()?;
     let (_, mut columns, derivs, _) = unify(set.what, set.distinct(), plans.iter().map(|p| (p.0.clone(), p.1.clone())).collect())?;
     columns.iter_mut().for_each(|c| c.data_type = c.data_type.general());
-    let table = derived_with(name, &c.columns, columns.clone(), &derivs, c.name.pos)?;
+    let table = derived(name, &c.columns, columns.clone(), &derivs, c.name.pos, true)?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     scope.set(name, Def::Working { id, table, level: cx.level, used: 0 });
     let step = select(cx, last, &[])?;

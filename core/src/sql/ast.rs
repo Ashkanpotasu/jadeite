@@ -636,6 +636,7 @@ pub enum Statement {
     DropIndex { names: Vec<ObjectName>, if_exists: bool },
     /// `ALTER INDEX ... RENAME TO`.
     RenameIndex { name: ObjectName, if_exists: bool, new: Name },
+    RenameSequence { name: ObjectName, if_exists: bool, new: Name },
     /// `ALTER INDEX nazwa ATTACH PARTITION indeks`.
     AttachIndex { name: ObjectName, partition: ObjectName },
     CreateCollation {
@@ -901,6 +902,15 @@ pub struct PartitionOf {
     pub pos: usize,
 }
 
+/// `[CONSTRAINT nazwa] {PRIMARY KEY | UNIQUE} USING INDEX indeks`: ograniczenie z gotowego indeksu.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FromIndex {
+    pub name: Option<Name>,
+    pub index: Name,
+    pub primary: bool,
+    pub defer: Deferral,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateTable {
     pub name: ObjectName,
@@ -917,6 +927,8 @@ pub struct CreateTable {
     pub checks: Vec<(Option<Name>, Expr, String)>,
     pub foreign: Vec<(Option<Name>, References)>,
     pub partition_by: Option<PartitionBy>,
+    /// `ADD CONSTRAINT ... USING INDEX`.
+    pub from_index: Option<FromIndex>,
     /// Typy w [`CreateTable::columns`] nic wtedy nie znaczą: są takie jak w tabeli nadrzędnej.
     pub partition_of: Option<PartitionOf>,
 }
@@ -937,6 +949,7 @@ impl CreateTable {
             checks: Vec::new(),
             foreign: Vec::new(),
             partition_by: None,
+            from_index: None,
             partition_of: None,
         }
     }
@@ -1166,6 +1179,8 @@ pub enum CheckOption {
 pub struct TableRef {
     pub name: ObjectName,
     pub alias: Option<String>,
+    /// Nazwy początkowych kolumn za aliasem: `t AS x(a, b)`.
+    pub columns: Vec<Name>,
     /// `ONLY`: bez wierszy z partycji.
     pub only: bool,
     /// `TABLESAMPLE metoda (argumenty) [REPEATABLE (ziarno)]`.
@@ -1253,8 +1268,9 @@ pub enum JoinOn {
     Nothing,
     On(Expr),
     Using(Vec<Name>),
-    /// `NATURAL JOIN`: wspólne kolumny obu stron wyznaczane w planerze (0.6.0).
-    Natural,
+    /// `NATURAL JOIN`: wspólne kolumny obu stron wyznaczane w planerze (0.6.0). Miejsce słowa `NATURAL` i koniec prawej strony, potrzebne
+    /// do zapisania widoku z `USING`.
+    Natural { start: usize, end: usize },
 }
 
 #[derive(Debug, Clone, PartialEq)]

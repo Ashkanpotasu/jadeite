@@ -472,7 +472,7 @@ impl Rules<'_, '_> {
             Statement::AlterView { name, action, .. } => self.alter_table(name, std::slice::from_ref(action)),
             Statement::AlterSequence { name, .. } => self.alter(name),
             Statement::CreateSequence { .. } => Ok(()),
-            Statement::RenameIndex { name, .. } => self.rename(name),
+            Statement::RenameIndex { name, .. } | Statement::RenameSequence { name, .. } => self.rename(name),
             Statement::AttachIndex { name, partition } => {
                 self.alter(name)?;
                 self.alter(partition)

@@ -51,6 +51,8 @@ const SETUP: &[&str] = &[
     "CREATE INDEX ON bills USING gin (m, l)",
     "CREATE TABLE hosts (i inet PRIMARY KEY, c cidr, z timetz UNIQUE, l inet[], u timetz[])",
     "CREATE INDEX hosts_c ON hosts (c, z DESC)",
+    "CREATE TABLE macs (m macaddr PRIMARY KEY, l macaddr8 UNIQUE, a macaddr[])",
+    "INSERT INTO macs SELECT ('08:00:2b:01:02:' || to_hex(g + 16))::macaddr, ('08:00:2b:01:02:' || to_hex(g + 16))::macaddr8, ARRAY[macaddr '1:2:3:4:5:6'] FROM generate_series(1, 30) g",
     "INSERT INTO hosts SELECT inet '10.0.0.0/8' + g, network(set_masklen(inet '::ffff:0:0' + g, g)), timetz '10:00+02' + g * interval '1 min', ARRAY[inet '1.1.1.1' + g], ARRAY[timetz '10:00-03:30'] FROM generate_series(1, 30) g",
     "CREATE TABLE booked (r int4range PRIMARY KEY, d daterange, n numrange UNIQUE, m tstzmultirange, list int8range[])",
     "CREATE INDEX booked_m ON booked (m, d DESC)",

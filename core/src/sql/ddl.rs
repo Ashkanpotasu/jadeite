@@ -309,7 +309,7 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
     let tables = catalog::load_all_unbound(&mut *w)?;
     // Przenieś sekwencje
     for seq in catalog::load_sequences_in(&mut *w, old_s)? {
-        catalog::move_sequence(w, &seq, new_s)?;
+        catalog::move_sequence(w, &seq, new_s, &seq.name)?;
     }
     // Przenieś sortowania
     let to_new = |schema: &str, _: &str| (schema == old_s).then(|| new_s.clone());
@@ -501,7 +501,7 @@ fn move_table_schema(w: &mut WriteView, env: Env, t: &mut Table, new_schema: &Na
     // Przenieś własne sekwencje (SERIAL/IDENTITY)
     for seq_name in t.columns.iter().filter_map(|c| c.sequence.clone()).collect::<Vec<_>>() {
         if let Some(seq) = catalog::load_sequence(&mut *w, &old_schema, &seq_name)? {
-            catalog::move_sequence(w, &seq, &target)?;
+            catalog::move_sequence(w, &seq, &target, &seq.name)?;
         }
     }
     // Przenieś indeksy
@@ -642,7 +642,7 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
                 return Err(sql_err_at("42P07", format!("relation \"{}\" already exists in schema \"{target}\"", seq.name), new_schema.pos));
             }
             names::moved(w, &Moves::one(Kind::Sequence, [&seq.schema, &seq.name], [&target, &seq.name]))?;
-            catalog::move_sequence(w, &seq, &target)
+            catalog::move_sequence(w, &seq, &target, &seq.name)
         }
         SchemaObjKind::Collation => {
             let coll = env
@@ -1133,6 +1133,9 @@ fn has_primary_key(t: &Table) -> bool {
 // ---------------------------------------------------------------- tabele
 
 pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> {
+    if let Some(f) = &c.from_index {
+        return Err(sql_err_at("0A000", "cannot use an existing index in CREATE TABLE", f.index.pos));
+    }
     let schema = temp::relation_schema(w, env, &c.name, c.temporary)?;
     let table = &c.name.name.text;
     if !free_name(w, &schema, &c.name.name, c.if_not_exists)? {
@@ -1410,6 +1413,90 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable, 
     for (name, r) in &c.foreign {
         add_foreign_key(w, env, t, name.as_ref(), &reserved, r, validate)?;
     }
+    catalog::save_table(w, t)
+}
+
+/// `ADD {PRIMARY KEY | UNIQUE} USING INDEX`: indeks unikalny staje się ograniczeniem i bierze jego nazwę. Klucz główny układa u nas wiersze tabeli, więc
+/// zamiast indeksu powstaje zwykły klucz główny, a tabela jest przepisywana.
+fn constraint_from_index(w: &mut WriteView, env: Env, t: &mut Table, f: &FromIndex) -> Result<()> {
+    if t.is_partitioned() {
+        return Err(sql_err("0A000", "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables"));
+    }
+    if f.primary && has_primary_key(t) {
+        return Err(sql_err("42P16", format!("multiple primary keys for table \"{}\" are not allowed", t.name)));
+    }
+    let (index, pos) = (&f.index.text, f.index.pos);
+    let taken = || Err(sql_err_at("55000", format!("index \"{index}\" is already associated with a constraint"), pos));
+    let Some(i) = t.indexes.iter().position(|ix| ix.name == *index) else {
+        if !t.primary_key.is_empty() && t.pk_name == *index {
+            return taken();
+        }
+        let n = ObjectName::qualified(Name { text: t.schema.clone(), pos }, f.index.clone());
+        return Err(match resolve_index_owner(w, env, &n)? {
+            Some(_) => sql_err_at("55000", format!("index \"{index}\" does not belong to table \"{}\"", t.name), pos),
+            None => sql_err_at("42704", format!("index \"{index}\" does not exist"), pos),
+        });
+    };
+    let mut ix = t.indexes[i].clone();
+    if ix.constraint {
+        return taken();
+    }
+    let unfit = |msg: String| Err(sql_err_at("42809", msg, pos).with_detail("Cannot create a primary key or unique constraint using such an index."));
+    if !ix.unique {
+        return unfit(format!("\"{index}\" is not a unique index"));
+    }
+    if ix.parts.iter().any(|p| !matches!(p, Part::Column(_))) {
+        return unfit(format!("index \"{index}\" contains expressions"));
+    }
+    if ix.predicate.is_some() {
+        return unfit(format!("\"{index}\" is a partial index"));
+    }
+    let columns = ix.columns.clone();
+    let usual = |k: usize| ix.options[k] == crate::KeyOpt::default() && ix.part_collations[k] == t.columns[columns[k]].collation;
+    if let Some(k) = (0..columns.len()).find(|&k| !usual(k)) {
+        return unfit(format!("index \"{index}\" column number {} does not have default sorting behavior", k + 1));
+    }
+    if ix.parent.is_some() {
+        return Err(sql_err_at("0A000", "USING INDEX is not supported for an index that belongs to an index of a partitioned table", pos));
+    }
+    if f.primary && ix.nulls_equal {
+        return Err(sql_err_at("42P16", "primary keys cannot use NULLS NOT DISTINCT indexes", pos));
+    }
+    let name = f.name.as_ref().unwrap_or(&f.index);
+    if name.text != *index {
+        free_name(w, &t.schema, name, false)?;
+        let message = format!("ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index \"{index}\" to \"{}\"", name.text);
+        routine::emit_notice(routine::Notice { code: "00000", message, detail: None, hint: None });
+    }
+    if f.primary {
+        destroy_index(w, t, &ix)?;
+        t.indexes.remove(i);
+        let names = columns.iter().map(|&c| Name { text: t.columns[c].name.clone(), pos }).collect();
+        let mut element = CreateTable::new(ObjectName::unqualified(f.index.clone()));
+        element.primary_key = Some(PrimaryKey { name: Some(name.clone()), columns: names, period: false, defer: f.defer });
+        catalog::save_table(w, t)?;
+        alter(w, env, t, &Alter::Add { if_not_exists: false, element: Box::new(element), not_valid: false })?;
+        // komentarz należy dalej do indeksu
+        match t.indexes.iter_mut().find(|x| x.primary) {
+            Some(x) => x.comment = ix.comment,
+            None => t.pk_comments[0] = ix.comment,
+        }
+        return catalog::save_table(w, t);
+    }
+    if name.text != *index {
+        catalog::unregister_index(w, &t.schema, index)?;
+        catalog::register_index(w, &t.schema, &name.text, &t.name)?;
+    }
+    ix.name = name.text.clone();
+    ix.constraint = true;
+    if f.defer == Deferral::Never {
+        t.indexes[i] = ix;
+        return catalog::save_table(w, t);
+    }
+    // wpisy ograniczenia DEFERRABLE wyglądają inaczej, więc indeks powstaje od nowa
+    destroy_index(w, t, &ix)?;
+    t.indexes.remove(i);
+    build_index(w, env, t, ix.with_deferral(f.defer))?;
     catalog::save_table(w, t)
 }
 
@@ -1765,6 +1852,10 @@ pub fn alter_table(w: &mut WriteView, env: Env, name: &ObjectName, if_exists: bo
                 [Alter::RenameTable(new)] => view::alter_view(w, env, name, if_exists, (None, new), None),
                 [Alter::RenameColumn(old, new)] => view::alter_view(w, env, name, if_exists, (Some(old), new), None),
                 [Alter::SetSchema(new_schema)] => set_view_schema(w, env, name, if_exists, new_schema, false),
+                list if list.iter().all(|a| matches!(a, Alter::Default { .. })) => list.iter().try_for_each(|a| match a {
+                    Alter::Default { column, default } => view::alter_default(w, env, name, if_exists, column, default.as_ref()),
+                    _ => unreachable!("checked above"),
+                }),
                 _ => Err(view::not_a(&name.name, "table")),
             };
         }
@@ -1845,6 +1936,9 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                     return Err(sql_err_at("42701", msg, col.name.pos));
                 }
                 add_column(w, env, t, col, element.primary_key.is_some())?;
+            }
+            if let Some(f) = &element.from_index {
+                return constraint_from_index(w, env, t, f);
             }
             if let Some(pk) = &element.primary_key {
                 if has_primary_key(t) {
@@ -2214,6 +2308,7 @@ fn add_column(w: &mut WriteView, env: Env, t: &mut Table, col: &ColumnSpec, prim
     let table = t.name.clone();
     let mut new = t.clone();
     new.columns.push(new_column(w, env, &t.schema, &t.name, col)?);
+    view::before_add_column(w, env, &t.schema, &t.name, &col.name.text)?;
     let c = t.columns.len();
     if col.generated {
         check_generated(w, &new, c)?;
@@ -2795,6 +2890,8 @@ fn btree_class(ty: DataType, n: &Name) -> Result<()> {
         "enum_ops" => matches!(ty, Enum(_)),
         "timetz_ops" => matches!(ty, TimeTz(_)),
         "inet_ops" | "cidr_ops" => matches!(ty, Inet | Cidr),
+        "macaddr_ops" => ty == MacAddr,
+        "macaddr8_ops" => ty == MacAddr8,
         "money_ops" => ty == Money,
         "range_ops" => matches!(ty, Range(_)),
         "multirange_ops" => matches!(ty, Multirange(_)),
@@ -2895,6 +2992,8 @@ fn gist_class(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<()> {
         TimeTz(_) => "gist_timetz_ops",
         Inet => "gist_inet_ops",
         Cidr => "gist_cidr_ops",
+        MacAddr => "gist_macad_ops",
+        MacAddr8 => "gist_macad8_ops",
         Money => "gist_cash_ops",
         Bit(_) => "gist_bit_ops",
         VarBit(_) => "gist_vbit_ops",
@@ -3240,6 +3339,29 @@ pub fn alter_sequence(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: bo
         catalog::alter_sequence(w, &env.shared.objects, &seq, options, restart)?;
     }
     Ok(true)
+}
+
+/// `ALTER SEQUENCE ... RENAME TO`; zna ją z nazwy też kolumna, do której sekwencja należy.
+pub fn rename_sequence(w: &mut WriteView, env: Env, n: &ObjectName, if_exists: bool, new: &Name) -> Result<()> {
+    let found = match env.shared.objects.resolve_sequence(w, true, env.search_path(), n.schema_str(), &n.name.text) {
+        Ok(s) => s,
+        Err(Error::Sql(e)) if e.code == "3F000" && if_exists => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let Some(seq) = found else {
+        return no_sequence(n, if_exists);
+    };
+    free_name(w, &seq.schema, new, false)?;
+    names::moved(w, &Moves::one(Kind::Sequence, [&seq.schema, &seq.name], [&seq.schema, &new.text]))?;
+    let tables = catalog::load_all_unbound(&mut *w)?;
+    catalog::move_sequence(w, &seq, &seq.schema, &new.text)?;
+    for mut t in tables.into_iter().filter(|t| t.schema == seq.schema) {
+        if let Some(c) = t.columns.iter_mut().find(|c| c.sequence.as_ref() == Some(&seq.name)) {
+            c.sequence = Some(new.text.clone());
+            catalog::save_table(w, &t)?;
+        }
+    }
+    Ok(())
 }
 
 fn other_schema(pos: usize) -> Error {

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::array::{self, Array};
 use super::datetime::{self, DAY, TimeTz};
 use super::money::Money;
+use super::mac::Mac;
 use super::net::Inet;
 use super::composite;
 use super::domain;
@@ -100,6 +101,10 @@ pub enum DataType {
     Inet,
     /// Sieć IPv4/IPv6 (adres bez bitów za maską).
     Cidr,
+    /// Adres karty sieciowej, 6 bajtów.
+    MacAddr,
+    /// Adres karty sieciowej, 8 bajtów.
+    MacAddr8,
     /// Kwota z dwoma miejscami po przecinku.
     Money,
     /// Dokument XML albo jego fragment.
@@ -155,6 +160,8 @@ enum ScalarType {
     TimeTz(u8),
     Inet,
     Cidr,
+    MacAddr,
+    MacAddr8,
     Money,
     Xml,
     Oid,
@@ -188,6 +195,8 @@ impl ArrayType {
             ScalarType::TimeTz(p) => DataType::TimeTz(p),
             ScalarType::Inet => DataType::Inet,
             ScalarType::Cidr => DataType::Cidr,
+            ScalarType::MacAddr => DataType::MacAddr,
+            ScalarType::MacAddr8 => DataType::MacAddr8,
             ScalarType::Money => DataType::Money,
             ScalarType::Xml => DataType::Xml,
             ScalarType::Oid => DataType::Oid,
@@ -235,6 +244,8 @@ impl ArrayType {
             ScalarType::TimeTz(_) => "time with time zone[]",
             ScalarType::Inet => "inet[]",
             ScalarType::Cidr => "cidr[]",
+            ScalarType::MacAddr => "macaddr[]",
+            ScalarType::MacAddr8 => "macaddr8[]",
             ScalarType::Money => "money[]",
             ScalarType::Xml => "xml[]",
             ScalarType::Oid => "oid[]",
@@ -282,6 +293,8 @@ impl ArrayType {
             ScalarType::TimeTz(_) => "_timetz",
             ScalarType::Inet => "_inet",
             ScalarType::Cidr => "_cidr",
+            ScalarType::MacAddr => "_macaddr",
+            ScalarType::MacAddr8 => "_macaddr8",
             ScalarType::Money => "_money",
             ScalarType::Xml => "_xml",
             ScalarType::Oid => "_oid",
@@ -361,6 +374,8 @@ impl DataType {
             DataType::TimeTz(p) => ScalarType::TimeTz(p),
             DataType::Inet => ScalarType::Inet,
             DataType::Cidr => ScalarType::Cidr,
+            DataType::MacAddr => ScalarType::MacAddr,
+            DataType::MacAddr8 => ScalarType::MacAddr8,
             DataType::Money => ScalarType::Money,
             DataType::Xml => ScalarType::Xml,
             DataType::Oid => ScalarType::Oid,
@@ -503,6 +518,8 @@ impl DataType {
             DataType::TimeTz(_) => "time with time zone",
             DataType::Inet => "inet",
             DataType::Cidr => "cidr",
+            DataType::MacAddr => "macaddr",
+            DataType::MacAddr8 => "macaddr8",
             DataType::Money => "money",
             DataType::Xml => "xml",
             DataType::Oid => "oid",
@@ -560,6 +577,8 @@ impl DataType {
             DataType::TimeTz(_) => "timetz",
             DataType::Inet => "inet",
             DataType::Cidr => "cidr",
+            DataType::MacAddr => "macaddr",
+            DataType::MacAddr8 => "macaddr8",
             DataType::Money => "money",
             DataType::Xml => "xml",
             DataType::Oid => "oid",
@@ -617,6 +636,11 @@ impl DataType {
     /// `inet` albo `cidr`.
     pub(crate) fn is_net(self) -> bool {
         matches!(self.unwrap_domain(), DataType::Inet | DataType::Cidr)
+    }
+
+    /// `macaddr` albo `macaddr8`.
+    pub(crate) fn is_mac(self) -> bool {
+        matches!(self.unwrap_domain(), DataType::MacAddr | DataType::MacAddr8)
     }
 
     /// `oid` albo `reg*`.
@@ -775,6 +799,8 @@ pub enum Value {
     TimeTz(TimeTz),
     /// `INET` i `CIDR`
     Inet(Inet),
+    /// `MACADDR` i `MACADDR8`
+    Mac(Mac),
     /// Tablica (`integer[]` itd.). W `Box`, żeby nie powiększać `Value`.
     Array(Box<Array>),
     /// `MONEY`: kwota w setnych częściach waluty.
@@ -801,7 +827,7 @@ macro_rules! value_from {
 value_from!(bool => Boolean, i16 => SmallInt, i32 => Integer, i64 => BigInt, f64 => Double,
             &str => Text, String => Text, &[u8] => Bytea, Vec<u8> => Bytea, Numeric => Numeric,
             Json => Json, Jsonb => Jsonb, Interval => Interval, TsVector => TsVector, TsQuery => TsQuery,
-            Vector => Vector, HalfVec => HalfVec, SparseVec => SparseVec, BitString => Bit, TimeTz => TimeTz, Inet => Inet, Money => Money, Xml => Xml);
+            Vector => Vector, HalfVec => HalfVec, SparseVec => SparseVec, BitString => Bit, TimeTz => TimeTz, Inet => Inet, Mac => Mac, Money => Money, Xml => Xml);
 
 impl From<Array> for Value {
     fn from(a: Array) -> Value {
@@ -867,6 +893,7 @@ impl fmt::Display for Value {
             Value::Multirange(m) => write!(f, "{m}"),
             Value::TimeTz(t) => write!(f, "{t}"),
             Value::Inet(a) => write!(f, "{a}"),
+            Value::Mac(a) => write!(f, "{a}"),
             Value::Money(m) => write!(f, "{m}"),
             Value::Xml(x) => write!(f, "{x}"),
             Value::Oid(n) => write!(f, "{n}"),
@@ -1017,6 +1044,7 @@ impl Value {
             Value::Uuid(_) => DataType::Uuid,
             Value::TimeTz(_) => DataType::TimeTz(6),
             Value::Inet(a) => if a.is_cidr() { DataType::Cidr } else { DataType::Inet },
+            Value::Mac(a) => a.data_type(),
             Value::Money(_) => DataType::Money,
             Value::Xml(_) => DataType::Xml,
             Value::Oid(_) => DataType::Oid,
@@ -1072,6 +1100,7 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
             order(a).cmp(&order(b))
         }
         (Value::Inet(a), Value::Inet(b)) => a.compare(b),
+        (Value::Mac(a), Value::Mac(b)) => a.cmp(b),
         (Value::Money(a), Value::Money(b)) => a.cmp(b),
         (Value::Interval(a), Value::Interval(b)) => a.span().cmp(&b.span()),
         // kolejność postaci binarnej – nasza, nie PostgreSQL (opis w tsearch.rs); równość jak w PostgreSQL
@@ -1223,6 +1252,7 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         }
         DataType::Reg(k) => super::pg::parse_reg(k, s),
         DataType::Inet | DataType::Cidr => Inet::parse(s, t == DataType::Cidr).map(Value::Inet),
+        DataType::MacAddr | DataType::MacAddr8 => Mac::parse(s, t == DataType::MacAddr8).map(Value::Mac),
         DataType::Money => Money::parse(s).map(Value::Money),
         DataType::Xml => Xml::parse(s).map(Value::Xml),
         DataType::Uuid => parse_uuid(s).map(Value::Uuid).ok_or_else(|| invalid_input(t, s)),
@@ -1510,6 +1540,7 @@ pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
         || rows
         || clocks
         || (from.is_net() && to.is_net())
+        || (from.is_mac() && to.is_mac())
         || (from.is_oid() && (to.is_oid() || matches!(to, DataType::Integer | DataType::BigInt)))
         || (from.is_int() && to.is_oid())
         || vec_array
@@ -1593,6 +1624,7 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
         (v @ Value::Numeric(_), DataType::Money) => Money::from_numeric(v).map(Value::Money),
         (Value::Inet(a), DataType::Cidr) => Ok(Value::Inet(a.network())),
         (Value::Inet(a), DataType::Inet) => Ok(Value::Inet(a.as_inet())),
+        (Value::Mac(a), DataType::MacAddr | DataType::MacAddr8) => a.convert(to == DataType::MacAddr8).map(Value::Mac),
         (v @ (Value::Time(_) | Value::TimeTz(_)), DataType::TimeTz(_)) => fit(Value::TimeTz(as_timetz(&v)), to),
         // jak w PostgreSQL nieskończoność nie ma godziny
         (Value::Timestamp(us) | Value::Timestamptz(us), DataType::Time(_) | DataType::TimeTz(_)) if !datetime::is_finite(us) => Ok(Value::Null),

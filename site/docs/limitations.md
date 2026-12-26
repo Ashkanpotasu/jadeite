@@ -6,11 +6,11 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 ## SQL
 
 - **Not yet supported:**
-    - Tables: `INHERITS` and constraints from an existing index (`ADD CONSTRAINT ... UNIQUE USING INDEX`). `CREATE TABLE ... AS` (0.10.0) does not take a query with a data change in `WITH`.
+    - Tables: `INHERITS`. `CREATE TABLE ... AS` (0.10.0) does not take a query with a data change in `WITH`.
     - [Partitioned tables](features.md#partitioned-tables) (0.13.0): `ATTACH PARTITION` needs the columns in the same order as in the partitioned table. A change of a function or type that would move rows to other partitions is refused (`55000`; `0A000` for the attributes of a composite type in the key), while PostgreSQL accepts it and then cannot find the rows. Partitions are skipped by conditions with constants and parameters; in a join only when the rows are looked up through a key or an index.
     - Your own types and operators: range `CREATE TYPE`, `CREATE OPERATOR` (`CREATE TYPE ... AS ENUM` and `CREATE DOMAIN` are supported since 0.10.0; arrays of domains over arrays return `0A000`, and `NOT VALID` is not supported for domain `NOT NULL` constraints).
     - `CREATE AGGREGATE` (0.12.0): no ordered-set or hypothetical-set aggregates and no `anyelement` arguments, and the name of a built-in function cannot be used (`0A000`). The options for parallel queries and moving windows are accepted with a warning and do nothing: a window with a moving start computes the aggregate again for each row.
-    - Types: `macaddr`, geometric types.
+    - Types: geometric types.
     - Queries: subqueries in `RETURNING`. (`ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP`, `FETCH ... WITH TIES`,
       `EXCLUDE` in window frames and windows based on another window work since 0.11.0.)
     - `ANALYZE` is accepted since 0.14.0 and does nothing, because the planner does not need statistics.
@@ -40,6 +40,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Clauses and settings without effect** (0.11.0): `TABLESPACE`, `UNLOGGED`, `fillfactor` and other storage parameters, `CLUSTER ON`, `REPLICA IDENTITY`, `CREATE STATISTICS`, and settings such as `statement_timeout` or `work_mem` are accepted with a warning
   and do nothing. Set a time limit with `setQueryTimeout` in JDBC. `SHOW` and `current_setting` return the value that really applies. An unknown setting without a dot in its name is `0A000` too.
 - **`set_config`** (0.11.0): inside a function it changes only your own parameters (`app.user`); built-in ones (`search_path`, `TimeZone`) give `0A000` there. Your own parameters and `current_setting` need a session, like `currval`.
+- **`ADD PRIMARY KEY USING INDEX`** (0.14.0): rows are stored in the order of the primary key, so the statement rewrites the table instead of reusing the index, and `INCLUDE` columns of the index are lost. An index of a partitioned table, or one attached to it, cannot become a constraint (`0A000`).
 - **`ALTER SEQUENCE ... OWNED BY`** (0.11.0): a column can own one sequence, and a generated column none (`0A000`).
 - **Function bodies without quotes** (0.11.0): `RETURN ...` and `BEGIN ATOMIC` are checked when the function is created, but stored as text, so names are looked up again at each call. PostgreSQL links them to the tables, so there dropping such a table is refused.
 - **`USING hash`** (0.11.0) creates a B-tree index.
@@ -98,9 +99,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Temporary tables** (0.10.0): their rows are stored in the database file and its log until the session ends, so they are not faster than permanent tables. Creating or dropping one makes all sessions plan their
   cached queries again, so prefer `ON COMMIT DELETE ROWS` over creating a table for every request. With a connection pool, a temporary table lives as long as the physical connection, not until `close()`.
   They need a session: in Rust use `Db::session()`, because `Db::execute` gives `0A000`. A read-only transaction cannot write to them. Functions, types and collations cannot be temporary.
-- **Views:** no `RECURSIVE` views, and the only `WITH (...)` options with an effect are `check_option` and `security_invoker` (0.13.0); `security_barrier` is accepted with a warning. `ALTER VIEW` supports
-  only `RENAME`, `SET SCHEMA` (0.10.0), `OWNER TO` and `SET` / `RESET` of these options (0.13.0). Writing works through simple views or `INSTEAD OF` triggers (0.9.0); there are no rules, and view columns
-  have no defaults of their own. A column that a view uses in `JOIN ... USING` cannot be renamed yet (`0A000`).
+- **Views:** the only `WITH (...)` options with an effect are `check_option` and `security_invoker` (0.13.0); `security_barrier` is accepted with a warning. `ALTER VIEW` supports
+  only `RENAME`, `SET SCHEMA` (0.10.0), `OWNER TO`, `SET` / `RESET` of these options (0.13.0) and `ALTER COLUMN ... SET` / `DROP DEFAULT` (0.14.0). Writing works through simple views or `INSTEAD OF` triggers (0.9.0); there are no rules.
   A view cannot use `nextval`, parameters or `FOR UPDATE`. `information_schema.views.view_definition` is the
   stored query text (with `*` expanded and columns qualified), not PostgreSQL's reformatted text. Views can be
   nested up to 32 levels.

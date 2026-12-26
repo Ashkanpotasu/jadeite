@@ -28,6 +28,8 @@ pub const BUILTIN: &[Builtin] = &[
     (790, 791, "money", 8, true, 'b', 'N', false, 'd', 'p', "", "cash_in"),
     (869, 1041, "inet", -1, false, 'b', 'I', true, 'i', 'm', "", "inet_in"),
     (650, 651, "cidr", -1, false, 'b', 'I', false, 'i', 'm', "", "cidr_in"),
+    (829, 1040, "macaddr", 6, false, 'b', 'U', false, 'i', 'p', "", "macaddr_in"),
+    (774, 775, "macaddr8", 8, false, 'b', 'U', false, 'i', 'p', "", "macaddr8_in"),
     (1033, 1034, "aclitem", 16, false, 'b', 'U', false, 'd', 'p', "", "aclitemin"),
     (1042, 1014, "bpchar", -1, false, 'b', 'S', false, 'i', 'x', "", "bpcharin"),
     (1043, 1015, "varchar", -1, false, 'b', 'S', false, 'i', 'x', "", "varcharin"),

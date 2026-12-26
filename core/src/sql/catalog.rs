@@ -209,7 +209,7 @@ const ARG_DEFAULT: u8 = 0x80;
 /// Wersja 2 (format 24) ma na końcu wyzwalacze.
 /// Wersja 3 (format 25) ma na końcu schematy zależności i funkcji wyzwalaczy.
 /// Wersja 4 (22e) ma na końcu komentarze.
-const VIEW_VERSION: u8 = 5;
+const VIEW_VERSION: u8 = 6;
 /// Flagi widoku: `WITH LOCAL CHECK OPTION` albo `WITH CASCADED CHECK OPTION`.
 const CHECK_LOCAL: u8 = 1;
 const CHECK_CASCADED: u8 = 2;
@@ -993,9 +993,32 @@ pub struct Table {
     pub above: Arc<[Above]>,
     /// Partycja: nazwa klucza głównego tabeli nadrzędnej, którego częścią jest jej klucz.
     pub pk_parent: Option<String>,
+    /// `FROM t AS x(a, b)`: tabela pod własnymi nazwami kolumn i liczba nazw za aliasem. Tylko w opisie zrobionym na czas wiązania.
+    pub renamed: Option<(Arc<Table>, usize)>,
 }
 
 impl Table {
+    /// Ta sama tabela z nazwami kolumn podanymi za aliasem (`FROM t AS x(a, b)`).
+    pub fn with_names(table: Arc<Table>, visible: &str, names: &[Name], pos: usize) -> Result<Arc<Table>> {
+        if names.is_empty() {
+            return Ok(table);
+        }
+        let columns = table.columns.len();
+        if names.len() > columns {
+            let msg = format!("table \"{visible}\" has {columns} columns available but {} columns specified", names.len());
+            return Err(sql_err_at("42P10", msg, pos));
+        }
+        let mut t = Table::clone(&table);
+        t.columns.iter_mut().zip(names).for_each(|(c, n)| c.name = n.text.clone());
+        t.renamed = Some((table, names.len()));
+        Ok(Arc::new(t))
+    }
+
+    /// Opis z prawdziwymi nazwami kolumn (patrz [`Table::with_names`]).
+    pub fn real(&self) -> &Table {
+        self.renamed.as_ref().map_or(self, |(t, _)| t)
+    }
+
     /// Wiąże wyrażenia indeksów z (być może zmienionymi) kolumnami tabeli.
     pub fn bind_indexes(&mut self, lookup: Option<&dyn Lookup>) -> Result<()> {
         self.bind_virtuals(lookup)?;
@@ -1144,7 +1167,7 @@ impl Table {
     ) -> Table {
         checks.sort_by(|a, b| a.name.cmp(&b.name));
         let (stored, foreign, triggers) = (vec![], vec![], vec![]);
-        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows, comment: None, pk_comments: [None, None], oid: 0, pk_oids: [0, 0], virtuals: Arc::default(), computes: false, denied: None, sample: None, row_security: false, force_security: false, scheme: None, leaves: None, parent: None, above: Arc::default(), pk_parent: None };
+        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows, comment: None, pk_comments: [None, None], oid: 0, pk_oids: [0, 0], virtuals: Arc::default(), computes: false, denied: None, sample: None, row_security: false, force_security: false, scheme: None, leaves: None, parent: None, above: Arc::default(), pk_parent: None, renamed: None };
         t.layout();
         t
     }
@@ -1675,6 +1698,9 @@ fn put_type(out: &mut Vec<u8>, ty: DataType) {
         DataType::Reg(k) => (38, k.code()),
         DataType::Money => (39, 0),
         DataType::Xml => (40, 0),
+        // format 30
+        DataType::MacAddr => (42, 0),
+        DataType::MacAddr8 => (43, 0),
         DataType::Json => (15, 0),
         DataType::Jsonb => (16, 0),
         DataType::Jsonpath => (28, 0),
@@ -2372,6 +2398,8 @@ fn read_type(r: &mut Reader) -> Option<DataType> {
         39 => DataType::Money,
         40 => DataType::Xml,
         41 => DataType::RefCursor,
+        42 => DataType::MacAddr,
+        43 => DataType::MacAddr8,
         15 => DataType::Json,
         16 => DataType::Jsonb,
         20 => DataType::TsVector,
@@ -3284,11 +3312,11 @@ pub fn alter_sequence<P: PageWrite>(
 }
 
 /// Przenosi sekwencję do innego schematu, zachowując jej `id` i stan.
-pub fn move_sequence<P: PageWrite>(pager: &mut P, s: &Sequence, new_schema: &str) -> Result<()> {
+pub fn move_sequence<P: PageWrite>(pager: &mut P, s: &Sequence, new_schema: &str, new_name: &str) -> Result<()> {
     let old_key = obj_key(SEQUENCE_TAG, &s.schema, &s.name);
     BTree::new(&mut *pager, Root::Catalog).delete(&old_key)?;
-    save_sequence_entry(pager, &Sequence { schema: new_schema.into(), ..s.clone() })?;
-    privileges::moved(pager, &old_key, &sequence_key(new_schema, &s.name))
+    save_sequence_entry(pager, &Sequence { schema: new_schema.into(), name: new_name.into(), ..s.clone() })?;
+    privileges::moved(pager, &old_key, &sequence_key(new_schema, new_name))
 }
 
 /// Wszystkie sekwencje ze wszystkich schematów, w kolejności `(schemat, nazwa)`.
@@ -3427,6 +3455,8 @@ pub struct View {
     pub comment: Comment,
     /// Tyle, co kolumn.
     pub column_comments: Vec<Comment>,
+    /// Wartości domyślne kolumn dla `INSERT` przez widok (`ALTER VIEW ... SET DEFAULT`), tyle co kolumn; tekst jak w tabeli.
+    pub defaults: Vec<Option<(Expr, String)>>,
     /// Zmaterializowany pokazuje numer swojej tabeli.
     pub oid: u32,
     /// To nie widok, tylko polityka dostępu do wierszy ([`Policy`]).
@@ -3502,16 +3532,18 @@ impl View {
         let parsed = super::parser::parse(&text).ok()?;
         let reusable = parsed.reusable;
         let super::ast::Statement::Select(query) = parsed.stmt else { return None };
-        let column_comments = vec![None; columns.len()];
-        Some(View { schema, name, text, query: *query, columns, deps, reusable, options, materialized, triggers: Vec::new(), comment: None, column_comments, oid: 0, policy: None })
+        let (column_comments, defaults) = (vec![None; columns.len()], vec![None; columns.len()]);
+        Some(View { schema, name, text, query: *query, columns, deps, reusable, options, materialized, triggers: Vec::new(), comment: None, column_comments, defaults, oid: 0, policy: None })
     }
 
-    /// Przejmuje z poprzedniej postaci tego widoku to, czego nie ma w jego zapytaniu: numer, wyzwalacze i komentarze.
+    /// Przejmuje z poprzedniej postaci tego widoku to, czego nie ma w jego zapytaniu: numer, wyzwalacze, komentarze i wartości domyślne.
     pub fn replacing(mut self, old: &View) -> View {
         self.triggers = old.triggers.clone();
         self.oid = old.oid;
         self.comment = old.comment.clone();
         self.policy = old.policy.clone();
+        self.defaults = old.defaults.clone();
+        self.defaults.resize(self.columns.len(), None);
         // `CREATE OR REPLACE VIEW` może tylko dopisać kolumny na końcu, a zmiana nazwy zostawia ich kolejność
         self.column_comments.iter_mut().zip(&old.column_comments).for_each(|(new, old)| new.clone_from(old));
         self
@@ -3568,6 +3600,13 @@ fn encode_view(v: &mut View) -> Vec<u8> {
     let triggers = v.triggers.iter().enumerate().map(|(i, tr)| (ON_TRIGGER, i, &tr.comment));
     put_comments(&mut out, std::iter::once((ON_SELF, 0, &v.comment)).chain(columns).chain(triggers));
     put_oids(&mut out, v.oids());
+    // wersja 6 (format 30): wartości domyślne kolumn
+    let defaults: Vec<_> = v.defaults.iter().enumerate().filter_map(|(i, d)| Some((i, d.as_ref()?))).collect();
+    put_varint(&mut out, defaults.len() as u64);
+    for (i, (_, text)) in defaults {
+        put_varint(&mut out, i as u64);
+        put_str(&mut out, text);
+    }
     out
 }
 
@@ -3639,6 +3678,14 @@ pub fn decode_view(schema: &str, name: &str, data: &[u8]) -> Result<View> {
     } else {
         v.oid = oid_of_name(&[schema, name]);
         name_trigger_oids(schema, name, &mut v.triggers);
+    }
+    if version >= 6 {
+        for _ in 0..r.len()? {
+            let (i, text) = (r.len()?, r.string()?);
+            let e = super::parser::parse_expr(&text).map_err(|_| corrupt())?;
+            let slot = v.defaults.get_mut(i).filter(|d| d.is_none() && !materialized).ok_or_else(corrupt)?;
+            *slot = Some((e, text));
+        }
     }
     r.finish()?;
     Ok(v)

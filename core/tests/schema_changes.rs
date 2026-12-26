@@ -110,6 +110,12 @@ const SETUP: &[&str] = &[
     "CREATE TABLE s1.bill (id int PRIMARY KEY, a money UNIQUE, k xml, b text GENERATED ALWAYS AS (cash_words(a)) STORED, CHECK (a > '-5'))",
     "INSERT INTO s1.bill VALUES (1, 2.5, '<a/>'), (2, NULL, NULL)",
     "CREATE VIEW xv AS SELECT id, xmlelement(name e, xmlattributes(a, id AS n), k) AS k, xmlforest(b, a) AS a FROM s1.bill",
+    "CREATE VIEW s1.us AS SELECT id, t.a, u.b, g, r FROM t JOIN s1.u USING (id) NATURAL JOIN (SELECT 1 AS id) q",
+    "CREATE VIEW s2.al AS SELECT k.one, two, a FROM t AS k(one, two) JOIN s1.u AS z(one) USING (one)",
+    "ALTER VIEW v ALTER COLUMN a SET DEFAULT f(4)",
+    "ALTER VIEW v ALTER COLUMN bb SET DEFAULT 'ok'::mood::text",
+    "CREATE TABLE s2.mac (id int PRIMARY KEY, a macaddr UNIQUE, b macaddr8 GENERATED ALWAYS AS (a::macaddr8) STORED, CHECK (trunc(a) <> '0:0:0:0:0:0'))",
+    "INSERT INTO s2.mac VALUES (1, '08:00:2b:01:02:03'), (2, NULL)",
     "CREATE VIEW mw AS SELECT id, a, k, f(a) AS b FROM s1.m WHERE k > 0",
     "CREATE TABLE s1.price (id int, a int4range, k int, PRIMARY KEY (id, a WITHOUT OVERLAPS))",
     "INSERT INTO s1.price VALUES (1, '[1,5)', 1), (1, '[5,9)', 2), (2, '(,)', 3)",
@@ -155,7 +161,22 @@ const CHANGES: &[&str] = &[
     "CREATE VIEW {s}.{n} AS SELECT x.id, y.{c} FROM {r} x JOIN {r} y USING (id)",
     "CREATE VIEW {s}.{n} AS SELECT to_jsonb(x) AS a, (x).{c}, (x.*) IS NULL AS b FROM {r} x",
     "CREATE VIEW {s}.{n} AS SELECT (q.w).id, (q.w).{c}, q.n FROM (SELECT x AS w, count(*) AS n FROM {r} x GROUP BY x) q",
+    "CREATE VIEW {s}.{n} AS SELECT * FROM {r} x NATURAL JOIN {r} y",
+    "CREATE VIEW {s}.{n} AS SELECT * FROM {r} NATURAL LEFT JOIN (SELECT id, {c} FROM {r} z) y",
+    "CREATE VIEW {s}.{n} AS SELECT x.{c}, y.k1, id FROM {r} AS x JOIN {r} AS y(k1, k2) USING ({c})",
+    "CREATE VIEW {s}.{n} AS SELECT x.*, k1 FROM {r} x JOIN {t} AS y(id, k1) USING (id) JOIN {t} z USING (id)",
+    "CREATE RECURSIVE VIEW {s}.{n} (id, a) AS SELECT id, 1 FROM {r} UNION SELECT q.id, a + 1 FROM {n} q JOIN {r} USING (id) WHERE a < 3",
     "CREATE OR REPLACE VIEW {v} AS SELECT * FROM {r}",
+    "ALTER VIEW {v} ALTER COLUMN {c} SET DEFAULT {x0}",
+    "ALTER VIEW {v} ALTER COLUMN {c} SET DEFAULT {x0}",
+    "ALTER VIEW {v} ALTER COLUMN {c} SET DEFAULT nextval('{q}')",
+    "ALTER VIEW {v} ALTER {c} DROP DEFAULT",
+    "INSERT INTO {v} (id) VALUES (21)",
+    "ALTER TABLE {t} ADD UNIQUE USING INDEX {n}",
+    "ALTER TABLE {t} ADD CONSTRAINT {n} UNIQUE USING INDEX {n} DEFERRABLE",
+    "ALTER TABLE {t} ADD CONSTRAINT {n} PRIMARY KEY USING INDEX {n}",
+    "CREATE UNIQUE INDEX {n} ON {t} (id)",
+    "CREATE UNIQUE INDEX {n} ON {t} ({c}, id)",
     "CREATE MATERIALIZED VIEW {s}.{n} AS SELECT {x} AS z, count(*) AS n FROM {t} GROUP BY 1",
     "DROP VIEW {v}{k}",
     "DROP MATERIALIZED VIEW {v}{k}",
@@ -426,7 +447,7 @@ fn fill(rng: &mut Rng, template: &str, n: &Names) -> String {
             "s" => rng.pick(SCHEMAS).to_string(),
             "l" => rng.pick(&["sad", "ok", "happy", "new", "it''s"]).to_string(),
             "y" => match rng.next(9) {
-                8 => rng.pick(&["int4range", "tstzrange", "datemultirange", "inet", "timetz", "money", "xml"]).to_string(),
+                8 => rng.pick(&["int4range", "tstzrange", "datemultirange", "inet", "macaddr", "macaddr8", "timetz", "money", "xml"]).to_string(),
                 7 => of(rng, &n.composites),
                 0 => of(rng, &n.enums),
                 1 | 2 => of(rng, &n.domains),
@@ -510,6 +531,23 @@ fn dump(db: &Db, s: &Session) -> Result<String, String> {
         writeln!(out, "{name}: {lines:?}").unwrap();
     }
     Ok(out)
+}
+
+/// Nazwy kolumn i wiersze widoków, bez nazw samych widoków. Dodanie kolumny, zmiana nazwy albo schematu nie może ich zmienić. Widoki z całym
+/// wierszem tabeli (JSON z nazwami kolumn, `IS NULL`) zmieniają się słusznie, więc wtedy `None`.
+fn views(s: &Session) -> Option<Vec<String>> {
+    if !column(s, "SELECT table_name FROM information_schema.views WHERE view_definition LIKE '%to_jsonb(x)%' OR view_definition LIKE '%rows_of%'").is_empty() {
+        return None;
+    }
+    let mut out: Vec<String> = names(s).views.iter().map(|v| {
+        let v = quoted(v);
+        let columns = column(s, &format!("SELECT string_agg(attname, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = '{}'::regclass", v.replace('\'', "''")));
+        let mut rows = read(s, &format!("SELECT * FROM {v}")).unwrap_or_default();
+        rows.sort();
+        format!("{columns:?} {rows:?}")
+    }).collect();
+    out.sort();
+    Some(out)
 }
 
 fn read(s: &Session, sql: &str) -> Result<Vec<String>, String> {
@@ -602,12 +640,15 @@ const WORDS: &str = "SELECT n.nspname || '.\"' || c.relname || '\"' FROM pg_trig
 
 /// Zapis do każdej tabeli musi znaleźć wszystko, czego używają jej wyrażenia: wartości domyślne liczy dopiero on. Wycofywany.
 fn check_writes(s: &Session) -> Result<(), String> {
-    for name in names(s).tables {
-        let name = quoted(&name);
+    let n = names(s);
+    for (name, is_table) in n.tables.iter().map(|t| (t, true)).chain(n.views.iter().map(|v| (v, false))) {
+        let name = quoted(name);
         let mut tx = s.begin().map_err(|e| e.to_string())?;
-        for sql in [format!("INSERT INTO {name} DEFAULT VALUES"), format!("INSERT INTO {name} SELECT * FROM {name}"), format!("DELETE FROM {name}")] {
+        let all = [format!("INSERT INTO {name} DEFAULT VALUES"), format!("INSERT INTO {name} SELECT * FROM {name}"), format!("DELETE FROM {name}")];
+        // przez widok tylko wartości domyślne jego kolumn
+        for sql in &all[..if is_table { 3 } else { 1 }] {
             tx.execute("SAVEPOINT x", &[]).unwrap();
-            if let Err(e) = tx.execute(&sql, &[]) {
+            if let Err(e) = tx.execute(sql, &[]) {
                 // treści funkcji nikt nie poprawia, więc błąd z jej wnętrza jest w porządku
                 let inside = matches!(&e, Error::Sql(e) if e.context.is_some());
                 let moved = e.to_string().contains("moving row to another partition"); // wyzwalacz zmienił klucz podziału
@@ -615,7 +656,9 @@ fn check_writes(s: &Session) -> Result<(), String> {
                 let words = ["42703", "42804"].contains(&e.sqlstate())
                     && ["column ", "tsvector column "].iter().any(|p| e.to_string().contains(p))
                     && column(s, WORDS).contains(&name);
-                if !inside && !moved && !words && !["22", "23", "428C9", "42P17"].iter().any(|c| e.sqlstate().starts_with(c)) && !limited(&e) {
+                // widok, przez który nie da się pisać, albo wartość domyślna kolumny liczonej
+                let view = !is_table && (["55000", "42809"].contains(&e.sqlstate()) || e.to_string().contains("cannot insert into column"));
+                if !view && !inside && !moved && !words && !["22", "23", "428C9", "42P17"].iter().any(|c| e.sqlstate().starts_with(c)) && !limited(&e) {
                     return Err(format!("{sql}: {} {e}", e.sqlstate()));
                 }
                 tx.execute("ROLLBACK TO x", &[]).unwrap();
@@ -679,6 +722,8 @@ fn round(seed: u64) -> Result<usize, String> {
                 if std::env::var_os("JADEITE_DDL_LOG").is_some() {
                     eprintln!("{sql}{}", if undo { " -- rolled back" } else { "" });
                 }
+                let steady = !undo && ["ADD COLUMN", "RENAME COLUMN", "RENAME TO", "SET SCHEMA", "USING INDEX", "ALTER VIEW"].iter().any(|w| sql.contains(w));
+                let shown = if steady { views(&s) } else { None };
                 let result = if undo {
                     let mut tx = s.begin().unwrap();
                     let r = tx.execute(&sql, &[]);
@@ -714,6 +759,12 @@ fn round(seed: u64) -> Result<usize, String> {
                     return fail(e);
                 }
                 known = now;
+                if result.is_ok()
+                    && let (Some(old), Some(new)) = (&shown, if steady { views(&s) } else { None })
+                    && *old != new
+                {
+                    return fail(format!("views changed:\n{}", difference(&old.join("\n"), &new.join("\n"))));
+                }
                 if !undo && result.is_ok() {
                     if let Err(e) = check_writes(&s) {
                         return fail(format!("cannot write: {e}"));

@@ -54,6 +54,7 @@ use super::datetime::TimeTz;
 use super::interval::Interval;
 use super::json::{self, Json, Jsonb};
 use super::money::Money;
+use super::mac::Mac;
 use super::net::Inet;
 use super::xml::Xml;
 use super::numeric::Numeric;
@@ -132,6 +133,7 @@ pub fn push_key_collated(out: &mut Vec<u8>, v: &Value, coll: &Collation) {
             out.extend((west as u32 ^ REAL_SIGN).to_be_bytes());
         }
         Value::Inet(a) => a.push_key(out),
+        Value::Mac(a) => out.extend(a.bytes()),
         Value::Money(m) => out.extend((m.0 as u64 ^ SIGN).to_be_bytes()),
         Value::Numeric(n) => n.push_key(out),
         Value::Jsonb(j) => j.push_key(out),
@@ -715,6 +717,7 @@ pub(crate) fn put_value(out: &mut Vec<u8>, v: &Value) {
             put_varint(out, zigzag(t.offset.into()));
         }
         Value::Inet(a) => a.encode(out),
+        Value::Mac(a) => out.extend(a.bytes()),
         Value::Money(m) => put_varint(out, zigzag(m.0)),
         Value::Xml(x) => {
             put_varint(out, x.as_str().len() as u64);
@@ -857,6 +860,7 @@ impl<'a> Reader<'a> {
             }
             DataType::Money => Ok(Value::Money(Money((u64::from_be_bytes(self.array()?) ^ SIGN) as i64))),
             DataType::Inet | DataType::Cidr => Inet::decode(self, t == DataType::Cidr, true).map(Value::Inet).ok_or_else(corrupt),
+            DataType::MacAddr | DataType::MacAddr8 => Mac::decode(self, t == DataType::MacAddr8).map(Value::Mac),
             DataType::Numeric(_) => {
                 // dokładna wartość jest w wierszu; tu tylko przeskakujemy
                 self.skip_numeric()?;
@@ -1075,6 +1079,7 @@ impl<'a> Reader<'a> {
                 TimeTz { time, offset }.check().map(Value::TimeTz).map_err(|_| corrupt())
             }
             DataType::Inet | DataType::Cidr => Inet::decode(self, t == DataType::Cidr, false).map(Value::Inet).ok_or_else(corrupt),
+            DataType::MacAddr | DataType::MacAddr8 => Mac::decode(self, t == DataType::MacAddr8).map(Value::Mac),
             DataType::Numeric(_) => Numeric::decode(self).map(Value::Numeric),
             DataType::Double => Ok(Value::Double(f64::from_le_bytes(self.array()?))),
             DataType::Real => Ok(Value::Real(f32::from_le_bytes(self.array()?))),

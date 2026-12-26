@@ -626,6 +626,8 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             let coll = fail.keep(d.resolve(name))?;
             call_with(if name == "greatest" { S::Greatest } else { S::Least }, list, t, coll, d)
         }
+        // `trunc(macaddr)` jest w tabeli (`builtin.rs`)
+        ("trunc", 1) if matches!(args[0].1, Ty::Is(t) if t.is_mac()) => return None,
         ("ceil" | "ceiling" | "floor" | "sign", 1) | ("trunc", 1 | 2) => {
             let f = match name {
                 "ceil" | "ceiling" => S::Ceil,

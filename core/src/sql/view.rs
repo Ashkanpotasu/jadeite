@@ -14,7 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::ast::{Alter, CheckOption, From, Name, ObjectName, Select, Statement, TRIG_DELETE, TRIG_INSERT, TRIG_UPDATE, TriggerTiming, ViewChange, ViewOptions};
+use super::ast::{Alter, CheckOption, Expr, From, Name, ObjectName, Select, Statement, TRIG_DELETE, TRIG_INSERT, TRIG_UPDATE, TriggerTiming, ViewChange, ViewOptions};
 use super::routine::{self, Notice};
 use super::catalog::{self, Column, Dependency, PolicyName, Table, View, display_object};
 use super::collation::{Derivation, NamedCollation};
@@ -25,6 +25,7 @@ use super::sets;
 use super::temp;
 use super::types::Value;
 use super::zone;
+use super::names;
 use super::lexer::{Tok, Token, tokenize};
 use super::parser::{parse, quote_ident};
 use super::policy::Rules;
@@ -74,6 +75,12 @@ pub struct Recorder {
     in_using: Cell<bool>,
     relations: RefCell<Vec<Relation>>,
     refs: RefCell<Vec<ColumnRef>>,
+    /// Nazwy kolumn, po których łączą `USING` i `NATURAL`.
+    joined: RefCell<HashSet<String>>,
+    /// `NATURAL JOIN`: miejsce słowa `NATURAL`, koniec prawej strony i `USING (...)`, które znaczy to samo.
+    naturals: RefCell<Vec<(usize, usize, String)>>,
+    /// Kolumny podzapytań i funkcji bez nazwy tabeli: (miejsce, nazwa tabeli do dopisania).
+    loose: RefCell<Vec<(usize, String)>>,
     /// `*`, `t.*` albo `s.t.*`: miejsce i rozwinięcie.
     stars: RefCell<Vec<(usize, String)>>,
     /// Nazwa tabeli użyta jako cały wiersz (`row_to_json(t)`): (relacja, miejsce).
@@ -121,17 +128,32 @@ impl Recorder {
     }
 
     /// Kolumna `column` tabeli `t` wskazana nazwą `name` (`qualifier` = nazwa tabeli przed kropką).
-    /// `same_level` = kolumna z tego samego zapytania, nie zewnętrznego.
-    pub fn column(&self, t: &ScopeTable, column: usize, name: &Name, qualifier: Option<&Name>, same_level: bool) {
+    /// `in_view` = nazwa `t` znaczy w tym miejscu tę tabelę, więc można ją dopisać przed kolumną.
+    pub fn column(&self, t: &ScopeTable, column: usize, name: &Name, qualifier: Option<&Name>, in_view: bool) {
         if !self.active() {
             return;
         }
-        let Some(relation) = self.find(t) else { return };
-        let qualify = (qualifier.is_none() && same_level && !self.in_using.get() && !t.visible.is_empty()).then(|| t.visible.to_string());
-        let column = t.table.columns[column].name.clone();
         let in_using = self.in_using.get();
+        if in_using {
+            self.joined.borrow_mut().insert(name.text.clone());
+        }
+        let qualify = (qualifier.is_none() && in_view && !in_using && !t.visible.is_empty()).then(|| t.visible.to_string());
+        let Some(relation) = self.find(t) else {
+            self.loose.borrow_mut().extend(qualify.map(|q| (name.pos, q)));
+            return;
+        };
+        let column = t.table.real().columns[column].name.clone();
         let r = ColumnRef { relation, column, pos: Some(name.pos), qualifier: qualifier.map(|q| q.pos), qualify, in_using };
         self.refs.borrow_mut().push(r);
+    }
+
+    /// `NATURAL JOIN` łączący po kolumnach `names`.
+    pub fn natural(&self, start: usize, end: usize, names: &[Name]) {
+        if self.active() {
+            let list: Vec<_> = names.iter().map(|n| quote_ident(&n.text)).collect();
+            let using = if list.is_empty() { " ON true".into() } else { format!(" USING ({})", list.join(", ")) };
+            self.naturals.borrow_mut().push((start, end, using));
+        }
     }
 
     /// Typ wiersza tabeli (`NULL::t`): widok zależy od wszystkich jej kolumn.
@@ -164,7 +186,7 @@ impl Recorder {
             return;
         }
         for &(relation, _) in self.wholes.borrow().iter() {
-            if self.relations.borrow()[relation].table.column(name).is_some() {
+            if self.relations.borrow()[relation].table.real().column(name).is_some() {
                 let r = ColumnRef { relation, column: name.into(), pos: None, qualifier: None, qualify: None, in_using: false };
                 self.refs.borrow_mut().push(r);
             }
@@ -242,7 +264,7 @@ impl Recorder {
                 Some((t, i)) if !t.visible.is_empty() => {
                     items.push(format!("{}.{}", quote_ident(t.visible), quote_ident(name)));
                     if let Some(relation) = self.find(t) {
-                        let column = t.table.columns[*i].name.clone();
+                        let column = t.table.real().columns[*i].name.clone();
                         self.refs.borrow_mut().push(ColumnRef { relation, column, pos: None, qualifier: None, qualify: None, in_using: false });
                     }
                 }
@@ -354,13 +376,19 @@ pub(super) fn normalize(text: &str, rec: &Recorder) -> Result<String> {
         };
         edits.push((*pos, end, items.clone()));
     }
-    for c in rec.refs.borrow().iter() {
-        if let (Some(pos), Some(q)) = (c.pos, &c.qualify) {
-            let Some(i) = tokens.iter().position(|t| t.pos == pos) else { continue };
-            if is_name(i) && !dot(i + 1) && (i == 0 || !dot(i - 1)) {
-                edits.push((pos, pos, format!("{}.", quote_ident(q))));
-            }
+    let (refs, loose) = (rec.refs.borrow(), rec.loose.borrow());
+    let bare = refs.iter().filter_map(|c| Some((c.pos?, c.qualify.as_ref()?))).chain(loose.iter().map(|(pos, q)| (*pos, q)));
+    for (pos, q) in bare {
+        let Some(i) = tokens.iter().position(|t| t.pos == pos) else { continue };
+        if is_name(i) && !dot(i + 1) && (i == 0 || !dot(i - 1)) {
+            edits.push((pos, pos, format!("{}.", quote_ident(q))));
         }
+    }
+    // wspólne kolumny ustalają się raz: nowa kolumna w tabeli nie może zmienić złączenia
+    for (start, end, using) in rec.naturals.borrow().iter() {
+        let i = token_at(&tokens, *start)?;
+        edits.push((*start, tokens.get(i + 1).map_or(tokens[i].end, |t| t.pos), String::new()));
+        edits.push((*end, *end, using.clone()));
     }
     for r in rec.relations.borrow().iter() {
         if let Ok((start, end)) = relation_span(&tokens, r.pos) {
@@ -471,6 +499,9 @@ pub fn create_view(
     if let Some(old) = &old {
         env.check_unused(w, &schema, rel, "CREATE OR REPLACE VIEW")?;
         replace_rules(old, &columns)?;
+        for c in &columns[old.columns.len()..] {
+            before_add_column(w, env, &schema, rel, &c.name)?;
+        }
         if depends_on(w, &deps, &schema, rel)? {
             return Err(sql_err("42P17", format!("infinite recursion detected in rules for relation \"{rel}\"")));
         }
@@ -502,11 +533,11 @@ fn check_options(w: &mut WriteView, env: Env, view: &View) -> Result<()> {
     }
 }
 
-/// `ALTER VIEW ... SET (...)` i `RESET (...)`.
-pub fn alter_options(w: &mut WriteView, env: Env, name: &ObjectName, if_exists: bool, change: ViewChange) -> Result<()> {
+/// Widok do zmiany opisu; `None` = nie ma go, a instrukcja ma `IF EXISTS`.
+fn to_alter(w: &mut WriteView, env: Env, name: &ObjectName, if_exists: bool) -> Result<Option<View>> {
     let v = match env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), name) {
         Ok(v) => v,
-        Err(Error::Sql(e)) if e.code == "3F000" && if_exists => return Ok(()),
+        Err(Error::Sql(e)) if e.code == "3F000" && if_exists => return Ok(None),
         Err(e) => return Err(e),
     };
     let Some(v) = v.filter(|v| !v.materialized) else {
@@ -514,12 +545,31 @@ pub fn alter_options(w: &mut WriteView, env: Env, name: &ObjectName, if_exists: 
             return Err(not_a(&name.name, "view"));
         }
         return match if_exists {
-            true => Ok(()),
+            true => Ok(None),
             false => Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.name.text), name.pos())),
         };
     };
     env.check_unused(w, &v.schema, &v.name, "ALTER VIEW")?;
-    let mut view = (*v).clone();
+    Ok(Some((*v).clone()))
+}
+
+/// `ALTER VIEW ... ALTER COLUMN ... SET DEFAULT` i `DROP DEFAULT`.
+pub fn alter_default(w: &mut WriteView, env: Env, name: &ObjectName, if_exists: bool, column: &Name, default: Option<&(Expr, String)>) -> Result<()> {
+    let Some(mut view) = to_alter(w, env, name, if_exists)? else { return Ok(()) };
+    let Some(i) = view.columns.iter().position(|c| c.name == column.text) else {
+        return Err(sql_err_at("42703", format!("column \"{}\" of relation \"{}\" does not exist", column.text, view.name), column.pos));
+    };
+    let default = default.map(|e| names::anchored(w, env, &view.schema, e)).transpose()?;
+    if let Some((e, _)) = &default {
+        super::ddl::check_default(w, env, e, &column.text, view.columns[i].data_type, true, &view.schema)?;
+    }
+    view.defaults[i] = default;
+    catalog::save_view(w, &view)
+}
+
+/// `ALTER VIEW ... SET (...)` i `RESET (...)`.
+pub fn alter_options(w: &mut WriteView, env: Env, name: &ObjectName, if_exists: bool, change: ViewChange) -> Result<()> {
+    let Some(mut view) = to_alter(w, env, name, if_exists)? else { return Ok(()) };
     view.options.check = change.check.unwrap_or(view.options.check);
     view.options.invoker = change.invoker.unwrap_or(view.options.invoker);
     check_options(w, env, &view)?;
@@ -624,8 +674,13 @@ pub fn before_drop(w: &mut WriteView, env: Env, schema: &str, relation: &str, co
     let own = |s: &str, t: &str| (column.is_none() && s == schema && t == relation) || going.iter().any(|(gs, gt)| gs == s && gt == t);
     let goes = |v: &RelKey| going.contains(v) || PolicyName::of(&v.0, &v.1).is_some_and(|p| own(p.schema, p.table));
     let list: Vec<_> = dependents(w, schema, relation, column)?.into_iter().filter(|(v, _)| !goes(v)).collect();
+    let position = match column {
+        Some(c) => catalog::load(&mut *w, schema, relation)?.and_then(|t| t.column(c)),
+        None => None,
+    };
+    let renumber = |w: &mut WriteView| position.map_or(Ok(()), |p| before_drop_column(w, env, schema, relation, p));
     if list.is_empty() {
-        return Ok(());
+        return renumber(w);
     }
     if !cascade {
         let shown = display_object(schema, relation);
@@ -640,7 +695,7 @@ pub fn before_drop(w: &mut WriteView, env: Env, schema: &str, relation: &str, co
         routine::before_relation_drop(w, env, vs, vn, kind, true)?;
         drop_relation(w, vs, vn)?;
     }
-    Ok(())
+    renumber(w)
 }
 
 /// Usuwa widok; zmaterializowany – razem z jego tabelą.
@@ -665,67 +720,152 @@ pub fn before_type_change(w: &mut WriteView, schema: &str, table: &str, column: 
     Err(e)
 }
 
+/// Schemat i nazwa.
+type RelRef<'a> = (&'a str, &'a str);
+
+/// Tekst widoku przeczytany jeszcze raz: co i gdzie w nim stoi.
+struct Reread {
+    tokens: Vec<Token>,
+    rec: Recorder,
+    /// Relacja, która nie może dostać aliasu: tabela polityki (stoi na końcu jej tekstu, a warunki czytają ją także przy zapisie wiersza).
+    /// Kolumny tej tabeli mają w tekście zawsze jej nazwę, więc nowe nazwy i tak jej nie szkodzą.
+    fixed: Option<usize>,
+}
+
+fn reread(w: &mut WriteView, env: Env, v: &View) -> Result<Reread> {
+    let _guard = privileges::trusted();
+    let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
+    let _literals = zone::literals(zone::Literals::Utc);
+    plan::select(env.context(&session), &v.query, &[])?;
+    let rec = session.into_recorder();
+    let last = rec.relations.borrow().iter().enumerate().max_by_key(|(_, r)| r.pos).map(|(i, _)| i);
+    Ok(Reread { tokens: tokenize(&v.text)?, rec, fixed: last.filter(|_| v.policy.is_some()) })
+}
+
+/// Widok z tekstem, w którym nowa nazwa kolumny `new` niczego nie zmieni: każda kolumna ma nazwę tabeli, a `NATURAL` jest zamienione
+/// na `USING`. Nowe widoki takie są od razu; te ze starszych wersji poprawiamy tutaj.
+fn settled(w: &mut WriteView, env: Env, v: &View, new: &str) -> Result<(View, Reread)> {
+    let read = reread(w, env, v)?;
+    let word = |t: &Token, word: &str| matches!(&t.tok, Tok::Word(w) | Tok::Quoted(w) if w == word);
+    if read.rec.naturals.borrow().is_empty() && !read.tokens.iter().any(|t| word(t, new)) {
+        return Ok((v.clone(), read));
+    }
+    let text = normalize(&v.text, &read.rec)?;
+    if text == v.text {
+        return Ok((v.clone(), read));
+    }
+    let v = with_text(v, text, v.deps.clone())?;
+    let read = reread(w, env, &v)?;
+    Ok((v, read))
+}
+
+/// Ten sam widok z innym tekstem i zależnościami.
+fn with_text(v: &View, text: String, deps: Vec<Dependency>) -> Result<View> {
+    let new = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), deps, v.options, v.materialized)
+        .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
+    Ok(new.replacing(v))
+}
+
+/// Podaje kolumnom relacji `r` nazwy `names` za aliasem (`FROM t AS x(a, b)`), jak robi to PostgreSQL. Reszta tekstu widoku widzi
+/// wtedy stare nazwy, cokolwiek stanie się z kolumnami tabeli.
+fn name_columns(read: &Reread, relation: usize, names: &[String], edits: &mut Vec<(usize, usize, String)>) -> Result<()> {
+    let r = &read.rec.relations.borrow()[relation];
+    let tokens = &read.tokens;
+    let (_, mut end) = relation_span(tokens, r.pos)?;
+    let mut next = tokens.iter().position(|t| t.pos >= end).unwrap_or(tokens.len());
+    let is_op = |i: usize, op: &str| matches!(tokens.get(i).map(|t| &t.tok), Some(Tok::Op(o)) if *o == op);
+    if is_op(next, "*") {
+        end = tokens[next].end;
+        next += 1;
+    }
+    let list = match names {
+        [] => String::new(),
+        _ => format!("({})", names.iter().map(|n| quote_ident(n)).collect::<Vec<_>>().join(", ")),
+    };
+    if !r.aliased {
+        edits.push((end, end, format!(" AS {}{list}", quote_ident(&r.visible))));
+        // z aliasem tabeli nie da się już wskazać przez schemat
+        let refs = read.rec.refs.borrow();
+        for q in refs.iter().filter(|c| c.relation == relation).filter_map(|c| c.qualifier) {
+            let i = token_at(tokens, q)?;
+            if i >= 2 && is_op(i - 1, ".") {
+                edits.push((tokens[i - 2].pos, q, String::new()));
+            }
+        }
+        return Ok(());
+    }
+    if matches!(tokens.get(next).map(|t| &t.tok), Some(Tok::Word(w)) if w == "as") {
+        next += 1;
+    }
+    let after = tokens.get(next).map(|t| t.end).ok_or_else(|| sql_err("XX000", "view text does not match its definition"))?;
+    let close = if is_op(next + 1, "(") { (next + 1..tokens.len()).find(|&i| is_op(i, ")")).map(|i| tokens[i].end) } else { None };
+    edits.push((after, close.unwrap_or(after), list));
+    Ok(())
+}
+
+/// Relacje widoku, które są tabelą albo widokiem `(schema, name)`: numer, nazwy widocznych kolumn i ile z nich podaje alias.
+fn occurrences(rec: &Recorder, schema: &str, name: &str) -> Vec<(usize, Vec<String>, usize)> {
+    let relations = rec.relations.borrow();
+    let same = relations.iter().enumerate().filter(|(_, r)| r.schema == schema && r.name == name && !r.visible.is_empty());
+    same.map(|(i, r)| (i, r.table.columns.iter().map(|c| c.name.clone()).collect(), r.table.renamed.as_ref().map_or(0, |x| x.1))).collect()
+}
+
+/// Przed dopisaniem kolumny `new` do relacji: widok, w którym ta nazwa już coś znaczy (jest w `USING` albo za aliasem), dostaje dla nowej
+/// kolumny inną nazwę.
+pub fn before_add_column(w: &mut WriteView, env: Env, schema: &str, relation: &str, new: &str) -> Result<()> {
+    for v in catalog::load_queries(&mut *w)?.iter().filter(|v| v.uses(schema, relation, None)) {
+        let (settled, read) = settled(w, env, v, new)?;
+        let mut edits = Vec::new();
+        for (i, mut names, _) in occurrences(&read.rec, schema, relation) {
+            let taken = |n: &str, names: &[String]| read.rec.joined.borrow().contains(n) || names.iter().any(|x| x == n);
+            if read.fixed != Some(i) && taken(new, &names) {
+                let free = (1..).map(|k| format!("{new}_{k}")).find(|n| !taken(n, &names)).expect("some number is free");
+                names.push(free);
+                name_columns(&read, i, &names, &mut edits)?;
+            }
+        }
+        if !edits.is_empty() || settled.text != v.text {
+            let text = apply(&settled.text, edits)?;
+            catalog::save_view(w, &with_text(&settled, text, settled.deps.clone())?)?;
+        }
+    }
+    Ok(())
+}
+
+/// Przed usunięciem kolumny numer `column`: znika też jej nazwa z list za aliasami, bo te idą po kolei.
+fn before_drop_column(w: &mut WriteView, env: Env, schema: &str, relation: &str, column: usize) -> Result<()> {
+    for v in catalog::load_queries(&mut *w)?.iter().filter(|v| v.uses(schema, relation, None)) {
+        let read = reread(w, env, v)?;
+        let mut edits = Vec::new();
+        for (i, mut names, given) in occurrences(&read.rec, schema, relation) {
+            if column < given {
+                names.truncate(given);
+                names.remove(column);
+                name_columns(&read, i, &names, &mut edits)?;
+            }
+        }
+        if !edits.is_empty() {
+            catalog::save_view(w, &with_text(v, apply(&v.text, edits)?, v.deps.clone())?)?;
+        }
+    }
+    Ok(())
+}
+
 /// Poprawia teksty i zależności widoków przed zmianą nazwy relacji (`column = None`) albo jej kolumny.
 pub fn before_rename(w: &mut WriteView, env: Env, schema: &str, relation: &str, column: Option<&str>, new: &str) -> Result<()> {
     let views = catalog::load_queries(&mut *w)?;
-    for v in views.iter().filter(|v| v.uses(schema, relation, column)) {
-        let _guard = privileges::trusted();
-        let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
-        let _literals = zone::literals(zone::Literals::Utc);
-        plan::select(env.context(&session), &v.query, &[])?;
-        let rec = session.into_recorder();
-        let tokens = tokenize(&v.text)?;
-        let relations = rec.relations.borrow();
+    for old in views.iter().filter(|v| v.uses(schema, relation, None)) {
+        let (v, read) = match column {
+            None => (old.clone(), reread(w, env, old)?),
+            Some(_) => settled(w, env, old, new)?,
+        };
         let mut edits = Vec::new();
         match column {
-            None => {
-                // nowa nazwa stoi już w tekście (inna tabela, alias, WITH...): relacja zachowuje starą jako alias, żeby się nie pomyliły
-                let taken = tokens.iter().any(|t| matches!(&t.tok, Tok::Word(w) | Tok::Quoted(w) if w == new));
-                for r in relations.iter().filter(|r| r.schema == schema && r.name == relation) {
-                    let (start, end) = relation_span(&tokens, r.pos)?;
-                    let alias = if taken && !r.aliased { format!(" AS {}", quote_ident(relation)) } else { String::new() };
-                    edits.push((start, end, qualified_ident(schema, new) + &alias));
-                }
-                for c in rec.refs.borrow().iter().filter(|_| !taken) {
-                    let r = &relations[c.relation];
-                    if let (Some(q), true, false) = (c.qualifier, r.schema == schema && r.name == relation, r.aliased) {
-                        edits.push((q, tokens[token_at(&tokens, q)?].end, quote_ident(new)));
-                    }
-                }
-                let old = relation;
-                for &(relation, pos) in rec.wholes.borrow().iter().filter(|_| !taken) {
-                    let r = &relations[relation];
-                    if r.schema == schema && r.name == old && !r.aliased {
-                        edits.push((pos, tokens[token_at(&tokens, pos)?].end, quote_ident(new)));
-                    }
-                }
-            }
-            Some(old) => {
-                let whole = rec.wholes.borrow().iter().any(|&(r, _)| relations[r].schema == schema && relations[r].name == relation);
-                if whole && field_by_name(&tokens, old, &rec) {
-                    let msg = format!("renaming column \"{old}\" is not supported yet: view \"{}\" reads it from a whole-row value", v.name);
-                    return Err(sql_err("0A000", msg));
-                }
-                if rec.row_types.borrow().iter().any(|(s, n)| s == schema && n == relation) {
-                    let msg = format!("renaming column \"{old}\" is not supported yet: view \"{}\" uses the row type of \"{relation}\"", v.name);
-                    return Err(sql_err("0A000", msg));
-                }
-                for c in rec.refs.borrow().iter() {
-                    let r = &relations[c.relation];
-                    if let (Some(pos), true) = (c.pos, r.schema == schema && r.name == relation && c.column == old) {
-                        if c.in_using {
-                            // PostgreSQL dopisuje wtedy listę aliasów kolumn tabeli; my jeszcze nie
-                            let msg = format!("renaming column \"{old}\" is not supported yet: view \"{}\" uses it in JOIN ... USING", v.name);
-                            return Err(sql_err("0A000", msg));
-                        }
-                        edits.push((pos, tokens[token_at(&tokens, pos)?].end, quote_ident(new)));
-                        // element listy SELECT nazwany od tej kolumny zachowuje nazwę (jak w PostgreSQL: `t.nowa AS stara`)
-                        if let Some(&(_, end)) = rec.items.borrow().iter().find(|(p, _)| *p == pos) {
-                            edits.push((end, end, format!(" AS {}", quote_ident(old))));
-                        }
-                    }
-                }
-            }
+            None => rename_relation(&read, schema, relation, new, &mut edits)?,
+            Some(c) => rename_column(&read, &v.name, (schema, relation), c, new, &mut edits)?,
+        }
+        if edits.is_empty() && v.text == old.text && !v.uses(schema, relation, column) {
+            continue;
         }
         let text = apply(&v.text, edits)?;
         let mut deps = v.deps.clone();
@@ -735,12 +875,78 @@ pub fn before_rename(w: &mut WriteView, env: Env, schema: &str, relation: &str, 
                 Some(old) => d.columns.iter_mut().filter(|c| *c == old).for_each(|c| *c = new.to_string()),
             }
         }
-        let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), deps, v.options, v.materialized)
-            .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
-        catalog::save_view(w, &view.replacing(v))?;
+        catalog::save_view(w, &with_text(&v, text, deps)?)?;
     }
     if column.is_none() {
         routine::before_relation_rename(w, schema, relation, new)?;
+    }
+    Ok(())
+}
+
+fn rename_relation(read: &Reread, schema: &str, old: &str, new: &str, edits: &mut Vec<(usize, usize, String)>) -> Result<()> {
+    let Reread { tokens, rec, .. } = read;
+    let relations = rec.relations.borrow();
+    // nowa nazwa stoi już w tekście (inna tabela, alias, WITH...): relacja zachowuje starą jako alias, żeby się nie pomyliły
+    let taken = tokens.iter().any(|t| matches!(&t.tok, Tok::Word(w) | Tok::Quoted(w) if w == new));
+    for (i, r) in relations.iter().enumerate().filter(|(_, r)| r.schema == schema && r.name == old) {
+        let (start, end) = relation_span(tokens, r.pos)?;
+        edits.push((start, end, qualified_ident(schema, new)));
+        if taken && !r.aliased {
+            name_columns(read, i, &[], edits)?;
+        }
+    }
+    if taken {
+        return Ok(());
+    }
+    for c in rec.refs.borrow().iter() {
+        let r = &relations[c.relation];
+        if let (Some(q), true, false) = (c.qualifier, r.schema == schema && r.name == old, r.aliased) {
+            edits.push((q, tokens[token_at(tokens, q)?].end, quote_ident(new)));
+        }
+    }
+    for &(relation, pos) in rec.wholes.borrow().iter() {
+        let r = &relations[relation];
+        if r.schema == schema && r.name == old && !r.aliased {
+            edits.push((pos, tokens[token_at(tokens, pos)?].end, quote_ident(new)));
+        }
+    }
+    Ok(())
+}
+
+fn rename_column(read: &Reread, view: &str, (schema, relation): RelRef, old: &str, new: &str, edits: &mut Vec<(usize, usize, String)>) -> Result<()> {
+    let Reread { tokens, rec, .. } = read;
+    let relations = rec.relations.borrow();
+    let whole = rec.wholes.borrow().iter().any(|&(r, _)| relations[r].schema == schema && relations[r].name == relation);
+    if whole && field_by_name(tokens, old, rec) {
+        let msg = format!("renaming column \"{old}\" is not supported yet: view \"{view}\" reads it from a whole-row value");
+        return Err(sql_err("0A000", msg));
+    }
+    if rec.row_types.borrow().iter().any(|(s, n)| s == schema && n == relation) {
+        let msg = format!("renaming column \"{old}\" is not supported yet: view \"{view}\" uses the row type of \"{relation}\"");
+        return Err(sql_err("0A000", msg));
+    }
+    let refs = rec.refs.borrow();
+    for (i, mut names, given) in occurrences(rec, schema, relation) {
+        let Some(at) = relations[i].table.real().column(old) else { continue };
+        if at < given {
+            continue; // alias i tak podaje własną nazwę
+        }
+        let own = || refs.iter().filter(|c| c.relation == i && c.column == old);
+        // Kolumna z `USING` musi się nazywać tak samo po obu stronach, a nowa nazwa mogłaby się z czymś pomylić: tabela dostaje wtedy
+        // alias ze starymi nazwami.
+        let clash = own().any(|c| c.in_using) || rec.joined.borrow().contains(new) || names.iter().any(|n| n == new);
+        if clash && read.fixed != Some(i) {
+            names.truncate(at + 1);
+            name_columns(read, i, &names, edits)?;
+            continue;
+        }
+        for pos in own().filter_map(|c| c.pos) {
+            edits.push((pos, tokens[token_at(tokens, pos)?].end, quote_ident(new)));
+            // element listy SELECT nazwany od tej kolumny zachowuje nazwę (jak w PostgreSQL: `t.nowa AS stara`)
+            if let Some(&(_, end)) = rec.items.borrow().iter().find(|(p, _)| *p == pos) {
+                edits.push((end, end, format!(" AS {}", quote_ident(old))));
+            }
+        }
     }
     Ok(())
 }
@@ -770,6 +976,12 @@ pub fn before_set_schema(w: &mut WriteView, env: Env, old_schema: &str, relation
         for r in relations.iter().filter(|r| r.schema == old_schema && r.name == relation) {
             if let Ok((start, end)) = relation_span(&tokens, r.pos) {
                 edits.push((start, end, qualified_ident(new_schema, relation)));
+            }
+        }
+        for c in rec.refs.borrow().iter().filter(|c| relations[c.relation].schema == old_schema && relations[c.relation].name == relation) {
+            let Some(i) = c.qualifier.map(|q| token_at(&tokens, q)).transpose()? else { continue };
+            if i >= 2 && matches!(&tokens[i - 1].tok, Tok::Op(".")) {
+                edits.push((tokens[i - 2].pos, tokens[i - 2].end, quote_ident(new_schema)));
             }
         }
         let text = apply(&v.text, edits)?;
@@ -1202,6 +1414,8 @@ pub struct Writable {
     writes: Vec<(Writes, Vec<usize>)>,
     /// Polityki tabeli, które obowiązują właściciela najgłębszego widoku.
     pub rules: Option<Rules>,
+    /// Wartości domyślne kolumn widoków (najwyżej jedna na miejsce).
+    pub defaults: Vec<ViewDefault>,
 }
 
 /// Z czego czyta zapytanie widoku.
@@ -1276,6 +1490,7 @@ fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Resu
     };
     let shape = privileges::readable(session, object, shape, false)?;
     let visible = r.alias.as_deref().unwrap_or(&r.name.name.text);
+    let shape = Table::with_names(shape, visible, &r.columns, r.name.pos())?;
     let tables = [ScopeTable { schema: r.alias.is_none().then_some(shape.schema.as_str()), visible, table: &shape, offset: 0, row: TableRow::Rows }];
     let aggregates = RefCell::new(Vec::new());
     let windows = RefCell::new(Vec::new());
@@ -1297,6 +1512,16 @@ fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Resu
     let b = Binder { aggregates: None, srfs: Err(expand::NOT_HERE), ..b };
     let filter = q.filter.as_ref().map(|f| b.boolean(f, "WHERE")).transpose()?;
     Ok(Ok(Level { base, items, derivs, filter, writes, rules }))
+}
+
+/// Wartość domyślna kolumny widoku, przez który idzie zapis.
+pub struct ViewDefault {
+    /// Miejsce w wierszu rozszerzonym (kolumna tabeli albo wartość liczona).
+    pub slot: usize,
+    pub column: String,
+    pub expr: Expr,
+    /// Schemat widoku, w którym jest zapisana.
+    pub schema: String,
 }
 
 /// Jak traktować wyzwalacze `INSTEAD OF`.
@@ -1341,7 +1566,7 @@ fn resolve(b: &Binder, v: &View, op: Op, instead: Instead, above: bool, depth: u
     let cascaded = v.options.check == Some(CheckOption::Cascaded) || above;
     let mut w = match level.base {
         Base::Table(t) => {
-            Writable { map: (0..t.columns.len()).collect(), shape: t.clone(), table: t, computed: vec![], origin: vec![], filter: vec![], checks: vec![], instead: None, writes: vec![], rules: level.rules }
+            Writable { map: (0..t.columns.len()).collect(), shape: t.clone(), table: t, computed: vec![], origin: vec![], filter: vec![], checks: vec![], instead: None, writes: vec![], rules: level.rules, defaults: vec![] }
         }
         Base::View(inner) => resolve(b, &inner, op, instead, cascaded, depth + 1)?,
     };
@@ -1366,6 +1591,13 @@ fn resolve(b: &Binder, v: &View, op: Op, instead: Instead, above: bool, depth: u
             }
         });
     }
+    // domyślna wartość widoku wyżej wygrywa z wartością widoku pod nim i tabeli
+    for ((d, c), &slot) in v.defaults.iter().zip(&v.columns).zip(&w.map) {
+        if let Some((expr, _)) = d {
+            w.defaults.retain(|x| x.slot != slot);
+            w.defaults.push(ViewDefault { slot, column: c.name.clone(), expr: expr.clone(), schema: v.schema.clone() });
+        }
+    }
     if let Some(mut f) = level.filter {
         remap(&mut f);
         if checked {
@@ -1382,9 +1614,11 @@ fn triggered(b: &Binder, v: &View) -> Result<Writable> {
     let session = b.session.ok_or_else(|| sql_err("XX000", "view binding without a session"))?;
     let cx = plan::Context { session, params: &[], reusable: false, now: b.now, outer: None, ctes: None, level: b.level, deepest: None, vars: None };
     let (shape, kind) = cx.view(v, &v.name, 0)?;
-    let table = Arc::new(Table { schema: v.schema.clone(), triggers: v.triggers.clone(), ..(*shape).clone() });
+    let mut table = Table { schema: v.schema.clone(), triggers: v.triggers.clone(), ..(*shape).clone() };
+    table.columns.iter_mut().zip(&v.defaults).for_each(|(c, d)| c.default = d.clone());
+    let table = Arc::new(table);
     let map = (0..table.columns.len()).collect();
-    Ok(Writable { shape: table.clone(), table, map, computed: vec![], origin: vec![], filter: vec![], checks: vec![], instead: Some(kind), writes: vec![], rules: None })
+    Ok(Writable { shape: table.clone(), table, map, computed: vec![], origin: vec![], filter: vec![], checks: vec![], instead: Some(kind), writes: vec![], rules: None, defaults: vec![] })
 }
 
 /// Widok jako cel INSERT, UPDATE albo DELETE; błąd 55000, gdy nie da się przez niego zmieniać danych. `merge` = zdarzenia z MERGE.
@@ -1419,10 +1653,23 @@ impl Writable {
         if p < width {
             return Ok(p);
         }
-        let (view, column) = &self.origin[p - width];
+        Err(self.computed_column(p, op))
+    }
+
+    fn computed_column(&self, p: usize, op: Op) -> Error {
+        let (view, column) = &self.origin[p - self.table.columns.len()];
         let mut e = sql_err("0A000", format!("cannot {} column \"{column}\" of view \"{view}\"", op.on_column()));
         set_detail(&mut e, "View columns that are not columns of their base relation are not updatable.".into());
-        Err(e)
+        e
+    }
+
+    /// `INSERT` przez widok wpisuje wszystkie jego wartości domyślne, więc ta z kolumny liczonej jest błędem, jak w PostgreSQL.
+    pub fn check_defaults(&self) -> Result<()> {
+        let width = self.table.columns.len();
+        match self.defaults.iter().find(|d| d.slot >= width) {
+            Some(d) => Err(self.computed_column(d.slot, Op::Insert)),
+            None => Ok(()),
+        }
     }
 
     /// Czy właściciele widoków mogą zapisać kolumnę tabeli pod kolumną widoku `i`?

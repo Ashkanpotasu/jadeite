@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (26 grudnia 2026): tag `v0.13.0` wypchnięty, właściciel publikuje 0.13.0 tego dnia (mimo limitu Maven Central, `RELEASING.md`; gdyby portal odmówił, popraw datę w `CHANGELOG.md`, `RELEASING.md` i tabeli wersji).
-Wersje w repozytorium podbite do `0.14.0-SNAPSHOT` (Java) i `0.14.0` (crate-y), format 30 (niewydany, więc kolejne kroki 0.14.0 go nie podbijają), protokół 27 (wydany, następna zmiana to 28). Kroki 26a–26e gotowe.
+Wersje w repozytorium podbite do `0.14.0-SNAPSHOT` (Java) i `0.14.0` (crate-y), format 30 (niewydany, więc kolejne kroki 0.14.0 go nie podbijają), protokół 27 (wydany, następna zmiana to 28). Kroki 26a–26f1 gotowe.
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
 (domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
@@ -36,8 +36,8 @@ Wersje w repozytorium podbite do `0.14.0-SNAPSHOT` (Java) i `0.14.0` (crate-y), 
 - 24c: własnych zakresów (`CREATE TYPE ... AS RANGE`) nie ma (0A000), tylko 6 wbudowanych.
 - 24d: indeks `gist` tylko dla zakresów i zwykłych typów (bez geometrii; `tsvector` od 0.14.0 jako GIN); klasy z `btree_gist` są wbudowane, więc nie trzeba rozszerzenia (w PostgreSQL trzeba).
 - 24e: powiadomienia tylko w obrębie procesu (albo serwera), w pamięci; ponad 64 MiB nieodebranych dla jednej sesji → `NOTIFY` daje 54000; bez numeru nadawcy.
-- 24f: `<<`, `<<=` itd. na adresach nie używają indeksu (brak klasy `gist` dla `inet`); `getColumnType` dla `timetz` to `TIME_WITH_TIMEZONE`, jak u nas przy `timestamptz` (pgjdbc: `TIME`); `macaddr` nie ma.
-- 24g: typy znane PostgreSQL, a u nas nie (`xml`, `macaddr`, `anyelement`...), dają 0A000 zamiast 42704; klasy z `btree_gin` są wbudowane (jak `btree_gist`); agregaty z `ORDER BY` w argumentach, `HYPOTHETICAL` i z `anyelement` → 0A000, nazwy wbudowanej funkcji nie można przeciążyć; opcje dla równoległości i ruchomych okien przyjmowane bez skutku.
+- 24f: `<<`, `<<=` itd. na adresach nie używają indeksu (brak klasy `gist` dla `inet`); `getColumnType` dla `timetz` to `TIME_WITH_TIMEZONE`, jak u nas przy `timestamptz` (pgjdbc: `TIME`).
+- 24g: typy znane PostgreSQL, a u nas nie (`anyelement`, `internal`...), dają 0A000 zamiast 42704; klasy z `btree_gin` są wbudowane (jak `btree_gist`); agregaty z `ORDER BY` w argumentach, `HYPOTHETICAL` i z `anyelement` → 0A000, nazwy wbudowanej funkcji nie można przeciążyć; opcje dla równoległości i ruchomych okien przyjmowane bez skutku.
 - 24h: klucz obcy domena–`ENUM` → 42804 (tak robi PostgreSQL), domena–zakres i domena–tablica działają.
 **Wydania** (właściciel): nie proponuj wydania po każdym kroku, zbieraj zmiany; o wydaniu decyduje właściciel (0.12.0 zlecił 25 grudnia 2026, mimo wcześniejszego planu na styczeń). Limit Maven Central: `RELEASING.md`.
 
@@ -243,7 +243,10 @@ Format pliku rośnie do 30 (zgoda właściciela), przy pierwszym kroku, który t
 3. ✅ **26c** Daty i liczby: `infinity` w datach, zakresach i `interval`, `NaN` i nieskończoność w `numeric`, zapis dat typu `'today'` i `'January 8, 1999'` (format 30; 26 grudnia 2026).
 4. ✅ **26d** Kursory poza funkcją: `DECLARE CURSOR`, `FETCH`, `MOVE`, `CLOSE`, `WHERE CURRENT OF`, `refcursor` (także w JDBC; bez zmiany formatu i protokołu; 26 grudnia 2026).
 5. ✅ **26e** Klucze z okresem ważności: `WITHOUT OVERLAPS` i `PERIOD` (format 30; 26 grudnia 2026).
-6. **26f** Własne typy zakresów, `CREATE OPERATOR`, `macaddr` oraz braki widoków (właściciel, 26 grudnia 2026): `CREATE RECURSIVE VIEW`, `ALTER VIEW ... ALTER COLUMN ... SET/DROP DEFAULT`, `RENAME COLUMN` kolumny z `JOIN ... USING`; propozycja: `ADD CONSTRAINT ... USING INDEX`.
+6. **26f** Własne typy i operatory, braki widoków (trzy osobne commity):
+   - ✅ **26f1** `macaddr`, `CREATE RECURSIVE VIEW`, wartości domyślne kolumn widoku, `RENAME COLUMN` kolumny z `USING`, aliasy kolumn tabel, `USING INDEX`, `ALTER SEQUENCE ... RENAME TO` (format 30; 26 grudnia 2026).
+   - **26f2** własne typy zakresów (`CREATE TYPE ... AS RANGE`).
+   - **26f3** `CREATE OPERATOR`.
 7. **26g** Własne konfiguracje pełnego tekstu: słowniki, stop-słowa, `ts_stat`, `ts_debug`, kolumny `regconfig` i `tsvector_update_trigger_column`.
 8. **26h** Audyt (w nim: `DROP CONSTRAINT` klucza głównego a widok z `GROUP BY` po tym kluczu), próby z aplikacjami, próba przejścia z 0.13.0, dokumenty do wydania.
 
@@ -385,6 +388,8 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/prepared.rs` | `PREPARE`, `EXECUTE`, `DEALLOCATE`, `DISCARD`, `LOCK TABLE` (0.14.0, 26b): instrukcje leżą w `Temp` sesji, a `Shared::expand` zamienia `EXECUTE` w zwykły tekst z parametrami; testy `tests/prepared.rs`, Java `PrepareTest`, zgodność CI w `data/postgres/prepared.sql` |
 | `src/sql/cursor.rs`, `parser/cursor.rs` | Kursory sesji (0.14.0, 26d): `Cursors` (w `Temp`; bez sesji w zmiennej wątku), `Content` (wiersze), `Walk` (poruszanie się), `CURRENT OF` (`row_keys`, `current_of`); testy `tests/cursors.rs` (`JADEITE_CURSOR_ROUNDS`/`SEED`), Java `CursorTest`, zgodność CI w `data/postgres/cursors.sql` |
 | `src/sql/sample.rs` | `TABLESAMPLE` (0.14.0, 26b): o wierszu decyduje skrót klucza i ziarna, więc próba nie zależy od sposobu odczytu |
+| `src/sql/mac.rs` | Adresy `macaddr` i `macaddr8` (0.14.0, 26f1): tekst, działania na bitach, zamiana 6 ↔ 8 bajtów; testy `tests/net_types.rs`, Java `NetTest`, zgodność CI w `data/postgres/macaddr.sql` |
+| `tests/view_columns.rs` | Widoki a zmiany kolumn, wartości domyślne kolumn widoku, `USING INDEX`, nazwy sekwencji (0.14.0, 26f1); zgodność CI w `data/postgres/view_columns.sql` |
 | `tests/periods.rs` | Klucze z okresem ważności (0.14.0, 26e): `WITHOUT OVERLAPS` i `PERIOD`, losowo wobec modelu (`JADEITE_PERIOD_ROUNDS`/`SEED`); kod w `foreign.rs` (`find_period_rows`, `foreign_period`), `gist::covering`, `ddl::key_index`; Java `PeriodTest`, zgodność CI w `data/postgres/periods.sql` |
 | `tests/dump_syntax.rs` | Składnia z `pg_dump` (0.11.0, 23g2): klauzule bez skutku, ustawienia, `OWNED BY`, `NOT VALID`, treść funkcji bez napisu; zgodność CI w `data/postgres/dump.sql` |
 | `src/script.rs` | Wczytywanie skryptów i plików `pg_dump` (0.11.0, 23g3): `Loader` (podział na instrukcje z kawałków pliku, dane `COPY`, pomijanie błędów, raport), `kind` = co ze skryptu pominąć albo odrzucić; testy `tests/script.rs` (`JADEITE_SCRIPT_ROUNDS`) |
@@ -667,6 +672,7 @@ Także w wersji 29 (25e) kod typu `39` (`money`: w wierszu grosze zigzag-varint,
 Wersja 30 (0.14.0, 26c) dodała wartości specjalne. `infinity`/`-infinity`: `date` = skrajny `i32`, `timestamp(tz)` = skrajny `i64`, `interval` = wszystkie trzy pola skrajne; zapis bez zmian. `numeric`: w wierszu skala `2^20` (`-Infinity`), `2^20 + 1` (`Infinity`) albo `2^20 + 2` (`NaN`) i bajt `0`,
 w kluczu `00 00 00 00 00 FF`, `02 FF FF FF FF 00` i `02 FF FF FF FF 01 00`. Taki wiersz może dopisać zwykły INSERT, więc starszy plik dostaje numer 30 z pierwszym commitem, nie dopiero przy CREATE/ALTER.
 Także w wersji 30 (26e) klucze z okresem: na liście indeksów zakresów rodzaj `2` = `UNIQUE`, `3` = `PRIMARY KEY` z `WITHOUT OVERLAPS` (bez operatorów, bo zawsze same `=` i na końcu `&&`; tylko same kolumny, bez WHERE), a opis tabeli 17 ma za partycjami, a przed numerami obiektów `[liczba varint][numery kluczy obcych z PERIOD varint]`. Zła kombinacja → `Corruption`.
+Także w wersji 30 (26f1) kody typu `42` (`macaddr`, 6 B w wierszu i w kluczu) i `43` (`macaddr8`, 8 B); klucz odtwarza wartość. Opis widoku w wersji 6 ma na końcu wartości domyślne: `[liczba varint]` i na każdą `[numer kolumny varint][tekst wyrażenia]` (powtórzenie, zły numer albo widok zmaterializowany → `Corruption`).
 Także w wersji 30 (26d) kod typu `41` (`refcursor`): tylko w opisach funkcji i kolumn widoków, kolumna tabeli → 0A000.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
@@ -932,7 +938,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `RENAME` tabeli/kolumny planuje zależne widoki z `Recorder`em i podmienia tokeny po pozycjach (`view::apply` – złe pozycje → XX000, nie
   panika). Element listy SELECT bez aliasu, którego nazwa pochodzi od zmienianej kolumny, dostaje na końcu `AS stara` (`Recorder::items`,
   koniec elementu z `SelectItem::Expr::end`) – jak `t.nowa AS stara` w PostgreSQL; także w podzapytaniach i WITH, bo inaczej zmieniłaby się
-  nazwa kolumny czytanej wyżej. Kolumna użyta w `JOIN ... USING` (`ColumnRef::in_using`) → `0A000` (przepisania `USING` jeszcze nie ma).
+  nazwa kolumny czytanej wyżej. Kolumna użyta w `JOIN ... USING` (`ColumnRef::in_using`) zachowuje w widoku starą nazwę przez listę aliasów (0.14.0).
   Krok 2 (zapis): jak przepisanie w PostgreSQL – `view::writable` sprowadza widok (rekurencyjnie, przez widoki pod nim) do tabeli bazowej
   (`Writable`): zapytanie widoku wiązane z kolumnami relacji w FROM (`bind_level`, powody „not automatically updatable” w kolejności
   PostgreSQL, błąd 55000 z detalem), kolumna widoku → miejsce w „wierszu rozszerzonym” = wiersz tabeli + kolumny liczone kolejnych widoków
@@ -943,7 +949,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   `Failing row contains` (wiersz tabeli); UPDATE sprawdza po `update_rows`. W katalogu bajt flag opisu (1 LOCAL, 2 CASCADED) – format 18 bez
   zmiany numeru (nie był wydany). `CREATE VIEW ... WITH CHECK OPTION` sprawdza tylko swój poziom (jak PostgreSQL). `information_schema`:
   `view::updatability` (wiązanie przez `Session` z pustym `Objects`; blokada `BINDING` w `system.rs` przed rekurencją przez podzapytanie
-  do `information_schema`). Domyślne wartości kolumn widoku (`ALTER VIEW ... SET DEFAULT`) – brak. `information_schema.views.view_definition` = nasz tekst, nie `pg_get_viewdef`.
+  do `information_schema`). `information_schema.views.view_definition` = nasz tekst, nie `pg_get_viewdef`.
   Liquibase czyta tekst widoku z `pg_views` dla całej rodziny PostgreSQL – podmienione `JadeiteViewDefinitionGenerator`em
   (`information_schema.views`); Flyway `clean` usuwa najpierw widoki (`DROP VIEW IF EXISTS ... CASCADE`).
   Krok 3 (widoki zmaterializowane; decyzje właściciela: metadane jak PostgreSQL + pgjdbc, `CONCURRENTLY` przyjmowane z regułami PostgreSQL):
@@ -1142,6 +1148,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   liczone w parserze), działa po niej, jak w PostgreSQL: inaczej `WITH d AS (DELETE ...) INSERT` tego samego klucza udałoby się u nas, a na PostgreSQL dało 23505. Snapshot
   powstaje tylko, gdy na liście jest zmiana danych albo instrukcja liczy podzapytania już w trakcie zapisów (`exec::late_snapshot`: `DO UPDATE`, MERGE, warunek widoku).
   **Wyrażenie liczone po pierwszym zapisie musi czytać przez `read_src`**, nie wprost z pisarza. Ten sam wiersz w MERGE i innej części → 21000.
+- **Nazwy kolumn w widokach (0.14.0, 26f1)**: zapisany tekst musi być jednoznaczny także po dodaniu kolumny, dlatego `NATURAL` jest zapisywane jako `USING`, a tabela dostaje w razie potrzeby listę aliasów (`t AS k(a, b)`); widoki ze starszych wersji poprawia `view::settled` przy pierwszej takiej zmianie. **Nowe miejsce, które dodaje kolumnę do tabeli albo widoku, musi wołać `view::before_add_column`** (przed zmianą).
+  `Table` z listą aliasów ma zmienione nazwy kolumn; prawdziwe daje `Table::real()`. Wartości domyślne kolumn widoku (`View::defaults`) są zapisanymi wyrażeniami, więc podlegają tym samym zasadom co `DEFAULT` tabeli.
+- **`USING INDEX` (0.14.0, 26f1, `ddl::constraint_from_index`)**: UNIQUE zmienia tylko znacznik indeksu, a PRIMARY KEY usuwa indeks i przepisuje tabelę.
 - **`NATURAL JOIN` i ramki okien (0.6.0)**: `NATURAL` to `USING` z nazwami wyznaczonymi w planerze (`plan::natural_columns`, w kolejności `plan::star`).
   Przesunięcie `RANGE` ma typ zależny od kolumny, jak funkcje `in_range` w PostgreSQL (`window::range_offset`, `window::Limit`). Ramki: `FrameMode`
   w AST; `RANGE` z przesunięciem porównuje wartości i wymaga jednej kolumny ORDER BY (42P20), `GROUPS` liczy grupy równych wierszy.
@@ -1454,9 +1463,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   w pamięci; `CONCURRENTLY` podmienia wszystkie wiersze (bez różnicowego scalania jak w PostgreSQL). `ALTER TABLE m ADD ...` daje `"m" is not
   a table` zamiast komunikatu PostgreSQL 15+ `ALTER action ... cannot be performed on relation` (tak samo dla widoków).
 - Tabele tymczasowe: dane idą przez plik i WAL jak zwykłe; każde `CREATE`/`DROP` unieważnia pamięć planów wszystkich sesji; potrzebna sesja (`Db::execute` → `0A000`); transakcja tylko do odczytu ich nie zmienia; brak tymczasowych funkcji i typów; kopia zapasowa zawiera cudze dane tymczasowe do pierwszego otwarcia.
-- Widoki: brak `RECURSIVE`, opcji `WITH (...)` ze skutkiem poza `check_option` i `security_invoker`, `ALTER VIEW` poza
-  `RENAME`, `SET SCHEMA`, `OWNER TO` i `SET`/`RESET`, reguł (zapis przez proste widoki albo wyzwalacze `INSTEAD OF`), wartości domyślnych kolumn widoku; `nextval`, parametry i `FOR UPDATE` w widoku → `0A000`; zmiana nazwy kolumny,
-  której widok używa w `JOIN ... USING` → `0A000`.
+- Widoki: brak opcji `WITH (...)` ze skutkiem poza `check_option` i `security_invoker`, reguł (zapis przez proste widoki albo wyzwalacze `INSTEAD OF`); `nextval` (poza wartością domyślną kolumny), parametry i `FOR UPDATE` w widoku → `0A000`.
+- `USING INDEX`: klucz główny gubi `INCLUDE` indeksu; nie dla indeksów tabel partycjonowanych i partycji.
 - Podpowiedzi (`hint`) są tylko w części błędów (patrz „Podpowiedzi w błędach”); pozostałe podpowiedzi PostgreSQL można dopisać później.
 - `ORDER BY ... LIMIT` nad JOIN-em kończy wcześniej tylko, gdy wszystkie kolumny ORDER BY są z jednej tabeli (18s); równość z warunku JOIN-a
   (`c.id = 5` przy `c.id = i.cat_id`) nie przechodzi na drugą tabelę.
@@ -1472,7 +1480,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Skrypty (`RUNSCRIPT`, `importDump`): tylko tekst SQL w UTF-8 i jedna baza; z poleceń psql znane są `\restrict` i `\unrestrict`; `ROLLBACK` i savepointy w skrypcie to błąd. Dane tabeli z wyzwalaczami, z kluczem obcym do samej siebie albo w CSV są w całości w pamięci.
 - `BETWEEN SYMMETRIC` nie używa indeksu.
 - Kursory (26d): cały wynik w pamięci; `BINARY` bez skutku; `WHERE CURRENT OF` tylko z kluczem głównym, nie przez widok ani po `OPEN ... FOR EXECUTE`; `DECLARE` poza transakcją z błędnym zapytaniem daje 25P01, nie błąd zapytania.
-- Klucze z okresem (26e): `PERIOD` tylko z `NO ACTION` (jak PostgreSQL); `WITHOUT OVERLAPS` bez `INCLUDE` i `NULLS NOT DISTINCT`; brak `ADD CONSTRAINT ... USING INDEX`; przy partycjach błąd podaje nazwę tabeli głównej, nie partycji.
+- Klucze z okresem (26e): `PERIOD` tylko z `NO ACTION` (jak PostgreSQL); `WITHOUT OVERLAPS` bez `INCLUDE` i `NULLS NOT DISTINCT`; przy partycjach błąd podaje nazwę tabeli głównej, nie partycji.
 - 26b: `TABLESAMPLE SYSTEM` wybiera wiersze, nie strony, i czyta całą tabelę; `txid_current` w transakcji tylko do odczytu → 25006, a numer transakcji wycofanej albo bez zmian może wrócić; `pg_column_size` to nasz rozmiar; `nextval` w argumentach `EXECUTE` → 25006; `LOCK TABLE` nie zatrzymuje czytelników.
 - SQL: brak `ALTER INDEX` poza `RENAME TO`; brak podzapytań w `RETURNING`; agregat w oknie z `EXCLUDE` jest liczony od nowa dla każdego wiersza;
   w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;

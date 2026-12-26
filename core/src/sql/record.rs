@@ -512,7 +512,8 @@ impl<'a> Binder<'a> {
             let c = &t.table.columns[0];
             return Ok(Some((column(0)?, Ty::Is(c.ty), c.derivation())));
         }
-        let fields = t.table.columns.iter().map(|c| Field { name: c.name.clone(), ty: c.ty, deriv: c.derivation() }).collect();
+        // jak w PostgreSQL: wiersz tabeli ma nazwy z tabeli, nie zza aliasu
+        let fields = t.table.real().columns.iter().map(|c| Field { name: c.name.clone(), ty: c.ty, deriv: c.derivation() }).collect();
         Ok(Some(build((0..t.table.columns.len()).map(column).collect::<Result<_>>()?, fields, t.row == TableRow::Nullable)))
     }
 

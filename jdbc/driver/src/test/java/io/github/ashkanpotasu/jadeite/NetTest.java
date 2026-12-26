@@ -28,6 +28,7 @@ class NetTest {
         try (Connection c = DriverManager.getConnection("jdbc:jadeite:mem:")) {
             addresses(c);
             times(c);
+            hardware(c);
         }
     }
 
@@ -38,6 +39,7 @@ class NetTest {
             try (Connection c = DriverManager.getConnection("jdbc:jadeite:tcp://127.0.0.1:" + server.port() + "/n.jdt")) {
                 addresses(c);
                 times(c);
+                hardware(c);
             }
         }
     }
@@ -146,6 +148,28 @@ class NetTest {
             }
         }
         assertEquals("t timetz 2013, p timetz 2013, list _timetz 2003", columns(c, "shift", "t", "p", "list"));
+    }
+
+    /** Adresy kart sieciowych: tekst, jak w pgjdbc. */
+    private static void hardware(Connection c) throws SQLException {
+        try (Statement s = c.createStatement()) {
+            s.execute("CREATE TABLE card (m macaddr PRIMARY KEY, l macaddr8, a macaddr[])");
+        }
+        try (var p = c.prepareStatement("INSERT INTO card VALUES (?, ?, ?)")) {
+            assertEquals("macaddr", p.getParameterMetaData().getParameterTypeName(1));
+            p.setObject(1, "08-00-2b-01-02-03", Types.OTHER);
+            p.setObject(2, "08:00:2b:01:02:03", Types.OTHER);
+            p.setArray(3, c.createArrayOf("macaddr", new Object[] {"8:0:2b:1:2:3", null}));
+            assertEquals(1, p.executeUpdate());
+        }
+        try (Statement s = c.createStatement(); ResultSet r = s.executeQuery("SELECT * FROM card")) {
+            assertEquals("macaddr", r.getMetaData().getColumnTypeName(1));
+            assertTrue(r.next());
+            assertEquals("08:00:2b:01:02:03", r.getObject(1));
+            assertEquals("08:00:2b:ff:fe:01:02:03", r.getString(2));
+            assertArrayEquals(new Object[] {"08:00:2b:01:02:03", null}, (Object[]) r.getArray(3).getArray());
+        }
+        assertEquals("m macaddr 1111, l macaddr8 1111, a _macaddr 2003", columns(c, "card", "m", "l", "a"));
     }
 
     /** Nazwa, typ i kod typu wybranych kolumn według {@code DatabaseMetaData}. */

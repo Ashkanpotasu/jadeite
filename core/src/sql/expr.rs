@@ -14,6 +14,7 @@ use super::ast::{Volatility, AggSpec, BinOp, Expr, Name, ObjectName, Over, Selec
 use super::catalog::{Objects, Sequence, Table, View};
 use super::collation::{self, Collation, Derivation, NamedCollation};
 use super::view::Recorder;
+use super::mac;
 use super::money;
 use super::net;
 use super::numeric::Numeric;
@@ -2009,6 +2010,7 @@ impl<'a> Binder<'a> {
                 binary(BinOp::Mod, bound.remove(0), r).map_err(|_| missing())
             }
             ("width_bucket", 2) => arrayfn::bind_call(name, decay_args(bound)), // wersja z tablicą progów
+            ("trunc", 1) if matches!(bound[0].1, Ty::Is(ty) if ty.is_mac()) => self.table_call(schema, name, decay_args(bound), pos),
             _ if func::is_function(name) => func::bind(name, decay_args(bound)).unwrap_or_else(|| Err(missing())),
             _ if sqljson::is_function(name) => self.record_call(name, bound),
             _ if jsonfn::is_function(name) => jsonfn::bind_call(name, decay_args(bound)),
@@ -2283,7 +2285,7 @@ impl<'a> Binder<'a> {
             }
             // BOOLEAN/JSON/JSONPATH/itd. nie mają min/max (jak w PostgreSQL – wymagany porządek)
             "min" | "max"
-                if !matches!(ty, DataType::Boolean | DataType::Uuid | DataType::Bytea | DataType::Json | DataType::Jsonb | DataType::Xml | DataType::Range(_) | DataType::Multirange(_))
+                if !matches!(ty, DataType::Boolean | DataType::Uuid | DataType::MacAddr | DataType::MacAddr8 | DataType::Json | DataType::Jsonb | DataType::Xml | DataType::Range(_) | DataType::Multirange(_))
                     && ty.require(true).is_ok() =>
             {
                 if ty.is_collatable() {
@@ -2393,10 +2395,12 @@ impl<'a> Binder<'a> {
     }
 
     /// Kolumna z tego zapytania (bez zewnętrznych). `level` = ile zapytań wyżej jest to zapytanie (dla [`Recorder`]).
-    fn own_column(&self, schema: Option<&Name>, table: Option<&Name>, name: &Name, level: usize) -> Result<Option<(Bound, DataType, Derivation)>> {
+    fn own_column(&self, schema: Option<&Name>, table: Option<&Name>, name: &Name, inner: &Binder, level: usize) -> Result<Option<(Bound, DataType, Derivation)>> {
         let note = |t: &ScopeTable, i: usize| {
             if let Some(r) = self.session.and_then(|s| s.recorder()) {
-                r.column(t, i, name, table, level == 0);
+                // nazwę tabeli wolno dopisać, gdy żadne zapytanie po drodze nie ma tabeli o tej samej nazwie
+                let mut below = std::iter::successors(Some(inner), |b| b.outer).take(level);
+                r.column(t, i, name, table, below.all(|b| b.qualified(None, &Name { text: t.visible.into(), pos: 0 }).is_none()));
             }
         };
         let col_deriv = |t: &ScopeTable, i: usize| t.table.columns[i].derivation();
@@ -2477,7 +2481,7 @@ impl<'a> Binder<'a> {
         let mut scope = Some(self);
         let mut level = 0;
         while let Some(b) = scope {
-            if let Some((mut e, ty, deriv)) = b.own_column(schema, table, name, level)? {
+            if let Some((mut e, ty, deriv)) = b.own_column(schema, table, name, self, level)? {
                 if level > 0 {
                     // kolumna scalona przez FULL JOIN USING i kolumna wirtualna to całe wyrażenia
                     e.map_columns(0, &mut |c| Bound::Outer(level, c));
@@ -3076,6 +3080,9 @@ pub fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     }
     if net::handles_op(op, l.1, r.1) {
         return net::bind_op(op, l, r);
+    }
+    if mac::handles_op(op, l.1, r.1) {
+        return mac::bind_op(op, l, r);
     }
     if money::handles_op(op, l.1, r.1) {
         return money::bind_op(op, l, r);

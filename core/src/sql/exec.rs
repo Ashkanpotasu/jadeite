@@ -609,6 +609,25 @@ impl Target {
         Ok(target)
     }
 
+    /// Wartość domyślna kolumny `c` tabeli: widok, przez który idzie zapis, może mieć własną.
+    fn default(&self, b: &Binder, c: usize, overriding: bool) -> Result<Bound> {
+        let Some(d) = self.view.as_ref().and_then(|v| v.defaults.iter().find(|d| d.slot == c)) else { return default_expr(b, &self.table, c) };
+        let col = &self.table.columns[c];
+        check_given(col, overriding)?;
+        let b = Binder::plain(&[], b.now, b.session);
+        let _guard = privileges::stored();
+        let _literals = zone::literals(zone::Literals::Utc);
+        in_schema(b.session, &d.schema, || b.assign(&d.expr, &d.column, col.ty))
+    }
+
+    /// Kolumny, których `INSERT` nie podał, i ich wartości domyślne.
+    fn omitted(&self, b: &Binder, given: &[usize], overriding: bool) -> Result<Vec<(usize, Bound)>> {
+        if let Some(v) = &self.view {
+            v.check_defaults()?;
+        }
+        (0..self.table.columns.len()).filter(|c| !given.contains(c)).map(|c| Ok((c, self.default(b, c, overriding)?))).collect()
+    }
+
     fn plain(table: Arc<Table>) -> Target {
         Target { table, view: None, scan: Cell::new(0), query: OnceCell::new(), access: None }
     }
@@ -1457,6 +1476,7 @@ fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<
                 Alter::ViewOptions(change) => view::alter_options(w, env, name, *if_exists, *change)?,
                 Alter::RenameTable(new) => view::alter_view(w, env, name, *if_exists, (None, new), Some(*materialized))?,
                 Alter::RenameColumn(old, new) => view::alter_view(w, env, name, *if_exists, (Some(old), new), Some(*materialized))?,
+                Alter::Default { column, default } => view::alter_default(w, env, name, *if_exists, column, default.as_ref())?,
                 _ => return Err(sql_err("0A000", "this form of ALTER VIEW is not supported yet")),
             }
         }
@@ -1477,6 +1497,7 @@ fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<
                 ddl::own_by(w, env, name, owner)?;
             }
         }
+        Statement::RenameSequence { name, if_exists, new } => ddl::rename_sequence(w, env, name, *if_exists, new)?,
         Statement::DropSequence { names, if_exists, cascade } => {
             names.iter().try_for_each(|n| ddl::drop_sequence(w, env, n, *if_exists, *cascade))?;
         }
@@ -2663,7 +2684,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
                 always(targets[i])?;
                 b.assign(e, name, ty)
             }
-            None => default_expr(&b, &t, targets[i]),
+            None => target.default(&b, targets[i], ins.overriding),
         })?);
     }
     // INSERT ... SELECT: dopasowanie kolumn zapytania do kolumn tabeli
@@ -2680,10 +2701,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         })?;
     }
     distinct(&mut targets, &ins.paths);
-    let omitted: Vec<(usize, Bound)> = (0..t.columns.len())
-        .filter(|c| !targets.contains(c))
-        .map(|c| Ok((c, default_expr(&b, &t, c)?)))
-        .collect::<Result<_>>()?;
+    let omitted = target.omitted(&b, &targets, ins.overriding)?;
     let conflict = ins
         .on_conflict
         .as_ref()
@@ -4256,7 +4274,7 @@ fn bind_assignments(
                 };
                 assign_path(&mut PathTarget { b, leaf: &mut leaf, remap, column: n }, old, ty, subs, &shape.columns[shown].name)?
             }
-            None => default_expr(plain, t, c)?,
+            None => target.default(plain, c, false)?,
         };
         set.push((c, e, !subs.is_empty()));
     }
@@ -4554,13 +4572,10 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                                 check_given(&t.columns[targets[i]], *overriding)?;
                                 src_b.assign(e, name, ty).map_err(refer_target)
                             }
-                            None => default_expr(&plain, &t, targets[i]),
+                            None => target.default(&plain, targets[i], *overriding),
                         })?;
                         distinct(&mut targets, paths);
-                        let omitted: Vec<(usize, Bound)> = (0..t.columns.len())
-                            .filter(|c| !targets.contains(c))
-                            .map(|c| Ok((c, default_expr(&plain, &t, c)?)))
-                            .collect::<Result<_>>()?;
+                        let omitted = target.omitted(&plain, &targets, *overriding)?;
                         BoundMergeAction::Insert { targets, values: bound_vals, omitted }
                     }
                     MergeAction::Delete | MergeAction::Update(_) => unreachable!(),

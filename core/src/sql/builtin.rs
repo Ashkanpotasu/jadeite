@@ -15,6 +15,7 @@ use super::expr::{Bound, Ty, Typed, coerce, output, typed};
 use super::func::{Call, Scalar, random, seed};
 use super::interval::{self, IntervalFields};
 use super::money::{self, MoneyFn};
+use super::mac::{self, MacFn};
 use super::net::{self, NetFn};
 use super::xmlfn::{self, XmlFn};
 use super::numeric::Numeric;
@@ -69,6 +70,7 @@ pub enum F {
     ColumnSize, NameWithOid,
     /// Funkcje i operatory adresów.
     Net(NetFn),
+    Mac(MacFn),
     Money(MoneyFn),
     Xml(XmlFn),
 }
@@ -154,6 +156,8 @@ const TABLE: &[Row] = &[
     ("broadcast", &[NET], NET, F::Net(NetFn::Broadcast)), ("family", &[NET], I4, F::Net(NetFn::Family)), ("host", &[NET], TXT, F::Net(NetFn::Host)),
     ("hostmask", &[NET], NET, F::Net(NetFn::HostMask)), ("netmask", &[NET], NET, F::Net(NetFn::NetMask)), ("masklen", &[NET], I4, F::Net(NetFn::MaskLen)),
     ("network", &[NET], CID, F::Net(NetFn::Network)), ("inet_merge", &[NET, NET], CID, F::Net(NetFn::Merge)),
+    ("trunc", &[DataType::MacAddr], DataType::MacAddr, F::Mac(MacFn::Trunc)), ("trunc", &[DataType::MacAddr8], DataType::MacAddr8, F::Mac(MacFn::Trunc)),
+    ("macaddr8_set7bit", &[DataType::MacAddr8], DataType::MacAddr8, F::Mac(MacFn::SetSeventhBit)),
     ("inet_same_family", &[NET, NET], BOO, F::Net(NetFn::SameFamily)),
     ("set_masklen", &[NET, I4], NET, F::Net(NetFn::SetMaskLen)), ("set_masklen", &[CID, I4], CID, F::Net(NetFn::SetMaskLen)),
     ("uuid_extract_version", &[UID], DataType::SmallInt, F::UuidVersion), ("uuid_extract_timestamp", &[UID], TZ, F::UuidTimestamp),
@@ -317,6 +321,8 @@ pub fn cast_target(name: &str) -> Option<DataType> {
         "timetz" => CLK,
         "inet" => NET,
         "cidr" => CID,
+        "macaddr" => DataType::MacAddr,
+        "macaddr8" => DataType::MacAddr8,
         "timestamptz" => TZ,
         "uuid" => UID,
         "bytea" => BYT,
@@ -366,6 +372,7 @@ pub fn eval(f: F, v: &[Value]) -> Result<Value> {
     let text = |s: String| Ok(Value::Text(s));
     match f {
         F::Net(f) => net::eval(f, v),
+        F::Mac(f) => mac::eval(f, v),
         F::Money(f) => money::eval(f, v),
         F::Xml(f) => xmlfn::eval(f, v),
         F::CurrentSetting => {
@@ -1167,6 +1174,8 @@ mod tests {
                 DataType::TimeTz(_) => vec![Value::TimeTz(datetime::TimeTz { time: DAY, offset: -64_800 }), Value::TimeTz(datetime::TimeTz { time: 0, offset: 64_800 })],
                 DataType::Inet => ["0.0.0.0/0", "255.255.255.255", "::/0", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/127"].map(|s| Value::Inet(super::net::Inet::parse(s, false).unwrap())).to_vec(),
                 DataType::Cidr => vec![Value::Inet(super::net::Inet::parse("10.1/16", true).unwrap())],
+                DataType::MacAddr => vec![Value::Mac(mac::Mac::new([0xff; 6]))],
+                DataType::MacAddr8 => vec![Value::Mac(mac::Mac::new8([0x80; 8]))],
                 DataType::Money => vec![Value::Money(money::Money(i64::MIN)), Value::Money(money::Money(i64::MAX)), Value::Money(money::Money(101))],
                 DataType::Oid => vec![Value::Oid(0), Value::Oid(u32::MAX)],
                 DataType::Uuid => vec![Value::Uuid([0xff; 16]), Value::Uuid([0x97; 16])],

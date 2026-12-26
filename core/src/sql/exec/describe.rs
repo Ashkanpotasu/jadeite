@@ -185,6 +185,8 @@ impl Open {
                     _ if type_name == "timestamptz" => DataType::Timestamptz(6),
                     _ if type_name == "inet" => DataType::Inet,
                     _ if type_name == "cidr" => DataType::Cidr,
+                    _ if type_name == "macaddr" => DataType::MacAddr,
+                    _ if type_name == "macaddr8" => DataType::MacAddr8,
                     _ if type_name == "money" => DataType::Money,
                     _ if type_name == "xml" => DataType::Xml,
                     _ if type_name == "refcursor" => DataType::RefCursor,

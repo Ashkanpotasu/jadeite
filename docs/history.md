@@ -1921,3 +1921,14 @@ Zrzut bazy Pagila wczytywał się w 25f bez dwóch instrukcji z 482. Obie dotycz
 - Bez zmiany protokołu; w pliku dwa nowe rodzaje indeksu zakresów i lista kluczy obcych z okresem (format 30, niewydany).
 - Znalezione przy okazji, do 26h: `DROP CONSTRAINT` klucza głównego nie zauważa widoku, który przez `GROUP BY` na nim polega; taki widok potem daje błąd 42803 (PostgreSQL odmawia albo usuwa widok przy `CASCADE`).
 - Testy: `tests/periods.rs` (losowe zmiany wobec modelu na zbiorach dni, `JADEITE_PERIOD_ROUNDS`/`SEED`), Java `PeriodTest`, sonda `periods.sql`, plik `format30_periods.jdt`.
+
+## 26f1: `macaddr`, braki widoków i `USING INDEX` (26 grudnia 2026)
+
+- **`macaddr` i `macaddr8`** (`sql/mac.rs`): 6 albo 8 bajtów, tekst w siedmiu zapisach jak w PostgreSQL, do Javy jako tekst. Kody 42 i 43 w katalogu, format 30 bez podbijania.
+- **Widok ma znaczyć zawsze to samo.** Dotąd zapisany tekst `a NATURAL JOIN b` albo `USING (x)` zaczynał znaczyć co innego, gdy ktoś dodał do tabeli kolumnę o pasującej nazwie: pierwszy widok po cichu dawał inne wiersze, drugi przestawał działać. PostgreSQL pamięta w widoku numery kolumn, my tekst, więc tekst musi być jednoznaczny:
+  `NATURAL` jest zapisywane jako `USING`, gołe nazwy dostają nazwę tabeli, a przed dodaniem kolumny, która by się pomyliła, tabela w widoku dostaje listę własnych nazw: `public.b AS b(x, q)`. To zwykła składnia SQL (`FROM t AS k(one, two)`), którą przy okazji trzeba było obsłużyć dla tabel. Ta sama lista pozwoliła na `RENAME COLUMN` kolumny z `USING`.
+- **Wartości domyślne kolumn widoku** leżą w opisie widoku (wersja 6). Przy zapisie przez kilka widoków wygrywa wartość z widoku najbardziej zewnętrznego, dopiero na końcu ta z tabeli.
+- **`CREATE RECURSIVE VIEW`** zamienia parser na zwykły widok z `WITH RECURSIVE`.
+- **`USING INDEX`**: dla `UNIQUE` wystarczy zmienić znacznik w opisie indeksu. Klucz główny układa u nas wiersze tabeli, więc tabela jest przepisywana, a indeks znika.
+- **`ALTER SEQUENCE ... RENAME TO`**, którego brakowało, razem z poprawianiem tekstów i kolumny SERIAL.
+- Testy: `tests/view_columns.rs`, nowa zasada w `schema_changes.rs` (dodanie kolumny, zmiana nazwy ani schematu nie zmienia kolumn ani wierszy żadnego widoku), nowe typy w `net_types.rs`, `write_paths.rs`, `differential.rs` i `corruption.rs`, Java `NetTest`, sondy `macaddr.sql` i `view_columns.sql`.

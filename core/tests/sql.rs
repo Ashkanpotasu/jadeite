@@ -816,7 +816,7 @@ fn error_codes() {
         ("SELECT CASE WHEN 1 THEN 2 END", "42804"), ("SELECT CASE WHEN true THEN 1 ELSE 'a'::text END", "42804"), ("SELECT CASE END", "42601"),
         ("SELECT (SELECT x FROM (SELECT 1 AS x) a JOIN (SELECT 2 AS y) b ON true)", "ok"),
         ("INSERT INTO t VALUES (9, 'x') ON CONFLICT (id text_pattern_ops) DO NOTHING", "0A000"), ("BEGIN", "0A000"),
-        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "ok"), ("SELECT '1'::macaddr", "0A000"), ("SELECT '<'::xml", "2200N"), ("SELECT 1 ^@ 2", "42883"),
+        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "ok"), ("SELECT '1'::macaddr", "22P02"), ("SELECT '<'::xml", "2200N"), ("SELECT 1 ^@ 2", "42883"),
         ("", "ok"), ("-- nic", "ok"), (";", "ok"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");
@@ -5942,8 +5942,9 @@ fn renaming_columns_under_views_keeps_output_names() {
     assert_eq!(definition("cte"), "WITH w AS (SELECT t.amount AS a, t.amount::text AS a FROM public.t) SELECT count(*) AS n FROM w");
     assert_eq!(show(&db, "SELECT * FROM sub"), "10");
     assert_eq!(show(&db, "SELECT * FROM cte"), "1");
-    let e = sql_error(db.execute("ALTER TABLE u RENAME COLUMN id TO uid", &[]));
-    assert_eq!((e.code, e.message.as_str()), ("0A000", "renaming column \"id\" is not supported yet: view \"joined\" uses it in JOIN ... USING"));
+    // kolumna z `USING` zachowuje w widoku starą nazwę dzięki liście nazw za aliasem
+    db.execute("ALTER TABLE u RENAME COLUMN id TO uid", &[]).unwrap();
+    assert_eq!(definition("joined"), "SELECT id, t.amount AS a, u.c FROM public.t JOIN public.u AS u(id) USING (id)");
     db.execute("ALTER TABLE u RENAME COLUMN c TO cc", &[]).unwrap();
     assert_eq!(show(&db, "SELECT * FROM joined"), "1|10|5");
 }

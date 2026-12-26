@@ -230,6 +230,16 @@ impl Rename<'_> {
                 .replacing(old);
             changed = true;
         }
+        if v.defaults.iter().any(Option::is_some) {
+            let session = Session::new(&mut *w, &env.shared.objects, true, true).with_stored_path(&old.schema);
+            let _literals = zone::literals(zone::Literals::Utc);
+            let plain = Binder::plain(&[], env.now, Some(&session));
+            for (d, c) in v.defaults.iter_mut().zip(&old.columns) {
+                if let Some((e, text)) = d {
+                    changed |= self.expr((e, text), &mut |e| plain.assign(e, &c.name, c.data_type).map(drop))?;
+                }
+            }
+        }
         if !v.triggers.is_empty() {
             let shape = trigger::view_shape(old)?;
             let session = Session::new(&mut *w, &env.shared.objects, true, true).with_stored_path(&old.schema);

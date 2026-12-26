@@ -292,6 +292,7 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
                 Ty::Is(t) if t.is_int() => Ok(call(VecFn::IntNot, vec![a.0], t)),
                 Ty::Is(t) if t.is_bits() => Ok(call(VecFn::Not, vec![a.0], t.general())),
                 Ty::Is(t) if t.is_net() => Ok(super::net::bind_not(a.0)),
+                Ty::Is(t) if t.is_mac() => Ok(super::mac::bind_not(a.0, t.storage_type())),
                 Ty::Is(t) => Err(no_match(format!("operator does not exist: ~ {}", t.base_name()))),
             }
         }

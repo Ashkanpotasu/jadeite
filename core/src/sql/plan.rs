@@ -614,11 +614,12 @@ impl<'a> Context<'a> {
         let checks = privileges::reader().is_some();
         let mut object = None;
         let mut hidden = None;
+        let names = |table| Table::with_names(table, visible, &t.columns, t.name.pos());
         let (schema, table, kind) = if let Some((table, kind)) = if t.qualified() { None } else { self.cte(&t.name.name)? } {
-            (None, table, kind)
+            (None, names(table)?, kind)
         } else if t.system() {
             let (table, rows) = self.session.system(&t.name)?;
-            (t.alias.is_none().then(|| table.schema.clone()), Arc::new(table), NodeKind::Rows(Arc::new(rows)))
+            (t.alias.is_none().then(|| table.schema.clone()), names(Arc::new(table))?, NodeKind::Rows(Arc::new(rows)))
         } else {
             let found = match self.session.table(&t.name) {
                 Ok(table) if t.only && table.is_partitioned() => Ok(Arc::new(table.alone())),
@@ -660,6 +661,7 @@ impl<'a> Context<'a> {
                 },
                 Err(e) => return Err(e),
             };
+            let table = names(table)?;
             if let Some(r) = self.session.recorder() {
                 r.relation(&rel_schema, &rel_name, &table, t.name.pos(), visible, t.alias.is_some());
             }
@@ -811,14 +813,18 @@ impl<'a> Context<'a> {
         let mut conditions = Vec::new();
         let mut merged = Vec::new();
         let (mut left_merged, mut right_merged) = (left_merged, right_merged);
-        let natural = if matches!(on, JoinOn::Natural) {
-            natural_columns(&tables[first..middle], &left_merged, &tables[middle..*next])
+        let natural = if let JoinOn::Natural { start, end } = *on {
+            let names = natural_columns(&tables[first..middle], &left_merged, &tables[middle..*next]);
+            if let Some(r) = self.session.recorder() {
+                r.natural(start, end, &names);
+            }
+            names
         } else {
             Vec::new()
         };
         let names: &[Name] = match on {
             JoinOn::Using(names) => names,
-            JoinOn::Natural => &natural,
+            JoinOn::Natural { .. } => &natural,
             _ => &[],
         };
         for n in names {

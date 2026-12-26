@@ -195,9 +195,6 @@ pub enum ChangeKind {
 
 /// Plan z podzapytaniem lub WITH przechowuje jego wynik, `now()` jest w planie stałą, a tabele systemowe
 /// są w nim gotowymi wierszami – takich planów nie wolno użyć drugi raz.
-/// Słowa przed `VIEW` w `CREATE ... VIEW`, których jeszcze nie obsługujemy.
-const VIEW_KINDS: &[&str] = &["recursive", "materialized"];
-
 const NOT_REUSABLE: &[&str] = &[
     "now", "transaction_timestamp", "statement_timestamp", "current_timestamp", "localtimestamp", "localtime", "current_time", "current_date", "nextval", "setval", "currval", "lastval", "tablesample", "pg_create_restore_point", "information_schema", "with",
 ];
@@ -1134,7 +1131,7 @@ impl<'a> Parser<'a> {
             true => Some(self.name()?.text),
             false => self.alias(&["set", "values", "overriding", "default"])?,
         };
-        Ok(TableRef { name, alias, only, sample: None })
+        Ok(TableRef { name, alias, columns: Vec::new(), only, sample: None })
     }
 
     /// Typ kolumny albo rzutowania; `typ[]`, `typ[n][]`, `typ ARRAY`, `typ ARRAY[n]` to tablica (rozmiary
@@ -1235,6 +1232,8 @@ impl<'a> Parser<'a> {
             "name" => DataType::Varchar(Some(63)),
             "inet" => DataType::Inet,
             "cidr" => DataType::Cidr,
+            "macaddr" => DataType::MacAddr,
+            "macaddr8" => DataType::MacAddr8,
             "money" => DataType::Money,
             "xml" => DataType::Xml,
             "json" => DataType::Json,
@@ -1562,7 +1561,7 @@ impl<'a> Parser<'a> {
                 if self.is_kw_at(1, "view")
                     || self.is_kw_at(1, "or")
                     || (self.temp_words(1) > 0 && ["view", "recursive"].iter().any(|w| self.is_kw_at(1 + self.temp_words(1), w)))
-                    || (VIEW_KINDS.iter().any(|w| self.is_kw_at(1, w)) && self.is_kw_at(2, "view")) =>
+                    || (self.is_kw_at(1, "recursive") && self.is_kw_at(2, "view")) =>
             {
                 self.create_view()
             }
@@ -2098,12 +2097,14 @@ impl<'a> Parser<'a> {
         if self.eat_kw("include") { self.names() } else { Ok(Vec::new()) }
     }
 
-    /// `PRIMARY KEY USING INDEX nazwa` i `UNIQUE USING INDEX nazwa`.
-    fn reject_existing_index(&self) -> Result<()> {
-        if self.is_kw("using") && self.is_kw_at(1, "index") {
-            return Err(self.unsupported("a constraint from an existing index (USING INDEX)"));
+    /// `PRIMARY KEY USING INDEX nazwa` i `UNIQUE USING INDEX nazwa`; `false` = stoi tu coś innego.
+    fn existing_index(&mut self, t: &mut CreateTable, name: &Option<Name>, primary: bool) -> Result<bool> {
+        if !self.eat_kws(&["using", "index"]) {
+            return Ok(false);
         }
-        Ok(())
+        let index = self.name()?;
+        t.from_index = Some(FromIndex { name: name.clone(), index, primary, defer: self.deferral()? });
+        Ok(true)
     }
 
     /// `WITH (...)` i `USING INDEX TABLESPACE` za kluczem głównym albo UNIQUE.
@@ -3057,7 +3058,9 @@ impl<'a> Parser<'a> {
             let pos = self.pos();
             self.advance();
             self.expect_kw("key")?;
-            self.reject_existing_index()?;
+            if self.existing_index(t, &constraint, true)? {
+                return Ok(());
+            }
             let (columns, period) = self.key_names()?;
             self.reject(&["include"])?;
             self.key_storage()?;
@@ -3065,7 +3068,9 @@ impl<'a> Parser<'a> {
             return self.set_primary_key(t, PrimaryKey { name: constraint, columns, period, defer }, pos);
         }
         if self.eat_kw("unique") {
-            self.reject_existing_index()?;
+            if self.existing_index(t, &constraint, false)? {
+                return Ok(());
+            }
             let nulls_equal = self.nulls_equal()?;
             let (columns, period) = self.key_names()?;
             let include = self.included()?;
@@ -3378,16 +3383,18 @@ impl<'a> Parser<'a> {
         }
         let temporary = self.temp_words(0) > 0;
         self.i += self.temp_words(0);
+        let recursive = self.eat_kw("recursive");
         if let Tok::Word(w) = self.peek().clone()
             && w != "view"
+            && !recursive
         {
-            let what = if VIEW_KINDS.contains(&w.as_str()) { format!("{} VIEW", w.to_uppercase()) } else { w.to_uppercase() };
             let prefix = if or_replace { "CREATE OR REPLACE" } else { "CREATE" };
-            return Err(self.unsupported(&format!("{prefix} {what}")));
+            return Err(self.unsupported(&format!("{prefix} {}", w.to_uppercase())));
         }
         self.expect_kw("view")?;
         let name = self.object_name()?;
-        let columns = if self.is_op("(") { self.names()? } else { Vec::new() };
+        // widok rekurencyjny musi podać nazwy kolumn
+        let columns = if recursive || self.is_op("(") { self.names()? } else { Vec::new() };
         let mut given = ViewChange::default();
         if self.is_kw("with") && matches!(self.peek_at(1), Tok::Op("(")) {
             self.advance();
@@ -3399,8 +3406,17 @@ impl<'a> Parser<'a> {
             return Err(self.unexpected());
         }
         let start = self.pos();
-        let query = self.select()?;
-        let text = self.sql[start..self.toks[self.i - 1].end].to_string();
+        let mut query = self.select()?;
+        let mut text = self.sql[start..self.toks[self.i - 1].end].to_string();
+        if recursive {
+            // `CREATE RECURSIVE VIEW v (a) AS q` to skrót: `CREATE VIEW v AS WITH RECURSIVE v (a) AS (q) SELECT a FROM v`
+            let list = columns.iter().map(|c| quote_ident(&c.text)).collect::<Vec<_>>().join(", ");
+            let own = quote_ident(&name.name.text);
+            text = format!("WITH RECURSIVE {own} ({list}) AS ({text}\n) SELECT {list} FROM {own}");
+            let Statement::Select(whole) = parse(&text)?.stmt else { return Err(self.unexpected()) };
+            query = *whole;
+        }
+        let check = self.pos();
         if self.eat_kw("with") {
             let option = if self.eat_kw("local") {
                 CheckOption::Local
@@ -3414,6 +3430,9 @@ impl<'a> Parser<'a> {
                 return Err(sql_err("22023", "parameter \"check_option\" specified more than once"));
             }
             options.check = Some(option);
+        }
+        if recursive && options.check.is_some() {
+            return Err(sql_err_at("0A000", "WITH CHECK OPTION not supported on recursive views", check));
         }
         self.view_query_rules()?;
         Ok(Statement::CreateView { name, or_replace, temporary, columns, query: Box::new(query), text, options })
@@ -4494,6 +4513,20 @@ impl<'a> Parser<'a> {
         Ok(out)
     }
 
+    /// `SET DEFAULT wyrażenie` albo `DROP DEFAULT` kolumny `column`; `None` = stoi tu coś innego.
+    fn column_default(&mut self, column: Name) -> Result<Option<Alter>> {
+        if self.eat_kws(&["drop", "default"]) {
+            return Ok(Some(Alter::Default { column, default: None }));
+        }
+        if !self.eat_kws(&["set", "default"]) {
+            return Ok(None);
+        }
+        let start = self.pos();
+        let e = self.without_subqueries("DEFAULT expression", Self::expr)?;
+        let text = self.sql[start..self.toks[self.i - 1].end].to_string();
+        Ok(Some(Alter::Default { column, default: Some((e, text)) }))
+    }
+
     /// `ALTER [MATERIALIZED] VIEW [IF EXISTS] nazwa RENAME [COLUMN] ...` lub `SET SCHEMA` (`MATERIALIZED` już przeczytane).
     fn alter_view(&mut self, materialized: bool) -> Result<Statement> {
         self.i += 2;
@@ -4511,6 +4544,12 @@ impl<'a> Parser<'a> {
             self.advance();
             let change = if set { self.view_options()? } else { self.reset_view_options()? };
             return Ok(Statement::AlterView { name, if_exists, action: Alter::ViewOptions(change), materialized });
+        }
+        if !materialized && self.eat_kw("alter") {
+            self.eat_kw("column");
+            let column = self.name()?;
+            let action = self.column_default(column)?.ok_or_else(|| self.unexpected())?;
+            return Ok(Statement::AlterView { name, if_exists, action, materialized });
         }
         if !self.eat_kw("rename") {
             let what = if materialized { "this form of ALTER MATERIALIZED VIEW" } else { "this form of ALTER VIEW" };
@@ -4774,13 +4813,8 @@ impl<'a> Parser<'a> {
             let collation = if self.eat_kw("collate") { Some(self.collation_name(false)?) } else { None };
             let using = if self.eat_kw("using") { Some(self.without_subqueries("transform expression", Self::expr)?) } else { None };
             Ok(Alter::Type { column, ty, collation, using })
-        } else if self.eat_kws(&["set", "default"]) {
-            let start = self.pos();
-            let e = self.without_subqueries("DEFAULT expression", Self::expr)?;
-            let text = self.sql[start..self.toks[self.i - 1].end].to_string();
-            Ok(Alter::Default { column, default: Some((e, text)) })
-        } else if self.eat_kws(&["drop", "default"]) {
-            Ok(Alter::Default { column, default: None })
+        } else if let Some(change) = self.column_default(column.clone())? {
+            Ok(change)
         } else if self.eat_kws(&["set", "not", "null"]) {
             Ok(Alter::NotNull { column, set: true })
         } else if self.eat_kws(&["drop", "not", "null"]) {
@@ -4861,6 +4895,9 @@ impl<'a> Parser<'a> {
         }
         if let Some(to) = self.owner_to()? {
             return Ok(Statement::Owner { on: CommentOn::Sequence(name), if_exists, to });
+        }
+        if self.eat_kws(&["rename", "to"]) {
+            return Ok(Statement::RenameSequence { name, if_exists, new: self.name()? });
         }
         if self.eat_kws(&["set", "logged"]) || self.eat_kws(&["set", "unlogged"]) {
             return Ok(Statement::NoEffect { on: Some(CommentOn::Sequence(name)), if_exists });
@@ -5218,7 +5255,7 @@ impl<'a> Parser<'a> {
             true => Some(self.name()?.text),
             false => self.alias(&["using"])?,
         };
-        let table = TableRef { name, alias, only, sample: None };
+        let table = TableRef { name, alias, columns: Vec::new(), only, sample: None };
         self.expect_kw("using")?;
         let (source, _) = self.table_item()?;
         self.expect_kw("on")?;
@@ -5507,7 +5544,7 @@ impl<'a> Parser<'a> {
         let pos = self.pos();
         self.advance();
         let (name, only) = self.only_table()?;
-        let table = TableRef { name, alias: None, only, sample: None };
+        let table = TableRef { name, alias: None, columns: Vec::new(), only, sample: None };
         if !table.system() {
             self.tables.push(table.name.name.text.clone());
         }
@@ -5717,6 +5754,7 @@ impl<'a> Parser<'a> {
         self.check_height(self.depth)?;
         let (mut left, mut height) = self.table_item()?;
         loop {
+            let start = self.pos();
             let natural = self.eat_kw("natural");
             let cross = self.eat_kw("cross");
             if natural && cross {
@@ -5748,7 +5786,7 @@ impl<'a> Parser<'a> {
                 if self.is_kw("on") || self.is_kw("using") {
                     return Err(sql_err_at("42601", "NATURAL JOIN may not specify ON or USING", self.pos()));
                 }
-                JoinOn::Natural
+                JoinOn::Natural { start, end: self.toks[self.i - 1].end }
             } else if self.eat_kw("using") {
                 JoinOn::Using(self.names()?)
             } else {
@@ -5806,7 +5844,7 @@ impl<'a> Parser<'a> {
             return self.function_item(Some(table.name));
         }
         if self.is_op("(") {
-            return Err(self.unsupported("column aliases for a table"));
+            table.columns = self.names()?;
         }
         if !table.system() {
             self.tables.push(table.name.name.text.clone());

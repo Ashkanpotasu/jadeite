@@ -26,6 +26,13 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **`UPDATE` and `DELETE ... WHERE CURRENT OF cursor`** change the row on which the cursor stands, in SQL and in PL/pgSQL.
 - **`refcursor`** for variables, arguments and results of functions, so a function can open a cursor and return it. In JDBC `getObject` on such a column or `OUT` parameter returns a `ResultSet` with the rows, and `registerOutParameter(1, Types.REF_CURSOR)` works. As with the PostgreSQL driver, turn autocommit off first.
 - **Keys with a period of validity**: `PRIMARY KEY (item, valid WITHOUT OVERLAPS)`, also `UNIQUE`, allows many rows for one `item` as long as their ranges do not overlap (`23P01`). `FOREIGN KEY (item, PERIOD during) REFERENCES price (item, PERIOD valid)` requires that the referenced rows together cover the whole period.
+- **`macaddr` and `macaddr8`**, addresses of network cards: `'08:00:2b:01:02:03'::macaddr`, also written with `-`, `.` or without separators, with `trunc`, `&`, `|`, `~` and `macaddr8_set7bit`. In JDBC they are text, as with the PostgreSQL driver.
+- **Defaults of view columns**: `ALTER VIEW v ALTER COLUMN status SET DEFAULT 'new'` is used by `INSERT` through the view, before the default of the table.
+- **`CREATE RECURSIVE VIEW nums (n) AS ...`**, a short form of a view with `WITH RECURSIVE`.
+- **`ALTER TABLE ... ADD [CONSTRAINT name] PRIMARY KEY | UNIQUE USING INDEX an_index`** turns an existing unique index into a constraint, also `DEFERRABLE`.
+- `ALTER SEQUENCE ... RENAME TO`. Defaults and views that use the sequence follow the new name.
+- Column aliases for tables, views and `WITH` queries: `SELECT k.one FROM t AS k(one, two)`.
+- A column that a view uses in `JOIN ... USING` can be renamed.
 - `extract(week FROM interval)`.
 - jOOQ's own code generator for PostgreSQL (`org.jooq.meta.postgres.PostgresDatabase`) now works. Jadeite's `JadeiteDatabase` is still there.
 
@@ -40,6 +47,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Fixed
 
+- Adding a column to a table could change or break existing views. A view with `NATURAL JOIN` returned other rows when both tables got a column with the same name, and a view with `USING`, or with column names written without a table, could fail with `42702`. Views now keep the columns they were created with, as in PostgreSQL, also views created with an older version.
 - `MOVE FORWARD 0` in PL/pgSQL set `FOUND` to false and `ROW_COUNT` to 0 when the cursor stood on a row; now true and 1, as in PostgreSQL.
 - `date_part('hour', a_date)` returned an error; it is now 0, as in PostgreSQL.
 - The detail of the error about a foreign key with incompatible column types has the wording of PostgreSQL 19.

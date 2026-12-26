@@ -656,6 +656,7 @@ pub fn implicit(from: DataType, to: DataType) -> bool {
         || (from.is_string() && to.is_string())
         || (from.is_bits() && to.is_bits())
         || matches!((from, to), (DataType::Time(_), DataType::Interval(..) | DataType::TimeTz(_)) | (DataType::Cidr, DataType::Inet) | (DataType::Record, DataType::Composite(_)))
+        || (from.is_mac() && to.is_mac())
         || matches!((from.element(), to.element()), (Some(a), Some(b)) if implicit(a, b))
 }
 
@@ -2187,6 +2188,7 @@ pub(super) enum Dependent {
     Index { schema: String, table: String, name: String },
     Trigger { schema: String, table: String, name: String },
     ViewTrigger { schema: String, view: String, name: String },
+    ViewDefault { schema: String, view: String, column: String },
     /// Domena, której wartość domyślna tego używa; jak w PostgreSQL znika cała, razem z kolumnami tego typu.
     Domain { schema: String, domain: String },
     DomainCheck { schema: String, domain: String, name: String },
@@ -2209,6 +2211,7 @@ impl std::fmt::Display for Dependent {
             Dependent::Function { shown, .. } => write!(f, "function {shown}"),
             Dependent::Index { name, .. } => write!(f, "index {name}"),
             Dependent::Trigger { schema, table, name } => write!(f, "trigger {name} on table {}", catalog::display_object(schema, table)),
+            Dependent::ViewDefault { schema, view, column } => write!(f, "default value for column {column} of view {}", catalog::display_object(schema, view)),
             Dependent::ViewTrigger { schema, view, name } => write!(f, "trigger {name} on view {}", catalog::display_object(schema, view)),
         }
     }
@@ -2220,6 +2223,7 @@ impl Dependent {
             Dependent::Table { .. }
             | Dependent::View { .. }
             | Dependent::ViewTrigger { .. }
+            | Dependent::ViewDefault { .. }
             | Dependent::Domain { .. }
             | Dependent::DomainCheck { .. }
             | Dependent::Function { .. } => None,
@@ -2252,11 +2256,19 @@ pub(super) fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Ve
             out.push(Dependent::View { schema: v.schema, name: v.name, materialized: v.materialized });
             continue; // wyzwalacze znikną razem z widokiem
         }
-        if v.triggers.is_empty() {
+        if v.triggers.is_empty() && v.defaults.iter().all(Option::is_none) {
             continue;
         }
         let shape = super::trigger::view_shape(&v)?;
         let session = Session::new(&mut *w, &env.shared.objects, true, true).with_stored_path(&v.schema);
+        for (c, d) in v.columns.iter().zip(&v.defaults) {
+            let _literals = super::zone::literals(super::zone::Literals::Utc);
+            if let Some((e, _)) = d
+                && calls_function(&Binder::plain(&[], env.now, Some(&session)).assign(e, &c.name, c.data_type)?, &signature)
+            {
+                out.push(Dependent::ViewDefault { schema: v.schema.clone(), view: v.name.clone(), column: c.name.clone() });
+            }
+        }
         for tr in &v.triggers {
             let in_when = match &tr.when {
                 Some((e, _)) => calls_function(&super::trigger::bind_when(&shape, tr.level, tr.events, e, env.now, &session)?, &signature),
@@ -2401,6 +2413,13 @@ pub(super) fn drop_list(w: &mut WriteView, env: Env, list: &[Dependent]) -> Resu
             v.triggers.retain(|tr| tr.name != *name);
             catalog::save_view(w, &v)?;
         }
+        if let Dependent::ViewDefault { schema, view, column } = d
+            && let Some(mut v) = catalog::load_view(&mut *w, schema, view)?
+        {
+            env.check_unused(w, schema, view, "ALTER VIEW")?;
+            v.defaults.iter_mut().zip(&v.columns).filter(|(_, c)| c.name == *column).for_each(|(d, _)| *d = None);
+            catalog::save_view(w, &v)?;
+        }
         if let Dependent::Domain { schema, domain: dname } = d
             && let Some(dom) = catalog::load_type(&mut *w, schema, dname)?
         {
@@ -2443,6 +2462,7 @@ pub(super) fn drop_list(w: &mut WriteView, env: Env, list: &[Dependent]) -> Resu
                 Dependent::Table { .. }
                 | Dependent::View { .. }
                 | Dependent::ViewTrigger { .. }
+                | Dependent::ViewDefault { .. }
                 | Dependent::Domain { .. }
                 | Dependent::DomainCheck { .. }
                 | Dependent::Function { .. } => {}

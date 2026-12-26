@@ -238,6 +238,13 @@ pub(super) fn dependents(w: &mut WriteView, kind: Kind, schema: &str, name: &str
         }
     }
     for v in catalog::load_all_views(&mut *w)? {
+        for (c, d) in v.columns.iter().zip(&v.defaults) {
+            if let Some((_, text)) = d
+                && wanted.is_in(w, &v.schema, text)?
+            {
+                out.push(Dependent::ViewDefault { schema: v.schema.clone(), view: v.name.clone(), column: c.name.clone() });
+            }
+        }
         for tr in &v.triggers {
             if let Some((_, text)) = &tr.when
                 && wanted.is_in(w, &v.schema, text)?
@@ -425,10 +432,12 @@ pub fn moved(w: &mut WriteView, moves: &Moves) -> Result<()> {
             catalog::save_table(w, &t)?;
         }
     }
-    for mut v in catalog::load_all_views(&mut *w)?.into_iter().filter(|v| !v.triggers.is_empty()) {
+    let has_texts = |v: &catalog::View| !v.triggers.is_empty() || v.defaults.iter().any(Option::is_some);
+    for mut v in catalog::load_all_views(&mut *w)?.into_iter().filter(has_texts) {
         let new_home = moves.target(Kind::Relation, &v.schema, &v.name)[0].clone();
         let mut changed = false;
-        for (e, text) in v.triggers.iter_mut().filter_map(|tr| tr.when.as_mut()) {
+        let defaults = v.defaults.iter_mut().filter_map(Option::as_mut);
+        for (e, text) in v.triggers.iter_mut().filter_map(|tr| tr.when.as_mut()).chain(defaults) {
             if let Some(new) = moves.text(w, &v.schema, &new_home, text)? {
                 (*e, *text) = (parse_expr(&new)?, new);
                 changed = true;

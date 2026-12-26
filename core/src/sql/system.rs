@@ -378,7 +378,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
             }
             for (n, v) in views.iter().enumerate() {
                 for (i, c) in v.columns.iter().enumerate() {
-                    let c = Column::plain(c.name.clone(), c.data_type);
+                    let c = Column { default: v.defaults[i].clone(), ..Column::plain(c.name.clone(), c.data_type) };
                     rows.push(column_row(&v.schema, &v.name, i, &c, None, columns_of(n).is_some_and(|u| u[i]), &types));
                 }
             }

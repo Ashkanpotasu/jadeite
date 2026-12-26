@@ -63,6 +63,7 @@ fn view_as_table(w: &mut WriteView, env: Env, like: &Like) -> Result<Option<Tabl
     for (c, comment) in t.columns.iter_mut().zip(&v.column_comments) {
         c.comment = comment.clone();
     }
+    t.columns.iter_mut().zip(&v.defaults).for_each(|(c, d)| c.default = d.clone());
     Ok(Some(t))
 }
 

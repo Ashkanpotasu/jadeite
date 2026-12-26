@@ -289,3 +289,44 @@ fn time_zone_literals_like_postgres() {
         assert_eq!(db.query(sql, &[]).err().map(|e| e.sqlstate()), Some(code), "{sql}");
     }
 }
+
+/// Adresy kart sieciowych `macaddr` i `macaddr8` (0.14.0, 26f).
+#[test]
+fn hardware_addresses() {
+    let db = db(&[
+        "CREATE TABLE d (m macaddr PRIMARY KEY, l macaddr8 UNIQUE, a macaddr[], v macaddr GENERATED ALWAYS AS (trunc(m)) STORED, EXCLUDE USING gist (m WITH =))",
+        "INSERT INTO d VALUES ('08:00:2b:01:02:03', '08:00:2b:01:02:03', '{08:00:2b:01:02:03,NULL}'), ('07-00-2b-01-02-03', '08:00:2b:01:02:03:04:05', NULL)",
+        "CREATE INDEX g ON d USING gin (l, a)",
+        "CREATE INDEX b ON d (v DESC, l)",
+    ]);
+    assert_eq!(
+        rows(&db, "SELECT * FROM d"),
+        ["07:00:2b:01:02:03|08:00:2b:01:02:03:04:05|NULL|07:00:2b:00:00:00", "08:00:2b:01:02:03|08:00:2b:ff:fe:01:02:03|{08:00:2b:01:02:03,NULL}|08:00:2b:00:00:00"]
+    );
+    for text in ["08-00-2B-1-2-3", "08002b:010203", "08002b-010203", "0800.2b01.0203", "0800-2b01-0203", " 08002b010203 "] {
+        assert_eq!(rows(&db, &format!("SELECT '{text}'::macaddr")), ["08:00:2b:01:02:03"]);
+    }
+    for text in ["08002b:0102030405", "0800.2b01.0203.0405", "08-00-2b-01-02-03-04-05"] {
+        assert_eq!(rows(&db, &format!("SELECT '{text}'::macaddr8")), ["08:00:2b:01:02:03:04:05"]);
+    }
+    assert_eq!(rows(&db, "SELECT m FROM d WHERE m > '08:00:2b:01:02:02'"), ["08:00:2b:01:02:03"]);
+    assert_eq!(rows(&db, "SELECT m FROM d WHERE l = '08:00:2b:01:02:03'"), ["08:00:2b:01:02:03"]);
+    assert_eq!(rows(&db, "SELECT m FROM d WHERE a @> '{08:00:2b:01:02:03}'"), ["08:00:2b:01:02:03"]);
+    assert_eq!(
+        rows(&db, "SELECT m & 'ff:ff:ff:00:00:00', m | '00:00:00:00:00:ff', ~m, m::text, to_json(m), m = ANY (a), m::macaddr8, l::macaddr, pg_typeof(l) FROM d WHERE a IS NOT NULL"),
+        ["08:00:2b:00:00:00|08:00:2b:01:02:ff|f7:ff:d4:fe:fd:fc|08:00:2b:01:02:03|\"08:00:2b:01:02:03\"|true|08:00:2b:ff:fe:01:02:03|08:00:2b:01:02:03|macaddr8"]
+    );
+    assert_eq!(rows(&db, "SELECT macaddr8_set7bit('00:34:56:ab:cd:ef'), trunc(macaddr8 '08:00:2b:01:02:03:04:05')"), ["02:34:56:ff:fe:ab:cd:ef|08:00:2b:00:00:00:00:00"]);
+    // `macaddr` wchodzi do kolumny `macaddr8` i odwrotnie
+    run(&db, &["UPDATE d SET (m, l) = (l, m) WHERE a IS NOT NULL"]);
+    for (sql, wanted) in [
+        ("SELECT '08:00:2b:01:02'::macaddr", "22P02 invalid input syntax for type macaddr: \"08:00:2b:01:02\""),
+        ("SELECT '08:00:2b:01:02:103'::macaddr", "22003 invalid octet value in \"macaddr\" value: \"08:00:2b:01:02:103\""),
+        ("SELECT '08-00:2b:01:02:03'::macaddr8", "22P02 invalid input syntax for type macaddr8: \"08-00:2b:01:02:03\""),
+        ("INSERT INTO d (m) VALUES ('08:00:2b:01:02:03')", "23505 duplicate key value violates unique constraint \"d_pkey\" / Key (m)=(08:00:2b:01:02:03) already exists."),
+    ] {
+        assert_eq!(error(&db, sql), wanted, "{sql}");
+    }
+    assert!(error(&db, "SELECT l::macaddr FROM d WHERE a IS NULL").starts_with("22003 "));
+    db.check_integrity().unwrap();
+}
