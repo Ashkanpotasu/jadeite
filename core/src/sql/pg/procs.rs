@@ -144,6 +144,7 @@ pub const PROCS: &str = "\
 887 cash_out cstring money fstf
 2492 cash_recv money internal fitf
 2493 cash_send bytea money fitf
+935 cash_words text money fitf
 1345 cbrt float8 float8 fitf
 1711 ceil numeric numeric fitf
 2308 ceil float8 float8 fitf
@@ -1269,8 +1270,19 @@ pub const PROCS: &str = "\
 2441 xidsend bytea xid fitf
 2896 xml xml text fstf
 2893 xml_in xml cstring fstf
+3051 xml_is_well_formed bool text fstf
+3053 xml_is_well_formed_content bool text fitf
+3052 xml_is_well_formed_document bool text fitf
 2894 xml_out cstring xml fitf
 2898 xml_recv xml internal fstf
 2899 xml_send bytea xml fstf
+2901 xmlagg xml xml aiff
+2895 xmlcomment xml text fitf
 2614 xmlexists bool text,xml fitf
+3813 xmltext xml text fitf
+2897 xmlvalidate bool xml,text fitf
+2931 xpath _xml text,xml,_text fitf
+2932 xpath _xml text,xml fitf
+3049 xpath_exists bool text,xml,_text fitf
+3050 xpath_exists bool text,xml fitf
 ";

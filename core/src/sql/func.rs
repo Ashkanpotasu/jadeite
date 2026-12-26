@@ -941,7 +941,7 @@ pub fn is_volatile(c: &Call) -> bool {
 
 /// Typ, którego tekst w wyniku różni się od rzutowania na `text`, więc `concat` i `format` dostają samą wartość.
 fn is_own_piece(t: DataType) -> bool {
-    t.is_string() || t == DataType::Boolean || t.is_net()
+    t.is_string() || t == DataType::Boolean || t.is_net() || t == DataType::Xml
 }
 
 /// Kawałek wyniku `concat`: tekst albo boolean (`t`/`f`); NULL jest pomijany. `char(n)` ze spacjami
@@ -950,7 +950,7 @@ fn piece(v: &Value) -> Option<Cow<'_, str>> {
     match v {
         Value::Boolean(b) => Some(if *b { "t" } else { "f" }.into()),
         Value::Char(s) => Some(s.into()),
-        Value::Inet(a) => Some(a.to_string().into()),
+        Value::Inet(_) | Value::Xml(_) => Some(v.to_string().into()),
         v => v.as_str().map(Cow::Borrowed),
     }
 }

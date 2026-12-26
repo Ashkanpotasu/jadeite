@@ -35,6 +35,8 @@ const VALUES: &[&str] = &[
     "timetz '24:00-15:59'", "timetz '00:00+15:59'", "inet '255.255.255.255'", "inet '0.0.0.0/0'", "inet '::/0'", "inet 'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'", "cidr '10/8'",
     "99999999999999999999999999999999999999.99", "0::oid", "4294967295::oid", "'pg_class'::regclass", "'pg_class'::regclass::oid", "'t'::regclass", "'t'::regclass::oid",
     "'int4[]'::regtype", "1043::oid", "'pg_catalog'::regnamespace", "'lower(text)'::regprocedure", "'{1,4294967295}'::oid[]", "(SELECT oid FROM pg_constraint LIMIT 1)",
+    "'92233720368547758.07'::money", "'-92233720368547758.08'::money", "'0.01'::money", "'{$1,-2}'::money[]", "'<a xmlns:p=\"u\"><b c=\"1\">x</b><p:b/>&amp;</a>'::xml", "'text'::xml",
+    "'<?xml version=\"1.0\" standalone=\"yes\"?><a/>'::xml", "''::xml", "'//b[@c > 0]/text()'", "'count(//*) div 0'", "'//p:b'", "'{{p,u}}'::text[]",
     "(SELECT max(oid) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid)", "'t'",
 ];
 
@@ -48,7 +50,7 @@ const TYPES: &[&str] = &[
     "timestamp(0)", "timestamptz(1)", "interval", "interval(0)", "interval year", "int[]", "text[]", "json", "jsonb", "jsonpath", "bit(3)", "varbit(70)",
     "bit(64)", "vector(3)", "halfvec", "sparsevec", "tsvector", "tsquery",
     "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange", "int4multirange", "datemultirange", "int4range[]", "timetz(0)", "inet", "cidr", "cidr[]", "oid", "oid[]",
-    "regclass", "regtype", "regproc", "regprocedure", "regnamespace", "regrole", "regcollation", "name", "\"char\"",
+    "regclass", "regtype", "regproc", "regprocedure", "regnamespace", "regrole", "regcollation", "name", "\"char\"", "money", "money[]", "xml", "xml[]",
 ];
 
 struct Rng(u64);

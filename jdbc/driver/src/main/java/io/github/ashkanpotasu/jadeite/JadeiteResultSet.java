@@ -449,6 +449,12 @@ final class JadeiteResultSet implements ResultSet {
         return new SQLDataException("Bad value for type " + type + " : " + Wire.text(v), "22003");
     }
 
+    /** Tekst liczby; z kwoty {@code money} ({@code -$1,234.50}) znika znak dolara i przecinki. */
+    private static String plain(String s) {
+        String t = s.strip();
+        return t.startsWith("$") || t.startsWith("-$") ? t.replace("$", "").replace(",", "") : t;
+    }
+
     // ---- odczyt ----
 
     @Override
@@ -500,7 +506,7 @@ final class JadeiteResultSet implements ResultSet {
             d = new BigDecimal(Floats.text(n));
         } else if (v instanceof String s) {
             try {
-                d = new BigDecimal(s.strip());
+                d = new BigDecimal(plain(s));
             } catch (NumberFormatException e) {
                 throw bad(type, v);
             }
@@ -555,7 +561,7 @@ final class JadeiteResultSet implements ResultSet {
         }
         if (v instanceof String s) {
             try {
-                return Double.parseDouble(s.strip());
+                return Double.parseDouble(plain(s));
             } catch (NumberFormatException e) {
                 throw bad("double", v);
             }
@@ -597,7 +603,7 @@ final class JadeiteResultSet implements ResultSet {
         }
         if (v instanceof String s) {
             try {
-                return new BigDecimal(s.strip());
+                return new BigDecimal(plain(s));
             } catch (NumberFormatException e) {
                 throw bad("BigDecimal", v);
             }
@@ -740,7 +746,16 @@ final class JadeiteResultSet implements ResultSet {
 
     @Override
     public Object getObject(int i) throws SQLException {
-        return jdbcObject(value(i));
+        Object v = value(i);
+        if (v instanceof String s && columns[i - 1].kind() == Wire.ENUM) {
+            if (Wire.isText(columns[i - 1], "money")) {
+                return getDouble(i);
+            }
+            if (Wire.isText(columns[i - 1], "xml")) {
+                return new JadeiteSQLXML(s);
+            }
+        }
+        return jdbcObject(v);
     }
 
     /** Wartość z biblioteki natywnej jako obiekt, który daje {@code getObject} (tak samo atrybut {@code Struct}). */
@@ -828,6 +843,8 @@ final class JadeiteResultSet implements ResultSet {
             out = getBlob(i);
         } else if (type == Clob.class || type == NClob.class) {
             out = getNClob(i);
+        } else if (type == SQLXML.class) {
+            out = getSQLXML(i);
         } else if (type == UUID.class) {
             if (v instanceof UUID u) {
                 out = u;
@@ -1035,7 +1052,8 @@ final class JadeiteResultSet implements ResultSet {
 
     @Override
     public SQLXML getSQLXML(int i) throws SQLException {
-        throw JadeiteConnection.unsupported("SQLXML");
+        Object v = value(i);
+        return v == null ? null : new JadeiteSQLXML(Wire.text(v));
     }
 
     // ---- właściwości wyniku ----

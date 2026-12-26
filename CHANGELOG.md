@@ -55,6 +55,10 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - It applies to READ COMMITTED. SERIALIZABLE, schema changes, `TRUNCATE`, `VACUUM` and changes of vector indexes still have the database to themselves.
   - It costs something, so measure first: updates of many rows are 30 to 40% slower, and with `sync=full` many threads that change one row are three times slower.
   - In Rust: `Options::concurrent_writes` and `Session::begin_concurrent()`. The file format does not change.
+- **`xml`**, with the functions of PostgreSQL: `XMLELEMENT`, `XMLATTRIBUTES`, `XMLFOREST`, `XMLCONCAT`, `XMLAGG`, `XMLPI`, `XMLROOT`, `XMLPARSE`, `XMLSERIALIZE` (also `INDENT`), `IS DOCUMENT`, `xmlcomment` and `xmltext` build and print documents.
+  - `xpath`, `xpath_exists`, `XMLEXISTS` and `XMLTABLE` read them with XPath 1.0: `SELECT t.* FROM doc, XMLTABLE('//item' PASSING body COLUMNS id int PATH '@id', name text PATH 'name') t`.
+  - In JDBC the column is a `java.sql.SQLXML`, with DOM, SAX, StAX and stream sources and results. External entities are never loaded.
+- **`money`**, exact to the cent, printed as `$1,234.56`. It works in keys, indexes, arrays, `sum`, `min` and `max`. In JDBC use `getBigDecimal` and `setBigDecimal`; `getObject` returns a `Double`, like pgjdbc.
 - `UNIQUE (email) INCLUDE (name)`: extra columns in the index of a unique constraint, for queries that need nothing else from the table.
 - `ALTER FUNCTION | PROCEDURE | ROUTINE` changes `IMMUTABLE | STABLE | VOLATILE`, `STRICT` and `SECURITY` without repeating the body. Indexes that use the function are rebuilt when its results may change.
 - `ALTER VIEW ... SET (...)` and `RESET (...)` for `check_option` and `security_invoker`.

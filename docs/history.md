@@ -1827,3 +1827,12 @@ Pierwszy z pięciu kroków uprawnień. Decyzje właściciela: role leżą w plik
 - **Budowa**: `core/src/draft.rs` (lista zmian drzew), `WriteView::{park, resume, settle_draft}` w `pager.rs`, blokady kluczy i wartości oraz „bramka” dla tych, którzy potrzebują bazy dla siebie, w `rowlock.rs`.
 - Znalezione testami: blokady oddawane przed fsync gubiły zmiany (następna transakcja czytała stan sprzed commitu); nieudany `INSERT` istniejącego klucza zostawiał blokadę na cudzym wierszu; zmiana schematu czekała na transakcję, która miała tylko `FOR UPDATE`, co zatrzymywało migrację czekającą sama na siebie (wzór z Keycloaka).
 - Testy: `tests/concurrent_writes.rs` (przeplatane transakcje wobec modelu, przelewy z wielu wątków), testy deterministyczne w `sched_tests.rs` (60 tys. rund z awariami), jednorazowo cały zestaw testów z opcją włączoną na stałe, Java `ConcurrentWritesTest` (także po TCP), Spring `ConcurrentWritesAppTest`.
+
+## 25e: `money` i `xml` (26 grudnia 2026)
+
+- **`money`**: liczba groszy w `i64`, więc dodawanie i sumy są dokładne. Tekst, zaokrąglenia i kody błędów jak w PostgreSQL z ustawieniem `en_US`. Działa w kluczach, indeksach (też GIN i `gist`), partycjach i tablicach.
+- **`xml`**: typ jak `json` (sprawdzony tekst, bez równości i kolejności). Własny parser buduje drzewo dopiero, gdy ktoś o nie pyta, a własny XPath 1.0 ma wszystkie osie i funkcje standardu. Bez nowej zależności (decyzja właściciela).
+- **Składnia**: `XMLELEMENT`, `XMLATTRIBUTES`, `XMLFOREST`, `XMLCONCAT`, `XMLAGG`, `XMLPI`, `XMLROOT`, `XMLPARSE`, `XMLSERIALIZE`, `IS DOCUMENT`, `XMLEXISTS`, `XMLTABLE`; funkcje `xpath`, `xpath_exists`, `xml_is_well_formed*`, `xmlcomment`, `xmltext`.
+- **Java**: `java.sql.SQLXML` w obie strony, z DOM, SAX, StAX i strumieniami; dokument z bazy nie może wczytać pliku ani adresu przez zewnętrzną encję.
+- Znalezione testami losowymi: brak klasy `money_ops` w `pg_opclass`. Przy okazji z wyników PostgreSQL dla 25c: typ kolumny w indeksie GIN na tablicy i `relpages` w `pg_class`.
+- Testy: `tests/money_xml.rs` (model kwot, losowe drzewa XML, psucie dokumentów i ścieżek), nowe typy w testach skrajnych argumentów, psucia stron, `differential.rs`, `write_paths.rs`, `schema_changes.rs` i małego stosu, plik `format29_money_xml.jdt`, Java `MoneyXmlTest`, sondy `money.sql` i `xml.sql`.

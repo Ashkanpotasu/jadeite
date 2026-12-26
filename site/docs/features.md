@@ -183,7 +183,7 @@ the same name and disappear when the connection closes. `ON COMMIT PRESERVE ROWS
 `smallint`, `integer`, `bigint`, `numeric(p,s)`, `real`, `double precision`, `boolean`, `text`, `varchar(n)`,
 `char(n)`, `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, `interval` (with fields and precision, e.g.
 `interval day to second(3)`), `json`, `jsonb`, `jsonpath`, `tsvector`, `tsquery`, `vector(n)`, `halfvec(n)`, `sparsevec(n)`,
-`bit(n)`, `bit varying(n)`, user-defined `ENUM` types and `DOMAIN`s (0.10.0), composite types `CREATE TYPE ... AS (...)` (0.12.0), range and multirange types such as `daterange` and `int4multirange` (0.12.0), network addresses `inet` and `cidr` (0.12.0), `time with time zone` (0.12.0), and arrays of any of them (0.3.0).
+`bit(n)`, `bit varying(n)`, user-defined `ENUM` types and `DOMAIN`s (0.10.0), composite types `CREATE TYPE ... AS (...)` (0.12.0), range and multirange types such as `daterange` and `int4multirange` (0.12.0), network addresses `inet` and `cidr` (0.12.0), `time with time zone` (0.12.0), `money` and `xml` (0.13.0), and arrays of any of them (0.3.0).
 
 Bit strings support `B'1010'` and `X'A5'` literals, `&`, `|`, `#`, `~`, `<<`, `>>`, `||`, `length`, `bit_count`, `get_bit`, `set_bit` and casts
 to and from integers.
@@ -302,6 +302,23 @@ CREATE INDEX ON doc USING gin (body);
 CREATE INDEX doc_email ON doc ((body->>'email'));
 SELECT body->>'name' FROM doc WHERE body @> '{"tags": ["a"]}';
 ```
+
+## XML <small>0.13.0</small>
+
+The type `xml` keeps a checked document or fragment. Build it with `XMLELEMENT`, `XMLFOREST`, `XMLCONCAT` and `XMLAGG`, and read it with XPath 1.0:
+
+```sql
+SELECT xmlelement(name person, xmlattributes(id), xmlforest(name, email)) FROM person;
+
+SELECT xpath('//item[@price > 10]/name/text()', body) FROM doc;
+
+SELECT t.*
+FROM doc, XMLTABLE('/order/item' PASSING body
+                   COLUMNS line FOR ORDINALITY, sku text PATH '@sku', amount int PATH 'amount' DEFAULT 1) t;
+```
+
+`XMLPARSE`, `XMLSERIALIZE(... INDENT)`, `XMLROOT`, `XMLPI`, `IS DOCUMENT`, `XMLEXISTS`, `xpath_exists`, `xml_is_well_formed`, `xmlcomment` and `xmltext` work as in PostgreSQL.
+In JDBC the column is a `java.sql.SQLXML` (`getSQLXML`, `setSQLXML`, `createSQLXML`), and `getString` gives the text.
 
 ## Full-text search
 

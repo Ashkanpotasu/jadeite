@@ -1399,6 +1399,32 @@ pub enum JsonSyntax {
     Serialize,
     /// `JSON_ARRAYAGG` i `JSON_OBJECTAGG`; argumentem jest zwykły agregat, a tu zostaje nazwa.
     Aggregate(&'static str),
+    /// Składnia SQL/XML (0.13.0, 25e). Nazwy elementów i atrybutów są w [`JsonExpr::names`].
+    Xml(XmlSyntax),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum XmlSyntax {
+    Parse { document: bool },
+    Serialize { document: bool, indent: bool },
+    /// Pierwsze argumenty to wartości atrybutów, reszta to zawartość; pierwsza nazwa to nazwa elementu.
+    Element { attributes: usize },
+    Forest,
+    Concat,
+    Pi,
+    Root(Standalone),
+    IsDocument,
+    /// Kolumna `XMLTABLE`; w argumentach ścieżka i wartość domyślna, o ile są.
+    Column { path: bool, default: bool, not_null: bool },
+}
+
+/// `STANDALONE` w `XMLROOT`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Standalone {
+    Kept,
+    Yes,
+    No,
+    None,
 }
 
 impl JsonSyntax {
@@ -1415,6 +1441,16 @@ impl JsonSyntax {
             JsonSyntax::Scalar => "json_scalar",
             JsonSyntax::Serialize => "json_serialize",
             JsonSyntax::Aggregate(name) => name,
+            JsonSyntax::Xml(x) => match x {
+                XmlSyntax::Parse { .. } => "xmlparse",
+                XmlSyntax::Serialize { .. } => "xmlserialize",
+                XmlSyntax::Element { .. } => "xmlelement",
+                XmlSyntax::Forest => "xmlforest",
+                XmlSyntax::Concat => "xmlconcat",
+                XmlSyntax::Pi => "xmlpi",
+                XmlSyntax::Root(_) => "xmlroot",
+                XmlSyntax::IsDocument | XmlSyntax::Column { .. } => "?column?",
+            },
         }
     }
 }
@@ -1463,6 +1499,8 @@ impl OnJson {
 /// `JSON_TABLE(...)`; dokument i wartości `PASSING` są w [`FuncRef::args`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct JsonTable {
+    /// `XMLTABLE`: nazwy to przedrostki przestrzeni nazw, a wszystkie kolumny są w `root`.
+    pub xml: bool,
     pub names: Vec<Name>,
     pub root: JsonLevel,
     pub on_error: Option<OnJson>,

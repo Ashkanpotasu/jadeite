@@ -49,6 +49,11 @@ final class Wire {
             CHAR = 17, INTERVAL = 18, TSVECTOR = 19, TSQUERY = 20, VECTOR = 21, HALFVEC = 22, SPARSEVEC = 23, BIT = 24, VARBIT = 25,
             ARRAY = 26, JSONPATH = 27, ENUM = 28, RECORD = 29, COMPOSITE = 30, TIMETZ = 31, OID = 32;
 
+    /** Typ wbudowany, który przychodzi jako tekst z nazwą ({@code money}, {@code xml}). */
+    static boolean isText(Column c, String type) {
+        return c.kind() == ENUM && type.equals(c.typeName());
+    }
+
     /** Kolumna wyniku. {@code length} – limit VARCHAR i CHAR, wymiar wektora, długość ciągu bitów (0 = brak), {@code precision}/{@code scale} – NUMERIC (-1 = brak), czasy: cyfry ułamka; dla {@code ARRAY} {@code element} opisuje typ elementów; dla {@code ENUM} i {@code COMPOSITE} {@code typeName} przechowuje nazwę typu. */
     record Column(String name, int kind, int length, int precision, int scale, Column element, String typeName) {
         Column(String name, int kind, int length, int precision, int scale, Column element) {

@@ -14,7 +14,9 @@ use super::datetime::{self, DAY};
 use super::expr::{Bound, Ty, Typed, coerce, output, typed};
 use super::func::{Call, Scalar, random, seed};
 use super::interval::{self, IntervalFields};
+use super::money::{self, MoneyFn};
 use super::net::{self, NetFn};
+use super::xmlfn::{self, XmlFn};
 use super::numeric::Numeric;
 use super::oid::{Reg, RegKind};
 use super::routine;
@@ -41,6 +43,8 @@ const UID: DataType = DataType::Uuid;
 const CLK: DataType = DataType::TimeTz(6);
 const NET: DataType = DataType::Inet;
 const CID: DataType = DataType::Cidr;
+const XML: DataType = DataType::Xml;
+const XMLS: DataType = DataType::Xml.array_of();
 const TXTS: DataType = DataType::Text.array_of();
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -61,6 +65,8 @@ pub enum F {
     Notify, NotifyUsage, Channels,
     /// Funkcje i operatory adresów.
     Net(NetFn),
+    Money(MoneyFn),
+    Xml(XmlFn),
 }
 
 struct Sig {
@@ -129,6 +135,14 @@ const TABLE: &[Row] = &[
     ("overlaps", &[TZ, TZ, TZ, TZ], BOO, F::Overlaps), ("overlaps", &[TZ, IV, TZ, IV], BOO, F::Overlaps),
     ("overlaps", &[TZ, TZ, TZ, IV], BOO, F::Overlaps), ("overlaps", &[TZ, IV, TZ, TZ], BOO, F::Overlaps),
     ("overlaps", &[CLK, CLK, CLK, CLK], BOO, F::Overlaps),
+    ("xmlcomment", &[TXT], XML, F::Xml(XmlFn::Comment)), ("xmltext", &[TXT], XML, F::Xml(XmlFn::Text)),
+    ("xml_is_well_formed", &[TXT], BOO, F::Xml(XmlFn::WellFormed { document: false })),
+    ("xml_is_well_formed_content", &[TXT], BOO, F::Xml(XmlFn::WellFormed { document: false })),
+    ("xml_is_well_formed_document", &[TXT], BOO, F::Xml(XmlFn::WellFormed { document: true })),
+    ("xpath", &[TXT, XML], XMLS, F::Xml(XmlFn::Select { exists: false })), ("xpath", &[TXT, XML, TXTS], XMLS, F::Xml(XmlFn::Select { exists: false })),
+    ("xpath_exists", &[TXT, XML], BOO, F::Xml(XmlFn::Select { exists: true })), ("xpath_exists", &[TXT, XML, TXTS], BOO, F::Xml(XmlFn::Select { exists: true })),
+    ("xmlexists", &[TXT, XML], BOO, F::Xml(XmlFn::Select { exists: true })),
+    ("cash_words", &[DataType::Money], TXT, F::Money(MoneyFn::Words)),
     ("abbrev", &[NET], TXT, F::Net(NetFn::Abbrev)), ("abbrev", &[CID], TXT, F::Net(NetFn::Abbrev)),
     ("broadcast", &[NET], NET, F::Net(NetFn::Broadcast)), ("family", &[NET], I4, F::Net(NetFn::Family)), ("host", &[NET], TXT, F::Net(NetFn::Host)),
     ("hostmask", &[NET], NET, F::Net(NetFn::HostMask)), ("netmask", &[NET], NET, F::Net(NetFn::NetMask)), ("masklen", &[NET], I4, F::Net(NetFn::MaskLen)),
@@ -293,6 +307,8 @@ pub fn cast_target(name: &str) -> Option<DataType> {
         "timestamptz" => TZ,
         "uuid" => UID,
         "bytea" => BYT,
+        "money" => DataType::Money,
+        "xml" => DataType::Xml,
         "json" => DataType::Json,
         "jsonb" => DataType::Jsonb,
         _ => return None,
@@ -307,6 +323,7 @@ pub fn is_volatile(f: F) -> bool {
 
 pub fn eval(f: F, v: &[Value]) -> Result<Value> {
     match f {
+        F::Xml(f) if xmlfn::takes_nulls(f) => return xmlfn::eval(f, v),
         F::QuoteNullable if v[0].is_null() => return Ok(Value::Text("NULL".into())),
         F::CountNulls(present) => return Ok(count(v.iter().filter(|v| v.is_null() != present).count())),
         F::Overlaps => return overlaps(v),
@@ -336,6 +353,8 @@ pub fn eval(f: F, v: &[Value]) -> Result<Value> {
     let text = |s: String| Ok(Value::Text(s));
     match f {
         F::Net(f) => net::eval(f, v),
+        F::Money(f) => money::eval(f, v),
+        F::Xml(f) => xmlfn::eval(f, v),
         F::CurrentSetting => {
             let missing_ok = matches!(v.get(1), Some(Value::Boolean(true)));
             Ok(settings::current_setting(s(0), missing_ok)?.map_or(Value::Null, Value::Text))
@@ -1072,8 +1091,11 @@ mod tests {
                 DataType::TimeTz(_) => vec![Value::TimeTz(datetime::TimeTz { time: DAY, offset: -64_800 }), Value::TimeTz(datetime::TimeTz { time: 0, offset: 64_800 })],
                 DataType::Inet => ["0.0.0.0/0", "255.255.255.255", "::/0", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/127"].map(|s| Value::Inet(super::net::Inet::parse(s, false).unwrap())).to_vec(),
                 DataType::Cidr => vec![Value::Inet(super::net::Inet::parse("10.1/16", true).unwrap())],
+                DataType::Money => vec![Value::Money(money::Money(i64::MIN)), Value::Money(money::Money(i64::MAX)), Value::Money(money::Money(101))],
                 DataType::Oid => vec![Value::Oid(0), Value::Oid(u32::MAX)],
                 DataType::Uuid => vec![Value::Uuid([0xff; 16]), Value::Uuid([0x97; 16])],
+                DataType::Xml => ["<a>x</a>", "text", ""].map(|s| Value::Xml(super::super::xml::Xml::trusted(s.into()))).to_vec(),
+                t if t == TXTS => vec![Value::from(Array::new(DataType::Text, vec![])), Value::from(Array::new(DataType::Text, vec![Value::Null, Value::Text("p".into())]))],
                 t => panic!("no sample for {t:?}"),
             }
         };

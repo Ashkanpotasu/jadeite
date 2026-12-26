@@ -86,6 +86,7 @@ fn scalar_class(ty: DataType) -> Option<&'static str> {
         VarBit(_) => "varbit_ops",
         Inet => "inet_ops",
         Cidr => "cidr_ops",
+        Money => "money_ops",
         _ => return None,
     })
 }

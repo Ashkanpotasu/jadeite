@@ -180,6 +180,8 @@ impl Open {
                     _ if type_name == "timestamptz" => DataType::Timestamptz(6),
                     _ if type_name == "inet" => DataType::Inet,
                     _ if type_name == "cidr" => DataType::Cidr,
+                    _ if type_name == "money" => DataType::Money,
+                    _ if type_name == "xml" => DataType::Xml,
                     _ => {
                         let emap = enum_type::current();
                         let found_enum = emap.as_deref().and_then(|m| {

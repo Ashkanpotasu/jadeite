@@ -1527,6 +1527,8 @@ fn put_type(out: &mut Vec<u8>, ty: DataType) {
         // format 29
         DataType::Oid => (37, 0),
         DataType::Reg(k) => (38, k.code()),
+        DataType::Money => (39, 0),
+        DataType::Xml => (40, 0),
         DataType::Json => (15, 0),
         DataType::Jsonb => (16, 0),
         DataType::Jsonpath => (28, 0),
@@ -2121,6 +2123,8 @@ fn read_type(r: &mut Reader) -> Option<DataType> {
         36 => DataType::Cidr,
         37 => DataType::Oid,
         38 => DataType::Reg(super::oid::RegKind::from_code(len)?),
+        39 => DataType::Money,
+        40 => DataType::Xml,
         15 => DataType::Json,
         16 => DataType::Jsonb,
         20 => DataType::TsVector,

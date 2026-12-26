@@ -14,6 +14,7 @@ use super::ast::{Volatility, AggSpec, BinOp, Expr, Name, ObjectName, Over, Selec
 use super::catalog::{Objects, Sequence, Table, View};
 use super::collation::{self, Collation, Derivation, NamedCollation};
 use super::view::Recorder;
+use super::money;
 use super::net;
 use super::numeric::Numeric;
 use super::builtin;
@@ -300,6 +301,8 @@ pub enum AggKind {
     JsonbObjectAgg { strict: bool, unique: bool },
     /// `json_agg`: tablica `json` (zachowuje oryginalny tekst `json` i kolejność).
     JsonAgg { array: bool, strict: bool },
+    /// `xmlagg`: kawałki jeden za drugim, jak `XMLCONCAT`.
+    XmlAgg,
     /// `json_object_agg`: obiekt `json` (zachowuje formatowanie i kolejność kluczy).
     JsonObjectAgg { strict: bool, unique: bool },
     /// `variance`, `stddev` i odmiany: dokładnie na `numeric` (`exact`) albo na `double precision`; `sample` = dzielenie przez n − 1,
@@ -379,6 +382,7 @@ pub fn is_aggregate(name: &str) -> bool {
             | "json_object_agg_unique"
             | "json_object_agg_unique_strict"
             | "string_agg"
+            | "xmlagg"
             | "array_agg"
     )
 }
@@ -398,6 +402,7 @@ impl Aggregate {
                     | AggKind::JsonbAgg { .. }
                     | AggKind::JsonbObjectAgg { .. }
                     | AggKind::JsonAgg { .. }
+                    | AggKind::XmlAgg
                     | AggKind::JsonObjectAgg { .. }
                     | AggKind::StringAggText
                     | AggKind::StringAggBytes
@@ -1645,6 +1650,9 @@ impl<'a> Binder<'a> {
         if let Some(s) = agg.filter(|s| s.within) {
             return self.ordered_set(schema.filter(|_| user_only), name, args, s);
         }
+        if schema.is_none() && super::xmlfn::is_missing(name) {
+            return Err(sql_err_at("0A000", format!("{name}() is not supported yet"), pos));
+        }
         if !user_only && is_aggregate(name) && !variadic {
             return self.aggregate(name, args, star, distinct, agg);
         }
@@ -2226,6 +2234,7 @@ impl<'a> Binder<'a> {
             "sum" | "avg" if is_interval(ty) => {
                 (if name == "sum" { AggKind::Sum(INTERVAL) } else { AggKind::Avg(INTERVAL) }, INTERVAL, Derivation::None)
             }
+            "sum" if ty == DataType::Money => (AggKind::Sum(ty), ty, Derivation::None),
             "sum" | "avg" if ty.is_number() => {
                 // jak w PostgreSQL: sum(real) liczy w real, avg(real) w double precision
                 let t = match ty {
@@ -2243,7 +2252,7 @@ impl<'a> Binder<'a> {
             }
             // BOOLEAN/JSON/JSONPATH/itd. nie mają min/max (jak w PostgreSQL – wymagany porządek)
             "min" | "max"
-                if !matches!(ty, DataType::Boolean | DataType::Uuid | DataType::Bytea | DataType::Json | DataType::Jsonb | DataType::Range(_) | DataType::Multirange(_))
+                if !matches!(ty, DataType::Boolean | DataType::Uuid | DataType::Bytea | DataType::Json | DataType::Jsonb | DataType::Xml | DataType::Range(_) | DataType::Multirange(_))
                     && ty.require(true).is_ok() =>
             {
                 if ty.is_collatable() {
@@ -2280,6 +2289,7 @@ impl<'a> Binder<'a> {
             _ if name.starts_with("json_object_agg") && args.len() == 2 => (AggKind::JsonObjectAgg { strict, unique }, DataType::Json, Derivation::None),
             "string_agg" if args.len() == 2 && ty == DataType::Text => (AggKind::StringAggText, DataType::Text, in_deriv),
             "string_agg" if args.len() == 2 && ty == DataType::Bytea => (AggKind::StringAggBytes, DataType::Bytea, Derivation::None),
+            "xmlagg" if ty == DataType::Xml => (AggKind::XmlAgg, ty, Derivation::None),
             "array_agg" => {
                 let (elem, array, res) = match ty.element() {
                     Some(e) => (e.general(), true, ty.general()),
@@ -3033,6 +3043,9 @@ pub fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     }
     if net::handles_op(op, l.1, r.1) {
         return net::bind_op(op, l, r);
+    }
+    if money::handles_op(op, l.1, r.1) {
+        return money::bind_op(op, l, r);
     }
     if vecfn::handles_op(op, l.1, r.1) {
         return vecfn::bind_op(op, l, r);

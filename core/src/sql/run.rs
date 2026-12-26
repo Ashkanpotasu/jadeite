@@ -1785,6 +1785,11 @@ impl Accumulator {
                 let v = json::from_value(v2.as_deref().unwrap_or(&Value::Null))?;
                 self.push_jsonb(k, v);
             }
+            AggKind::XmlAgg => {
+                if let Value::Xml(x) = &*v1 {
+                    self.push_json(String::new(), x.as_str().into());
+                }
+            }
             AggKind::JsonAgg { .. } => {
                 let mut s = String::new();
                 json::write_value(&v1, &mut s)?;
@@ -1881,6 +1886,7 @@ impl Accumulator {
             AggKind::Sum(_) | AggKind::Avg(_) => match (&*v1, v1.as_i64()) {
                 (_, Some(n)) => self.int += i128::from(n),
                 (Value::Numeric(n), _) => self.exact = self.exact.add(n)?,
+                (Value::Money(m), _) => self.int += i128::from(m.0),
                 (Value::Interval(i), _) => self.best = Value::Interval(self.interval_sum().add(i)?),
                 // wektory: suma jak `+`, średnia w f64 (stan w `best`, opis w `vecfn`)
                 (Value::Vector(_) | Value::HalfVec(_), _) => match kind {
@@ -2011,6 +2017,7 @@ impl Accumulator {
                 self.best = Value::Interval(self.interval_sum().sub(i)?);
             }
             (AggKind::Sum(_) | AggKind::Avg(_), Some(n)) => self.int -= i128::from(n),
+            (AggKind::Sum(_), _) if let Value::Money(m) = &*v => self.int -= i128::from(m.0),
             (AggKind::Variance { .. }, Some(n)) => self.moments().remove(n)?,
             _ => return Ok(false),
         }
@@ -2065,6 +2072,7 @@ impl Accumulator {
             | AggKind::JsonbAgg { .. }
             | AggKind::JsonbObjectAgg { .. }
             | AggKind::JsonAgg { .. }
+            | AggKind::XmlAgg
             | AggKind::JsonObjectAgg { .. }
             | AggKind::StringAggText
             | AggKind::StringAggBytes
@@ -2094,6 +2102,11 @@ impl Accumulator {
                     _ => Vec::new(),
                 };
                 jsonfn::agg_object(pairs)
+            }
+            AggKind::XmlAgg => {
+                let Some(AggExtra::Json(list)) = self.extra.as_deref() else { return Ok(Value::Null) };
+                let text = if let [(_, one)] = &list[..] { one.clone() } else { super::xmlfn::concat(list.iter().map(|i| i.1.as_str())) };
+                Value::Xml(super::xml::Xml::trusted(text))
             }
             AggKind::JsonAgg { array, .. } => {
                 let items = match self.extra.as_deref() {
@@ -2134,6 +2147,7 @@ impl Accumulator {
             AggKind::Sum(DataType::Double) => Value::Double(self.float),
             AggKind::Sum(DataType::Real) => Value::Real(self.float as f32),
             AggKind::Avg(DataType::Double) => Value::Double(self.float / self.count as f64),
+            AggKind::Sum(DataType::Money) => Value::Money(super::money::Money(self.int.try_into().map_err(|_| out_of_range(DataType::Money))?)),
             AggKind::Sum(DataType::BigInt) => {
                 Value::BigInt(self.int.try_into().map_err(|_| out_of_range(DataType::BigInt))?)
             }

@@ -816,7 +816,7 @@ fn error_codes() {
         ("SELECT CASE WHEN 1 THEN 2 END", "42804"), ("SELECT CASE WHEN true THEN 1 ELSE 'a'::text END", "42804"), ("SELECT CASE END", "42601"),
         ("SELECT (SELECT x FROM (SELECT 1 AS x) a JOIN (SELECT 2 AS y) b ON true)", "ok"),
         ("INSERT INTO t VALUES (9, 'x') ON CONFLICT (id text_pattern_ops) DO NOTHING", "0A000"), ("BEGIN", "0A000"),
-        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "ok"), ("SELECT '1'::money", "0A000"), ("SELECT '{}'::xml", "0A000"), ("SELECT 1 ^@ 2", "42883"),
+        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", "ok"), ("SELECT '1'::macaddr", "0A000"), ("SELECT '<'::xml", "2200N"), ("SELECT 1 ^@ 2", "42883"),
         ("", "ok"), ("-- nic", "ok"), (";", "ok"),
     ] {
         assert_eq!(code(&db, sql), want, "{sql}");
@@ -5995,6 +5995,16 @@ fn deepest_inputs_fit_on_a_small_stack() {
         format!("SELECT * FROM jsonb_to_record('{{\"a\": {}}}') AS x(a text)", &deep[2..deep.len() - 2]),
         format!("SELECT q, 'a'::tsvector @@ q FROM (SELECT '{}'::tsquery AS q) s", nest(199, "a & (", "a", ")")),
     ];
+    // XML: najgłębszy dokument, najgłębsza ścieżka i najwięcej zagnieżdżonych wywołań
+    let xml = nest(256, "<a>", "1", "</a>");
+    queries.push("CREATE TABLE jx (x xml)".into());
+    queries.push(format!("INSERT INTO jx VALUES ('{xml}')"));
+    queries.push("SELECT x, xpath('//a[1]', x), xmlserialize(document x as text indent), x IS DOCUMENT, xmlconcat(x, x), xmlelement(name b, x) FROM jx".into());
+    queries.push(format!("SELECT xpath('{}', x) FROM jx", nest(28, "a[", "1", "]")));
+    queries.push(format!("SELECT xpath('{}', x) FROM jx", nest(55, "(", "1", ")")));
+    queries.push(format!("SELECT t.* FROM jx, xmltable('//a' passing x columns n for ordinality, a xml path '.', b text path '{}') t LIMIT 1", "a/".repeat(100) + "a"));
+    queries.push(format!("SELECT {}", nest(49, "xmlelement(name a, ", "1", ")")));
+    queries.push(format!("SELECT {}", nest(49, "xmlforest(", "1", " AS a)")));
     // jsonpath: limit 64 poziomów, każdy filtr kosztuje jeden, a kroki liczą się do tego samego limitu
     let filters = format!("${}", nest(30, " ? (@", "", " > 1)"));
     let exists = format!("$ ? ({})", nest(30, "exists (@ ? (", "@ > 1", "))"));

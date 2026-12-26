@@ -38,11 +38,12 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
                 + " FROM information_schema.user_defined_types WHERE user_defined_type_category = 'STRUCTURED')";
         return "CASE WHEN " + dataType + " = 'ARRAY' THEN 2003 WHEN " + dataType + " = 'USER-DEFINED' AND " + struct + " THEN 2002"
                 + " WHEN " + udt + " = 'bool' THEN 16 WHEN " + udt + " = 'int2' THEN 5 WHEN " + udt + " = 'int4' THEN 4"
-                + " WHEN " + udt + " IN ('int8', 'oid') THEN -5 WHEN " + udt + " = 'float8' THEN 8 WHEN " + udt + " = 'float4' THEN 7"
+                + " WHEN " + udt + " IN ('int8', 'oid') THEN -5 WHEN " + udt + " IN ('float8', 'money') THEN 8 WHEN " + udt + " = 'float4' THEN 7"
                 + " WHEN " + udt + " IN ('text', 'varchar') THEN 12 WHEN " + udt + " = 'bpchar' THEN 1"
                 + " WHEN " + udt + " = 'bytea' THEN -2 WHEN " + udt + " = 'bit' THEN -7"
                 + " WHEN " + udt + " = 'numeric' THEN 2 WHEN " + udt + " = 'date' THEN 91 WHEN " + udt + " = 'time' THEN 92 WHEN " + udt + " = 'timetz' THEN 2013"
-                + " WHEN " + udt + " = 'timestamp' THEN 93 WHEN " + udt + " = 'timestamptz' THEN 2014 ELSE 1111 END";
+                + " WHEN " + udt + " = 'timestamp' THEN 93 WHEN " + udt + " = 'timestamptz' THEN 2014"
+                + " WHEN " + udt + " = 'xml' THEN 2009 ELSE 1111 END";
     }
 
     private static String columnSize(String udt, String charLen, String numPrec) {
@@ -374,6 +375,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             {"int8", "-5", "19", null, null, null, "f", "f", "0", "0"},
             {"float4", "7", "8", null, null, null, "f", "f", "0", "0"},
             {"float8", "8", "17", null, null, null, "f", "f", "0", "0"},
+            {"money", "8", "2147483647", "'", "'", null, "f", "f", "0", "0"},
             {"numeric", "2", "1000", null, null, "precision,scale", "f", "f", "0", "1000"},
             {"text", "12", "2147483647", "'", "'", null, "t", "t", "0", "0"},
             {"varchar", "12", "10485760", "'", "'", "max length", "t", "t", "0", "0"},
@@ -389,6 +391,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             {"uuid", "1111", "36", "'", "'", null, "f", "t", "0", "0"},
             {"json", "1111", "2147483647", "'", "'", null, "t", "t", "0", "0"},
             {"jsonb", "1111", "2147483647", "'", "'", null, "t", "t", "0", "0"},
+            {"xml", "2009", "2147483647", "'", "'", null, "t", "t", "0", "0"},
             {"jsonpath", "1111", "2147483647", "'", "'", null, "t", "t", "0", "0"},
             {"interval", "1111", "49", "'", "'", "precision", "f", "t", "0", "6"},
             {"tsvector", "1111", "2147483647", "'", "'", null, "t", "t", "0", "0"},
@@ -425,6 +428,8 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             {"_time", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
             {"_timetz", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
             {"_inet", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_money", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
+            {"_xml", "2003", "2147483647", "'", "'", null, "t", "t", "0", "0"},
             {"_cidr", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
             {"_timestamp", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},
             {"_timestamptz", "2003", "2147483647", "'", "'", null, "f", "t", "0", "0"},

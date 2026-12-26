@@ -16,11 +16,11 @@ pub fn is_syntax(w: &str) -> bool {
         )
 }
 
-fn call(name: &str, args: Vec<Expr>, pos: usize) -> Expr {
+pub(super) fn call(name: &str, args: Vec<Expr>, pos: usize) -> Expr {
     Expr::Call { schema: None, name: name.into(), args, star: false, distinct: false, variadic: false, agg: None, pos }
 }
 
-fn node(op: JsonSyntax, args: Vec<Expr>, pos: usize) -> JsonExpr {
+pub(super) fn node(op: JsonSyntax, args: Vec<Expr>, pos: usize) -> JsonExpr {
     JsonExpr { op, args, names: Vec::new(), returning: None, on_empty: None, on_error: None, pos }
 }
 
@@ -53,7 +53,7 @@ impl Parser<'_> {
 
     /// Wyrażenie w środku funkcji; `height` pamięta najwyższe.
     #[inline(never)]
-    fn json_expr(&mut self, height: &mut usize) -> Result<Expr> {
+    pub(super) fn json_expr(&mut self, height: &mut usize) -> Result<Expr> {
         let (e, h) = self.expr_bp(0)?;
         *height = (*height).max(h);
         Ok(e)
@@ -105,7 +105,7 @@ impl Parser<'_> {
     }
 
     /// Nazwa, którą może być każde słowo.
-    fn label(&mut self) -> Result<Name> {
+    pub(super) fn label(&mut self) -> Result<Name> {
         let pos = self.pos();
         match self.peek().clone() {
             Tok::Word(text) | Tok::Quoted(text) => {
@@ -406,7 +406,7 @@ impl Parser<'_> {
             self.expect_kw("error")?;
         }
         self.expect_op(")")?;
-        let table = JsonTable { names, root, on_error, pos: name.pos() };
+        let table = JsonTable { xml: false, names, root, on_error, pos: name.pos() };
         let f = FuncRef {
             name,
             args,

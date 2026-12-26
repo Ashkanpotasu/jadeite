@@ -36,6 +36,12 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
 
     @Override
     public int getColumnType(int i) throws SQLException {
+        if (Wire.isText(column(i), "money")) { // jak sterownik PostgreSQL
+            return Types.DOUBLE;
+        }
+        if (Wire.isText(column(i), "xml")) {
+            return Types.SQLXML;
+        }
         return switch (column(i).kind()) {
             case Wire.BOOLEAN -> Types.BOOLEAN;
             case Wire.SMALLINT -> Types.SMALLINT;
@@ -77,6 +83,12 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
 
     @Override
     public String getColumnClassName(int i) throws SQLException {
+        if (Wire.isText(column(i), "money")) {
+            return "java.lang.Double";
+        }
+        if (Wire.isText(column(i), "xml")) {
+            return "java.sql.SQLXML";
+        }
         return switch (column(i).kind()) {
             case Wire.BOOLEAN -> "java.lang.Boolean";
             case Wire.SMALLINT, Wire.INTEGER -> "java.lang.Integer";

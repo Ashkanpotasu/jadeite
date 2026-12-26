@@ -407,6 +407,8 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
             setBlob(i, b);
         } else if (x instanceof Clob c) {
             setClob(i, c);
+        } else if (x instanceof SQLXML s) {
+            setSQLXML(i, s);
         } else {
             Object v = x.getClass().isArray() && !(x instanceof float[]) ? JadeiteArray.fromJavaArray(x, false) : x;
             new Wire.Writer().value(v); // nieobsługiwany typ – błąd już teraz, nie przy wykonaniu
@@ -461,6 +463,7 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
                 case Types.TIMESTAMP_WITH_TIMEZONE -> x instanceof String s ? OffsetDateTime.parse(s.strip().replace(' ', 'T')) : x;
                 // np. setObject(i, json, Types.OTHER) dla jsonb: o typie decyduje baza, jak w sterowniku PostgreSQL
                 case Types.STRUCT -> x instanceof java.sql.Struct ? x : new Wire.Untyped(x.toString());
+                case Types.SQLXML -> x instanceof SQLXML ? x : new Wire.Untyped(x.toString());
                 case Types.OTHER -> x instanceof String || !hasSqlType(x) ? new Wire.Untyped(x.toString()) : x;
                 case Types.ARRAY -> x instanceof Array ? x : (x.getClass().isArray() ? JadeiteArray.fromJavaArray(x, true) : x);
                 default -> x;
@@ -472,7 +475,7 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
 
     /** Klasy Javy mają swoje typy SQL; obiekty bibliotek (np. {@code JsonNode}) i własne typy wyliczeniowe – tylko tekst. */
     private static boolean hasSqlType(Object x) {
-        return x instanceof Array || x instanceof java.sql.Struct || x instanceof Blob || x instanceof Clob || x.getClass().isArray()
+        return x instanceof Array || x instanceof java.sql.Struct || x instanceof Blob || x instanceof Clob || x instanceof SQLXML || x.getClass().isArray()
                 || x.getClass().getName().startsWith("java.");
     }
 
@@ -686,6 +689,7 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
 
     @Override
     public void setSQLXML(int i, SQLXML x) throws SQLException {
-        throw JadeiteConnection.unsupported("SQLXML");
+        String text = x == null ? null : x.getString();
+        set(i, text == null ? null : new Wire.Untyped(text));
     }
 }

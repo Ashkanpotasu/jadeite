@@ -40,7 +40,7 @@ const CLASSES: &[(&str, &str, &str, &str, bool)] = &[
     ("btree", "enum_ops", "enum_ops", "anyenum", true), ("btree", "float4_ops", "float_ops", "float4", true), ("btree", "float8_ops", "float_ops", "float8", true),
     ("btree", "inet_ops", "network_ops", "inet", true), ("btree", "int2_ops", "integer_ops", "int2", true), ("btree", "int4_ops", "integer_ops", "int4", true),
     ("btree", "int8_ops", "integer_ops", "int8", true), ("btree", "interval_ops", "interval_ops", "interval", true), ("btree", "jsonb_ops", "jsonb_ops", "jsonb", true),
-    ("btree", "multirange_ops", "multirange_ops", "anymultirange", true), ("btree", "numeric_ops", "numeric_ops", "numeric", true),
+    ("btree", "money_ops", "money_ops", "money", true), ("btree", "multirange_ops", "multirange_ops", "anymultirange", true), ("btree", "numeric_ops", "numeric_ops", "numeric", true),
     ("btree", "oid_ops", "oid_ops", "oid", true), ("btree", "range_ops", "range_ops", "anyrange", true), ("btree", "record_ops", "record_ops", "record", true),
     ("btree", "text_ops", "text_ops", "text", true), ("btree", "text_pattern_ops", "text_pattern_ops", "text", false), ("btree", "time_ops", "time_ops", "time", true),
     ("btree", "timestamp_ops", "datetime_ops", "timestamp", true), ("btree", "timestamptz_ops", "datetime_ops", "timestamptz", true),
@@ -268,6 +268,12 @@ pub fn rules(d: &Dump) -> Vec<(u32, usize)> {
 }
 
 /// Jedna kolumna tabeli, widoku albo indeksu.
+/// Czy część indeksu `n` to kolumna tablicowa?
+fn array_part(d: &Dump, r: Rel, n: usize) -> bool {
+    let Rel::Index(i, j) = r else { return false };
+    matches!(d.tables[i].indexes[j].parts.get(n), Some(Part::Column(c)) if d.tables[i].columns[*c].ty.storage_type().element().is_some())
+}
+
 struct Attribute {
     name: String,
     ty: u32,
@@ -328,6 +334,14 @@ impl Dump {
                             self.attribute(&shown, e.ty)
                         }
                     };
+                    let ty = match p {
+                        Part::Column(c) => self.tables[i].columns[*c].ty,
+                        Part::Expr(e) => e.ty,
+                    };
+                    // GIN trzyma elementy tablicy, nie całe tablice
+                    if let (Some(_), Some(element)) = (ix.gin.get(n), ty.storage_type().element()) {
+                        a = Attribute { name: a.name, collation: a.collation, ..self.attribute("", element) };
+                    }
                     if let Some(Some((s, c))) = ix.collations.get(n) {
                         a.collation = self.collation_oid(Some(s).filter(|s| !s.is_empty()).map(|s| s.as_str()), c);
                     }
@@ -593,7 +607,8 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                     o(d.relation_owner(r)),
                     o(am),
                     o(if stored { r.oid } else { 0 }),
-                    i4(i32::from(matches!(kind, 'i' | 'S'))),
+                    // jak w PostgreSQL: pusty indeks GIN ma od razu dwie strony
+                    i4(i32::from(matches!(kind, 'i' | 'S')) + i32::from(kind == 'i' && am == 2742)),
                     Value::Real(match kind {
                         'i' => 0.0,
                         'S' => 1.0,
@@ -645,7 +660,8 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                         i2(ty.map_or(-1, |t| t.len)),
                         i2(n + 1),
                         i4(a.modifier),
-                        i2(i16::from(ty.is_some_and(|t| t.category == 'A'))),
+                        // w indeksie liczba wymiarów pochodzi z kolumny tabeli, także gdy GIN trzyma same elementy
+                        i2(i16::from(ty.is_some_and(|t| t.category == 'A') || array_part(d, r.is, n))),
                         b(ty.is_some_and(|t| t.by_value)),
                         c(ty.map_or('i', |t| t.align)),
                         c(ty.map_or('x', |t| t.storage)),

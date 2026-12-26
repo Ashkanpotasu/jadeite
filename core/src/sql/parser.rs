@@ -64,7 +64,7 @@ const NOT_BARE_ALIAS: &[&str] = &[
 
 /// Typy PostgreSQL, których jeszcze nie ma.
 const FUTURE_TYPES: &[&str] = &[
-    "xml", "money", "nchar", "national",
+    "nchar", "national",
 ];
 
 /// Zastrzeżone, ale wolno nimi nazwać funkcję albo typ.
@@ -824,6 +824,7 @@ pub fn rename_in_expr(text: &str, old: &str, new: &str, table: bool) -> Result<S
 mod copy;
 mod json;
 mod roles;
+mod xml;
 pub mod plpgsql;
 
 struct Parser<'a> {
@@ -1193,6 +1194,8 @@ impl<'a> Parser<'a> {
             "name" => DataType::Varchar(Some(63)),
             "inet" => DataType::Inet,
             "cidr" => DataType::Cidr,
+            "money" => DataType::Money,
+            "xml" => DataType::Xml,
             "json" => DataType::Json,
             "jsonb" => DataType::Jsonb,
             "jsonpath" => DataType::Jsonpath,
@@ -5664,6 +5667,7 @@ impl<'a> Parser<'a> {
     fn function_item(&mut self, first: Option<ObjectName>) -> Result<(From, usize)> {
         let (mut f, height) = match first {
             Some(name) if name.schema.is_none() && name.name.text == "json_table" => self.json_table(name)?,
+            Some(name) if name.schema.is_none() && name.name.text == "xmltable" => self.xml_table(name)?,
             Some(name) => self.function_call(name)?,
             None => {
                 self.expect_op("(")?;
@@ -6249,8 +6253,10 @@ impl<'a> Parser<'a> {
         } else if self.eat_kw("json") {
             let test = self.is_json(*expr, pos)?;
             return Ok((if not { Expr::Not(bx(test)) } else { test }, self.check_height(lh + 2)?));
+        } else if self.eat_kw("document") {
+            let test = Expr::from(json::node(JsonSyntax::Xml(XmlSyntax::IsDocument), vec![*expr], pos));
+            return Ok((if not { Expr::Not(bx(test)) } else { test }, self.check_height(lh + 2)?));
         } else {
-            self.reject(&["document"])?;
             return Err(self.unexpected());
         };
         Ok((e, lh + 1))
@@ -6423,6 +6429,7 @@ impl<'a> Parser<'a> {
                     return self.special_call(&w, pos);
                 }
                 w if matches!(self.peek_at(1), Tok::Op("(")) && json::is_syntax(w) => return self.json_call(w, pos),
+                w if matches!(self.peek_at(1), Tok::Op("(")) && xml::is_syntax(w) => return self.xml_call(w, pos),
                 // słowa zastrzeżone, które mogą być nazwą funkcji
                 "left" | "right" if matches!(self.peek_at(1), Tok::Op("(")) => {
                     self.i += 2;

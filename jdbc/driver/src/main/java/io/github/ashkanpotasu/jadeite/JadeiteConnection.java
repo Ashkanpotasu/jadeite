@@ -715,7 +715,8 @@ public final class JadeiteConnection implements Connection {
 
     @Override
     public SQLXML createSQLXML() throws SQLException {
-        throw unsupported("SQLXML");
+        checkOpen();
+        return new JadeiteSQLXML();
     }
 
     @Override

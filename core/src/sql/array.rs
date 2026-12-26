@@ -43,6 +43,7 @@ fn value_bytes(v: &Value) -> usize {
         Value::Text(s) | Value::Char(s) => s.len(),
         Value::Bytea(b) => b.len(),
         Value::Json(j) => j.as_str().len(),
+        Value::Xml(x) => x.as_str().len(),
         Value::Jsonb(j) => j.bytes().len(),
         Value::Jsonpath(p) => p.len(),
         Value::Vector(v) => v.values().len() * 4,

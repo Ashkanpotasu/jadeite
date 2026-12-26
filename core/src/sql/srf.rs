@@ -149,6 +149,7 @@ fn bind_one(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<D
     let name = f.name.name.text.as_str();
     let builtin = f.name.schema_str().is_none_or(|s| s == "pg_catalog" || s == "information_schema" && super::pg::is_set(name));
     let from_json = match &f.json_table {
+        Some(t) if t.xml => Some(b.xml_table(&f.args, t)?),
         Some(t) => Some(b.json_table(&f.args, t)?),
         None if builtin && !f.variadic && (sqljson::is_set(name) || sqljson::is_function(name) && !name.ends_with("_valid")) => Some(b.record_source(f)?),
         None => None,

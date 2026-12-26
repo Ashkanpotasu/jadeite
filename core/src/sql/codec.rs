@@ -53,7 +53,9 @@ use super::expr::{Subqueries, eval};
 use super::datetime::TimeTz;
 use super::interval::Interval;
 use super::json::{self, Json, Jsonb};
+use super::money::Money;
 use super::net::Inet;
+use super::xml::Xml;
 use super::numeric::Numeric;
 use super::bits::BitString;
 use super::tsearch::{TsQuery, TsVector};
@@ -130,6 +132,7 @@ pub fn push_key_collated(out: &mut Vec<u8>, v: &Value, coll: &Collation) {
             out.extend((west as u32 ^ REAL_SIGN).to_be_bytes());
         }
         Value::Inet(a) => a.push_key(out),
+        Value::Money(m) => out.extend((m.0 as u64 ^ SIGN).to_be_bytes()),
         Value::Numeric(n) => n.push_key(out),
         Value::Jsonb(j) => j.push_key(out),
         // długość w mikrosekundach (miesiąc = 30 dni): `'1 day'` i `'24 hours'` to ten sam klucz, jak w porównaniu
@@ -155,9 +158,13 @@ pub fn push_key_collated(out: &mut Vec<u8>, v: &Value, coll: &Collation) {
             }
             out.extend([0, 0]);
         }
-        // `json` i `jsonpath` nie mają równości – binder nie dopuści ich do kluczy; tu tylko bez paniki
+        // `json`, `jsonpath` i `xml` nie mają równości – binder nie dopuści ich do kluczy; tu tylko bez paniki
         Value::Json(j) => {
             out.extend(j.as_str().bytes().filter(|&b| b != 0));
+            out.push(0);
+        }
+        Value::Xml(x) => {
+            out.extend(x.as_str().bytes().filter(|&b| b != 0));
             out.push(0);
         }
         Value::Jsonpath(p) => {
@@ -700,6 +707,11 @@ pub(crate) fn put_value(out: &mut Vec<u8>, v: &Value) {
             put_varint(out, zigzag(t.offset.into()));
         }
         Value::Inet(a) => a.encode(out),
+        Value::Money(m) => put_varint(out, zigzag(m.0)),
+        Value::Xml(x) => {
+            put_varint(out, x.as_str().len() as u64);
+            out.extend(x.as_str().as_bytes());
+        }
         Value::Numeric(n) => n.encode(out),
         Value::Json(j) => {
             put_varint(out, j.as_str().len() as u64);
@@ -835,6 +847,7 @@ impl<'a> Reader<'a> {
                 let time = utc.checked_add(i64::from(offset) * 1_000_000).ok_or_else(corrupt)?;
                 TimeTz { time, offset }.check().map(Value::TimeTz).map_err(|_| corrupt())
             }
+            DataType::Money => Ok(Value::Money(Money((u64::from_be_bytes(self.array()?) ^ SIGN) as i64))),
             DataType::Inet | DataType::Cidr => Inet::decode(self, t == DataType::Cidr, true).map(Value::Inet).ok_or_else(corrupt),
             DataType::Numeric(_) => {
                 // dokładna wartość jest w wierszu; tu tylko przeskakujemy
@@ -916,7 +929,7 @@ impl<'a> Reader<'a> {
                 while super::range::skip_key(self, &mut end).ok_or_else(corrupt)? && matches!(t, DataType::Multirange(_)) {}
                 Ok(Value::Null)
             }
-            DataType::Json | DataType::Jsonpath | DataType::Record => Err(corrupt()),
+            DataType::Json | DataType::Jsonpath | DataType::Xml | DataType::Record => Err(corrupt()),
             t if !t.is_string() && t != DataType::Bytea => {
                 from_integer((u64::from_be_bytes(self.array()?) ^ SIGN) as i64, t)
             }
@@ -1019,7 +1032,7 @@ impl<'a> Reader<'a> {
     /// Przeskakuje wartość typu `t` w postaci wiersza. Typy z długością na początku nie są przy tym kopiowane.
     fn skip(&mut self, t: DataType) -> Result<()> {
         let t = t.storage_type();
-        if t.is_string() || matches!(t, DataType::Bytea | DataType::Json | DataType::Jsonb | DataType::Array(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_)) {
+        if t.is_string() || matches!(t, DataType::Bytea | DataType::Json | DataType::Jsonb | DataType::Xml | DataType::Array(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_)) {
             let n = self.len()?;
             return self.bytes(n).map(drop);
         }
@@ -1040,6 +1053,8 @@ impl<'a> Reader<'a> {
         match t {
             DataType::Json => self.string().map(|s| Value::Json(Json::from_stored(s))),
             DataType::Jsonpath => self.string().map(Value::Jsonpath),
+            DataType::Money => self.zigzag().map(|n| Value::Money(Money(n))),
+            DataType::Xml => self.string().map(|s| Value::Xml(Xml::trusted(s))),
             DataType::Jsonb => {
                 let n = self.len()?;
                 Jsonb::from_stored(self.bytes(n)?).map(Value::Jsonb).ok_or_else(corrupt)

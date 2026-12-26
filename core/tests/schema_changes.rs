@@ -95,6 +95,9 @@ const SETUP: &[&str] = &[
     "CREATE TABLE me1 PARTITION OF me FOR VALUES FROM (0, 'A') TO (1, 'M') PARTITION BY HASH (a)",
     "CREATE TABLE me11 PARTITION OF me1 FOR VALUES WITH (MODULUS 1, REMAINDER 0)",
     "INSERT INTO me VALUES (1, 4, 'b')",
+    "CREATE TABLE s1.bill (id int PRIMARY KEY, a money UNIQUE, k xml, b text GENERATED ALWAYS AS (a::text) STORED, CHECK (a > '-5'))",
+    "INSERT INTO s1.bill VALUES (1, 2.5, '<a/>'), (2, NULL, NULL)",
+    "CREATE VIEW xv AS SELECT id, xmlelement(name e, xmlattributes(a, id AS n), k) AS k, xmlforest(b, a) AS a FROM s1.bill",
     "CREATE VIEW mw AS SELECT id, a, k, f(a) AS b FROM s1.m WHERE k > 0",
 ];
 
@@ -403,7 +406,7 @@ fn fill(rng: &mut Rng, template: &str, n: &Names) -> String {
             "s" => rng.pick(SCHEMAS).to_string(),
             "l" => rng.pick(&["sad", "ok", "happy", "new", "it''s"]).to_string(),
             "y" => match rng.next(9) {
-                8 => rng.pick(&["int4range", "tstzrange", "datemultirange", "inet", "timetz"]).to_string(),
+                8 => rng.pick(&["int4range", "tstzrange", "datemultirange", "inet", "timetz", "money", "xml"]).to_string(),
                 7 => of(rng, &n.composites),
                 0 => of(rng, &n.enums),
                 1 | 2 => of(rng, &n.domains),

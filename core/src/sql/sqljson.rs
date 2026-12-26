@@ -41,6 +41,15 @@ impl Target {
         Ok(Target { ty: ty.storage_type(), check })
     }
 
+    pub fn is_number(&self) -> bool {
+        self.ty.is_number()
+    }
+
+    /// Wartość z tekstu, jak z funkcji wejścia typu.
+    pub fn read(&self, text: String, cx: Subqueries) -> Result<Value> {
+        self.finish(cast(Value::Text(text), self.ty, false)?, cx)
+    }
+
     fn plain(ty: DataType) -> Target {
         Target { ty, check: None }
     }
@@ -691,14 +700,19 @@ pub enum Source {
     Records { row: Arc<RowType>, set: bool, name: String },
     /// Argumenty: [dokument, wartości `PASSING`, wartości `DEFAULT` kolumn].
     Table { names: Vec<String>, root: Level, strict: bool, width: usize },
+    /// `XMLTABLE`.
+    Xml(super::xmlfn::XmlTable),
 }
 
 /// Funkcja w FROM: argumenty, źródło wierszy oraz kolumny i ich sortowania.
-type Rows = (Vec<Bound>, Source, Vec<ColumnInfo>, Vec<Derivation>);
+pub type Rows = (Vec<Bound>, Source, Vec<ColumnInfo>, Vec<Derivation>);
 
 impl Source {
     /// Wszystkie wiersze dla argumentów `exprs` policzonych na wierszu `input`.
     pub fn rows(&self, exprs: &[Bound], input: &[Value], cx: Subqueries) -> Result<Vec<Vec<Value>>> {
+        if let Source::Xml(t) = self {
+            return t.rows(exprs, input, cx);
+        }
         // wartości `DEFAULT` liczą się dopiero, gdy są potrzebne
         let known = if let Source::Table { names, .. } = self { 1 + names.len() } else { exprs.len() };
         let args = exprs[..known].iter().map(|a| Ok(eval(a, input, cx)?.into_owned())).collect::<Result<Vec<_>>>()?;
@@ -734,6 +748,7 @@ impl Source {
                     Ok(out)
                 })
             }
+            Source::Xml(_) => unreachable!("handled above"),
             Source::Table { names, root, strict, width } => {
                 let Value::Jsonb(doc) = &args[0] else { return Ok(Vec::new()) };
                 let vars = names.iter().zip(&args[1..]).map(|(n, v)| Ok((n.clone(), variable(v)?))).collect::<Result<Vec<_>>>()?;
@@ -940,6 +955,7 @@ impl Binder<'_> {
     pub fn bind_json(&self, j: &JsonExpr) -> Result<Typed> {
         let done = match j.op {
             JsonSyntax::Exists | JsonSyntax::Value | JsonSyntax::Query { .. } => self.json_ask(j),
+            JsonSyntax::Xml(op) => self.json_args(j).and_then(|args| self.bind_xml(j, op, args)),
             _ => self.json_args(j).and_then(|args| self.json_node(j, args)),
         };
         done.map_err(|e| e.or_at(j.pos))

@@ -7,10 +7,12 @@ use std::sync::Arc;
 
 use super::array::{self, Array};
 use super::datetime::{self, DAY, TimeTz};
+use super::money::Money;
 use super::net::Inet;
 use super::composite;
 use super::domain;
 use super::enum_type::{self, EnumLabel};
+use super::xml::Xml;
 use super::zone;
 use super::interval::{self, Interval, IntervalFields};
 use super::json::{self, Json, Jsonb};
@@ -96,6 +98,10 @@ pub enum DataType {
     Inet,
     /// Sieć IPv4/IPv6 (adres bez bitów za maską).
     Cidr,
+    /// Kwota z dwoma miejscami po przecinku.
+    Money,
+    /// Dokument XML albo jego fragment.
+    Xml,
     /// `oid`: numer obiektu w `pg_catalog`.
     Oid,
     /// `regclass`, `regtype`...: numer obiektu pokazywany jako jego nazwa. Tylko w wyrażeniach i widokach.
@@ -146,6 +152,8 @@ enum ScalarType {
     TimeTz(u8),
     Inet,
     Cidr,
+    Money,
+    Xml,
     Oid,
     Reg(RegKind),
 }
@@ -177,6 +185,8 @@ impl ArrayType {
             ScalarType::TimeTz(p) => DataType::TimeTz(p),
             ScalarType::Inet => DataType::Inet,
             ScalarType::Cidr => DataType::Cidr,
+            ScalarType::Money => DataType::Money,
+            ScalarType::Xml => DataType::Xml,
             ScalarType::Oid => DataType::Oid,
             ScalarType::Reg(k) => DataType::Reg(k),
             ScalarType::Json => DataType::Json,
@@ -221,6 +231,8 @@ impl ArrayType {
             ScalarType::TimeTz(_) => "time with time zone[]",
             ScalarType::Inet => "inet[]",
             ScalarType::Cidr => "cidr[]",
+            ScalarType::Money => "money[]",
+            ScalarType::Xml => "xml[]",
             ScalarType::Oid => "oid[]",
             ScalarType::Reg(k) => k.array_name(),
             ScalarType::Json => "json[]",
@@ -265,6 +277,8 @@ impl ArrayType {
             ScalarType::TimeTz(_) => "_timetz",
             ScalarType::Inet => "_inet",
             ScalarType::Cidr => "_cidr",
+            ScalarType::Money => "_money",
+            ScalarType::Xml => "_xml",
             ScalarType::Oid => "_oid",
             ScalarType::Reg(k) => k.array_udt(),
             ScalarType::Json => "_json",
@@ -341,6 +355,8 @@ impl DataType {
             DataType::TimeTz(p) => ScalarType::TimeTz(p),
             DataType::Inet => ScalarType::Inet,
             DataType::Cidr => ScalarType::Cidr,
+            DataType::Money => ScalarType::Money,
+            DataType::Xml => ScalarType::Xml,
             DataType::Oid => ScalarType::Oid,
             DataType::Reg(k) => ScalarType::Reg(k),
             DataType::Json => ScalarType::Json,
@@ -480,6 +496,8 @@ impl DataType {
             DataType::TimeTz(_) => "time with time zone",
             DataType::Inet => "inet",
             DataType::Cidr => "cidr",
+            DataType::Money => "money",
+            DataType::Xml => "xml",
             DataType::Oid => "oid",
             DataType::Reg(k) => k.name(),
             DataType::Timestamp(_) => "timestamp without time zone",
@@ -534,6 +552,8 @@ impl DataType {
             DataType::TimeTz(_) => "timetz",
             DataType::Inet => "inet",
             DataType::Cidr => "cidr",
+            DataType::Money => "money",
+            DataType::Xml => "xml",
             DataType::Oid => "oid",
             DataType::Reg(k) => k.name(),
             DataType::Timestamp(_) => "timestamp",
@@ -653,13 +673,13 @@ impl DataType {
     }
 
     /// Sprawdza, czy typ ma kolejność (`ordering`) albo choć równość – potrzebne w ORDER BY,
-    /// GROUP BY, DISTINCT, UNION itd. W PostgreSQL nie ma ich tylko `json`.
+    /// GROUP BY, DISTINCT, UNION itd. Nie mają ich `json`, `jsonpath` i `xml`.
     pub(crate) fn require(self, ordering: bool) -> crate::error::Result<()> {
         let s = self.storage_type();
         if let DataType::Composite(id) = s.element().unwrap_or(s) {
             return composite::get(id).map_or(Ok(()), |c| c.shape.check_comparable(!ordering));
         }
-        if s != DataType::Json && s != DataType::Jsonpath && s.element() != Some(DataType::Json) && s.element() != Some(DataType::Jsonpath) {
+        if !matches!(s.element().unwrap_or(s), DataType::Json | DataType::Jsonpath | DataType::Xml) {
             return Ok(());
         }
         let what = if ordering { "an ordering" } else { "an equality" };
@@ -748,6 +768,9 @@ pub enum Value {
     Inet(Inet),
     /// Tablica (`integer[]` itd.). W `Box`, żeby nie powiększać `Value`.
     Array(Box<Array>),
+    /// `MONEY`: kwota w setnych częściach waluty.
+    Money(Money),
+    Xml(Xml),
     /// Numer obiektu w `pg_catalog`.
     Oid(u32),
     /// `regclass`, `regtype`...: numer i nazwa obiektu.
@@ -769,7 +792,7 @@ macro_rules! value_from {
 value_from!(bool => Boolean, i16 => SmallInt, i32 => Integer, i64 => BigInt, f64 => Double,
             &str => Text, String => Text, &[u8] => Bytea, Vec<u8> => Bytea, Numeric => Numeric,
             Json => Json, Jsonb => Jsonb, Interval => Interval, TsVector => TsVector, TsQuery => TsQuery,
-            Vector => Vector, HalfVec => HalfVec, SparseVec => SparseVec, BitString => Bit, TimeTz => TimeTz, Inet => Inet);
+            Vector => Vector, HalfVec => HalfVec, SparseVec => SparseVec, BitString => Bit, TimeTz => TimeTz, Inet => Inet, Money => Money, Xml => Xml);
 
 impl From<Array> for Value {
     fn from(a: Array) -> Value {
@@ -835,6 +858,8 @@ impl fmt::Display for Value {
             Value::Multirange(m) => write!(f, "{m}"),
             Value::TimeTz(t) => write!(f, "{t}"),
             Value::Inet(a) => write!(f, "{a}"),
+            Value::Money(m) => write!(f, "{m}"),
+            Value::Xml(x) => write!(f, "{x}"),
             Value::Oid(n) => write!(f, "{n}"),
             Value::Reg(r) => write!(f, "{r}"),
         }
@@ -981,6 +1006,8 @@ impl Value {
             Value::Uuid(_) => DataType::Uuid,
             Value::TimeTz(_) => DataType::TimeTz(6),
             Value::Inet(a) => if a.is_cidr() { DataType::Cidr } else { DataType::Inet },
+            Value::Money(_) => DataType::Money,
+            Value::Xml(_) => DataType::Xml,
             Value::Oid(_) => DataType::Oid,
             Value::Reg(r) => DataType::Reg(r.kind),
             Value::Json(_) => DataType::Json,
@@ -1034,6 +1061,7 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
             order(a).cmp(&order(b))
         }
         (Value::Inet(a), Value::Inet(b)) => a.compare(b),
+        (Value::Money(a), Value::Money(b)) => a.cmp(b),
         (Value::Interval(a), Value::Interval(b)) => a.span().cmp(&b.span()),
         // kolejność postaci binarnej – nasza, nie PostgreSQL (opis w tsearch.rs); równość jak w PostgreSQL
         (Value::TsVector(a), Value::TsVector(b)) => {
@@ -1184,6 +1212,8 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         }
         DataType::Reg(k) => super::pg::parse_reg(k, s),
         DataType::Inet | DataType::Cidr => Inet::parse(s, t == DataType::Cidr).map(Value::Inet),
+        DataType::Money => Money::parse(s).map(Value::Money),
+        DataType::Xml => Xml::parse(s).map(Value::Xml),
         DataType::Uuid => parse_uuid(s).map(Value::Uuid).ok_or_else(|| invalid_input(t, s)),
         DataType::Json => Json::parse(s).map(Value::Json),
         DataType::Jsonb => Jsonb::parse(s).map(Value::Jsonb),
@@ -1452,7 +1482,10 @@ pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
         || (from.element().is_some_and(DataType::is_number) && to.is_vector());
     let clocks = (from.is_clock() || matches!(from, DataType::Timestamptz(_))) && matches!(to, DataType::TimeTz(_)) || (from.is_clock() && to.is_clock());
     let rows = matches!((from, to), (DataType::Record, DataType::Composite(_)) | (DataType::Composite(_), DataType::Record));
+    let exact = |t: DataType| t.is_int() || matches!(t, DataType::Numeric(_));
+    let money = matches!((from, to), (DataType::Money, DataType::Numeric(_))) || (exact(from) && to == DataType::Money);
     from.general() == to.general()
+        || money
         || arrays
         || rows
         || clocks
@@ -1488,6 +1521,8 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
                 }
                 // jak funkcja `text(inet)`: maska także przy pojedynczym adresie
                 Value::Inet(a) => a.full_text(),
+                // z deklaracją, której wynik zapytania nie pokazuje
+                Value::Xml(x) => x.as_str().into(),
                 v => v.to_string(),
             };
             match t {
@@ -1533,6 +1568,9 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
         (Value::Reg(r), DataType::Integer) => Ok(Value::Integer(r.oid as i32)),
         (Value::Oid(n), DataType::BigInt) => Ok(Value::BigInt(n.into())),
         (Value::Reg(r), DataType::BigInt) => Ok(Value::BigInt(r.oid.into())),
+        (Value::Money(m), DataType::Numeric(_)) => fit(m.to_numeric()?, to),
+        (v, DataType::Money) if v.as_i64().is_some() => Money::from_int(v.as_i64().unwrap_or_default()).map(Value::Money),
+        (v @ Value::Numeric(_), DataType::Money) => Money::from_numeric(v).map(Value::Money),
         (Value::Inet(a), DataType::Cidr) => Ok(Value::Inet(a.network())),
         (Value::Inet(a), DataType::Inet) => Ok(Value::Inet(a.as_inet())),
         (v @ (Value::Time(_) | Value::TimeTz(_)), DataType::TimeTz(_)) => fit(Value::TimeTz(as_timetz(&v)), to),

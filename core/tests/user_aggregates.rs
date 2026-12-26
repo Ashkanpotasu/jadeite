@@ -168,7 +168,7 @@ fn wrong_definitions_and_calls() {
         ("CREATE OR REPLACE FUNCTION total(int) RETURNS int LANGUAGE sql AS 'SELECT 1'", "42809 cannot change routine kind of \"total\""),
         ("CREATE OR REPLACE AGGREGATE total(int) (SFUNC = add, STYPE = int, FINALFUNC = float8)", "42P13 cannot change return type of existing function"),
         ("CREATE AGGREGATE y(anyelement) (SFUNC = array_append, STYPE = anyarray)", "0A000 type \"anyelement\" is not supported yet"),
-        ("SELECT '1'::money", "0A000 type \"money\" is not supported yet"),
+        ("SELECT '1'::macaddr", "0A000 type \"macaddr\" is not supported yet"),
         ("DROP FUNCTION total(int)", "42809 total(integer) is an aggregate function"),
         ("DROP AGGREGATE plain(int)", "42809 function plain(integer) is not an aggregate"),
         ("DROP AGGREGATE nope(int)", "42883 aggregate nope(integer) does not exist"),

@@ -180,7 +180,7 @@ impl From<io::Error> for Error {
 pub(crate) fn unknown_type(name: &crate::sql::ast::ObjectName) -> Error {
     const MISSING: &[&str] = &[
         "any", "anyarray", "anycompatible", "anycompatiblearray", "anycompatiblemultirange", "anycompatiblenonarray", "anycompatiblerange",
-        "anyelement", "anyenum", "anymultirange", "anynonarray", "anyrange", "internal", "macaddr", "macaddr8", "money", "xml",
+        "anyelement", "anyenum", "anymultirange", "anynonarray", "anyrange", "internal", "macaddr", "macaddr8",
     ];
     let text = &name.name.text;
     if name.schema_str().is_none_or(|s| s == "pg_catalog") && MISSING.contains(&text.as_str()) {
