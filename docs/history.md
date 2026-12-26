@@ -1867,4 +1867,14 @@ strony i pliki, fuzzing, zmiany schematu, partycje, uprawnienia, RLS, kilku pisz
 
 ## Przygotowanie wydania 0.13.0 (26 grudnia 2026)
 
-Kod taki sam jak po 25f, więc jego próby są ważne. Nowe porównanie z H2 i SQLite (koniec `benchmarks.md`), wersja w README i na stronie. Suma plików opublikowanych w grudniu to 284,5 MB z 300 MB, a 0.13.0 zajmie ok. 45 MB, dlatego publikacja czeka na styczeń.
+Kod taki sam jak po 25f, więc jego próby są ważne. Nowe porównanie z H2 i SQLite (koniec `benchmarks.md`), wersja w README i na stronie. Suma plików opublikowanych w grudniu to 284,5 MB z 300 MB, a 0.13.0 zajmie ok. 45 MB. Najpierw publikacja miała z tego powodu czekać na styczeń, ale właściciel postanowił wydać ją 26 grudnia.
+
+## 26a: braki z Pagili (26 grudnia 2026)
+
+Zrzut bazy Pagila wczytywał się w 25f bez dwóch instrukcji z 482. Obie dotyczyły pełnego tekstu.
+
+- **`tsvector_update_trigger(kolumna, konfiguracja, teksty...)`** to gotowa funkcja wyzwalacza z PostgreSQL: przy każdym `INSERT` i przy `UPDATE`, który ustawia któryś z tekstów, wpisuje do wiersza ich wektor. Teksty są dzielone osobno, a numery pozycji biegną przez wszystkie
+  (stop-słowo na końcu tytułu też zajmuje miejsce, więc to nie to samo co `||` dwóch wektorów). Funkcja jest w silniku, nie w katalogu; w opisie wyzwalacza ma schemat `pg_catalog`, więc format pliku się nie zmienił. Wersja 0.13.0 otworzy taki plik, ale zapis do tej tabeli da w niej błąd 42883.
+- **`USING gist` na `tsvector`** buduje GIN i ostrzega, tak jak `USING hash` buduje B+drzewo. GiST w PostgreSQL trzyma skrót słów i odsiewa pomyłki na wierszu, GIN trzyma same słowa: wynik zapytań jest ten sam, a osobna budowa indeksu nic by aplikacji nie dała. `pg_get_indexdef` pokazuje prawdę, czyli `USING gin`.
+- `tsvector_update_trigger_column` → 0A000: nazwę konfiguracji bierze z kolumny typu `regconfig`, a takich kolumn nie mamy.
+- Testy: `tests/tsvector_trigger.rs` (losowe zmiany w zwykłej i partycjonowanej tabeli wobec wektora liczonego osobno), tabela z tym wyzwalaczem w `schema_changes.rs`, sonda `tsvector_trigger.sql`.

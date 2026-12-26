@@ -127,7 +127,7 @@ fn definition_errors() {
         ("USING gist (r WITH @>)", "42809"),
         ("USING gist (a WITH &&)", "42883"),
         ("USING gist (j WITH =)", "42704"),
-        ("USING gist (v WITH =)", "0A000"),
+        ("USING gist (v WITH =)", "42809"),
         ("USING gist (a DESC WITH =)", "0A000"),
         ("USING gin (r WITH &&)", "0A000"),
         ("USING tree (r WITH &&)", "42704"),

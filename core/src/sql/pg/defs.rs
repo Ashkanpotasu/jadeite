@@ -228,7 +228,7 @@ impl Dump {
             out += &format!(" WHEN (({when}))");
         }
         let args: Vec<_> = tr.args.iter().map(|a| literal(a)).collect();
-        let visible = self.procs().any(|p| p.schema == tr.function_schema && p.name == tr.function && p.own.is_some() && self.proc_visible(p));
+        let visible = tr.function_schema == "pg_catalog" || self.procs().any(|p| p.schema == tr.function_schema && p.name == tr.function && p.own.is_some() && self.proc_visible(p));
         out + &format!(" EXECUTE FUNCTION {}({})", self.qualified(visible, &tr.function_schema, &tr.function), args.join(", "))
     }
 

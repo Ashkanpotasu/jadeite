@@ -495,7 +495,8 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
                         TriggerLevel::Statement => "STATEMENT",
                     };
                     let args: Vec<String> = tr.args.iter().map(|a| format!("'{}'", a.replace('\'', "''"))).collect();
-                    let stmt = format!("EXECUTE FUNCTION {}.{}({})", tr.function_schema, tr.function, args.join(", "));
+                    let schema_of = if tr.function_schema == "pg_catalog" { String::new() } else { format!("{}.", tr.function_schema) };
+                    let stmt = format!("EXECUTE FUNCTION {schema_of}{}({})", tr.function, args.join(", "));
                     let cond = tr.when.as_ref().map_or(Value::Null, |(_, s)| text(s));
                     let transition = |n: &Option<String>| n.as_ref().map_or(Value::Null, text);
                     for (idx, (bit, event)) in [(TRIG_INSERT, "INSERT"), (TRIG_DELETE, "DELETE"), (TRIG_UPDATE, "UPDATE")].into_iter().enumerate() {

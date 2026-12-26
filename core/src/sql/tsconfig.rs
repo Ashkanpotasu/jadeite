@@ -161,8 +161,12 @@ impl Config {
     /// Leksemy tekstu z numerami pozycji (od 1; stop-słowo zajmuje pozycję, słowo dłuższe niż 2047 bajtów jest
     /// pomijane – PostgreSQL zgłasza wtedy tylko ostrzeżenie).
     pub(crate) fn lexemes(self, text: &str) -> Vec<(u32, Option<String>)> {
+        self.lexemes_after(text, 0)
+    }
+
+    /// Jak [`Config::lexemes`], ale numery idą dalej od `pos`.
+    fn lexemes_after(self, text: &str, mut pos: u32) -> Vec<(u32, Option<String>)> {
         let mut out = Vec::new();
-        let mut pos = 0u32;
         for t in tsparse::tokenize(text) {
             if t.text.len() >= MAX_LEXEME {
                 continue;
@@ -176,8 +180,18 @@ impl Config {
     }
 
     pub(crate) fn to_tsvector(self, text: &str) -> Result<TsVector> {
-        let words = self
-            .lexemes(text)
+        self.join([text].into_iter())
+    }
+
+    /// Wektor z kilku tekstów (`tsvector_update_trigger`): każdy jest dzielony osobno, a pozycje biegną przez wszystkie.
+    pub(crate) fn join<'t>(self, texts: impl Iterator<Item = &'t str>) -> Result<TsVector> {
+        let mut last = 0;
+        let mut lexemes = Vec::new();
+        for text in texts {
+            lexemes.extend(self.lexemes_after(text, last));
+            last = lexemes.last().map_or(0, |l| l.0);
+        }
+        let words = lexemes
             .into_iter()
             .filter_map(|(pos, w)| {
                 let pos = pos.min(u32::from(MAX_POS)) as u16;

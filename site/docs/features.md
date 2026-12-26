@@ -334,6 +334,7 @@ PostgreSQL full-text search, checked against a real PostgreSQL 19 server:
 - **Configurations:** `simple` and 31 languages, as in PostgreSQL 19, using the latest Snowball stemmers. Polish
   has its own stop-word list, which PostgreSQL lacks.
 - **Indexes:** GIN on a `tsvector` column or on an expression such as `to_tsvector('polish', body)`.
+- **Keeping the column up to date:** a generated column (`GENERATED ALWAYS AS (to_tsvector('english', body)) STORED`) or the trigger function `tsvector_update_trigger` (0.14.0).
 
 ```sql
 CREATE TABLE doc (id INT PRIMARY KEY, title TEXT, body TEXT, v TSVECTOR);

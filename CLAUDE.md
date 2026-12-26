@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (26 grudnia 2026): 0.12.0 opublikowane w Maven Central. Wersje w repozytorium podbite do `0.13.0-SNAPSHOT` (Java)
-i `0.13.0` (crate-y), format 29, protokół 27. Kroki 25 i audyt przed wydaniem (25f) są gotowe; 0.13.0 jest przygotowane do wydania, ale limit Maven Central pozwala je opublikować dopiero w styczniu 2027 (`RELEASING.md`): tag stawia właściciel, a gdy data będzie inna niż 1 stycznia, trzeba ją poprawić w `CHANGELOG.md`, `RELEASING.md` i tabeli wersji.
+Stan (26 grudnia 2026): tag `v0.13.0` wypchnięty, właściciel publikuje 0.13.0 tego dnia (mimo limitu Maven Central, `RELEASING.md`; gdyby portal odmówił, popraw datę w `CHANGELOG.md`, `RELEASING.md` i tabeli wersji).
+Wersje w repozytorium podbite do `0.14.0-SNAPSHOT` (Java) i `0.14.0` (crate-y), format 29, protokół 27: oba są już wydane, więc następna zmiana formatu to 30, a protokołu 28. Krok 26a gotowy; sonda `tsvector_trigger.sql` czeka na `.expected`.
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
 (domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
@@ -34,7 +34,7 @@ i `0.13.0` (crate-y), format 29, protokół 27. Kroki 25 i audyt przed wydaniem 
 **Decyzje z nocy** (Claude wybrał je sam, właściciel przejrzał i zatwierdził 25 grudnia 2026; kazał dorobić tylko trzy braki: `INSERT` do części kolumny, dowolny operator z `ANY`/`ALL`, `RENAME` funkcji i agregatów; zrobione tego samego dnia. Zgoda na samodzielne commity wygasła):
 - 24b: typy złożone można zagnieżdżać do 24 poziomów i 10 000 atrybutów razem (PostgreSQL nie ma takiego limitu); `ADD`/`DROP ATTRIBUTE` jest odrzucane (2BP01), gdy przestałby działać widok albo zapisane wyrażenie.
 - 24c: własnych zakresów (`CREATE TYPE ... AS RANGE`) nie ma (0A000), tylko 6 wbudowanych; granice bez `infinity`, bo nasze daty jej nie znają (zamiast niej brak granicy).
-- 24d: indeks `gist` tylko dla zakresów i zwykłych typów (bez `tsvector` i geometrii); klasy z `btree_gist` są wbudowane, więc nie trzeba rozszerzenia (w PostgreSQL trzeba); `WITHOUT OVERLAPS` i `PERIOD` → 0A000.
+- 24d: indeks `gist` tylko dla zakresów i zwykłych typów (bez geometrii; `tsvector` od 0.14.0 jako GIN); klasy z `btree_gist` są wbudowane, więc nie trzeba rozszerzenia (w PostgreSQL trzeba); `WITHOUT OVERLAPS` i `PERIOD` → 0A000.
 - 24e: powiadomienia tylko w obrębie procesu (albo serwera), w pamięci; ponad 64 MiB nieodebranych dla jednej sesji → `NOTIFY` daje 54000; bez numeru nadawcy.
 - 24f: `<<`, `<<=` itd. na adresach nie używają indeksu (brak klasy `gist` dla `inet`); `getColumnType` dla `timetz` to `TIME_WITH_TIMEZONE`, jak u nas przy `timestamptz` (pgjdbc: `TIME`); `macaddr` nie ma.
 - 24g: typy znane PostgreSQL, a u nas nie (`xml`, `macaddr`, `anyelement`...), dają 0A000 zamiast 42704; klasy z `btree_gin` są wbudowane (jak `btree_gist`); agregaty z `ORDER BY` w argumentach, `HYPOTHETICAL` i z `anyelement` → 0A000, nazwy wbudowanej funkcji nie można przeciążyć; opcje dla równoległości i ruchomych okien przyjmowane bez skutku.
@@ -130,7 +130,7 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 | 0.10.0 (23 grudnia 2026) | wiele schematów, `ENUM` i domeny, tabele tymczasowe, kolumny generowane, `COMMENT ON`, `EXPLAIN ANALYZE`, `CREATE TABLE AS`, `DISTINCT ON`, `PRIMARY KEY DEFERRABLE`, kilka instrukcji w wywołaniu JDBC, przewijany wynik, Spring Data JDBC, Quarkus, Micronaut, jOOQ z generatorem, fuzzing i testy deterministyczne (format 26, protokół 24) |
 | 0.11.0 (24 grudnia 2026) | ok. 90 funkcji, blokady doradcze, zestawy grupowania i `WITHIN GROUP`, `RETURNING old/new`, `CREATE TABLE (LIKE)`, `NULLS NOT DISTINCT`, wiersz jako wartość, SQL/JSON, `COPY`, wczytywanie `pg_dump`, szybsze trwałe commity i sprawiedliwsza kolejka przy zapisie z wielu wątków (format 27, protokół 25) |
 | 0.12.0 (25 grudnia 2026) | typy złożone, zakresy, `EXCLUDE` i `gist`, `inet`/`cidr`/`timetz`, `LISTEN`/`NOTIFY`, `CREATE AGGREGATE`, kolumny `VIRTUAL`, GIN na kilku kolumnach, dowolny operator z `ANY`/`ALL`, `RENAME` funkcji (format 28, protokół 26) |
-| 0.13.0 (1 stycznia 2027) | role, uprawnienia i RLS, logowanie rolą, partycje, `pg_catalog`, `oid`/`reg*`, `concurrentWrites=true`, `money` i `xml`, `lz4_flex` 1.0 (format 29, protokół 27) |
+| 0.13.0 (26 grudnia 2026) | role, uprawnienia i RLS, logowanie rolą, partycje, `pg_catalog`, `oid`/`reg*`, `concurrentWrites=true`, `money` i `xml`, `lz4_flex` 1.0 (format 29, protokół 27) |
 
 ### Kroki wersji 0.6.0 i 0.7.0
 
@@ -234,7 +234,11 @@ Decyzje właściciela do 25a (25 grudnia 2026): role, uprawnienia i skróty hase
 5. ✅ **25e** `money` i `xml`: funkcje SQL/XML, `xpath`, `XMLTABLE`, `java.sql.SQLXML` (format 29; własny parser, bez nowej zależności; 26 grudnia 2026).
 6. ✅ **25f** Audyt, próba przejścia z 0.12.0, próby z aplikacjami, odzyskana szybkość prostych zmian danych, `lz4_flex` 1.0 (26 grudnia 2026).
 
-Bez terminu: `INSERT ... ON CONFLICT DO SELECT` (nowość PostgreSQL 19, zauważona przy 25a4), `CREATE OPERATOR`, własne konfiguracje pełnego tekstu, a z prób 25f: `tsvector_update_trigger`, `gist` na `tsvector` (obu brakuje do pełnego wczytania Pagili) i `information_schema._pg_truetypid` (oryginalny generator jOOQ).
+### Plan 0.14.0 (zbierany)
+
+1. ✅ **26a** Braki z Pagili: `tsvector_update_trigger` i `USING gist` na `tsvector`; cały zrzut wczytuje się bez pominięć (bez zmiany formatu; 26 grudnia 2026).
+
+Bez terminu: `INSERT ... ON CONFLICT DO SELECT` (nowość PostgreSQL 19, zauważona przy 25a4), `CREATE OPERATOR`, własne konfiguracje pełnego tekstu, a z prób 25f: `information_schema._pg_truetypid` (oryginalny generator jOOQ).
 
 Poza planem: dialekt MariaDB, Java 8/11.
 
@@ -346,7 +350,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/routine.rs` | Funkcje użytkownika (0.9.0, 21c): `Function`, `Vars` (argumenty widoczne w treści), parametry (`Param`, `Header`), wybór wariantu (`choose`), `CREATE`/`DROP`, wykonanie (`Host::call`: plan treści z pamięci, osobny `Cx`, limit stosu z `stack.rs`), komunikaty `Notice`/`collect_notices` (szybka ścieżka bez `RefCell` przy braku komunikatów); testy `tests/{functions,function_rows}.rs` |
 | `src/sql/plpgsql.rs` | PL/pgSQL (0.9.0, 21d–21g): drzewo instrukcji (`Code`, `Stmt`, `Snippet` = kawałek SQL) i wykonanie (`Run`, w tym DML, `RETURNING INTO`, `FOR ... IN DML`, sekwencje, `EXCEPTION`, `EXECUTE`, kursory, `COMMIT`); testy `tests/{plpgsql,procedures}.rs` |
 | `src/sql/parser/plpgsql.rs`, `plpgsql/conditions.rs` | Treść PL/pgSQL → `Code` (wyrażenia czyta zwykły parser); nazwy błędów PostgreSQL ↔ SQLState |
-| `src/sql/trigger.rs` | Wyzwalacze (0.9.0, 21e, 21f, 21h3): `CREATE`/`DROP`/`ALTER ... RENAME TO` na tabelach i widokach, `WHEN`, `RowRunner` (`BEFORE` i `INSTEAD OF`), `fire_statement`, `fire_after_row`, `Transitions` (`REFERENCING`), `Pending` (odłożone), `check`; testy `tests/{triggers,trigger_kinds}.rs` |
+| `src/sql/trigger.rs` | Wyzwalacze (0.9.0, 21e, 21f, 21h3; wbudowana `tsvector_update_trigger` 26a, testy `tests/tsvector_trigger.rs`, `JADEITE_WORDS_ROUNDS`/`SEED`, zgodność CI w `data/postgres/tsvector_trigger.sql`): `CREATE`/`DROP`/`ALTER ... RENAME TO` na tabelach i widokach, `WHEN`, `RowRunner` (`BEFORE` i `INSTEAD OF`), `fire_statement`, `fire_after_row`, `Transitions` (`REFERENCING`), `Pending` (odłożone), `check`; testy `tests/{triggers,trigger_kinds}.rs` |
 | `src/sql/composite.rs` | Typy złożone (0.12.0, 24b): `CompositeDef`, `Composite` (w `DomainMap` obok domen), `parse`/`convert`/`bind_cast`, zapis w wierszu (`encode`/`decode`), `check_params`, limity zagnieżdżenia; `CREATE`/`ALTER TYPE` w `ddl.rs`, zmiana nazwy atrybutu w tekstach w `labels.rs`; testy `tests/composite_types.rs` (`JADEITE_COMPOSITE_ROUNDS`/`SEED`), Java `StructTest`, zgodność CI w `data/postgres/composite.sql` |
 | `src/sql/range.rs`, `rangefn.rs` | Zakresy (0.12.0, 24c): `RangeKind` (6 rodzajów), `Range`, `Multirange`, działania na listach zakresów (zakres = lista z najwyżej jednym elementem), zapis i klucz; `rangefn` = wiązanie i wykonanie funkcji i operatorów (`Scalar::Range`); testy `tests/ranges.rs` (`JADEITE_RANGE_ROUNDS`/`SEED`), Java `RangeTest`, zgodność CI w `data/postgres/range.sql` |
 | `src/sql/gist.rs` | Indeks zakresów i `EXCLUDE` (0.12.0, 24d): `Op`, zapis wpisu (`entry`, poziomy według długości), `Query` (szukanie i szacowanie; w planie jako `gin::Plan::Spans`), `conflict`, `check`; testy `tests/exclusion.rs` (`JADEITE_EXCLUDE_ROUNDS`/`SEED`), Java `ExclusionTest`, zgodność CI w `data/postgres/exclusion.sql` |
@@ -1262,6 +1266,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Kilku piszących naraz (0.13.0, 25d, `concurrentWrites`)**: transakcja ma pisarza tylko na czas instrukcji i commitu; pomiędzy nimi jej strony są prywatne, a `WriteView::resume` przenosi je na nowszy stan albo nanosi od nowa listę zmian (`draft::Log`). Dlatego **zmiana strony, która nie idzie przez `insert`/`delete` B+drzewa, musi wołać `note_unlogged`** (inaczej zginie),
   a **nowa droga zapisu wierszy musi, oprócz `rowlock::write`, sprawdzić klucz i wartości `UNIQUE` przed wstawieniem i zablokować je po nim** (`exec::check_key`/`hold_key`, `claim_value`; odwrotna kolejność blokuje cudzy wiersz). Kto trafi na blokadę, cofa całą instrukcję i wykonuje ją od nowa, więc to, co instrukcja robi poza stronami (komunikaty, powiadomienia, blokady doradcze),
   musi się cofać w `Temp::undo_statement`. Nowa instrukcja, która potrzebuje bazy dla siebie, idzie przez bramkę (`rowlock::pass_gate`). Blokady oddawaj dopiero po opublikowaniu commitu, nigdy przed fsync: wcześniejsze oddanie gubi zmiany. Bez opcji ta droga ma nie kosztować nic poza jednym sprawdzeniem.
+- **Wbudowana funkcja wyzwalacza (0.14.0, 26a, `trigger::Handler`)**: `tsvector_update_trigger` nie ma wpisu w katalogu; wyzwalacz ma w opisie schemat `pg_catalog`, a liczy ją `update_tsvector`. Kod, który szuka funkcji wyzwalacza po nazwie, musi najpierw spytać `is_builtin`.
 - **`xml` i `money` (0.13.0, 25e)**: składnia SQL/XML używa węzła `Expr::Json` (`JsonSyntax::Xml`), więc przejścia po wyrażeniach działają bez zmian, a po związaniu to zwykłe `Bound::Call` z nazwami elementów w pierwszym argumencie. Nazwa elementu wzięta z kolumny bez `AS` musi zgłosić się przez `Recorder::item`, inaczej `RENAME COLUMN` zmieniłby XML w widoku.
   Waluta jedzie w `SessionZone` razem ze strefą, więc „czy sesja jest zwyczajna” pytaj przez `zone::is_default()`, a `is_utc()` tylko o strefę; tekst zależny od waluty zgłasza `zone::depends_on_types`, tak jak strefę.
   `Xml::trusted` tylko dla tekstu, który na pewno jest poprawny; reszta przez `Xml::parse`. Do Javy oba typy idą jak `ENUM` (kolumna z nazwą typu), ale wartość `money` ma własny znacznik (grosze i tekst), a wyjątki dla nich rozpoznaje `Wire.isText`. Parsery Javy w `JadeiteSQLXML` mają wyłączone DTD i zewnętrzne encje: nowy musi mieć to samo.
@@ -1382,14 +1387,14 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - `xml` (25e): bez `cursor_to_xml`, `xmlvalidate`, `DEFAULT` w `XMLNAMESPACES` i encji z DTD; dokument do 256 poziomów, XPath do 60 poziomów zagnieżdżenia; `money` bez walut o innej liczbie miejsc niż dwa (jen) i bez `avg` (jak PostgreSQL).
 - Typy złożone (24b): do 24 poziomów zagnieżdżenia; `ALTER ATTRIBUTE ... TYPE` tylko, gdy żadna kolumna nie używa typu (jak PostgreSQL); generator jOOQ widzi taką kolumnę jako `OTHER`.
 - Zakresy (24c): tylko 6 wbudowanych rodzajów, granice bez `infinity`.
-- `gist` (24d): zapytanie używa indeksu, gdy każda zwykła część ma `= stała` (`(room, during)` nie pomaga samemu `during`), nigdy w JOIN-ie; bez `INCLUDE`, `spgist`, `tsvector`; `EXCLUDE (a WITH <>)` bez części z `=` albo zakresem czyta przy każdym zapisie cały indeks.
+- `gist` (24d): zapytanie używa indeksu, gdy każda zwykła część ma `= stała` (`(room, during)` nie pomaga samemu `during`), nigdy w JOIN-ie; bez `INCLUDE`, `spgist`, `tsquery`; na `tsvector` powstaje GIN z ostrzeżeniem (26a), więc nie razem z zakresem; `EXCLUDE (a WITH <>)` bez części z `=` albo zakresem czyta przy każdym zapisie cały indeks.
 - Funkcje w liście SELECT (20e): `INSERT ... VALUES` z taką funkcją i `DEFAULT` w tym samym wierszu → `0A000`.
   `LATERAL (SELECT ...)` nie może czytać zapytania zewnętrznego dalej niż tabele po lewej (`0A000`).
 - GIN: bez `IS NULL`, `fastupdate`, parametrów klas operatorów i `gin_pending_list_limit`; `ENUM` tylko z `=` i `IN`; `j <@ stała` bez indeksu (jak w PostgreSQL);
   wpis na parę (term, wiersz) – indeks większy niż w PostgreSQL (tam skompresowane listy wierszy); klucze wierszy z indeksu zbierane
   w pamięci przed odczytem pierwszego wiersza (`LIMIT` nie przerywa zbierania). JDBC `getIndexInfo` nie odróżnia GIN (kolumna `TYPE` =
   `tableIndexOther` jak w pgjdbc; protokół bez zmian), API Rusta tak (`IndexInfo::method`).
-- Pełny tekst (8c1): brak `CREATE TEXT SEARCH CONFIGURATION`/słowników,
+- Pełny tekst (8c1): brak `tsvector_update_trigger_column` (nie ma kolumn typu `regconfig`), `CREATE TEXT SEARCH CONFIGURATION`/słowników,
   `ts_stat`, `ts_rewrite`, `ts_debug`, `ts_lexize`, `ts_parse`; domyślna konfiguracja (`default_text_search_config`) to zawsze `english`.
   Litery spoza ASCII rozpoznajemy wg Unicode (Rust), PostgreSQL – wg locale bazy, więc w rzadkich znakach podział może się różnić.
 - **Wersja stemmerów = część formatu danych**: nowa wersja `snowball_stemmers_rs` może dać inne leksemy, a wtedy zapisane `tsvector`

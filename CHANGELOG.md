@@ -6,7 +6,14 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
-## [0.13.0] – 2027-01-01
+## [0.14.0] – unreleased
+
+### Added
+
+- **`tsvector_update_trigger`**, the built-in trigger function of PostgreSQL that keeps a `tsvector` column up to date: `CREATE TRIGGER t BEFORE INSERT OR UPDATE ON film FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger(fulltext, 'pg_catalog.english', title, description)`. An unqualified call now means this function, also when the database has its own function with the same name; existing triggers keep the function they were created with.
+- `CREATE INDEX ... USING gist` on a `tsvector` column. The index is built as GIN, which finds the same rows, and the statement gives a warning. Together with the trigger function, a `pg_dump` file of the Pagila sample database now loads completely.
+
+## [0.13.0] – 2026-12-26
 
 **Upgrading from 0.12.0:** open the database with 0.13.0; no conversion is needed. Creating or altering schema objects upgrades the file to format 29, which 0.12.0 cannot open, so make a backup first.
 

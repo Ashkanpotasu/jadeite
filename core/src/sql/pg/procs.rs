@@ -1209,6 +1209,7 @@ pub const PROCS: &str = "\
 3938 tstzrange tstzrange timestamptz,timestamptz,text fiff
 3625 tsvector_concat tsvector tsvector,tsvector fitf
 3326 tsvector_to_array _text tsvector fitf
+3752 tsvector_update_trigger trigger - fvff
 3610 tsvectorin tsvector cstring fitf
 3611 tsvectorout cstring tsvector fitf
 3639 tsvectorrecv tsvector internal fitf

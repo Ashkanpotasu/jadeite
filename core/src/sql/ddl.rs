@@ -2808,14 +2808,15 @@ fn gist_class(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<()> {
         Money => "gist_cash_ops",
         Bit(_) => "gist_bit_ops",
         VarBit(_) => "gist_vbit_ops",
-        TsVector | TsQuery => return Err(sql_err_at("0A000", format!("GiST indexes on type {} are not supported yet", ty.base_name()), pos)),
+        TsVector => "tsvector_ops",
+        TsQuery => return Err(sql_err_at("0A000", "GiST indexes on type tsquery are not supported yet", pos)),
         _ => {
             let msg = format!("data type {} has no default operator class for access method \"gist\"", ty.shown());
             return Err(sql_err_at("42704", msg, pos));
         }
     };
     match opclass {
-        Some(n) if n.text != class && (n.text.starts_with("gist_") || matches!(n.text.as_str(), "range_ops" | "multirange_ops")) => {
+        Some(n) if n.text != class && (n.text.starts_with("gist_") || matches!(n.text.as_str(), "range_ops" | "multirange_ops" | "tsvector_ops")) => {
             Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {}", n.text, ty.shown()), n.pos))
         }
         Some(n) if n.text != class => {
@@ -2834,6 +2835,7 @@ fn exclusion_op(method: AccessMethod, ty: DataType, (op, pos): (BinOp, usize)) -
         return Err(sql_err_at("42883", format!("operator does not exist: {name} {} {name}", known.text()), pos));
     }
     let member = match known {
+        gist::Op::Equal | gist::Op::NotEqual if method == AccessMethod::Gist && ty.storage_type() == DataType::TsVector => false,
         gist::Op::Equal => true,
         _ if method != AccessMethod::Gist => false,
         gist::Op::NotEqual => !range,
@@ -2927,6 +2929,7 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
     let mut gin_ops = Vec::new();
     let mut vector_ops = None;
     let mut operators = Vec::new();
+    let mut full_text = None;
     for (i, ((p, opclass), coll_name)) in parts.iter().zip(opclasses).zip(collations).enumerate() {
         let opt = match exclude.is_empty() {
             true => catalog::KeyOpt { desc: options[i].0, nulls_first: options[i].1 },
@@ -2938,7 +2941,11 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
                 let mut ops = None;
                 match method {
                     AccessMethod::Hnsw => vector_ops = Some(hnsw_ops(t.columns[c].ty, opclass.as_ref(), n.pos)?),
-                    AccessMethod::Gist => gist_class(t.columns[c].ty, opclass.as_ref(), n.pos)?,
+                    AccessMethod::Gist => {
+                        gist_class(t.columns[c].ty, opclass.as_ref(), n.pos)?;
+                        ops = Ops::default_for(t.columns[c].ty);
+                        full_text = full_text.or((ops == Some(Ops::TsVector)).then_some(n.pos));
+                    }
                     _ => ops = index_ops(gin, t.columns[c].ty, opclass.as_ref(), n.pos)?,
                 }
                 if let Some(&op) = exclude.get(i) {
@@ -2964,7 +2971,11 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
                 let mut ops = None;
                 match method {
                     AccessMethod::Hnsw => vector_ops = Some(hnsw_ops(ty, opclass.as_ref(), *pos)?),
-                    AccessMethod::Gist => gist_class(ty, opclass.as_ref(), *pos)?,
+                    AccessMethod::Gist => {
+                        gist_class(ty, opclass.as_ref(), *pos)?;
+                        ops = Ops::default_for(ty);
+                        full_text = full_text.or((ops == Some(Ops::TsVector)).then_some(*pos));
+                    }
                     _ => ops = index_ops(gin, ty, opclass.as_ref(), *pos)?,
                 }
                 if let Some(&op) = exclude.get(i) {
@@ -2997,13 +3008,20 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
     };
     let mut ix = Index::new(String::new(), unique, false, list, predicate).with_options(opts).with_collations(colls).with_nulls_equal(nulls_equal);
     ix.include = include_cols;
-    if gin {
+    if let Some(pos) = full_text {
+        // pełny tekst szuka po słowach, a do tego służy GIN: znajduje te same wiersze i nie musi ich potem odsiewać jak GiST
+        if gin_ops.len() != ix.parts.len() {
+            return Err(sql_err_at("0A000", "GiST indexes on tsvector together with ranges are not supported yet", pos));
+        }
+        routine::warn("USING gist is ignored: an index on tsvector is built as GIN, which finds the same rows".into());
+    }
+    if gin || full_text.is_some() {
         ix = ix.with_gin(gin_ops);
     }
     if let Some(ops) = vector_ops {
         ix = ix.with_hnsw(hnsw::options(ops, with)?);
     }
-    if is_gist || !exclude.is_empty() {
+    if is_gist && full_text.is_none() || !exclude.is_empty() {
         ix = ix.with_gist(operators);
     }
     Ok((bound_index(w, t, ix)?, labels))

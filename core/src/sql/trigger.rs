@@ -11,11 +11,13 @@ use super::catalog::{self, CatalogCollations, Table, Trigger, View};
 use super::exec::Env;
 use super::expr::{Binder, Bound, Lookup, ScopeTable, Session, TableRow, eval_bool};
 use super::names;
+use super::parser;
 use super::plpgsql::{Shape, TriggerMeta};
 use super::privileges;
 use super::routine::{self, Function, Host, InUse};
 use super::sets::{Ctes, derived_with};
-use super::types::Value;
+use super::tsconfig::Config;
+use super::types::{DataType, Value};
 use super::zone;
 use crate::btree::Source;
 use crate::cache::lock;
@@ -262,6 +264,33 @@ fn when_row<'a>(allow_old: bool, allow_new: bool, old: Option<&'a [Value]>, new:
     }
 }
 
+/// Wbudowana funkcja wyzwalacza z PostgreSQL ([`update_tsvector`]). W opisie wyzwalacza jest zapisana ze schematem `pg_catalog`.
+const UPDATE_TSVECTOR: &str = "tsvector_update_trigger";
+
+/// Co uruchamia wyzwalacz.
+enum Handler {
+    Function(Arc<Function>),
+    UpdateTsVector,
+}
+
+fn is_builtin(tr: &Trigger) -> bool {
+    tr.function_schema == "pg_catalog" && tr.function == UPDATE_TSVECTOR
+}
+
+/// Schemat i nazwa funkcji dla nowego wyzwalacza. Wbudowana ma pierwszeństwo, bo `pg_catalog` jest zawsze pierwszy na ścieżce.
+fn named_function(w: &mut dyn PageRead, env: Env, name: &ObjectName) -> Result<(String, String)> {
+    if matches!(name.schema_str(), None | Some("pg_catalog")) {
+        match name.name.text.strip_prefix(UPDATE_TSVECTOR) {
+            Some("") => return Ok(("pg_catalog".into(), UPDATE_TSVECTOR.into())),
+            // nazwę konfiguracji bierze z kolumny typu regconfig, a takiej kolumny u nas nie ma
+            Some("_column") => return Err(sql_err_at("0A000", format!("function {}() is not supported yet", name.name.text), name.pos())),
+            _ => {}
+        }
+    }
+    let f = resolve_function(w, env, name)?;
+    Ok((f.schema.clone(), f.name().to_string()))
+}
+
 /// Znajduje bezargumentową funkcję wyzwalacza i sprawdza, że zwraca `trigger`.
 fn resolve_function(w: &mut dyn PageRead, env: Env, name: &ObjectName) -> Result<Arc<Function>> {
     let list = env.shared.objects.resolve_functions(w, env.private, env.search_path(), name.schema_str(), &name.name.text)?;
@@ -275,7 +304,10 @@ fn resolve_function(w: &mut dyn PageRead, env: Env, name: &ObjectName) -> Result
 }
 
 /// Znajduje funkcję wyzwalacza w zapamiętanym schemacie (niezależnie od `search_path`).
-fn load_trigger_function(w: &mut dyn PageRead, env: Env, tr: &Trigger) -> Result<Arc<Function>> {
+fn load_trigger_function(w: &mut dyn PageRead, env: Env, tr: &Trigger) -> Result<Handler> {
+    if is_builtin(tr) {
+        return Ok(Handler::UpdateTsVector);
+    }
     let list = env.shared.objects.functions_in(w, env.private, &tr.function_schema, &tr.function)?;
     let f = list.iter().find(|f| f.vars.list.is_empty()).cloned().ok_or_else(|| {
         sql_err("42883", format!("function {}.{}() does not exist", tr.function_schema, tr.function))
@@ -283,7 +315,58 @@ fn load_trigger_function(w: &mut dyn PageRead, env: Env, tr: &Trigger) -> Result
     if !f.is_trigger() {
         return Err(sql_err("42P17", format!("function {} must return type trigger", tr.function)));
     }
-    Ok(f)
+    Ok(Handler::Function(f))
+}
+
+/// `tsvector_update_trigger(kolumna tsvector, konfiguracja, kolumny z tekstem...)`: wpisuje do nowego wiersza wektor z tych tekstów. Przy `UPDATE` tylko
+/// wtedy, gdy instrukcja ustawia którąś z kolumn z tekstem (`updated`). Błędy i ich kolejność jak w PostgreSQL.
+fn update_tsvector(w: &mut dyn PageRead, env: Env, t: &Table, meta: &TriggerMeta, updated: &[usize], new: Option<&[Value]>) -> Result<Option<Vec<Value>>> {
+    let wrong = |what: &str| Err(sql_err("XX000", format!("{UPDATE_TSVECTOR}: {what}")));
+    if meta.level != "ROW" {
+        return wrong("must be fired for row");
+    }
+    if meta.when != "BEFORE" {
+        return wrong("must be fired BEFORE event");
+    }
+    let Some(row) = new.filter(|_| meta.op != "DELETE") else {
+        return wrong("must be fired for INSERT or UPDATE");
+    };
+    let [target, config, sources @ ..] = meta.args else {
+        return wrong("arguments must be tsvector_field, ts_config, text_field1, ...)");
+    };
+    if sources.is_empty() {
+        return wrong("arguments must be tsvector_field, ts_config, text_field1, ...)");
+    }
+    let column = |name: &String, what: &str| {
+        t.column(name).ok_or_else(|| sql_err("42703", format!("{what}column \"{name}\" does not exist")))
+    };
+    let target_at = column(target, "tsvector ")?;
+    if t.columns[target_at].ty.storage_type() != DataType::TsVector {
+        return Err(sql_err("42804", format!("column \"{target}\" is not of tsvector type")));
+    }
+    let parsed = parser::parse_name(config)?;
+    let missing = || sql_err("42704", format!("text search configuration \"{config}\" does not exist"));
+    let config = match parsed.schema_str() {
+        None => return Err(sql_err("42601", format!("text search configuration name \"{config}\" must be schema-qualified"))),
+        Some("pg_catalog") => Config::lookup(&parsed.name.text).map_err(|_| missing())?,
+        Some(s) if !env.shared.objects.schema_exists(w, env.private, s)? => return Err(sql_err("3F000", format!("schema \"{s}\" does not exist"))),
+        Some(_) => return Err(missing()),
+    };
+    let mut changed = meta.op == "INSERT";
+    let mut texts = Vec::with_capacity(sources.len());
+    for name in sources {
+        let i = column(name, "")?;
+        if !matches!(t.columns[i].ty.storage_type(), DataType::Text | DataType::Varchar(_)) {
+            return Err(sql_err("42804", format!("column \"{name}\" is not of a character type")));
+        }
+        changed |= updated.contains(&i);
+        texts.extend(row[i].as_str());
+    }
+    let mut row = row.to_vec();
+    if changed {
+        row[target_at] = Value::TsVector(config.join(texts.into_iter())?);
+    }
+    Ok(Some(row))
 }
 
 /// Tabela albo widok, który ma wyzwalacze.
@@ -444,7 +527,7 @@ pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<
                 .with_detail(format!("Column \"{}\" is a generated column.", n.text)));
         }
     }
-    let f = resolve_function(w, env, &c.function)?;
+    let (function_schema, function) = named_function(w, env, &c.function)?;
     let tr = Trigger {
         name: c.name.text.clone(),
         timing: c.timing,
@@ -456,8 +539,8 @@ pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<
         old_table: c.old_table.as_ref().map(|n| n.text.clone()),
         new_table: c.new_table.as_ref().map(|n| n.text.clone()),
         when,
-        function_schema: f.schema.clone(),
-        function: f.name().to_string(),
+        function_schema,
+        function,
         args: c.args.clone(),
         disabled: false,
         inherited: false,
@@ -561,11 +644,13 @@ pub struct RowRunner {
     event: Event,
     shape: Arc<Shape>,
     entries: Vec<Entry>,
+    /// Kolumny ustawiane przez `UPDATE`.
+    updated: Vec<usize>,
 }
 
 struct Entry {
     name: String,
-    func: Arc<Function>,
+    func: Handler,
     args: Vec<String>,
     when: Option<(Bound, bool, bool)>,
 }
@@ -598,7 +683,7 @@ impl RowRunner {
             entries.push(Entry { name: tr.name.clone(), func, args: tr.args.clone(), when });
         }
         let shape = Arc::new(t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect());
-        Ok(Some(RowRunner { timing, event, shape, entries }))
+        Ok(Some(RowRunner { timing, event, shape, entries, updated: updated_cols.to_vec() }))
     }
 
     /// Uruchamia wyzwalacze po kolei. Zwraca `Ok(None)`, gdy któryś zwrócił `NULL` (pomiń wiersz).
@@ -638,7 +723,11 @@ impl RowRunner {
                 args: &entry.args,
                 tables: None,
             };
-            let Some(ret) = host.call_trigger(w, env.settings, &entry.func, &self.shape, meta, old, new.as_deref())? else {
+            let ret = match &entry.func {
+                Handler::Function(f) => host.call_trigger(w, env.settings, f, &self.shape, meta, old, new.as_deref())?,
+                Handler::UpdateTsVector => update_tsvector(w, env, t, &meta, &self.updated, new.as_deref())?,
+            };
+            let Some(ret) = ret else {
                 return Ok(None);
             };
             if self.event != Event::Delete {
@@ -736,7 +825,10 @@ fn fire_matching_statement(
             args: &tr.args,
             tables: scope.as_ref(),
         };
-        host.call_trigger(w, env.settings, &func, &shape, meta, None, None)?;
+        match func {
+            Handler::Function(f) => host.call_trigger(w, env.settings, &f, &shape, meta, None, None)?,
+            Handler::UpdateTsVector => update_tsvector(w, env, t, &meta, &[], None)?,
+        };
     }
     Ok(())
 }
@@ -808,7 +900,10 @@ fn call_after_row(
         args: &tr.args,
         tables,
     };
-    host.call_trigger(w, env.settings, &func, &shape, meta, old, new).map(drop)
+    match func {
+        Handler::Function(f) => host.call_trigger(w, env.settings, &f, &shape, meta, old, new).map(drop),
+        Handler::UpdateTsVector => update_tsvector(w, env, t, &meta, &[], new).map(drop),
+    }
 }
 
 /// Wyzwalacz, na który czekało wywołanie. Tabeli z czekającymi nie da się w międzyczasie zmienić ([`super::foreign::Deferred::check_unused`]),
@@ -869,7 +964,7 @@ fn check_list(p: &mut dyn PageRead, t: &Table, triggers: &[Trigger], view: bool)
             return Err(bad("has the wrong kind for its relation".into()));
         }
         let funcs = catalog::load_functions(p, &tr.function_schema, &tr.function)?;
-        if !funcs.iter().any(|f| f.vars.list.is_empty() && f.is_trigger()) {
+        if !is_builtin(tr) && !funcs.iter().any(|f| f.vars.list.is_empty() && f.is_trigger()) {
             return Err(bad(format!("references missing trigger function \"{}.{}()\"", tr.function_schema, tr.function)));
         }
         if let Some((expr, _)) = &tr.when {
