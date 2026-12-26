@@ -1,0 +1,2 @@
+# PostgreSQL pokazuje w `statement` cały tekst wysłany jednym wywołaniem, u nas jest to sama instrukcja DECLARE
+DECLARE c CURSOR FOR SELECT 1 AS a;; SELECT name, statement, is_holdable, is_binary FROM pg_cursors	c|DECLARE c CURSOR FOR SELECT 1 AS a|f|f

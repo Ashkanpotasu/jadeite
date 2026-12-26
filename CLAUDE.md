@@ -243,7 +243,7 @@ Format pliku rośnie do 30 (zgoda właściciela), przy pierwszym kroku, który t
 3. ✅ **26c** Daty i liczby: `infinity` w datach, zakresach i `interval`, `NaN` i nieskończoność w `numeric`, zapis dat typu `'today'` i `'January 8, 1999'` (format 30; 26 grudnia 2026).
 4. ✅ **26d** Kursory poza funkcją: `DECLARE CURSOR`, `FETCH`, `MOVE`, `CLOSE`, `WHERE CURRENT OF`, `refcursor` (także w JDBC; bez zmiany formatu i protokołu; 26 grudnia 2026).
 5. **26e** Klucze z okresem ważności: `WITHOUT OVERLAPS` i `PERIOD`.
-6. **26f** Własne typy zakresów, `CREATE OPERATOR`, `macaddr`.
+6. **26f** Własne typy zakresów, `CREATE OPERATOR`, `macaddr` oraz braki widoków (właściciel, 26 grudnia 2026): `CREATE RECURSIVE VIEW`, `ALTER VIEW ... ALTER COLUMN ... SET/DROP DEFAULT`, `RENAME COLUMN` kolumny z `JOIN ... USING`.
 7. **26g** Własne konfiguracje pełnego tekstu: słowniki, stop-słowa, `ts_stat`, `ts_debug`, kolumny `regconfig` i `tsvector_update_trigger_column`.
 8. **26h** Audyt, próby z aplikacjami, próba przejścia z 0.13.0, dokumenty do wydania.
 
