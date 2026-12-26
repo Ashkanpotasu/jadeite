@@ -14,6 +14,8 @@ SELECT macaddr '08:00:2b:01:02:03' & 'ff:ff:ff:00:00:00', ~macaddr '08:00:2b:01:
 SELECT macaddr8 '08:00:2b:01:02:03:04:05' & 'ff:ff:ff:00:00:00:00:00', ~macaddr8 '01:02:03:04:05:06:07:08', trunc(macaddr8 '08:00:2b:01:02:03:04:05')
 SELECT trunc(macaddr8 '08:00:2b:01:02:03:04:05'), macaddr8_set7bit('00:34:56:ab:cd:ef'), macaddr8('00:34:56:ab:cd:ef'::macaddr), macaddr('00:34:56:ff:fe:ab:cd:ef'::macaddr8)
 SELECT '00:34:56:ff:ee:ab:cd:ef'::macaddr8::macaddr
+CREATE EXTENSION IF NOT EXISTS btree_gist
+CREATE EXTENSION IF NOT EXISTS btree_gin
 CREATE TABLE d (m macaddr PRIMARY KEY, l macaddr8 UNIQUE, a macaddr[], EXCLUDE USING gist (m WITH =))
 INSERT INTO d VALUES ('08:00:2b:01:02:03', '08:00:2b:01:02:03', '{08:00:2b:01:02:03,NULL}'), ('07-00-2b-01-02-03', '08:00:2b:01:02:03:04:05', NULL)
 CREATE INDEX ON d USING gin (l, a)

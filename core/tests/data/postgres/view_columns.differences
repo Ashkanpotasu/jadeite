@@ -1,0 +1,3 @@
+# tekst wartości domyślnej zostaje taki, jak go zapisano (PostgreSQL dopisuje rzutowanie)
+SELECT table_name, column_name, column_default FROM information_schema.columns WHERE table_name = 'o' AND column_default IS NOT NULL	o|a|'outer'
+SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'lk' ORDER BY ordinal_position	a|'outer'\nk|<NULL>\nb|<NULL>

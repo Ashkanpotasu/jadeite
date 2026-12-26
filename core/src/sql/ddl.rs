@@ -1422,9 +1422,6 @@ fn constraint_from_index(w: &mut WriteView, env: Env, t: &mut Table, f: &FromInd
     if t.is_partitioned() {
         return Err(sql_err("0A000", "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables"));
     }
-    if f.primary && has_primary_key(t) {
-        return Err(sql_err("42P16", format!("multiple primary keys for table \"{}\" are not allowed", t.name)));
-    }
     let (index, pos) = (&f.index.text, f.index.pos);
     let taken = || Err(sql_err_at("55000", format!("index \"{index}\" is already associated with a constraint"), pos));
     let Some(i) = t.indexes.iter().position(|ix| ix.name == *index) else {
@@ -1461,6 +1458,9 @@ fn constraint_from_index(w: &mut WriteView, env: Env, t: &mut Table, f: &FromInd
     }
     if f.primary && ix.nulls_equal {
         return Err(sql_err_at("42P16", "primary keys cannot use NULLS NOT DISTINCT indexes", pos));
+    }
+    if f.primary && has_primary_key(t) {
+        return Err(sql_err("42P16", format!("multiple primary keys for table \"{}\" are not allowed", t.name)));
     }
     let name = f.name.as_ref().unwrap_or(&f.index);
     if name.text != *index {

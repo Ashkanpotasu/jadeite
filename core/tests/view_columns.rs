@@ -233,7 +233,10 @@ fn constraints_from_existing_indexes() {
     assert_eq!(error(&db, "INSERT INTO t VALUES (NULL, 'q', 1)"), "23502 null value in column \"a\" of relation \"t\" violates not-null constraint");
     assert_eq!(show(&db, "UPDATE t SET c = 4 - c RETURNING c"), "2;1;3");
     assert_eq!(error(&db, "ALTER TABLE t ADD UNIQUE USING INDEX t_b"), "55000 index \"t_b\" is already associated with a constraint");
-    assert_eq!(error(&db, "ALTER TABLE t ADD PRIMARY KEY USING INDEX id"), "42P16 multiple primary keys for table \"t\" are not allowed");
+    // najpierw sprawdzany jest sam indeks
+    assert!(error(&db, "ALTER TABLE t ADD PRIMARY KEY USING INDEX id").starts_with("42809"));
+    run(&db, &["CREATE UNIQUE INDEX again ON t (a)"]);
+    assert_eq!(error(&db, "ALTER TABLE t ADD PRIMARY KEY USING INDEX again"), "42P16 multiple primary keys for table \"t\" are not allowed");
     run(&db, &["CREATE TABLE child (a int REFERENCES t, b text REFERENCES t (b))", "INSERT INTO child VALUES (1, 'y')", "ALTER TABLE t DROP CONSTRAINT t_c"]);
     // tabela partycjonowana, jak w PostgreSQL
     run(&db, &["CREATE TABLE p (a int) PARTITION BY RANGE (a)", "CREATE UNIQUE INDEX pa ON p (a)", "CREATE TABLE p1 PARTITION OF p DEFAULT"]);

@@ -61,7 +61,8 @@ def main():
         target_psql = psql
         if statement_mode:
             probe_db = "jd_probe"
-            subprocess.run(psql + ["-X", "-q", "-c", f"DROP DATABASE IF EXISTS {probe_db}"], check=True)
+            # zwykle tej bazy nie ma; bez SET każdy plik dopisywałby do dziennika NOTICE „does not exist, skipping”
+            subprocess.run(psql + ["-X", "-q", "-c", "SET client_min_messages = warning", "-c", f"DROP DATABASE IF EXISTS {probe_db}"], check=True)
             subprocess.run(
                 psql + ["-X", "-q", "-c", f"CREATE DATABASE {probe_db} TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8'"],
                 check=True,
