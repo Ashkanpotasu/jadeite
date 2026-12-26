@@ -197,6 +197,9 @@ pub const PROCS: &str = "\
 3294 current_setting text text,bool fstf
 745 current_user name - fstf
 1575 currval int8 regclass fvtf
+2936 database_to_xml xml bool,bool,text fstf
+2938 database_to_xml_and_xmlschema xml bool,bool,text fstf
+2937 database_to_xmlschema xml bool,bool,text fstf
 1178 date date timestamptz fstf
 2029 date date timestamp fitf
 6221 date_add timestamptz timestamptz,interval fstf
@@ -856,6 +859,9 @@ pub const PROCS: &str = "\
 3721 prsd_lextype internal internal fitf
 3718 prsd_nexttoken internal internal,internal,internal fitf
 3717 prsd_start internal internal,int4 fitf
+2924 query_to_xml xml text,bool,bool,text fvtf
+2930 query_to_xml_and_xmlschema xml text,bool,bool,text fvtf
+2927 query_to_xmlschema xml text,bool,bool,text fvtf
 3673 querytree text tsquery fitf
 1282 quote_ident text text fitf
 1283 quote_literal text text fitf
@@ -978,6 +984,9 @@ pub const PROCS: &str = "\
 882 rtrim text text fitf
 6196 rtrim bytea bytea,bytea fitf
 3281 scale int4 numeric fitf
+2933 schema_to_xml xml name,bool,bool,text fstf
+2935 schema_to_xml_and_xmlschema xml name,bool,bool,text fstf
+2934 schema_to_xmlschema xml name,bool,bool,text fstf
 746 session_user name - fstf
 724 set_bit bytea bytea,int8,int4 fitf
 3033 set_bit bit bit,int4,int4 fitf
@@ -1053,6 +1062,9 @@ pub const PROCS: &str = "\
 2113 sum interval interval aiff
 2114 sum numeric numeric aiff
 6311 system_user text - fstf
+2923 table_to_xml xml regclass,bool,bool,text fstf
+2929 table_to_xml_and_xmlschema xml regclass,bool,bool,text fstf
+2926 table_to_xmlschema xml regclass,bool,bool,text fstf
 1606 tan float8 float8 fitf
 2737 tand float8 float8 fitf
 2464 tanh float8 float8 fitf

@@ -324,7 +324,7 @@ CREATE TYPE mood AS ENUM ('sad', 'ok', 'glad');
 CREATE TYPE duo AS (a int, t text);	
 CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);	
 CREATE FUNCTION region(t text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT upper(substr(t, 1, 2))';	
-CREATE FUNCTION loose(t text) RETURNS text LANGUAGE sql AS 'SELECT t';	
+CREATE FUNCTION loose(t text) RETURNS text LANGUAGE plpgsql AS 'BEGIN RETURN t; END';	
 CREATE TABLE kd (d duo, n int) PARTITION BY RANGE (d);	
 CREATE TABLE kd1 PARTITION OF kd FOR VALUES FROM ('(1,a)') TO ('(5,b)');	
 CREATE TABLE kd2 PARTITION OF kd FOR VALUES FROM ('(5,b)') TO (MAXVALUE);	
@@ -343,23 +343,23 @@ CREATE TABLE kc1 PARTITION OF kc FOR VALUES IN ('Abc');
 CREATE TABLE kcx PARTITION OF kc FOR VALUES IN ('ABC');	ERROR 42P17
 INSERT INTO kc VALUES ('aBC');	
 INSERT INTO kc VALUES ('x');	ERROR 23514
-CREATE TABLE kf (id int, code text) PARTITION BY LIST (loose(code));	
-CREATE TABLE kf (id int, code text) PARTITION BY LIST (region(code));	ERROR 42P07
+CREATE TABLE kf (id int, code text) PARTITION BY LIST (loose(code));	ERROR 42P17
+CREATE TABLE kf (id int, code text) PARTITION BY LIST (region(code));	
 CREATE TABLE kf1 PARTITION OF kf FOR VALUES IN ('PL', 'DE');	
-INSERT INTO kf VALUES (1, 'pl-12'), (2, 'De');	ERROR 23514
+INSERT INTO kf VALUES (1, 'pl-12'), (2, 'De');	
 INSERT INTO kf VALUES (3, 'us');	ERROR 23514
 INSERT INTO kf1 VALUES (3, 'us');	ERROR 23514
-UPDATE kf SET code = 'us' WHERE id = 1;	
-SELECT pg_get_partkeydef('kf'::regclass), pg_get_partkeydef('kd'::regclass);	LIST (loose(code))|RANGE (d)
+UPDATE kf SET code = 'us' WHERE id = 1;	ERROR 23514
+SELECT pg_get_partkeydef('kf'::regclass), pg_get_partkeydef('kd'::regclass);	LIST (region(code))|RANGE (d)
 ALTER TABLE kf ADD UNIQUE (code);	ERROR 0A000
-DROP FUNCTION region(text);	
+DROP FUNCTION region(text);	ERROR 2BP01
 DROP COLLATION ci;	ERROR 2BP01
 DROP TYPE mood;	ERROR 2BP01
-DROP FUNCTION region(text) CASCADE;	ERROR 42883
+DROP FUNCTION region(text) CASCADE;	
 DROP COLLATION ci CASCADE;	
 DROP TYPE mood CASCADE;	
 DROP TYPE duo CASCADE;	
-SELECT count(*) FROM pg_class WHERE relname IN ('kf', 'kf1', 'kc', 'kc1', 'km', 'km1', 'kd', 'kd1');	2
+SELECT count(*) FROM pg_class WHERE relname IN ('kf', 'kf1', 'kc', 'kc1', 'km', 'km1', 'kd', 'kd1');	0
 CREATE TYPE duo AS (a int, t text);	
 CREATE TABLE ha (a int[], n int) PARTITION BY HASH (a);	
 CREATE TABLE ha0 PARTITION OF ha FOR VALUES WITH (MODULUS 3, REMAINDER 0);	
@@ -367,15 +367,17 @@ CREATE TABLE ha1 PARTITION OF ha FOR VALUES WITH (MODULUS 3, REMAINDER 1);
 CREATE TABLE ha2 PARTITION OF ha FOR VALUES WITH (MODULUS 3, REMAINDER 2);	
 INSERT INTO ha VALUES ('{}', 1), ('{1}', 2), ('{1,2}', 3), ('{NULL}', 4), ('{1,NULL,3}', 5), ('{{1,2},{3,4}}', 6), ('{7,8,9}', 7), (NULL, 8);	
 SELECT tableoid::regclass::text, n FROM ha ORDER BY n;	ha0|1\nha0|2\nha0|3\nha0|4\nha0|5\nha0|6\nha0|7\nha0|8
-CREATE TABLE ht (a text[], n int) PARTITION BY HASH (a, n);	ERROR 42P07
-CREATE TABLE ht0 PARTITION OF ht FOR VALUES WITH (MODULUS 3, REMAINDER 0);	ERROR 42P07
-CREATE TABLE ht1 PARTITION OF ht FOR VALUES WITH (MODULUS 3, REMAINDER 1);	ERROR 42P07
-CREATE TABLE ht2 PARTITION OF ht FOR VALUES WITH (MODULUS 3, REMAINDER 2);	ERROR 42P07
-INSERT INTO ht SELECT ARRAY[i::text, 'x' || i], i FROM generate_series(1, 12) i;	
-SELECT tableoid::regclass::text, n FROM ht ORDER BY n;	ERROR 42703
-CREATE TABLE hd (d duo, n int) PARTITION BY HASH (d);	ERROR 42P07
-CREATE TABLE hd0 PARTITION OF hd FOR VALUES WITH (MODULUS 3, REMAINDER 0);	ERROR 42P07
-CREATE TABLE hd1 PARTITION OF hd FOR VALUES WITH (MODULUS 3, REMAINDER 1);	ERROR 42P07
-CREATE TABLE hd2 PARTITION OF hd FOR VALUES WITH (MODULUS 3, REMAINDER 2);	ERROR 42P17
-INSERT INTO hd SELECT ROW(CASE WHEN i % 4 > 0 THEN i END, 'v' || i)::duo, i FROM generate_series(1, 12) i;	ERROR 42804
-SELECT tableoid::regclass::text, n FROM hd ORDER BY n;	ERROR 42703
+INSERT INTO ha SELECT ARRAY[i, i * 7], i FROM generate_series(11, 40) i;	
+SELECT tableoid::regclass::text, n FROM ha WHERE n > 10 ORDER BY n;	ha0|11\nha0|12\nha0|13\nha0|14\nha2|15\nha0|16\nha1|17\nha1|18\nha2|19\nha2|20\nha1|21\nha0|22\nha0|23\nha0|24\nha2|25\nha2|26\nha2|27\nha1|28\nha2|29\nha0|30\nha1|31\nha2|32\nha2|33\nha0|34\nha0|35\nha1|36\nha0|37\nha1|38\nha0|39\nha0|40
+CREATE TABLE hta (a text[], n int) PARTITION BY HASH (a, n);	
+CREATE TABLE hta0 PARTITION OF hta FOR VALUES WITH (MODULUS 3, REMAINDER 0);	
+CREATE TABLE hta1 PARTITION OF hta FOR VALUES WITH (MODULUS 3, REMAINDER 1);	
+CREATE TABLE hta2 PARTITION OF hta FOR VALUES WITH (MODULUS 3, REMAINDER 2);	
+INSERT INTO hta SELECT ARRAY[i::text, 'x' || i], i FROM generate_series(1, 12) i;	
+SELECT tableoid::regclass::text, n FROM hta ORDER BY n;	hta1|1\nhta2|2\nhta0|3\nhta2|4\nhta1|5\nhta1|6\nhta0|7\nhta0|8\nhta0|9\nhta2|10\nhta0|11\nhta0|12
+CREATE TABLE hdu (d duo, n int) PARTITION BY HASH (d);	
+CREATE TABLE hdu0 PARTITION OF hdu FOR VALUES WITH (MODULUS 3, REMAINDER 0);	
+CREATE TABLE hdu1 PARTITION OF hdu FOR VALUES WITH (MODULUS 3, REMAINDER 1);	
+CREATE TABLE hdu2 PARTITION OF hdu FOR VALUES WITH (MODULUS 3, REMAINDER 2);	
+INSERT INTO hdu SELECT ROW(CASE WHEN i % 4 > 0 THEN i END, 'v' || i)::duo, i FROM generate_series(1, 12) i;	
+SELECT tableoid::regclass::text, n FROM hdu ORDER BY n;	hdu2|1\nhdu2|2\nhdu2|3\nhdu2|4\nhdu2|5\nhdu1|6\nhdu1|7\nhdu2|8\nhdu1|9\nhdu2|10\nhdu1|11\nhdu1|12

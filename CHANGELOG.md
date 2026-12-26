@@ -58,6 +58,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - In Rust: `Options::concurrent_writes` and `Session::begin_concurrent()`. The file format does not change.
 - **`xml`**, with the functions of PostgreSQL: `XMLELEMENT`, `XMLATTRIBUTES`, `XMLFOREST`, `XMLCONCAT`, `XMLAGG`, `XMLPI`, `XMLROOT`, `XMLPARSE`, `XMLSERIALIZE` (also `INDENT`), `IS DOCUMENT`, `xmlcomment` and `xmltext` build and print documents.
   - `xpath`, `xpath_exists`, `XMLEXISTS` and `XMLTABLE` read them with XPath 1.0: `SELECT t.* FROM doc, XMLTABLE('//item' PASSING body COLUMNS id int PATH '@id', name text PATH 'name') t`.
+  - `table_to_xml`, `query_to_xml`, `schema_to_xml` and `database_to_xml` turn tables and query results into XML; the `..._to_xmlschema` and `..._to_xml_and_xmlschema` variants describe them as XML Schema. The output has the same shape as in PostgreSQL.
   - In JDBC the column is a `java.sql.SQLXML`, with DOM, SAX, StAX and stream sources and results. External entities are never loaded.
 - **`money`**, exact to the cent, printed as `$1,234.56`. It works in keys, indexes, arrays, `sum`, `min` and `max`. In JDBC use `getBigDecimal` and `setBigDecimal`; `getObject` returns a `Double`, like pgjdbc.
 - `UNIQUE (email) INCLUDE (name)`: extra columns in the index of a unique constraint, for queries that need nothing else from the table.

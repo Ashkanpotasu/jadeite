@@ -145,7 +145,7 @@ fn xml_type() {
         ("SELECT '<a b=\"1\" b=\"2\"/>'::xml", "2200N"),
         ("SELECT '&nope;'::xml", "2200N"),
         ("INSERT INTO t VALUES (4, '<a')", "2200N"),
-        ("SELECT table_to_xml('t', true, true, '')", "0A000"),
+        ("SELECT cursor_to_xml('c', 1, true, true, '')", "0A000"),
     ] {
         let result = if sql.starts_with("SELECT") { try_rows(&db, sql).map(drop) } else { db.execute(sql, &[]).map(drop) };
         assert_eq!(result.unwrap_err().sqlstate(), code, "{sql}");
@@ -352,6 +352,78 @@ fn long_paths_can_be_cancelled_and_stay_unique() {
 
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/format29_money_xml.jdt")
+}
+
+/// Wynik funkcji `*_to_xml` bez znaków nowej linii, spacji wcięć i deklaracji przestrzeni nazw.
+fn flat(v: &str) -> String {
+    v.lines().map(str::trim).collect::<String>().replace(" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"", "")
+}
+
+/// Dokładny kształt wyniku sprawdza sonda `xml.sql`; tu jest to, co zależy od nas: transakcje, role, polityki, zagnieżdżenie.
+#[test]
+fn tables_as_xml() {
+    let db = db(&[
+        "CREATE TABLE t (id int PRIMARY KEY, who text, x xml)",
+        "INSERT INTO t VALUES (1, 'ann', NULL), (2, 'bob', '<q/>')",
+        "CREATE FUNCTION add_row() RETURNS int LANGUAGE plpgsql AS 'BEGIN INSERT INTO t VALUES (9); RETURN 1; END'",
+        "CREATE SEQUENCE sq",
+        "CREATE FUNCTION endless() RETURNS xml LANGUAGE sql AS $$ SELECT query_to_xml('SELECT endless()', false, false, '') $$",
+        "CREATE VIEW v AS SELECT query_to_xml('SELECT count(*) AS n FROM t', false, true, '') AS x",
+        "CREATE ROLE ann",
+        "CREATE ROLE bob",
+        "GRANT SELECT ON t TO ann",
+        "GRANT SELECT ON v TO bob",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY own ON t USING (who = current_user)",
+    ]);
+    const ALL: &str = "SELECT table_to_xml('t', false, true, '')";
+    let whole = "<t><id>1</id><who>ann</who></t><t><id>2</id><who>bob</who><x><q/></x></t>";
+    assert_eq!(flat(&rows(&db, ALL)[0]), whole);
+    for (sql, code) in [
+        ("SELECT query_to_xml('SELECT add_row()', false, false, '')", "0A000"),
+        ("SELECT query_to_xml('SELECT nextval(''sq'')', false, false, '')", "0A000"),
+        ("SELECT query_to_xml('INSERT INTO t VALUES (9) RETURNING id', false, false, '')", "0A000"),
+        ("SELECT query_to_xml('SELECT 1 / (id - 1) FROM t', false, false, '')", "22012"),
+        ("SELECT query_to_xml('SELECT $1', false, false, '')", "42P02"),
+        ("SELECT endless()", "54001"),
+        ("SELECT table_to_xml(99999999, false, false, '')", "42P01"),
+        ("CREATE TABLE u (a int, CHECK (query_to_xml('SELECT 1', false, false, '') IS NOT NULL))", "0A000"),
+        ("CREATE INDEX ON t ((query_to_xml(who, false, false, '')::text))", "0A000"),
+    ] {
+        let result = if sql.starts_with("SELECT") { try_rows(&db, sql).map(drop) } else { db.execute(sql, &[]).map(drop) };
+        assert_eq!(result.unwrap_err().sqlstate(), code, "{sql}");
+    }
+    assert_eq!(rows(&db, "SELECT count(*), nextval('sq') FROM t"), ["2|1"]);
+
+    // rola widzi tylko to, co pokazałby jej zwykły SELECT
+    let s = db.session();
+    let ask = |sql: &str| -> Result<String, Error> {
+        let rows = s.query(sql, &[]).and_then(|r| r.collect::<Result<Vec<_>, _>>())?;
+        Ok(flat(&text(&rows[0][0])))
+    };
+    s.execute("SET ROLE ann", &[]).unwrap();
+    assert_eq!(ask(ALL).unwrap(), "<t><id>1</id><who>ann</who></t>");
+    assert_eq!(ask("SELECT schema_to_xml('public', false, true, '')").unwrap(), "<public><t><id>1</id><who>ann</who></t></public>");
+    s.execute("SET ROLE bob", &[]).unwrap();
+    assert_eq!(ask(ALL).unwrap_err().sqlstate(), "42501");
+    assert_eq!(ask("SELECT x FROM v").unwrap_err().sqlstate(), "42501");
+    s.execute("RESET ROLE", &[]).unwrap();
+    assert_eq!(ask("SELECT x FROM v").unwrap(), "<row><n>2</n></row>");
+
+    // w transakcji widać własne zmiany, także tabelę, której nikt inny jeszcze nie zna
+    let mut tx = db.begin().unwrap();
+    tx.execute("CREATE TABLE fresh (a int)", &[]).unwrap();
+    tx.execute("INSERT INTO fresh SELECT generate_series(1, 3)", &[]).unwrap();
+    tx.execute("UPDATE t SET x = query_to_xml('SELECT sum(a) AS s FROM fresh', false, true, '') WHERE id = 1", &[]).unwrap();
+    let got: Vec<_> = tx.query("SELECT schema_to_xml('public', false, true, ''), x FROM t WHERE id = 1", &[]).unwrap().collect::<Result<_, _>>().unwrap();
+    assert!(flat(&text(&got[0][0])).starts_with("<public><fresh><a>1</a></fresh><fresh><a>2</a></fresh><fresh><a>3</a></fresh><t>"));
+    assert_eq!(flat(&text(&got[0][1])), "<row><s>6</s></row>");
+    tx.rollback();
+    assert_eq!(flat(&rows(&db, ALL)[0]), whole);
+
+    // cudzysłów w przestrzeni nazw nie może zepsuć dokumentu
+    assert_eq!(rows(&db, "SELECT query_to_xml('SELECT 1 AS a', false, false, 'u\"v<') IS DOCUMENT, query_to_xmlschema('SELECT 1 AS a', false, false, 'u\"v<') IS DOCUMENT"), ["true|true"]);
+    db.check_integrity().unwrap();
 }
 
 /// Plik wzorcowy; uruchamiany ręcznie, raz na wersję formatu.

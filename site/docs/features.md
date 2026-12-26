@@ -319,6 +319,7 @@ FROM doc, XMLTABLE('/order/item' PASSING body
 ```
 
 `XMLPARSE`, `XMLSERIALIZE(... INDENT)`, `XMLROOT`, `XMLPI`, `IS DOCUMENT`, `XMLEXISTS`, `xpath_exists`, `xml_is_well_formed`, `xmlcomment` and `xmltext` work as in PostgreSQL.
+`table_to_xml`, `query_to_xml`, `schema_to_xml` and `database_to_xml` turn whole tables and query results into XML, and `table_to_xmlschema` and similar functions describe them as XML Schema.
 In JDBC the column is a `java.sql.SQLXML` (`getSQLXML`, `setSQLXML`, `createSQLXML`), and `getString` gives the text.
 
 ## Full-text search

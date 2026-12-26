@@ -6,6 +6,7 @@ use super::super::expr::{Bound, Lookup, Subqueries, Ty, Typed, coerce, eval, typ
 use super::super::numeric::Numeric;
 use super::super::routine;
 use super::super::types::{DataType, cast};
+use super::super::xmlmap::{self, Map, What};
 use super::*;
 use crate::error::no_match;
 
@@ -66,6 +67,8 @@ pub enum F {
     /// Nazwa kolumny o numerze z drugiego argumentu.
     ColumnOf,
     DatabaseName,
+    /// `table_to_xml` i podobne.
+    Xml(Map),
     /// Kolumna funkcji zwracającej wiersze jako tablica ([`set`]).
     Column(Set, usize),
 }
@@ -156,6 +159,18 @@ const TABLE: &[Row] = &[
     ("pg_sequence_last_value", &[REL], I8, F::LastValue),
     ("pg_relation_is_updatable", &[REL, BOO], I4, F::Updatable),
     ("pg_relation_is_publishable", &[REL], BOO, F::No),
+    ("table_to_xml", &[REL, BOO, BOO, TXT], DataType::Xml, F::Xml(Map { what: What::Table, data: true, schema: false })),
+    ("table_to_xmlschema", &[REL, BOO, BOO, TXT], DataType::Xml, F::Xml(Map { what: What::Table, data: false, schema: true })),
+    ("table_to_xml_and_xmlschema", &[REL, BOO, BOO, TXT], DataType::Xml, F::Xml(Map { what: What::Table, data: true, schema: true })),
+    ("query_to_xml", &[TXT, BOO, BOO, TXT], DataType::Xml, F::Xml(Map { what: What::Query, data: true, schema: false })),
+    ("query_to_xmlschema", &[TXT, BOO, BOO, TXT], DataType::Xml, F::Xml(Map { what: What::Query, data: false, schema: true })),
+    ("query_to_xml_and_xmlschema", &[TXT, BOO, BOO, TXT], DataType::Xml, F::Xml(Map { what: What::Query, data: true, schema: true })),
+    ("schema_to_xml", &[TXT, BOO, BOO, TXT], DataType::Xml, F::Xml(Map { what: What::Schema, data: true, schema: false })),
+    ("schema_to_xmlschema", &[TXT, BOO, BOO, TXT], DataType::Xml, F::Xml(Map { what: What::Schema, data: false, schema: true })),
+    ("schema_to_xml_and_xmlschema", &[TXT, BOO, BOO, TXT], DataType::Xml, F::Xml(Map { what: What::Schema, data: true, schema: true })),
+    ("database_to_xml", &[BOO, BOO, TXT], DataType::Xml, F::Xml(Map { what: What::Database, data: true, schema: false })),
+    ("database_to_xmlschema", &[BOO, BOO, TXT], DataType::Xml, F::Xml(Map { what: What::Database, data: false, schema: true })),
+    ("database_to_xml_and_xmlschema", &[BOO, BOO, TXT], DataType::Xml, F::Xml(Map { what: What::Database, data: true, schema: true })),
 ];
 
 fn variants(name: &str) -> impl Iterator<Item = &'static Row> {
@@ -211,7 +226,7 @@ pub fn set(session: &dyn Lookup, name: &str, args: Vec<Typed>) -> Result<(Vec<Bo
 }
 
 pub fn handles(name: &str) -> bool {
-    (name.starts_with("pg_") || name.starts_with("to_reg") || name.starts_with("inet_") || name.ends_with("_description") || name == "format_type")
+    (name.starts_with("pg_") || name.starts_with("to_reg") || name.starts_with("inet_") || name.ends_with("_description") || name.contains("_to_xml") || name == "format_type")
         && variants(name).next().is_some()
 }
 
@@ -455,7 +470,7 @@ impl PgCall {
     /// Czy liczenie czyta strony bazy?
     pub fn reads_pages(&self) -> bool {
         match self.f {
-            F::Size | F::TableSize | F::IndexesSize | F::TotalSize | F::DatabaseSize => true,
+            F::Size | F::TableSize | F::IndexesSize | F::TotalSize | F::DatabaseSize | F::Xml(_) => true,
             // klucz podziału może wołać funkcje użytkownika
             F::Partition(_) => self.dump.tables.iter().any(|t| t.scheme.as_ref().is_some_and(|s| s.calls)),
             _ => false,
@@ -495,6 +510,7 @@ impl PgCall {
             d.views.iter().find(is).map(|x| format!(" {};", x.text))
         };
         match self.f {
+            F::Xml(map) => xmlmap::eval(d, map, &v, cx),
             F::Cast(to) => d.convert(&v[0], to),
             F::To(kind) => match d.parse(kind, s(0)) {
                 Ok(0) if s(0).trim() == "-" => Ok(d.reg(kind, 0)),

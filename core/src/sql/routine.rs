@@ -1371,6 +1371,47 @@ impl<'a> Host<'a> {
         .map_err(without_position)
     }
 
+    /// Zapytanie podane jako tekst (`query_to_xml`): tylko SELECT i tylko odczyt. `run` = `false` daje same kolumny.
+    #[inline(never)]
+    pub fn query(&self, source: &mut dyn PageRead, settings: &Settings, sql: &str, run: bool) -> Result<(plpgsql::Shape, Vec<Vec<Value>>)> {
+        interrupt::check()?;
+        let base = self.base.unwrap_or_else(stack_base);
+        check_stack(base)?;
+        let _guard = Guard::new();
+        let _acting = privileges::guard(privileges::Guard::Acting);
+        let now = *self.now.get_or_init(super::now);
+        self.read_text(source, settings, sql, run, now, base).map_err(without_position)
+    }
+
+    fn read_text(&self, source: &mut dyn PageRead, settings: &Settings, sql: &str, run: bool, now: i64, base: usize) -> Result<(plpgsql::Shape, Vec<Vec<Value>>)> {
+        let parsed = parser::parse(sql)?;
+        let Statement::Select(s) = &parsed.stmt else {
+            return Err(sql_err("0A000", "only a SELECT statement is allowed in a non-volatile function"));
+        };
+        if is_modifying(&parsed) || parsed.lock.is_some() {
+            return Err(sql_err("0A000", "data-modifying statements, sequence functions and row locks are not allowed in a non-volatile function"));
+        }
+        let link = self.link();
+        let outer = link.as_ref().or(self.in_use);
+        let clock = OnceCell::from(now);
+        let env = Env { shared: self.shared, params: &[], now: &clock, private: self.private, settings, ctes: None, changes: None, deferred: self.deferred, vars: None, tx_control: false, read_only_fn: true, in_use: outer };
+        let session = Session::new(&mut *source, &self.shared.objects, self.private, false).with_search_path(settings.search_path());
+        let (plan, columns) = plan::select(env.context(&session), s, &[])?;
+        drop(session);
+        let shape = columns.into_iter().map(|c| (c.name, c.data_type)).collect();
+        let mut rows = Vec::new();
+        if run {
+            let in_use = InUse::statement(&parsed.stmt, outer);
+            let host = Host { in_use: Some(&in_use), ..self.nested(now, base, true) };
+            let cx = Cx::with_params(Source::Borrowed(source), Vec::new().into()).with_settings(settings).with_host(host);
+            let mut query = Query::new(Arc::new(plan));
+            while let Some(row) = query.next(&cx)? {
+                rows.push(row);
+            }
+        }
+        Ok((shape, rows))
+    }
+
     /// Wykonuje funkcję wyzwalacza; `Ok(None)` = `RETURN NULL` (pomiń wiersz).
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]

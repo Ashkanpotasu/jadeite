@@ -87,6 +87,7 @@ mod view;
 mod window;
 mod xml;
 mod xmlfn;
+mod xmlmap;
 mod xpath;
 mod zone;
 

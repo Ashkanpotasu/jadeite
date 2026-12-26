@@ -62,12 +62,9 @@ pub fn xml_name(name: &str, full: bool) -> String {
     out
 }
 
-/// Funkcje z PostgreSQL, których jeszcze nie ma.
+/// Funkcje z PostgreSQL, których nie ma. Kursor żyje u nas tylko wewnątrz funkcji, więc nie da się go podać.
 pub fn is_missing(name: &str) -> bool {
-    name == "xmlvalidate"
-        || ["table", "query", "cursor", "schema", "database"].iter().any(|p| {
-            name.strip_prefix(p).is_some_and(|r| matches!(r, "_to_xml" | "_to_xmlschema" | "_to_xml_and_xmlschema"))
-        })
+    matches!(name, "xmlvalidate" | "cursor_to_xml" | "cursor_to_xmlschema")
 }
 
 fn call(f: XmlFn, args: Vec<Bound>, ty: DataType) -> Typed {
@@ -205,7 +202,7 @@ fn names(j: &JsonExpr) -> Bound {
 // ---------------------------------------------------------------- obliczanie
 
 /// Wartość SQL w środku elementu, jak `map_sql_value_to_xml_value`; `raw` = bez zamiany znaków specjalnych (atrybut zrobi to sam).
-fn xml_value(v: &Value, raw: bool) -> Result<String> {
+pub fn xml_value(v: &Value, raw: bool) -> Result<String> {
     let text = match v {
         Value::Xml(_) => return Ok(v.to_string()),
         Value::Boolean(b) => return Ok(b.to_string()),

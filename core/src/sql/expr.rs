@@ -3224,6 +3224,8 @@ pub trait RunSubquery {
     fn call(&self, f: &Function, args: Vec<Value>) -> Result<Value>;
     /// To samo dla funkcji, która zwraca wiersze.
     fn call_rows(&self, f: &Function, args: Vec<Value>) -> Result<Vec<Vec<Value>>>;
+    /// Kolumny i wiersze zapytania podanego jako tekst; `run` = `false` daje same kolumny.
+    fn query(&self, sql: &str, run: bool) -> Result<(super::plpgsql::Shape, Vec<Vec<Value>>)>;
     /// Liczba stron drzewa; 0 = całego pliku.
     fn pages(&self, root: u64) -> Result<u64>;
     /// To samo dla indeksu HNSW.

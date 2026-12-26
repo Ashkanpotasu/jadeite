@@ -3058,6 +3058,9 @@ impl RunSubquery for ParamsOnly<'_> {
     fn call_rows(&self, _f: &routine::Function, _args: Vec<Value>) -> Result<Vec<Vec<Value>>> {
         unreachable!("ParamsOnly used only for pure expressions")
     }
+    fn query(&self, _sql: &str, _run: bool) -> Result<(super::plpgsql::Shape, Vec<Vec<Value>>)> {
+        unreachable!("ParamsOnly used only for pure expressions")
+    }
     fn pages(&self, _root: u64) -> Result<u64> {
         unreachable!("ParamsOnly used only for pure expressions")
     }

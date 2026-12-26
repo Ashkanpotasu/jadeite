@@ -478,6 +478,15 @@ impl RunSubquery for Cx<'_> {
         }
     }
 
+    fn query(&self, sql: &str, run: bool) -> Result<(super::plpgsql::Shape, Vec<Vec<Value>>)> {
+        let host = self.host.as_ref().ok_or_else(|| sql_err("0A000", "cannot run a query given as text here"))?;
+        if let Some(writer) = &self.writer {
+            host.query(&mut **writer.borrow_mut(), &self.settings, sql, run)
+        } else {
+            host.query(&mut *self.source.borrow_mut(), &self.settings, sql, run)
+        }
+    }
+
     fn param(&self, i: usize) -> &Value {
         self.params.get(i).unwrap_or(&Value::Null)
     }

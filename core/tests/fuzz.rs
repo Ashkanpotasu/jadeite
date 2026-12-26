@@ -231,7 +231,9 @@ fn characters(s: &str, rng: &mut Rng) -> String {
     let mut c: Vec<char> = s.chars().collect();
     let i = rng.below(c.len() + 1);
     match rng.below(4) {
-        0 if i < c.len() => drop(c.remove(i)),
+        0 if i < c.len() => {
+            c.remove(i);
+        }
         1 if i < c.len() => c[i] = *rng.pick(CHARS),
         2 => c.truncate(i),
         _ => c.insert(i, *rng.pick(CHARS)),
@@ -254,10 +256,11 @@ fn collect(rows: jadeite::Rows<'_>) -> Result<Rows, Error> {
     Ok(out)
 }
 
-/// Zapytania, które mają prawo dać co innego jako widok: czas, `LIMIT` bez kolejności i katalog (widać w nim sam widok).
+/// Zapytania, które mają prawo dać co innego jako widok: czas, `LIMIT` bez kolejności i katalog (widać w nim sam widok; `schema_to_xml`
+/// i `database_to_xml` czytałyby go bez końca).
 fn unstable(sql: &str) -> bool {
     let s = sql.to_lowercase();
-    ["shuffle", "sample", "random", "now", "current", "localtime", "clock", "limit", "fetch", "information_schema", "pg_", "today", "tomorrow", "yesterday", "allballs"].iter().any(|w| s.contains(w))
+    ["shuffle", "sample", "random", "now", "current", "localtime", "clock", "limit", "fetch", "information_schema", "pg_", "schema_to_xml", "database_to_xml", "today", "tomorrow", "yesterday", "allballs"].iter().any(|w| s.contains(w))
 }
 
 /// Funkcja podająca się za `IMMUTABLE`, choć jej wynik się zmienia: indeks na niej ma prawo rozjechać się z tabelą (tak samo w PostgreSQL).
@@ -343,7 +346,8 @@ fn series(corpus: &[Vec<String>], seed: u64, log: Option<&Mutex<std::fs::File>>)
         let setup = ["CREATE", "INSERT", "ALTER"].iter().any(|w| sql.starts_with(w)) && rng.below(4) > 0;
         for _ in 0..if setup { 0 } else { [0, 1, 1, 1, 2, 4][rng.below(6)] } {
             let list = rng.pick(corpus);
-            sql = mutate(&sql, rng.pick(list), &mut rng);
+            let other: &String = rng.pick(list);
+            sql = mutate(&sql, other, &mut rng);
         }
         if sql.len() > 100_000 {
             continue;
