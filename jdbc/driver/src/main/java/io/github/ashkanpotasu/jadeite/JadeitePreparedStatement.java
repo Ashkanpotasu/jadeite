@@ -384,6 +384,9 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
 
     /** {@code Date.toInstant} rzuca wyjątek, a {@code Timestamp} ma dokładność większą niż {@code getTime()}. */
     private static Wire.Moment moment(Object local, java.util.Date x) {
+        if (Infinity.of(x) instanceof Infinity f) {
+            return new Wire.Moment(local instanceof LocalDate ? f.date : f.dateTime, f.instant);
+        }
         return new Wire.Moment(local, x instanceof Timestamp t ? t.toInstant() : java.time.Instant.ofEpochMilli(x.getTime()));
     }
 
@@ -453,14 +456,14 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
                 case Types.BIGINT -> number(x).longValueExact();
                 case Types.REAL -> isSpecial(x) ? (Object) Float.valueOf(x.toString().strip()) : (Object) number(x).floatValue();
                 case Types.FLOAT, Types.DOUBLE -> isSpecial(x) ? (Object) Double.valueOf(x.toString().strip()) : (Object) number(x).doubleValue();
-                case Types.NUMERIC, Types.DECIMAL -> number(x);
+                case Types.NUMERIC, Types.DECIMAL -> isSpecial(x) ? (Object) Double.valueOf(x.toString().strip()) : number(x);
                 case Types.CHAR, Types.VARCHAR, Types.LONGVARCHAR, Types.NCHAR, Types.NVARCHAR, Types.LONGNVARCHAR, Types.CLOB, Types.NCLOB ->
                         x instanceof Boolean || x instanceof Number || x instanceof String || x instanceof UUID ? Floats.text(x) : x;
-                case Types.DATE -> x instanceof String s ? LocalDate.parse(s.strip()) : x;
+                case Types.DATE -> x instanceof String s ? Infinity.parse(s) instanceof Infinity f ? f.date : LocalDate.parse(s.strip()) : x;
                 case Types.TIME -> x instanceof String s ? LocalTime.parse(s.strip()) : x;
                 case Types.TIME_WITH_TIMEZONE -> x instanceof String s ? new Wire.Untyped(s) : x;
-                case Types.TIMESTAMP -> x instanceof String s ? LocalDateTime.parse(s.strip().replace(' ', 'T')) : x;
-                case Types.TIMESTAMP_WITH_TIMEZONE -> x instanceof String s ? OffsetDateTime.parse(s.strip().replace(' ', 'T')) : x;
+                case Types.TIMESTAMP -> x instanceof String s ? Infinity.parse(s) instanceof Infinity f ? f.dateTime : LocalDateTime.parse(s.strip().replace(' ', 'T')) : x;
+                case Types.TIMESTAMP_WITH_TIMEZONE -> x instanceof String s ? Infinity.parse(s) instanceof Infinity f ? f.offsetDateTime : OffsetDateTime.parse(s.strip().replace(' ', 'T')) : x;
                 // np. setObject(i, json, Types.OTHER) dla jsonb: o typie decyduje baza, jak w sterowniku PostgreSQL
                 case Types.STRUCT -> x instanceof java.sql.Struct ? x : new Wire.Untyped(x.toString());
                 case Types.SQLXML -> x instanceof SQLXML ? x : new Wire.Untyped(x.toString());
@@ -480,7 +483,7 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
     }
 
     /** {@code NaN} i nieskończoności, których {@link BigDecimal} nie zna. */
-    private static boolean isSpecial(Object x) {
+    static boolean isSpecial(Object x) {
         return x instanceof Double d && !Double.isFinite(d) || x instanceof Float f && !Float.isFinite(f)
                 || x instanceof String s && Set.of("NaN", "Infinity", "-Infinity").contains(s.strip());
     }

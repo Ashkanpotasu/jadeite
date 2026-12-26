@@ -276,6 +276,14 @@ pub fn part_values<'r>(ix: &Index, row: &'r [Value], cx: Subqueries) -> Result<V
     for p in &ix.parts {
         out.push(match p {
             Part::Column(c) => Cow::Borrowed(&row[*c]),
+            // indeks sprzed 0.14.0 może zamieniać tekst na datę, ale nie taki, który jutro znaczy co innego
+            Part::Expr(e) if e.zone == super::zone::Dependence::Session => {
+                let (v, asked) = super::datetime::words::watch(|| eval(&e.bound, row, cx).map(Cow::into_owned));
+                if asked {
+                    return Err(crate::error::sql_err("0A000", "an index expression cannot depend on the current time"));
+                }
+                Cow::Owned(v?)
+            }
             Part::Expr(e) => Cow::Owned(eval(&e.bound, row, cx)?.into_owned()),
         });
     }

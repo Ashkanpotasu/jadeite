@@ -1,6 +1,8 @@
 //! Daty i czas. Data = dni od 1970-01-01, znacznik czasu = mikrosekundy od 1970-01-01 00:00
 //! (dla `TIMESTAMPTZ` w UTC), godzina = mikrosekundy od północy. Kalendarz gregoriański,
-//! lata 1–294246. Strefy czasowe, także strefa sesji, są w [`super::zone`].
+//! lata 1–294246, a poza nimi `infinity` i `-infinity` (0.14.0): największa i najmniejsza liczba swojego typu. Strefy czasowe, także strefa sesji, są w [`super::zone`].
+
+pub mod words;
 
 use super::zone::{self, Zone};
 use crate::error::{Error, Result, sql_err};
@@ -9,6 +11,44 @@ pub const DAY: i64 = 86_400_000_000;
 /// 0001-01-01 i 294246-12-31.
 pub const MIN_DATE: i32 = -719_162;
 pub const MAX_DATE: i32 = 106_751_981;
+
+/// `infinity` i `-infinity`. Działania na datach muszą sprawdzić je pierwsze ([`is_finite`]).
+pub const INFINITY: i64 = i64::MAX;
+pub const NEG_INFINITY: i64 = i64::MIN;
+
+pub fn is_finite(us: i64) -> bool {
+    us != INFINITY && us != NEG_INFINITY
+}
+
+pub fn is_finite_date(days: i32) -> bool {
+    days != i32::MAX && days != i32::MIN
+}
+
+pub fn infinity(negative: bool) -> i64 {
+    if negative { NEG_INFINITY } else { INFINITY }
+}
+
+/// Północ zaczynająca dzień; nieskończoność zostaje nieskończonością.
+pub fn midnight(days: i32) -> i64 {
+    match days {
+        i32::MAX => INFINITY,
+        i32::MIN => NEG_INFINITY,
+        d => i64::from(d) * DAY,
+    }
+}
+
+/// Dzień, w którym wypada chwila.
+pub fn day_of(us: i64) -> i32 {
+    match us {
+        INFINITY => i32::MAX,
+        NEG_INFINITY => i32::MIN,
+        us => us.div_euclid(DAY) as i32,
+    }
+}
+
+fn infinity_text(negative: bool) -> String {
+    if negative { "-infinity".into() } else { "infinity".into() }
+}
 
 /// Dni od 1970-01-01 (algorytm Howarda Hinnanta).
 pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -31,6 +71,9 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
 }
 
 pub fn date_text(days: i32) -> String {
+    if !is_finite_date(days) {
+        return infinity_text(days < 0);
+    }
     let (y, m, d) = civil_from_days(days.into());
     format!("{y:04}-{m:02}-{d:02}")
 }
@@ -45,6 +88,9 @@ pub fn time_text(us: i64) -> String {
 }
 
 pub fn timestamp_text(us: i64) -> String {
+    if !is_finite(us) {
+        return infinity_text(us < 0);
+    }
     format!("{} {}", date_text(us.div_euclid(DAY) as i32), time_text(us.rem_euclid(DAY)))
 }
 
@@ -59,8 +105,16 @@ pub fn check_timestamp(us: i64) -> Result<i64> {
     }
 }
 
+/// Jak [`check_timestamp`], ale nieskończoność też jest dobra.
+pub fn check_any_timestamp(us: i64) -> Result<i64> {
+    if is_finite(us) { check_timestamp(us) } else { Ok(us) }
+}
+
 /// Zaokrągla mikrosekundy do `precision` cyfr ułamka sekundy.
 pub fn round_us(us: i64, precision: u8) -> i64 {
+    if !is_finite(us) {
+        return us;
+    }
     let unit = 10i64.pow(6 - u32::from(precision.min(6)));
     (us + unit / 2).div_euclid(unit) * unit
 }
@@ -73,6 +127,8 @@ pub struct Parsed {
     pub time: Option<i64>,
     /// Przesunięcie strefy w mikrosekundach.
     pub offset: Option<i64>,
+    /// `infinity` albo (`true`) `-infinity`; reszta pól jest wtedy pusta.
+    pub infinite: Option<bool>,
 }
 
 struct Text<'a>(&'a str);
@@ -116,10 +172,22 @@ fn zone_at_end(name: &str) -> Option<Result<Zone>> {
     Some(zone::named(name).ok_or_else(|| zone::not_recognized(&name.to_ascii_lowercase())))
 }
 
-/// Format ISO: `2024-01-31`, `2024-01-31 12:30[:15[.123456]][+02[:00] | CET | Europe/Warsaw]` (także z `T`), `12:30[:15]`.
-pub fn parse(s: &str, type_name: &str) -> Result<Parsed> {
-    let invalid = || sql_err("22007", format!("invalid input syntax for type {type_name}: \"{s}\""));
-    parse_inner(s).ok_or_else(invalid)?
+/// Format ISO: `2024-01-31`, `2024-01-31 12:30[:15[.123456]][+02[:00] | CET | Europe/Warsaw]` (także z `T`), `12:30[:15]`;
+/// czego on nie zna, czyta [`words`]. `time_only` = typ bez daty.
+pub fn parse(s: &str, type_name: &str, time_only: bool) -> Result<Parsed> {
+    if let Some(done) = parse_inner(s) {
+        return done;
+    }
+    words::read(s, time_only).map_err(|f| match f {
+        words::Fail::Format => sql_err("22007", format!("invalid input syntax for type {type_name}: \"{s}\"")),
+        words::Fail::Range => range_error(s),
+        words::Fail::Displacement => displacement_error(s),
+        words::Fail::Other(e) => e,
+    })
+}
+
+fn displacement_error(s: &str) -> Error {
+    sql_err("22009", format!("time zone displacement out of range: \"{s}\""))
 }
 
 pub fn range_error(s: &str) -> Error {
@@ -191,7 +259,7 @@ impl TimeTz {
 }
 
 pub(crate) fn parse_timetz(s: &str) -> Result<TimeTz> {
-    let p = parse(s, "time with time zone")?;
+    let p = parse(s, "time with time zone", true)?;
     let time = p.time.ok_or_else(|| sql_err("22007", format!("invalid input syntax for type time with time zone: \"{s}\"")))?;
     match (p.offset, p.days) {
         (Some(offset), _) => TimeTz { time, offset: (offset / 1_000_000) as i32 },
@@ -269,7 +337,7 @@ fn parse_inner(s: &str) -> Option<Result<Parsed>> {
             return None;
         }
         if h >= 16 || m >= 60 || sec >= 60 {
-            return Some(Err(sql_err("22009", format!("time zone displacement out of range: \"{s}\""))));
+            return Some(Err(displacement_error(s)));
         }
         p.offset = Some(sign * ((h * 60 + m) * 60 + sec) * 1_000_000);
     }

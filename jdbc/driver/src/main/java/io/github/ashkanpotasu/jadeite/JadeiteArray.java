@@ -314,6 +314,9 @@ final class JadeiteArray implements Array {
                     yield Double.valueOf(el.toString().strip());
                 }
                 case Wire.NUMERIC -> {
+                    if (JadeitePreparedStatement.isSpecial(el)) {
+                        yield Double.valueOf(el.toString().strip());
+                    }
                     if (el instanceof BigDecimal d) {
                         yield d;
                     }
@@ -344,6 +347,9 @@ final class JadeiteArray implements Array {
                     throw new SQLDataException("cannot convert " + el.getClass().getName() + " to uuid", "22023");
                 }
                 case Wire.DATE -> {
+                    if (infinity(el) instanceof Infinity x) {
+                        yield x.date;
+                    }
                     if (el instanceof LocalDate d) {
                         yield d;
                     }
@@ -380,6 +386,9 @@ final class JadeiteArray implements Array {
                     throw new SQLDataException("cannot convert " + el.getClass().getName() + " to timetz", "22023");
                 }
                 case Wire.TIMESTAMP -> {
+                    if (infinity(el) instanceof Infinity x) {
+                        yield x.dateTime;
+                    }
                     if (el instanceof LocalDateTime t) {
                         yield t;
                     }
@@ -395,6 +404,9 @@ final class JadeiteArray implements Array {
                     throw new SQLDataException("cannot convert " + el.getClass().getName() + " to timestamp", "22023");
                 }
                 case Wire.TIMESTAMPTZ -> {
+                    if (infinity(el) instanceof Infinity x) {
+                        yield x.offsetDateTime;
+                    }
                     if (el instanceof OffsetDateTime t) {
                         yield t.withOffsetSameInstant(ZoneOffset.UTC);
                     }
@@ -442,6 +454,10 @@ final class JadeiteArray implements Array {
         } catch (ArithmeticException | IllegalArgumentException | java.time.format.DateTimeParseException e) {
             throw new SQLDataException("cannot convert \"" + el + "\" to " + typeName(kind), "22P02", e);
         }
+    }
+
+    private static Object infinity(Object v) {
+        return v instanceof String s ? Infinity.parse(s) : Infinity.of(v);
     }
 
     /** Chwila ({@code OffsetDateTime}), a z tekstu bez strefy czas lokalny ({@code LocalDateTime}). */
@@ -528,6 +544,13 @@ final class JadeiteArray implements Array {
             return;
         }
         switch (elemKind) {
+            case Wire.NUMERIC -> {
+                if (item instanceof Double d) {
+                    w.u8(8).str(Wire.text(d)); // `NaN` albo nieskończoność
+                } else {
+                    w.value(item);
+                }
+            }
             case Wire.JSON -> w.u8(14).str(item.toString());
             case Wire.JSONB -> w.u8(15).str(item.toString());
             case Wire.JSONPATH -> w.u8(26).str(item.toString());
@@ -724,6 +747,9 @@ final class JadeiteArray implements Array {
         if (v instanceof byte[] b) {
             return b.clone();
         }
+        if (Infinity.of(v) instanceof Infinity x) {
+            return v instanceof LocalDate ? x.sqlDate() : x.timestamp();
+        }
         if (v instanceof LocalDate d) {
             return Date.valueOf(d);
         }
@@ -869,6 +895,7 @@ final class JadeiteArray implements Array {
             }
             throw new SQLDataException("cannot convert " + v.getClass().getName() + " to " + leaf.getName(), "22003");
         }
+        if (Infinity.of(v) instanceof Infinity x && x.as(leaf) != null) return x.as(leaf);
         if (leaf == BigDecimal.class) return toNumber(v, leaf);
         if (leaf == BigInteger.class) return toNumber(v, leaf).toBigInteger();
         if (leaf == boolean.class || leaf == Boolean.class) {

@@ -61,7 +61,7 @@ pub const MAGIC: &[u8; 8] = b"JADEITE\0";
 /// 23 = reguły sortowania tekstów (`COLLATE`, katalog `[7]`, opcje kolumn i części indeksów).
 /// 24 = funkcje użytkownika (katalog `[8]`).
 /// 25 = wiele schematów (katalog `[9]`, schematy w odwołaniach między obiektami).
-pub const FORMAT_VERSION: u32 = 29;
+pub const FORMAT_VERSION: u32 = 30;
 /// Najstarsza wersja, którą umiemy otworzyć. Wersja 3 nie miała katalogu SQL, a jego pola
 /// w nagłówku były zerami (= „brak tabel”), więc plik nie wymaga przebudowy: pierwszy
 /// zapis nagłówka podbija numer wersji. Wersja 4 miała prostsze opisy tabel w katalogu
@@ -1966,7 +1966,10 @@ impl WriteView<'_> {
         }
         // Znacznik commitu musi być na jakiejś ramce: gdy wszystkie strony zostały wcześniej
         // wypchnięte do WAL albo zapisane wprost do bazy, commit niesie ramka nagłówka.
+        // Plik ze starszej wersji dostaje nowy numer już z pierwszą zmianą, bo zwykły wiersz może mieć wartość, której tamta nie zna
+        // (`NaN` w `numeric`, format 30).
         let with_header = self.header_dirty
+            || st.on_disk.version != FORMAT_VERSION
             || header.lineage != self.header.lineage
             || (pages.is_empty() && points.is_empty())
             || !direct.is_empty();

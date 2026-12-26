@@ -2509,6 +2509,7 @@ impl Run<'_> {
     fn start_transaction(&mut self, now: i64) {
         self.now = OnceCell::from(now);
         self.cx.set_now(now);
+        super::datetime::words::move_to(now);
         for slot in &mut self.slots {
             if let Slot::Cursor(cur @ CursorVar::Open(_)) = slot {
                 *cur = CursorVar::Closed;

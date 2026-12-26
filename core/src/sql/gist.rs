@@ -86,6 +86,7 @@ fn place(v: &Value) -> u64 {
     match v {
         Value::Integer(n) | Value::Date(n) => signed(i64::from(*n)),
         Value::BigInt(n) | Value::Timestamp(n) | Value::Timestamptz(n) => signed(*n),
+        Value::Numeric(n) if n.is_nan() => u64::MAX,
         Value::Numeric(n) => {
             let bits = (n.to_f64() + 0.0).to_bits();
             if bits >> 63 == 1 { !bits } else { bits | 1 << 63 }

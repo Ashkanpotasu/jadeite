@@ -933,7 +933,7 @@ impl Value {
 
     pub(crate) fn as_moment(&self) -> Option<i64> {
         match *self {
-            Value::Date(d) => Some(i64::from(d) * DAY),
+            Value::Date(d) => Some(datetime::midnight(d)),
             Value::Timestamp(t) | Value::Timestamptz(t) => Some(t),
             _ => None,
         }
@@ -946,9 +946,10 @@ impl Value {
                 Err(sql_err("22021", "invalid byte sequence for encoding \"UTF8\": 0x00"))
             }
             Value::Jsonpath(ref s) => super::jsonpath::parse(s).map(drop),
+            Value::Date(d) if !datetime::is_finite_date(d) => Ok(()),
             Value::Date(d) => datetime::check_date(d.into()).map(drop),
             Value::Time(t) if !(0..=DAY).contains(&t) => Err(sql_err("22008", "time out of range")),
-            Value::Timestamp(t) | Value::Timestamptz(t) => datetime::check_timestamp(t).map(drop),
+            Value::Timestamp(t) | Value::Timestamptz(t) => datetime::check_any_timestamp(t).map(drop),
             Value::TimeTz(t) => t.check().map(drop),
             // czy definicja typu jest nadal taka sama, sprawdza `composite::check_params` już przy wykonaniu
             Value::Record(ref r) if matches!(r.data_type(), DataType::Composite(_)) => r.values().iter().try_for_each(Value::validate),
@@ -1296,10 +1297,18 @@ fn cast_vector(v: Value, to: DataType) -> Result<Value> {
 }
 
 fn parse_moment(s: &str, t: DataType) -> Result<Value> {
-    let p = datetime::parse(s, t.base_name())?;
+    let p = datetime::parse(s, t.base_name(), matches!(t, DataType::Time(_)))?;
     let invalid = || sql_err("22007", format!("invalid input syntax for type {}: \"{s}\"", t.base_name()));
     if let DataType::Time(_) = t {
         return fit(Value::Time(p.time.ok_or_else(invalid)?), t);
+    }
+    if let Some(negative) = p.infinite {
+        let us = datetime::infinity(negative);
+        return Ok(match t {
+            DataType::Date => Value::Date(datetime::day_of(us)),
+            DataType::Timestamp(_) => Value::Timestamp(us),
+            _ => Value::Timestamptz(us),
+        });
     }
     let days = datetime::check_date(p.days.ok_or_else(invalid)?)
         .map_err(|_| sql_err("22008", format!("{} out of range: \"{s}\"", if t == DataType::Date { "date" } else { "timestamp" })))?;
@@ -1341,10 +1350,10 @@ fn fit(v: Value, t: DataType) -> Result<Value> {
         (Value::Time(us), DataType::Time(p)) => Value::Time(datetime::round_us(us, p)),
         (Value::TimeTz(t), DataType::TimeTz(p)) => Value::TimeTz(TimeTz { time: datetime::round_us(t.time, p), ..t }),
         (Value::Timestamp(us), DataType::Timestamp(p)) => {
-            Value::Timestamp(datetime::check_timestamp(datetime::round_us(us, p))?)
+            Value::Timestamp(datetime::check_any_timestamp(datetime::round_us(us, p))?)
         }
         (Value::Timestamptz(us), DataType::Timestamptz(p)) => {
-            Value::Timestamptz(datetime::check_timestamp(datetime::round_us(us, p))?)
+            Value::Timestamptz(datetime::check_any_timestamp(datetime::round_us(us, p))?)
         }
         (Value::Interval(v), DataType::Interval(fields, p)) => Value::Interval(v.fit(fields, p)?),
         (v, _) => v,
@@ -1575,9 +1584,13 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
         (Value::Inet(a), DataType::Cidr) => Ok(Value::Inet(a.network())),
         (Value::Inet(a), DataType::Inet) => Ok(Value::Inet(a.as_inet())),
         (v @ (Value::Time(_) | Value::TimeTz(_)), DataType::TimeTz(_)) => fit(Value::TimeTz(as_timetz(&v)), to),
+        // jak w PostgreSQL nieskończoność nie ma godziny
+        (Value::Timestamp(us) | Value::Timestamptz(us), DataType::Time(_) | DataType::TimeTz(_)) if !datetime::is_finite(us) => Ok(Value::Null),
+        (Value::Date(d), DataType::Time(_) | DataType::TimeTz(_)) if !datetime::is_finite_date(d) => Ok(Value::Null),
         (Value::Timestamptz(us), DataType::TimeTz(_)) => fit(Value::TimeTz(TimeTz::at(us)), to),
         (Value::TimeTz(v), DataType::Time(_)) => fit(Value::Time(v.time), to),
         (Value::Interval(v), DataType::Interval(fields, p)) => Ok(Value::Interval(v.fit(fields, p)?)),
+        (Value::Interval(v), DataType::Time(_)) if !v.is_finite() => Err(sql_err("22008", "cannot convert infinite interval to time")),
         (Value::Interval(v), t @ DataType::Time(_)) => fit(Value::Time(v.to_time()), t),
         (Value::Time(us), DataType::Interval(fields, p)) => Ok(Value::Interval(Interval::new(0, 0, us).fit(fields, p)?)),
         (v @ (Value::Vector(_) | Value::HalfVec(_) | Value::SparseVec(_)), t) if t.is_vector() => cast_vector(v, t),
@@ -1599,7 +1612,7 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
             }
             int_value(r as i64, t)
         }
-        (Value::Numeric(n), t) if t.is_int() => n.to_i64().ok_or_else(|| out_of_range(t)).and_then(|n| int_value(n, t)),
+        (Value::Numeric(n), t) if t.is_int() => n.to_i64().ok_or_else(|| n.not_an_integer(t.base_name()).unwrap_or_else(|| out_of_range(t))).and_then(|n| int_value(n, t)),
         (Value::Numeric(n), DataType::Double) => parse_double(&n.to_string(), to).map(Value::Double),
         (Value::Numeric(n), DataType::Real) => {
             let text = n.to_string();
@@ -1619,7 +1632,7 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
                 _ => us,
             };
             let v = match t {
-                DataType::Date => Value::Date(us.div_euclid(DAY) as i32),
+                DataType::Date => Value::Date(datetime::day_of(us)),
                 DataType::Timestamp(_) => Value::Timestamp(us),
                 DataType::Timestamptz(_) => Value::Timestamptz(us),
                 _ if matches!(v, Value::Time(_)) => v,

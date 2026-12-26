@@ -198,9 +198,13 @@ pub(super) fn ordinal(number: &str) -> &'static str {
     }
 }
 
-/// Pusty wzorzec daje NULL, jak w PostgreSQL.
+/// Pusty wzorzec i nieskończoność dają NULL, jak w PostgreSQL.
 pub fn to_char_moment(v: &Value, pattern: &str) -> Result<Value> {
-    if pattern.is_empty() {
+    let infinite = match v {
+        Value::Interval(i) => !i.is_finite(),
+        v => v.as_moment().is_some_and(|us| !super::super::datetime::is_finite(us)),
+    };
+    if pattern.is_empty() || infinite {
         return Ok(Value::Null);
     }
     let fields = Fields::new(v)?;
@@ -238,7 +242,7 @@ mod tests {
     #[test]
     fn extreme_intervals_do_not_overflow() {
         let all: String = WORDS.iter().filter(|w| !w.contains("TZ")).map(|w| format!("{w}TH ")).collect();
-        for i in [Interval::new(i32::MIN, i32::MIN, i64::MIN), Interval::new(i32::MAX, i32::MAX, i64::MAX), Interval::new(0, 0, 0)] {
+        for i in [Interval::new(i32::MIN, i32::MIN, i64::MIN + 1), Interval::new(i32::MAX, i32::MAX, i64::MAX - 1), Interval::new(0, 0, 0)] {
             for word in WORDS {
                 let _ = to_char_moment(&Value::Interval(i), &format!("{word}TH FM{word}"));
             }

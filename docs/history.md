@@ -1889,3 +1889,14 @@ Zrzut bazy Pagila wczytywał się w 25f bez dwóch instrukcji z 482. Obie dotycz
   w `tables` i `columns`, `specific_name` z numerem funkcji, `nameconcatoid` i pustych kolumn długości w `routines` i `parameters`. Teraz daje te same klasy co nasz.
 - Znalezione przy okazji: `json::regtype` wypisywał się w cudzysłowie, a `'left(text,int)'::regprocedure` było błędem składni.
 - Testy: `tests/prepared.rs`, `EXECUTE` w `write_paths.rs`, `DO SELECT` w `differential.rs`, Java `PrepareTest` i `JooqGeneratorTest`, sonda `prepared.sql`.
+
+## 26c: nieskończone daty, `NaN` i daty pisane po ludzku (26 grudnia 2026, format 30)
+
+- **`infinity`** to skrajna liczba, która mieści się w typie: w dacie największy `i32`, w chwili największy `i64`, w interwale wszystkie trzy pola naraz (`-infinity` = najmniejsze). Zapis w wierszu i w kluczu został więc ten sam, a kolejność w indeksie wychodzi sama. Każde działanie na dacie pyta najpierw `is_finite`.
+- **`numeric`** nie ma takiego miejsca na skraju, bo może być dowolnie duży. Trzy wartości specjalne mają niemożliwą skalę (`2^20` i dalej), a w kluczu bajty, które ustawiają je za wszystkimi liczbami; `NaN` jest największy i równy sobie, jak w PostgreSQL.
+- **Format 30**: taki wiersz może dopisać zwykły `INSERT`, bez żadnej zmiany schematu. Wersja 0.13.0 wzięłaby go za uszkodzony, dlatego numer 30 dostaje plik przy pierwszym commicie, a nie dopiero przy `CREATE` albo `ALTER`.
+- **Daty**: najpierw działa dotychczasowy szybki czytnik ISO, a dopiero gdy odrzuci tekst, nasz ogólny (`datetime/words.rs`): dzieli tekst na pola i nadaje im znaczenie po kolei, zależnie od tego, co już wiadomo. `1/8/1999` to 8 stycznia, bo PostgreSQL domyślnie czyta miesiąc jako pierwszy.
+- **`today` i `now`** znaczą początek transakcji. Instrukcja z takim słowem nie zapamiętuje planu, bo jutro znaczyłaby co innego. W `DEFAULT`, `CHECK`, widoku i indeksie PostgreSQL zamienia `'today'` na stałą z dnia utworzenia, co prawie zawsze jest błędem autora; my zgłaszamy `0A000` z podpowiedzią `current_date`.
+- **Rzutowanie tekstu na datę** nie jest już niezmienne, bo tekst z kolumny może być słowem `today`: nowy indeks na `s::date` → 42P17, jak w PostgreSQL. Stare indeksy działają dalej.
+- **JDBC** jak w pgjdbc: `LocalDate.MAX`, `OffsetDateTime.MIN` itd. w obie strony, umówione stałe w `java.sql.Date` i `Timestamp`, `NaN` z `numeric` jako `Double`. Protokół bez zmian, bo liczby są te same.
+- Testy: `tests/special_values.rs` (losowe daty w 13 zapisach, `JADEITE_DATES_ROUNDS`/`SEED`; plik `format30.jdt`), nowe wartości w `differential.rs` i `extreme_arguments.rs`, losowe sklejki słów w `datetime/words.rs`, Java `InfinityTest`, sondy `infinity.sql` i `date_input.sql`.

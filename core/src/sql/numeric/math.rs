@@ -14,6 +14,7 @@ const MAX_RESULT_SCALE: i64 = 1000;
 /// `exp` dalej niż ±6000 to przepełnienie albo zero.
 const MAX_EXP: f64 = 6000.0;
 /// Zaokrąglone jak w PostgreSQL (nie `consts::LOG10_E`): przy wynikach blisko potęgi 10 ostatnia cyfra decyduje o skali.
+//noinspection RsApproxConstant
 #[allow(clippy::approx_constant)]
 const LOG10_E: f64 = 0.434_294_481_903_252;
 const LN_10: f64 = std::f64::consts::LN_10;
@@ -249,6 +250,9 @@ impl Numeric {
     }
 
     pub(crate) fn sqrt(&self) -> Result<Numeric> {
+        if self.is_special() && !self.neg {
+            return Ok(self.clone());
+        }
         if self.neg {
             return Err(sql_err("2201F", "cannot take square root of a negative number"));
         }
@@ -264,17 +268,41 @@ impl Numeric {
     }
 
     pub(crate) fn exp(&self) -> Result<Numeric> {
+        if self.is_special() {
+            return Ok(if self.neg { Numeric::default() } else { self.clone() });
+        }
         let weight = (self.to_f64() * LOG10_E).clamp(-2000.0, 2000.0) as i64;
         exp_to(self, clamp_scale(MIN_SIG_DIGITS - weight, self.scale()))
     }
 
     pub(crate) fn ln(&self) -> Result<Numeric> {
+        if self.is_nan() {
+            return Ok(Numeric::nan());
+        }
         log_domain(self)?;
+        if self.is_infinite() {
+            return Ok(self.clone());
+        }
         Ok(ln_to(self, clamp_scale(MIN_SIG_DIGITS - self.ln_exponent(), self.scale())))
     }
 
     /// Logarytm `self` przy podstawie `base`.
     pub(crate) fn log(&self, base: &Numeric) -> Result<Numeric> {
+        if self.is_nan() || base.is_nan() {
+            return Ok(Numeric::nan());
+        }
+        if self.is_infinite() || base.is_infinite() {
+            if self.neg || base.neg {
+                return Err(sql_err("2201E", "cannot take logarithm of a negative number"));
+            }
+            log_domain(base)?;
+            log_domain(self)?;
+            return Ok(match (base.is_infinite(), self.is_infinite()) {
+                (true, true) => Numeric::nan(),
+                (true, false) => Numeric::default(),
+                _ => Numeric::infinity(false),
+            });
+        }
         let (wb, wx) = (base.ln_exponent(), self.ln_exponent());
         let weight = wx - wb;
         let scale = clamp_scale(MIN_SIG_DIGITS - weight, base.scale().max(self.scale()));
@@ -290,8 +318,45 @@ impl Numeric {
         Numeric::build(x.neg != b.neg, div_half_up(&num, &den), scale)
     }
 
+    /// Potęga, w której choć jedna liczba jest `NaN` albo nieskończona.
+    #[cold]
+    fn power_special(&self, exp: &Numeric) -> Result<Numeric> {
+        let one = Numeric::from(1i64);
+        if self.is_nan() || exp.is_nan() {
+            return Ok(if *self == one || exp.is_zero() { one } else { Numeric::nan() });
+        }
+        if self.is_zero() && exp.neg {
+            return Err(sql_err("2201F", "zero raised to a negative power is undefined"));
+        }
+        let integral = exp.is_infinite() || exp.is_integral();
+        if self.neg && !integral {
+            return Err(sql_err("2201F", "a negative number raised to a non-integer power yields a complex result"));
+        }
+        if *self == one || exp.is_zero() {
+            return Ok(one);
+        }
+        if self.is_zero() {
+            return Ok(Numeric::default());
+        }
+        if exp.is_infinite() {
+            return Ok(match self.clone().abs().cmp(&one) {
+                Ordering::Equal => one,
+                o if o.is_gt() != exp.neg => Numeric::infinity(false),
+                _ => Numeric::default(),
+            });
+        }
+        if exp.neg {
+            return Ok(Numeric::default());
+        }
+        let odd = self.neg && shift10(&exp.coef, -(exp.scale() as i64)).first().is_some_and(|d| d % 2 == 1);
+        Ok(Numeric::infinity(odd))
+    }
+
     /// `self ^ exp`. `0 ^ 0` = 1, jak w PostgreSQL.
     pub(crate) fn power(&self, exp: &Numeric) -> Result<Numeric> {
+        if self.is_special() || exp.is_special() {
+            return self.power_special(exp);
+        }
         if self.is_zero() && exp.neg {
             return Err(sql_err("2201F", "zero raised to a negative power is undefined"));
         }
@@ -324,6 +389,12 @@ impl Numeric {
     pub(crate) fn width_bucket(&self, a: &Numeric, b: &Numeric, count: i32) -> Result<i32> {
         if count <= 0 {
             return Err(sql_err("2201G", "count must be greater than zero"));
+        }
+        if self.is_nan() || a.is_nan() || b.is_nan() {
+            return Err(sql_err("2201G", "operand, lower bound, and upper bound cannot be NaN"));
+        }
+        if a.is_infinite() || b.is_infinite() {
+            return Err(sql_err("2201G", "lower and upper bounds must be finite"));
         }
         let up = match a.cmp(b) {
             Ordering::Equal => return Err(sql_err("2201G", "lower bound cannot equal upper bound")),

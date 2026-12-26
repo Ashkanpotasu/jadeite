@@ -117,6 +117,8 @@ pub struct Parsed {
     pub reusable: bool,
     /// Czy to `SELECT [NOT] EXISTS (SELECT ...)` bez podzapytań w środku i słów z `NOT_REUSABLE` (21i, cache w PL/pgSQL).
     pub reusable_exists: bool,
+    /// Wykonanie może czytać `'now'`, `'today'`... ([`words`](super::datetime::words)), więc musi znać początek transakcji.
+    pub clock: bool,
     pub plan: RwLock<Option<Arc<SharedPlan>>>,
     /// To samo dla prostego UPDATE i DELETE (jedna instrukcja ma najwyżej jeden z tych planów).
     pub change: RwLock<Option<Arc<SharedChange>>>,
@@ -233,6 +235,7 @@ pub fn parse_many(sql: &str) -> Result<Vec<Parsed>> {
             lock,
             reusable: false,
             reusable_exists: false,
+            clock: true,
             plan: RwLock::default(),
             change: RwLock::default(),
             temps: Vec::new(),
@@ -682,7 +685,7 @@ fn parse_within(sql: &str, outer: usize) -> Result<Parsed> {
     p.outer = outer;
     while p.eat_op(";") {}
     if p.peek() == &Tok::Eof {
-        return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false, notifies: false, lock: None, reusable: false, reusable_exists: false, plan: RwLock::default(), change: RwLock::default(), temps: Vec::new(), ignored: Vec::new() });
+        return Ok(Parsed { stmt: Statement::Empty, params: 0, sequences: false, notifies: false, lock: None, reusable: false, reusable_exists: false, clock: false, plan: RwLock::default(), change: RwLock::default(), temps: Vec::new(), ignored: Vec::new() });
     }
     let stmt = p.statement()?;
     let more = p.eat_op(";");
@@ -704,7 +707,9 @@ fn parse_within(sql: &str, outer: usize) -> Result<Parsed> {
         Statement::Update(_) | Statement::Delete { .. } => selects == 0 && values == 0 && !words().any(|w| w == "default"),
         _ => false,
     };
-    let stable_words = !words().any(|w| NOT_REUSABLE.contains(&w))
+    // `'today'` jest zamieniane na datę już przy wiązaniu
+    let clock = p.toks.iter().any(|t| matches!(&t.tok, Tok::String(s) if super::datetime::words::mentions_clock(s)));
+    let stable_words = !clock && !words().any(|w| NOT_REUSABLE.contains(&w))
         // age(x) liczy od dzisiejszej daty; samo słowo `age` bywa nazwą kolumny, więc tylko wywołanie
         && !p.toks.windows(2).any(|t| matches!((&t[0].tok, &t[1].tok), (Tok::Word(w) | Tok::Quoted(w), Tok::Op("(")) if w == "age"));
     let reusable = reusable && stable_words;
@@ -714,7 +719,9 @@ fn parse_within(sql: &str, outer: usize) -> Result<Parsed> {
         _ => None,
     });
     let temps = temps.collect();
-    Ok(Parsed { stmt, params: p.params, sequences: p.sequences, notifies: p.notifies, lock: p.lock, reusable, reusable_exists, plan: RwLock::default(), change: RwLock::default(), temps, ignored: p.ignored })
+    // dane COPY też mogą mieć takie słowa
+    let clock = clock || matches!(stmt, Statement::Copy(_));
+    Ok(Parsed { stmt, params: p.params, sequences: p.sequences, notifies: p.notifies, lock: p.lock, reusable, reusable_exists, clock, plan: RwLock::default(), change: RwLock::default(), temps, ignored: p.ignored })
 }
 
 fn is_plain_exists(s: &Select) -> bool {

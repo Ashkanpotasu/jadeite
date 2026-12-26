@@ -26,7 +26,7 @@ use super::record::{self, RecordOp, eval_record};
 use super::sqljson::{self, SqlJson};
 use super::rowcmp;
 use super::run::Results;
-use super::datetime::{self, DAY};
+use super::datetime::{self, DAY, words};
 use super::composite;
 use super::domain::{self, DomainCheckExpr, DomainMap};
 use super::enum_type;
@@ -849,7 +849,8 @@ pub fn coerce((e, ty, d): Typed, t: DataType) -> Result<Typed> {
     let next_d = if d == Derivation::None { Derivation::for_ty(Ty::Is(t)) } else { d };
     match (e, ty) {
         (Bound::Const(Value::Text(s)), Ty::Unknown) => {
-            let v = if zone::reads_session(t) { zone::literal(&s, || parse_text(&s, t))? } else { parse_text(&s, t)? };
+            let read = || if zone::reads_session(t) { zone::literal(&s, || parse_text(&s, t)) } else { parse_text(&s, t) };
+            let v = if zone::is_storing() && words::mentions_clock(&s) { stored_literal(&s, read)? } else { read()? };
             Ok((Bound::Const(v), Ty::Is(t), next_d))
         }
         (e, Ty::Unknown) => {
@@ -860,6 +861,24 @@ pub fn coerce((e, ty, d): Typed, t: DataType) -> Result<Typed> {
         }
         (e, ty) => Ok((e, ty, next_d)),
     }
+}
+
+/// Literał z tekstu, który trafi do katalogu: `'today'` zostałoby tam na zawsze dzisiejszą datą.
+#[inline(never)]
+fn stored_literal(s: &str, read: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    let (v, asked) = words::watch(read);
+    if asked {
+        return Err(sql_err("0A000", format!("literal \"{s}\" depends on the current time and cannot be stored"))
+            .with_hint("Use current_date, current_timestamp or now() instead."));
+    }
+    v
+}
+
+/// Tekst z tabeli zamieniany na datę albo godzinę: `now` i `today` znaczą początek transakcji.
+#[inline(never)]
+fn text_to_moment(v: Value, to: DataType, explicit: bool, cx: Subqueries) -> Result<Value> {
+    let _at = v.as_str().is_some_and(words::mentions_clock).then(|| cx.and_then(RunSubquery::clock)).flatten().map(words::at);
+    cast(v, to, explicit)
 }
 
 const INTERVAL: DataType = DataType::Interval(IntervalFields::All, None);
@@ -3242,6 +3261,10 @@ pub trait RunSubquery {
     fn pages(&self, root: u64) -> Result<u64>;
     /// To samo dla indeksu HNSW.
     fn graph_pages(&self, ix: &super::catalog::Index) -> Result<u64>;
+    /// Początek transakcji, o ile jest już ustalony.
+    fn clock(&self) -> Option<i64> {
+        None
+    }
     /// Numer trwającej transakcji piszącej.
     fn transaction_number(&self) -> Option<u64>;
 }
@@ -3386,7 +3409,11 @@ pub fn eval<'a>(e: &'a Bound, row: &'a [Value], cx: Subqueries<'a>) -> Result<Va
                 _ => Value::Null,
             }),
         },
-        Bound::Cast { expr, to, explicit } => Cow::Owned(cast(eval(expr, row, cx)?.into_owned(), *to, *explicit)?),
+        Bound::Cast { expr, to, explicit } => {
+            let v = eval(expr, row, cx)?.into_owned();
+            let clocked = matches!(v, Value::Text(_)) && (to.is_moment() || to.is_clock());
+            Cow::Owned(if clocked { text_to_moment(v, *to, *explicit, cx)? } else { cast(v, *to, *explicit)? })
+        }
         Bound::Neg(t, e) => {
             let v = eval(e, row, cx)?;
             Cow::Owned(match (&*v, v.as_i64()) {
@@ -3530,6 +3557,10 @@ fn func(f: Func, v: &Value, arg: Option<&Value>) -> Result<Value> {
             int_value(v.as_i64().unwrap_or_default().checked_abs().ok_or_else(|| out_of_range(t))?, t)?
         }
         (Func::Round, Value::Double(d)) => Value::Double(d.round_ties_even()),
+        (Func::Round, Value::Numeric(n)) if n.is_special() => match arg {
+            Some(Value::Null) => Value::Null,
+            _ => Value::Numeric(n.clone()),
+        },
         (Func::Round, Value::Numeric(n)) => match arg.map(|a| a.as_i64()) {
             Some(None) => Value::Null,
             None => Value::Numeric(n.round(0)?),
@@ -3573,9 +3604,15 @@ pub(crate) fn exact_math(op: BinOp, t: DataType, l: &Value, r: &Value) -> Result
         return interval_math(op, t, l, r);
     }
     if let (Value::Date(a), Value::Date(b)) = (l, r) {
+        if !datetime::is_finite_date(*a) || !datetime::is_finite_date(*b) {
+            return Err(sql_err("22008", "cannot subtract infinite dates"));
+        }
         return Ok(Value::Integer(a - b));
     }
     match (l, r) {
+        (Value::Date(d), Value::TimeTz(_)) | (Value::TimeTz(_), Value::Date(d)) if !datetime::is_finite_date(*d) => {
+            return Ok(Value::Timestamptz(datetime::midnight(*d)));
+        }
         (Value::Date(d), Value::TimeTz(t)) | (Value::TimeTz(t), Value::Date(d)) => {
             return Ok(Value::Timestamptz(datetime::check_timestamp(i64::from(*d) * DAY + t.utc())?));
         }
@@ -3588,6 +3625,9 @@ pub(crate) fn exact_math(op: BinOp, t: DataType, l: &Value, r: &Value) -> Result
         _ => {}
     }
     if let (Value::Date(d), n) | (n, Value::Date(d)) = (l, r) {
+        if !datetime::is_finite_date(*d) {
+            return Ok(Value::Date(*d));
+        }
         let n = n.as_i64().unwrap_or_default();
         let days = i64::from(*d) + if op == BinOp::Sub { -n } else { n };
         return Ok(Value::Date(datetime::check_date(days)?));
@@ -3614,11 +3654,11 @@ fn interval_math(op: BinOp, t: DataType, l: &Value, r: &Value) -> Result<Value> 
         (Value::Interval(a), Value::Interval(b)) => Value::Interval(a.sub(b)?),
         (Value::Time(t), Value::Interval(i)) | (Value::Interval(i), Value::Time(t)) => {
             let i = if op == BinOp::Sub { i.neg()? } else { *i };
-            Value::Time(interval::add_to_time(*t, &i))
+            Value::Time(interval::add_to_time(*t, &i, op == BinOp::Sub)?)
         }
         (Value::TimeTz(t), Value::Interval(i)) | (Value::Interval(i), Value::TimeTz(t)) => {
             let i = if op == BinOp::Sub { i.neg()? } else { *i };
-            Value::TimeTz(datetime::TimeTz { time: interval::add_to_time(t.time, &i), ..*t })
+            Value::TimeTz(datetime::TimeTz { time: interval::add_to_time(t.time, &i, op == BinOp::Sub)?, ..*t })
         }
         (Value::Time(a), Value::Time(b)) => Value::Interval(Interval::new(0, 0, a - b)),
         (Value::Interval(i), n) | (n, Value::Interval(i)) if op == BinOp::Mul => {

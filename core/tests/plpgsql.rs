@@ -296,7 +296,9 @@ fn recursion() {
     assert_eq!(one(&db, "SELECT fact(10), total(4)"), "3628800|10");
     assert_eq!(fail(&db, "SELECT endless(1)").code, "54001");
     let deepest = (1..500).take_while(|n| db.query(&format!("SELECT fact({n})"), &[]).and_then(|r| r.collect::<Result<Vec<_>, _>>()).is_ok()).count();
-    assert!((15..499).contains(&deepest), "{deepest}");
+    // w debug ramki stosu są kilka razy większe
+    let least = if cfg!(debug_assertions) { 10 } else { 100 };
+    assert!((least..499).contains(&deepest), "{deepest}");
 }
 
 #[test]

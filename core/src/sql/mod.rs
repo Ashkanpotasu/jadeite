@@ -665,6 +665,7 @@ impl Shared {
         let _zone = (settings.zone.is_some() || !zone::is_default()).then(|| zone::enter(&settings.zone));
         let _acting = roles::enter(settings.identity());
         let _seen = seqmem::enter(settings);
+        let _clock = p.0.clock.then(|| datetime::words::at(*clock.get_or_init(now)));
         let (enums, domains) = self.objects.type_maps(&mut source, false)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
         composite::check_params(params)?;
@@ -766,6 +767,7 @@ impl Shared {
         let _zone = (settings.zone.is_some() || !zone::is_default()).then(|| zone::enter(&settings.zone));
         let _acting = roles::enter(settings.identity());
         let _seen = seqmem::enter(settings);
+        let _clock = p.0.clock.then(|| datetime::words::at(*clock.get_or_init(now)));
         let changed = w.schema_changed();
         let (enums, domains) = self.objects.type_maps(&mut *w, changed)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));

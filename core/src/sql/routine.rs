@@ -1294,6 +1294,7 @@ impl<'a> Host<'a> {
         let settings = definer.as_ref().map_or(settings, |d| &d.settings);
         let _acting = privileges::guard(privileges::Guard::Acting);
         let now = *self.now.get_or_init(super::now);
+        let _clock = super::datetime::words::at(now);
         let link = self.link();
         // po COMMIT-cie transakcja należałaby do wołającego, więc PostgreSQL też tego zabrania
         let host = Host { tx_control: self.tx_control && definer.is_none(), in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, false) };
@@ -1317,6 +1318,7 @@ impl<'a> Host<'a> {
         let _guard = Guard::new();
         let _acting = privileges::guard(privileges::Guard::Acting);
         let now = *self.now.get_or_init(super::now);
+        let _clock = super::datetime::words::at(now);
         let link = self.link();
         let host = Host { tx_control: self.tx_control, in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, false) };
         plpgsql::call_procedure(&host, source, settings, "inline_code_block", code, Vec::new(), now, base).map(drop).map_err(without_position)
@@ -1333,6 +1335,7 @@ impl<'a> Host<'a> {
         let settings = definer.as_ref().map_or(settings, |d| &d.settings);
         let _acting = privileges::guard(privileges::Guard::Acting);
         let now = *self.now.get_or_init(super::now);
+        let _clock = super::datetime::words::at(now);
         let ro = self.read_only_fn || f.volatility != Volatility::Volatile;
         let link = self.link();
         let host = Host { in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, ro) };
@@ -1359,6 +1362,7 @@ impl<'a> Host<'a> {
         let settings = definer.as_ref().map_or(settings, |d| &d.settings);
         let _acting = privileges::guard(privileges::Guard::Acting);
         let now = *self.now.get_or_init(super::now);
+        let _clock = super::datetime::words::at(now);
         let ro = self.read_only_fn || f.volatility != Volatility::Volatile;
         let link = self.link();
         let host = Host { in_use: link.as_ref().or(self.in_use), ..self.nested(now, base, ro) };
@@ -1380,6 +1384,7 @@ impl<'a> Host<'a> {
         let _guard = Guard::new();
         let _acting = privileges::guard(privileges::Guard::Acting);
         let now = *self.now.get_or_init(super::now);
+        let _clock = super::datetime::words::at(now);
         self.read_text(source, settings, sql, run, now, base).map_err(without_position)
     }
 
@@ -1434,6 +1439,7 @@ impl<'a> Host<'a> {
         let settings = definer.as_ref().map_or(settings, |d| &d.settings);
         let _acting = privileges::guard(privileges::Guard::Acting);
         let now = *self.now.get_or_init(super::now);
+        let _clock = super::datetime::words::at(now);
         let ro = self.read_only_fn || f.volatility != Volatility::Volatile;
         let Code::PlPgSql(code) = &f.code else {
             return Err(sql_err("42P17", format!("function {} must return type trigger", f.signature())));

@@ -85,6 +85,7 @@ final class Wire {
 
         /** Dzień = 24 godziny; miesięcy {@code Duration} nie wyraża (ich długość zależy od daty). */
         Duration toDuration() throws SQLException {
+            requireFinite("java.time.Duration");
             if (months != 0) {
                 throw new SQLDataException("cannot convert interval with months to java.time.Duration: " + text, "22003");
             }
@@ -93,10 +94,18 @@ final class Wire {
 
         /** Lata, miesiące i dni; części czasu {@code Period} nie wyraża. */
         Period toPeriod() throws SQLException {
+            requireFinite("java.time.Period");
             if (micros != 0) {
                 throw new SQLDataException("cannot convert interval with a time part to java.time.Period: " + text, "22003");
             }
             return Period.of(months / 12, months % 12, days);
+        }
+
+        /** {@code infinity} to największa albo najmniejsza wartość każdej części. */
+        private void requireFinite(String type) throws SQLException {
+            if (Infinity.ofDays(days) != null && Infinity.ofDays(months) == Infinity.ofDays(days) && Infinity.ofMicros(micros) == Infinity.ofDays(days)) {
+                throw new SQLDataException("cannot convert infinite interval to " + type, "22003");
+            }
         }
 
         static Interval ofDuration(Duration d) throws SQLException {
@@ -288,6 +297,15 @@ final class Wire {
                 u8(28).str(s.toString());
             } else if (o instanceof Moment m) {
                 u8(29).value(m.local()).u64(micros(m.instant()));
+            } else if (Infinity.of(o) instanceof Infinity x) {
+                boolean local = o instanceof java.sql.Timestamp || o instanceof LocalDateTime;
+                if (o instanceof java.sql.Date || o instanceof LocalDate) {
+                    u8(9).u32(x.days());
+                } else if (local) {
+                    u8(11).u64(x.micros());
+                } else {
+                    u8(12).u64(x.micros()).u32(0);
+                }
             } else if (o instanceof java.sql.Date d) {
                 u8(9).u32(epochDay(d.toLocalDate()));
             } else if (o instanceof LocalTime t) {
@@ -346,6 +364,9 @@ final class Wire {
         }
 
         private static int epochDay(LocalDate d) throws SQLException {
+            if (Infinity.of(d) instanceof Infinity x) {
+                return x.days();
+            }
             long day = d.toEpochDay();
             if (day != (int) day) {
                 throw new SQLDataException("date out of range: " + d, "22008");
@@ -354,6 +375,9 @@ final class Wire {
         }
 
         private static long micros(Instant t) throws SQLException {
+            if (Infinity.of(t) instanceof Infinity x) {
+                return x.micros();
+            }
             try {
                 return Math.addExact(Math.multiplyExact(t.getEpochSecond(), 1_000_000L), t.getNano() / 1000);
             } catch (ArithmeticException e) {
@@ -453,8 +477,15 @@ final class Wire {
                 // json, jsonb, jsonpath, tsvector, tsquery, wektory, bity, enum: tekst jak getValue() w PGobject
                 case 6, 14, 15, 19, 20, 21, 22, 23, 24, 26, 27 -> readString();
                 case 7 -> readBytes();
-                case 8 -> new BigDecimal(readString());
-                case 9 -> LocalDate.ofEpochDay(b.getInt());
+                case 8 -> {
+                    String s = readString();
+                    // `NaN` i `Infinity`: BigDecimal ich nie zna, więc jak w sterowniku PostgreSQL idą jako Double
+                    yield Character.isLetter(s.charAt(s.length() - 1)) ? (Object) Double.valueOf(s) : new BigDecimal(s);
+                }
+                case 9 -> {
+                    int days = b.getInt();
+                    yield Infinity.ofDays(days) instanceof Infinity x ? x.date : LocalDate.ofEpochDay(days);
+                }
                 case 10 -> {
                     long us = b.getLong();
                     // PostgreSQL dopuszcza 24:00:00, LocalTime nie; MAX nie powstanie inaczej (mikrosekundy)
@@ -462,10 +493,17 @@ final class Wire {
                 }
                 case 11 -> {
                     long us = b.getLong();
+                    if (Infinity.ofMicros(us) instanceof Infinity x) {
+                        yield x.dateTime;
+                    }
                     yield LocalDateTime.ofEpochSecond(Math.floorDiv(us, 1_000_000L), (int) Math.floorMod(us, 1_000_000L) * 1000, ZoneOffset.UTC);
                 }
                 case 12 -> {
                     long us = b.getLong();
+                    if (Infinity.ofMicros(us) instanceof Infinity x) {
+                        b.getInt();
+                        yield x.offsetDateTime;
+                    }
                     Instant at = Instant.ofEpochSecond(Math.floorDiv(us, 1_000_000L), Math.floorMod(us, 1_000_000L) * 1000);
                     // czas na zegarze sesji (SET TIME ZONE), jak w tekście z PostgreSQL
                     yield OffsetDateTime.ofInstant(at, ZoneOffset.ofTotalSeconds(b.getInt()));
@@ -710,6 +748,9 @@ final class Wire {
         }
         if (v instanceof byte[] b) {
             return "\\x" + HexFormat.of().formatHex(b);
+        }
+        if (Infinity.of(v) instanceof Infinity x) {
+            return x.text();
         }
         if (v instanceof LocalDate d) {
             return dateText(d);

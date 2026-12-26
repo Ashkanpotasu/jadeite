@@ -647,6 +647,8 @@ final class JadeiteResultSet implements ResultSet {
         LocalDate d;
         if (v == null) {
             d = null;
+        } else if (Infinity.of(v) instanceof Infinity x) {
+            return x.sqlDate();
         } else if (v instanceof LocalDate x) {
             d = x;
         } else if (v instanceof LocalDateTime x) {
@@ -675,6 +677,8 @@ final class JadeiteResultSet implements ResultSet {
         LocalTime t;
         if (v == null) {
             t = null;
+        } else if (Infinity.of(v) != null) {
+            throw bad("time", v);
         } else if (v instanceof LocalTime x) {
             t = x;
         } else if (v instanceof LocalDateTime x) {
@@ -705,6 +709,9 @@ final class JadeiteResultSet implements ResultSet {
         Object v = value(i);
         if (v == null) {
             return null;
+        }
+        if (Infinity.of(v) instanceof Infinity x) {
+            return x.timestamp();
         }
         if (v instanceof LocalDateTime x) {
             return cal == null ? Timestamp.valueOf(x) : Timestamp.from(x.atZone(zone(cal)).toInstant());
@@ -773,6 +780,9 @@ final class JadeiteResultSet implements ResultSet {
         if (v instanceof byte[] b) {
             return b.clone();
         }
+        if (Infinity.of(v) instanceof Infinity x) {
+            return v instanceof LocalDate ? x.sqlDate() : x.timestamp();
+        }
         if (v instanceof LocalDate d) {
             return Date.valueOf(d);
         }
@@ -821,7 +831,9 @@ final class JadeiteResultSet implements ResultSet {
             return null;
         }
         Object out;
-        if (type == String.class) {
+        if (Infinity.of(v) instanceof Infinity x && x.as(type) != null) {
+            out = x.as(type);
+        } else if (type == String.class) {
             out = getString(i);
         } else if (type == Integer.class || type == int.class) {
             out = getInt(i);
@@ -872,7 +884,9 @@ final class JadeiteResultSet implements ResultSet {
                 out = parse(Wire.text(v), "date", LocalDate::parse);
             }
         } else if (type == LocalTime.class) {
-            if (v instanceof LocalTime t) {
+            if (Infinity.of(v) != null) {
+                throw bad("time", v);
+            } else if (v instanceof LocalTime t) {
                 out = t;
             } else if (v instanceof LocalDateTime t) {
                 out = t.toLocalTime();

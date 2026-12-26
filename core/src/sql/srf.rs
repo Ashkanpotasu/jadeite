@@ -529,6 +529,9 @@ impl Scan {
                         if step.span() == 0 {
                             return Err(zero());
                         }
+                        if !step.is_finite() {
+                            return Err(invalid("step size cannot be infinite".into()));
+                        }
                         let zone = args.get(3).and_then(Value::as_str).map(Zone::find_rules).transpose()?;
                         let tz = matches!(ty, DataType::Timestamptz(_));
                         let zone = zone.or_else(|| zone::session().filter(|_| tz));
@@ -538,7 +541,12 @@ impl Scan {
                         let mut n = args.into_iter().map(|v| match v {
                             Value::Numeric(n) => n,
                             _ => Numeric::default(),
-                        });
+                        }).collect::<Vec<_>>().into_iter();
+                        for (n, what) in n.as_slice().iter().zip(["start value", "stop value", "step size"]) {
+                            if n.is_special() {
+                                return Err(invalid(format!("{what} cannot be {}", if n.is_nan() { "NaN" } else { "infinity" })));
+                            }
+                        }
                         let (cur, stop) = (n.next().unwrap_or_default(), n.next().unwrap_or_default());
                         let step = n.next().unwrap_or_else(|| Numeric::from_f64(1.0).unwrap_or_default());
                         if step.is_zero() {
@@ -653,6 +661,7 @@ impl Rows {
                 if (step.span() > 0 && t > *stop) || (step.span() < 0 && t < *stop) {
                     return Ok(None);
                 }
+                // nieskończony początek nie rusza się z miejsca: jeden wiersz na każde pobranie, jak w PostgreSQL
                 *cur = match zone {
                     Some(zone) => interval::add_in_zone(t, step, zone)?,
                     None => interval::add_to_timestamp(t, step)?,

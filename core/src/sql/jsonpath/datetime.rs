@@ -53,6 +53,7 @@ pub(super) fn text(m: Moment) -> String {
         Moment::Date(d) => date_text(d),
         Moment::Time(t) => time_text(t),
         Moment::TimeTz(t, offset) => time_text(t) + &zone::offset_text(offset, true),
+        Moment::Timestamp(us) if !super::super::datetime::is_finite(us) => super::super::datetime::timestamp_text(us),
         Moment::Timestamp(us) => format!("{}T{}", date_text(us.div_euclid(DAY) as i32), time_text(us.rem_euclid(DAY))),
         Moment::TimestampTz(us, offset) => zone::zoned_text(us, offset, true),
     }
@@ -136,7 +137,7 @@ pub(super) fn convert(input: &str, method: Method, arg: Option<&Lit>, ctx: &Ctx)
             Moment::TimeTz(round(t), offset)
         }
         Method::Timestamp => Moment::Timestamp(check_timestamp(round(match found {
-            Moment::Date(d) => i64::from(d) * DAY,
+            Moment::Date(d) => super::super::datetime::midnight(d),
             Moment::Timestamp(us) => us,
             Moment::TimestampTz(us, _) => {
                 needs_zone(ctx, "timestamptz", "timestamp")?;
@@ -148,7 +149,7 @@ pub(super) fn convert(input: &str, method: Method, arg: Option<&Lit>, ctx: &Ctx)
             let (us, offset) = match found {
                 Moment::Date(d) => {
                     needs_zone(ctx, "date", "timestamptz")?;
-                    in_session(i64::from(d) * DAY)
+                    in_session(super::super::datetime::midnight(d))
                 }
                 Moment::Timestamp(us) => {
                     needs_zone(ctx, "timestamp", "timestamptz")?;
@@ -177,10 +178,10 @@ pub(super) fn compare(a: Moment, b: Moment, ctx: &Ctx) -> Result<Option<Ordering
         (Date(x), Date(y)) => x.cmp(&y),
         (Time(x), Time(y)) | (Timestamp(x), Timestamp(y)) | (TimestampTz(x, _), TimestampTz(y, _)) => x.cmp(&y),
         (TimeTz(x, ox), TimeTz(y, oy)) => timetz((x, ox), (y, oy)),
-        (Date(x), Timestamp(y)) => (i64::from(x) * DAY).cmp(&y),
+        (Date(x), Timestamp(y)) => super::super::datetime::midnight(x).cmp(&y),
         (Date(x), TimestampTz(y, _)) => {
             needs_zone(ctx, "date", "timestamptz")?;
-            zone::to_utc(i64::from(x) * DAY).cmp(&y)
+            zone::to_utc(super::super::datetime::midnight(x)).cmp(&y)
         }
         (Timestamp(x), TimestampTz(y, _)) => {
             needs_zone(ctx, "timestamp", "timestamptz")?;

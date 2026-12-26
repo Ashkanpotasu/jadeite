@@ -65,8 +65,11 @@ fn roman(mut n: i64) -> String {
 }
 
 pub fn to_timestamp_epoch(seconds: f64) -> Result<i64> {
-    if !seconds.is_finite() {
-        return Err(sql_err("22008", "timestamp out of range"));
+    if seconds.is_nan() {
+        return Err(sql_err("22008", "timestamp cannot be NaN"));
+    }
+    if seconds.is_infinite() {
+        return Ok(super::datetime::infinity(seconds < 0.0));
     }
     let us = (seconds * 1e6).round_ties_even() as i64;
     super::datetime::check_timestamp(us)

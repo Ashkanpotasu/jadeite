@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (26 grudnia 2026): tag `v0.13.0` wypchnięty, właściciel publikuje 0.13.0 tego dnia (mimo limitu Maven Central, `RELEASING.md`; gdyby portal odmówił, popraw datę w `CHANGELOG.md`, `RELEASING.md` i tabeli wersji).
-Wersje w repozytorium podbite do `0.14.0-SNAPSHOT` (Java) i `0.14.0` (crate-y), format 29, protokół 27: oba są już wydane, więc następna zmiana formatu to 30, a protokołu 28. Kroki 26a i 26b gotowe.
+Wersje w repozytorium podbite do `0.14.0-SNAPSHOT` (Java) i `0.14.0` (crate-y), format 30 (niewydany, więc kolejne kroki 0.14.0 go nie podbijają), protokół 27 (wydany, następna zmiana to 28). Kroki 26a, 26b i 26c gotowe.
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
 (domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
@@ -33,7 +33,7 @@ Wersje w repozytorium podbite do `0.14.0-SNAPSHOT` (Java) i `0.14.0` (crate-y), 
   treść szczegółów błędów XML jest nasza (kody jak w PostgreSQL); `cursor_to_xml` → 0A000 (kursor nie wychodzi poza funkcję); elementy `money[]` i `xml[]` są w Javie tekstem.
 **Decyzje z nocy** (Claude wybrał je sam, właściciel przejrzał i zatwierdził 25 grudnia 2026; kazał dorobić tylko trzy braki: `INSERT` do części kolumny, dowolny operator z `ANY`/`ALL`, `RENAME` funkcji i agregatów; zrobione tego samego dnia. Zgoda na samodzielne commity wygasła):
 - 24b: typy złożone można zagnieżdżać do 24 poziomów i 10 000 atrybutów razem (PostgreSQL nie ma takiego limitu); `ADD`/`DROP ATTRIBUTE` jest odrzucane (2BP01), gdy przestałby działać widok albo zapisane wyrażenie.
-- 24c: własnych zakresów (`CREATE TYPE ... AS RANGE`) nie ma (0A000), tylko 6 wbudowanych; granice bez `infinity`, bo nasze daty jej nie znają (zamiast niej brak granicy).
+- 24c: własnych zakresów (`CREATE TYPE ... AS RANGE`) nie ma (0A000), tylko 6 wbudowanych.
 - 24d: indeks `gist` tylko dla zakresów i zwykłych typów (bez geometrii; `tsvector` od 0.14.0 jako GIN); klasy z `btree_gist` są wbudowane, więc nie trzeba rozszerzenia (w PostgreSQL trzeba); `WITHOUT OVERLAPS` i `PERIOD` → 0A000.
 - 24e: powiadomienia tylko w obrębie procesu (albo serwera), w pamięci; ponad 64 MiB nieodebranych dla jednej sesji → `NOTIFY` daje 54000; bez numeru nadawcy.
 - 24f: `<<`, `<<=` itd. na adresach nie używają indeksu (brak klasy `gist` dla `inet`); `getColumnType` dla `timetz` to `TIME_WITH_TIMEZONE`, jak u nas przy `timestamptz` (pgjdbc: `TIME`); `macaddr` nie ma.
@@ -240,7 +240,7 @@ Format pliku rośnie do 30 (zgoda właściciela), przy pierwszym kroku, który t
 
 1. ✅ **26a** Braki z Pagili: `tsvector_update_trigger` i `USING gist` na `tsvector`; cały zrzut wczytuje się bez pominięć (bez zmiany formatu; 26 grudnia 2026).
 2. ✅ **26b** Drobne instrukcje: `PREPARE`/`EXECUTE`/`DEALLOCATE`, `LOCK TABLE`, `DISCARD`, `ANALYZE`, `SHOW ALL`, `TABLESAMPLE`, `INSERT ... ON CONFLICT DO SELECT`, oryginalny generator jOOQ dla PostgreSQL, brakujące drobne funkcje (bez zmiany formatu; 26 grudnia 2026).
-3. **26c** Daty i liczby: `infinity` w datach, zakresach i `interval`, `NaN` i nieskończoność w `numeric`, zapis dat typu `'today'` i `'January 8, 1999'`.
+3. ✅ **26c** Daty i liczby: `infinity` w datach, zakresach i `interval`, `NaN` i nieskończoność w `numeric`, zapis dat typu `'today'` i `'January 8, 1999'` (format 30; 26 grudnia 2026).
 4. **26d** Kursory poza funkcją: `DECLARE CURSOR`, `FETCH`, `MOVE`, `CLOSE`, `refcursor` (także w JDBC).
 5. **26e** Klucze z okresem ważności: `WITHOUT OVERLAPS` i `PERIOD`.
 6. **26f** Własne typy zakresów, `CREATE OPERATOR`, `macaddr`.
@@ -352,7 +352,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/session.rs`, `src/sql/settings.rs` | Sesja SQL (`Session`, `Db::session`) i jej ustawienia (`SET`/`RESET`/`SHOW`, `SessionHandle`, bloki transakcji, `Scope` transakcji) – parametry `hnsw.*` jak w pgvector i `TimeZone` |
 | `src/sql/vecfn.rs` | Wiązanie i wykonanie operatorów i funkcji wektorów i bitów (`Bound::Vec(Box<VecCall>)`): wybór wariantu jak w PostgreSQL z pgvector (`resolve`: rzutowania niejawne tylko `vector` → `halfvec` → `sparsevec`, najwięcej dokładnych trafień, remis → 42725), odległości, `+ - * \|\|`, `l2_normalize`, `subvector`, `binary_quantize`, `ARRAY[...]::vector` (`array_to_vector`), agregaty `avg`/`sum` |
 | `src/sql/interval.rs` | `Interval` (miesiące, dni, mikrosekundy jak w PostgreSQL), `IntervalFields`: parsowanie (styl PostgreSQL, słowa, `HH:MM:SS`, ISO 8601), tekst, obcinanie do pól i precyzji, działania z datami (`add_to_timestamp`, `between`, `age`) |
-| `src/sql/datetime.rs` | Daty i czas: kalendarz, parsowanie ISO (też ze strefą na końcu), zapis tekstowy |
+| `src/sql/datetime.rs`, `datetime/words.rs` | Daty i czas: kalendarz, szybkie parsowanie ISO (też ze strefą na końcu), zapis tekstowy, `infinity`; `words` = wszystkie inne zapisy dat i słowa `now`, `today` (0.14.0, 26c); testy `tests/special_values.rs`, Java `InfinityTest`, zgodność CI w `data/postgres/{infinity,date_input}.sql` |
 | `src/sql/zone.rs` | Strefy czasowe (0.6.0, 18k): `Zone::find` (skrót → nazwa IANA → zapis POSIX, jak w PostgreSQL), `to_local`/`to_utc`, czytnik TZif i reguł rocznych; dane z `jiff-tzdb`; strefa sesji (18l): `SessionZone`, `enter` (zmienna wątku), `Literals`, `Dependence`, `RowsZone`; zgodność CI w `data/postgres/{at_time_zone,session_zone}.sql` |
 | `src/sql/expr.rs` | `Binder` (nazwy i typy → `Bound`), funkcje, agregaty, `Session` (dostęp do katalogu), `Subquery`, `eval` (NULL trójwartościowy, LIKE) |
 | `src/sql/access.rs` | Wybór klucza, zakresu lub indeksu (`choose_access`), `Cursor` czytający wiersze |
@@ -404,7 +404,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–29 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS, 21 z typem `jsonpath`, `format21_indexes` i 22 z tymi samymi indeksami w starym i krótkim zapisie, 23 z sortowaniami (`tests/collate.rs`) i ograniczeniami DEFERRABLE (`format23_deferrable`, `tests/deferrable.rs`), 24 z funkcjami (`tests/functions.rs`), 25 z wieloma schematami (`tests/schemas.rs`) – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture`/`write_format21_fixture`/`write_format22_fixture`/`write_format23_fixture`/`write_format24_fixture`/`write_format25_fixture` z `#[ignore]`) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–30 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS, 21 z typem `jsonpath`, `format21_indexes` i 22 z tymi samymi indeksami w starym i krótkim zapisie, 23 z sortowaniami (`tests/collate.rs`) i ograniczeniami DEFERRABLE (`format23_deferrable`, `tests/deferrable.rs`), 24 z funkcjami (`tests/functions.rs`), 25 z wieloma schematami (`tests/schemas.rs`) – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture`/`write_format21_fixture`/`write_format22_fixture`/`write_format23_fixture`/`write_format24_fixture`/`write_format25_fixture` z `#[ignore]`) |
 | `tests/differential.rs`, `tests/corruption.rs` | Testy losowe bez wzorca z zewnątrz (audyt, grudzień 2026): te same zapytania na tabeli z indeksami i bez nich (każdy sposób dostępu musi dać to co pełny skan; też po zmianach danych i z pamięci planów), zapis przez widoki z `CHECK OPTION` wobec modelu reguł PostgreSQL, wyzwalacze po wszystkich drogach zapisu (`triggers_match_across_all_write_paths`, 21i); strony uszkodzone z poprawną sumą kontrolną – nigdy panika, przepełnienie stosu ani pętla. Rundy i ziarno: `JADEITE_DIFF_ROUNDS`/`JADEITE_DIFF_SEED`, `JADEITE_CORRUPT_ROUNDS`/`JADEITE_CORRUPT_SEED` (dłuższe przebiegi przy zmianach planera lub formatu) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami); `-- timezone: ...` ustawia strefę sesji; `-- mode: statements` (21i: `routines.sql`, `triggers.sql`) wykonuje ciąg instrukcji w osobnej bazie |
 | `tests/row_locks.rs` | Blokady wierszy z wielu wątków: osłona, `SKIP LOCKED`/`NOWAIT`, savepointy, 40P01, klucze obce i DDL, „cała baza”, przelewy bez zgubionych zmian |
@@ -483,7 +483,7 @@ API `execute`/`query` z parametrami `$n`; API klucz–wartość zostaje i ma wł
 Zachowanie 5b (grudzień 2026): **sekwencje nie cofają się po rollbacku** (Hibernate rezerwuje numery
 blokami i używa ich dalej) – stan żyje w pamięci, na dysk trafia z transakcją, więc po restarcie
 procesu numery nigdy niezatwierdzone mogą wyjść ponownie; strefa domyślnie UTC; daty w ISO, lata 1–294246;
-`NUMERIC` bez NaN/nieskończoności; `now()` = początek transakcji.
+`now()` = początek transakcji.
 
 Decyzje fazy 4 (właściciel, grudzień 2026): **model A** – jeden pisarz naraz + dowolnie wielu
 czytelników na snapshotach (jak SQLite WAL / LMDB); optymistyczni współbieżni pisarze ewentualnie
@@ -502,7 +502,7 @@ Błędy w transakcji: walidacja (`KeyTooLarge`, `ValueTooLarge`) nie przerywa tr
 dają `TransactionAborted`. Błąd zapisu w commit/checkpoint „zatruwa” pager (`poisoned`): dalsze
 zapisy są odrzucane do ponownego otwarcia – po nieudanym fsync nie wiadomo, co jest na dysku.
 
-### Format pliku (wersja formatu 29; wersje 3–28 otwierają się bez konwersji)
+### Format pliku (wersja formatu 30; wersje 3–29 otwierają się bez konwersji)
 Każda strona: bajty `0..4` = CRC32C liczona z **numeru strony + bajtów 4..4096**
 (wykrywa przekłamania i strony zapisane pod złym adresem), bajt `4` = typ strony
 (`Header=1, Leaf=2, Internal=3, FreeList=4, Overflow=5, HnswMeta=7, HnswNodes=8`). Liczby w little-endian.
@@ -662,6 +662,8 @@ Także w wersji 29 (26 grudnia 2026) numery obiektów (`oid`) na końcu opisów,
 domena 3 (domena, CHECK-i), typ złożony 2. Schemat: `[2][numer][komentarz]` (dawne `[1][komentarz]` ma pierwszy `public`, numer 2200). Klucz `[17]` → następny wolny numer: od 16384, zawsze parzysty (nieparzysty następny = typ tablicy). Obiekt ze starszego opisu ma numer ze skrótu nazwy (od 2^30), utrwalany przy pierwszym zapisie. Numer nieparzysty,
 za mały, powtórzony albo jeszcze niewydany → `Corruption`.
 Także w wersji 29 (25e) kod typu `39` (`money`: w wierszu grosze zigzag-varint, w kluczu i64 BE z odwróconym bitem znaku; klucz odtwarza wartość) i `40` (`xml`: w wierszu `[długość varint][tekst]`, sprawdzany przy zapisie, przy odczycie tylko UTF-8; nie może być kluczem ani częścią indeksu).
+Wersja 30 (0.14.0, 26c) dodała wartości specjalne. `infinity`/`-infinity`: `date` = skrajny `i32`, `timestamp(tz)` = skrajny `i64`, `interval` = wszystkie trzy pola skrajne; zapis bez zmian. `numeric`: w wierszu skala `2^20` (`-Infinity`), `2^20 + 1` (`Infinity`) albo `2^20 + 2` (`NaN`) i bajt `0`,
+w kluczu `00 00 00 00 00 FF`, `02 FF FF FF FF 00` i `02 FF FF FF FF 01 00`. Taki wiersz może dopisać zwykły INSERT, więc starszy plik dostaje numer 30 z pierwszym commitem, nie dopiero przy CREATE/ALTER.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -1291,6 +1293,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **`xml` i `money` (0.13.0, 25e)**: składnia SQL/XML używa węzła `Expr::Json` (`JsonSyntax::Xml`), więc przejścia po wyrażeniach działają bez zmian, a po związaniu to zwykłe `Bound::Call` z nazwami elementów w pierwszym argumencie. Nazwa elementu wzięta z kolumny bez `AS` musi zgłosić się przez `Recorder::item`, inaczej `RENAME COLUMN` zmieniłby XML w widoku.
   Waluta jedzie w `SessionZone` razem ze strefą, więc „czy sesja jest zwyczajna” pytaj przez `zone::is_default()`, a `is_utc()` tylko o strefę; tekst zależny od waluty zgłasza `zone::depends_on_types`, tak jak strefę.
   `Xml::trusted` tylko dla tekstu, który na pewno jest poprawny; reszta przez `Xml::parse`. Do Javy oba typy idą jak `ENUM` (kolumna z nazwą typu), ale wartość `money` ma własny znacznik (grosze i tekst), a wyjątki dla nich rozpoznaje `Wire.isText`. Parsery Javy w `JadeiteSQLXML` mają wyłączone DTD i zewnętrzne encje: nowy musi mieć to samo.
+- **Wartości specjalne (0.14.0, 26c)**: **nowe działanie na dacie, chwili albo interwale musi najpierw zapytać `is_finite`**, a na `numeric` – `is_nan`/`is_infinite` (liczenie na skrajnych liczbach da śmieci albo przepełnienie). W sterowniku Javy każda nowa zamiana daty pyta najpierw `Infinity.of`.
+- **`now` i `today` w tekście (0.14.0, 26c, `datetime/words.rs`)**: chwila leży w zmiennej wątku (`words::at`), którą ustawia instrukcja ze słowem zależnym od zegara (`Parsed::clock`) i każde wywołanie funkcji; **nowe wejście wykonujące SQL musi ją ustawić**, a miejsce zapamiętujące plan – sprawdzić `stable_words`. Zapisane wyrażenie z takim słowem → 0A000 (`expr::stored_literal`),
+  a rzutowanie tekstu na datę zgłasza zależność od sesji (indeks → 42P17). Rzutowanie tekstu na datę w trakcie wykonania idzie przez `expr::text_to_moment`.
 - **Skrypty (0.11.0, 23g3, `script.rs`)**: to samo dzielenie na instrukcje jest też w Javie (`SqlText.split`), więc nową składnię ze średnikiem w środku dopisz w obu miejscach. Nowa instrukcja, której PostgreSQL używa tylko do administracji, trafia do `kind`.
   Porcje danych `COPY` to osobne instrukcje: gdy wynik `COPY` zacznie zależeć od czegoś jeszcze na końcu instrukcji, dopisz to do `can_split`. Po błędzie bez pomijania transakcja musi zostać przerwana (`Transaction::fail`).
 - **Klauzule i ustawienia bez skutku (0.11.0, 23g2)**: klauzulę PostgreSQL, która nie zmienia danych ani wyników, przyjmuj przez `Parser::ignore` (ostrzeżenie przy wykonaniu) i sprawdzaj nazwy obiektów. Parametr PostgreSQL dopisz do `settings::FIXED` z wartością, która naprawdę obowiązuje.
@@ -1387,7 +1392,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Liquibase: `createTrigger` i `createFunction` są tylko w płatnej wersji (wyzwalacze przez `<sql>`); `diff` nietestowane, `generateChangelog` tylko podstawowo.
 - `SET` działa dla `search_path` (22a), `TIME ZONE` (18l), `lc_monetary` (0.13.0), `synchronous_commit` (19g), parametrów `hnsw.*` (8d2a), `check_function_bodies` i własnych (`app.x`, 23g2); inne znane parametry PostgreSQL są przyjmowane bez skutku (`settings::FIXED`), nieznane → `0A000`. `set_config` w funkcji zmienia tylko własne parametry.
 - `OWNED BY` (23g2): jedna sekwencja na kolumnę, nie na kolumnie generowanej. Treść `BEGIN ATOMIC`/`RETURN` jest tekstem, więc nie tworzy zależności od tabel (w PostgreSQL tak).
-- `INTERVAL`: brak nieskończoności (`infinity`), wyjścia w stylu SQL-standard / ISO i `IntervalStyle`, wejścia ISO w postaci
+- Daty: lata 1–294246, bez lat przed naszą erą (22008), tylko `DateStyle` ISO, MDY. `INTERVAL`: brak wyjścia w stylu SQL-standard / ISO i `IntervalStyle`, wejścia ISO w postaci
   `P0001-02-03T04:05:06`, zapisu `interval(p) '...'` (precyzja przed literałem).
 - `real` i `char(n)`: brak `national character` i `char varying` pod nazwą `nchar varying`; wynik działań na `real` liczony w f64
   i zaokrąglany do f32 (dla `+ - * /` to dokładnie wynik działania na f32, jak w PostgreSQL).
@@ -1407,7 +1412,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Wiersz jako wartość (23e; typ `record`, nie nazwany typ złożony): nie do kolumny, nie jako parametr; `pg_typeof(t)` daje `record`. Typ wiersza tabeli (`ROW(...)::t`, 23f) tylko w zapytaniach: w zapisanych wyrażeniach `0A000`, w widoku tylko `NULL::t` i z tekstu, a taki widok blokuje `RENAME COLUMN` w tej tabeli; nie działa w `RETURNING` ani w kolumnach `JSON_TABLE`. Widok czytający `(q.r).nazwa` blokuje `RENAME COLUMN` tej kolumny (`0A000`).
 - `xml` (25e): bez `cursor_to_xml`, `xmlvalidate`, `DEFAULT` w `XMLNAMESPACES` i encji z DTD; dokument do 256 poziomów, XPath do 60 poziomów zagnieżdżenia; `money` bez walut o innej liczbie miejsc niż dwa (jen) i bez `avg` (jak PostgreSQL).
 - Typy złożone (24b): do 24 poziomów zagnieżdżenia; `ALTER ATTRIBUTE ... TYPE` tylko, gdy żadna kolumna nie używa typu (jak PostgreSQL); generator jOOQ widzi taką kolumnę jako `OTHER`.
-- Zakresy (24c): tylko 6 wbudowanych rodzajów, granice bez `infinity`.
+- Zakresy (24c): tylko 6 wbudowanych rodzajów.
 - `gist` (24d): zapytanie używa indeksu, gdy każda zwykła część ma `= stała` (`(room, during)` nie pomaga samemu `during`), nigdy w JOIN-ie; bez `INCLUDE`, `spgist`, `tsquery`; na `tsvector` powstaje GIN z ostrzeżeniem (26a), więc nie razem z zakresem; `EXCLUDE (a WITH <>)` bez części z `=` albo zakresem czyta przy każdym zapisie cały indeks.
 - Funkcje w liście SELECT (20e): `INSERT ... VALUES` z taką funkcją i `DEFAULT` w tym samym wierszu → `0A000`.
   `LATERAL (SELECT ...)` nie może czytać zapytania zewnętrznego dalej niż tabele po lewej (`0A000`).

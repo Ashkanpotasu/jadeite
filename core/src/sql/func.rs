@@ -1374,6 +1374,9 @@ fn chr(code: i64) -> Result<char> {
 
 /// `ceil`, `floor`, `trunc` i `sign` dla `numeric` – dokładnie, jak w PostgreSQL.
 fn exact(f: Scalar, x: &Numeric, digits: Option<i64>) -> Result<Numeric> {
+    if x.is_special() && (f != Scalar::Sign || x.is_nan()) {
+        return Ok(x.clone());
+    }
     if f == Scalar::Sign {
         let sign: i64 = if x.is_zero() { 0 } else if x.is_negative() { -1 } else { 1 };
         return Ok(Numeric::from(sign));
@@ -1615,7 +1618,20 @@ fn iso_week(days: i64) -> (i64, i64) {
 
 /// `extract` (numeric) i `date_part` (double precision), jak w PostgreSQL 14+.
 fn extract(field: &str, v: &Value, double: bool) -> Result<Value> {
+    // jak w PostgreSQL: `date_part` czyta datę jak północ, a `extract` nie zna godziny daty
+    if let Value::Date(d) = v && double {
+        return extract(field, &Value::Timestamp(datetime::midnight(*d)), true);
+    }
     let u = parse_unit(field, v)?;
+    if let Some(us) = v.as_moment().filter(|us| !datetime::is_finite(*us)) {
+        return match u {
+            // pole, które się powtarza, nie ma tu wartości, a to, które stale rośnie, jest nieskończone
+            Unit::Microseconds | Unit::Milliseconds | Unit::Second | Unit::Minute | Unit::Hour | Unit::Timezone | Unit::TimezoneHour | Unit::TimezoneMinute
+                if matches!(v, Value::Date(_)) => Err(not_supported(field, v)),
+            Unit::Year | Unit::Decade | Unit::Century | Unit::Millennium | Unit::Julian | Unit::Isoyear | Unit::Epoch => Ok(infinite_part(us < 0, double)),
+            _ => Ok(Value::Null),
+        };
+    }
     // (dzień, mikrosekundy od północy); data nie ma godziny, godzina nie ma dnia
     let (days, time) = match *v {
         Value::Date(d) => (Some(i64::from(d)), None),
@@ -1698,6 +1714,10 @@ fn extract(field: &str, v: &Value, double: bool) -> Result<Value> {
     scaled(units, scale, double)
 }
 
+fn infinite_part(negative: bool, double: bool) -> Value {
+    if double { Value::Double(if negative { f64::NEG_INFINITY } else { f64::INFINITY }) } else { Value::Numeric(Numeric::infinity(negative)) }
+}
+
 /// `units / 10^scale` jako `numeric` ze skalą `scale` albo `double precision`.
 fn scaled(units: i128, scale: u32, double: bool) -> Result<Value> {
     let pow = 10i128.pow(scale);
@@ -1716,6 +1736,13 @@ fn scaled(units: i128, scale: u32, double: bool) -> Result<Value> {
 /// `extract` z interwału: pola po rozbiciu (`interval2itm`), `epoch` z rokiem 365,25 dnia i miesiącem 30 dni.
 fn extract_interval(field: &str, i: &Interval, double: bool) -> Result<Value> {
     let v = Value::Interval(*i);
+    if !i.is_finite() {
+        return match parse_unit(field, &v)? {
+            Unit::Microseconds | Unit::Milliseconds | Unit::Second | Unit::Minute | Unit::Week | Unit::Month | Unit::Quarter => Ok(Value::Null),
+            Unit::Hour | Unit::Day | Unit::Year | Unit::Decade | Unit::Century | Unit::Millennium | Unit::Epoch => Ok(infinite_part(i.months() < 0, double)),
+            _ => Err(not_supported(field, &v)),
+        };
+    }
     let p = i.parts();
     let seconds = i128::from(p.sec * SECOND + p.usec);
     let (units, scale): (i128, u32) = match parse_unit(field, &v)? {
@@ -1725,6 +1752,7 @@ fn extract_interval(field: &str, i: &Interval, double: bool) -> Result<Value> {
         Unit::Minute => (p.min.into(), 0),
         Unit::Hour => (p.hour.into(), 0),
         Unit::Day => (p.day.into(), 0),
+        Unit::Week => ((p.day / 7).into(), 0),
         Unit::Month => (p.mon.into(), 0),
         Unit::Quarter => ((if p.mon >= 0 { p.mon / 3 + 1 } else { -((-p.mon - 1) / 3 + 1) }).into(), 0),
         Unit::Year => (p.year.into(), 0),
@@ -1759,6 +1787,9 @@ fn trunc_interval(field: &str, i: &Interval) -> Result<Interval> {
         Unit::Microseconds => 11,
         _ => return Err(not_supported(field, &v)),
     };
+    if !i.is_finite() {
+        return Ok(*i);
+    }
     // jak `switch` z przechodzeniem w PostgreSQL: jednostka zeruje siebie i wszystko poniżej
     let mut p = i.parts();
     if level == 0 {
@@ -1800,6 +1831,9 @@ fn trunc_interval(field: &str, i: &Interval) -> Result<Interval> {
 /// `date_trunc` na zegarze w strefie. Od doby w górę początek jednostki dostaje własne przesunięcie (mogło się zmienić po drodze),
 /// krótsze jednostki zostają przy przesunięciu chwili – inaczej powtórzona jesienią godzina skoczyłaby do drugiej.
 fn date_trunc_in_zone(field: &str, us: i64, zone: &Zone) -> Result<Value> {
+    if !datetime::is_finite(us) {
+        return date_trunc(field, &Value::Timestamptz(us));
+    }
     let local = zone.to_local(us);
     let start = date_trunc(field, &Value::Timestamp(local))?.as_moment().unwrap_or_default();
     let short = matches!(
@@ -1813,6 +1847,9 @@ fn date_trunc_in_zone(field: &str, us: i64, zone: &Zone) -> Result<Value> {
 /// `AT TIME ZONE`: chwila → czas na zegarze w strefie albo odwrotnie.
 fn parse_zone(zone: &Value) -> Result<Zone> {
     Ok(match zone {
+        Value::Interval(i) if !i.is_finite() => {
+            return Err(sql_err("22023", format!("interval time zone \"{i}\" must be finite")));
+        }
         Value::Interval(i) if i.months() != 0 || i.days() != 0 => {
             return Err(sql_err("22023", format!("interval time zone \"{i}\" must not include months or days")));
         }
@@ -1825,8 +1862,8 @@ fn parse_zone(zone: &Value) -> Result<Zone> {
 fn timezone(zone: &Value, moment: &Value) -> Result<Value> {
     let zone = parse_zone(zone)?;
     Ok(match *moment {
-        Value::Timestamp(us) => Value::Timestamptz(datetime::check_timestamp(zone.to_utc(us))?),
-        _ => Value::Timestamp(datetime::check_timestamp(zone.to_local(moment.as_moment().unwrap_or_default()))?),
+        Value::Timestamp(us) => Value::Timestamptz(datetime::check_any_timestamp(zone.to_utc(us))?),
+        _ => Value::Timestamp(datetime::check_any_timestamp(zone.to_local(moment.as_moment().unwrap_or_default()))?),
     })
 }
 
@@ -1834,6 +1871,14 @@ fn timezone(zone: &Value, moment: &Value) -> Result<Value> {
 fn date_trunc(field: &str, v: &Value) -> Result<Value> {
     let u = parse_unit(field, v)?;
     let (Value::Timestamp(us) | Value::Timestamptz(us)) = *v else { unreachable!("checked when binding") };
+    if !datetime::is_finite(us) {
+        return match u {
+            Unit::Epoch | Unit::Julian | Unit::Isoyear | Unit::Dow | Unit::Isodow | Unit::Doy | Unit::Timezone | Unit::TimezoneHour | Unit::TimezoneMinute => {
+                Err(not_supported(field, v))
+            }
+            _ => Ok(v.clone()),
+        };
+    }
     let (days, time) = (us.div_euclid(DAY), us.rem_euclid(DAY));
     let (y, m, _) = datetime::civil_from_days(days);
     let start = |y: i64, m: i64| datetime::days_from_civil(y, m, 1) * DAY;

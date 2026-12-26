@@ -556,6 +556,7 @@ fn method(v: Item, m: Method, args: &[Lit], ctx: &Ctx) -> Result<Item> {
                 None => {
                     let text = source()?;
                     match text.trim().parse::<Numeric>() {
+                        Ok(n) if n.is_special() => return Err(infinite()),
                         Ok(n) => n,
                         Err(e) if e.sqlstate() == "0A000" => return Err(infinite()),
                         Err(_) => return Err(invalid(&text, "numeric")),

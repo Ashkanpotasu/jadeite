@@ -1296,7 +1296,7 @@ fn numeric_dates_uuid_and_functions() {
     for (e, want) in [
         ("'2023-02-29'::date", "22008"), ("'abc'::date", "22007"), ("'x'::uuid", "22P02"), ("'1.x'::numeric", "22P02"), ("1000::numeric(3,0)", "22003"),
         ("nope(1)", "42883"), ("lower(1)", "42883"), ("round(1.5::float8, 1)", "42883"), ("coalesce(1, true)", "42804"), ("true + 1.5", "42883"),
-        ("'NaN'::numeric", "0A000"), ("DATE '2024-01-01' + 2000000000", "22008"), ("nextval('nope')", "42P01"), ("sum(1) + sum(sum(1))", "42803"),
+        ("'NaN'::numeric::int", "0A000"), ("DATE '2024-01-01' + 2000000000", "22008"), ("nextval('nope')", "42P01"), ("sum(1) + sum(sum(1))", "42803"),
     ] {
         assert_eq!(code(&db, &format!("SELECT {e}")), want, "{e}");
     }
@@ -2208,7 +2208,7 @@ fn older_file_is_upgraded_by_first_compressed_value() {
     db.reopen();
     db.execute("INSERT INTO p VALUES (3, $1)", &[Value::Text("abc".repeat(1000))]).unwrap();
     db.db = None;
-    assert_eq!(version(&db.path), 29);
+    assert_eq!(version(&db.path), 30);
     db.reopen();
     assert_eq!(show(&db, "SELECT length(v) FROM p WHERE id = 3"), "3000");
     db.check_integrity().unwrap();
@@ -4866,7 +4866,7 @@ fn wal_versions_1_and_2_are_recovered() {
         assert_eq!(db.last_commit(), commit + 1);
         assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 32, "WAL po checkpoincie ma sam nagłówek");
         let header = std::fs::read(&db.path).unwrap();
-        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 29);
+        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 30);
     }
 }
 

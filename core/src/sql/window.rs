@@ -406,6 +406,21 @@ impl Limit {
                 })
             }
             Limit::Value(v) => {
+                let up = |v: &Value| match v {
+                    Value::Numeric(n) if n.is_infinite() => Some(!n.is_negative()),
+                    Value::Interval(i) if !i.is_finite() => Some(i.months() > 0),
+                    v => v.as_moment().filter(|us| !super::datetime::is_finite(*us)).map(|us| us > 0),
+                };
+                // przeciwne nieskończoności: w zasięgu jest wszystko, jak przy liczbach zmiennoprzecinkowych
+                if let (Some(from), Some(_)) = (up(v), up(offset))
+                    && from != add
+                {
+                    return Ok(Limit::Value(match v {
+                        Value::Timestamptz(_) => Value::Timestamptz(super::datetime::infinity(!less)),
+                        Value::Timestamp(_) => Value::Timestamp(super::datetime::infinity(!less)),
+                        _ => Value::Numeric(super::numeric::Numeric::infinity(!less)),
+                    }));
+                }
                 let t = match v {
                     Value::Timestamptz(_) => DataType::Timestamptz(6),
                     Value::Timestamp(_) => DataType::Timestamp(6),
@@ -623,7 +638,7 @@ impl Partition<'_, '_> {
                     Value::Interval(i) if time => i.micros() < 0,
                     Value::Interval(i) => i.span() < 0,
                     Value::Real(_) | Value::Double(_) => v.as_f64().is_some_and(|x| x < 0.0 || x.is_nan()),
-                    _ => v.as_numeric().is_some_and(|n| n.is_negative()),
+                    _ => v.as_numeric().is_some_and(|n| n.is_negative() || n.is_nan()),
                 };
                 if wrong {
                     return Err(sql_err("22013", "invalid preceding or following size in window function"));

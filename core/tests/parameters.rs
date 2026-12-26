@@ -167,8 +167,8 @@ fn inferred_types_give_the_same_results_as_literals() {
             let Some((expr, literals)) = parametrize(line.trim_end_matches(';')) else { continue };
             let sql = format!("SELECT {expr}");
             let nulls = vec![Value::Null; literals.len()];
-            // sam pyta o typ, a parametr zawsze jakiś ma
-            if expr.starts_with("pg_typeof(") {
+            // sam pyta o typ, a parametr zawsze jakiś ma; `now` policzone wcześniej, w osobnej instrukcji, to inna chwila
+            if expr.starts_with("pg_typeof(") || literals.iter().any(|l| l == "now") {
                 skipped += 1;
                 continue;
             }

@@ -469,6 +469,10 @@ impl<'a> Cx<'a> {
 }
 
 impl RunSubquery for Cx<'_> {
+    fn clock(&self) -> Option<i64> {
+        self.host.as_ref()?.now.get().copied()
+    }
+
     fn run_row(&self, q: &Subquery, left: &[Value], row: &[Value]) -> Result<Value> {
         let SubqueryKind::CompareRow { op, all, single, collations, .. } = &q.kind else { unreachable!("called only for row comparisons") };
         if !q.outer.is_empty() {
@@ -2057,6 +2061,9 @@ impl Accumulator {
         match (a.kind, v.as_i64()) {
             (AggKind::Count, _) => {}
             (AggKind::Sum(_) | AggKind::Avg(_), _) if let Value::Interval(i) = &*v => {
+                if !i.is_finite() {
+                    return Ok(false); // nieskończoności nie da się odjąć
+                }
                 self.best = Value::Interval(self.interval_sum().sub(i)?);
             }
             (AggKind::Sum(_) | AggKind::Avg(_), Some(n)) => self.int -= i128::from(n),

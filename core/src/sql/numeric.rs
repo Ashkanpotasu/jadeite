@@ -25,9 +25,15 @@ pub struct Numeric {
     neg: bool,
     /// Bez zer na końcu wektora; pusty = zero.
     coef: Box<[u32]>,
-    /// `u32` i `Box` zamiast `Vec`: całość ma 24 bajty, jak `String`, więc `Value` nie rośnie.
+    /// `u32` i `Box` zamiast `Vec`: całość ma 24 bajty, jak `String`, więc `Value` nie rośnie. Wartości specjalne: [`NAN`], [`INFINITE`].
     scale: u32,
 }
+
+/// `scale` wartości `NaN` i nieskończoności (0.14.0). Współczynnik jest wtedy pusty, a znak nieskończoności mówi `neg`.
+const NAN: u32 = u32::MAX;
+const INFINITE: u32 = u32::MAX - 1;
+/// Skala w zapisie wiersza, od której zaczynają się wartości specjalne (format 30): `-Infinity`, `Infinity`, `NaN`.
+const STORED_SPECIAL: u64 = 1 << 20;
 
 fn overflow() -> Error {
     sql_err("22003", "value overflows numeric format")
@@ -199,24 +205,54 @@ impl Numeric {
         count_digits(&self.coef) as i64 - self.scale() as i64 - 1
     }
 
+    pub fn nan() -> Numeric {
+        Numeric { scale: NAN, ..Numeric::default() }
+    }
+
+    pub fn infinity(neg: bool) -> Numeric {
+        Numeric { neg, scale: INFINITE, ..Numeric::default() }
+    }
+
+    pub fn is_nan(&self) -> bool {
+        self.scale == NAN
+    }
+
+    pub fn is_infinite(&self) -> bool {
+        self.scale == INFINITE
+    }
+
+    /// `NaN` albo nieskończoność.
+    pub fn is_special(&self) -> bool {
+        self.scale >= INFINITE
+    }
+
+    /// -1, 0 albo 1; `NaN` ma 0, więc pytaj o niego osobno.
+    fn signum(&self) -> i32 {
+        match self {
+            n if n.is_nan() || n.is_zero() => 0,
+            n if n.neg => -1,
+            _ => 1,
+        }
+    }
+
     pub fn is_zero(&self) -> bool {
-        self.coef.is_empty()
+        self.coef.is_empty() && !self.is_special()
     }
 
     pub fn is_negative(&self) -> bool {
         self.neg
     }
 
-    /// Liczba cyfr po przecinku.
+    /// Liczba cyfr po przecinku (0 dla `NaN` i nieskończoności).
     pub fn scale(&self) -> usize {
-        self.scale as usize
+        if self.is_special() { 0 } else { self.scale as usize }
     }
 
     pub fn to_f64(&self) -> f64 {
         self.to_string().parse().unwrap_or(f64::NAN)
     }
 
-    /// Z `DOUBLE`: 15 cyfr znaczących, jak w PostgreSQL. NaN i nieskończoność nie są obsługiwane.
+    /// Z `DOUBLE`: 15 cyfr znaczących, jak w PostgreSQL.
     pub(crate) fn from_f64(d: f64) -> Result<Numeric> {
         Numeric::from_float(d, 15)
     }
@@ -229,7 +265,7 @@ impl Numeric {
     /// Liczba zmiennoprzecinkowa zaokrąglona do `digits` cyfr znaczących (jak `%.*g` w PostgreSQL).
     fn from_float(d: f64, digits: usize) -> Result<Numeric> {
         if !d.is_finite() {
-            return Err(sql_err("0A000", "NaN and infinity are not supported in type numeric"));
+            return Ok(if d.is_nan() { Numeric::nan() } else { Numeric::infinity(d < 0.0) });
         }
         let text = format!("{d:.*e}", digits - 1);
         let (mantissa, exp) = text.split_once('e').ok_or_else(overflow)?;
@@ -237,7 +273,7 @@ impl Numeric {
     }
 
     pub(crate) fn neg(mut self) -> Numeric {
-        self.neg = !self.neg && !self.coef.is_empty();
+        self.neg = !self.neg && !self.is_zero() && !self.is_nan();
         self
     }
 
@@ -250,7 +286,20 @@ impl Numeric {
         mul_pow10(&self.coef, scale - self.scale())
     }
 
+    #[cold]
+    fn add_special(&self, o: &Numeric) -> Numeric {
+        match (self.is_infinite(), o.is_infinite()) {
+            _ if self.is_nan() || o.is_nan() => Numeric::nan(),
+            (true, true) if self.neg != o.neg => Numeric::nan(),
+            (true, _) => self.clone(),
+            _ => o.clone(),
+        }
+    }
+
     pub(crate) fn add(&self, o: &Numeric) -> Result<Numeric> {
+        if self.is_special() || o.is_special() {
+            return Ok(self.add_special(o));
+        }
         let scale = self.scale().max(o.scale());
         let (a, b) = (self.aligned(scale), o.aligned(scale));
         if self.neg == o.neg {
@@ -267,6 +316,11 @@ impl Numeric {
     }
 
     pub(crate) fn mul(&self, o: &Numeric) -> Result<Numeric> {
+        if self.is_special() || o.is_special() {
+            // także nieskończoność razy zero
+            let sign = self.signum() * o.signum();
+            return Ok(if sign == 0 { Numeric::nan() } else { Numeric::infinity(sign < 0) });
+        }
         let n = Numeric::build(self.neg != o.neg, mul_abs(&self.coef, &o.coef), self.scale() + o.scale())?;
         if n.scale() > MAX_SCALE { n.round(MAX_SCALE) } else { Ok(n) }
     }
@@ -311,6 +365,14 @@ impl Numeric {
 
     /// Dzielenie; `None` przy dzieleniu przez zero.
     pub(crate) fn div(&self, o: &Numeric) -> Option<Result<Numeric>> {
+        if self.is_special() || o.is_special() {
+            return Some(Ok(match () {
+                _ if self.is_nan() || o.is_nan() || (self.is_infinite() && o.is_infinite()) => Numeric::nan(),
+                _ if o.is_infinite() => Numeric::default(),
+                _ if o.is_zero() => return None,
+                _ => Numeric::infinity(self.neg != o.neg),
+            }));
+        }
         if o.is_zero() {
             return None;
         }
@@ -323,6 +385,14 @@ impl Numeric {
 
     /// Reszta ze znakiem dzielnej; `None` przy dzieleniu przez zero.
     pub(crate) fn rem(&self, o: &Numeric) -> Option<Result<Numeric>> {
+        if self.is_special() || o.is_special() {
+            return Some(Ok(match () {
+                _ if self.is_nan() || o.is_nan() => Numeric::nan(),
+                _ if o.is_zero() => return None,
+                _ if self.is_infinite() => Numeric::nan(),
+                _ => self.clone(),
+            }));
+        }
         if o.is_zero() {
             return None;
         }
@@ -332,6 +402,9 @@ impl Numeric {
 
     /// Dokładnie `scale` cyfr po przecinku; połówki zaokrągla od zera (2.5 → 3, -2.5 → -3).
     pub(crate) fn round(&self, scale: usize) -> Result<Numeric> {
+        if self.is_special() {
+            return Ok(self.clone());
+        }
         if scale >= self.scale() {
             return Numeric::build(self.neg, self.aligned(scale), scale);
         }
@@ -343,8 +416,21 @@ impl Numeric {
         self.round(0).ok()?.to_string().parse().ok()
     }
 
+    /// Błąd zamiany `NaN` albo nieskończoności na liczbę całkowitą.
+    pub(crate) fn not_an_integer(&self, type_name: &str) -> Option<Error> {
+        let what = if self.is_nan() { "NaN" } else { "infinity" };
+        self.is_special().then(|| sql_err("0A000", format!("cannot convert {what} to {type_name}")))
+    }
+
     /// Dopasowuje do `NUMERIC(precision, scale)`.
     pub(crate) fn fit(&self, precision: u16, scale: u16) -> Result<Numeric> {
+        if self.is_infinite() {
+            let mut e = sql_err("22003", "numeric field overflow");
+            if let Error::Sql(e) = &mut e {
+                e.detail = Some(format!("A field with precision {precision}, scale {scale} cannot hold an infinite value."));
+            }
+            return Err(e);
+        }
         let n = self.round(scale.into())?;
         if count_digits(&n.coef) > precision.into() {
             let max = precision as i32 - scale as i32;
@@ -362,7 +448,15 @@ impl Numeric {
 
     /// Klucz B+drzewa: znak, wykładnik, cyfry parami (każda para + 1), zero na końcu.
     /// Dla liczb ujemnych wszystko po znaku jest odwrócone. Równe liczby = równe klucze.
+    /// Nieskończoność ma największy możliwy wykładnik i żadnych cyfr, a `NaN` (większy od niej) ten sam wykładnik i jedną cyfrę.
     pub(crate) fn push_key(&self, out: &mut Vec<u8>) {
+        if self.is_special() {
+            return out.extend_from_slice(match (self.is_nan(), self.neg) {
+                (true, _) => &[2, 0xFF, 0xFF, 0xFF, 0xFF, 1, 0],
+                (_, true) => &[0, 0, 0, 0, 0, 0xFF],
+                _ => &[2, 0xFF, 0xFF, 0xFF, 0xFF, 0],
+            });
+        }
         if self.is_zero() {
             return out.push(1);
         }
@@ -378,8 +472,13 @@ impl Numeric {
         }
     }
 
-    /// Zapis w wierszu: [skala * 2 + znak][liczba „cyfr”][cyfry], wszystko jako varint.
+    /// Zapis w wierszu: [skala * 2 + znak][liczba „cyfr”][cyfry], wszystko jako varint. Wartość specjalna: [2^20 + 0..2][0].
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        if self.is_special() {
+            let kind = if self.is_nan() { 2 } else { u64::from(!self.neg) };
+            put_varint(out, STORED_SPECIAL + kind);
+            return put_varint(out, 0);
+        }
         put_varint(out, (self.scale() as u64) << 1 | u64::from(self.neg));
         put_varint(out, self.coef.len() as u64);
         self.coef.iter().for_each(|&d| put_varint(out, d.into()));
@@ -388,6 +487,13 @@ impl Numeric {
     pub(crate) fn decode(r: &mut Reader) -> Result<Numeric> {
         let corrupt = || Error::Corruption("malformed numeric value".into());
         let head = r.varint()?;
+        if head >= STORED_SPECIAL {
+            return match (head - STORED_SPECIAL, r.varint()?) {
+                (sign @ (0 | 1), 0) => Ok(Numeric::infinity(sign == 0)),
+                (2, 0) => Ok(Numeric::nan()),
+                _ => Err(corrupt()),
+            };
+        }
         let scale = usize::try_from(head >> 1).ok().filter(|s| *s <= MAX_SCALE).ok_or_else(corrupt)?;
         let mut coef = Vec::new();
         for _ in 0..r.len()? {
@@ -406,7 +512,12 @@ fn div_half_up(a: &[u32], b: &[u32]) -> Vec<u32> {
 }
 
 impl Ord for Numeric {
+    /// `NaN` jest równy sobie i większy od wszystkiego, także od nieskończoności.
     fn cmp(&self, o: &Numeric) -> Ordering {
+        if self.is_special() || o.is_special() {
+            let rank = |n: &Numeric| if n.is_nan() { 2 } else if n.is_infinite() { n.signum() } else { 0 };
+            return rank(self).cmp(&rank(o));
+        }
         let sign = |n: &Numeric| if n.is_zero() { 0 } else if n.neg { -1 } else { 1 };
         let magnitude = || {
             self.top_exponent().cmp(&o.top_exponent()).then_with(|| {
@@ -456,6 +567,9 @@ impl From<i64> for Numeric {
 
 impl fmt::Display for Numeric {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_special() {
+            return f.write_str(if self.is_nan() { "NaN" } else if self.neg { "-Infinity" } else { "Infinity" });
+        }
         let width = self.scale() + 1;
         let text = format!("{:0>width$}", digits_text(&self.coef));
         let (int, frac) = text.split_at(text.len() - self.scale());
@@ -471,8 +585,11 @@ impl FromStr for Numeric {
     fn from_str(s: &str) -> Result<Numeric> {
         let invalid = || sql_err("22P02", format!("invalid input syntax for type numeric: \"{s}\""));
         let body = s.strip_prefix(['+', '-']).unwrap_or(s);
-        if ["nan", "inf", "infinity"].iter().any(|w| body.eq_ignore_ascii_case(w)) {
-            return Err(sql_err("0A000", "NaN and infinity are not supported in type numeric"));
+        if s.eq_ignore_ascii_case("nan") {
+            return Ok(Numeric::nan());
+        }
+        if ["inf", "infinity"].iter().any(|w| body.eq_ignore_ascii_case(w)) {
+            return Ok(Numeric::infinity(s.starts_with('-')));
         }
         let prefixed = body.starts_with('0') && body[1..].starts_with(['x', 'X', 'o', 'O', 'b', 'B']);
         // po zamianie nie ma już ani przedrostka, ani `_`, więc drugi raz tu nie wejdzie
@@ -558,8 +675,41 @@ mod tests {
         assert_eq!(Numeric::from_f64(1e20).unwrap().to_string(), "100000000000000000000");
         assert_eq!(n("999.99").fit(5, 2).unwrap().to_string(), "999.99");
         assert!(n("999.995").fit(5, 2).is_err());
-        for bad in ["", ".", "1e", "a", "1.2.3", "--1", "1e999999999", "1e99999999999999999999", "NaN"] {
+        for bad in ["", ".", "1e", "a", "1.2.3", "--1", "1e999999999", "1e99999999999999999999", "-NaN", "infin"] {
             assert!(bad.parse::<Numeric>().is_err(), "{bad}");
+        }
+    }
+
+    /// Wyniki z PostgreSQL.
+    #[test]
+    fn special_values() {
+        let all = ["-Infinity", "-1e1000", "-2", "0", "0.5", "1e1000", "Infinity", "NaN"];
+        for (i, a) in all.iter().enumerate() {
+            for (j, b) in all.iter().enumerate() {
+                let (x, y) = (n(a), n(b));
+                assert_eq!(x.cmp(&y), i.cmp(&j), "{a} {b}");
+                let (mut p, mut q) = (Vec::new(), Vec::new());
+                x.push_key(&mut p);
+                y.push_key(&mut q);
+                assert_eq!(p.cmp(&q), i.cmp(&j), "{a} {b}");
+            }
+            let mut buf = Vec::new();
+            n(a).encode(&mut buf);
+            assert_eq!(Numeric::decode(&mut Reader(&buf)).unwrap(), n(a));
+        }
+        let inf = n("inf");
+        for (got, want) in [
+            (inf.add(&n("-inf")), "NaN"), (inf.sub(&n("5")), "Infinity"), (n("1").sub(&inf), "-Infinity"), (inf.mul(&n("0")), "NaN"),
+            (inf.mul(&n("-2")), "-Infinity"), (inf.div(&n("-2")).unwrap(), "-Infinity"), (n("7").div(&inf).unwrap(), "0"),
+            (n("NaN").div(&n("0")).unwrap(), "NaN"), (n("7").rem(&inf).unwrap(), "7"), (inf.rem(&n("7")).unwrap(), "NaN"),
+            (inf.sqrt(), "Infinity"), (n("-inf").exp(), "0"), (inf.ln(), "Infinity"), (n("NaN").power(&n("0")), "1"),
+            (n("-inf").power(&n("3")), "-Infinity"), (n("0.5").power(&inf), "0"), (n("0.5").power(&n("-inf")), "Infinity"),
+        ] {
+            assert_eq!(got.unwrap().to_string(), want);
+        }
+        assert!(inf.div(&n("0")).is_none() && inf.fit(5, 2).is_err() && n("-inf").sqrt().is_err() && n("-inf").ln().is_err());
+        for bytes in [vec![0x83, 0x80, 0x40, 0], vec![0x80, 0x80, 0x40, 1]] {
+            assert!(Numeric::decode(&mut Reader(&bytes)).is_err());
         }
     }
 

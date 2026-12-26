@@ -1410,7 +1410,7 @@ pub(crate) fn from_value(v: &Value) -> Result<Tree> {
     Ok(match v {
         Value::Null => Tree::Null,
         Value::Boolean(b) => Tree::Bool(*b),
-        Value::Numeric(n) => Tree::Number(n.clone()),
+        Value::Numeric(n) if !n.is_special() => Tree::Number(n.clone()),
         Value::Double(d) if d.is_finite() => Tree::Number(v.to_string().parse()?),
         Value::Real(r) if r.is_finite() => Tree::Number(v.to_string().parse()?),
         Value::Text(s) => Tree::String(no_nul(s.clone())?),

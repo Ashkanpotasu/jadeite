@@ -48,6 +48,9 @@ final class JadeiteStruct implements Struct {
         if (v instanceof float[] f) {
             return Wire.vectorText(f);
         }
+        if (Infinity.of(v) instanceof Infinity x) {
+            return x.text();
+        }
         if (v instanceof java.sql.Timestamp t) {
             return Wire.text(t.toLocalDateTime());
         }

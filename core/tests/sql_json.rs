@@ -296,7 +296,8 @@ fn session_zone_and_indexes() {
         ("CREATE INDEX ON z (JSON_VALUE(doc, '$.t' RETURNING timestamptz))", "42P17", "IMMUTABLE"),
         ("CREATE INDEX ON z (JSON_VALUE(doc, '$.t' RETURNING text DEFAULT now()::text ON EMPTY))", "42P17", "IMMUTABLE"),
     ]);
-    run(&db, "CREATE INDEX ON z (JSON_VALUE(doc, '$.t' RETURNING timestamp))");
+    fails(&db, &[("CREATE INDEX ON z (JSON_VALUE(doc, '$.t' RETURNING timestamp))", "42P17", "IMMUTABLE")]); // napis może być słowem `today`
+    run(&db, "CREATE INDEX ON z (JSON_VALUE(doc, '$.t' RETURNING int))");
     let s = db.session();
     s.execute("SET TIME ZONE 'Europe/Warsaw'", &[]).unwrap();
     let mut rows = s.query("SELECT JSON_VALUE(jsonb '\"2026-07-01T10:00:00Z\"', '$.datetime()'), JSON_VALUE(jsonb '1', '$x' PASSING timestamptz '2026-07-01 12:00+02' AS x)", &[]).unwrap();

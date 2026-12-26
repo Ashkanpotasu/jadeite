@@ -230,11 +230,13 @@ impl Range {
         }
         if matches!(kind, RangeKind::Integer | RangeKind::BigInt | RangeKind::Date) {
             // jedna postać dla równych zakresów: `[a,b)`
-            if let Some(v) = lower.value.as_mut().filter(|_| !lower.inclusive) {
+            // nieskończona data zostaje taka, jaką podano: `[2020-01-01,infinity]`
+            let finite = |v: &&mut Value| !matches!(v, Value::Date(d) if !datetime::is_finite_date(*d));
+            if let Some(v) = lower.value.as_mut().filter(|_| !lower.inclusive).filter(finite) {
                 step(v)?;
                 lower.inclusive = true;
             }
-            if let Some(v) = upper.value.as_mut().filter(|_| upper.inclusive) {
+            if let Some(v) = upper.value.as_mut().filter(|_| upper.inclusive).filter(finite) {
                 step(v)?;
                 upper.inclusive = false;
             }
@@ -678,7 +680,9 @@ fn range_end(s: &str) -> Option<usize> {
     let mut chars = s.char_indices();
     while let Some((i, c)) = chars.next() {
         match c {
-            '\\' => drop(chars.next()),
+            '\\' => {
+                chars.next();
+            }
             // podwojony cudzysłów w środku zamyka i od razu otwiera napis, więc wynik jest ten sam
             '"' => quoted = !quoted,
             ']' | ')' if !quoted => return Some(i + 1),

@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use crate::sync::{Arc, PoisonError, RwLock};
 
-use super::datetime::{DAY, civil_from_days, days_from_civil};
+use super::datetime::{DAY, civil_from_days, days_from_civil, is_finite};
 use super::money::Currency;
 use super::types::{DataType, Value};
 use crate::error::{Result, sql_err};
@@ -70,6 +70,9 @@ impl Zone {
 
     /// Chwila (UTC) → czas na zegarze w strefie.
     pub fn to_local(&self, utc: i64) -> i64 {
+        if !is_finite(utc) {
+            return utc;
+        }
         let t = utc.div_euclid(SECOND);
         utc.saturating_add(match self {
             Zone::Fixed(offset) => *offset,
@@ -83,6 +86,9 @@ impl Zone {
     /// Czas na zegarze w strefie → chwila (UTC). Godzina pominięta wiosną liczy się według czasu sprzed zmiany,
     /// a powtórzona jesienią – według czasu po zmianie.
     pub fn to_utc(&self, local: i64) -> i64 {
+        if !is_finite(local) {
+            return local;
+        }
         let t = local.div_euclid(SECOND);
         local.saturating_sub(match self {
             Zone::Fixed(offset) => *offset,
@@ -255,7 +261,7 @@ impl RowsZone {
 /// Przesunięcie `timestamptz` (sekundy na wschód od UTC) w strefie z [`RowsZone::scope`]; poza nim 0.
 #[doc(hidden)]
 pub fn value_offset(us: i64) -> i32 {
-    CURRENT.with_borrow(|z| z.as_ref().map_or(0, |z| z.offset(us) as i32))
+    CURRENT.with_borrow(|z| z.as_ref().filter(|_| is_finite(us)).map_or(0, |z| z.offset(us) as i32))
 }
 
 pub struct ReadingLiterals(Literals);
@@ -345,7 +351,9 @@ pub fn depends_on_types(from: DataType, to: DataType) {
     let clock = |t: DataType| t.holds(&|t| matches!(t, DataType::TimeTz(_)));
     // godzina bez strefy (także z tekstu) dostaje strefę sesji i dzisiejszą datę
     // jak w PostgreSQL każda zamiana kwoty jest STABLE, także na liczbę
-    if holds_moment(from) != holds_moment(to) || (clock(to) && !clock(from)) || holds_money(from) != holds_money(to) {
+    // tekst może być słowem `now` albo `today`
+    let dated = |t: DataType| t.holds(&|t| t.is_moment() || t.is_clock());
+    if (from.is_string() && dated(to)) || holds_moment(from) != holds_moment(to) || (clock(to) && !clock(from)) || holds_money(from) != holds_money(to) {
         depends(Dependence::Session);
     }
 }
@@ -390,13 +398,13 @@ pub fn session_offset(us: i64) -> (i64, String) {
 
 /// Chwila (UTC) → czas na zegarze w strefie sesji.
 pub fn to_local(utc: i64) -> i64 {
-    CURRENT.with_borrow(|z| z.as_ref().map_or(utc, |z| utc.saturating_add(z.offset(utc) * SECOND)))
+    CURRENT.with_borrow(|z| z.as_ref().filter(|_| is_finite(utc)).map_or(utc, |z| utc.saturating_add(z.offset(utc) * SECOND)))
 }
 
 /// Czas na zegarze w strefie sesji → chwila (UTC).
 pub fn to_utc(local: i64) -> i64 {
     CURRENT.with_borrow(|z| {
-        z.as_ref().map_or(local, |z| local.saturating_sub(z.rules.offset_of_local(local.div_euclid(SECOND)) * SECOND))
+        z.as_ref().filter(|_| is_finite(local)).map_or(local, |z| local.saturating_sub(z.rules.offset_of_local(local.div_euclid(SECOND)) * SECOND))
     })
 }
 
@@ -418,6 +426,9 @@ pub fn timestamptz_text(us: i64, iso: bool) -> String {
 
 /// Jak [`timestamptz_text`], ale z podanym przesunięciem (sekundy na wschód od UTC).
 pub fn zoned_text(us: i64, offset: i64, iso: bool) -> String {
+    if !is_finite(us) {
+        return super::datetime::timestamp_text(us);
+    }
     let local = us.saturating_add(offset * SECOND);
     let days = local.div_euclid(DAY);
     let (y, m, d) = civil_from_days(days);

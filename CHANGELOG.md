@@ -8,6 +8,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [0.14.0] – unreleased
 
+**Upgrading from 0.13.0:** open the database with 0.14.0; no conversion is needed. The first change of any data upgrades the file to format 30, which 0.13.0 cannot open, so make a backup first.
+
 ### Added
 
 - **`tsvector_update_trigger`**, the built-in trigger function of PostgreSQL that keeps a `tsvector` column up to date: `CREATE TRIGGER t BEFORE INSERT OR UPDATE ON film FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger(fulltext, 'pg_catalog.english', title, description)`. An unqualified call now means this function, also when the database has its own function with the same name; existing triggers keep the function they were created with.
@@ -17,15 +19,22 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **`LOCK TABLE`** with all modes and `NOWAIT`, **`DISCARD ALL | PLANS | SEQUENCES | TEMP`**, `SHOW ALL`, and `ANALYZE`, which is accepted and does nothing.
 - **`TABLESAMPLE BERNOULLI | SYSTEM (percent) [REPEATABLE (seed)]`** reads a random part of a table.
 - Functions: `erf`, `erfc`, `gamma`, `lgamma`, `txid_current`, `pg_current_xact_id` (both also with `_if_assigned`), `pg_input_is_valid`, `pg_input_error_info`, `pg_column_size`, `pg_identify_object`, `pg_sequence_parameters`, `nameconcatoid` and the helpers of `information_schema` (`_pg_truetypid`, `_pg_numeric_precision`...).
+- **`infinity` and `-infinity`** in `date`, `timestamp`, `timestamptz` and `interval`, also in ranges (`'[2026-01-01,infinity]'::daterange`), with the arithmetic of PostgreSQL. In JDBC they are the same values as in the PostgreSQL driver: `LocalDate.MAX`, `LocalDateTime.MAX`, `OffsetDateTime.MAX`, `Instant.MAX` and the matching `MIN`, in both directions, and the agreed constants of `java.sql.Date` and `Timestamp`.
+- **`NaN`, `Infinity` and `-Infinity`** in `numeric`. In JDBC `getObject` and `getDouble` return them as `Double`; `getBigDecimal` throws, because `BigDecimal` has no such value.
+- **Dates in other notations than ISO 8601**: `'January 8, 1999'`, `'8-Jan-1999'`, `'1/8/1999'` (month first, as with the default `DateStyle` of PostgreSQL), `'19990108'`, `'04:05 PM'`, `'epoch'`, and `'now'`, `'today'`, `'tomorrow'` and `'yesterday'`, which mean the start of the transaction.
+- `extract(week FROM interval)`.
 - jOOQ's own code generator for PostgreSQL (`org.jooq.meta.postgres.PostgresDatabase`) now works. Jadeite's `JadeiteDatabase` is still there.
 
 ### Changed
 
 - `information_schema.tables` and `information_schema.columns` also list the system tables of `pg_catalog` and `information_schema`, as in PostgreSQL. If you list all tables, add `WHERE table_schema NOT IN ('pg_catalog', 'information_schema')`. JDBC `getTables` and `getColumns` did not change.
 - `specific_name` in `information_schema.routines`, `parameters` and `routine_privileges` is the name with the number of the function (`total_16412`), as in PostgreSQL. It was the name with argument types; use `oid::regprocedure` from `pg_proc` for that. JDBC metadata still returns the types in `SPECIFIC_NAME`.
+- A cast from text to a date or time type (`s::date`) is no longer allowed in a new index or generated column (`42P17`), as in PostgreSQL, because the text can be `'today'`. Existing indexes and columns keep working. Use `to_date` in a function of your own, or store the date.
+- `'NaN'::float8::numeric` and similar casts return `NaN` or infinity instead of an error.
 
 ### Fixed
 
+- `date_part('hour', a_date)` returned an error; it is now 0, as in PostgreSQL.
 - `'json'::regtype` and `format_type` printed `"json"` in quotes.
 - `'left(text,int)'::regprocedure` and other names that are SQL keywords gave a syntax error.
 

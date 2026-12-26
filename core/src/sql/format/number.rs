@@ -371,6 +371,7 @@ fn digits(v: &Value, shift: usize, post: usize) -> String {
     let text = match v {
         Value::Double(x) => return float(*x),
         Value::Real(x) => return float(f64::from(*x)),
+        Value::Numeric(n) if n.is_special() => return n.to_string(),
         v => v.to_string(),
     };
     let (negative, text) = match text.strip_prefix('-') {
@@ -418,6 +419,7 @@ fn scientific(v: &Value, spec: &Spec) -> String {
     let float = match v {
         Value::Double(x) => Some(*x),
         Value::Real(x) => Some(f64::from(*x)),
+        Value::Numeric(n) if n.is_special() => Some(n.to_f64()),
         _ => None,
     };
     let text = match float {

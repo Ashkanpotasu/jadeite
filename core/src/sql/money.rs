@@ -176,6 +176,9 @@ impl Money {
 
     /// Dokładna liczba dziesiętna, zaokrąglona do setnych.
     pub fn from_numeric(v: Value) -> Result<Money> {
+        if let Some(e) = v.as_numeric().and_then(|n| n.not_an_integer("bigint")) {
+            return Err(e);
+        }
         let text = cast(v, DataType::Numeric(Some((1000, 2))), true)?.to_string();
         let (sign, digits) = text.strip_prefix('-').map_or((1, text.as_str()), |d| (-1, d));
         let mut n = 0i64;

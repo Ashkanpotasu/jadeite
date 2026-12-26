@@ -387,10 +387,15 @@ pub fn eval(f: F, v: &[Value]) -> Result<Value> {
         F::Div => {
             let (a, b) = exact2(v);
             let by_zero = || sql_err("22012", "division by zero");
+            if a.is_special() || b.is_special() {
+                return Ok(Value::Numeric(a.div(b).ok_or_else(by_zero)??.round(0)?));
+            }
             let whole = a.sub(&a.rem(b).ok_or_else(by_zero)??)?;
             Ok(Value::Numeric(whole.div(b).ok_or_else(by_zero)??.round(0)?))
         }
         F::Factorial => factorial(int(0)).map(Value::Numeric),
+        F::Scale | F::MinScale if exact(&v[0]).is_special() => Ok(Value::Null),
+        F::TrimScale if exact(&v[0]).is_special() => Ok(v[0].clone()),
         F::Scale => Ok(count(exact(&v[0]).scale())),
         F::MinScale => Ok(count(min_scale(exact(&v[0])))),
         F::TrimScale => Ok(Value::Numeric(exact(&v[0]).round(min_scale(exact(&v[0])))?)),
@@ -544,7 +549,10 @@ pub fn eval(f: F, v: &[Value]) -> Result<Value> {
         F::DateBin => date_bin(v),
         F::ClockTimestamp => Ok(Value::Timestamptz(super::now())),
         F::TimeOfDay => time_of_day(super::now()).map(Value::Text),
-        F::IsFinite => Ok(Value::Boolean(true)), // nieskończonych dat i interwałów nie mamy
+        F::IsFinite => Ok(Value::Boolean(match &v[0] {
+            Value::Interval(i) => i.is_finite(),
+            v => v.as_moment().is_none_or(datetime::is_finite),
+        })),
         F::UuidVersion | F::UuidTimestamp => {
             let Value::Uuid(u) = &v[0] else { return Ok(Value::Null) };
             if u[8] >> 6 != 0b10 {
@@ -569,9 +577,9 @@ pub fn eval(f: F, v: &[Value]) -> Result<Value> {
         F::SleepFor => {
             let Value::Interval(i) = &v[0] else { return done() };
             let now = super::now();
-            sleep((interval::add_in_zone(now, i, &zone::session().unwrap_or(Zone::Fixed(0)))? - now) as f64 / 1e6).and_then(|()| done())
+            sleep(interval::add_in_zone(now, i, &zone::session().unwrap_or(Zone::Fixed(0)))?.saturating_sub(now) as f64 / 1e6).and_then(|()| done())
         }
-        F::SleepUntil => sleep((v[0].as_moment().unwrap_or_default() - super::now()) as f64 / 1e6).and_then(|()| done()),
+        F::SleepUntil => sleep(v[0].as_moment().unwrap_or_default().saturating_sub(super::now()) as f64 / 1e6).and_then(|()| done()),
         F::CountNulls(_) | F::Overlaps | F::SetConfig | F::Notify | F::Channels => unreachable!("handled above"),
     }
 }
@@ -607,6 +615,9 @@ fn gcd(mut a: i128, mut b: i128) -> i128 {
 
 /// Wynik ma tyle miejsc po przecinku, ile dokładniejszy z argumentów.
 fn gcd_exact(a: &Numeric, b: &Numeric) -> Result<Numeric> {
+    if a.is_special() || b.is_special() {
+        return Ok(Numeric::nan());
+    }
     let scale = a.scale().max(b.scale());
     let (mut a, mut b) = (a.clone().abs(), b.clone().abs());
     while let Some(r) = a.rem(&b) {
@@ -617,6 +628,9 @@ fn gcd_exact(a: &Numeric, b: &Numeric) -> Result<Numeric> {
 }
 
 fn lcm_exact(a: &Numeric, b: &Numeric) -> Result<Numeric> {
+    if a.is_special() || b.is_special() {
+        return Ok(Numeric::nan());
+    }
     let scale = a.scale().max(b.scale());
     if a.is_zero() || b.is_zero() {
         return Numeric::default().round(scale);
@@ -671,6 +685,11 @@ fn random_below(range: u64) -> Result<u64> {
 fn random_range(low: &Value, high: &Value) -> Result<Value> {
     let bounds = || sql_err("22023", "lower bound must be less than or equal to upper bound");
     if let (Value::Numeric(a), Value::Numeric(b)) = (low, high) {
+        for (n, which) in [(a, "lower"), (b, "upper")] {
+            if n.is_special() {
+                return Err(sql_err("22023", format!("{which} bound cannot be {}", if n.is_nan() { "NaN" } else { "infinity" })));
+            }
+        }
         let scale = a.scale().max(b.scale());
         let range = b.sub(a)?;
         if range.is_negative() {
@@ -699,6 +718,9 @@ fn random_range(low: &Value, high: &Value) -> Result<Value> {
         v => v.as_i64().or_else(|| v.as_moment()).unwrap_or_default(),
     };
     let (a, b) = (of(low), of(high));
+    if [low, high].iter().any(|v| v.as_moment().is_some_and(|us| !datetime::is_finite(us))) {
+        return Err(sql_err("22023", "lower and upper bounds must be finite"));
+    }
     if a > b {
         return Err(bounds());
     }
@@ -1013,6 +1035,16 @@ fn zone_of(name: &str) -> Result<Zone> {
 
 fn date_bin(v: &[Value]) -> Result<Value> {
     let Value::Interval(stride) = &v[0] else { return Ok(Value::Null) };
+    let (at, origin) = (v[1].as_moment().unwrap_or_default(), v[2].as_moment().unwrap_or_default());
+    if !datetime::is_finite(at) {
+        return Ok(v[1].clone());
+    }
+    if !datetime::is_finite(origin) {
+        return Err(sql_err("22008", "origin out of range"));
+    }
+    if !stride.is_finite() {
+        return Err(sql_err("22008", "timestamps cannot be binned into infinite intervals"));
+    }
     if stride.months() != 0 {
         return Err(sql_err("0A000", "timestamps cannot be binned into intervals containing months or years"));
     }
@@ -1021,7 +1053,6 @@ fn date_bin(v: &[Value]) -> Result<Value> {
     if stride <= 0 {
         return Err(sql_err("22008", "stride must be greater than zero"));
     }
-    let (at, origin) = (v[1].as_moment().unwrap_or_default(), v[2].as_moment().unwrap_or_default());
     let bin = at.checked_sub(origin).and_then(|d| d.div_euclid(stride).checked_mul(stride)).and_then(|b| b.checked_add(origin));
     let us = datetime::check_timestamp(bin.ok_or_else(out_of_range)?)?;
     Ok(if matches!(v[1], Value::Timestamptz(_)) { Value::Timestamptz(us) } else { Value::Timestamp(us) })
@@ -1048,7 +1079,7 @@ fn overlaps(v: &[Value]) -> Result<Value> {
     let period = |start: &Value, end: &Value| -> Result<Option<(i64, Option<i64>)>> {
         let from = at(start);
         let to = match (end, start) {
-            (Value::Interval(i), Value::Time(t)) => Some(interval::add_to_time(*t, i)),
+            (Value::Interval(i), Value::Time(t)) => Some(interval::add_to_time(*t, i, false)?),
             (Value::Interval(i), Value::Timestamp(t)) => Some(interval::add_to_timestamp(*t, i)?),
             (Value::Interval(i), Value::Timestamptz(t)) => Some(match zone::session() {
                 Some(z) => interval::add_in_zone(*t, i, &z)?,

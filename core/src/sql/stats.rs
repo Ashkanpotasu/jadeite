@@ -86,6 +86,9 @@ impl Moments {
         let squares = self.squares.add(&self.int_squares.into())?;
         // (n · Σx² − (Σx)²) / (n · (n − 1)) – dopiero na końcu jest dzielenie, więc nic się po drodze nie zaokrągla
         let top = n.mul(&squares)?.sub(&sum.mul(&sum)?)?;
+        if top.is_nan() {
+            return Ok(Value::Numeric(top));
+        }
         if top.is_zero() || top.is_negative() {
             return Ok(Value::Numeric(Numeric::from(0i64)));
         }

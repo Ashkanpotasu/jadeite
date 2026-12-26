@@ -570,12 +570,16 @@ fn value_hash(v: &Value, coll: &Collation, seed: u64) -> u64 {
         Value::SmallInt(n) => hash_u32(i32::from(*n) as u32, seed),
         Value::Integer(n) => hash_u32(*n as u32, seed),
         Value::Oid(n) => hash_u32(*n, seed),
+        // nieskończoność to w obu bazach skrajna liczba
+        Value::Date(n) if !super::datetime::is_finite_date(*n) => hash_u32(*n as u32, seed),
+        Value::Timestamp(n) | Value::Timestamptz(n) if !super::datetime::is_finite(*n) => long(*n),
         // PostgreSQL liczy dni i chwile od 2000-01-01, a my od 1970-01-01
         Value::Date(n) => hash_u32(n.wrapping_sub(EPOCH_DAYS) as u32, seed),
         Value::BigInt(n) | Value::Time(n) => long(*n),
         Value::Timestamp(n) | Value::Timestamptz(n) => long(n.wrapping_sub(EPOCH_MICROS)),
         Value::Double(d) => double(*d),
         Value::Real(d) => double(f64::from(*d)),
+        Value::Numeric(n) if n.is_special() => seed,
         Value::Numeric(n) => match n.base_10000() {
             Some((weight, digits)) => {
                 let bytes: Vec<u8> = digits.iter().flat_map(|d| d.to_le_bytes()).collect();

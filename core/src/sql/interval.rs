@@ -140,6 +140,19 @@ impl Interval {
         self.micros
     }
 
+    /// `infinity` i `-infinity` (0.14.0): wszystkie pola największe albo najmniejsze, więc porównanie i klucz nie mają osobnego kodu.
+    pub(crate) const fn infinite(negative: bool) -> Interval {
+        match negative {
+            true => Interval { months: i32::MIN, days: i32::MIN, micros: i64::MIN },
+            false => Interval { months: i32::MAX, days: i32::MAX, micros: i64::MAX },
+        }
+    }
+
+    /// Czy to zwykły interwał, a nie `infinity` albo `-infinity`?
+    pub fn is_finite(&self) -> bool {
+        *self != Interval::infinite(false) && *self != Interval::infinite(true)
+    }
+
     /// Tekst jak w PostgreSQL (`'1 day 02:00:00'`, `'P1D'`, `'3 hours ago'`).
     pub fn parse(s: &str) -> Result<Interval> {
         parse(s, IntervalFields::All)
@@ -155,10 +168,16 @@ impl Interval {
         let months = i32::try_from(months).map_err(|_| out_of_range())?;
         let days = i32::try_from(days).map_err(|_| out_of_range())?;
         let micros = i64::try_from(micros).map_err(|_| out_of_range())?;
-        Ok(Interval { months, days, micros })
+        Ok(Interval { months, days, micros }).and_then(|i| if i.is_finite() { Ok(i) } else { Err(out_of_range()) })
     }
 
     pub(crate) fn add(&self, o: &Interval) -> Result<Interval> {
+        match (self.is_finite(), o.is_finite()) {
+            (true, true) => {}
+            (false, false) if self != o => return Err(out_of_range()),
+            (false, _) => return Ok(*self),
+            _ => return Ok(*o),
+        }
         Self::checked(
             i64::from(self.months) + i64::from(o.months),
             i64::from(self.days) + i64::from(o.days),
@@ -171,11 +190,19 @@ impl Interval {
     }
 
     pub(crate) fn neg(&self) -> Result<Interval> {
+        if !self.is_finite() {
+            return Ok(Interval::infinite(self.months > 0));
+        }
         Self::checked(-i64::from(self.months), -i64::from(self.days), -i128::from(self.micros))
     }
 
     /// `interval * liczba` (`interval_mul`): ułamki miesięcy spływają do dni, ułamki dni do czasu.
     pub(crate) fn mul(&self, factor: f64) -> Result<Interval> {
+        if !self.is_finite() || factor.is_infinite() {
+            // nieskończoność razy zero nie ma wartości
+            let sign = factor * self.span().signum() as f64;
+            return if sign.is_nan() || sign == 0.0 { Err(out_of_range()) } else { Ok(Interval::infinite(sign < 0.0)) };
+        }
         self.scale(factor, |x| x * factor)
     }
 
@@ -183,6 +210,9 @@ impl Interval {
     pub(crate) fn div(&self, factor: f64) -> Result<Interval> {
         if factor == 0.0 {
             return Err(sql_err("22012", "division by zero"));
+        }
+        if !self.is_finite() {
+            return if factor.is_finite() { Ok(Interval::infinite((self.months < 0) != (factor < 0.0))) } else { Err(out_of_range()) };
         }
         self.scale(factor, |x| x / factor)
     }
@@ -215,6 +245,9 @@ impl Interval {
 
     /// `justify_hours`: pełne doby z czasu do dni (znak dni i czasu wyrównany).
     pub(crate) fn justify_hours(&self) -> Result<Interval> {
+        if !self.is_finite() {
+            return Ok(*self);
+        }
         let mut days = i64::from(self.days) + self.micros / DAY;
         let mut micros = self.micros % DAY;
         if days > 0 && micros < 0 {
@@ -229,6 +262,9 @@ impl Interval {
 
     /// `justify_days`: każde 30 dni to miesiąc.
     pub(crate) fn justify_days(&self) -> Result<Interval> {
+        if !self.is_finite() {
+            return Ok(*self);
+        }
         let mut months = i64::from(self.months) + i64::from(self.days) / DAYS_PER_MONTH;
         let mut days = i64::from(self.days) % DAYS_PER_MONTH;
         if months > 0 && days < 0 {
@@ -243,6 +279,9 @@ impl Interval {
 
     /// `justify_interval`: oba naraz, z wyrównaniem znaków wszystkich pól.
     pub(crate) fn justify_interval(&self) -> Result<Interval> {
+        if !self.is_finite() {
+            return Ok(*self);
+        }
         let (mut months, mut days, mut micros) = (i64::from(self.months), i64::from(self.days), self.micros);
         if (days > 0 && micros > 0) || (days < 0 && micros < 0) {
             months += days / DAYS_PER_MONTH;
@@ -293,6 +332,9 @@ impl Interval {
     /// Dopasowanie do typu `INTERVAL pola(dokładność)` (`AdjustIntervalForTypmod`).
     pub(crate) fn fit(self, fields: IntervalFields, precision: Option<u8>) -> Result<Interval> {
         use IntervalFields::*;
+        if !self.is_finite() {
+            return Ok(self);
+        }
         let Interval { mut months, mut days, mut micros } = self;
         match fields {
             Year => {
@@ -328,6 +370,14 @@ impl Interval {
 /// Znacznik czasu (mikrosekundy od 1970) + interwał (`timestamp_pl_interval`): najpierw miesiące (dzień
 /// przycięty do długości miesiąca), potem dni, na końcu czas.
 pub(crate) fn add_to_timestamp(ts: i64, iv: &Interval) -> Result<i64> {
+    if !iv.is_finite() {
+        let to = datetime::infinity(iv.months < 0);
+        // przeciwne nieskończoności
+        return if datetime::is_finite(ts) || ts == to { Ok(to) } else { Err(timestamp_out_of_range()) };
+    }
+    if !datetime::is_finite(ts) {
+        return Ok(ts);
+    }
     let mut t = ts;
     if iv.months != 0 {
         let (days, time) = (t.div_euclid(DAY), t.rem_euclid(DAY));
@@ -347,6 +397,9 @@ pub(crate) fn add_to_timestamp(ts: i64, iv: &Interval) -> Result<i64> {
 
 /// Jak `add_to_timestamp`, ale miesiące i dni liczone na zegarze w strefie: doba ze zmianą czasu ma 23 albo 25 godzin.
 pub(crate) fn add_in_zone(ts: i64, iv: &Interval, zone: &Zone) -> Result<i64> {
+    if !iv.is_finite() || !datetime::is_finite(ts) {
+        return add_to_timestamp(ts, iv);
+    }
     let mut t = ts;
     for part in [Interval::new(iv.months, 0, 0), Interval::new(0, iv.days, 0)] {
         if part.months != 0 || part.days != 0 {
@@ -366,20 +419,40 @@ pub(crate) fn days_in_month(y: i64, m: i64) -> i64 {
 }
 
 /// Różnica dwóch znaczników czasu (`timestamp_mi`): pełne doby jako dni, reszta jako czas.
+/// Różnica, gdy choć jedna chwila jest nieskończona; `None` = obie zwykłe.
+fn infinite_between(a: i64, b: i64) -> Option<Result<Interval>> {
+    match (datetime::is_finite(a), datetime::is_finite(b)) {
+        (true, true) => None,
+        (false, false) if a == b => Some(Err(out_of_range())),
+        (false, _) => Some(Ok(Interval::infinite(a < 0))),
+        _ => Some(Ok(Interval::infinite(b > 0))),
+    }
+}
+
 pub(crate) fn between(a: i64, b: i64) -> Result<Interval> {
+    if let Some(done) = infinite_between(a, b) {
+        return done;
+    }
     let diff = a.checked_sub(b).ok_or_else(out_of_range)?;
     Interval::new(0, 0, diff).justify_hours()
 }
 
 /// `time + interval` (`time_pl_interval`): liczy się tylko czas, wynik zawija się w obrębie doby.
-pub(crate) fn add_to_time(time: i64, iv: &Interval) -> i64 {
-    (time + iv.micros % DAY).rem_euclid(DAY)
+/// `subtract` tylko do treści błędu: `iv` ma już odwrócony znak.
+pub(crate) fn add_to_time(time: i64, iv: &Interval, subtract: bool) -> Result<i64> {
+    if !iv.is_finite() {
+        return Err(sql_err("22008", if subtract { "cannot subtract infinite interval from time" } else { "cannot add infinite interval to time" }));
+    }
+    Ok((time + iv.micros % DAY).rem_euclid(DAY))
 }
 
 /// `age(a, b)` (`timestamp_age`): różnica pól kalendarza (lata, miesiące, dni...), z pożyczaniem jak przy
 /// odejmowaniu w słupku – długość pożyczonego miesiąca bierze się z wcześniejszej daty. `flip` = `a` jest wcześniejsze
 /// (osobno, bo w powtórzonej jesienią godzinie czas na zegarze tego nie mówi).
 pub(crate) fn age(a: i64, b: i64, flip: bool) -> Result<Interval> {
+    if let Some(done) = infinite_between(a, b) {
+        return done;
+    }
     let split = |t: i64| {
         let (y, m, d) = datetime::civil_from_days(t.div_euclid(DAY));
         let time = t.rem_euclid(DAY);
@@ -420,6 +493,9 @@ pub(crate) fn age(a: i64, b: i64, flip: bool) -> Result<Interval> {
 impl fmt::Display for Interval {
     /// Domyślny styl PostgreSQL: `-1 mons +2 days -04:05:06.5`, zero to `00:00:00`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.is_finite() {
+            return f.write_str(if self.months < 0 { "-infinity" } else { "infinity" });
+        }
         let p = self.parts();
         let (mut is_zero, mut is_before) = (true, false);
         for (value, unit) in [(p.year, "year"), (p.mon, "mon"), (p.day, "day")] {
@@ -594,6 +670,11 @@ fn number(s: &str) -> Step<Number> {
 pub(crate) fn parse(s: &str, fields: IntervalFields) -> Result<Interval> {
     let text = s.trim_matches([' ', '\t', '\n', '\r', '\x0B', '\x0C']).to_ascii_lowercase();
     let body = text.strip_prefix('@').map_or(text.as_str(), str::trim_start);
+    match body {
+        "infinity" | "+infinity" => return Ok(Interval::infinite(false)),
+        "-infinity" => return Ok(Interval::infinite(true)),
+        _ => {}
+    }
     let result = match body.strip_prefix('p') {
         Some(iso) => parse_iso(iso),
         None => parse_words(body, fields),
@@ -932,7 +1013,7 @@ mod tests {
         assert_eq!(age(t(2024, 3, 15), t(2023, 1, 31), false).unwrap().to_string(), "1 year 1 mon 15 days");
         assert_eq!(age(t(2023, 1, 31), t(2024, 3, 15), true).unwrap().to_string(), "-1 years -1 mons -15 days");
         assert_eq!(age(t(2001, 4, 10), t(1957, 6, 13), false).unwrap().to_string(), "43 years 9 mons 27 days");
-        assert_eq!(add_to_time(23 * HOUR, &p("2 hours")), HOUR);
-        assert_eq!(add_to_time(HOUR, &p("-2 hours")), 23 * HOUR);
+        assert_eq!(add_to_time(23 * HOUR, &p("2 hours"), false).unwrap(), HOUR);
+        assert_eq!(add_to_time(HOUR, &p("-2 hours"), false).unwrap(), 23 * HOUR);
     }
 }
