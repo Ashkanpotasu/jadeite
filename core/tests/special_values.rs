@@ -46,6 +46,8 @@ fn special_values_are_keys() {
     assert_eq!(code(&db, "INSERT INTO t VALUES ('nan')"), "23505");
     assert_eq!(code(&db, "INSERT INTO t VALUES (-5, 'infinity')"), "23505");
     db.check_integrity().unwrap();
+    // NaN jest większe od każdej liczby, także przy podziale zakresu w dół
+    assert_eq!(rows(&db, "SELECT width_bucket('NaN'::numeric, 0, 10, 5), width_bucket('NaN'::numeric, 10, 0, 5)"), ["6|0"]);
 }
 
 /// `infinity` jako granica zakresu to co innego niż brak granicy.
@@ -234,6 +236,9 @@ fn errors_name_the_reason() {
         other => panic!("{sql}: {other:?}"),
     };
     assert_eq!(message("SELECT '13/13/2024'::date"), "22008 date/time field value out of range: \"13/13/2024\"");
+    assert_eq!(message("SELECT '8 1999'::date"), "22008 date/time field value out of range: \"8 1999\"");
+    assert_eq!(message("SELECT '13 5'::date"), "22008 date/time field value out of range: \"13 5\"");
+    assert_eq!(message("SELECT '1/8'::date"), "22007 invalid input syntax for type date: \"1/8\"");
     assert_eq!(message("SELECT '10:00 Nowhere/City'::timetz"), "22023 time zone \"nowhere/city\" not recognized");
     assert_eq!(message("SELECT 'NaN'::numeric::smallint"), "0A000 cannot convert NaN to smallint");
 }

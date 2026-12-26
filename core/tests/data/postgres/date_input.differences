@@ -1,0 +1,4 @@
+# Świadome różnice wobec PostgreSQL: wyrażenie<TAB>wynik w Jadeite. Każda z powodem.
+
+# Dzień juliański 0 wypada w 4714 roku przed naszą erą, a takich lat nie obsługujemy (site/docs/limitations.md).
+'J0'::date	ERROR 22008

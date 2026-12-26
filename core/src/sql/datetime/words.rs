@@ -661,7 +661,10 @@ pub fn read(s: &str, time_only: bool) -> Read<Parsed> {
     }
     let dated = d.seen & DATE != 0;
     if dated && d.seen & DATE != DATE {
-        return Err(Fail::Format);
+        // jak w PostgreSQL: dzień 1999 w `8 1999` jest poza zakresem, zanim wyjdzie, że brakuje roku
+        let outside = |what: u8, n: i64, max: i64| d.seen & what != 0 && !(1..=max).contains(&n);
+        let year = d.seen & YEAR != 0 && d.year <= 0 && !d.two_digits;
+        return Err(if year || outside(MONTH, d.month, 12) || outside(DAY_OF_MONTH, d.day, 31) { Fail::Range } else { Fail::Format });
     }
     let days = if dated { Some(d.days()?) } else { None };
     let time = (d.seen & TIME != 0).then_some(d.time);

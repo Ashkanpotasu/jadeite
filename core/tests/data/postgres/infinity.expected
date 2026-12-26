@@ -1,0 +1,234 @@
+'NaN'::numeric	NaN
+' nan '::numeric	NaN
+'inf'::numeric	Infinity
+'+Infinity'::numeric	Infinity
+'-iNf'::numeric	-Infinity
+'infinit'::numeric	ERROR 22P02
+'- inf'::numeric	ERROR 22P02
+'NaN'::numeric(5,2)	NaN
+'Infinity'::numeric(5,2)	ERROR 22003
+'NaN'::numeric = 'NaN'	t
+'NaN'::numeric > 'Infinity'	t
+'-Infinity'::numeric < -1e1000	t
+'Infinity'::numeric + 1	Infinity
+'Infinity'::numeric - 'Infinity'	NaN
+'Infinity'::numeric + '-Infinity'	NaN
+'Infinity'::numeric * 0	NaN
+'Infinity'::numeric * -2	-Infinity
+'Infinity'::numeric / 'Infinity'	NaN
+1 / 'Infinity'::numeric	0
+'-Infinity'::numeric / -2	Infinity
+'Infinity'::numeric / 0	ERROR 22012
+'NaN'::numeric / 0	NaN
+0 / 'NaN'::numeric	NaN
+5 % 'Infinity'::numeric	5
+-5.5 % 'Infinity'::numeric	-5.5
+'Infinity'::numeric % 5	NaN
+'Infinity'::numeric % 0	ERROR 22012
+'NaN'::numeric % 0	NaN
+div('Infinity'::numeric, 2)	Infinity
+div(2, 'Infinity'::numeric)	0
+- 'Infinity'::numeric	-Infinity
+- 'NaN'::numeric	NaN
+abs('-Infinity'::numeric)	Infinity
+sign('-Infinity'::numeric)	-1
+sign('NaN'::numeric)	NaN
+round('Infinity'::numeric, 2)	Infinity
+trunc('-Infinity'::numeric)	-Infinity
+ceil('NaN'::numeric)	NaN
+floor('Infinity'::numeric)	Infinity
+sqrt('Infinity'::numeric)	Infinity
+sqrt('-Infinity'::numeric)	ERROR 2201F
+sqrt('NaN'::numeric)	NaN
+exp('Infinity'::numeric)	Infinity
+exp('-Infinity'::numeric)	0
+ln('Infinity'::numeric)	Infinity
+ln('-Infinity'::numeric)	ERROR 2201E
+log('Infinity'::numeric)	Infinity
+log(10, 'Infinity'::numeric)	Infinity
+log('Infinity'::numeric, 10)	0
+log('Infinity'::numeric, 'Infinity')	NaN
+power('Infinity'::numeric, 2)	Infinity
+power('Infinity'::numeric, -1)	0
+power('Infinity'::numeric, 0)	1
+power('-Infinity'::numeric, 3)	-Infinity
+power('-Infinity'::numeric, 2)	Infinity
+power('-Infinity'::numeric, 0.5)	ERROR 2201F
+power('NaN'::numeric, 0)	1
+power(1, 'NaN'::numeric)	1
+power(2, 'Infinity'::numeric)	Infinity
+power(0.5, 'Infinity'::numeric)	0
+power(0, '-Infinity'::numeric)	ERROR 2201F
+power(-1, 'Infinity'::numeric)	1
+power(-2, 'Infinity'::numeric)	Infinity
+gcd('Infinity'::numeric, 2)	NaN
+lcm('NaN'::numeric, 2)	NaN
+factorial(3) + 'Infinity'::numeric	Infinity
+width_bucket('Infinity'::numeric, 0, 10, 5)	6
+width_bucket(5, 0, 'Infinity'::numeric, 5)	ERROR 2201G
+width_bucket('NaN'::numeric, 0, 10, 5)	6
+scale('Infinity'::numeric)	<NULL>
+min_scale('NaN'::numeric)	<NULL>
+trim_scale('Infinity'::numeric)	Infinity
+greatest('NaN'::numeric, 'Infinity', 1)	NaN
+least('NaN'::numeric, 'Infinity', 1)	1
+'NaN'::numeric::int	ERROR 0A000
+'Infinity'::numeric::int	ERROR 0A000
+'-Infinity'::numeric::bigint	ERROR 0A000
+'NaN'::numeric::smallint	ERROR 0A000
+'Infinity'::numeric::float8	Infinity
+'NaN'::numeric::real	NaN
+'NaN'::float8::numeric	NaN
+'-Infinity'::real::numeric	-Infinity
+'Infinity'::numeric::text	Infinity
+'NaN'::numeric::jsonb	ERROR 42846
+to_json('NaN'::numeric)	"NaN"
+to_jsonb('Infinity'::numeric)	"Infinity"
+to_jsonb('NaN'::float8)	"NaN"
+to_char('NaN'::numeric, '999.9')	 NaN
+to_char('Infinity'::numeric, '999.9')	 ###.#
+to_char('-Infinity'::numeric, 'S999')	-###
+to_char('Infinity'::numeric, '9.99EEEE')	 #.######
+to_number('NaN', '999')	ERROR 22P02
+'Infinity'::numeric::money	ERROR 0A000
+(SELECT sum(x) FROM (VALUES ('Infinity'::numeric), (1)) t(x))	Infinity
+(SELECT sum(x) FROM (VALUES ('Infinity'::numeric), ('-Infinity')) t(x))	NaN
+(SELECT avg(x) FROM (VALUES ('Infinity'::numeric), (1)) t(x))	Infinity
+(SELECT max(x) FROM (VALUES ('Infinity'::numeric), ('NaN')) t(x))	NaN
+(SELECT min(x) FROM (VALUES ('NaN'::numeric), ('-Infinity')) t(x))	-Infinity
+(SELECT stddev(x) FROM (VALUES ('Infinity'::numeric), (1)) t(x))	NaN
+(SELECT var_pop(x) FROM (VALUES ('NaN'::numeric), (1)) t(x))	NaN
+(SELECT count(*) FROM generate_series(1, 'Infinity'::numeric))	ERROR 22023
+(SELECT count(*) FROM generate_series('NaN'::numeric, 1))	ERROR 22023
+(SELECT count(*) FROM generate_series(1, 2, 'Infinity'::numeric))	ERROR 22023
+(SELECT string_agg(x::text, ',' ORDER BY x) FROM (VALUES ('NaN'::numeric), (1), ('-Infinity'), ('Infinity'), (0)) t(x))	-Infinity,0,1,Infinity,NaN
+'infinity'::date + 1	infinity
+'infinity'::date - 1	infinity
+'-infinity'::date - 5	-infinity
+'infinity'::date - date '2024-01-01'	ERROR 22008
+'infinity'::date - 'infinity'::date	ERROR 22008
+'infinity'::date + time '10:00'	infinity
+'infinity'::date::timestamp	infinity
+'infinity'::date::timestamptz	infinity
+'-infinity'::timestamp::date	-infinity
+'infinity'::timestamptz::date	infinity
+'infinity'::timestamp::time	<NULL>
+'infinity'::timestamptz::timetz	<NULL>
+'infinity'::timestamp + interval '1 day'	infinity
+'infinity'::timestamp + interval '-infinity'	ERROR 22008
+'infinity'::timestamp - interval 'infinity'	ERROR 22008
+'2024-01-01'::timestamp + interval 'infinity'	infinity
+'2024-01-01'::timestamptz - interval 'infinity'	-infinity
+'2024-01-01'::date + interval '-infinity'	-infinity
+'10:00'::time + interval 'infinity'	ERROR 22008
+'10:00'::time - interval '-infinity'	ERROR 22008
+'10:00'::timetz + interval 'infinity'	ERROR 22008
+'infinity'::timestamp - '2024-01-01'::timestamp	infinity
+'2024-01-01'::timestamp - 'infinity'::timestamp	-infinity
+'infinity'::timestamp - 'infinity'::timestamp	ERROR 22008
+'infinity'::timestamp - '-infinity'::timestamp	infinity
+age('infinity'::timestamp, '2024-01-01')	infinity
+age('2024-01-01'::timestamp, 'infinity')	-infinity
+age('infinity'::timestamp, 'infinity')	ERROR 22008
+'infinity'::date > '9999-12-31'	t
+'infinity'::date = 'infinity'::timestamp	t
+'infinity'::date = 'infinity'::timestamptz	t
+'-infinity'::date < '-infinity'::timestamp	f
+'infinity'::timestamp > '294000-01-01'::date	t
+isfinite('infinity'::date)	f
+isfinite('-infinity'::timestamp)	f
+isfinite('infinity'::interval)	f
+isfinite(date '2024-01-01')	t
+extract(year FROM 'infinity'::date)	Infinity
+extract(epoch FROM '-infinity'::date)	-Infinity
+extract(century FROM 'infinity'::timestamp)	Infinity
+extract(month FROM 'infinity'::timestamp)	<NULL>
+extract(day FROM 'infinity'::date)	<NULL>
+extract(hour FROM 'infinity'::timestamptz)	<NULL>
+extract(julian FROM '-infinity'::timestamp)	-Infinity
+extract(isoyear FROM 'infinity'::timestamp)	Infinity
+extract(week FROM 'infinity'::timestamp)	<NULL>
+extract(timezone FROM 'infinity'::timestamptz)	<NULL>
+extract(nope FROM 'infinity'::timestamp)	ERROR 22023
+date_part('epoch', 'infinity'::timestamp)	Infinity
+date_part('dow', 'infinity'::timestamp)	<NULL>
+date_part('hour', date '2024-01-01')	0
+date_trunc('day', 'infinity'::timestamp)	infinity
+date_trunc('month', '-infinity'::timestamptz)	-infinity
+date_trunc('nope', 'infinity'::timestamp)	ERROR 22023
+date_trunc('day', 'infinity'::timestamptz, 'Europe/Warsaw')	infinity
+date_bin('1 day', 'infinity'::timestamp, '2024-01-01')	infinity
+date_bin('1 day', '2024-01-01'::timestamp, 'infinity')	ERROR 22008
+date_bin('infinity', '2024-01-01'::timestamp, '2024-01-01')	ERROR 22008
+'infinity'::timestamptz AT TIME ZONE 'Europe/Warsaw'	infinity
+'-infinity'::timestamp AT TIME ZONE 'UTC'	-infinity
+to_char('infinity'::timestamp, 'YYYY-MM-DD')	<NULL>
+to_char('infinity'::interval, 'DD')	<NULL>
+to_json('infinity'::date)	"infinity"
+to_jsonb('-infinity'::timestamptz)	"-infinity"
+to_timestamp('Infinity'::float8)	infinity
+to_timestamp('-Infinity'::float8)	-infinity
+to_timestamp('NaN'::float8)	ERROR 22008
+'infinity'::timestamp(0)	infinity
+('infinity'::date, 'infinity'::timestamp) OVERLAPS ('2024-01-01', '2024-02-01')	ERROR 42725
+(SELECT count(*) FROM generate_series('2024-01-01'::timestamp, '2024-01-03', interval 'infinity'))	ERROR 22023
+(SELECT count(*) FROM generate_series('infinity'::timestamp, '2024-01-03', interval '1 day'))	0
+(SELECT max(d) FROM (VALUES ('infinity'::date), ('2024-01-01')) t(d))	infinity
+'infinity'::interval	infinity
+'-infinity'::interval	-infinity
+' Infinity '::interval	infinity
+'infinity ago'::interval	ERROR 22007
+'infinity 1 day'::interval	ERROR 22007
+interval 'infinity' day	infinity
+'infinity'::interval(2)	infinity
+'infinity'::interval + '1 day'	infinity
+'infinity'::interval - 'infinity'::interval	ERROR 22008
+'infinity'::interval + '-infinity'::interval	ERROR 22008
+- 'infinity'::interval	-infinity
+'infinity'::interval * 2	infinity
+'infinity'::interval * -2	-infinity
+'infinity'::interval * 0	ERROR 22008
+'infinity'::interval / 2	infinity
+'infinity'::interval / -2	-infinity
+'infinity'::interval / 0	ERROR 22012
+'infinity'::interval / 'Infinity'::float8	ERROR 22008
+interval '1 day' * 'Infinity'::float8	infinity
+interval '-1 day' * 'Infinity'::float8	-infinity
+interval '1 day' * 'NaN'::float8	ERROR 22008
+interval '1 day' / 'Infinity'::float8	00:00:00
+interval '0' * 'Infinity'::float8	ERROR 22008
+'infinity'::interval > interval '100000000 years'	t
+'-infinity'::interval < interval '-100000000 years'	t
+'infinity'::interval = 'infinity'	t
+extract(epoch FROM 'infinity'::interval)	Infinity
+extract(year FROM '-infinity'::interval)	-Infinity
+extract(month FROM 'infinity'::interval)	<NULL>
+extract(day FROM 'infinity'::interval)	Infinity
+extract(hour FROM 'infinity'::interval)	Infinity
+extract(week FROM interval '15 days')	2
+extract(week FROM 'infinity'::interval)	<NULL>
+date_trunc('hour', 'infinity'::interval)	infinity
+justify_days('infinity'::interval)	infinity
+justify_hours('-infinity'::interval)	-infinity
+justify_interval('infinity'::interval)	infinity
+'infinity'::interval::time	ERROR 22008
+to_json('infinity'::interval)	"infinity"
+(SELECT sum(x) FROM (VALUES ('infinity'::interval), ('1 day')) t(x))	infinity
+(SELECT sum(x) FROM (VALUES ('infinity'::interval), ('-infinity')) t(x))	ERROR 22008
+(SELECT avg(x) FROM (VALUES ('infinity'::interval), ('1 day')) t(x))	infinity
+(SELECT max(x) FROM (VALUES ('infinity'::interval), ('1 day')) t(x))	infinity
+'[2024-01-01,infinity]'::daterange	[2024-01-01,infinity]
+'[2024-01-01,infinity)'::daterange	[2024-01-01,infinity)
+'(-infinity,infinity)'::daterange	(-infinity,infinity)
+'[infinity,infinity]'::daterange	[infinity,infinity]
+'(infinity,infinity]'::daterange	empty
+upper('[2024-01-01,infinity)'::daterange)	infinity
+upper_inf('[2024-01-01,infinity)'::daterange)	f
+upper_inf('[2024-01-01,)'::daterange)	t
+'[2024-01-01,infinity)'::daterange @> 'infinity'::date	f
+'[2024-01-01,infinity]'::daterange @> 'infinity'::date	t
+'[2024-01-01,)'::daterange @> 'infinity'::date	t
+'[2024-01-01,infinity)'::daterange = '[2024-01-01,)'	f
+'[1,Infinity]'::numrange @> 'Infinity'::numeric	t
+'[1,Infinity)'::numrange * '[5,NaN]'::numrange	[5,Infinity)
+'[2024-01-01,infinity]'::tstzrange - '[infinity,infinity]'::tstzrange	["2024-01-01 00:00:00+00",infinity)

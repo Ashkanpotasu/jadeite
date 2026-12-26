@@ -390,8 +390,8 @@ impl Numeric {
         if count <= 0 {
             return Err(sql_err("2201G", "count must be greater than zero"));
         }
-        if self.is_nan() || a.is_nan() || b.is_nan() {
-            return Err(sql_err("2201G", "operand, lower bound, and upper bound cannot be NaN"));
+        if a.is_nan() || b.is_nan() {
+            return Err(sql_err("2201G", "lower and upper bounds cannot be NaN"));
         }
         if a.is_infinite() || b.is_infinite() {
             return Err(sql_err("2201G", "lower and upper bounds must be finite"));

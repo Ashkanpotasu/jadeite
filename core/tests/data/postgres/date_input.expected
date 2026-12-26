@@ -1,0 +1,172 @@
+'January 8, 1999'::date	1999-01-08
+'8 January 1999'::date	1999-01-08
+'Jan 8 1999'::date	1999-01-08
+'8-Jan-1999'::date	1999-01-08
+'Jan-08-1999'::date	1999-01-08
+'1999-Jan-08'::date	1999-01-08
+'08-Jan-99'::date	1999-01-08
+'Jan-08-99'::date	1999-01-08
+'99-Jan-08'::date	ERROR 22008
+'1999 Jan 8'::date	1999-01-08
+'99 Jan 8'::date	ERROR 22007
+'8 Jan 99'::date	1999-01-08
+'1999 8 Jan'::date	1999-01-08
+'99 08 Jan'::date	ERROR 22007
+'1/8/1999'::date	1999-01-08
+'1/18/1999'::date	1999-01-18
+'18/1/1999'::date	ERROR 22008
+'01/02/03'::date	2003-01-02
+'1999/1/8'::date	1999-01-08
+'99-01-08'::date	ERROR 22008
+'08-01-99'::date	1999-08-01
+'1.8.1999'::date	1999-01-08
+'1999.01.08'::date	1999-01-08
+'1999.008'::date	1999-01-08
+'1999-008'::date	1999-01-08
+'99008'::date	ERROR 22007
+'19990108'::date	1999-01-08
+'990108'::date	1999-01-08
+'1999 008'::date	1999-01-08
+'J2451187'::date	1999-01-08
+'J 2451187'::date	1999-01-08
+'julian 2451187'::date	1999-01-08
+'J0'::date	4714-11-24 BC
+'Fri Jan 8 1999'::date	1999-01-08
+'Friday, January 08, 1999'::date	1999-01-08
+'Sun Jan 8 1999'::date	1999-01-08
+'Sept 8 1999'::date	1999-09-08
+'Janu 8 1999'::date	ERROR 22007
+'January 8, 1999 AD'::date	1999-01-08
+'January 8, 1999 BC AD'::date	ERROR 22007
+'January 32, 1999'::date	ERROR 22008
+'February 29, 1999'::date	ERROR 22008
+'2/29/2000'::date	2000-02-29
+'13/13/2024'::date	ERROR 22008
+'1/8'::date	ERROR 22007
+'January 1999'::date	ERROR 22007
+'8 1999'::date	ERROR 22008
+'1999'::date	ERROR 22007
+'69-01-01'::date	ERROR 22008
+'70-01-01'::date	ERROR 22008
+'1/1/69'::date	2069-01-01
+'1/1/70'::date	1970-01-01
+'1/1/0'::date	2000-01-01
+'0000-01-01'::date	ERROR 22008
+'1/1/123'::date	0123-01-01
+'epoch'::date	1970-01-01
+'epoch'::timestamp	1970-01-01 00:00:00
+'epoch'::timestamptz	1970-01-01 00:00:00+00
+'EPOCH'::timestamptz	1970-01-01 00:00:00+00
+'infinity'::date	infinity
+'Infinity'::timestamp	infinity
+' -infinity '::timestamptz	-infinity
+'+infinity'::date	infinity
+'- infinity'::date	-infinity
+'inf'::date	ERROR 22007
+'invalid'::date	ERROR 22007
+'current'::date	ERROR 22007
+'-infinity 10:00'::timestamp	ERROR 22007
+'epoch 10:00'::timestamp	ERROR 22007
+'today'::date = current_date	t
+'tomorrow'::date = current_date + 1	t
+'yesterday'::date = current_date - 1	t
+'TODAY'::date = current_date	t
+'today'::timestamp = current_date::timestamp	t
+'tomorrow 14:30'::timestamp = current_date + 1 + time '14:30'	t
+'today allballs'::timestamp = current_date::timestamp	t
+'now'::timestamptz = now()	t
+'now'::timestamp = localtimestamp	t
+'now'::date = current_date	t
+'now'::time = localtime	t
+'now'::timetz = current_time	t
+'today'::time	ERROR 22007
+'epoch'::time	ERROR 22007
+'allballs'::time	00:00:00
+'allballs'::timetz	00:00:00+00
+'now today'::timestamp	ERROR 22007
+'10:00 today'::timestamp = current_date + time '10:00'	t
+'Jan 8 04:05:06 1999'::timestamp	1999-01-08 04:05:06
+'Fri Jan 8 04:05:06 1999 PST'::timestamptz	1999-01-08 12:05:06+00
+'January 8, 1999 04:05 PM'::timestamp	1999-01-08 16:05:00
+'1/8/1999 04:05 am'::timestamp	1999-01-08 04:05:00
+'1/8/1999 12:05 am'::timestamp	1999-01-08 00:05:00
+'1/8/1999 12:05 pm'::timestamp	1999-01-08 12:05:00
+'1/8/1999 13:05 pm'::timestamp	ERROR 22008
+'1/8/1999 0:05 pm'::timestamp	1999-01-08 12:05:00
+'1/8/1999 4 pm'::timestamp	ERROR 22007
+'1999-01-08 040506'::timestamp	1999-01-08 04:05:06
+'1999-01-08 040506.789'::timestamp	1999-01-08 04:05:06.789
+'1999-01-08 0405'::timestamp	1999-01-08 04:05:00
+'1999-01-08 04'::timestamp	ERROR 22007
+'19990108T040506'::timestamp	1999-01-08 04:05:06
+'19990108 040506-08'::timestamptz	1999-01-08 12:05:06+00
+'1999-01-08T040506Z'::timestamptz	1999-01-08 04:05:06+00
+'990108 04:05'::timestamp	1999-01-08 04:05:00
+'1999-01-08 04:05:06.789-8'::timestamptz	1999-01-08 12:05:06.789+00
+'1999-01-08 04:05:06 -08:00'::timestamptz	1999-01-08 12:05:06+00
+'1999-01-08 04:05 +0530'::timestamptz	1999-01-07 22:35:00+00
+'1999-01-08 04:05 +5:30:15'::timestamptz	1999-01-07 22:34:45+00
+'1999-01-08 04:05 +16'::timestamptz	ERROR 22009
+'1999-01-08 04:05 +1:60'::timestamptz	ERROR 22009
+'1999-01-08 04:05 America/New_York'::timestamptz	1999-01-08 09:05:00+00
+'1999-07-08 04:05 america/new_york'::timestamptz	1999-07-08 08:05:00+00
+'1999-07-08 04:05 PST8PDT'::timestamptz	1999-07-08 11:05:00+00
+'1999-07-08 04:05 EST'::timestamptz	1999-07-08 09:05:00+00
+'1999-07-08 04:05 EST DST'::timestamptz	1999-07-08 08:05:00+00
+'1999-07-08 04:05 EDT'::timestamptz	1999-07-08 08:05:00+00
+'1999-07-08 04:05 UTC'::timestamptz	1999-07-08 04:05:00+00
+'1999-07-08 04:05 zulu'::timestamptz	1999-07-08 04:05:00+00
+'1999-07-08 04:05 Nowhere/City'::timestamptz	ERROR 22023
+'1999-07-08 04:05 QQQ'::timestamptz	ERROR 22007
+'July 8, 1999 04:05 Europe/Warsaw'::timestamptz	1999-07-08 02:05:00+00
+'04:05:06.789'::time	04:05:06.789
+'04:05 PM'::time	16:05:00
+'04:05:06 am'::time	04:05:06
+'040506'::time	04:05:06
+'0405'::time	04:05:00
+'040506.5'::time	04:05:06.5
+'12:00 am'::time	00:00:00
+'12:00 PM'::time	12:00:00
+'T040506'::time	04:05:06
+'T04:05'::time	04:05:00
+'2003-04-12 04:05:06'::time	04:05:06
+'January 8, 1999 04:05'::time	ERROR 22007
+'04:05:06 PST'::timetz	04:05:06-08
+'04:05:06-08:00'::timetz	04:05:06-08
+'04:05 PM +2'::timetz	16:05:00+02
+'040506+0730'::timetz	04:05:06+07:30
+'2003-04-12 04:05:06 America/New_York'::timetz	04:05:06-04
+'04:05 America/New_York'::timetz	ERROR 22007
+'25:00'::time	ERROR 22008
+'24:00:00'::time	24:00:00
+'24:00:01'::time	ERROR 22008
+'23:59:60'::time	24:00:00
+'10:60'::time	ERROR 22008
+'05:06.5'::time	00:05:06.5
+'1999-01-08 24:00'::timestamp	1999-01-09 00:00:00
+'1999-01-08 23:59:60'::timestamp	1999-01-09 00:00:00
+''::date	ERROR 22007
+'   '::date	ERROR 22007
+'abc'::date	ERROR 22007
+'1999-01-08 x'::date	ERROR 22007
+'1999-01-08 10:00'::date	1999-01-08
+'1999-01-08 10:00 11:00'::timestamp	ERROR 22007
+'1999-01-08 1999-01-08'::date	ERROR 22007
+'99999-01-01'::date	99999-01-01
+'at January 8, 1999 on 10:00'::timestamp	1999-01-08 10:00:00
+'January 8, 1999 (10:00)'::timestamp	1999-01-08 10:00:00
+('January ' || '8, 1999')::date	1999-01-08
+'{"January 8, 1999",1/9/1999,infinity}'::date[]	{1999-01-08,1999-01-09,infinity}
+'["Jan 1, 2024","Feb 1, 2024")'::daterange	[2024-01-01,2024-02-01)
+'[infinity,-infinity]'::daterange	ERROR 22000
+date 'January 8, 1999' + 1	1999-01-09
+make_date(1999, 1, 8) = 'Jan 8, 1999'	t
+to_date('today', 'YYYY-MM-DD')	ERROR 22007
+'January 8, 1999 04:05 PM'::timestamptz	1999-01-08 16:05:00-05
+'today'::timestamptz = date_trunc('day', now())	t
+'now'::timestamp = localtimestamp	t
+'epoch'::timestamptz	1969-12-31 19:00:00-05
+'epoch'::timestamp::timestamptz	1970-01-01 00:00:00-05
+'July 8, 1999'::timestamptz	1999-07-08 00:00:00-04
+'infinity'::timestamptz	infinity
+'10:00'::timetz IS NOT NULL	t
