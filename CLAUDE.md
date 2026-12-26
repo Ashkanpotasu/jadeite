@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (26 grudnia 2026): 0.12.0 opublikowane w Maven Central. Wersje w repozytorium podbite do `0.13.0-SNAPSHOT` (Java)
-i `0.13.0` (crate-y), format 29, protokół 27. Kroki 25 i audyt przed wydaniem (25f) są gotowe; wydanie 0.13.0 przygotowujemy, gdy zleci je właściciel.
+i `0.13.0` (crate-y), format 29, protokół 27. Kroki 25 i audyt przed wydaniem (25f) są gotowe; 0.13.0 jest przygotowane do wydania, ale limit Maven Central pozwala je opublikować dopiero w styczniu 2027 (`RELEASING.md`): tag stawia właściciel, a gdy data będzie inna niż 1 stycznia, trzeba ją poprawić w `CHANGELOG.md`, `RELEASING.md` i tabeli wersji.
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
 (domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
@@ -130,6 +130,7 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 | 0.10.0 (23 grudnia 2026) | wiele schematów, `ENUM` i domeny, tabele tymczasowe, kolumny generowane, `COMMENT ON`, `EXPLAIN ANALYZE`, `CREATE TABLE AS`, `DISTINCT ON`, `PRIMARY KEY DEFERRABLE`, kilka instrukcji w wywołaniu JDBC, przewijany wynik, Spring Data JDBC, Quarkus, Micronaut, jOOQ z generatorem, fuzzing i testy deterministyczne (format 26, protokół 24) |
 | 0.11.0 (24 grudnia 2026) | ok. 90 funkcji, blokady doradcze, zestawy grupowania i `WITHIN GROUP`, `RETURNING old/new`, `CREATE TABLE (LIKE)`, `NULLS NOT DISTINCT`, wiersz jako wartość, SQL/JSON, `COPY`, wczytywanie `pg_dump`, szybsze trwałe commity i sprawiedliwsza kolejka przy zapisie z wielu wątków (format 27, protokół 25) |
 | 0.12.0 (25 grudnia 2026) | typy złożone, zakresy, `EXCLUDE` i `gist`, `inet`/`cidr`/`timetz`, `LISTEN`/`NOTIFY`, `CREATE AGGREGATE`, kolumny `VIRTUAL`, GIN na kilku kolumnach, dowolny operator z `ANY`/`ALL`, `RENAME` funkcji (format 28, protokół 26) |
+| 0.13.0 (1 stycznia 2027) | role, uprawnienia i RLS, logowanie rolą, partycje, `pg_catalog`, `oid`/`reg*`, `concurrentWrites=true`, `money` i `xml`, `lz4_flex` 1.0 (format 29, protokół 27) |
 
 ### Kroki wersji 0.6.0 i 0.7.0
 
@@ -259,7 +260,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 - **Testy zgodności:** wyniki `*.expected` liczy zadanie CI `postgres` na PostgreSQL 19 z pgvector; lokalnie nie ma PostgreSQL ani Dockera.
   Nowy plik `.sql` bez `.expected` powoduje czerwone CI: właściciel pobiera wtedy artefakt `postgres-expected` i zatwierdza wynik.
 
-## Stan obecny (fazy 1–9; wydania 0.1.0–0.12.0)
+## Stan obecny (fazy 1–9; wydania 0.1.0–0.13.0)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 

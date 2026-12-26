@@ -6,7 +6,7 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
-## [0.13.0] – unreleased
+## [0.13.0] – 2027-01-01
 
 **Upgrading from 0.12.0:** open the database with 0.13.0; no conversion is needed. Creating or altering schema objects upgrades the file to format 29, which 0.12.0 cannot open, so make a backup first.
 
@@ -1064,6 +1064,7 @@ First public release.
   Flyway 12+ and Liquibase 5+ plugins, all inside the driver JAR.
 - **Tested** with a Spring Boot application using Hibernate with Flyway, and the same application with Liquibase.
 
+[0.13.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.13.0
 [0.12.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.12.0
 [0.11.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.11.0
 [0.10.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.10.0

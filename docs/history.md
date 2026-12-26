@@ -1864,3 +1864,7 @@ strony i pliki, fuzzing, zmiany schematu, partycje, uprawnienia, RLS, kilku pisz
 **Szybkość:** proste zmiany danych wróciły do poziomu 0.12.0; pomiary i wyjaśnienie reszty na końcu `benchmarks.md`.
 
 **Zależności:** `lz4_flex` 1.0 (bez `unsafe`, szybszy; stare pliki czytają się bez zmian), `proc-macro2`, `cargo audit` bez uwag. `mimalloc` zostaje przy 0.1.52: w 3.7.3 nie da się już wybrać wersji 2, a wersja 3 wywracała proces Javy.
+
+## Przygotowanie wydania 0.13.0 (26 grudnia 2026)
+
+Kod taki sam jak po 25f, więc jego próby są ważne. Nowe porównanie z H2 i SQLite (koniec `benchmarks.md`), wersja w README i na stronie. Suma plików opublikowanych w grudniu to 284,5 MB z 300 MB, a 0.13.0 zajmie ok. 45 MB, dlatego publikacja czeka na styczeń.

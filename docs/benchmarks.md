@@ -1025,3 +1025,21 @@ Sterownik JDBC (`jdbc/benchmark`, 1 mln wierszy, JAR 0.12.0 z Maven Central i no
 | delete po kluczu | 265 140 | 265 561 | +0,2% |
 | insert, commit co wiersz | 92 191 | 91 743 | −0,5% |
 | insert, trwały commit co wiersz | 250 | 250 | 0% |
+
+Porównanie z H2 i SQLite na stronę i do README (`Compare`, 5 rund, już z `lz4_flex` 1.0; tego przebiegu nie porównuj z tabelą 0.12.0, bo wszystkie trzy bazy były w nim wolniejsze):
+
+| operation | JADEITE | H2 | SQLITE |
+|---|---|---|---|
+| bulk insert, 2 indexes | 764,810/s (2%) | 130,615/s (12%) | 558,723/s (1%) |
+| size after load | 151 MiB | 1799 MiB | 136 MiB |
+| select by primary key | 695,639/s (2%) | 452,109/s (37%) | 479,506/s (4%) |
+| select by unique text index | 439,750/s (4%) | 252,606/s (5%) | 346,373/s (2%) |
+| index range, 20 rows + join | 79,264/s (0%) | 1,223/s (14%) | 74,125/s (5%) |
+| read all rows | 4,881,193/s (1%) | 2,155,883/s (12%) | 2,377,385/s (5%) |
+| group by, 1000 groups | 7,589,907/s (1%) | 4,123,305/s (24%) | 2,389,479/s (2%) |
+| join + group by | 5,848,945/s (11%) | 4,458,212/s (4%) | 2,368,986/s (1%) |
+| select by primary key, 8 threads | 2,956,061/s (9%) | 1,497,853/s (7%) | 877,596/s (3%) |
+| update by primary key, 1 transaction | 968,138/s (4%) | 156,271/s (14%) | 889,778/s (4%) |
+| delete by primary key, 1 transaction | 258,127/s (3%) | 53,369/s (12%) | 219,229/s (10%) |
+| insert, commit per row | 89,752/s (7%) | 108,562/s (13%) | 22,830/s (2%) |
+| insert, durable commit per row | 249/s (1%) | – | 255/s (0%) |
