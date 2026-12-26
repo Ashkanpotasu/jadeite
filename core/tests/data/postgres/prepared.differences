@@ -1,0 +1,6 @@
+# EXECUTE liczy plan od nowa, więc zmiana nazwy kolumny niczego nie psuje; PostgreSQL odrzuca, bo zmienił się opis wyniku.
+PREPARE a AS SELECT * FROM t WHERE id = 1;; ALTER TABLE t RENAME COLUMN at TO day;; EXECUTE a;; ALTER TABLE t RENAME COLUMN day TO at	1|a|2026-01-01
+# PostgreSQL daje tu błąd wewnętrzny; u nas kod jak przy innych pytaniach o sekwencję, która nią nie jest.
+SELECT pg_sequence_parameters('t'::regclass)	ERROR 42809
+# Tekst warunków jest nasz, z nazwą tabeli przed kolumną.
+SELECT schemaname, tablename, policyname, permissive, roles, cmd, qual, with_check FROM pg_policies ORDER BY policyname	public|t|more|RESTRICTIVE|{public}|INSERT|<NULL>|(t.id < 100)\npublic|t|own|PERMISSIVE|{public}|SELECT|(t.id > 0)|<NULL>

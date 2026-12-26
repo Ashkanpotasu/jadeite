@@ -530,6 +530,17 @@ impl Dump {
         Ok(vec![Value::BigInt(o.start), Value::BigInt(o.min), Value::BigInt(o.max), Value::BigInt(o.increment), Value::Boolean(o.cycle), Value::BigInt(1), Value::Oid(rows::sequence_type(q))])
     }
 
+    /// Typ zawsze ze schematem; tylko nazwy ze standardu SQL (`integer`, `character varying`) stoją same, jak w PostgreSQL.
+    fn type_identity(&self, oid: u32) -> String {
+        let Some(t) = self.type_row(oid) else { return self.format_type(oid, None) };
+        if t.element != 0 && t.category == 'A' && t.name.starts_with('_') {
+            return format!("{}[]", self.type_identity(t.element));
+        }
+        let shown = self.format_type(oid, None);
+        let standard = t.schema == PG_CATALOG && (shown != quote_ident(&t.name) || matches!(t.name.as_str(), "numeric" | "interval" | "json"));
+        if standard { shown } else { format!("{}.{}", quote_ident(&t.schema), quote_ident(&t.name)) }
+    }
+
     /// Rodzaj, schemat, nazwa (gdy sama wskazuje obiekt) i pełny zapis obiektu.
     fn identify(&self, class: u32, oid: u32, column: i32) -> Option<(&'static str, Option<String>, Option<String>, String)> {
         let class = &self.relation(class)?.name;
@@ -554,12 +565,12 @@ impl Dump {
             }
             "pg_type" => {
                 let t = self.type_row(oid)?;
-                let shown = if t.schema == PG_CATALOG { self.format_type(oid, None) } else { whole(&t.schema, &t.name) };
+                let shown = self.type_identity(oid);
                 ("type", Some(quote_ident(&t.schema)), Some(quote_ident(&t.name)), shown)
             }
             "pg_proc" => {
                 let p = self.proc(oid)?;
-                let args: Vec<_> = p.args.iter().map(|t| self.format_type(*t, None)).collect();
+                let args: Vec<_> = p.args.iter().map(|t| self.type_identity(*t)).collect();
                 let ty = match p.kind {
                     'p' => "procedure",
                     'a' => "aggregate",
