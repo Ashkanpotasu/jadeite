@@ -164,6 +164,7 @@ fn building_xml() {
         ("xmlconcat('<?xml version=\"1.1\"?><b/>', '<?xml version=\"1.1\" standalone=\"no\"?><c/>')", "<?xml version=\"1.1\"?><b/><c/>"),
         ("xmlroot('<a/>', version '1.1', standalone yes), xmlroot('<?xml version=\"1.1\"?><a/>', version no value)", "<?xml version=\"1.1\" standalone=\"yes\"?><a/>|<a/>"),
         ("xmlpi(name php, ' echo;'), xmlpi(name a), xmlpi(name a, NULL) IS NULL, xmlcomment('hi'), xmltext('a<&>')", "<?php echo;?>|<?a?>|true|<!--hi-->|a&lt;&amp;&gt;"),
+        ("'<p:a/>'::xml, xpath('0.1 + 0.2', '<a/>'), xmltext('\"')", "<p:a/>|{0.30000000000000004}|&quot;"),
         ("xmlagg(x ORDER BY i DESC), xmlagg(x) FILTER (WHERE i > 9) FROM (VALUES (1, '<a/>'::xml), (2, 'b'), (3, NULL)) t (i, x)", "b<a/>|NULL"),
         ("xmlserialize(document '<a><b><c>x</c></b><d/></a>'::xml AS text indent)", "<a>\n  <b>\n    <c>x</c>\n  </b>\n  <d/>\n</a>"),
         ("xmlserialize(content 'x<a/>'::xml AS varchar(9)), xmlparse(document '<a/>' strip whitespace), xmlparse(content 'q')", "x<a/>|<a/>|q"),
@@ -215,6 +216,7 @@ fn xpath_expressions() {
         ("xpath('//t', x, ARRAY['a', 'b'])", "22000"),
         ("xpath('//t', x, ARRAY[ARRAY['a', NULL]])", "22004"),
         ("xpath('//t', 'not a document')", "2200M"),
+        ("xpath('/*', '<p:a/>')", "2200M"),
     ] {
         assert_eq!(try_rows(&db, &format!("SELECT {call} FROM d")).unwrap_err().sqlstate(), code, "{call}");
     }
@@ -324,7 +326,7 @@ fn broken_documents_and_paths_give_errors() {
         for (doc, path, may_fail) in [(parts[0].as_str(), "//t", !good), (BOOKS, parts[1].as_str(), true)] {
             let r = db.query("SELECT xpath($2, $1::xml, '{{p,u}}')", &[doc.into(), path.into()]).and_then(|mut r| r.next().unwrap());
             match r {
-                Err(Error::Sql(e)) if may_fail && ["2200M", "2200N", "10608", "54001"].contains(&e.code) => {}
+                Err(Error::Sql(e)) if (may_fail || e.message == "could not parse XML document") && ["2200M", "2200N", "10608", "54001"].contains(&e.code) => {}
                 Err(e) => panic!("{doc} {path}: {e}"),
                 Ok(_) => {}
             }

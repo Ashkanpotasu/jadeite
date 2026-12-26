@@ -1,0 +1,61 @@
+SELECT '1234.567'::money, '-$1,234.5'::money, '(12)'::money, ''::money, 12::money, 12.345::numeric::money, 12::bigint::money;	$1,234.57|-$1,234.50|-$12.00|$0.00|$12.00|$12.35|$12.00
+SELECT ' $ 5 '::money, '$-5'::money, '- $5'::money, '+5'::money, '1,2,3'::money, '.5'::money, '5.'::money, '0.005'::money, '-0.005'::money, '0.0049'::money;	$5.00|-$5.00|-$5.00|$5.00|$123.00|$0.50|$5.00|$0.01|-$0.01|$0.00
+SELECT '1 2'::money;	ERROR 22P02
+SELECT 'abc'::money;	ERROR 22P02
+SELECT '1.2.3'::money;	ERROR 22P02
+SELECT '$'::money;	$0.00
+SELECT '-'::money;	$0.00
+SELECT '5-'::money;	-$5.00
+SELECT '1e5'::money;	ERROR 22P02
+SELECT '92233720368547758.07'::money, '-92233720368547758.08'::money;	$92,233,720,368,547,758.07|-$92,233,720,368,547,758.08
+SELECT '92233720368547758.08'::money;	ERROR 22003
+SELECT '-92233720368547758.09'::money;	ERROR 22003
+SELECT '92233720368547758.075'::money;	ERROR 22003
+SELECT '12.5'::money + '1'::money, '12.5'::money - '20'::money, '12.5'::money * 3, 3::smallint * '12.5'::money, 2.5::float8 * '1.00'::money, '1.25'::money * 2::bigint;	$13.50|-$7.50|$37.50|$37.50|$2.50|$2.50
+SELECT '10'::money / 4, '10'::money / 3, '-10'::money / 3, '10'::money / '4'::money, '10'::money / 3.0::real, '10'::money / 3.0::float8, '0.05'::money * 0.5::float8, '0.15'::money * 0.5::float8;	$2.50|$3.33|-$3.33|2.5|$3.33|$3.33|$0.02|$0.08
+SELECT '1'::money * 1.5;	$1.50
+SELECT '1'::money + 1;	ERROR 42883
+SELECT '1'::money + '1';	$2.00
+SELECT -'1'::money;	ERROR 42883
+SELECT '1'::money / 0;	ERROR 22012
+SELECT '1'::money / 0::float8;	ERROR 22012
+SELECT '1'::money / '0'::money;	ERROR 22012
+SELECT '92233720368547758.07'::money + '0.01'::money;	ERROR 22003
+SELECT '92233720368547758.07'::money * 2;	ERROR 22003
+SELECT '92233720368547758.07'::money * 2::float8;	ERROR 22003
+SELECT 1.5::float8::money;	ERROR 42846
+SELECT '1'::money::int;	ERROR 42846
+SELECT '1'::money::float8;	ERROR 42846
+SELECT 'NaN'::numeric::money;	ERROR 0A000
+SELECT 1e20::numeric::money;	ERROR 22003
+SELECT '12.34'::money::numeric, '-0.01'::money::text, pg_typeof('1'::money), money(12), '12'::text::money;	12.34|-$0.01|money|$12.00|$12.00
+SELECT cash_words('0'), cash_words('1'), cash_words('0.01'), cash_words('-1234567.89'), cash_words('100.10');	Zero dollars and zero cents|One dollar and zero cents|Zero dollars and one cent|Minus one million two hundred thirty four thousand five hundred sixty seven dollars and eighty nine cents|One hundred dollars and ten cents
+SELECT cash_words('92233720368547758.07'), cash_words('19'), cash_words('115'), cash_words('1000000');	Ninety two quadrillion two hundred thirty three trillion seven hundred twenty billion three hundred sixty eight million five hundred forty seven thousand seven hundred fifty eight dollars and seven cents|Nineteen dollars and zero cents|One hundred and fifteen dollars and zero cents|One million  dollars and zero cents
+SELECT '1'::money = '1.00'::money, '1'::money < '-1'::money, '1'::money IN ('1', '2'), '1'::money BETWEEN '0' AND '2', '1'::money = 1;	ERROR 42883
+SELECT '1'::money = '1'::money, '1'::money < '2'::money, '1'::money <> '1.001'::money;	t|t|f
+SELECT '{1,"$2,000.00",NULL}'::money[], ARRAY['1'::money, '-3'], to_json('1.5'::money), to_jsonb('{1}'::money[]), row_to_json(ROW('1'::money));	{$1.00,"$2,000.00",NULL}|{$1.00,-$3.00}|"$1.50"|["$1.00"]|{"f1":"$1.00"}
+SELECT greatest('1'::money, '2'), least('1'::money, '2'), coalesce(NULL, '1'::money), nullif('1'::money, '1');	$2.00|$1.00|$1.00|<NULL>
+CREATE TABLE m (id int PRIMARY KEY, a money UNIQUE, l money[] DEFAULT '{1,2000}');	
+INSERT INTO m VALUES (1, 100, DEFAULT), (2, 12.50, '{"$1,000.00"}'), (3, '-5', NULL), (4, NULL, '{}');	
+INSERT INTO m VALUES (5, 5.5::float8);	ERROR 42804
+INSERT INTO m VALUES (5, '100');	ERROR 23505
+SELECT * FROM m ORDER BY a;	3|-$5.00|<NULL>\n2|$12.50|{"$1,000.00"}\n1|$100.00|{$1.00,"$2,000.00"}\n4|<NULL>|{}
+SELECT * FROM m ORDER BY a DESC NULLS LAST;	1|$100.00|{$1.00,"$2,000.00"}\n2|$12.50|{"$1,000.00"}\n3|-$5.00|<NULL>\n4|<NULL>|{}
+SELECT sum(a), min(a), max(a), count(a) FROM m;	$107.50|-$5.00|$100.00|3
+SELECT sum(a) FROM m WHERE id > 9;	<NULL>
+SELECT avg(a) FROM m;	ERROR 42883
+SELECT id, sum(a) OVER (ORDER BY id ROWS 1 PRECEDING), min(a) OVER (ORDER BY id) FROM m ORDER BY id;	1|$100.00|$100.00\n2|$112.50|$12.50\n3|$7.50|-$5.00\n4|-$5.00|-$5.00
+SELECT id FROM m WHERE a > '10' ORDER BY a;	2\n1
+SELECT id FROM m WHERE a = 100::money;	1
+UPDATE m SET a = a * 2 WHERE id = 1 RETURNING a;	$200.00
+UPDATE m SET a = 7 WHERE id = 2 RETURNING a;	$7.00
+SELECT data_type, udt_name, numeric_precision FROM information_schema.columns WHERE table_name = 'm' ORDER BY ordinal_position;	integer|int4|32\nmoney|money|<NULL>\nARRAY|_money|<NULL>
+CREATE INDEX ON m (a DESC);	
+CREATE TABLE f (a money REFERENCES m (a));	
+INSERT INTO f VALUES (200);	
+INSERT INTO f VALUES (201);	ERROR 23503
+CREATE TABLE g (a int, b money GENERATED ALWAYS AS (a::money) STORED);	ERROR 42P17
+CREATE TABLE p (a money) PARTITION BY RANGE (a);	
+CREATE TABLE p1 PARTITION OF p FOR VALUES FROM ('0') TO ('10');	
+INSERT INTO p VALUES ('9.99');	
+INSERT INTO p VALUES ('10');	ERROR 23514

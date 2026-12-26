@@ -270,7 +270,7 @@ pub fn eval(f: XmlFn, v: &[Value]) -> Result<Value> {
         }
         XmlFn::IsDocument => Value::Boolean(is_valid(doc(0)?, Mode::Document)?),
         XmlFn::WellFormed { document } => Value::Boolean(is_valid(text(0), if document { Mode::Document } else { Mode::Content })?),
-        XmlFn::Text => xml(escape(text(0))),
+        XmlFn::Text => xml(escape(text(0)).replace('"', "&quot;")),
         XmlFn::Comment => {
             let s = text(0);
             if s.contains("--") || s.ends_with('-') {
@@ -348,6 +348,8 @@ pub fn eval(f: XmlFn, v: &[Value]) -> Result<Value> {
             let found = XPath::parse(text(0), &spaces)?.eval(&tree, 0, 1)?;
             let items = match &found {
                 xpath::Value::Nodes(n) => n.iter().map(|n| node_text(&tree, n)).collect(),
+                // sam wynik liczbowy ma zapis `double precision`, a nie ten z XPath (15 cyfr)
+                xpath::Value::Number(n) => vec![Value::Double(*n).to_string()],
                 v => vec![scalar_text(v)],
             };
             if exists {
@@ -368,8 +370,13 @@ fn is_valid(s: &str, mode: Mode) -> Result<bool> {
     }
 }
 
+/// Dokument do czytania ścieżką: tu liczą się też błędy przestrzeni nazw.
 fn whole(s: &str) -> Result<Doc> {
-    Doc::parse(s, Mode::Document)
+    let doc = Doc::parse(s, Mode::Document)?;
+    match doc.misnamed {
+        Some(why) => Err(sql_err("2200M", "could not parse XML document").with_detail(why)),
+        None => Ok(doc),
+    }
 }
 
 fn serialize(s: &str, document: bool, indent: bool) -> Result<String> {

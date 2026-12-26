@@ -22,7 +22,7 @@ SELECT xmlelement(name foo), xmlelement(name foo, NULL), xmlelement(name foo, ''
 SELECT xmlelement(name foo, xmlattributes('x<"y>''&' AS "a b", NULL AS n, 1.50 AS "c:d", true AS t));
 SELECT xmlelement(name a, 'x<y&z>"q"', true, 1.50, NULL, '<b/>'::xml, xmlelement(name c, 'd'));
 SELECT xmlelement(name a, date '2020-01-02', timestamp '2020-01-02 03:04:05.5', time '10:00', interval '1 day'), xmlelement(name a, xmlattributes(timestamp '2020-01-02 03:04:05' AS t));
-SELECT xmlelement(name a, '\x0102ff'::bytea), xmlelement(name a, decode(repeat('ab', 60), 'hex'));
+SELECT xmlelement(name a, '\x0102ff'::bytea), replace(xmlelement(name a, decode(repeat('ab', 120), 'hex'))::text, E'\r', '<CR>');
 SELECT xmlelement(name a, ARRAY[1, NULL, 3], ARRAY['<', 'b'], '{}'::int[], ARRAY[[1, 2], [3, 4]]);
 SELECT xmlelement(name a, xmlattributes(1 AS a, 2 AS a));
 SELECT xmlelement(name a, xmlattributes(1 + 1));
@@ -40,6 +40,7 @@ SELECT xmlpi(name php, '  echo "<x>";'), xmlpi(name a), xmlpi(name a, ''), xmlpi
 SELECT xmlpi(name xml, 'x');
 SELECT xmlpi(name a, 'x?>');
 SELECT xmlcomment('hi <&>'), xmlcomment(''), xmltext('a<&>"''b');
+SELECT xmltext(E'a\rb\tc'), replace(xmlelement(name a, xmlattributes(E'\r\n\t' AS b), E'\r\n\t')::text, E'\r', '<CR>');
 SELECT xmlcomment('a--b');
 SELECT xmlcomment('a-');
 SELECT xmlparse(document '<a> <b/></a>'), xmlparse(document '<a> <b/></a>' preserve whitespace), xmlparse(document '<a> <b/></a>' strip whitespace), xmlparse(content 'x<b/>');
@@ -60,6 +61,12 @@ SELECT xpath('count(//b)', '<a><b/><b/></a>'), xpath('1 div 0', '<a/>'), xpath('
 SELECT xpath('//n:b', '<a xmlns="u"><b>1</b></a>', ARRAY[ARRAY['n', 'u']]), xpath('//b', '<a xmlns="u"><b>1</b></a>');
 SELECT xpath('//p:b', '<a xmlns:p="u"><p:b/></a>', ARRAY[ARRAY['p', 'u']]);
 SELECT xpath('//p:b', '<a xmlns:p="u"><p:b/></a>');
+SELECT xpath('/*', '<p:a/>');
+SELECT '<p:a/>'::xml IS DOCUMENT, xml_is_well_formed('<p:a/>'), '<a xmlns:p="u" xmlns:q="u" p:b="1" q:b="2"/>'::xml, '<a:b:c/>'::xml, '<a xmlns:p=""/>'::xml, xmlserialize(content '<p:a p:b="1"><c/></p:a>'::xml AS text indent);
+SELECT xpath('1e20', '<a/>'), xpath('1.5E-3', '<a/>'), xpath('2e+1', '<a/>');
+SELECT xpath('100000000000000000000', '<a/>'), xpath('0 div 0', '<a/>'), xpath('-1 div 3', '<a/>'), xpath('string(0.1 + 0.2)', '<a/>'), xpath('string(1 div 3)', '<a/>'), xpath('-0', '<a/>');
+SELECT * FROM XMLTABLE('/a' PASSING '<a/>' COLUMNS t text PATH '0.1 + 0.2', x xml PATH '0.1 + 0.2', f float8 PATH '1 div 3', i text PATH '1 div 0', b text PATH 'true()', n int PATH 'true()', y xml PATH 'true()', s xml PATH '"<"');
+SELECT * FROM XMLTABLE('/p:a' PASSING '<p:a/>' COLUMNS t text PATH '.');
 SELECT xpath('', '<a/>');
 SELECT xpath('//[', '<a/>');
 SELECT xpath('nope()', '<a/>');

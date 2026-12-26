@@ -210,6 +210,8 @@ pub struct Node {
 #[derive(Debug, Clone)]
 pub struct Doc {
     pub nodes: Vec<Node>,
+    /// Pierwszy błąd przestrzeni nazw (np. niezadeklarowany przedrostek). Jak w PostgreSQL taki dokument wolno zapisać, ale XPath go nie czyta.
+    pub misnamed: Option<String>,
 }
 
 /// Czego oczekujemy: całego dokumentu z jednym elementem czy dowolnego fragmentu.
@@ -255,7 +257,7 @@ impl Doc {
         let mut p = Parser {
             s,
             at: s.len() - body.len(),
-            doc: Doc { nodes: vec![Node { kind: Kind::Root, parent: 0, children: Vec::new() }] },
+            doc: Doc { nodes: vec![Node { kind: Kind::Root, parent: 0, children: Vec::new() }], misnamed: None },
             open: vec![0],
             spaces: vec![("xml".into(), XML_NS.into(), 0)],
             entities: false,
@@ -675,17 +677,25 @@ impl<'s> Parser<'s> {
         }
     }
 
-    fn resolve(&self, full: &str, attribute: bool) -> Parsed<Name> {
+    fn misnamed(&mut self, why: String) {
+        self.doc.misnamed.get_or_insert(why);
+    }
+
+    fn resolve(&mut self, full: &str, attribute: bool) -> Parsed<Name> {
         let (prefix, local) = full.split_once(':').unwrap_or(("", full));
         if full.contains(':') && (prefix.is_empty() || !local.starts_with(is_name_start) || local.contains(':')) {
-            return bad(format!("failed to parse QName '{full}'"));
+            self.misnamed(format!("failed to parse QName '{full}'"));
+            return Ok(Name { prefix: String::new(), local: full.into(), uri: String::new() });
         }
         let found = self.spaces.iter().rev().find(|s| s.0 == prefix).map(|s| s.1.clone());
         let uri = match found {
             _ if attribute && prefix.is_empty() => String::new(),
             Some(uri) => uri,
             None if prefix.is_empty() => String::new(),
-            None => return bad(format!("namespace prefix {prefix} on {local} is not defined")),
+            None => {
+                self.misnamed(format!("namespace prefix {prefix} on {local} is not defined"));
+                String::new()
+            }
         };
         Ok(Name { prefix: prefix.into(), local: local.into(), uri })
     }
@@ -724,7 +734,7 @@ impl<'s> Parser<'s> {
                 spaces.push((String::new(), value));
             } else if let Some(prefix) = name.strip_prefix("xmlns:") {
                 if value.is_empty() || prefix == "xmlns" || (prefix == "xml") != (value == XML_NS) {
-                    return bad(format!("invalid namespace declaration xmlns:{prefix}"));
+                    self.misnamed(format!("invalid namespace declaration xmlns:{prefix}"));
                 }
                 spaces.push((prefix.into(), value));
             } else {
@@ -739,7 +749,7 @@ impl<'s> Parser<'s> {
         for (n, value) in raw {
             let name = self.resolve(n, true)?;
             if !name.uri.is_empty() && !seen.insert((name.uri.clone(), name.local.clone())) {
-                return bad(format!("namespaced attribute {} in '{}' redefined", name.local, name.uri));
+                self.misnamed(format!("namespaced attribute {} in '{}' redefined", name.local, name.uri));
             }
             attributes.push(Attribute { name, value });
         }
