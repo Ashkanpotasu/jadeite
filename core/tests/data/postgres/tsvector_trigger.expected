@@ -1,0 +1,52 @@
+CREATE TABLE film (id int PRIMARY KEY, title text, description varchar(200), note char(5), n int, fulltext tsvector)	
+CREATE TRIGGER film_fulltext BEFORE INSERT OR UPDATE ON film FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger('fulltext', 'pg_catalog.english', 'title', 'description')	
+INSERT INTO film (id, title, description, n) VALUES (1, 'The Dancing Cats', 'a story of the cats and dogs', 1), (2, 'Dogs', NULL, 2), (3, NULL, NULL, 3), (4, 'and the', 'and the runner', 4) RETURNING id, fulltext	1|'cat':3,8 'danc':2 'dog':10 'stori':5\n2|'dog':1\n3|\n4|'runner':5
+SELECT id, fulltext FROM film ORDER BY id	1|'cat':3,8 'danc':2 'dog':10 'stori':5\n2|'dog':1\n3|\n4|'runner':5
+UPDATE film SET n = 10, fulltext = 'mine:1' WHERE id = 2 RETURNING fulltext	'mine':1
+UPDATE film SET description = 'running <b' WHERE id = 2 RETURNING fulltext	'b':3 'dog':1 'run':2
+UPDATE film SET title = title WHERE id = 1 RETURNING fulltext	'cat':3,8 'danc':2 'dog':10 'stori':5
+UPDATE film SET fulltext = NULL WHERE id = 1 RETURNING fulltext	<NULL>
+INSERT INTO film (id, title) VALUES (2, 'Birds') ON CONFLICT (id) DO UPDATE SET n = 5 RETURNING fulltext	'b':3 'dog':1 'run':2
+INSERT INTO film (id, title) VALUES (2, 'Birds') ON CONFLICT (id) DO UPDATE SET title = excluded.title RETURNING title, fulltext	Birds|'b':3 'bird':1 'run':2
+MERGE INTO film f USING (VALUES (3, 'Horses'), (9, 'Whales')) s(id, title) ON f.id = s.id WHEN MATCHED THEN UPDATE SET title = s.title WHEN NOT MATCHED THEN INSERT (id, title) VALUES (s.id, s.title)	
+SELECT id, fulltext FROM film ORDER BY id	1|<NULL>\n2|'b':3 'bird':1 'run':2\n3|'hors':1\n4|'runner':5\n9|'whale':1
+SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'film_fulltext'	CREATE TRIGGER film_fulltext BEFORE INSERT OR UPDATE ON public.film FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger('fulltext', 'pg_catalog.english', 'title', 'description')
+SELECT tgfoid::regproc FROM pg_trigger WHERE tgname = 'film_fulltext'	tsvector_update_trigger
+SELECT DISTINCT action_statement FROM information_schema.triggers WHERE trigger_name = 'film_fulltext'	EXECUTE FUNCTION tsvector_update_trigger('fulltext', 'pg_catalog.english', 'title', 'description')
+DROP TRIGGER film_fulltext ON film	
+CREATE TRIGGER t BEFORE INSERT ON film FOR EACH ROW EXECUTE FUNCTION pg_catalog.tsvector_update_trigger(fulltext, 'pg_catalog.simple', title)	
+INSERT INTO film (id, title) VALUES (20, 'The Cats') RETURNING fulltext	'cats':2 'the':1
+UPDATE film SET title = 'Other' WHERE id = 20 RETURNING fulltext	'cats':2 'the':1
+CREATE OR REPLACE TRIGGER t BEFORE INSERT ON film FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger('fulltext', 'pg_catalog.simple')	
+INSERT INTO film (id, title) VALUES (21, 'a')	ERROR XX000
+CREATE OR REPLACE TRIGGER t BEFORE INSERT ON film FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger('nope', 'pg_catalog.simple', 'title')	
+INSERT INTO film (id, title) VALUES (21, 'a')	ERROR 42703
+CREATE OR REPLACE TRIGGER t BEFORE INSERT ON film FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger('title', 'pg_catalog.simple', 'title')	
+INSERT INTO film (id, title) VALUES (21, 'a')	ERROR 42804
+CREATE OR REPLACE TRIGGER t BEFORE INSERT ON film FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger('fulltext', 'simple', 'title')	
+INSERT INTO film (id, title) VALUES (21, 'a')	ERROR 22023
+CREATE OR REPLACE TRIGGER t BEFORE INSERT ON film FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger('fulltext', 'pg_catalog.klingon', 'title')	
+INSERT INTO film (id, title) VALUES (21, 'a')	ERROR 42704
+CREATE OR REPLACE TRIGGER t BEFORE INSERT ON film FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger('fulltext', 'nowhere.simple', 'title')	
+INSERT INTO film (id, title) VALUES (21, 'a')	ERROR 3F000
+CREATE OR REPLACE TRIGGER t BEFORE INSERT ON film FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger('fulltext', 'pg_catalog.simple', 'title', 'nope')	
+INSERT INTO film (id, title) VALUES (21, 'a')	ERROR 42703
+CREATE OR REPLACE TRIGGER t BEFORE INSERT ON film FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger('fulltext', 'pg_catalog.simple', 'n')	
+INSERT INTO film (id, title) VALUES (21, 'a')	ERROR 42804
+CREATE OR REPLACE TRIGGER t BEFORE INSERT ON film FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger('fulltext', 'pg_catalog.simple', 'note')	
+INSERT INTO film (id, title) VALUES (21, 'a')	ERROR 42804
+CREATE OR REPLACE TRIGGER t AFTER INSERT ON film FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger('fulltext', 'pg_catalog.simple', 'title')	
+INSERT INTO film (id, title) VALUES (21, 'a')	ERROR XX000
+CREATE OR REPLACE TRIGGER t BEFORE INSERT ON film FOR EACH STATEMENT EXECUTE FUNCTION tsvector_update_trigger('fulltext', 'pg_catalog.simple', 'title')	
+INSERT INTO film (id, title) VALUES (21, 'a')	ERROR XX000
+CREATE OR REPLACE TRIGGER t BEFORE DELETE ON film FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger('fulltext', 'pg_catalog.simple', 'title')	
+DELETE FROM film WHERE id = 20	ERROR XX000
+DROP TRIGGER t ON film	
+CREATE INDEX film_gist ON film USING gist (fulltext)	
+SELECT id FROM film WHERE fulltext @@ to_tsquery('english', 'dancing | bird') ORDER BY id	2
+SELECT id FROM film WHERE fulltext @@ to_tsquery('english', '!hors') ORDER BY id	2\n3\n4\n9\n20
+CREATE INDEX film_gist2 ON film USING gist (to_tsvector('english', title) tsvector_ops) WHERE n > 1	
+CREATE UNIQUE INDEX ON film USING gist (fulltext)	ERROR 0A000
+CREATE INDEX ON film USING gist (title tsvector_ops)	ERROR 42804
+ALTER TABLE film ADD EXCLUDE USING gist (fulltext WITH =)	ERROR 42809
+ALTER TABLE film ADD EXCLUDE USING gist (fulltext WITH &&)	ERROR 42883

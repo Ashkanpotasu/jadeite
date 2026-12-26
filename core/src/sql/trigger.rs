@@ -347,7 +347,7 @@ fn update_tsvector(w: &mut dyn PageRead, env: Env, t: &Table, meta: &TriggerMeta
     let parsed = parser::parse_name(config)?;
     let missing = || sql_err("42704", format!("text search configuration \"{config}\" does not exist"));
     let config = match parsed.schema_str() {
-        None => return Err(sql_err("42601", format!("text search configuration name \"{config}\" must be schema-qualified"))),
+        None => return Err(sql_err("22023", format!("text search configuration name \"{config}\" must be schema-qualified"))),
         Some("pg_catalog") => Config::lookup(&parsed.name.text).map_err(|_| missing())?,
         Some(s) if !env.shared.objects.schema_exists(w, env.private, s)? => return Err(sql_err("3F000", format!("schema \"{s}\" does not exist"))),
         Some(_) => return Err(missing()),
