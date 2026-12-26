@@ -1,0 +1,36 @@
+SELECT '08:00:2b:01:02:03'::macaddr, '08-00-2B-1-2-3'::macaddr, '08002b:010203'::macaddr, '08002b-010203'::macaddr, '0800.2b01.0203'::macaddr, '0800-2b01-0203'::macaddr, ' 08002b010203 '::macaddr	08:00:2b:01:02:03|08:00:2b:01:02:03|08:00:2b:01:02:03|08:00:2b:01:02:03|08:00:2b:01:02:03|08:00:2b:01:02:03|08:00:2b:01:02:03
+SELECT '08:00:2b:01:02'::macaddr	ERROR 22P02
+SELECT '08:00:2b:01:02:03:04'::macaddr	ERROR 22P02
+SELECT '08:00:2b:01:02:0g'::macaddr	ERROR 22P02
+SELECT '08:00:2b:01:02:103'::macaddr	ERROR 22003
+SELECT '08:00:2b:01:02:03'::macaddr8, ' 08002b0102030405 '::macaddr8, '08002b:0102030405'::macaddr8, '0800.2b01.0203.0405'::macaddr8	08:00:2b:ff:fe:01:02:03|08:00:2b:01:02:03:04:05|08:00:2b:01:02:03:04:05|08:00:2b:01:02:03:04:05
+SELECT '08-00:2b:01:02:03'::macaddr8	ERROR 22P02
+SELECT '08:00:2b:01:02:03:04'::macaddr8	ERROR 22P02
+SELECT '08:00:2b:01:02:03:04:05:06'::macaddr8	ERROR 22P02
+SELECT macaddr '08:00:2b:01:02:03' & 'ff:ff:ff:00:00:00', ~macaddr '08:00:2b:01:02:03', macaddr '08:00:2b:01:02:03' | '00:00:00:00:00:ff', trunc(macaddr '08:00:2b:01:02:03')	08:00:2b:00:00:00|f7:ff:d4:fe:fd:fc|08:00:2b:01:02:ff|08:00:2b:00:00:00
+SELECT macaddr8 '08:00:2b:01:02:03:04:05' & 'ff:ff:ff:00:00:00:00:00', ~macaddr8 '01:02:03:04:05:06:07:08', trunc(macaddr8 '08:00:2b:01:02:03:04:05')	08:00:2b:00:00:00:00:00|fe:fd:fc:fb:fa:f9:f8:f7|08:00:2b:00:00:00:00:00
+SELECT trunc(macaddr8 '08:00:2b:01:02:03:04:05'), macaddr8_set7bit('00:34:56:ab:cd:ef'), macaddr8('00:34:56:ab:cd:ef'::macaddr), macaddr('00:34:56:ff:fe:ab:cd:ef'::macaddr8)	08:00:2b:00:00:00:00:00|02:34:56:ff:fe:ab:cd:ef|00:34:56:ff:fe:ab:cd:ef|00:34:56:ab:cd:ef
+SELECT '00:34:56:ff:ee:ab:cd:ef'::macaddr8::macaddr	ERROR 22003
+CREATE EXTENSION IF NOT EXISTS btree_gist	
+CREATE EXTENSION IF NOT EXISTS btree_gin	
+CREATE TABLE d (m macaddr PRIMARY KEY, l macaddr8 UNIQUE, a macaddr[], EXCLUDE USING gist (m WITH =))	
+INSERT INTO d VALUES ('08:00:2b:01:02:03', '08:00:2b:01:02:03', '{08:00:2b:01:02:03,NULL}'), ('07-00-2b-01-02-03', '08:00:2b:01:02:03:04:05', NULL)	
+CREATE INDEX ON d USING gin (l, a)	
+SELECT * FROM d ORDER BY m	07:00:2b:01:02:03|08:00:2b:01:02:03:04:05|<NULL>\n08:00:2b:01:02:03|08:00:2b:ff:fe:01:02:03|{08:00:2b:01:02:03,NULL}
+SELECT m FROM d WHERE m > '08:00:2b:01:02:02'	08:00:2b:01:02:03
+SELECT l FROM d WHERE l = '08:00:2b:01:02:03'	08:00:2b:ff:fe:01:02:03
+SELECT m::text, length(m::text), to_json(m), pg_typeof(l), m = ANY(a) FROM d	08:00:2b:01:02:03|17|"08:00:2b:01:02:03"|macaddr8|t\n07:00:2b:01:02:03|17|"07:00:2b:01:02:03"|macaddr8|<NULL>
+SELECT min(m) FROM d	ERROR 42883
+SELECT m & l FROM d	ERROR 42725
+SELECT m = l FROM d	ERROR 42725
+INSERT INTO d (m, l) SELECT l, m FROM d WHERE a IS NOT NULL	ERROR 23505
+SELECT 'x'::macaddr	ERROR 22P02
+SELECT ''::macaddr8	ERROR 22P02
+SELECT '08:00:2b:01:02:03'::macaddr < '08:00:2b:01:02:04', '08:00:2b:01:02:03'::macaddr8 = '08:00:2b:ff:fe:01:02:03'	t|t
+SELECT macaddr8_set7bit('08:00:2b:01:02:03')	0a:00:2b:ff:fe:01:02:03
+SELECT count(DISTINCT m), max(m::text) FROM d	2|08:00:2b:01:02:03
+SELECT m FROM d ORDER BY m DESC	08:00:2b:01:02:03\n07:00:2b:01:02:03
+SELECT 5::macaddr	ERROR 42846
+SELECT m::int FROM d	ERROR 42846
+SELECT m || 'x' FROM d ORDER BY 1	07:00:2b:01:02:03x\n08:00:2b:01:02:03x
+SELECT data_type, udt_name FROM information_schema.columns WHERE table_name = 'd' ORDER BY ordinal_position	macaddr|macaddr\nmacaddr8|macaddr8\nARRAY|_macaddr

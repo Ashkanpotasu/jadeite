@@ -1,0 +1,5 @@
+# zapytanie bez ORDER BY: u nas wiersze leżą według klucza głównego, w PostgreSQL w kolejności wstawiania
+SELECT m::text, length(m::text), to_json(m), pg_typeof(l), m = ANY(a) FROM d	07:00:2b:01:02:03|17|"07:00:2b:01:02:03"|macaddr8|<NULL>\n08:00:2b:01:02:03|17|"08:00:2b:01:02:03"|macaddr8|t
+# `macaddr` z `macaddr8` bez rzutowania: w PostgreSQL błąd „operator is not unique”, u nas „operator does not exist”
+SELECT m & l FROM d	ERROR 42883
+SELECT m = l FROM d	ERROR 42883
