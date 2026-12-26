@@ -21,7 +21,6 @@ sekcję oraz `git status`/`git log`.
 
 Stan (25 grudnia 2026): 0.11.0 opublikowane w Maven Central, 0.12.0 otagowane (`v0.12.0`, commit `51ac907`), właściciel klika „Publish” po zielonym zadaniu `release` (sprawdź w Maven Central). Wersje w repozytorium podbite do `0.13.0-SNAPSHOT` (Java)
 i `0.13.0` (crate-y), format 29, protokół 27. Kroki 25 są gotowe; następny krok wybiera właściciel (audyt i próby przed wydaniem 0.13.0, jak 24h, albo punkty „Bez terminu”).
-**Zostało z 25e**: pobrać z CI `money.expected` i `xml.expected`, poprawić różnice (robi to Claude Code, ma zgodę na commity do końca kroków 25).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel jeszcze nie przejrzał):
 - 25b: partycja musi mieć kolumny w tej samej kolejności co tabela główna (`ATTACH` z inną → 0A000; PostgreSQL pozwala); klucz partycji bez typów złożonych, tablic typów użytkownika, własnych sortowań i własnych funkcji (0A000); `ON CONFLICT DO UPDATE`, który przeniósłby wiersz do innej partycji, → 0A000 (jak PostgreSQL);
   wiersz wstawiony wprost do partycji może podać własną wartość `GENERATED ALWAYS AS IDENTITY`; JDBC pokazuje tabelę główną jako `PARTITIONED TABLE` (jak pgjdbc), a Flyway `clean` i Liquibase `dropAll` usuwają ją razem z partycjami.

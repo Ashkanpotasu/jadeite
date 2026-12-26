@@ -207,12 +207,15 @@ fn xpath_expressions() {
         assert_eq!(rows(&db, &format!("SELECT xpath('{path}', x) FROM d")), [expected], "{path}");
     }
     assert_eq!(rows(&db, "SELECT cardinality(xpath('//q:i', x, ARRAY[ARRAY['q', 'u']])), xpath_exists('//t', x), xmlexists('//zz' PASSING BY VALUE x) FROM d"), ["1|true|false"]);
+    assert_eq!(rows(&db, "SELECT xpath('1.5E-3', x), xpath('2e+1', x), xmltext(E'a\\r') FROM d"), ["{0.0015}|{20}|a&#13;"]);
     for (call, code) in [
         ("xpath('//[', x)", "10608"),
         ("xpath('', x)", "10608"),
         ("xpath('nope()', x)", "10608"),
         ("xpath('//u:i', x)", "10608"),
         ("xpath('$v', x)", "10608"),
+        ("xpath('1e', x)", "10608"),
+        ("xpath('1e+', x)", "10608"),
         ("xpath('//t', x, ARRAY['a', 'b'])", "22000"),
         ("xpath('//t', x, ARRAY[ARRAY['a', NULL]])", "22004"),
         ("xpath('//t', 'not a document')", "2200M"),

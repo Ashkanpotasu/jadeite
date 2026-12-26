@@ -105,10 +105,18 @@ fn tokens(s: &str) -> Result<Vec<Tok>> {
     let mut rest = s.trim_start_matches(is_space);
     while let Some(c) = rest.chars().next() {
         let digits = |s: &str| s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-        let end;
+        let mut end;
         if c.is_ascii_digit() || c == '.' && rest[1..].starts_with(|c: char| c.is_ascii_digit()) {
             let whole = digits(rest);
             end = if rest[whole..].starts_with('.') { whole + 1 + digits(&rest[whole + 1..]) } else { whole };
+            // wykładnika (`1e20`) nie ma w standardzie, ale przyjmuje go libxml2, a więc i PostgreSQL
+            if rest[end..].starts_with(['e', 'E']) {
+                let sign = usize::from(rest[end + 1..].starts_with(['+', '-']));
+                let power = digits(&rest[end + 1 + sign..]);
+                if power > 0 {
+                    end += 1 + sign + power;
+                }
+            }
             out.push(Tok::Number(rest[..end].parse().map_err(|_| invalid(format!("invalid number: {}", &rest[..end])))?));
         } else if c == '"' || c == '\'' {
             let n = rest[1..].find(c).ok_or_else(|| invalid("unfinished literal"))?;

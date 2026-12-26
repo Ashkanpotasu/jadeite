@@ -20,7 +20,7 @@ SELECT xmlelement(name foo), xmlelement(name foo, NULL), xmlelement(name foo, ''
 SELECT xmlelement(name foo, xmlattributes('x<"y>''&' AS "a b", NULL AS n, 1.50 AS "c:d", true AS t));	<foo a_x0020_b="x&lt;&quot;y&gt;'&amp;" c:d="1.50" t="true"/>
 SELECT xmlelement(name a, 'x<y&z>"q"', true, 1.50, NULL, '<b/>'::xml, xmlelement(name c, 'd'));	<a>x&lt;y&amp;z&gt;"q"true1.50<b/><c>d</c></a>
 SELECT xmlelement(name a, date '2020-01-02', timestamp '2020-01-02 03:04:05.5', time '10:00', interval '1 day'), xmlelement(name a, xmlattributes(timestamp '2020-01-02 03:04:05' AS t));	<a>2020-01-022020-01-02T03:04:05.510:00:001 day</a>|<a t="2020-01-02T03:04:05"/>
-SELECT xmlelement(name a, '\x0102ff'::bytea), xmlelement(name a, decode(repeat('ab', 60), 'hex'));	<a>AQL/</a>|<a>q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6ur\nq6urq6ur</a>
+SELECT xmlelement(name a, '\x0102ff'::bytea), replace(xmlelement(name a, decode(repeat('ab', 120), 'hex'))::text, E'\r', '<CR>');	<a>AQL/</a>|<a>q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6ur<CR>\nq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6ur<CR>\nq6urq6urq6urq6ur</a>
 SELECT xmlelement(name a, ARRAY[1, NULL, 3], ARRAY['<', 'b'], '{}'::int[], ARRAY[[1, 2], [3, 4]]);	<a><element>1</element><element>3</element><element>&lt;</element><element>b</element><element>1</element><element>2</element><element>3</element><element>4</element></a>
 SELECT xmlelement(name a, xmlattributes(1 AS a, 2 AS a));	ERROR 42601
 SELECT xmlelement(name a, xmlattributes(1 + 1));	ERROR 42601
@@ -38,6 +38,7 @@ SELECT xmlpi(name php, '  echo "<x>";'), xmlpi(name a), xmlpi(name a, ''), xmlpi
 SELECT xmlpi(name xml, 'x');	ERROR 2200T
 SELECT xmlpi(name a, 'x?>');	ERROR 2200T
 SELECT xmlcomment('hi <&>'), xmlcomment(''), xmltext('a<&>"''b');	<!--hi <&>-->|<!---->|a&lt;&amp;&gt;&quot;'b
+SELECT xmltext(E'a\rb\tc'), replace(xmlelement(name a, xmlattributes(E'\r\n\t' AS b), E'\r\n\t')::text, E'\r', '<CR>');	a&#13;b\tc|<a b="&#13;&#10;&#9;">&#x0d;\n\t</a>
 SELECT xmlcomment('a--b');	ERROR 2200S
 SELECT xmlcomment('a-');	ERROR 2200S
 SELECT xmlparse(document '<a> <b/></a>'), xmlparse(document '<a> <b/></a>' preserve whitespace), xmlparse(document '<a> <b/></a>' strip whitespace), xmlparse(content 'x<b/>');	<a> <b/></a>|<a> <b/></a>|<a> <b/></a>|x<b/>
@@ -58,6 +59,12 @@ SELECT xpath('count(//b)', '<a><b/><b/></a>'), xpath('1 div 0', '<a/>'), xpath('
 SELECT xpath('//n:b', '<a xmlns="u"><b>1</b></a>', ARRAY[ARRAY['n', 'u']]), xpath('//b', '<a xmlns="u"><b>1</b></a>');	{"<b xmlns=\\"u\\">1</b>"}|{}
 SELECT xpath('//p:b', '<a xmlns:p="u"><p:b/></a>', ARRAY[ARRAY['p', 'u']]);	{"<p:b xmlns:p=\\"u\\"/>"}
 SELECT xpath('//p:b', '<a xmlns:p="u"><p:b/></a>');	ERROR 10608
+SELECT xpath('/*', '<p:a/>');	ERROR 2200M
+SELECT '<p:a/>'::xml IS DOCUMENT, xml_is_well_formed('<p:a/>'), '<a xmlns:p="u" xmlns:q="u" p:b="1" q:b="2"/>'::xml, '<a:b:c/>'::xml, '<a xmlns:p=""/>'::xml, xmlserialize(content '<p:a p:b="1"><c/></p:a>'::xml AS text indent);	t|t|<a xmlns:p="u" xmlns:q="u" p:b="1" q:b="2"/>|<a:b:c/>|<a xmlns:p=""/>|<p:a p:b="1">\n  <c/>\n</p:a>
+SELECT xpath('1e20', '<a/>'), xpath('1.5E-3', '<a/>'), xpath('2e+1', '<a/>');	{1e+20}|{0.0015}|{20}
+SELECT xpath('100000000000000000000', '<a/>'), xpath('0 div 0', '<a/>'), xpath('-1 div 3', '<a/>'), xpath('string(0.1 + 0.2)', '<a/>'), xpath('string(1 div 3)', '<a/>'), xpath('-0', '<a/>');	{1e+20}|{NaN}|{-0.3333333333333333}|{0.3}|{0.333333333333333}|{-0}
+SELECT * FROM XMLTABLE('/a' PASSING '<a/>' COLUMNS t text PATH '0.1 + 0.2', x xml PATH '0.1 + 0.2', f float8 PATH '1 div 3', i text PATH '1 div 0', b text PATH 'true()', n int PATH 'true()', y xml PATH 'true()', s xml PATH '"<"');	0.3|0.3|0.333333333333333|Infinity|true|1|true|&lt;
+SELECT * FROM XMLTABLE('/p:a' PASSING '<p:a/>' COLUMNS t text PATH '.');	ERROR 2200M
 SELECT xpath('', '<a/>');	ERROR 10608
 SELECT xpath('//[', '<a/>');	ERROR 10608
 SELECT xpath('nope()', '<a/>');	ERROR 10608

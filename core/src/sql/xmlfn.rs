@@ -270,7 +270,7 @@ pub fn eval(f: XmlFn, v: &[Value]) -> Result<Value> {
         }
         XmlFn::IsDocument => Value::Boolean(is_valid(doc(0)?, Mode::Document)?),
         XmlFn::WellFormed { document } => Value::Boolean(is_valid(text(0), if document { Mode::Document } else { Mode::Content })?),
-        XmlFn::Text => xml(escape(text(0)).replace('"', "&quot;")),
+        XmlFn::Text => xml(escape(text(0)).replace('"', "&quot;").replace("&#x0d;", "&#13;")),
         XmlFn::Comment => {
             let s = text(0);
             if s.contains("--") || s.ends_with('-') {
