@@ -165,8 +165,9 @@ fn extensions_and_unsupported_statements() {
     assert_eq!(code(db.execute("CREATE EXTENSION IF NOT EXISTS postgis", &[]).unwrap_err()), "0A000 extension \"postgis\" is not available");
     assert!(code(db.execute("CREATE EXTENSION vector SCHEMA ext", &[]).unwrap_err()).starts_with("0A000"));
     for sql in ["DECLARE c CURSOR FOR SELECT 1", "FETCH 1 FROM c", "MOVE c", "CLOSE c"] {
-        let got = code(db.execute(sql, &[]).unwrap_err());
-        assert!(got.starts_with("0A000 ") && got.ends_with("is not supported yet"), "{sql}: {got}");
+        let done = if sql.starts_with("FETCH") { db.query(sql, &[]).map(|_| ()) } else { db.execute(sql, &[]).map(|_| ()) };
+        let got = code(done.unwrap_err());
+        assert!(got.starts_with("0A000 cursors require a session"), "{sql}: {got}");
     }
     for sql in ["PREPARE p AS SELECT 1", "EXECUTE p", "CREATE TABLE z AS EXECUTE p", "DEALLOCATE p"] {
         let got = code(db.execute(sql, &[]).unwrap_err());

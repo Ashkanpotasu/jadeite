@@ -518,7 +518,7 @@ impl Conn {
         if !self.autocommit && info.lock.is_some() {
             // SELECT ... FOR UPDATE: blokady pojedynczych wierszy, pisarz tylko na czas instrukcji
             if let Some(rows) = self.db.attach(&self.session).lock_rows(sql, params)? {
-                return Ok(Outcome::Rows(Cursor::Ready(rows)));
+                return Ok(if info.returns_rows { Outcome::Rows(Cursor::Ready(rows)) } else { Outcome::Count(0) });
             }
             // wierszy nie da się wskazać (np. tabela bez klucza głównego): blokadą jest pisarz do końca transakcji, jak dawniej
         }
@@ -742,7 +742,7 @@ impl Conn {
     }
 }
 
-/// Wynik instrukcji na snapshocie transakcji; `COPY ... TO 'plik'` daje tam wiersz z liczbą wierszy.
+/// Wynik instrukcji na snapshocie transakcji; `COPY ... TO 'plik'` i `DECLARE` dają tam wiersz z liczbą wierszy.
 fn from_snapshot(mut rows: Rows<'_>, info: &StatementInfo) -> Result<Outcome, Error> {
     if info.returns_rows {
         return buffered(rows);

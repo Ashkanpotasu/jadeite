@@ -2559,6 +2559,8 @@ impl<'a> Binder<'a> {
             Expr::Field { .. } | Expr::FieldAt { .. } => self.bind_field(e)?,
             Expr::WholeRow { schema, table } => self.whole_row(schema.as_ref(), table)?,
             Expr::Expand(e) => self.bind(e)?,
+            Expr::RowKeys => self.row_keys(),
+            Expr::CurrentOf(name) => self.current_of(name)?,
             Expr::Named(n, _) => return Err(sql_err_at("42601", "a named argument is allowed only in a function call", n.pos)),
             Expr::Array(list, pos) => at(self.array(list, None), *pos)?,
             Expr::Subscript { .. } | Expr::QuantifiedArray { .. } | Expr::ArraySelect(..) => self.bind_array(e)?,

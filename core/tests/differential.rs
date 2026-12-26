@@ -355,6 +355,25 @@ fn explained(db: &Db, sql: &str, want: &Result<Vec<String>, String>) -> Result<(
     if plain.as_ref() == Ok(&tree) { Ok(()) } else { Err(format!("EXPLAIN: {plain:?}\n  ANALYZE: {tree:?}")) }
 }
 
+/// Kursor (z ukrytymi kluczami wierszy) daje te same wiersze co zapytanie: od początku porcjami i od końca.
+fn through_cursor(db: &Db, sql: &str, want: &Result<Vec<String>, String>) -> Result<(), String> {
+    let s = db.session();
+    let mut tx = s.begin().map_err(code)?;
+    let declared = tx.execute(&format!("DECLARE c SCROLL CURSOR FOR {sql}"), &[]).map_err(code);
+    let mut fetch = |how: &str| -> Result<Vec<String>, String> {
+        let rows = tx.query(&format!("FETCH {how} FROM c"), &[]).map_err(code)?;
+        rows.map(|r| r.map(|r| r.values().iter().map(|v| v.to_string()).collect::<Vec<_>>().join("|")).map_err(code)).collect()
+    };
+    let got = declared.and_then(|_| {
+        let mut rows = fetch("3")?;
+        rows.extend(fetch("ALL")?);
+        let mut back = fetch("BACKWARD ALL")?;
+        back.reverse();
+        if back == rows { Ok(rows) } else { Err(format!("backward: {back:?}")) }
+    });
+    if got == *want { Ok(()) } else { Err(format!("CURSOR: {got:?}\n  result: {want:?}")) }
+}
+
 fn code(e: Error) -> String {
     match e {
         Error::Sql(e) => format!("{} {}", e.code, e.message),
@@ -593,7 +612,7 @@ fn random_queries_match_tables_without_indexes() {
             let indexed = run(&db, &on("ti"));
             let again = run(&db, &on("ti")); // drugi raz z pamięci planów
             let plain = run(&db, &on("tn"));
-            if let Err(e) = explained(&db, &on("ti"), &indexed) {
+            if let Err(e) = explained(&db, &on("ti"), &indexed).and_then(|()| through_cursor(&db, &on("ti"), &indexed)) {
                 failures.push(format!("round {round} step {step}: {sql}\n  {e}"));
             }
             if indexed != plain || indexed != again {

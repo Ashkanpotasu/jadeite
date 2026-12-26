@@ -1618,6 +1618,8 @@ fn put_type(out: &mut Vec<u8>, ty: DataType) {
         DataType::Jsonpath => (28, 0),
         DataType::TsVector => (20, 0),
         DataType::TsQuery => (21, 0),
+        // format 30; `ddl::storable` nie wpuszcza go do tabeli, ale może być parametrem i wynikiem funkcji
+        DataType::RefCursor => (41, 0),
         // `ddl::storable` nie wpuszcza go do tabeli
         DataType::RegConfig | DataType::Record => (6, 0),
         DataType::Real => (17, 0),
@@ -2298,6 +2300,7 @@ fn read_type(r: &mut Reader) -> Option<DataType> {
         38 => DataType::Reg(super::oid::RegKind::from_code(len)?),
         39 => DataType::Money,
         40 => DataType::Xml,
+        41 => DataType::RefCursor,
         15 => DataType::Json,
         16 => DataType::Jsonb,
         20 => DataType::TsVector,

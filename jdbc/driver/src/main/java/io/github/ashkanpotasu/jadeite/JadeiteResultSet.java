@@ -766,7 +766,25 @@ final class JadeiteResultSet implements ResultSet {
         if (v instanceof String s && Wire.isText(columns[i - 1], "xml")) {
             return new JadeiteSQLXML(s);
         }
+        if (v instanceof String name && Wire.isText(columns[i - 1], "refcursor")) {
+            return cursor(name);
+        }
         return jdbcObject(v);
+    }
+
+    /** Wszystkie wiersze kursora z kolumny {@code refcursor}, jak w sterowniku PostgreSQL: tylko w tej samej transakcji. */
+    private ResultSet cursor(String name) throws SQLException {
+        if (stmt == null) {
+            throw new SQLException("A cursor cannot be read from a result without a statement.", "24000");
+        }
+        java.sql.Statement s = stmt.getConnection().createStatement();
+        try {
+            s.closeOnCompletion();
+            return s.executeQuery("FETCH ALL IN \"" + name.replace("\"", "\"\"") + "\"");
+        } catch (SQLException e) {
+            s.close();
+            throw e;
+        }
     }
 
     /** Wartość z biblioteki natywnej jako obiekt, który daje {@code getObject} (tak samo atrybut {@code Struct}). */
@@ -861,6 +879,8 @@ final class JadeiteResultSet implements ResultSet {
             out = getNClob(i);
         } else if (type == SQLXML.class) {
             out = getSQLXML(i);
+        } else if (type == ResultSet.class && Wire.isText(columns[i - 1], "refcursor")) {
+            out = getObject(i);
         } else if (type == UUID.class) {
             if (v instanceof UUID u) {
                 out = u;

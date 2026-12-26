@@ -22,6 +22,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **`infinity` and `-infinity`** in `date`, `timestamp`, `timestamptz` and `interval`, also in ranges (`'[2026-01-01,infinity]'::daterange`), with the arithmetic of PostgreSQL. In JDBC they are the same values as in the PostgreSQL driver: `LocalDate.MAX`, `LocalDateTime.MAX`, `OffsetDateTime.MAX`, `Instant.MAX` and the matching `MIN`, in both directions, and the agreed constants of `java.sql.Date` and `Timestamp`.
 - **`NaN`, `Infinity` and `-Infinity`** in `numeric`. In JDBC `getObject` and `getDouble` return them as `Double`; `getBigDecimal` throws, because `BigDecimal` has no such value.
 - **Dates in other notations than ISO 8601**: `'January 8, 1999'`, `'8-Jan-1999'`, `'1/8/1999'` (month first, as with the default `DateStyle` of PostgreSQL), `'19990108'`, `'04:05 PM'`, `'epoch'`, and `'now'`, `'today'`, `'tomorrow'` and `'yesterday'`, which mean the start of the transaction.
+- **Cursors in SQL**: `DECLARE name [SCROLL | NO SCROLL] CURSOR [WITH HOLD] FOR query`, `FETCH` and `MOVE` in every direction (`NEXT`, `PRIOR`, `ABSOLUTE 5`, `BACKWARD ALL`...), `CLOSE` and the view `pg_cursors`. A cursor lives until the end of its transaction; `WITH HOLD` keeps it after the commit.
+- **`UPDATE` and `DELETE ... WHERE CURRENT OF cursor`** change the row on which the cursor stands, in SQL and in PL/pgSQL.
+- **`refcursor`** for variables, arguments and results of functions, so a function can open a cursor and return it. In JDBC `getObject` on such a column or `OUT` parameter returns a `ResultSet` with the rows, and `registerOutParameter(1, Types.REF_CURSOR)` works. As with the PostgreSQL driver, turn autocommit off first.
 - `extract(week FROM interval)`.
 - jOOQ's own code generator for PostgreSQL (`org.jooq.meta.postgres.PostgresDatabase`) now works. Jadeite's `JadeiteDatabase` is still there.
 
@@ -32,8 +35,11 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - A cast from text to a date or time type (`s::date`) is no longer allowed in a new index or generated column (`42P17`), as in PostgreSQL, because the text can be `'today'`. Existing indexes and columns keep working. Use `to_date` in a function of your own, or store the date.
 - `'NaN'::float8::numeric` and similar casts return `NaN` or infinity instead of an error.
 
+- In PL/pgSQL, `FOR r IN a_cursor` always creates its own `r`, visible only in the loop, as in PostgreSQL; `r` no longer has to be declared, and a declared variable of that name is not changed. After the loop the cursor variable is null again, so `CLOSE` gives `22004` instead of `34000`.
+
 ### Fixed
 
+- `MOVE FORWARD 0` in PL/pgSQL set `FOUND` to false and `ROW_COUNT` to 0 when the cursor stood on a row; now true and 1, as in PostgreSQL.
 - `date_part('hour', a_date)` returned an error; it is now 0, as in PostgreSQL.
 - `'json'::regtype` and `format_type` printed `"json"` in quotes.
 - `'left(text,int)'::regprocedure` and other names that are SQL keywords gave a syntax error.

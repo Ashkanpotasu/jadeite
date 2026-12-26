@@ -243,8 +243,18 @@ impl Pl<'_> {
         }
     }
 
-    /// Zmienna, pole rekordu (`r.pole`) albo zmienna z etykietą (`blok.zmienna`).
-    fn place_any(&mut self) -> Result<Place> {
+    /// Zmienna, pole rekordu (`r.pole`) albo zmienna z etykietą (`blok.zmienna`), do której wolno przypisać.
+    fn place(&mut self) -> Result<Place> {
+        let pos = self.p.pos();
+        let place = self.any_place()?;
+        let var = &self.vars[place.var];
+        if var.constant {
+            return Err(sql_err_at("22005", format!("variable \"{}\" is declared CONSTANT", var.name), pos));
+        }
+        Ok(place)
+    }
+
+    fn any_place(&mut self) -> Result<Place> {
         let pos = self.p.pos();
         if let Tok::Param(n) = *self.p.peek() {
             self.p.advance();
@@ -257,23 +267,7 @@ impl Pl<'_> {
         } else {
             (self.find(None, &first.text), first.text)
         };
-        let place = found.ok_or_else(|| syntax(format!("\"{shown}\" is not a known variable"), pos))?;
-        let var = &self.vars[place.var];
-        if var.constant {
-            return Err(sql_err_at("22005", format!("variable \"{}\" is declared CONSTANT", var.name), pos));
-        }
-        Ok(place)
-    }
-
-    /// Zmienna, pole rekordu albo zmienna z etykietą, do której wolno przypisać (bez kursorów).
-    fn place(&mut self) -> Result<Place> {
-        let pos = self.p.pos();
-        let place = self.place_any()?;
-        let var = &self.vars[place.var];
-        if var.kind.is_cursor() {
-            return Err(sql_err_at("42804", format!("cursor variable \"{}\" cannot be assigned to", var.name), pos));
-        }
-        Ok(place)
+        found.ok_or_else(|| syntax(format!("\"{shown}\" is not a known variable"), pos))
     }
 
     /// Zmienne po `INTO` i w pętli po zapytaniu.
@@ -431,12 +425,6 @@ impl Pl<'_> {
             self.p.expect_op(";")?;
             return Ok(None);
         }
-        if self.p.is_kw("refcursor") {
-            self.p.advance();
-            self.p.expect_op(";")?;
-            let var = self.add(&name.text, Kind::RefCursor);
-            return Ok(Some((var, None, line)));
-        }
         let scroll = if self.p.eat_kw("scroll") {
             Some(true)
         } else if self.p.eat_kws(&["no", "scroll"]) {
@@ -467,10 +455,10 @@ impl Pl<'_> {
             if !self.p.eat_kw("for") {
                 self.p.expect_kw("is")?;
             }
-            let query = self.query(&[";"])?;
+            let (query, text) = self.cursor_query()?;
             self.level = outer;
             self.p.expect_op(";")?;
-            let var = self.add(&name.text, Kind::Cursor(Box::new(CursorDecl { scroll, param_vars, query })));
+            let var = self.add(&name.text, Kind::Cursor(Box::new(CursorDecl { scroll, param_vars, query, text })));
             return Ok(Some((var, None, line)));
         }
         if scroll.is_some() {
@@ -543,6 +531,7 @@ impl Pl<'_> {
                     Some(v) => match &self.vars[v.var].kind {
                         Kind::Is(t) => Kind::Is(*t),
                         Kind::Type(t) => Kind::Type(t.clone()),
+                        Kind::Cursor(_) => Kind::Is(DataType::RefCursor),
                         Kind::Column(t, c) => Kind::Column(t.clone(), c.clone()),
                         _ => return Err(syntax(format!("variable \"{}\" does not exist", name.text), pos)),
                     },
@@ -899,16 +888,12 @@ impl Pl<'_> {
                 _ => return Err(sql_err_at("42804", format!("\"{}\" is not a bound cursor", cname.text), cpos)),
             };
             let args = self.cursor_args(expected, cpos)?;
-            let end_cursor = self.p.i;
-            self.p.i = start;
-            let target = match self.find(None, &name.text) {
-                None if single => {
-                    return Err(sql_err_at("42804", "loop variable of loop over rows must be a record variable or list of scalar variables", pos));
-                }
-                _ => self.target()?,
-            };
-            self.p.i = end_cursor;
+            if !single {
+                return Err(syntax("cursor FOR loop must have only one target variable", pos));
+            }
+            // jak w PostgreSQL: zawsze nowa zmienna RECORD, widoczna tylko w pętli
             self.enter(label);
+            let target = Target::Record(self.add(&name.text, Kind::Record));
             return Ok(LoopKind::Cursor { target, cursor: cplace.var, args });
         }
         let query = self.p.i;
@@ -1368,9 +1353,22 @@ impl Pl<'_> {
         Ok(Stmt::Execute(Box::new(ExecuteStmt { query, into, using })))
     }
 
+    /// Zapytanie kursora. Klucze wierszy są potrzebne tylko, gdy treść używa `WHERE CURRENT OF`.
+    fn cursor_query(&mut self) -> Result<(Snippet, String)> {
+        let text = self.text_until(&[";"])?.to_string();
+        let mut s = self.snippet(&text)?;
+        let word = |t: &Token, w: &str| matches!(&t.tok, Tok::Word(x) if x == w);
+        if self.p.toks.windows(2).any(|t| word(&t[0], "current") && word(&t[1], "of"))
+            && let Statement::Select(q) = &mut s.parsed.stmt
+        {
+            super::super::cursor::with_keys(q);
+        }
+        Ok((s, text))
+    }
+
     fn cursor_var(&mut self) -> Result<usize> {
         let pos = self.p.pos();
-        let place = self.place_any()?;
+        let place = self.any_place()?;
         if place.field.is_some() || !self.vars[place.var].kind.is_cursor() {
             return Err(sql_err_at("42804", "cursor variable must be of type refcursor", pos));
         }
@@ -1420,8 +1418,8 @@ impl Pl<'_> {
             self.has_writes = true;
             Ok(Stmt::Open(Box::new(OpenCursor::Dynamic { var, scroll, query, using })))
         } else {
-            let query = self.query(&[";"])?;
-            Ok(Stmt::Open(Box::new(OpenCursor::Query { var, scroll, query })))
+            let (query, text) = self.cursor_query()?;
+            Ok(Stmt::Open(Box::new(OpenCursor::Query { var, scroll, query, text })))
         }
     }
 

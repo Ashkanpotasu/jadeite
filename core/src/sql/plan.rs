@@ -1358,6 +1358,11 @@ impl Context<'_> {
             if let Some(x) = &mut expand {
                 x.stages[expand::GROUP] = expand::place(&srfs, expand::used(&keys), width, &mut place);
             }
+            if super::cursor::has_keys(s)
+                && let Some(last) = items.last_mut()
+            {
+                *last = Bound::Const(Value::Null); // wiersz grupy nie jest wierszem tabeli
+            }
             let ungrouped = |c: usize| {
                 let t = tables.iter().rev().find(|t| t.offset <= c);
                 let name = t.map_or(String::new(), |t| format!("{}.{}", t.visible, t.table.columns[c - t.offset].name));

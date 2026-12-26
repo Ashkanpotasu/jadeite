@@ -99,7 +99,7 @@ const INDEX_PARAMETERS: &[&str] = &["autosummarize", "buffering", "deduplicate_i
 
 /// Początki instrukcji, które PostgreSQL zna, a my nie (jeszcze).
 const FUTURE_STATEMENTS: &[&str] = &[
-    "begin", "checkpoint", "close", "cluster", "commit", "declare", "end", "fetch", "move", "release", "rollback", "savepoint", "start",
+    "begin", "checkpoint", "cluster", "commit", "end", "release", "rollback", "savepoint", "start",
 ];
 
 pub struct Parsed {
@@ -265,7 +265,7 @@ fn collect_calls_expr(e: &Expr, calls: &mut Vec<String>, tables: &mut Vec<String
         }
     }
     match e {
-        Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } | Expr::WholeRow { .. } => {}
+        Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } | Expr::WholeRow { .. } | Expr::RowKeys | Expr::CurrentOf(_) => {}
         Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().for_each(|x| collect_calls_expr(x, calls, tables)),
         Expr::Json(j) => j.exprs().for_each(|x| collect_calls_expr(x, calls, tables)),
         Expr::Not(x)
@@ -379,7 +379,7 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
     }
     fn walk_expr(e: &Expr, calls: &mut Vec<String>, tables: &mut Vec<String>) {
         match e {
-            Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } | Expr::WholeRow { .. } => {}
+            Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } | Expr::WholeRow { .. } | Expr::RowKeys | Expr::CurrentOf(_) => {}
             Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().for_each(|x| walk_expr(x, calls, tables)),
             Expr::Json(j) => j.exprs().for_each(|x| walk_expr(x, calls, tables)),
             Expr::Not(x)
@@ -661,6 +661,7 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
             }
             walk_items(&m.returning, calls, tables);
         }
+        Statement::Declare(d) => collect_calls(&d.query, calls, tables),
         Statement::Copy(c) => {
             match &c.what {
                 CopyWhat::Table { name, .. } => push_unique(tables, &name.name.text),
@@ -711,7 +712,8 @@ fn parse_within(sql: &str, outer: usize) -> Result<Parsed> {
     let clock = p.toks.iter().any(|t| matches!(&t.tok, Tok::String(s) if super::datetime::words::mentions_clock(s)));
     let stable_words = !clock && !words().any(|w| NOT_REUSABLE.contains(&w))
         // age(x) liczy od dzisiejszej daty; samo słowo `age` bywa nazwą kolumny, więc tylko wywołanie
-        && !p.toks.windows(2).any(|t| matches!((&t[0].tok, &t[1].tok), (Tok::Word(w) | Tok::Quoted(w), Tok::Op("(")) if w == "age"));
+        && !p.toks.windows(2).any(|t| matches!((&t[0].tok, &t[1].tok), (Tok::Word(w) | Tok::Quoted(w), Tok::Op("(")) if w == "age"))
+        && !matches!(&stmt, Statement::Update(Update { filter: Some(Expr::CurrentOf(_)), .. }) | Statement::Delete { filter: Some(Expr::CurrentOf(_)), .. });
     let reusable = reusable && stable_words;
     let reusable_exists = selects == 2 && values == 0 && stable_words && matches!(&stmt, Statement::Select(s) if is_plain_exists(s));
     let temps = p.toks.windows(2).filter_map(|t| match (&t[0].tok, &t[1].tok) {
@@ -835,6 +837,7 @@ pub fn rename_in_expr(text: &str, old: &str, new: &str, table: bool) -> Result<S
 }
 
 mod copy;
+mod cursor;
 mod json;
 mod roles;
 mod xml;
@@ -1232,6 +1235,7 @@ impl<'a> Parser<'a> {
             "tsvector" => DataType::TsVector,
             "tsquery" => DataType::TsQuery,
             "regconfig" => DataType::RegConfig,
+            "refcursor" => DataType::RefCursor,
             "vector" | "halfvec" | "sparsevec" => {
                 let n = self.type_length()?;
                 let max = if word == "sparsevec" { super::vector::SPARSE_MAX_DIM } else { super::vector::MAX_DIM };
@@ -1424,6 +1428,12 @@ impl<'a> Parser<'a> {
             "explain" => {
                 self.advance();
                 let options = self.explain_options()?;
+                if self.is_kw("declare") {
+                    // kursor nie powstaje, opisywane jest samo zapytanie
+                    let Statement::Declare(mut d) = self.declare()? else { return Err(self.unexpected()) };
+                    super::cursor::without_keys(&mut d.query);
+                    return Ok(Statement::Explain(options, Box::new(d.query)));
+                }
                 if !self.starts_query() && !self.starts_data_change() && !self.is_kw("execute") {
                     return Err(self.unexpected());
                 }
@@ -1488,6 +1498,9 @@ impl<'a> Parser<'a> {
                 found.map(Statement::Discard).ok_or_else(|| self.unexpected())
             }
             "lock" => self.lock_table(),
+            "declare" => self.declare(),
+            "fetch" | "move" => self.fetch_cursor(word == "move"),
+            "close" => self.close(),
             "backup" => self.backup(),
             "copy" => self.copy(),
             "runscript" => self.run_script(),
@@ -5165,7 +5178,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("set")?;
         let set = self.assignments()?;
         let from = if self.eat_kw("from") { Some(self.parse_from()?) } else { None };
-        let filter = self.where_clause()?;
+        let filter = self.change_filter()?;
         Ok(Update { table, set, from, filter, returning: self.returning()? })
     }
 
@@ -5174,7 +5187,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("from")?;
         let table = self.table_ref()?;
         let using = if self.eat_kw("using") { Some(self.parse_from()?) } else { None };
-        let filter = self.where_clause()?;
+        let filter = self.change_filter()?;
         Ok(Statement::Delete { table, using, filter, returning: self.returning()? })
     }
 

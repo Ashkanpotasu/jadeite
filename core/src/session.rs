@@ -104,8 +104,7 @@ impl<'db> Session<'db> {
     pub fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
         let p = self.db.sql.prepare(sql, params)?;
         if p.is_session_command() && !p.is_select() {
-            self.command(&p, sql)?;
-            return Ok(0);
+            return Ok(self.command(&p, sql)?.0);
         }
         if p.runs_prepared() {
             let (text, values) = self.expand(&p, sql, params)?;
@@ -137,11 +136,11 @@ impl<'db> Session<'db> {
         self.db.sql.expand(&mut self.db.pager.snapshot().view(), false, p, sql, params, &self.handle.current())
     }
 
-    /// `SET`, `RESET`, `SHOW`, `LISTEN` i podobne.
-    fn command(&self, p: &Prepared, sql: &str) -> Result<Option<Rows<'static>>> {
+    /// `SET`, `RESET`, `SHOW`, `LISTEN`, `FETCH` i podobne: liczba wierszy (dla `MOVE`) i wynik.
+    fn command(&self, p: &Prepared, sql: &str) -> Result<(u64, Option<Rows<'static>>)> {
         let snap = self.db.pager.snapshot();
         if p.is_prepare() {
-            return self.db.sql.define(&mut snap.view(), false, p, sql, &self.handle.current()).map(|()| None);
+            return self.db.sql.define(&mut snap.view(), false, p, sql, &self.handle.current()).map(|()| (0, None));
         }
         if p.discards_all() {
             if self.handle.block_owner().is_some() {
@@ -151,7 +150,7 @@ impl<'db> Session<'db> {
             if let Some(t) = self.handle.current().temp() {
                 t.advisory.release_all(self.db.sql.advisory());
             }
-            return self.execute("DISCARD TEMP", &[]).map(|_| None);
+            return self.execute("DISCARD TEMP", &[]).map(|_| (0, None));
         }
         p.session_command_in(&self.handle, self.db.pager.sync_mode(), self.db.sql.role_source(&mut snap.view()))
     }
@@ -163,7 +162,7 @@ impl<'db> Session<'db> {
             if !p.is_select() {
                 return Err(sql::no_rows());
             }
-            return self.command(&p, sql)?.ok_or_else(sql::no_rows)?.into_ready();
+            return self.command(&p, sql)?.1.ok_or_else(sql::no_rows)?.into_ready();
         }
         if p.runs_prepared() {
             let (text, values) = self.expand(&p, sql, params)?;
@@ -267,6 +266,8 @@ impl<'db> Session<'db> {
         }
         let locks = &self.db.locks;
         let mark = locks.count(owner);
+        let settings = self.handle.current();
+        let before = settings.temp().map(|t| t.before_statement());
         let nowait = p.lock().is_some_and(|l| l.nowait).then_some(Duration::ZERO).filter(|_| !locks.concurrent); // tam zajęty pisarz nie znaczy, że zajęty jest wiersz
         loop {
             if locks.concurrent {
@@ -277,8 +278,9 @@ impl<'db> Session<'db> {
                 e => e,
             })?;
             let guard = rowlock::enter(locks, owner, Keep::Selected, true);
-            let result = self.db.sql.run(&mut view, &p, sql, params, None, &self.handle.current(), None, false);
-            let result = result.and_then(|(_, rows)| rows.ok_or_else(sql::no_rows)?.into_ready::<'static>());
+            let result = self.db.sql.run(&mut view, &p, sql, params, None, &settings, None, false);
+            // `DECLARE ... FOR UPDATE` nie zwraca wierszy, tylko je blokuje
+            let result = result.and_then(|(_, rows)| rows.unwrap_or_else(|| Rows::ready([].into(), Vec::new())).into_ready::<'static>());
             let (blocker, whole) = (rowlock::take_retry(), rowlock::take_whole());
             drop(guard);
             drop(view); // nic nie zmieniono: oddanie pisarza
@@ -286,6 +288,9 @@ impl<'db> Session<'db> {
                 self.handle.keep_locks(locks);
             }
             if whole {
+                if let (Some(t), Some(before)) = (settings.temp(), &before) {
+                    t.undo_statement(before); // instrukcja wykona się jeszcze raz
+                }
                 locks.release_after(owner, mark);
                 return Ok(None);
             }
@@ -354,7 +359,7 @@ impl<'db> Session<'db> {
 /// Ustawienia transakcji zapamiętane przez savepoint.
 pub(crate) enum ScopeMark {
     Detached(Option<Settings>),
-    Session(sql::Marked),
+    Session(Box<sql::Marked>),
 }
 
 /// Ustawienia widziane przez transakcję piszącą.
@@ -373,9 +378,9 @@ impl Scope {
         }
     }
 
-    pub(crate) fn command(&mut self, p: &Prepared, sync: SyncMode, known: RoleSource) -> Result<Option<Rows<'static>>> {
+    pub(crate) fn command(&mut self, p: &Prepared, sync: SyncMode, known: RoleSource) -> Result<(u64, Option<Rows<'static>>)> {
         match self {
-            Scope::Detached(local) => p.session_command(None, Some(local), sync, Some(known)),
+            Scope::Detached(local) => p.session_command(None, Some(local), sync, Some(known)).map(|rows| (0, rows)),
             Scope::Session { handle, .. } => p.session_command_in(handle, sync, known),
         }
     }
@@ -384,7 +389,7 @@ impl Scope {
     pub(crate) fn mark(&self) -> ScopeMark {
         match self {
             Scope::Detached(local) => ScopeMark::Detached(local.clone()),
-            Scope::Session { handle, .. } => ScopeMark::Session(handle.mark()),
+            Scope::Session { handle, .. } => ScopeMark::Session(Box::new(handle.mark())),
         }
     }
 
@@ -392,7 +397,7 @@ impl Scope {
     pub(crate) fn restore(&mut self, mark: &ScopeMark) {
         match (self, mark) {
             (Scope::Detached(local), ScopeMark::Detached(saved)) => local.clone_from(saved),
-            (Scope::Session { handle, .. }, ScopeMark::Session(saved)) => handle.restore(saved.clone()),
+            (Scope::Session { handle, .. }, ScopeMark::Session(saved)) => handle.restore((**saved).clone()),
             _ => debug_assert!(false, "a savepoint mark always comes from the same transaction"),
         }
     }

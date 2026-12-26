@@ -125,6 +125,15 @@ impl<'a> Rows<'a> {
         Rows { columns, state: State::Ready(rows.into_iter()), zone: None, acting: roles::acting(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::Reading::NONE }
     }
 
+    /// Wiersze otwartego kursora, z mapami typów z chwili jego otwarcia.
+    pub(super) fn kept(columns: Arc<[ColumnInfo]>, rows: Vec<Vec<Value>>, enums: Option<Arc<EnumMap>>, domains: Option<Arc<DomainMap>>) -> Rows<'a> {
+        Rows { enums, domains, ..Rows::ready(columns, rows) }
+    }
+
+    pub(super) fn shared_columns(&self) -> Arc<[ColumnInfo]> {
+        self.columns.clone()
+    }
+
     /// Liczba wierszy gotowego wyniku.
     fn ready_len(&self) -> usize {
         if let State::Ready(rows) = &self.state { rows.len() } else { 0 }
@@ -1487,6 +1496,11 @@ fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<
         Statement::Analyze(tables) => super::prepared::analyze(w, env, tables)?,
         Statement::LockTable(l) => super::prepared::lock_table(w, env, l)?,
         Statement::Discard(Discard::Temp) => super::prepared::discard_temp(w, env)?,
+        Statement::Declare(d) => super::cursor::declare(env, d, || execute_stmt(w, env, p, &d.query)?.rows.ok_or_else(super::no_rows)?.into_ready())?,
+        Statement::Fetch(_) | Statement::CloseCursor(_) => {
+            let (count, rows) = super::cursor::with(|c| super::cursor::run(c, stmt, &env.settings.zone))?;
+            return Ok(Outcome { count, rows, ..Outcome::default() });
+        }
         // wykonuje je sesja; przez executor idą tylko z miejsc, które jej nie mają
         Statement::Prepare(_) | Statement::Execute(_) | Statement::Deallocate(_) | Statement::Discard(_) => return Err(super::prepared::no_session()),
         Statement::CreateFunction(c) => routine::create(w, env, c)?,

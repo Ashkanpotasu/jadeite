@@ -117,6 +117,7 @@ impl SessionHandle {
                 self.command(&Statement::SetRole { session: true, role: None, local: false }, sync, known)?;
                 self.reset_all();
                 lock(&temp.prepared).clear();
+                temp.cursors.close_all();
                 *lock(&temp.sequences) = seqmem::Seen::default();
                 self.notify(&Statement::Unlisten(None))
             }

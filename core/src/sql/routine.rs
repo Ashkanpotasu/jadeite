@@ -823,6 +823,8 @@ fn choose_matching(procedures: bool, name: &str, list: &[Arc<Function>], call: &
 pub fn fits(types: &[DataType], args: &[Typed]) -> bool {
     types.iter().zip(args).all(|(to, a)| match a.1 {
         Ty::Unknown => true,
+        // nazwa kursora podana jako parametr ma u nas zawsze typ `text`
+        Ty::Is(DataType::Text) if *to == DataType::RefCursor && matches!(a.0, Bound::Param(_) | Bound::Const(_)) => true,
         Ty::Is(from) => implicit(from, *to),
     })
 }

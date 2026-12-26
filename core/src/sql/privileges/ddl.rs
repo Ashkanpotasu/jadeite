@@ -377,6 +377,9 @@ impl Rules<'_, '_> {
             | Statement::Deallocate(_)
             | Statement::Discard(_)
             | Statement::LockTable(_)
+            | Statement::Declare(_)
+            | Statement::Fetch(_)
+            | Statement::CloseCursor(_)
             | Statement::Analyze(_)
             | Statement::SetConstraints { .. } => Ok(()),
             // własne reguły mają `roles::change` i `privileges::change`

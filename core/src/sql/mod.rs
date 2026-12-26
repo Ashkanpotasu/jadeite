@@ -13,6 +13,7 @@ mod codec;
 mod collation;
 mod comment;
 mod composite;
+pub(crate) mod cursor;
 mod datetime;
 pub(crate) use datetime::timestamp_text;
 mod ddl;
@@ -338,7 +339,7 @@ impl Prepared {
 
     /// Czy instrukcja tylko czyta i zwraca wiersze (SELECT, EXPLAIN, SHOW).
     pub fn is_select(&self) -> bool {
-        matches!(self.executed(), ast::Statement::Select(_) | ast::Statement::Explain(..) | ast::Statement::Show { .. })
+        matches!(self.executed(), ast::Statement::Select(_) | ast::Statement::Explain(..) | ast::Statement::Show { .. } | ast::Statement::Fetch(ast::Fetch { moving: false, .. }))
     }
 
     /// `EXPLAIN`, także `ANALYZE` ze zmianą danych.
@@ -352,6 +353,12 @@ impl Prepared {
             || self.is_notification()
             || self.is_forgetting()
             || self.is_prepare()
+            || self.uses_cursor()
+    }
+
+    /// `FETCH`, `MOVE` i `CLOSE`: kursor ma już swoje wiersze, więc wystarcza sesja. `DECLARE` jest zwykłym zapytaniem.
+    fn uses_cursor(&self) -> bool {
+        matches!(self.0.stmt, ast::Statement::Fetch(_) | ast::Statement::CloseCursor(_))
     }
 
     fn is_notification(&self) -> bool {
@@ -387,18 +394,26 @@ impl Prepared {
         if self.is_forgetting() || self.is_prepare() {
             return Err(prepared::no_session());
         }
+        if self.uses_cursor() {
+            return Err(cursor::no_session());
+        }
         settings::command(&self.0.stmt, session, local, sync, known)
     }
 
-    /// `SET`/`RESET`/`SHOW` w sesji o uchwycie `handle`.
-    pub(crate) fn session_command_in(&self, handle: &SessionHandle, sync: SyncMode, known: RoleSource) -> Result<Option<Rows<'static>>> {
+    /// `SET`/`RESET`/`SHOW` w sesji o uchwycie `handle`: liczba wierszy (dla `MOVE`) i wynik.
+    pub(crate) fn session_command_in(&self, handle: &SessionHandle, sync: SyncMode, known: RoleSource) -> Result<(u64, Option<Rows<'static>>)> {
+        if self.uses_cursor() {
+            let settings = handle.current();
+            let temp = settings.temp().ok_or_else(cursor::no_session)?;
+            return cursor::run(&temp.cursors, &self.0.stmt, &settings.zone);
+        }
         if self.is_notification() {
-            return handle.notify(&self.0.stmt).map(|()| None);
+            return handle.notify(&self.0.stmt).map(|()| (0, None));
         }
         if self.is_forgetting() {
-            return handle.forget(&self.0.stmt, sync, known).map(|()| None);
+            return handle.forget(&self.0.stmt, sync, known).map(|()| (0, None));
         }
-        handle.command(&self.0.stmt, sync, known)
+        handle.command(&self.0.stmt, sync, known).map(|rows| (0, rows))
     }
 
     /// Czy instrukcja zwraca wiersze (SELECT albo zmiana z RETURNING).
@@ -409,6 +424,7 @@ impl Prepared {
         };
         match stmt {
             ast::Statement::Select(_) | ast::Statement::Explain(..) | ast::Statement::Show { .. } => true,
+            ast::Statement::Fetch(f) => !f.moving,
             ast::Statement::Insert(i) => !i.returning.is_empty(),
             ast::Statement::Update(u) => !u.returning.is_empty(),
             ast::Statement::Delete { returning, .. } => !returning.is_empty(),
@@ -423,13 +439,19 @@ impl Prepared {
         matches!(&self.0.stmt, ast::Statement::Copy(c) if !c.from && c.file.is_some())
     }
 
-    /// `COPY ... TO` z zapytania, które samo niczego nie zmienia.
+    /// Instrukcja, która może zadowolić się snapshotem, a jej wynikiem jest liczba wierszy.
+    pub(crate) fn counts_only(&self) -> bool {
+        self.copies_to_file() || matches!(self.0.stmt, ast::Statement::Declare(_))
+    }
+
+    /// `DECLARE` albo `COPY ... TO` z zapytania, które samo niczego nie zmienia.
     fn is_reading_copy(&self) -> bool {
         match &self.0.stmt {
             ast::Statement::Copy(c) if !c.from => match &c.what {
                 ast::CopyWhat::Table { .. } => true,
                 ast::CopyWhat::Query(q) => matches!(&**q, ast::Statement::Select(s) if s.with.iter().all(|c| c.dml.is_none())),
             },
+            ast::Statement::Declare(d) => matches!(&d.query, ast::Statement::Select(s) if s.with.iter().all(|c| c.dml.is_none())),
             _ => false,
         }
     }
@@ -591,6 +613,7 @@ impl Shared {
     pub(crate) fn stmt_calls_writer(&self, p: &mut dyn PageRead, private: bool, stmt: &ast::Statement) -> Result<bool> {
         let stmt = match executed(stmt) {
             ast::Statement::Copy(c) if let ast::CopyWhat::Query(q) = &c.what => q,
+            ast::Statement::Declare(d) => &d.query,
             s => s,
         };
         if !matches!(stmt, ast::Statement::Select(_)) || !self.objects.has_writing_objects(p, private)? {
@@ -690,6 +713,12 @@ impl Shared {
             },
             ast::Statement::Explain(options, stmt) => exec::explain(source, env, stmt, *options),
             ast::Statement::Copy(c) if !c.from => exec::copy_to(source, self, env, &p.0, c),
+            ast::Statement::Declare(d) if let ast::Statement::Select(s) = &d.query => {
+                if let Some((strength, _)) = &p.0.lock {
+                    return Err(sql_err("25006", format!("cannot execute SELECT {} in a read-only transaction", strength.clause())));
+                }
+                cursor::declare(env, d, || exec::select(source, self, env, &p.0, s, false)?.0.into_ready()).map(|()| counted(0))
+            }
             _ => Err(sql_err("25006", "cannot change data in a read-only transaction")),
         };
         rows.map_err(|e| e.with_char_position(sql))
@@ -868,6 +897,11 @@ pub(crate) fn no_rows() -> Error {
 }
 
 /// Liczba wierszy z `COPY ... TO 'plik'` wykonanego na snapshocie.
+/// Liczba jako wynik zapytania – patrz [`only_count`].
+fn counted<'a>(n: i64) -> Rows<'a> {
+    Rows::ready([ColumnInfo { name: "count".into(), data_type: DataType::BigInt }].into(), vec![vec![Value::BigInt(n)]])
+}
+
 pub(crate) fn only_count(mut rows: Rows) -> Result<u64> {
     let row = rows.next().transpose()?;
     Ok(row.and_then(|r| r[0].as_i64()).unwrap_or(0) as u64)

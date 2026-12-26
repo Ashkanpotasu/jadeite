@@ -93,6 +93,8 @@ pub(crate) struct Temp {
     pub(crate) parameters: Mutex<std::collections::BTreeSet<String>>,
     /// Instrukcje z `PREPARE`.
     pub(crate) prepared: super::prepared::Statements,
+    /// Otwarte kursory.
+    pub(crate) cursors: super::cursor::Cursors,
     /// Ustawienia tej sesji (dla `set_config`).
     pub(crate) control: OnceLock<super::settings::Control>,
 }
@@ -111,6 +113,7 @@ impl Temp {
             notifier: Default::default(),
             parameters: Mutex::default(),
             prepared: Mutex::default(),
+            cursors: Default::default(),
             control: OnceLock::new(),
         }
     }
@@ -123,33 +126,36 @@ impl Temp {
     pub(crate) fn end_statement(&self, ok: bool) {
         self.advisory.end_statement();
         self.notifier.end_statement(ok);
+        self.cursors.end_statement(ok);
     }
 
     /// Stan przed instrukcją, która może zacząć się od nowa.
     pub(crate) fn before_statement(&self) -> Mark {
-        Mark(self.advisory.mark_all(), self.notifier.mark())
+        Mark(self.advisory.mark_all(), self.notifier.mark(), self.cursors.mark_all())
     }
 
     /// Instrukcja zaczyna się od nowa.
     pub(crate) fn undo_statement(&self, mark: &Mark) {
         self.advisory.restore_all(&mark.0);
         self.notifier.restore(mark.1);
+        self.cursors.restore_all(&mark.2);
     }
 
     pub(crate) fn mark(&self) -> Mark {
-        Mark(self.advisory.mark(), self.notifier.mark())
+        Mark(self.advisory.mark(), self.notifier.mark(), self.cursors.mark())
     }
 
     /// `ROLLBACK TO SAVEPOINT`.
     pub(crate) fn restore(&self, mark: &Mark) {
         self.advisory.restore(&mark.0);
         self.notifier.restore(mark.1);
+        self.cursors.restore(&mark.2);
     }
 }
 
-/// To, co sesja robi do końca transakcji poza danymi (blokady `_xact_`, `NOTIFY`, `LISTEN`), w chwili savepointu.
+/// To, co sesja robi do końca transakcji poza danymi (blokady `_xact_`, `NOTIFY`, `LISTEN`, kursory), w chwili savepointu.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Mark(crate::advisory::Mark, crate::notify::Mark);
+pub(crate) struct Mark(crate::advisory::Mark, crate::notify::Mark, super::cursor::Mark);
 
 impl Drop for Temp {
     fn drop(&mut self) {

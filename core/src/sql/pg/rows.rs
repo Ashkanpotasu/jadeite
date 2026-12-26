@@ -1380,6 +1380,12 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                 out.push([t(name), t(&s.source), Value::Timestamptz(s.since), types(&s.types), s.results.as_deref().map_or(Value::Null, types), b(true), i8(0), i8(uses)]);
             }
         }
+        "pg_cursors" => {
+            out = start("name statement is_holdable is_binary is_scrollable creation_time");
+            for (name, c) in super::super::cursor::with(|c| Ok(c.all())).unwrap_or_default() {
+                out.push([t(name), t(&c.source), b(c.hold), b(c.binary), b(c.scroll != Some(false)), Value::Timestamptz(c.since)]);
+            }
+        }
         "pg_stat_activity" => {
             out = start("datid datname pid leader_pid usesysid usename application_name backend_start xact_start query_start state_change state query backend_type");
             let who = acting().session;

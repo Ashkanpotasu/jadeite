@@ -328,6 +328,10 @@ pub enum Expr {
     FieldAt { expr: Box<Expr>, index: usize, name: String },
     /// Tabela z `t.*` albo `s.t.*` jako jeden wiersz.
     WholeRow { schema: Option<Name>, table: Name },
+    /// Klucze wierszy tabel z FROM: ukryta kolumna zapytania kursora ([`cursor`](super::cursor)).
+    RowKeys,
+    /// `WHERE CURRENT OF kursor`
+    CurrentOf(Name),
     /// `(wyrażenie).*`: w liście SELECT, ROW i VALUES zamienia się na wszystkie pola, gdzie indziej znaczy cały wiersz.
     Expand(Box<Expr>),
     /// `ARRAY[a, b]`; wewnętrzne `[...]` w `ARRAY[[1, 2], [3, 4]]` też są `Array`.
@@ -653,6 +657,11 @@ pub enum Statement {
     Deallocate(Option<String>),
     Discard(Discard),
     LockTable(LockTable),
+    Declare(Box<Declare>),
+    /// `FETCH` i `MOVE`.
+    Fetch(Fetch),
+    /// `CLOSE nazwa | ALL`.
+    CloseCursor(Option<String>),
     CreateFunction(Box<CreateFunction>),
     CreateAggregate(Box<CreateAggregate>),
     /// `DROP FUNCTION|PROCEDURE|ROUTINE [IF EXISTS] nazwa [(typy)], ... [CASCADE | RESTRICT]`.
@@ -1300,6 +1309,38 @@ pub enum ConflictAction {
     },
 }
 
+/// `DECLARE ... CURSOR FOR ...`
+#[derive(Debug, Clone, PartialEq)]
+pub struct Declare {
+    pub name: String,
+    pub binary: bool,
+    /// `SCROLL` albo `NO SCROLL`.
+    pub scroll: Option<bool>,
+    pub hold: bool,
+    /// Zawsze `Statement::Select`.
+    pub query: Statement,
+    /// Cały tekst instrukcji.
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fetch {
+    pub cursor: String,
+    pub dir: Direction,
+    /// `ALL` = `i64::MAX`.
+    pub count: i64,
+    /// `MOVE`: bez wierszy, sama liczba.
+    pub moving: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Direction {
+    Forward,
+    Backward,
+    Absolute,
+    Relative,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Update {
     pub table: TableRef,
@@ -1370,7 +1411,7 @@ impl Expr {
     /// (używane dla CHECK, gdzie ich nie ma).
     pub fn visit_columns(&self, f: &mut dyn FnMut(Option<&Name>, &Name)) {
         match self {
-            Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::WholeRow { .. } => {}
+            Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::WholeRow { .. } | Expr::RowKeys | Expr::CurrentOf(_) => {}
             Expr::Column { table, name, .. } => f(table.as_ref(), name),
             Expr::Window { call, over, .. } => {
                 call.visit_columns(f);

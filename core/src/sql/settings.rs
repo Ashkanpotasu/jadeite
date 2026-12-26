@@ -634,6 +634,7 @@ impl SessionHandle {
         if let Some(t) = &st.session.temp {
             t.temp.advisory.begin_block();
             t.temp.notifier.begin_block();
+            t.temp.cursors.begin_block();
         }
         true
     }
@@ -650,6 +651,7 @@ impl SessionHandle {
         if let Some(t) = &st.session.temp {
             t.temp.advisory.end_block();
             t.temp.notifier.end_block(commit);
+            t.temp.cursors.end_block(commit);
         }
     }
 

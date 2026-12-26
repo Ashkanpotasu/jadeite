@@ -40,6 +40,7 @@ pub const BUILTIN: &[Builtin] = &[
     (1560, 1561, "bit", -1, false, 'b', 'V', false, 'i', 'x', "", "bit_in"),
     (1562, 1563, "varbit", -1, false, 'b', 'V', true, 'i', 'x', "", "varbit_in"),
     (1700, 1231, "numeric", -1, false, 'b', 'N', false, 'i', 'm', "", "numeric_in"),
+    (1790, 2201, "refcursor", -1, false, 'b', 'U', false, 'i', 'x', "", "textin"),
     (2202, 2207, "regprocedure", 4, true, 'b', 'N', false, 'i', 'p', "", "regprocedurein"),
     (2205, 2210, "regclass", 4, true, 'b', 'N', false, 'i', 'p', "", "regclassin"),
     (4191, 4192, "regcollation", 4, true, 'b', 'N', false, 'i', 'p', "", "regcollationin"),

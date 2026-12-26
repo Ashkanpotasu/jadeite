@@ -843,6 +843,9 @@ fn storable(ty: DataType, pos: usize) -> Result<()> {
     if ty == DataType::RegConfig || ty.element() == Some(DataType::RegConfig) {
         return Err(sql_err_at("0A000", "type regconfig is supported only in expressions, not as a stored value", pos));
     }
+    if ty.element().unwrap_or(ty) == DataType::RefCursor {
+        return Err(sql_err_at("0A000", "type refcursor is supported only in expressions and functions, not as a stored value", pos).with_hint("Use a column of type text."));
+    }
     if let DataType::Reg(k) = ty.element().unwrap_or(ty) {
         // PostgreSQL trzyma sam numer, a nasz nie przeżywa zmiany nazwy obiektu
         return Err(sql_err_at("0A000", format!("type {} is supported only in expressions, not as a stored value", k.name()), pos).with_hint("Use a column of type oid or text."));
@@ -3719,7 +3722,7 @@ fn expr_uses_collation(e: &Expr, schema: &str, name: &str) -> bool {
             (collation.name.text == name && collation.schema_str().is_none_or(|s| s == schema))
                 || expr_uses_collation(expr, schema, name)
         }
-        Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } | Expr::WholeRow { .. } => false,
+        Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } | Expr::WholeRow { .. } | Expr::RowKeys | Expr::CurrentOf(_) => false,
         Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().any(|x| expr_uses_collation(x, schema, name)),
         Expr::Not(x)
         | Expr::Neg(x, _)
@@ -4558,7 +4561,7 @@ fn expr_uses_type(e: &Expr, schema: &str, name: &str) -> bool {
             j.returning.as_ref().is_some_and(|t| type_name_matches(t, schema, name)) || j.exprs().any(|x| expr_uses_type(x, schema, name))
         }
         Expr::Cast { expr, to, .. } => type_name_matches(to, schema, name) || expr_uses_type(expr, schema, name),
-        Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } | Expr::WholeRow { .. } => false,
+        Expr::String(_) | Expr::Number(_) | Expr::Boolean(_) | Expr::Null | Expr::Param(_) | Expr::Column { .. } | Expr::WholeRow { .. } | Expr::RowKeys | Expr::CurrentOf(_) => false,
         Expr::And(l) | Expr::Or(l) | Expr::Array(l, _) | Expr::Row(l, _) => l.iter().any(|x| expr_uses_type(x, schema, name)),
         Expr::Not(x)
         | Expr::Neg(x, _)

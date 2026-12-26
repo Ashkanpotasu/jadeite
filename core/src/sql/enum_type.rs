@@ -202,7 +202,7 @@ pub fn display_type_name(ty: DataType) -> String {
 
 /// Nazwa bazowa typu w protokole JDBC / `information_schema` (`mood` lub `_mood`).
 pub fn wire_type_name_in(map: Option<&EnumMap>, ty: DataType) -> Option<String> {
-    if let t @ (DataType::Range(_) | DataType::Multirange(_) | DataType::Inet | DataType::Cidr | DataType::Money | DataType::Xml | DataType::Reg(_)) = ty.element().unwrap_or(ty) {
+    if let t @ (DataType::Range(_) | DataType::Multirange(_) | DataType::Inet | DataType::Cidr | DataType::Money | DataType::Xml | DataType::RefCursor | DataType::Reg(_)) = ty.element().unwrap_or(ty) {
         return Some(t.base_name().into());
     }
     let id = match ty {

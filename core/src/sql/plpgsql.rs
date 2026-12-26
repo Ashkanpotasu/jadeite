@@ -11,8 +11,9 @@ use crate::sync::{Arc, PoisonError, RwLock};
 
 use super::array::{Array, Dimension};
 use super::arrayfn::{self, Part};
-use super::ast::{Expr, Name, ObjectName, Select, SelectItem, Statement, Subscript, TypeName};
+use super::ast::{Direction, Expr, Name, ObjectName, Select, SelectItem, Statement, Subscript, TypeName};
 use super::catalog;
+use super::cursor;
 use super::collation::Derivation;
 use super::exec::{self, ColumnInfo, Env};
 use super::expr::{self, Binder, Bound, Lookup, Session, Ty, Typed, coerce, eval};
@@ -88,8 +89,6 @@ pub enum Kind {
     Row(ObjectName, bool),
     /// Wartość z `CASE x WHEN ...`: typ wynika z wyrażenia.
     Computed,
-    /// Niezwiązany kursor `refcursor`.
-    RefCursor,
     /// Związany kursor z zapytaniem (i opcjonalnymi parametrami).
     Cursor(Box<CursorDecl>),
 }
@@ -105,7 +104,7 @@ impl Kind {
     }
 
     pub fn is_cursor(&self) -> bool {
-        matches!(self, Kind::RefCursor | Kind::Cursor(_))
+        matches!(self, Kind::Cursor(_) | Kind::Is(DataType::RefCursor) | Kind::Type(TypeName::Builtin(DataType::RefCursor)))
     }
 }
 
@@ -113,6 +112,7 @@ pub struct CursorDecl {
     pub scroll: Option<bool>,
     pub param_vars: Vec<usize>,
     pub query: Snippet,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,7 +143,7 @@ pub enum Dir {
 
 pub enum OpenCursor {
     Bound { var: usize, args: Vec<Snippet> },
-    Query { var: usize, scroll: Option<bool>, query: Snippet },
+    Query { var: usize, scroll: Option<bool>, query: Snippet, text: String },
     Dynamic { var: usize, scroll: Option<bool>, query: Snippet, using: Vec<Snippet> },
 }
 
@@ -427,7 +427,6 @@ enum SlotType {
     Row(Arc<Shape>, Option<u32>),
     /// Typ zna dopiero przypisana wartość.
     Free,
-    Cursor,
 }
 
 impl Code {
@@ -492,7 +491,8 @@ impl Code {
                         },
                     },
                     Kind::Record | Kind::Computed => SlotType::Free,
-                    Kind::RefCursor | Kind::Cursor(_) => SlotType::Cursor,
+                    // zmienna kursora to jego nazwa
+                    Kind::Cursor(_) => SlotType::Is(DataType::RefCursor),
                     Kind::Row(table, as_type) => SlotType::Row(Arc::new(columns_of(session, table).map_err(|e| match e.sqlstate() {
                         "42P01" if *as_type => sql_err_at("42704", format!("type \"{}\" does not exist", table.name.text), table.pos()),
                         _ => e,
@@ -525,28 +525,11 @@ fn columns_of(session: &dyn Lookup, name: &ObjectName) -> Result<Shape> {
     }
 }
 
-enum CursorVar {
-    /// Jeszcze nieotwarty.
-    Null,
-    Closed,
-    Open(Box<CursorState>),
-}
-
-/// Otwarty kursor ma od razu wszystkie wiersze: widzi stan z chwili `OPEN`, a późniejsze zapisy funkcji nic w nim nie psują.
-struct CursorState {
-    shape: Arc<Shape>,
-    rows: Vec<Vec<Value>>,
-    /// Indeks bieżącego wiersza: `-1` przed pierwszym, `rows.len()` za ostatnim.
-    pos: isize,
-    scroll: Option<bool>,
-}
-
 enum Slot {
     Value(Value),
     /// Pola i wartości; `None` = RECORD, do którego nic jeszcze nie przypisano.
     Row(Option<Arc<Shape>>, Vec<Value>),
     Computed(Option<DataType>, Value),
-    Cursor(CursorVar),
 }
 
 /// Zmienna, której używa plan: numer i pole rekordu.
@@ -655,7 +638,6 @@ impl Visible<'_> {
                 (Ref(p.var, None), *ty)
             }
             (Slot::Value(_), _) => (Ref(p.var, None), self.run.scalar(p.var)),
-            (Slot::Cursor(_), _) => return Err(sql_err("42804", "cursor variable cannot be used in an expression")),
         };
         let mut refs = self.refs.borrow_mut();
         let i = refs.iter().position(|r| *r == slot).unwrap_or_else(|| {
@@ -741,7 +723,6 @@ impl LivePlNames<'_> {
             (Slot::Computed(None, _), _) => return Ok((Bound::Const(Value::Null), Ty::Unknown, Derivation::Default)),
             (Slot::Computed(Some(t), v), _) => (v.clone(), *t),
             (Slot::Value(v), _) => (v.clone(), self.run.scalar(p.var)),
-            (Slot::Cursor(_), _) => return Err(sql_err("42804", "cursor variable cannot be used in an expression")),
         };
         Ok((Bound::Const(val), Ty::Is(ty), Derivation::for_ty(Ty::Is(ty))))
     }
@@ -786,6 +767,8 @@ struct Run<'a> {
     code: &'a Code,
     host: &'a Host<'a>,
     layout: Arc<Layout>,
+    /// Kursory funkcji bez sesji żyją do końca najbardziej zewnętrznego wywołania.
+    _cursors: cursor::Inside,
     slots: Vec<Slot>,
     cx: Cx<'a>,
     now: OnceCell<i64>,
@@ -899,13 +882,6 @@ fn trigger_row(values: Vec<Value>, target: &Shape) -> Result<Vec<Value>> {
     values.into_iter().zip(target).map(|(v, c)| convert(v, c.1)).collect()
 }
 
-fn default_slot(ty: &SlotType) -> Slot {
-    match ty {
-        SlotType::Cursor => Slot::Cursor(CursorVar::Null),
-        _ => Slot::Value(Value::Null),
-    }
-}
-
 /// Wykonuje funkcję wyzwalacza; `Ok(None)` = `RETURN NULL` (pomiń wiersz).
 #[allow(clippy::too_many_arguments)]
 pub fn call_trigger(
@@ -1004,7 +980,7 @@ impl<'a> Run<'a> {
                 *slot = Slot::Row(Some(shape.clone()), values);
             }
         }
-        slots.extend(layout.0[slots.len()..].iter().map(default_slot));
+        slots.resize_with(layout.0.len(), || Slot::Value(Value::Null));
         let private = host.private || source.has_private_schema();
         Ok(Run {
             returns: None,
@@ -1013,6 +989,7 @@ impl<'a> Run<'a> {
             code,
             host,
             layout,
+            _cursors: cursor::Inside::enter(),
             slots,
             cx: Cx::new(Source::Borrowed(source)).with_settings(settings).with_host(host.nested(now, base, false)),
             now: OnceCell::from(now),
@@ -1042,7 +1019,6 @@ impl Run<'_> {
             (Slot::Value(v) | Slot::Computed(_, v), _) => v.clone(),
             (Slot::Row(_, values), Some(i)) => values.get(i).cloned().unwrap_or(Value::Null),
             (Slot::Row(shape, values), None) => row_value(&self.layout.0[r.0], shape.as_ref(), values)?,
-            (Slot::Cursor(_), _) => Value::Null,
         })
     }
 
@@ -1437,6 +1413,7 @@ impl Run<'_> {
         let saved_deferred = mark.as_ref().and(self.host.deferred).map(|d| lock(d).clone());
         let session = super::seqmem::current_session();
         let held = session.as_ref().map(|s| s.mark());
+        let cursors = cursor::with(|c| Ok(c.mark()))?;
         self.subtx_depth += 1;
         let result = self.list(&b.body);
         self.subtx_depth -= 1;
@@ -1465,6 +1442,10 @@ impl Run<'_> {
         if let (Some(s), Some(m)) = (&session, &held) {
             s.restore(m);
         }
+        cursor::with(|c| {
+            c.restore(&cursors);
+            Ok(())
+        })?;
         if !self.reraised {
             push_line_context(&mut caught, &self.owner, self.line);
         }
@@ -1484,7 +1465,6 @@ impl Run<'_> {
             SlotType::Row(shape, _) => Slot::Row(Some(shape.clone()), Vec::new()),
             SlotType::Free => Slot::Row(None, Vec::new()),
             SlotType::Is(_) => Slot::Value(Value::Null),
-            SlotType::Cursor => Slot::Cursor(CursorVar::Null),
         };
         match default {
             Some(s) => {
@@ -1756,7 +1736,7 @@ impl Run<'_> {
             Stmt::Execute(e) => self.execute_stmt(e)?,
             Stmt::Open(o) => self.open_cursor(o)?,
             Stmt::Fetch(f) => self.fetch_cursor(f)?,
-            Stmt::Move(m) => self.move_cursor(m)?,
+            Stmt::Move(m) => self.walk(m.var, &m.dir, true).map(drop)?,
             Stmt::Close(var) => self.close_cursor(*var)?,
             Stmt::Call(c) => self.call_stmt(c)?,
             Stmt::Do(body) => self.do_stmt(body)?,
@@ -2125,16 +2105,23 @@ impl Run<'_> {
 
     #[inline(never)]
     fn run_dynamic(&mut self, query: &Snippet, using: &[Snippet]) -> Result<(u64, Option<DmlRows>, bool)> {
-        let (sql_val, _) = self.eval(query, Some(DataType::Text))?;
-        if sql_val.is_null() {
-            return Err(sql_err("22004", "query string argument of EXECUTE is null"));
+        let sql = self.dynamic_text(query)?;
+        self.run_with(&sql, using)
+    }
+
+    fn dynamic_text(&mut self, query: &Snippet) -> Result<String> {
+        match self.eval(query, Some(DataType::Text))?.0 {
+            Value::Null => Err(sql_err("22004", "query string argument of EXECUTE is null")),
+            v => Ok(piece(&v)),
         }
-        let sql = piece(&sql_val);
+    }
+
+    fn run_with(&mut self, sql: &str, using: &[Snippet]) -> Result<(u64, Option<DmlRows>, bool)> {
         let mut params = Vec::with_capacity(using.len());
         for u in using {
             params.push(self.eval(u, None)?);
         }
-        self.run_text(&sql, params)
+        self.run_text(sql, params)
     }
 
     /// Instrukcja, której tekst nie widzi zmiennych funkcji: treść `EXECUTE` albo zmiana schematu.
@@ -2296,11 +2283,35 @@ impl Run<'_> {
         }
     }
 
-    #[inline(never)]
-    fn open_bound(&mut self, var: usize, args: &[Snippet]) -> Result<()> {
-        if matches!(&self.slots[var], Slot::Cursor(CursorVar::Open(_))) {
-            return Err(sql_err("42P03", format!("cursor \"{}\" already in use", self.code.vars[var].name)));
+    /// Nazwa otwartego kursora ze zmiennej.
+    fn cursor_name(&self, var: usize) -> Result<String> {
+        match &self.slots[var] {
+            Slot::Value(Value::Text(name)) => Ok(name.clone()),
+            _ => Err(cursor::null_variable(&self.code.vars[var].name)),
         }
+    }
+
+    /// Nazwa dla `OPEN`; `None`, gdy kursor dostanie ją od nas.
+    fn free_name(&self, var: usize) -> Result<Option<String>> {
+        match self.cursor_name(var) {
+            Ok(name) if cursor::with(|c| Ok(c.contains(&name)))? => Err(sql_err("42P03", format!("cursor \"{name}\" already in use"))),
+            Ok(name) => Ok(Some(name)),
+            Err(_) if self.code.vars[var].constant => Err(sql_err("22005", format!("variable \"{}\" is declared CONSTANT", self.code.vars[var].name))),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn register(&mut self, var: usize, name: Option<String>, (shape, rows): DmlRows, scroll: Option<bool>, source: &str) -> Result<String> {
+        let columns = shape.iter().map(|(name, ty)| ColumnInfo { name: name.clone(), data_type: *ty }).collect();
+        let content = cursor::Content { scroll, ..cursor::Content::new(columns, rows, source.to_string()) };
+        let name = cursor::with(|c| c.open(name, content))?;
+        self.slots[var] = Slot::Value(Value::Text(name.clone()));
+        Ok(name)
+    }
+
+    #[inline(never)]
+    fn open_bound(&mut self, var: usize, args: &[Snippet]) -> Result<String> {
+        let name = self.free_name(var)?;
         let Kind::Cursor(decl) = &self.code.vars[var].kind else {
             return Err(sql_err("42804", "cursor variable is not a bound cursor"));
         };
@@ -2309,121 +2320,101 @@ impl Run<'_> {
             let (v, _) = self.eval(a, Some(want))?;
             self.set(&Place { var: pvar, field: None }, v)?;
         }
-        let (shape, rows) = self.materialize_snippet(&decl.query)?;
-        let scroll = decl.scroll;
-        self.slots[var] = Slot::Cursor(CursorVar::Open(Box::new(CursorState { shape, rows, pos: -1, scroll })));
-        Ok(())
+        let rows = self.materialize_snippet(&decl.query)?;
+        self.register(var, name, rows, decl.scroll, &decl.text)
     }
 
     #[inline(never)]
     fn open_cursor(&mut self, o: &OpenCursor) -> Result<()> {
-        if let OpenCursor::Bound { var, args } = o {
-            return self.open_bound(*var, args);
-        }
-        let var = match o {
-            OpenCursor::Bound { var, .. } | OpenCursor::Query { var, .. } | OpenCursor::Dynamic { var, .. } => *var,
-        };
-        if matches!(&self.slots[var], Slot::Cursor(CursorVar::Open(_))) {
-            return Err(sql_err("42P03", format!("cursor \"{}\" already in use", self.code.vars[var].name)));
-        }
-        let (shape, rows, scroll) = match o {
-            OpenCursor::Bound { .. } => unreachable!(),
-            OpenCursor::Query { scroll, query, .. } => {
-                let (shape, rows) = self.materialize_snippet(query)?;
-                (shape, rows, *scroll)
+        match o {
+            OpenCursor::Bound { var, args } => self.open_bound(*var, args),
+            OpenCursor::Query { var, scroll, query, text } => {
+                let name = self.free_name(*var)?;
+                let rows = self.materialize_snippet(query)?;
+                self.register(*var, name, rows, *scroll, text)
             }
-            OpenCursor::Dynamic { scroll, query, using, .. } => {
-                let (_, returned, _) = self.run_dynamic(query, using)?;
-                let (shape, rows) = returned.ok_or_else(|| sql_err("42601", "cursor query does not return rows"))?;
-                (shape, rows, *scroll)
+            OpenCursor::Dynamic { var, scroll, query, using } => {
+                let name = self.free_name(*var)?;
+                let sql = self.dynamic_text(query)?;
+                let rows = self.run_with(&sql, using)?.1.ok_or_else(|| sql_err("42601", "cursor query does not return rows"))?;
+                self.register(*var, name, rows, *scroll, &sql)
             }
-        };
-        self.slots[var] = Slot::Cursor(CursorVar::Open(Box::new(CursorState { shape, rows, pos: -1, scroll })));
-        Ok(())
+        }
+        .map(drop)
     }
 
-    /// Przesuwa kursor. Zwraca wiersz, na którym stanął, i liczbę wierszy po drodze (dla `ROW_COUNT`).
-    fn advance_cursor(&mut self, var: usize, dir: &Dir) -> Result<(Option<Vec<Value>>, Arc<Shape>, u64)> {
-        let count = match dir {
-            Dir::Absolute(s) | Dir::Relative(s) | Dir::Forward(Some(s)) | Dir::Backward(Some(s)) => {
+    /// Przesuwa kursor i ustawia `ROW_COUNT` i `FOUND`.
+    fn walk(&mut self, var: usize, dir: &Dir, moving: bool) -> Result<cursor::Moved> {
+        let (dir, count) = match dir {
+            Dir::Next | Dir::Forward(None) => (Direction::Forward, None),
+            Dir::Prior | Dir::Backward(None) => (Direction::Backward, None),
+            Dir::First => (Direction::Absolute, None),
+            Dir::Last => (Direction::Absolute, Some(Err(-1))),
+            Dir::ForwardAll => (Direction::Forward, Some(Err(i64::MAX))),
+            Dir::BackwardAll => (Direction::Backward, Some(Err(i64::MAX))),
+            Dir::Absolute(s) => (Direction::Absolute, Some(Ok(s))),
+            Dir::Relative(s) => (Direction::Relative, Some(Ok(s))),
+            Dir::Forward(Some(s)) => (Direction::Forward, Some(Ok(s))),
+            Dir::Backward(Some(s)) => (Direction::Backward, Some(Ok(s))),
+        };
+        let count = match count {
+            None => 1,
+            Some(Err(n)) => n,
+            Some(Ok(s)) => {
                 let v = self.eval(s, Some(DataType::Integer))?.0;
                 let Value::Integer(n) = convert(v, DataType::Integer)? else {
                     return Err(sql_err("22004", "relative or absolute cursor position is null"));
                 };
-                n as isize
+                n.into()
             }
-            Dir::Backward(None) | Dir::Prior | Dir::Last => -1,
-            Dir::Next | Dir::First | Dir::Forward(None) | Dir::ForwardAll | Dir::BackwardAll => 1,
         };
-        let cur = match &mut self.slots[var] {
-            Slot::Cursor(CursorVar::Open(cur)) => cur,
-            slot => return Err(not_open(&self.code.vars[var].name, slot)),
-        };
-        let (len, from) = (cur.rows.len() as isize, cur.pos);
-        // ujemna liczba odwraca kierunek
-        let step = match dir {
-            Dir::ForwardAll => len + 1,
-            Dir::BackwardAll => -len - 1,
-            Dir::Backward(Some(_)) => -count,
-            _ => count,
-        };
-        let absolute = matches!(dir, Dir::Absolute(_) | Dir::First | Dir::Last);
-        let to = match step {
-            n if !absolute => (from + n).clamp(-1, len),
-            n if n > 0 => (n - 1).min(len),
-            0 => -1,
-            n => (len + n).max(-1),
-        };
-        let on_row = (0..len).contains(&to);
-        let backward = if absolute { step < 0 || (to <= from && from != -1) } else { step < 0 || (step == 0 && on_row) };
-        if backward && cur.scroll == Some(false) {
-            return Err(sql_err("55000", "cursor can only scan forward").with_hint("Declare it with SCROLL option to enable backward scan."));
-        }
-        cur.pos = to;
-        let passed = match dir {
-            Dir::Forward(Some(_)) | Dir::Backward(Some(_)) | Dir::ForwardAll | Dir::BackwardAll if step > 0 => to.min(len - 1) - from,
-            Dir::Forward(Some(_)) | Dir::Backward(Some(_)) | Dir::ForwardAll | Dir::BackwardAll if step < 0 => from - to.max(0),
-            Dir::Forward(Some(_)) | Dir::Backward(Some(_)) => 0,
-            _ => isize::from(on_row),
-        };
-        Ok((on_row.then(|| cur.rows[to as usize].clone()), cur.shape.clone(), passed.max(0) as u64))
+        let name = self.cursor_name(var)?;
+        let moved = cursor::with(|c| c.walk(&name, dir, count, moving))?;
+        self.row_count = moved.count;
+        self.set_found(moved.count > 0);
+        Ok(moved)
     }
 
     #[inline(never)]
     fn fetch_cursor(&mut self, f: &FetchCursor) -> Result<()> {
-        let (row, shape, moved) = self.advance_cursor(f.var, &f.dir)?;
-        self.row_count = moved;
-        self.set_found(moved > 0);
-        self.store(&f.target, &shape, row)
-    }
-
-    #[inline(never)]
-    fn move_cursor(&mut self, m: &MoveCursor) -> Result<()> {
-        let (_, _, moved) = self.advance_cursor(m.var, &m.dir)?;
-        self.row_count = moved;
-        self.set_found(moved > 0);
-        Ok(())
+        let moved = self.walk(f.var, &f.dir, false)?;
+        let row = moved.rows.last().map(|&i| moved.content.row(i));
+        self.store(&f.target, &moved.content.shape, row)
     }
 
     #[inline(never)]
     fn close_cursor(&mut self, var: usize) -> Result<()> {
-        match &mut self.slots[var] {
-            Slot::Cursor(cur @ CursorVar::Open(_)) => {
-                *cur = CursorVar::Closed;
-                Ok(())
-            }
-            slot => Err(not_open(&self.code.vars[var].name, slot)),
-        }
+        let name = self.cursor_name(var)?;
+        cursor::with(|c| c.close(&name))
     }
 
+    /// `FOR r IN kursor`: kursor jest otwarty tylko na czas pętli i stoi na bieżącym wierszu (`WHERE CURRENT OF`).
     #[inline(never)]
-    fn cursor_loop(&mut self, l: &Loop, target: &Target, cursor: usize, args: &[Snippet]) -> Result<Flow> {
-        self.open_bound(cursor, args)?;
-        let Slot::Cursor(CursorVar::Open(cur)) = &self.slots[cursor] else { unreachable!("just opened") };
-        let rows = (cur.shape.clone(), cur.rows.clone());
-        let out = self.over_rows(l, target, rows);
-        self.slots[cursor] = Slot::Cursor(CursorVar::Closed);
-        out
+    fn cursor_loop(&mut self, l: &Loop, target: &Target, var: usize, args: &[Snippet]) -> Result<Flow> {
+        let unnamed = self.cursor_name(var).is_err();
+        let name = self.open_bound(var, args)?;
+        let content = cursor::with(|c| c.content(&name))?;
+        let found = !content.rows.is_empty();
+        if !found {
+            self.store(target, &content.shape, None)?;
+        }
+        let mut out = Flow::Next;
+        for i in 0..content.rows.len() {
+            interrupt::check()?;
+            // po COMMIT w pętli kursora już nie ma, ale pętla idzie dalej
+            let _ = cursor::with(|c| c.walk(&name, Direction::Forward, 1, true));
+            self.store(target, &content.shape, Some(content.row(i)))?;
+            if let Some(flow) = self.turn(l)? {
+                out = flow;
+                break;
+            }
+        }
+        let _ = cursor::with(|c| c.close(&name));
+        if unnamed {
+            self.slots[var] = Slot::Value(Value::Null);
+        }
+        self.set_found(found);
+        Ok(out)
     }
 
     #[inline(never)]
@@ -2505,16 +2496,11 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Po `COMMIT` i `ROLLBACK`: nowa chwila `now()`, a kursory są zamknięte.
+    /// Po `COMMIT` i `ROLLBACK`: nowa chwila `now()`.
     fn start_transaction(&mut self, now: i64) {
         self.now = OnceCell::from(now);
         self.cx.set_now(now);
         super::datetime::words::move_to(now);
-        for slot in &mut self.slots {
-            if let Slot::Cursor(cur @ CursorVar::Open(_)) = slot {
-                *cur = CursorVar::Closed;
-            }
-        }
         routine::schema_changed(); // wycofanie mogło cofnąć także schemat
     }
 
@@ -2569,6 +2555,10 @@ impl Run<'_> {
             }
             Ok(())
         })?;
+        cursor::with(|c| {
+            c.finish(commit);
+            Ok(())
+        })?;
         if let Some(s) = &session {
             s.end_statement(false); // powiadomienia zatwierdzonej transakcji już poszły; tu kończy się transakcja, choć instrukcja trwa dalej
         }
@@ -2580,14 +2570,6 @@ impl Run<'_> {
         TX_BOUNDARY.set((TX_BOUNDARY.get().0.wrapping_add(1), new_now));
         self.start_transaction(new_now);
         Ok(())
-    }
-}
-
-/// Błąd użycia kursora, który nie jest otwarty.
-fn not_open(name: &str, slot: &Slot) -> Error {
-    match slot {
-        Slot::Cursor(CursorVar::Closed) => sql_err("34000", format!("cursor \"{name}\" does not exist")),
-        _ => sql_err("22004", format!("cursor variable \"{name}\" is null")),
     }
 }
 

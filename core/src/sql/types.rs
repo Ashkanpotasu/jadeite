@@ -70,6 +70,8 @@ pub enum DataType {
     /// Konfiguracja wyszukiwania pełnotekstowego (`'english'::regconfig`); wartość to `Value::Text` z nazwą.
     /// Tylko w wyrażeniach – nie może być typem kolumny.
     RegConfig,
+    /// Nazwa kursora (`refcursor`); wartość to `Value::Text`. Tylko w wyrażeniach i funkcjach.
+    RefCursor,
     /// Wektor pgvector (`f32`); liczba = wymagany wymiar (`vector(3)`), `None` = dowolny.
     Vector(Option<u32>),
     /// Wektor pgvector z liczbami połowicznej precyzji (`f16`).
@@ -138,6 +140,7 @@ enum ScalarType {
     TsVector,
     TsQuery,
     RegConfig,
+    RefCursor,
     Vector(Option<u32>),
     HalfVec(Option<u32>),
     SparseVec(Option<u32>),
@@ -196,6 +199,7 @@ impl ArrayType {
             ScalarType::TsVector => DataType::TsVector,
             ScalarType::TsQuery => DataType::TsQuery,
             ScalarType::RegConfig => DataType::RegConfig,
+            ScalarType::RefCursor => DataType::RefCursor,
             ScalarType::Vector(n) => DataType::Vector(n),
             ScalarType::HalfVec(n) => DataType::HalfVec(n),
             ScalarType::SparseVec(n) => DataType::SparseVec(n),
@@ -242,6 +246,7 @@ impl ArrayType {
             ScalarType::TsVector => "tsvector[]",
             ScalarType::TsQuery => "tsquery[]",
             ScalarType::RegConfig => "regconfig[]",
+            ScalarType::RefCursor => "refcursor[]",
             ScalarType::Vector(_) => "vector[]",
             ScalarType::HalfVec(_) => "halfvec[]",
             ScalarType::SparseVec(_) => "sparsevec[]",
@@ -288,6 +293,7 @@ impl ArrayType {
             ScalarType::TsVector => "_tsvector",
             ScalarType::TsQuery => "_tsquery",
             ScalarType::RegConfig => "_regconfig",
+            ScalarType::RefCursor => "_refcursor",
             ScalarType::Vector(_) => "_vector",
             ScalarType::HalfVec(_) => "_halfvec",
             ScalarType::SparseVec(_) => "_sparsevec",
@@ -366,6 +372,7 @@ impl DataType {
             DataType::TsVector => ScalarType::TsVector,
             DataType::TsQuery => ScalarType::TsQuery,
             DataType::RegConfig => ScalarType::RegConfig,
+            DataType::RefCursor => ScalarType::RefCursor,
             DataType::Vector(n) => ScalarType::Vector(n),
             DataType::HalfVec(n) => ScalarType::HalfVec(n),
             DataType::SparseVec(n) => ScalarType::SparseVec(n),
@@ -510,6 +517,7 @@ impl DataType {
             DataType::TsVector => "tsvector",
             DataType::TsQuery => "tsquery",
             DataType::RegConfig => "regconfig",
+            DataType::RefCursor => "refcursor",
             DataType::Vector(_) => "vector",
             DataType::HalfVec(_) => "halfvec",
             DataType::SparseVec(_) => "sparsevec",
@@ -566,6 +574,7 @@ impl DataType {
             DataType::TsVector => "tsvector",
             DataType::TsQuery => "tsquery",
             DataType::RegConfig => "regconfig",
+            DataType::RefCursor => "refcursor",
             DataType::Vector(_) => "vector",
             DataType::HalfVec(_) => "halfvec",
             DataType::SparseVec(_) => "sparsevec",
@@ -673,13 +682,13 @@ impl DataType {
     }
 
     /// Sprawdza, czy typ ma kolejność (`ordering`) albo choć równość – potrzebne w ORDER BY,
-    /// GROUP BY, DISTINCT, UNION itd. Nie mają ich `json`, `jsonpath` i `xml`.
+    /// GROUP BY, DISTINCT, UNION itd. Nie mają ich `json`, `jsonpath`, `xml` i `refcursor`.
     pub(crate) fn require(self, ordering: bool) -> crate::error::Result<()> {
         let s = self.storage_type();
         if let DataType::Composite(id) = s.element().unwrap_or(s) {
             return composite::get(id).map_or(Ok(()), |c| c.shape.check_comparable(!ordering));
         }
-        if !matches!(s.element().unwrap_or(s), DataType::Json | DataType::Jsonpath | DataType::Xml) {
+        if !matches!(s.element().unwrap_or(s), DataType::Json | DataType::Jsonpath | DataType::Xml | DataType::RefCursor) {
             return Ok(());
         }
         let what = if ordering { "an ordering" } else { "an equality" };
@@ -1225,6 +1234,7 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         DataType::TsVector => TsVector::parse(s).map(Value::TsVector),
         DataType::TsQuery => TsQuery::parse(s).map(Value::TsQuery),
         DataType::RegConfig => super::tsconfig::Config::lookup(s).map(|c| Value::Text(c.name().into())),
+        DataType::RefCursor => Ok(Value::Text(s.to_string())),
         DataType::Vector(n) => Vector::parse(s, n).map(Value::Vector),
         DataType::HalfVec(n) => HalfVec::parse(s, n).map(Value::HalfVec),
         DataType::SparseVec(n) => SparseVec::parse(s, n).map(Value::SparseVec),

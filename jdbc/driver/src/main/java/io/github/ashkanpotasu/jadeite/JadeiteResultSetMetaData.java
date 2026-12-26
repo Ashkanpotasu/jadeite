@@ -42,6 +42,9 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
         if (Wire.isText(column(i), "xml")) {
             return Types.SQLXML;
         }
+        if (Wire.isText(column(i), "refcursor")) {
+            return Types.REF_CURSOR;
+        }
         return switch (column(i).kind()) {
             case Wire.BOOLEAN -> Types.BOOLEAN;
             case Wire.SMALLINT -> Types.SMALLINT;
@@ -88,6 +91,9 @@ final class JadeiteResultSetMetaData implements ResultSetMetaData {
         }
         if (Wire.isText(column(i), "xml")) {
             return "java.sql.SQLXML";
+        }
+        if (Wire.isText(column(i), "refcursor")) {
+            return "java.sql.ResultSet";
         }
         return switch (column(i).kind()) {
             case Wire.BOOLEAN -> "java.lang.Boolean";

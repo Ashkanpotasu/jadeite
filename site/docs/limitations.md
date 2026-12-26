@@ -13,7 +13,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
     - Types: `macaddr`, geometric types.
     - Queries: subqueries in `RETURNING`. (`ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP`, `FETCH ... WITH TIES`,
       `EXCLUDE` in window frames and windows based on another window work since 0.11.0.)
-    - Statements: `DECLARE CURSOR`. `ANALYZE` is accepted since 0.14.0 and does nothing, because the planner does not need statistics.
+    - `ANALYZE` is accepted since 0.14.0 and does nothing, because the planner does not need statistics.
     - `EXPLAIN` options other than `ANALYZE`, `COSTS`, `TIMING`, `SUMMARY` and `FORMAT TEXT` (no `BUFFERS`, `VERBOSE` or JSON output). `EXPLAIN ANALYZE` counts the time of triggers and foreign keys in the data-changing node, and does not
       show the join between the target and the `FROM` / `USING` source as a separate node.
     - Functions:
@@ -71,7 +71,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Triggers** (0.9.0): triggers can start other triggers at most 32 levels deep (`54001`). `ENABLE` / `DISABLE TRIGGER { name | ALL | USER }` is supported; `ENABLE REPLICA` / `ALWAYS TRIGGER` is not (`0A000`). Foreign-key cascades run before all `AFTER` triggers of the statement; PostgreSQL orders them together by name.
   The rows of transition tables and of deferred trigger calls are kept in memory.
 - **PL/pgSQL** (0.9.0): a row kept in a field of a record variable can be read as a whole, but not field by field (`(r.f).x`).
-  A cursor reads its whole result when it is opened, and it cannot leave the function (no `refcursor` arguments or results). `EXECUTE` does not accept `SET` (including `SET CONSTRAINTS`), `SAVEPOINT`, `VACUUM` or `BACKUP`.
+  `EXECUTE` does not accept `SET` (including `SET CONSTRAINTS`), `SAVEPOINT`, `VACUUM` or `BACKUP`.
   `COMMIT` and `ROLLBACK` work only in a `DO` block or procedure started outside a transaction, and not inside a block with `EXCEPTION` (`2D000`).
   A built-in function cannot be overloaded or replaced. Recursion depth scales with the thread stack (in Java, `-Xss`) and raises `54001` before overflowing. As in PostgreSQL, dropping a table does not
   drop the functions that read it. A new variant that would change which function an existing view, default, constraint, index or trigger calls is rejected (`0A000`).
@@ -84,6 +84,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Composite types** (0.12.0): `ALTER ATTRIBUTE ... TYPE` works only while no table column uses the type, as in PostgreSQL. `ADD` and `DROP ATTRIBUTE` are refused (`2BP01`) when a view or a stored expression would stop working, for example a `DEFAULT ROW(...)` with a fixed number of values. Types can be nested up to 24 levels, with up to 10,000 attributes in total.
 - **Ranges** (0.12.0): only the six built-in range types; `CREATE TYPE ... AS RANGE` returns `0A000`.
 - **`inet` and `cidr`** (0.12.0): `=`, `<`, `>` and `ORDER BY` use an index, but `<<`, `<<=`, `>>`, `>>=` and `&&` do not (there is no GiST operator class for addresses). `inet_client_addr()` and similar functions do not exist.
+- **Cursors** (0.14.0): a cursor reads its whole result when it is opened and keeps it in memory, so for a large result `setFetchSize` is better: it reads the rows in batches. A `BINARY` cursor returns the same rows as a normal one. `refcursor` cannot be the type of a column in a table. `WHERE CURRENT OF` needs a table with a primary key, not a view, and does not work for a cursor opened with `OPEN ... FOR EXECUTE`. In Rust, SQL cursors need a session (`Db::session()`).
 - **`xml`** (0.13.0): `cursor_to_xml`, `cursor_to_xmlschema`, `xmlvalidate` and a `DEFAULT` namespace in `XMLNAMESPACES` return `0A000`. Entities defined in a DTD are not supported. A query given to `query_to_xml` can only read: a function in it that writes, or `nextval`, returns `0A000` (PostgreSQL allows these). `table_to_xml` and similar functions cannot be used in a stored expression such as `DEFAULT` or `CHECK`. Documents can be nested up to 256 levels. As in PostgreSQL, `xml` has no `=` or ordering, so it cannot be indexed, grouped or sorted; index `(xpath(...))[1]::text` instead.
 - **`money`** (0.13.0): dollars by default; `SET lc_monetary = 'pl_PL'` (or `ALTER ROLE ... SET`) changes the text of amounts to another currency, without converting them. Only currencies with two decimal places are available, the minus always comes first, and all sessions share the same stored number, so keep one currency per column. `SHOW lc_monetary` gives the short name (`pl_PL`). For new tables `numeric(12,2)` is usually the better choice.
 - **`time with time zone`** (0.12.0): a value without an offset takes today's offset of the session time zone, as in PostgreSQL. Hibernate stores `OffsetTime` in a plain `time` column (also on PostgreSQL); add `@JdbcTypeCode(SqlTypes.TIME_WITH_TIMEZONE)` for `timetz`.

@@ -187,6 +187,7 @@ impl Open {
                     _ if type_name == "cidr" => DataType::Cidr,
                     _ if type_name == "money" => DataType::Money,
                     _ if type_name == "xml" => DataType::Xml,
+                    _ if type_name == "refcursor" => DataType::RefCursor,
                     _ => {
                         let emap = enum_type::current();
                         let found_enum = emap.as_deref().and_then(|m| {
@@ -287,6 +288,8 @@ pub(super) fn statement<P: PageRead>(p: &mut P, env: Env, stmt: &Statement) -> R
         Statement::Copy(c) => super::copy::describe_source(p, env, c).map(|()| super::copy::columns()),
         Statement::Execute(x) => crate::sql::prepared::describe(p, env, x),
         Statement::CreateTableAs(c) => statement(p, env, &c.query).map(|_| Vec::new()),
+        Statement::Declare(d) => statement(p, env, &d.query).map(|_| Vec::new()),
+        Statement::Fetch(_) => crate::sql::cursor::describe(env, stmt),
         _ => Ok(Vec::new()), // pozostałe instrukcje nie mają wyrażeń, w których parametr dostałby typ
     }
 }

@@ -1347,13 +1347,11 @@ fn audit_090_plpgsql_fixes() {
         END $$",
         &[],
     ).unwrap();
-    assert_eq!(one(&db, "SELECT cur_moves()"), "0,false,2");
+    // zero znaczy „bieżący wiersz”, więc kursor stojący na wierszu daje 1
+    assert_eq!(one(&db, "SELECT cur_moves()"), "1,true,2");
 
     // A1 #14: CASE NULL WHEN 1
     db.execute("DO $$ BEGIN CASE NULL WHEN 1 THEN NULL; ELSE NULL; END CASE; END $$", &[]).unwrap();
-
-    // A1 #15: nadpisanie zmiennej kursora jest zabronione
-    assert_eq!(fail(&db, "CREATE FUNCTION bad_cur() RETURNS void LANGUAGE plpgsql AS $$ DECLARE c refcursor; BEGIN c := 'x'; END $$").code, "42804");
 
     // A1 #18: WHILE zgłasza numer linii warunku w iteracji >= 2
     db.execute(
@@ -1373,8 +1371,8 @@ fn audit_090_plpgsql_fixes() {
             FOR r IN bc LOOP NULL; END LOOP;
             CLOSE bc;
             RETURN 'bad';
-        EXCEPTION WHEN invalid_cursor_name THEN
-            RETURN 'closed';
+        EXCEPTION WHEN null_value_not_allowed THEN
+            RETURN 'closed'; -- po pętli zmienna znowu nie ma nazwy
         END $$",
         &[],
     ).unwrap();

@@ -1900,3 +1900,13 @@ Zrzut bazy Pagila wczytywał się w 25f bez dwóch instrukcji z 482. Obie dotycz
 - **Rzutowanie tekstu na datę** nie jest już niezmienne, bo tekst z kolumny może być słowem `today`: nowy indeks na `s::date` → 42P17, jak w PostgreSQL. Stare indeksy działają dalej.
 - **JDBC** jak w pgjdbc: `LocalDate.MAX`, `OffsetDateTime.MIN` itd. w obie strony, umówione stałe w `java.sql.Date` i `Timestamp`, `NaN` z `numeric` jako `Double`. Protokół bez zmian, bo liczby są te same.
 - Testy: `tests/special_values.rs` (losowe daty w 13 zapisach, `JADEITE_DATES_ROUNDS`/`SEED`; plik `format30.jdt`), nowe wartości w `differential.rs` i `extreme_arguments.rs`, losowe sklejki słów w `datetime/words.rs`, Java `InfinityTest`, sondy `infinity.sql` i `date_input.sql`.
+
+## 26d: kursory poza funkcją i `refcursor` (26 grudnia 2026)
+
+- **Kursor to gotowa lista wierszy z zakładką.** `DECLARE` liczy całe zapytanie i odkłada wiersze w sesji, a `FETCH` tylko przesuwa zakładkę. Kursor widzi więc zawsze stan z chwili otwarcia, a `FETCH`, `MOVE` i `CLOSE` nie dotykają bazy i nie czekają na pisarza. Cena: cały wynik leży w pamięci.
+- **Jedno miejsce dla SQL i PL/pgSQL.** Zmienna `refcursor` to zwykły tekst z nazwą kursora, dlatego można ją przekazać do innej funkcji albo zwrócić. Bez sesji (`Db::query`) kursory leżą w zmiennej wątku i znikają z końcem najbardziej zewnętrznej funkcji.
+- **Poruszanie się** (`cursor::Walk`) odtwarza PostgreSQL krok po kroku, bo od drogi zależy, kiedy `NO SCROLL` zgłosi błąd: `FETCH LAST` idzie na koniec i cofa się o wiersz, więc jest błędem, a `ABSOLUTE 4` z wiersza drugiego nie.
+- **`WHERE CURRENT OF`**: zapytanie kursora dostaje ukrytą ostatnią kolumnę z kluczami głównymi swoich tabel, a warunek zamienia się w zwykłe `klucz = wartość`. PostgreSQL pamięta położenie wiersza w pliku i przy złączeniach oraz sortowaniu wymaga `FOR UPDATE`; u nas nie trzeba.
+- **Protokół bez zmian**: `refcursor` idzie do Javy jak `ENUM`, czyli tekst z nazwą typu, a `getObject` wysyła `FETCH ALL IN "nazwa"`, tak jak pgjdbc.
+- Poprawione przy okazji: `FOR r IN kursor` zakłada własną zmienną `r`, a `MOVE FORWARD 0` na wierszu daje `ROW_COUNT` 1. Nasz test z 0.9.0 oczekiwał zera, bo nikt tego nie sprawdził z PostgreSQL.
+- Testy: `tests/cursors.rs` (losowe przejścia wobec modelu, `JADEITE_CURSOR_ROUNDS`/`SEED`), Java `CursorTest`, sonda `cursors.sql`.

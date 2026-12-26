@@ -43,7 +43,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
                 + " WHEN " + udt + " = 'bytea' THEN -2 WHEN " + udt + " = 'bit' THEN -7"
                 + " WHEN " + udt + " = 'numeric' THEN 2 WHEN " + udt + " = 'date' THEN 91 WHEN " + udt + " = 'time' THEN 92 WHEN " + udt + " = 'timetz' THEN 2013"
                 + " WHEN " + udt + " = 'timestamp' THEN 93 WHEN " + udt + " = 'timestamptz' THEN 2014"
-                + " WHEN " + udt + " = 'xml' THEN 2009 ELSE 1111 END";
+                + " WHEN " + udt + " = 'xml' THEN 2009 WHEN " + udt + " = 'refcursor' THEN 2012 ELSE 1111 END";
     }
 
     private static String columnSize(String udt, String charLen, String numPrec) {
@@ -391,6 +391,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
             {"uuid", "1111", "36", "'", "'", null, "f", "t", "0", "0"},
             {"json", "1111", "2147483647", "'", "'", null, "t", "t", "0", "0"},
             {"jsonb", "1111", "2147483647", "'", "'", null, "t", "t", "0", "0"},
+            {"refcursor", "2012", "2147483647", "'", "'", null, "t", "f", "0", "0"},
             {"xml", "2009", "2147483647", "'", "'", null, "t", "t", "0", "0"},
             {"jsonpath", "1111", "2147483647", "'", "'", null, "t", "t", "0", "0"},
             {"interval", "1111", "49", "'", "'", "precision", "f", "t", "0", "6"},
@@ -1438,6 +1439,11 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean supportsStoredFunctionsUsingCallSyntax() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsRefCursors() {
         return true;
     }
 

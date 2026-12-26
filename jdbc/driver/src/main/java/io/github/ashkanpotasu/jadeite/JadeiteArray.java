@@ -578,7 +578,7 @@ final class JadeiteArray implements Array {
     private static final Set<String> TEXT_TYPES = Set.of(
             "int4range", "int8range", "numrange", "tsrange", "tstzrange", "daterange",
             "int4multirange", "int8multirange", "nummultirange", "tsmultirange", "tstzmultirange", "datemultirange",
-            "inet", "cidr", "money", "xml");
+            "inet", "cidr", "money", "xml", "refcursor");
 
     /** Nazwa takiego typu ({@code int4range[]} i {@code pg_catalog.int4range} też) albo {@code null}. */
     static String textTypeName(String raw) {
