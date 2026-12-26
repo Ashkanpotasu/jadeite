@@ -159,8 +159,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 ## JDBC
 
 - **Not yet supported:** updatable result sets, `TYPE_SCROLL_SENSITIVE`, and `{fn ...}` escapes.
-- **jOOQ code generator:** use `io.github.ashkanpotasu.jadeite.jooq.JadeiteDatabase` (see [Getting started](getting-started.md#other-java-frameworks)); `org.jooq.meta.postgres.PostgresDatabase` and
-  `DSLContext.meta()` need `pg_catalog`. Indexes on expressions are left out, and a function that returns `SETOF` a single value (`SETOF bigint`) becomes an ordinary function, not a table. `vector` and `tsvector` columns have the type `Object`.
+- **jOOQ code generator:** use `io.github.ashkanpotasu.jadeite.jooq.JadeiteDatabase` (see [Getting started](getting-started.md#other-java-frameworks)); `org.jooq.meta.postgres.PostgresDatabase`
+  needs internal PostgreSQL functions that Jadeite does not have. `DSLContext.meta()` works since 0.13.0. Indexes on expressions are left out, and a function that returns `SETOF` a single value (`SETOF bigint`) becomes an ordinary function, not a table. `vector` and `tsvector` columns have the type `Object`.
 - **Several statements in one call** (0.10.0) work with `execute`, `executeUpdate`, `executeQuery` and `PreparedStatement` batches, but not in a `CallableStatement`. Their rows are kept in memory.
 - **Scrollable result sets** (0.10.0) keep all their rows in memory; use the default forward-only type for large results.
 - **Named parameters in `CallableStatement`** (0.10.0) work for `?` placeholders in procedure and function calls. If overloaded routines put the name in different places, you get `42725`; use the index or `name => ?`.

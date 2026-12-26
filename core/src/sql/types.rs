@@ -872,6 +872,7 @@ impl Value {
     }
 
     /// Liczba całkowita dowolnej szerokości.
+    #[inline] // każde działanie i porównanie liczb całkowitych
     pub fn as_i64(&self) -> Option<i64> {
         match *self {
             Value::SmallInt(n) => Some(n.into()),

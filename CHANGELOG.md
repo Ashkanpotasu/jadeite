@@ -77,6 +77,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - JDBC `getUserName()` returns the user of the connection, `jadeite` for the administrator, instead of an empty text. Flyway writes it to `installed_by`.
 - `backupTo`, `changePassword`, `checkpoint` and `stopKeepAlive` need the administrator, like `BACKUP TO`; after `SET ROLE anna` they give `42501`.
 - `security_invoker` and `SECURITY DEFINER` take effect; until 0.12.0 they were accepted and ignored.
+- Compressed values are read 5 to 12% and written 3 to 7% faster (LZ4 library 1.0). The file format is the same.
 - `importDump` executes `ALTER DEFAULT PRIVILEGES` when the roles exist in the database, and creates row-level security policies. A policy for a role that does not exist is skipped and listed; the table stays protected.
 
 ### Fixed

@@ -985,4 +985,43 @@ tylko dłuższe: 8,0 µs.
 Tabela „wyłączone / włączone” i wnioski: [`writers.md`](writers.md), „Jak zostało zrobione B”. Koszt przy wyłączonej opcji (`core/examples/bench.rs`, commit sprzed 25d i nowy kod na przemian, oba z LTO, mediany z 5 przebiegów): żaden,
 różnice do 2% w obie strony, a pełny skan do −6%, czyli tyle, ile zwykle skacze między kompilacjami.
 
-Ten sam program wobec 0.12.0 pokazuje, że kroki 25a–25d razem zwolniły proste instrukcje o 3–5% (select po kluczu 1 211 → 1 165 tys./s, insert 3 292 → 3 112 tys./s, update 1 080 → 1 052 tys./s). Do sprawdzenia przed wydaniem 0.13.0.
+Ten sam program wobec 0.12.0 pokazuje, że kroki 25a–25d razem zwolniły proste instrukcje o 3–5% (select po kluczu 1 211 → 1 165 tys./s, insert 3 292 → 3 112 tys./s, update 1 080 → 1 052 tys./s). Wyjaśnione niżej (25f).
+
+## 25f: 0.13.0 wobec 0.12.0 (26 grudnia 2026, macOS arm64)
+
+Nowe w każdej instrukcji są role, uprawnienia i partycje. Trzy poprawki odzyskały większość straty: plan zmiany danych z pamięci jest sprawdzany przed wielką funkcją `perform`, stan blokad wierszy leży w jednej zmiennej wątku zamiast czterech, a kolejka
+odłożonych sprawdzeń powstaje tylko w autocommit.
+
+Silnik (`core/examples/bench.rs`, oba z LTO, na przemian, mediany z 5 przebiegów); nie wymienione operacje mieszczą się w ±5%, a „–” znaczy, że osobnej liczby sprzed poprawek nie zapisano:
+
+| Operacja | 0.12.0 | przed poprawkami | po |
+|---|---|---|---|
+| SQL insert sekwencyjny | 3 270 313 | −5,7% | 3 247 296 (−0,7%) |
+| SQL select po kluczu | 1 182 846 | −3,5% | 1 162 133 (−1,8%) |
+| SQL update po kluczu | 1 061 879 | – | 1 054 278 (−0,7%) |
+| SQL select przez indeks | 1 053 513 | – | 1 012 938 (−3,9%) |
+| SQL pełny skan z filtrem | 10 244 012 | −6,3% | 9 849 641 (−3,8%) |
+| SQL `ORDER BY` bez indeksu (wiersze/s) | 8 249 779 | −7,9% | 7 591 934 (−8,0%) |
+| SQL `generate_series` (wiersze/s) | 25 962 115 | – | 24 242 542 (−6,6%) |
+| dwa rzadkie słowa w GIN | 113 500 | – | 126 289 (+11,3%) |
+| zapis / odczyt skompresowanych 2000 B | 427 731 / 581 323 | – | 459 541 / 608 078 (+7,4% / +4,6%) |
+| odczyt skompresowanych 64 KiB | 70 046 | – | 78 333 (+11,8%) |
+
+Kompresję przyspieszył `lz4_flex` 1.0. Skan, `ORDER BY` bez indeksu i `generate_series` spowalnia systemowy alokator macOS (`free` częściej czyta zegar), a nie nasz kod: z `mimalloc`, którego na macOS używa biblioteka dla Javy, skan z filtrem jest o 13% szybszy niż w 0.12.0, `ORDER BY` −2%, `generate_series` −4%.
+
+Sterownik JDBC (`jdbc/benchmark`, 1 mln wierszy, JAR 0.12.0 z Maven Central i nowy kod z LTO, na przemian, mediany z 5 przebiegów; `lz4_flex` jeszcze stary):
+
+| Operacja | 0.12.0 | nowa | zmiana |
+|---|---|---|---|
+| zapis masowy, 2 indeksy | 767 635 | 764 837 | −0,4% |
+| select po kluczu | 725 660 | 716 135 | −1,3% |
+| select po tekście UNIQUE | 460 865 | 462 372 | +0,3% |
+| zakres 20 wierszy z JOIN-em | 80 910 | 80 822 | −0,1% |
+| odczyt wszystkich wierszy | 5 127 837 | 5 088 282 | −0,8% |
+| GROUP BY, 1000 grup | 8 037 549 | 8 120 252 | +1,0% |
+| JOIN + GROUP BY | 6 074 203 | 5 702 772 | −6,1% (szum: przebiegi od 5,6 do 6,1 mln/s) |
+| select po kluczu, 8 wątków | 3 189 623 | 3 089 743 | −3,1% |
+| update po kluczu | 985 730 | 984 433 | −0,1% |
+| delete po kluczu | 265 140 | 265 561 | +0,2% |
+| insert, commit co wiersz | 92 191 | 91 743 | −0,5% |
+| insert, trwały commit co wiersz | 250 | 250 | 0% |

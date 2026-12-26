@@ -411,14 +411,19 @@ struct Ctx {
 
 thread_local! {
     static CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
+    static FLAGS: Flags = const { Flags { active: Cell::new(false), retry: Cell::new(0), whole: Cell::new(false), advisory: Cell::new(None) } };
+}
+
+/// Stan blokad instrukcji w jednej zmiennej wątku: każda instrukcja czyta je wszystkie, a samo sięgnięcie po zmienną wątku kosztuje ok. 1 ns.
+struct Flags {
     /// Szybka droga: czy jest `CTX`.
-    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    active: Cell<bool>,
     /// Właściciel blokady, na której instrukcja się zatrzymała (do ponowienia).
-    static RETRY: Cell<u64> = const { Cell::new(0) };
+    retry: Cell<u64>,
     /// Instrukcja potrzebuje blokady całej bazy (sposób sprzed 0.7.0).
-    static WHOLE: Cell<bool> = const { Cell::new(false) };
+    whole: Cell<bool>,
     /// Blokada doradcza, na której stanęła instrukcja brudnopisu ([`wait_advisory`]).
-    static ADVISORY: Cell<Option<(Key, bool)>> = const { Cell::new(None) };
+    advisory: Cell<Option<(Key, bool)>>,
 }
 
 /// Ustawia blokady dla instrukcji wykonywanej w tym wątku; znikają z [`Guard`].
@@ -426,55 +431,59 @@ pub(crate) struct Guard(());
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        CTX.with_borrow_mut(|c| *c = None);
-        ACTIVE.set(false);
+        if FLAGS.with(|f| f.active.replace(false)) {
+            CTX.with_borrow_mut(|c| *c = None);
+        }
     }
 }
 
 pub(crate) fn enter(locks: &Arc<Locks>, owner: u64, keep: Keep, retry: bool) -> Guard {
-    RETRY.set(0);
-    WHOLE.set(false);
-    ADVISORY.set(None);
-    if keep != Keep::Nothing || locks.any() {
+    let active = keep != Keep::Nothing || locks.any();
+    FLAGS.with(|f| {
+        f.retry.set(0);
+        f.whole.set(false);
+        f.advisory.set(None);
+        f.active.set(active);
+    });
+    if active {
         let ctx = Ctx { locks: locks.clone(), owner, keep, retry, deadline: locks.deadline() };
         CTX.with_borrow_mut(|c| *c = Some(ctx));
-        ACTIVE.set(true);
     }
     Guard(())
 }
 
 /// Czy bieżąca instrukcja ma blokady do sprawdzenia albo zapisania?
 pub(crate) fn active() -> bool {
-    ACTIVE.get()
+    FLAGS.with(|f| f.active.get())
 }
 
 /// Właściciel blokady, przez którą instrukcja się nie udała (trzeba oddać pisarza, poczekać i ją ponowić).
 pub(crate) fn take_retry() -> Option<u64> {
-    Some(RETRY.replace(0)).filter(|&o| o != 0)
+    Some(FLAGS.with(|f| f.retry.replace(0))).filter(|&o| o != 0)
 }
 
 /// Czy instrukcja czeka na ponowienie ([`take_retry`])? Jej błędu nie wolno obsłużyć w bloku `EXCEPTION`.
 pub(crate) fn retry_pending() -> bool {
-    RETRY.get() != 0 || ADVISORY.get().is_some()
+    FLAGS.with(|f| f.retry.get() != 0 || f.advisory.get().is_some())
 }
 
 /// Blokada doradcza jest zajęta. `true` = instrukcja ma się przerwać i zacząć od nowa, gdy blokada będzie wolna: w brudnopisie nie wolno czekać
 /// z pisarzem w ręku, bo ten, kto ją ma, bez pisarza nie skończy.
 pub(crate) fn wait_advisory(key: Key, shared: bool) -> bool {
-    let give_way = ACTIVE.get() && CTX.with_borrow(|c| c.as_ref().is_some_and(|c| c.keep == Keep::Changes));
+    let give_way = FLAGS.with(|f| f.active.get()) && CTX.with_borrow(|c| c.as_ref().is_some_and(|c| c.keep == Keep::Changes));
     if give_way {
-        ADVISORY.set(Some((key, shared)));
+        FLAGS.with(|f| f.advisory.set(Some((key, shared))));
     }
     give_way
 }
 
 pub(crate) fn take_advisory() -> Option<(Key, bool)> {
-    ADVISORY.take()
+    FLAGS.with(|f| f.advisory.take())
 }
 
 /// Czy instrukcja potrzebuje blokady całej bazy?
 pub(crate) fn take_whole() -> bool {
-    WHOLE.replace(false)
+    FLAGS.with(|f| f.whole.replace(false))
 }
 
 /// Instrukcja `FOR UPDATE`, której wierszy nie da się zablokować pojedynczo. Bez zapisywania blokad nic się nie dzieje.
@@ -483,13 +492,13 @@ pub(crate) fn whole() -> Result<()> {
     if !register {
         return Ok(());
     }
-    WHOLE.set(true);
+    FLAGS.with(|f| f.whole.set(true));
     Err(sql_err("XX000", "this FOR UPDATE needs the whole database"))
 }
 
 /// Wiersz zwracany przez `FOR UPDATE`: `true` = wolno go zwrócić, `false` = pominąć (`SKIP LOCKED`).
 pub(crate) fn lock_row(table_id: u32, table: &str, key: Vec<u8>, mode: Mode, wait: LockWait) -> Result<bool> {
-    if !ACTIVE.get() {
+    if !FLAGS.with(|f| f.active.get()) {
         return Ok(true);
     }
     CTX.with_borrow(|c| {
@@ -499,7 +508,7 @@ pub(crate) fn lock_row(table_id: u32, table: &str, key: Vec<u8>, mode: Mode, wai
             let mut st = c.locks.state();
             let Some(b) = st.blocker(c.owner, &row, mode) else {
                 if c.keep != Keep::Nothing && !c.locks.add(&mut st, c.owner, row, mode) {
-                    WHOLE.set(true);
+                    FLAGS.with(|f| f.whole.set(true));
                     return Err(sql_err("XX000", "too many rows for row locks"));
                 }
                 return Ok(true);
@@ -516,7 +525,7 @@ pub(crate) fn lock_row(table_id: u32, table: &str, key: Vec<u8>, mode: Mode, wai
 
 /// Zapis wiersza (zmiana, usunięcie, sprawdzenie klucza obcego): czeka na cudze blokady.
 pub(crate) fn write(table_id: u32, table: &str, key: &[u8], mode: Mode) -> Result<()> {
-    if !ACTIVE.get() {
+    if !FLAGS.with(|f| f.active.get()) {
         return Ok(());
     }
     lock((table_id, 0, key.into()), table, mode, true)
@@ -547,7 +556,7 @@ fn lock(row: RowId, table: &str, mode: Mode, hold: bool) -> Result<()> {
             let mut st = c.locks.state();
             let Some(b) = st.blocker(c.owner, &row, mode) else {
                 if hold && c.keep == Keep::Changes && !c.locks.add(&mut st, c.owner, row, mode) {
-                    WHOLE.set(true); // instrukcja dokończy pracę bez blokad, a potem zacznie się od nowa z całą bazą dla siebie
+                    FLAGS.with(|f| f.whole.set(true)); // instrukcja dokończy pracę bez blokad, a potem zacznie się od nowa z całą bazą dla siebie
                 }
                 return Ok(());
             };
@@ -559,7 +568,7 @@ fn lock(row: RowId, table: &str, mode: Mode, hold: bool) -> Result<()> {
 
 /// Czy instrukcja działa obok brudnopisów innych transakcji (albo sama jest w brudnopisie)?
 pub(crate) fn drafting() -> bool {
-    ACTIVE.get() && CTX.with_borrow(|c| c.as_ref().is_some_and(|c| c.locks.concurrent))
+    FLAGS.with(|f| f.active.get()) && CTX.with_borrow(|c| c.as_ref().is_some_and(|c| c.locks.concurrent))
 }
 
 /// Ukryty numer nowego wiersza: `next` albo większy, gdy ten zajęła już inna, niezatwierdzona transakcja.
@@ -579,7 +588,7 @@ pub(crate) fn row_id(table_id: u32, next: u64) -> u64 {
 
 /// Zmiana całej tabeli (TRUNCATE, ALTER, DROP): czeka, aż nikt inny nie ma w niej blokad.
 pub(crate) fn table(table_id: u32, name: &str) -> Result<()> {
-    if !ACTIVE.get() {
+    if !FLAGS.with(|f| f.active.get()) {
         return Ok(());
     }
     CTX.with_borrow(|c| {
@@ -602,7 +611,7 @@ pub(crate) fn table(table_id: u32, name: &str) -> Result<()> {
 /// Cudza blokada na drodze: ponowienie (błąd z numerem właściciela) albo czekanie z pisarzem w ręku.
 fn conflict(c: &Ctx, blocker: u64, row: &RowId, mode: Mode, table: &str) -> Result<()> {
     if c.retry {
-        RETRY.set(blocker);
+        FLAGS.with(|f| f.retry.set(blocker));
         return Err(row_locked(table));
     }
     c.locks.wait_row(c.owner, row, mode, c.deadline)

@@ -740,8 +740,8 @@ impl Shared {
         composite::check_params(params)?;
         let in_use = InUse::statement(p.executed(), None);
         // autocommit: instrukcja jest całą transakcją, więc odłożone sprawdzenia i wyzwalacze wykonują się po niej
-        let own = Mutex::default();
-        let cell = deferred.unwrap_or(&own);
+        let own = OnceCell::new();
+        let cell = deferred.unwrap_or_else(|| own.get_or_init(Mutex::default));
         let env = exec::Env {
             shared: self,
             params,
@@ -758,9 +758,9 @@ impl Shared {
         };
         temp::check_foreign(w, &p.0, settings).map_err(|e| e.with_char_position(sql))?;
         let out = exec::execute(w, env, &p.0).map_err(|e| e.with_char_position(sql))?;
-        if deferred.is_none() && !crate::cache::lock(&own).is_empty() {
+        if deferred.is_none() && !crate::cache::lock(cell).is_empty() {
             let env = exec::Env { private: w.schema_changed(), params: &[], tx_control: false, in_use: None, ..env };
-            foreign::check_deferred(w, env, &own, true)?;
+            foreign::check_deferred(w, env, cell, true)?;
         }
         if deferred.is_none() {
             temp::finish(w, exec::Env { private: w.schema_changed(), params: &[], tx_control: false, in_use: None, ..env })?;

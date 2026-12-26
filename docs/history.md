@@ -1849,3 +1849,18 @@ Pierwszy z pięciu kroków uprawnień. Decyzje właściciela: role leżą w plik
   z cudzysłowem jest u nas zapisana poprawnie, a PostgreSQL wkleja ją bez zmian i psuje dokument. Test `tables_as_xml` w `tests/money_xml.rs`, sonda `xml.sql`.
 - **Waluty (`lc_monetary`)**: w pliku jest dalej sama liczba groszy, a `SET lc_monetary = 'pl_PL'` zmienia tylko tekst (`1 234,56 zł`) i sposób jego czytania. Ustawienie jedzie razem ze strefą sesji (`SessionZone`), bo jest potrzebne w tych samych miejscach. Zapisane wyrażenia
   czytają kwoty zawsze w dolarach, a literał, który znaczyłby co innego, jest odrzucany (0A000); indeks na zamianie kwoty na tekst albo liczbę → 42P17, jak w PostgreSQL. Do Javy idą grosze i tekst (wartość 32), więc `getBigDecimal` nie zależy od waluty. Testy: `tests/money_xml.rs`, Java `MoneyXmlTest`, sonda `money.sql`.
+
+## 25f: audyt przed 0.13.0 (26 grudnia 2026)
+
+**Próba przejścia:** bazy utworzone JAR-em 0.12.0 z Maven Central (zwykła, zaszyfrowana i „po awarii”), tym razem także z typami złożonymi, zakresami, `EXCLUDE`, `inet`, `timetz`, GIN na kilku kolumnach, kolumnami wirtualnymi i własnym agregatem, dały w nowej wersji te same 8432 linie wyników. Role, polityki
+wierszy, partycje, `money`, `xml`, `pg_catalog`, `REINDEX`, `VACUUM` i odtwarzanie ze starej kopii z archiwum działają na nich od razu. 0.12.0 odmawia otwarcia formatu 29, a niezgodne wersje serwera i sterownika dają `08001`.
+
+**Aplikacje:** KZ-Stargard 392/392, RealWorld 68/68, JPetStore 98/98, Quarkus 3 i 4, Micronaut, Spring Data JDBC, Jdbi i jOOQ bez nowych problemów. Dzięki `pg_catalog` działa też `meta()` w jOOQ. Pagila (`pg_dump`): 480 z 482 instrukcji i 122 209 wierszy, razem z partycjami (w 0.12.0 było 319);
+brakuje indeksu GiST na `tsvector` i `tsvector_update_trigger`. Oryginalny generator jOOQ dla PostgreSQL potrzebuje jeszcze `information_schema._pg_truetypid`, ale mamy własny.
+
+**Audyt:** próby obejścia uprawnień i polityk (partycje wprost, widoki, `SECURITY DEFINER`, `COPY`, `query_to_xml`, `MERGE`, `ON CONFLICT`, `EXPLAIN`, funkcja w warunku) oraz mieszanki nowych funkcji na tabeli z podpartycjami nie znalazły błędów. Długie przebiegi losowe z nowymi ziarnami (26 zestawów: uszkodzone
+strony i pliki, fuzzing, zmiany schematu, partycje, uprawnienia, RLS, kilku piszących, planista 60 tys. rund) też są czyste.
+
+**Szybkość:** proste zmiany danych wróciły do poziomu 0.12.0; pomiary i wyjaśnienie reszty na końcu `benchmarks.md`.
+
+**Zależności:** `lz4_flex` 1.0 (bez `unsafe`, szybszy; stare pliki czytają się bez zmian), `proc-macro2`, `cargo audit` bez uwag. `mimalloc` zostaje przy 0.1.52: w 3.7.3 nie da się już wybrać wersji 2, a wersja 3 wywracała proces Javy.

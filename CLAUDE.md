@@ -19,10 +19,10 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (25 grudnia 2026): 0.11.0 opublikowane w Maven Central, 0.12.0 otagowane (`v0.12.0`, commit `51ac907`), właściciel klika „Publish” po zielonym zadaniu `release` (sprawdź w Maven Central). Wersje w repozytorium podbite do `0.13.0-SNAPSHOT` (Java)
-i `0.13.0` (crate-y), format 29, protokół 27. Kroki 25 są gotowe; następny krok wybiera właściciel (audyt i próby przed wydaniem 0.13.0, jak 24h, albo punkty „Bez terminu”).
+Stan (26 grudnia 2026): 0.12.0 opublikowane w Maven Central. Wersje w repozytorium podbite do `0.13.0-SNAPSHOT` (Java)
+i `0.13.0` (crate-y), format 29, protokół 27. Kroki 25 i audyt przed wydaniem (25f) są gotowe; wydanie 0.13.0 przygotowujemy, gdy zleci je właściciel.
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
-(domyślnie dolar). Następny krok: audyt przed 0.13.0.
+(domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
 - 25b: partycja musi mieć kolumny w tej samej kolejności co tabela główna (`ATTACH` z inną → 0A000; PostgreSQL pozwala); zmiana funkcji albo typu, po której wiersze należałyby do innych partycji, jest odrzucana (55000, a atrybuty typu z klucza 0A000; PostgreSQL pozwala i gubi wiersze); `ON CONFLICT DO UPDATE`, który przeniósłby wiersz do innej partycji, → 0A000 (jak PostgreSQL);
   wiersz wstawiony wprost do partycji może podać własną wartość `GENERATED ALWAYS AS IDENTITY`; JDBC pokazuje tabelę główną jako `PARTITIONED TABLE` (jak pgjdbc), a Flyway `clean` i Liquibase `dropAll` usuwają ją razem z partycjami.
@@ -94,7 +94,7 @@ nowoczesnej bazy plikowej. Główne zastosowanie: **aplikacje Java**.
 | Zależności         | Minimalne. Obecnie `crc32c`, `getrandom` (losowość z systemu: `gen_random_uuid()`, klucze i nonce) oraz `aes-gcm`, `argon2`, `zeroize` (szyfrowanie; kryptografii nie piszemy sami; czysty Rust, więc łatwa kompilacja na wszystkie systemy) i `lz4_flex` (kompresja LZ4, czysty Rust, tryb bezpieczny bez `unsafe`) oraz `snowball_stemmers_rs` (stemmery Snowball dla pełnego tekstu, wygenerowane oficjalnym kompilatorem Snowball, MIT; algorytmy najnowszego Snowball – 1.1.0 = Snowball 3.2.1, sprawdzone porównaniem plików `.sbl` z repozytorium Snowball; z polskim – decyzja właściciela, grudzień 2026, zamiast `rust-stemmers` ze starym Snowball bez polskiego; ciągnie `serde` i `serde_derive`, bez wyłączenia) i `jiff-tzdb` (0.6.0: same dane stref IANA, 207 KB, bez zależności; aktualizować przed każdym wydaniem). `icu_collator` i `icu_locale_core` (0.8.0: sortowania językowe i bez wielkości liter, ICU4X, czysty Rust, licencja Unicode-3.0; +1,6 MB na bibliotekę, +0,6 MB po spakowaniu; wersja przypięta, bo klucze w indeksach zależą od danych ICU). `icu_normalizer` (0.11.0: `normalize`, `IS NORMALIZED`; był już pośrednio przez `icu_collator`, też przypięty) i `sha2` (0.11.0: `sha256` i podobne; ta sama rodzina RustCrypto co `argon2`). W `ffi/`: `self_cell` (transakcja i wynik pożyczają |
 
 `&Db`, a uchwyt dla Javy musi trzymać bazę razem z nimi – bezpieczna „samo-referencyjna” struktura bez własnego `unsafe`)
-i `zeroize` (hasło w rejestrze otwartych baz), a na macOS i musl `mimalloc` **z cechą `v2`** (alokator, kod w C; wersja 3 wywraca proces Javy, `LibraryThreadsTest` – nie zmieniać bez tego testu na macOS i Alpine; decyzja właściciela, grudzień 2026, po pomiarze: na glibc nic nie daje, Windows niemierzony). Java: tylko JUnit w testach. Każdą nową zależność uzasadnij. **Zawsze najnowsza wersja** (sprawdź `cargo search <nazwa>`; przy dodawaniu `cargo add`, przy okazji `cargo update`). Dotyczy też Javy (faza 9). |
+i `zeroize` (hasło w rejestrze otwartych baz), a na macOS i musl `mimalloc` **z cechą `v2`** (alokator, kod w C; wersja 3 wywraca proces Javy, `LibraryThreadsTest` – nie zmieniać bez tego testu na macOS i Alpine; w crate `mimalloc` 3.7.3 cecha `v2` jest pusta i daje wersję 3, więc zostaje 0.1.52; decyzja właściciela, grudzień 2026, po pomiarze: na glibc nic nie daje, Windows niemierzony). Java: tylko JUnit w testach. Każdą nową zależność uzasadnij. **Zawsze najnowsza wersja** (sprawdź `cargo search <nazwa>`; przy dodawaniu `cargo add`, przy okazji `cargo update`). Dotyczy też Javy (faza 9). |
 | IDE | Rust: VS Code + rust-analyzer lub RustRover. Część Java (faza 9): IntelliJ IDEA. |
 
 Układ repozytorium (od fazy 9a; workspace Cargo w katalogu głównym, `cargo test` stamtąd testuje `core` i `ffi`):
@@ -139,7 +139,7 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 
 Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`), ✅ 19g `SET synchronous_commit`, krotka równa podzapytaniu, `prepareCall` dla zwykłego SQL, ✅ 19h Java 17 i 21 (JNI), ✅ 19i Spring Boot 2.7 (Hibernate 5.6, Flyway 8.5 i 9, Liquibase 4.9), ✅ 19j szybsze commity, wyszukiwanie klucza i planowanie JOIN-ów, ✅ 19k krótkie klucze w nowych indeksach (format 22), ✅ 19l `REINDEX` i `ALTER COLUMN ... RESTART` (z próby aplikacji właściciela), ✅ 19m próba przejścia z 0.6.0 i dokumenty do wydania.
 
-Przed każdym wydaniem: próba przejścia z poprzedniej wersji (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w nowej; przebieg w `docs/history.md`, 19m, 20l, 21k, 22j, 23j i 24h), `cargo update`,
+Przed każdym wydaniem: próba przejścia z poprzedniej wersji (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w nowej; przebieg w `docs/history.md`, 19m, 20l, 21k, 22j, 23j, 24h i 25f), `cargo update`,
 nowe dane stref (`jiff-tzdb`), `cargo audit`.
 
 ### Plan 0.8.0 (decyzja właściciela, 18 grudnia 2026): codzienny SQL i porządek w pliku
@@ -231,8 +231,9 @@ Decyzje właściciela do 25a (25 grudnia 2026): role, uprawnienia i skróty hase
 3. ✅ **25c** `pg_catalog`, możliwie cały, tylko do odczytu; typy `oid` i `reg*`, `tableoid`, `UNIQUE ... INCLUDE` (format 29; 25 grudnia 2026).
 4. ✅ **25d** Kilku piszących naraz (`concurrentWrites=true`, domyślnie wyłączone), wariant B z [`docs/writers.md`](docs/writers.md) (26 grudnia 2026).
 5. ✅ **25e** `money` i `xml`: funkcje SQL/XML, `xpath`, `XMLTABLE`, `java.sql.SQLXML` (format 29; własny parser, bez nowej zależności; 26 grudnia 2026).
+6. ✅ **25f** Audyt, próba przejścia z 0.12.0, próby z aplikacjami, odzyskana szybkość prostych zmian danych, `lz4_flex` 1.0 (26 grudnia 2026).
 
-Bez terminu: `INSERT ... ON CONFLICT DO SELECT` (nowość PostgreSQL 19, zauważona przy 25a4), `CREATE OPERATOR`, własne konfiguracje pełnego tekstu.
+Bez terminu: `INSERT ... ON CONFLICT DO SELECT` (nowość PostgreSQL 19, zauważona przy 25a4), `CREATE OPERATOR`, własne konfiguracje pełnego tekstu, a z prób 25f: `tsvector_update_trigger`, `gist` na `tsvector` (obu brakuje do pełnego wczytania Pagili) i `information_schema._pg_truetypid` (oryginalny generator jOOQ).
 
 Poza planem: dialekt MariaDB, Java 8/11.
 
@@ -789,6 +790,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   (`Shared::hot`, po 100 użyciach wspólnej, najwyżej 64 na część). Sąsiednie blokady rozdziela `cache::Padded`. Nowy wspólny stan na tej drodze: dziel na części.
 - **Szukanie nazw bez alokacji (0.10.0, 22j)**: mapy w `catalog::Known` pytaj przez `&(schema, name) as &dyn NamePair`, nie przez nowy klucz `(String, String)`, bo robi to każda instrukcja. Zmienne wątku `enum_type`, `domain` i `seqmem` mają znacznik `USED`:
   dopóki wątek nie widział typu użytkownika ani sesji, nie są ruszane. Baza bez typów użytkownika nie bierze też blokady `known` (`Objects::no_types_version`). Nową zmienną wątku ustawianą co instrukcję zrób tak samo i zmierz.
+- **Najczęstsza droga zapisu przed resztą (25f)**: `exec::execute_stmt` najpierw próbuje planu z pamięci (`shared_change`), a dopiero potem sprawdza DDL i woła `perform`, który ma ogromną ramkę stosu. Zmienne wątku czytane przy każdej instrukcji trzymaj razem w jednej (`rowlock::FLAGS`), bo każda osobna to ok. 1 ns.
 - **Rzadkie instrukcje w `Transaction::execute` (23g3)**: nową instrukcję, którą wykonuje sama transakcja, dopisz do `Prepared::drives_transaction` i `Transaction::drive`, nie jako kolejny warunek w `execute` (drugi warunek zwolnił `UPDATE` po kluczu o 9%).
 - **Przenoszenie kolumn (18v, `run::take`)**: gdy lista SELECT to same kolumny w rosnącej kolejności, wartości są przenoszone z wiersza, nie kopiowane.
 - **Bufor odpowiedzi `ffi` (18v)** ma zawsze co najmniej `REPLY` (512) bajtów; `jd_free` liczy na to przy krótszych odpowiedziach. Od 20h bufory do 64 KiB
@@ -1462,6 +1464,7 @@ Pełna historia pomiarów: [`docs/benchmarks.md`](docs/benchmarks.md), aktualne 
 - Krótkie przebiegi („get 64 KiB”, pełny skan z filtrem, `generate_series`, `WITH RECURSIVE`, odczyt skompresowanych wartości) skaczą do ±30%
   między kompilacjami tego samego kodu. Podejrzany wynik sprawdź w osobnej pętli na kilka sekund, zanim uznasz go za regresję.
 - `Value` ma mieć 32 B, `Bound` 40 B; nie powiększaj `State`, `Query` ani `Accumulator` – rzadkie warianty w `Box`.
+- Program w Ruście na macOS używa systemowego alokatora, który co jakiś czas czyta zegar: krótka pętla po wierszach bywa przez to o 8% wolniejsza bez żadnej zmiany w kodzie. Zanim uznasz to za regresję, powtórz pomiar z `mimalloc` (taki ma biblioteka dla Javy).
 - Sterownik mierz z JAR-a, nie z `target/classes`: z katalogu Java nie widzi `META-INF/versions/22` i idzie przez JNI, co udaje zwolnienie o 5–10%.
 - `jdbc/benchmark` nie obejmuje wszystkiego: przed wydaniem porównaj też `core/examples/bench.rs` z poprzednią wersją (w 20l wykrył, że `ORDER BY ... DESC LIMIT` zwolniło o 18% po 20i). Obie wersje buduj tak samo: z LTO jak w CI (`CARGO_PROFILE_RELEASE_LTO=fat`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`); bez niego nowa wygląda na wolniejszą o 5–12% (25a2).
 - Optymalizacje zawsze mierz i zapisuj nowe wyniki w `docs/benchmarks.md`, a gdy zmieniają podawane liczby, także na stronie; w README tylko, gdy zmienia się wiersz jego krótkiej tabeli.

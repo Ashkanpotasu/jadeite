@@ -1339,6 +1339,15 @@ fn create_table_as(w: &mut WriteView, env: Env, p: &Parsed, c: &CreateTableAs) -
 
 /// `stmt` = instrukcja z `p`: cała albo ta spod `EXPLAIN ANALYZE`.
 fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<Outcome> {
+    // najczęstsza droga: przed `perform`, bo ta ma ogromną ramkę stosu (uprawnienia sprawdza tu wiązanie)
+    if matches!(stmt, Statement::Insert(_) | Statement::Update(_) | Statement::Delete { .. })
+        && env.vars.is_none()
+        && env.changes.is_none()
+        && !explain::active()
+        && let Some(c) = shared_change(w, env, p)?
+    {
+        return change(w, env, &c);
+    }
     let version = w.header().schema_version;
     privileges::ddl::check(w, env, stmt)?;
     let out = perform(w, env, p, stmt)?;
@@ -1348,6 +1357,7 @@ fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Re
     Ok(out)
 }
 
+#[inline(never)]
 fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<Outcome> {
     match stmt {
         Statement::Empty | Statement::CreateExtension => {}
@@ -1456,11 +1466,6 @@ fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<
         Statement::RunScript { .. } => return Err(sql_err("0A000", "RUNSCRIPT is not supported here")), // wykonuje je `Transaction`
         Statement::Copy(c) if c.from => return Ok(Outcome { count: copy::copy_from(w, env, c)?, ..Outcome::default() }),
         Statement::Copy(c) => return copy::copy_to_ready(w, env, p, c),
-        Statement::Insert(_) | Statement::Update(_) | Statement::Delete { .. }
-            if env.vars.is_none() && env.changes.is_none() && !explain::active() && let Some(c) = shared_change(w, env, p)? =>
-        {
-            return change(w, env, &c);
-        }
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete { .. } | Statement::Merge(_) => {
             return data_change(w, env, stmt, &mut None);
         }
@@ -3410,11 +3415,16 @@ fn write_cached_row(
     }
     sc.encoded.clear();
     encode_row_into(&mut sc.encoded, t, row);
-    check_key(t, &sc.key)?;
+    let locking = rowlock::active();
+    if locking {
+        check_key(t, &sc.key)?;
+    }
     if !BTree::new(&mut *w, t.tree()).insert_new(&sc.key, &sc.encoded)? {
         return Err(duplicate(t, &t.pk_name, &t.primary_key, row));
     }
-    hold_key(t, &sc.key)?;
+    if locking {
+        hold_key(t, &sc.key)?;
+    }
     for ix in &t.indexes {
         add_index_entry_into(w, env, t, ix, &sc.key, row, &mut sc.idx_key, &mut sc.idx_val)?;
     }
