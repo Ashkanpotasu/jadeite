@@ -101,7 +101,7 @@ pub fn copy(w: &mut WriteView, env: Env, like: &Like, schema: &str, table: &str,
     let mut checks = Vec::new();
     for c in from.checks.iter().filter(|_| like.constraints) {
         let (expr, text) = to.expr(w, &c.text)?;
-        checks.push(Check { name: c.name.clone(), expr, text, not_valid: false, comment: keep(&c.comment), origin: super::catalog::Origin::Own });
+        checks.push(Check { name: c.name.clone(), expr, text, not_valid: false, comment: keep(&c.comment), oid: 0, origin: super::catalog::Origin::Own });
     }
     let (mut key, mut indexes) = (None, Vec::new());
     if like.indexes {
@@ -116,7 +116,7 @@ pub fn copy(w: &mut WriteView, env: Env, like: &Like, schema: &str, table: &str,
                 key = Some(Key { columns: names, defer: old.defer, comments: [keep(&old.comment), keep(&old.constraint_comment)] });
                 continue;
             }
-            let mut ix = Index { root: 0, compact: old.is_btree(), comment: keep(&old.comment), constraint_comment: keep(&old.constraint_comment), ..old.clone() };
+            let mut ix = Index { root: 0, compact: old.is_btree(), comment: keep(&old.comment), constraint_comment: keep(&old.constraint_comment), oid: 0, constraint_oid: 0, ..old.clone() };
             for p in &mut ix.parts {
                 match p {
                     Part::Column(c) => *c += base,

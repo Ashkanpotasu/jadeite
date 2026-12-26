@@ -450,6 +450,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateAggregate) -> Result<()> {
     let shadows = schema != catalog::DEFAULT_SCHEMA && !catalog::load_functions(&mut *w, catalog::DEFAULT_SCHEMA, &name.name.text)?.is_empty();
     let captures = old.is_none() && (!variants.is_empty() || shadows);
     let created = old.is_none();
+    new.oid = old.as_ref().map_or(0, |o| o.oid);
     new.comment = old.and_then(|o| o.comment);
     catalog::save_function(w, &new)?;
     if created {

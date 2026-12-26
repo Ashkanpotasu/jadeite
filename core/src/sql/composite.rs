@@ -57,6 +57,8 @@ pub struct CompositeDef {
     /// Numer dla następnego dodanego atrybutu.
     pub next_number: u32,
     pub comment: catalog::Comment,
+    /// Numer z `pg_catalog` ([`super::catalog::Table::oid`]).
+    pub oid: u32,
 }
 
 impl CompositeDef {

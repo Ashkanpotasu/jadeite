@@ -1814,7 +1814,7 @@ Pierwszy z pięciu kroków uprawnień. Decyzje właściciela: role leżą w plik
 ## 25c: `pg_catalog` (25 grudnia 2026)
 
 - **Skąd dane**: ok. 150 katalogów i widoków PostgreSQL 19 liczonych z naszego katalogu przy zapytaniu. Spis obiektów powstaje raz na wersję schematu, więc kolejne zapytania narzędzia (zwykle kilkanaście pod rząd) są szybkie. Wbudowane typy i funkcje mają prawdziwe numery z PostgreSQL, bo pytają o nie sterowniki.
-- **Numery obiektów**: skrót nazwy zamiast licznika w pliku. Dzięki temu stare pliki nie wymagają konwersji, a cena to nowy numer po zmianie nazwy. Obiekty `information_schema` mają numery poniżej 16384, bo narzędzia odróżniają tak obiekty użytkownika.
+- **Numery obiektów**: najpierw skrót nazwy zamiast licznika w pliku; zmienione 26 grudnia 2026, patrz „Po krokach 25”. Obiekty `information_schema` mają numery poniżej 16384, bo narzędzia odróżniają tak obiekty użytkownika.
 - **Typy**: `oid` jest zwykłym typem (także w kolumnie i tablicy), `regclass` i podobne istnieją tylko w zapytaniach i kolumnach widoków.
 - **Zapisane wyrażenia nie czytają katalogu**: inaczej `CHECK` albo indeks zmieniałby wynik po cudzym `RENAME`. Widoki mogą, bez stałych nazywających obiekty użytkownika.
 - Przy okazji: `UNIQUE (...) INCLUDE (...)`, `tableoid`, prawdziwe `TG_RELID`, zakaz nazw kolumn systemowych, `regtype` z `pg_typeof`.
@@ -1836,3 +1836,9 @@ Pierwszy z pięciu kroków uprawnień. Decyzje właściciela: role leżą w plik
 - **Java**: `java.sql.SQLXML` w obie strony, z DOM, SAX, StAX i strumieniami; dokument z bazy nie może wczytać pliku ani adresu przez zewnętrzną encję.
 - Znalezione testami losowymi: brak klasy `money_ops` w `pg_opclass`. Przy okazji z wyników PostgreSQL dla 25c: typ kolumny w indeksie GIN na tablicy i `relpages` w `pg_class`.
 - Testy: `tests/money_xml.rs` (model kwot, losowe drzewa XML, psucie dokumentów i ścieżek), nowe typy w testach skrajnych argumentów, psucia stron, `differential.rs`, `write_paths.rs`, `schema_changes.rs` i małego stosu, plik `format29_money_xml.jdt`, Java `MoneyXmlTest`, sondy `money.sql` i `xml.sql`.
+
+## Po krokach 25: zmiany po przeglądzie właściciela (26 grudnia 2026)
+
+- **Numery obiektów w pliku**: każdy obiekt dostaje numer z licznika przy utworzeniu, jak `id` z sekwencji, i zatrzymuje go po `RENAME`, `SET SCHEMA` i `CREATE OR REPLACE`. Leży w opisie obiektu obok komentarza, więc przenosi się razem z nim. Obiekty ze starszych plików zachowują numer wyliczony z nazwy. Bez numeru
+  zostają ograniczenia NOT NULL (nie mają u nas nazwy): po `RENAME COLUMN` ich numer się zmienia.
+- Znalezione testami: sekwencja ze starego pliku gubiła numer przy zmianie nazwy schematu (jej opis był kopiowany bez czytania); typy wektorów zmieniały numer po `DROP SCHEMA public`.

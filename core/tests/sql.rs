@@ -1072,7 +1072,7 @@ fn random_statements_match_reference_model() {
     }
     db.execute("DROP TABLE t", &[]).unwrap();
     let s = db.check_integrity().unwrap();
-    assert_eq!(s.entries, 1); // w katalogu został tylko licznik obiektów
+    assert_eq!(s.entries, 2); // w katalogu zostały tylko dwa liczniki: obiektów i ich numerów (`oid`)
     assert_eq!(s.free_pages + 2, s.total_pages); // wszystko inne wróciło na listę wolnych
 }
 
@@ -1264,7 +1264,7 @@ fn table_tree_grows_and_shrinks_row_by_row() {
             };
             assert_eq!(db.execute("DELETE FROM t WHERE k = $1", &[key(k).into()]).unwrap(), 1);
             if i % 50 == 0 || i > 1480 {
-                assert_eq!(db.check_integrity().unwrap().entries, 1499 - i as u64 + 3); // + 3 wpisy katalogu
+                assert_eq!(db.check_integrity().unwrap().entries, 1499 - i as u64 + 4); // + 4 wpisy katalogu
             }
         }
         assert_eq!(show(&db, "SELECT k FROM t"), "");
@@ -1747,7 +1747,7 @@ fn unique_check_indexes_and_returning() {
     db.check_integrity().unwrap();
     db.execute("DROP TABLE t", &[]).unwrap();
     let s = db.check_integrity().unwrap();
-    assert_eq!((s.entries, s.free_pages + 2), (1, s.total_pages));
+    assert_eq!((s.entries, s.free_pages + 2), (2, s.total_pages)); // zostały dwa liczniki katalogu
 }
 
 #[test]
@@ -1878,7 +1878,7 @@ fn alter_table() {
     db.execute("DROP TABLE u", &[]).unwrap();
     db.execute("DROP SEQUENCE s", &[]).unwrap();
     let s = db.check_integrity().unwrap();
-    assert_eq!((s.entries, s.free_pages + 2), (1, s.total_pages));
+    assert_eq!((s.entries, s.free_pages + 2), (2, s.total_pages)); // zostały dwa liczniki katalogu
 }
 
 /// Zmiana typu dużej tabeli z indeksami i długimi wartościami przy małym cache.

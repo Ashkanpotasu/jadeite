@@ -194,6 +194,8 @@ pub struct Function {
     /// Nazwy tabel/widoków czytanych w treści (wykrywanie pośrednich zapisów przez widoki).
     pub tables: Vec<String>,
     code: Code,
+    /// Numer z `pg_catalog` ([`super::catalog::Table::oid`]).
+    pub oid: u32,
 }
 
 /// Sparsowana treść; tu też leżą jej zapamiętane plany.
@@ -360,7 +362,7 @@ impl Function {
         let inputs = params.iter().filter(|p| p.mode.is_input()).map(|p| (p.name.clone(), p.ty)).collect();
         let vars = Vars { owner: name, list: inputs };
         let outs = Arc::new(outs);
-        Ok(Function { schema, vars, params, return_type, returns, set, row_of, outs, volatility, strict, definer: false, language, body, comment: None, direct_writes, calls, tables, code })
+        Ok(Function { schema, vars, params, return_type, returns, set, row_of, outs, volatility, strict, definer: false, language, body, comment: None, oid: 0, direct_writes, calls, tables, code })
     }
 
     /// Agregat: jego treścią są zapisane wyrażenia ([`Definition`]).
@@ -383,6 +385,7 @@ impl Function {
             language: Language::Internal,
             body: String::new(),
             comment: None,
+            oid: 0,
             direct_writes: false,
             calls,
             tables,
@@ -1831,6 +1834,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         _ => Vec::new(),
     };
     new.comment = old.as_ref().and_then(|o| o.comment.clone());
+    new.oid = old.as_ref().map_or(0, |o| o.oid);
     new.definer = c.definer;
     let checked = c.inline || !env.settings.unchecked_bodies;
     // treść może wołać tę samą funkcję, więc najpierw zapis, potem sprawdzenie; błąd i tak cofa całą instrukcję

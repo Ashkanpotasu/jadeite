@@ -41,7 +41,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Function bodies without quotes** (0.11.0): `RETURN ...` and `BEGIN ATOMIC` are checked when the function is created, but stored as text, so names are looked up again at each call. PostgreSQL links them to the tables, so there dropping such a table is refused.
 - **`USING hash`** (0.11.0) creates a B-tree index.
 - **[`pg_catalog`](features.md#system-catalog)** (0.13.0) is read-only.
-    - Object numbers (`oid`) come from names: renaming a table changes its number, so do not store the numbers.
+    - The number (`oid`) of a `NOT NULL` constraint changes when its column is renamed. All other objects keep their numbers.
     - `CHECK`, `DEFAULT`, indexes, generated columns, `WHEN` of triggers and defaults of function parameters cannot read the catalog (`0A000`). A view can, but it cannot contain a constant such as `'person'::regclass` for one of your own objects.
     - Expressions are shown as you wrote them, so `pg_get_viewdef` and `pg_get_constraintdef` differ from PostgreSQL in brackets, casts and line breaks.
     - `pg_operator`, `pg_amop` and `pg_amproc` are empty. There are no statistics (`pg_stats`), and views about replication, locks and progress have no rows. `ctid`, `xmin` and other system columns except `tableoid` cannot be read.

@@ -33,6 +33,8 @@ pub struct DomainCheck {
     /// dopóki `VALIDATE CONSTRAINT` ich nie zatwierdzi).
     pub validated: bool,
     pub comment: catalog::Comment,
+    /// Numer z `pg_catalog` ([`super::catalog::Table::oid`]).
+    pub oid: u32,
 }
 
 /// Definicja domeny w katalogu.
@@ -52,9 +54,16 @@ pub struct DomainDef {
     pub default: Option<String>,
     pub checks: Vec<DomainCheck>,
     pub comment: catalog::Comment,
+    /// Numer z `pg_catalog` ([`super::catalog::Table::oid`]).
+    pub oid: u32,
 }
 
 impl DomainDef {
+    /// Miejsca na numery, w kolejności z pliku.
+    pub fn oids(&mut self) -> Vec<&mut u32> {
+        std::iter::once(&mut self.oid).chain(self.checks.iter_mut().map(|c| &mut c.oid)).collect()
+    }
+
     pub fn display_name(&self) -> String {
         catalog::display_object(&self.schema, &self.name)
     }

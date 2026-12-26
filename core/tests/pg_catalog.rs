@@ -291,6 +291,101 @@ fn catalog_follows_changes() {
     assert_eq!(rows(&s, "SELECT last_value FROM pg_sequences"), "2");
 }
 
+/// Wszystkie numery obiektów użytkownika poza NOT NULL, które nie ma u nas nazwy.
+const NUMBERS: &str = "SELECT 'c', oid, relkind::text FROM pg_class WHERE oid > 16383 UNION ALL SELECT 't', oid, typtype::text FROM pg_type WHERE oid > 16383 \
+    UNION ALL SELECT 'p', oid, '' FROM pg_proc WHERE oid > 16383 UNION ALL SELECT 'r', oid, contype::text FROM pg_constraint WHERE contype <> 'n' \
+    UNION ALL SELECT 'g', oid, '' FROM pg_trigger UNION ALL SELECT 'n', oid, '' FROM pg_namespace UNION ALL SELECT 'l', oid, '' FROM pg_collation \
+    UNION ALL SELECT 'y', oid, '' FROM pg_policy ORDER BY 1, 2";
+
+/// Numer obiektu zostaje po zmianie nazwy, schematu i definicji, a nowy obiekt o starej nazwie dostaje inny.
+#[test]
+fn numbers_survive_renames() {
+    let db = Db::memory().unwrap();
+    let s = db.session();
+    run(&s, SCHEMA);
+    run(&s, &["CREATE COLLATION ci (provider = icu, locale = 'und', deterministic = true)", "CREATE CONSTRAINT TRIGGER late AFTER INSERT ON par DEFERRABLE FOR EACH ROW EXECUTE FUNCTION trf()"]);
+    let before = rows(&s, NUMBERS);
+    let par = rows(&s, "SELECT 'par'::regclass::oid");
+    run(&s, &[
+        "ALTER TABLE par RENAME TO people",
+        "ALTER TABLE people RENAME COLUMN code TO kod",
+        "ALTER TABLE people RENAME CONSTRAINT par_code TO people_code",
+        "ALTER TABLE people ALTER COLUMN k TYPE bigint",
+        "ALTER INDEX tags_i RENAME TO tags_index",
+        "ALTER TRIGGER tr ON people RENAME TO first",
+        "ALTER POLICY pol ON people RENAME TO policy",
+        "ALTER TYPE mood RENAME TO feeling",
+        "ALTER TYPE pair SET SCHEMA app",
+        "ALTER DOMAIN email RENAME TO mail",
+        "ALTER FUNCTION twice(int, int) RENAME TO times",
+        "CREATE OR REPLACE FUNCTION times(x int, y int DEFAULT 2) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT y * x'",
+        "CREATE OR REPLACE TRIGGER first BEFORE INSERT ON people FOR EACH ROW EXECUTE FUNCTION trf()",
+        "ALTER VIEW v RENAME TO v2",
+        "CREATE OR REPLACE VIEW v2 AS SELECT id, kod AS code, 1 AS one FROM people",
+        "ALTER MATERIALIZED VIEW mv RENAME TO mv2",
+        "REFRESH MATERIALIZED VIEW mv2",
+        "ALTER COLLATION ci SET SCHEMA app",
+        "ALTER SEQUENCE app.\"Chi_id_seq\" RESTART WITH 5",
+        "ALTER TABLE app.\"Chi\" SET SCHEMA public",
+        "ALTER SCHEMA app RENAME TO app2",
+        "COMMENT ON SCHEMA app2 IS 'x'",
+        "ALTER TABLE partd RENAME TO rest",
+        "TRUNCATE people RESTART IDENTITY CASCADE",
+        "REINDEX TABLE people",
+        "VACUUM",
+    ]);
+    assert_eq!(rows(&s, NUMBERS), before);
+    assert_eq!(rows(&s, &format!("SELECT {par}::oid::regclass, 'people'::regclass::oid = {par}")), "people|true");
+    run(&s, &["DROP TABLE rest", "CREATE TABLE rest (a int)", "CREATE TABLE par (a int)"]);
+    assert_eq!(rows(&s, &format!("SELECT count(*) FROM pg_class WHERE oid = {par}")), "1");
+    let last = "SELECT max(oid::bigint) = 'par'::regclass::oid::bigint FROM pg_class";
+    assert_eq!(rows(&s, last), "true");
+    // wycofane utworzenie nic nie zmienia
+    let mut tx = s.begin().unwrap();
+    tx.execute("CREATE TABLE lost (a int PRIMARY KEY)", &[]).unwrap();
+    tx.rollback();
+    assert_eq!(rows(&s, last), "true");
+}
+
+/// Pliki sprzed numerów: numer pochodzi z nazwy i zostaje na stałe przy pierwszej zmianie obiektu.
+#[test]
+fn older_files_keep_their_numbers() {
+    for name in ["format24.jdt", "format25.jdt", "format26.jdt", "format29_partitions.jdt", "format29_policies.jdt"] {
+        let source = fixture().with_file_name(name);
+        assert!(source.exists(), "{name}");
+        let path = std::env::temp_dir().join(format!("jadeite-numbers-{}-{name}", std::process::id()));
+        std::fs::copy(source, &path).unwrap();
+        let open = || Db::open(&path).unwrap();
+        let db = open();
+        let before = rows(&db.session(), NUMBERS);
+        db.close().unwrap();
+        let db = open();
+        {
+            let s = db.session();
+            assert_eq!(rows(&s, NUMBERS), before, "{name}");
+            let tables = try_rows(&s, "SELECT oid::regclass::text FROM pg_class WHERE relkind IN ('r', 'p') AND oid > 16383 ORDER BY oid").unwrap();
+            assert!(!tables.is_empty(), "{name}");
+            for (i, t) in tables.iter().enumerate() {
+                run(&s, &[&format!("ALTER TABLE {t} RENAME TO renamed_{i}")]);
+            }
+            run(&s, &["ALTER SCHEMA public RENAME TO old", "CREATE SCHEMA public"]);
+            // jak w PostgreSQL: stały numer zostaje przy dawnym `public`, a nowy dostaje własny
+            assert_eq!(rows(&s, "SELECT 'old'::regnamespace::oid, 'public'::regnamespace::oid >= 16384"), "2200|true", "{name}");
+            let now = rows(&s, NUMBERS);
+            let left: Vec<_> = now.split(" ; ").filter(|l| !before.split(" ; ").any(|b| b == *l)).collect();
+            assert_eq!((left.len(), now.split(" ; ").count()), (1, before.split(" ; ").count() + 1), "{name}: {left:?}");
+        }
+        db.check_integrity().unwrap();
+        let before = rows(&db.session(), NUMBERS);
+        db.close().unwrap();
+        let db = open();
+        assert_eq!(rows(&db.session(), NUMBERS), before, "{name}");
+        db.close().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    }
+}
+
 fn fixture() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/format29_oids.jdt")
 }
@@ -321,6 +416,45 @@ fn write_format29_oids() {
         "CREATE INDEX ox ON o (x)",
         "INSERT INTO o VALUES (2, '{4294967295,NULL}', 'a'), (4294967295, NULL, 'b')",
         "CREATE VIEW w AS SELECT 'pg_class'::regclass AS r, '{text}'::regtype[]::text AS a, pg_typeof(t) AS t FROM o",
+    ]);
+    db.close().unwrap();
+}
+
+fn numbers_fixture() -> std::path::PathBuf {
+    fixture().with_file_name("format29_numbers.jdt")
+}
+
+#[test]
+fn format29_numbers_open() {
+    let path = std::env::temp_dir().join(format!("jadeite-numbers29-{}.jdt", std::process::id()));
+    std::fs::copy(numbers_fixture(), &path).unwrap();
+    let db = Db::open(&path).unwrap();
+    let s = db.session();
+    // tabela, jej klucz główny i widok; `b` powstała jako `a`, a druga `a` później
+    let list = "SELECT relname, oid FROM pg_class WHERE relkind IN ('r', 'v') AND oid > 16383 ORDER BY oid";
+    assert_eq!(rows(&s, list), "b|16384 ; v|16390 ; a|16394");
+    assert_eq!(rows(&s, "SELECT 'a[]'::regtype::oid, 'mood'::regtype::oid, 'mood[]'::regtype::oid, 'late'::regnamespace::oid, 'public'::regnamespace::oid"), "16395|16396|16397|16392|2200");
+    run(&s, &["CREATE TABLE c (a int)"]);
+    assert_eq!(rows(&s, "SELECT 'c'::regclass::oid"), "16398");
+    drop(s);
+    db.check_integrity().unwrap();
+    db.close().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+}
+
+#[test]
+#[ignore = "zapisuje plik wzorcowy; uruchamiać tylko przy zmianie formatu"]
+fn write_format29_numbers() {
+    let _ = std::fs::remove_file(numbers_fixture());
+    let db = Db::open(numbers_fixture()).unwrap();
+    run(&db.session(), &[
+        "CREATE TABLE a (id int PRIMARY KEY)",
+        "ALTER TABLE a RENAME TO b",
+        "CREATE VIEW v AS SELECT * FROM b",
+        "CREATE SCHEMA late",
+        "CREATE TABLE a (id int)",
+        "CREATE TYPE mood AS ENUM ('ok')",
     ]);
     db.close().unwrap();
 }

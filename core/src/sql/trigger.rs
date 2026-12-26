@@ -462,6 +462,8 @@ pub fn create_trigger(w: &mut WriteView, env: Env, c: &CreateTrigger) -> Result<
         disabled: false,
         inherited: false,
         comment: existing.and_then(|i| owner.triggers()[i].comment.clone()),
+        oid: existing.map_or(0, |i| owner.triggers()[i].oid),
+        constraint_oid: existing.map_or(0, |i| owner.triggers()[i].constraint_oid),
     };
     match existing {
         Some(i) => owner.triggers()[i] = tr,

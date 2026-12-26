@@ -555,7 +555,7 @@ fn index(w: &mut WriteView, env: Env, p: &Table, ix: &Index, c: &mut Table, how:
             }
         }
     }
-    let mut new = Index { root: 0, compact: ix.is_btree(), comment: None, constraint_comment: None, parent: Some(ix.name.clone()), ..ix.clone() };
+    let mut new = Index { root: 0, compact: ix.is_btree(), comment: None, constraint_comment: None, oid: 0, constraint_oid: 0, parent: Some(ix.name.clone()), ..ix.clone() };
     let to = Move { from: p, schema: &c.schema.clone(), table: &c.name.clone() };
     for part in &mut new.parts {
         if let Part::Expr(e) = part {
@@ -584,7 +584,7 @@ fn foreign(w: &mut WriteView, f: &ForeignKey, c: &mut Table) -> Result<()> {
         false => f.name.clone(),
         true => constraint_name(c, None, &[], &format!("{}_{}", c.name, join_names(&c.columns, &f.columns, "_")), "fkey")?,
     };
-    let new = ForeignKey { name, inherited: true, comment: None, ..f.clone() };
+    let new = ForeignKey { name, inherited: true, comment: None, oid: 0, ..f.clone() };
     if !new.not_valid {
         let parent = load(w, &f.schema, &f.table)?;
         each_leaf(w, c, &mut |w, leaf| check_references(w, leaf, &parent, &new))?;
@@ -602,7 +602,7 @@ pub fn clone_trigger(w: &mut WriteView, p: &Table, c: &Table, tr: &Trigger) -> R
         Some((_, text)) => Some(Move { from: p, schema: &c.schema, table: &c.name }.expr(w, text)?),
         None => None,
     };
-    Ok(Trigger { when, inherited: true, comment: None, ..tr.clone() })
+    Ok(Trigger { when, inherited: true, comment: None, oid: 0, constraint_oid: 0, ..tr.clone() })
 }
 
 // ---------------------------------------------------------------- ALTER TABLE

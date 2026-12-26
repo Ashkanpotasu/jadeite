@@ -6,7 +6,8 @@
 //! - `defs`: teksty z `pg_get_indexdef`, `pg_get_constraintdef` i podobnych;
 //! - `func`: funkcje i rzutowania, które potrzebują spisu.
 //!
-//! Numerów nie ma w pliku: numer obiektu to skrót jego nazwy, więc jest stały między uruchomieniami, ale zmiana nazwy go zmienia.
+//! Numery leżą w opisach obiektów (`Table::oid` i podobne), więc zostają po zmianie nazwy. Tylko to, czego użytkownik nie nazywa albo co jest wbudowane
+//! (role, typy wektorów, ograniczenia NOT NULL), ma numer wyliczony ze skrótu.
 
 mod columns;
 mod defs;
@@ -20,7 +21,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use super::ast::{ObjectName, TypeName, Volatility};
-use super::catalog::{self, Index, Sequence, Table, Types, View};
+use super::catalog::{self, FIRST_OID, Index, Sequence, Table, Types, View};
 use super::collation::CollationDef;
 use super::oid::{Reg, RegKind};
 use super::parser::{self, quote_ident_strict as quote_ident};
@@ -42,9 +43,6 @@ pub const PG_CATALOG: &str = "pg_catalog";
 const INFORMATION: &str = "information_schema";
 /// Numery, które PostgreSQL ma na stałe.
 const PG_CATALOG_OID: u32 = 11;
-const PUBLIC_OID: u32 = 2200;
-/// Najmniejszy numer obiektu użytkownika.
-const FIRST_OID: u32 = 16_384;
 /// Administrator (u nas rola 0).
 const ADMIN_OID: u32 = 10;
 pub const DATABASE_OID: u32 = 5;
@@ -216,7 +214,7 @@ pub struct Dump {
     type_at: HashMap<u32, usize>,
 }
 
-/// Nadaje numery: skrót nazwy, a gdy zajęty, następny wolny.
+/// Zbiera numery i nadaje te, których nie ma w pliku: skrót nazwy, a gdy zajęty, następny wolny.
 #[derive(Default)]
 struct Numbers {
     given: HashMap<(Class, String), u32>,
@@ -227,15 +225,18 @@ impl Numbers {
     fn give(&mut self, class: Class, key: String) -> u32 {
         // `information_schema` ma w PostgreSQL numery poniżej 16384, a po tym narzędzia odróżniają obiekty użytkownika
         let own = matches!(class, Class::Namespace | Class::Relation | Class::Type) && key.split('\0').next() == Some(INFORMATION);
-        let (first, span) = if own { (13_000, 3_000) } else { (FIRST_OID, (1 << 31) - FIRST_OID) };
-        let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-        let mut n = (hash ^ hash >> 32) as u32 % span;
-        while !self.taken.insert((class, n + first)) {
-            n = (n + 1) % span;
+        let oid = catalog::oid_of_name(&[&key]);
+        self.own(class, key, if own { 13_000 + oid % 3_000 } else { oid })
+    }
+
+    /// Numer obiektu z pliku. W starszych plikach pochodzi z nazwy, więc może się (bardzo rzadko) powtórzyć: wtedy następny wolny.
+    fn own(&mut self, class: Class, key: String, mut oid: u32) -> u32 {
+        while !self.taken.insert((class, oid)) {
+            oid += 1;
         }
         // typ i indeks mogą mieć u nas tę samą nazwę: znajduje ją pierwszy
-        self.given.entry((class, key)).or_insert(n + first);
-        n + first
+        self.given.entry((class, key)).or_insert(oid);
+        oid
     }
 
     fn fixed(&mut self, class: Class, key: String, oid: u32) -> u32 {
@@ -258,8 +259,8 @@ impl Dump {
         d.schemas.push((PG_CATALOG_OID, PG_CATALOG.into(), Some("system catalog schema".into())));
         d.schemas.push((n.give(Class::Namespace, INFORMATION.into()), INFORMATION.into(), None));
         for s in catalog::load_schemas(&mut *p)?.into_iter().filter(|s| seen(s)) {
-            let oid = if s == catalog::DEFAULT_SCHEMA { n.fixed(Class::Namespace, s.clone(), PUBLIC_OID) } else { n.give(Class::Namespace, s.clone()) };
-            let comment = catalog::schema_comment(&mut *p, &s)?;
+            let (oid, comment) = catalog::schema_info(&mut *p, &s)?;
+            let oid = n.own(Class::Namespace, s.clone(), oid);
             d.schemas.push((oid, s, comment));
         }
         d.tables = catalog::load_all(&mut *p)?;
@@ -280,7 +281,7 @@ impl Dump {
             if *oid == 0 { n.give(Class::Collation, key) } else { n.fixed(Class::Collation, key, *oid) };
         }
         for c in &d.collations {
-            n.give(Class::Collation, key(&c.schema, &c.name));
+            n.own(Class::Collation, key(&c.schema, &c.name), c.oid);
         }
         d.number_relations(&mut n);
         d.number_types(&mut n);
@@ -295,38 +296,35 @@ impl Dump {
 
     fn number_relations(&mut self, n: &mut Numbers) {
         let mut out = Vec::new();
-        let mut add = |schema: &str, name: &str, is: Rel, fixed: Option<u32>| {
+        let mut add = |schema: &str, name: &str, is: Rel, oid: u32| {
             let key = key(schema, name);
-            let oid = match fixed {
-                Some(oid) => n.fixed(Class::Relation, key, oid),
-                None => n.give(Class::Relation, key),
-            };
+            let oid = if oid == 0 { n.give(Class::Relation, key) } else { n.own(Class::Relation, key, oid) };
             out.push(Relation { oid, schema: schema.into(), name: name.into(), is });
         };
         for (i, c) in columns::CATALOGS.iter().enumerate() {
-            add(PG_CATALOG, c.name, Rel::System(i), Some(c.oid).filter(|o| *o != 0));
+            add(PG_CATALOG, c.name, Rel::System(i), c.oid);
         }
         for (i, name) in super::system::NAMES.iter().enumerate() {
-            add(INFORMATION, name, Rel::Information(i), None);
+            add(INFORMATION, name, Rel::Information(i), 0);
         }
         for (i, t) in self.tables.iter().enumerate() {
-            add(&t.schema, &t.name, Rel::Table(i), None);
+            add(&t.schema, &t.name, Rel::Table(i), t.oid);
             if !t.primary_key.is_empty() {
-                add(&t.schema, &t.pk_name, Rel::Key(i), None);
+                add(&t.schema, &t.pk_name, Rel::Key(i), t.pk_oids[0]);
             }
             for (j, ix) in t.indexes.iter().enumerate() {
-                add(&t.schema, &ix.name, Rel::Index(i, j), None);
+                add(&t.schema, &ix.name, Rel::Index(i, j), ix.oid);
             }
         }
         // widok zmaterializowany jest już na liście jako tabela
         for (i, v) in self.views.iter().enumerate().filter(|(_, v)| !v.materialized) {
-            add(&v.schema, &v.name, Rel::View(i), None);
+            add(&v.schema, &v.name, Rel::View(i), v.oid);
         }
         for (i, s) in self.sequences.iter().enumerate() {
-            add(&s.schema, &s.name, Rel::Sequence(i), None);
+            add(&s.schema, &s.name, Rel::Sequence(i), s.oid);
         }
         for (i, c) in self.types.composites.iter().enumerate() {
-            add(&c.schema, &c.name, Rel::Composite(i), None);
+            add(&c.schema, &c.name, Rel::Composite(i), c.oid);
         }
         self.relations = out;
     }
@@ -354,21 +352,22 @@ impl Dump {
                 "halfvec" => DataType::HalfVec(None),
                 _ => DataType::SparseVec(None),
             };
-            out.extend(TypeRow::new(n, vectors, name, 'b', 'U', Some(ty)).pair());
+            // bez schematu w skrócie: po `DROP SCHEMA public` te typy są gdzie indziej, ale to nadal te same
+            out.extend(TypeRow::new(n, vectors, name, ('b', 'U'), Some(ty), catalog::oid_of_name(&[name])).pair());
         }
         for e in &self.types.enums {
-            let row = TypeRow::new(n, &e.schema, &e.name, 'e', 'E', Some(DataType::Enum(e.id)));
+            let row = TypeRow::new(n, &e.schema, &e.name, ('e', 'E'), Some(DataType::Enum(e.id)), e.oid);
             out.extend(TypeRow { len: 4, by_value: true, align: 'i', storage: 'p', input: "enum_in".into(), ..row }.pair());
         }
         for r in &self.relations {
             let Rel::Composite(i) = r.is else { continue };
-            let row = TypeRow::new(n, &r.schema, &r.name, 'c', 'C', Some(DataType::Composite(self.types.composites[i].id)));
+            let row = TypeRow::new(n, &r.schema, &r.name, ('c', 'C'), Some(DataType::Composite(self.types.composites[i].id)), r.oid);
             out.extend(TypeRow { relation: r.oid, align: 'd', input: "record_in".into(), ..row }.pair());
         }
         // domena bierze cechy typu, na którym stoi
         for d in &self.types.domains {
             let base = out.iter().find(|t| t.ty.is_some_and(|t| t == d.root_type.general())).cloned();
-            let row = TypeRow::new(n, &d.schema, &d.name, 'd', base.as_ref().map_or('U', |b| b.category), Some(DataType::Domain(d.id)));
+            let row = TypeRow::new(n, &d.schema, &d.name, ('d', base.as_ref().map_or('U', |b| b.category)), Some(DataType::Domain(d.id)), d.oid);
             let row = match base {
                 Some(b) => TypeRow { len: b.len, by_value: b.by_value, align: b.align, storage: b.storage, ..row },
                 None => row,
@@ -377,7 +376,7 @@ impl Dump {
         }
         // typy wierszy na końcu, żeby nie zasłoniły typu o tej samej nazwie
         for r in self.relations.iter().filter(|r| matches!(r.is, Rel::Table(_) | Rel::View(_))) {
-            let row = TypeRow::new(n, &r.schema, &r.name, 'c', 'C', None);
+            let row = TypeRow::new(n, &r.schema, &r.name, ('c', 'C'), None, r.oid);
             out.extend(TypeRow { relation: r.oid, align: 'd', input: "record_in".into(), ..row }.pair());
         }
         self.type_rows = out;
@@ -385,32 +384,34 @@ impl Dump {
 
     fn number_rules(&mut self, n: &mut Numbers) {
         let mut out = Vec::new();
-        let mut add = |schema: &str, owner: &str, name: &str, is: Rule| {
-            out.push(Constraint { oid: n.give(Class::Constraint, format!("{schema}\0{owner}\0{name}")), name: name.into(), is });
+        let mut add = |oid: u32, name: &str, is: Rule| {
+            out.push(Constraint { oid: n.own(Class::Constraint, format!("{oid}"), oid), name: name.into(), is });
         };
+        // NOT NULL nie ma u nas nazwy ani wpisu w opisie
+        let unnamed = |owner: u32, column: &str| catalog::oid_of_name(&[&owner.to_string(), column]);
         for (i, t) in self.tables.iter().enumerate().filter(|(_, t)| t.materialized.is_none()) {
             if !t.primary_key.is_empty() {
-                add(&t.schema, &t.name, &t.pk_name, Rule::Key(i));
+                add(t.pk_oids[1], &t.pk_name, Rule::Key(i));
             }
             for (j, ix) in t.indexes.iter().enumerate().filter(|(_, ix)| ix.constraint) {
-                add(&t.schema, &t.name, &ix.name, Rule::Index(i, j));
+                add(ix.constraint_oid, &ix.name, Rule::Index(i, j));
             }
             for (j, f) in t.foreign.iter().enumerate() {
-                add(&t.schema, &t.name, &f.name, Rule::Foreign(i, j));
+                add(f.oid, &f.name, Rule::Foreign(i, j));
             }
             for (j, c) in t.checks.iter().enumerate() {
-                add(&t.schema, &t.name, &c.name, Rule::Check(i, j));
+                add(c.oid, &c.name, Rule::Check(i, j));
             }
             for (j, c) in t.columns.iter().enumerate().filter(|(j, c)| c.not_null || t.primary_key.contains(j)) {
-                add(&t.schema, &t.name, &format!("{}_{}_not_null", t.name, c.name), Rule::NotNull(i, j));
+                add(unnamed(t.oid, &c.name), &format!("{}_{}_not_null", t.name, c.name), Rule::NotNull(i, j));
             }
         }
         for (i, d) in self.types.domains.iter().enumerate() {
             for (j, c) in d.checks.iter().enumerate() {
-                add(&d.schema, &d.name, &c.name, Rule::Domain(i, j));
+                add(c.oid, &c.name, Rule::Domain(i, j));
             }
             if d.not_null {
-                add(&d.schema, &d.name, &format!("{}_not_null", d.name), Rule::DomainNotNull(i));
+                add(unnamed(d.oid, ""), &format!("{}_not_null", d.name), Rule::DomainNotNull(i));
             }
         }
         self.constraints = out;
@@ -419,16 +420,16 @@ impl Dump {
         for (view, owner, schema, name, list) in tables.chain(views) {
             for (at, tr) in list.iter().enumerate() {
                 if tr.constraint {
-                    let oid = n.give(Class::Constraint, format!("{schema}\0{name}\0{}\0trigger", tr.name));
+                    let oid = n.own(Class::Constraint, format!("{}", tr.constraint_oid), tr.constraint_oid);
                     self.constraints.push(Constraint { oid, name: tr.name.clone(), is: Rule::Trigger(self.triggers.len()) });
                 }
-                self.triggers.push(Part { oid: n.give(Class::Trigger, format!("{schema}\0{name}\0{}", tr.name)), view, owner, at });
+                self.triggers.push(Part { oid: n.own(Class::Trigger, format!("{schema}\0{name}\0{}", tr.name), tr.oid), view, owner, at });
             }
         }
         for (at, p) in self.policies.iter().enumerate() {
             let Some(name) = catalog::PolicyName::of(&p.schema, &p.name) else { continue };
             let Some(owner) = self.tables.iter().position(|t| t.same_as(name.schema, name.table)) else { continue };
-            self.policy_rows.push(Part { oid: n.give(Class::Policy, p.name.clone()), view: false, owner, at });
+            self.policy_rows.push(Part { oid: n.own(Class::Policy, p.name.clone(), p.oid), view: false, owner, at });
         }
     }
 
@@ -444,7 +445,7 @@ impl Dump {
                 Volatility::Volatile => 'v',
             };
             out.push(Proc {
-                oid: n.give(Class::Proc, key(&f.schema, &f.signature())), schema: f.schema.clone().into(), name: f.name().to_string().into(),
+                oid: n.own(Class::Proc, key(&f.schema, &f.signature()), f.oid), schema: f.schema.clone().into(), name: f.name().to_string().into(),
                 args: Vec::new(), result: 0, kind, volatility, strict: f.strict, set: f.set, own: Some(i),
             });
         }
@@ -784,14 +785,15 @@ fn builtin_type(name: &str) -> Option<DataType> {
 }
 
 impl TypeRow {
-    fn new(n: &mut Numbers, schema: &str, name: &str, kind: char, category: char, ty: Option<DataType>) -> TypeRow {
-        let oid = n.give(Class::Type, key(schema, name));
+    /// Typ tablicy ma następny numer.
+    fn new(n: &mut Numbers, schema: &str, name: &str, (kind, category): (char, char), ty: Option<DataType>, oid: u32) -> TypeRow {
+        let oid = n.own(Class::Type, key(schema, name), oid);
         // jak w PostgreSQL: tabela `_x` obok typu `x` ma pierwszeństwo, a tablica dostaje kolejne `_`
         let mut array = format!("_{name}");
         while n.given.contains_key(&(Class::Type, key(schema, &array))) {
             array.insert(0, '_');
         }
-        let array = n.give(Class::Type, key(schema, &array));
+        let array = n.own(Class::Type, key(schema, &array), oid + 1);
         TypeRow {
             oid, schema: schema.into(), name: name.into(), kind, category, preferred: false, len: -1, by_value: false, align: 'i', storage: 'x', element: 0,
             array, relation: 0, input: format!("{name}_in"), ty,
@@ -896,17 +898,15 @@ pub fn builtin_reg(t: DataType) -> Value {
     Value::Reg(Box::new(Reg { kind: RegKind::Type, oid, text: super::enum_type::display_type_name(t).into() }))
 }
 
-/// `pg_typeof` dla typu użytkownika bez spisu: numer jest skrótem nazwy, więc zgadza się ze spisem (poza rzadką kolizją skrótów).
+/// `pg_typeof` dla typu użytkownika bez spisu.
 pub fn own_reg(t: DataType) -> Value {
-    let (schema, name) = match t.element().unwrap_or(t) {
-        DataType::Enum(id) => super::enum_type::get(id).map(|d| (d.schema.clone(), d.name.clone())),
-        DataType::Domain(id) => super::domain::get(id).map(|d| (d.schema.clone(), d.name.clone())),
-        DataType::Composite(id) => super::composite::get(id).map(|c| (c.def.schema.clone(), c.def.name.clone())),
+    let oid = match t.element().unwrap_or(t) {
+        DataType::Enum(id) => super::enum_type::get(id).map(|d| d.oid),
+        DataType::Domain(id) => super::domain::get(id).map(|d| d.oid),
+        DataType::Composite(id) => super::composite::get(id).map(|c| c.def.oid),
         _ => None,
-    }
-    .unwrap_or_default();
-    let name = if t.is_array() { format!("_{name}") } else { name };
-    let oid = Numbers::default().give(Class::Type, key(&schema, &name));
+    };
+    let oid = oid.map_or(0, |o| o + u32::from(t.is_array()));
     Value::Reg(Box::new(Reg { kind: RegKind::Type, oid, text: super::enum_type::display_type_name(t).into() }))
 }
 

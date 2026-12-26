@@ -49,7 +49,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - Sizes: `pg_relation_size`, `pg_total_relation_size`, `pg_database_size`, `pg_size_pretty`. Settings and time zones: `pg_settings`, `pg_timezone_names`.
   - The type `oid`, also in columns and arrays (a `Long` in Java), and `regclass`, `regtype`, `regproc`, `regprocedure`, `regnamespace`, `regrole` and `regcollation` in queries: `'person'::regclass`.
   - `tableoid` tells which table, or partition, a row comes from: `SELECT tableoid::regclass, * FROM sales`. `TG_RELID` is that number too.
-  - Object numbers are computed from names, so renaming an object changes its number. The file needs no conversion.
+  - Objects keep their number (`oid`) when they are renamed, moved to another schema or replaced. Objects in files from earlier versions get theirs when the file is opened, without a conversion.
 - **Several writing transactions at once**, with `;concurrentWrites=true` in the JDBC URL (off by default). A transaction that has changed something and then waits, for example for another service, no longer stops the others: 16 threads that write, wait 1 ms and write again went from 628 to 9,279 transactions per second.
   - Transactions wait for each other only over the same row, the same unique value or an exclusion constraint, as in PostgreSQL. Two transactions that wait for each other give `40P01`.
   - It applies to READ COMMITTED. SERIALIZABLE, schema changes, `TRUNCATE`, `VACUUM` and changes of vector indexes still have the database to themselves.

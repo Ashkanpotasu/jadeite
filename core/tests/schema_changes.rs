@@ -527,6 +527,26 @@ fn check_catalog(s: &Session) -> Result<(), String> {
     Ok(())
 }
 
+/// Numery wszystkich obiektów. NOT NULL nie ma u nas nazwy, więc jego numer zależy od kolumny.
+fn numbers(s: &Session) -> Result<std::collections::BTreeSet<String>, String> {
+    let list = "SELECT 'c', oid, relkind::text FROM pg_class UNION ALL SELECT 't', oid, typtype::text FROM pg_type UNION ALL SELECT 'p', oid, prokind::text FROM pg_proc \
+                UNION ALL SELECT 'r', oid, contype::text FROM pg_constraint WHERE contype <> 'n' UNION ALL SELECT 'g', oid, '' FROM pg_trigger \
+                UNION ALL SELECT 'n', oid, '' FROM pg_namespace UNION ALL SELECT 'l', oid, '' FROM pg_collation UNION ALL SELECT 'y', oid, '' FROM pg_policy";
+    Ok(read(s, list)?.into_iter().collect())
+}
+
+/// Zmiana nazwy albo schematu nie rusza numerów, a inna zmiana nie odbiera numeru niczemu, co zostało.
+fn check_numbers(sql: &str, before: &std::collections::BTreeSet<String>, after: &std::collections::BTreeSet<String>) -> Result<(), String> {
+    let renames = sql.starts_with("ALTER") && ["RENAME", "SET SCHEMA"].iter().any(|w| sql.contains(w));
+    let removes = ["DROP", "CASCADE", "DETACH"].iter().any(|w| sql.contains(w));
+    if !removes && !before.is_subset(after) || renames && before != after || sql.starts_with("DROP") && !after.is_subset(before) {
+        let gone: Vec<_> = before.difference(after).collect();
+        let new: Vec<_> = after.difference(before).collect();
+        return Err(format!("object numbers changed: gone {gone:?}, new {new:?}"));
+    }
+    Ok(())
+}
+
 /// Definicje obiektów z `pg_catalog`.
 fn definitions(s: &Session) -> Result<String, String> {
     let mut out = String::new();
@@ -620,6 +640,7 @@ fn round(seed: u64) -> Result<usize, String> {
             let s = db.session();
             act(&s, owner);
             let mut before = dump(&db, &s)?;
+            let mut known = numbers(&s)?;
             for _ in 0..25 {
                 let template = rng.pick(CHANGES);
                 let sql = fill(&mut rng, template, &names(&s));
@@ -657,6 +678,12 @@ fn round(seed: u64) -> Result<usize, String> {
                 if let Err(e) = db.check_integrity() {
                     return fail(format!("integrity: {e}"));
                 }
+                let now = numbers(&s)?;
+                let same = if undo || result.is_err() { if known == now { Ok(()) } else { Err("object numbers changed although nothing was done".into()) } } else { check_numbers(&sql, &known, &now) };
+                if let Err(e) = same {
+                    return fail(e);
+                }
+                known = now;
                 if !undo && result.is_ok() {
                     if let Err(e) = check_writes(&s) {
                         return fail(format!("cannot write: {e}"));
@@ -671,7 +698,7 @@ fn round(seed: u64) -> Result<usize, String> {
             let s = db.session();
             act(&s, owner);
             check_catalog(&s)?;
-            Ok::<_, String>(dump(db, &s)? + &definitions(&s)?)
+            Ok::<_, String>(format!("{}{}{:?}", dump(db, &s)?, definitions(&s)?, numbers(&s)?))
         };
         let before = own(&db)?;
         db.close().unwrap();

@@ -945,6 +945,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
         }
     }
     let mut tables = catalog::load_all(&mut pager)?;
+    catalog::check_oids(&mut pager, &mut tables, types.clone())?;
     for t in tables.iter_mut().filter(|t| t.is_partitioned() || t.parent.is_some()) {
         catalog::join_family(&mut pager, t)?;
         partition::check_family(t).map_err(Error::Corruption)?;

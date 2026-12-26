@@ -110,6 +110,7 @@ fn store(w: &mut WriteView, env: Env, t: &Table, name: &str, mut policy: Policy,
     let made = View::new(String::new(), full_name(t, name), text, catalog::policy_columns(), rec.deps(), Default::default(), false);
     let mut made = made.ok_or_else(|| sql_err("XX000", "policy text cannot be parsed"))?;
     made.policy = Some(policy);
+    made.oid = old.map_or(0, |o| o.oid);
     made.comment = old.and_then(|o| o.comment.clone());
     catalog::save_view(w, &made)
 }

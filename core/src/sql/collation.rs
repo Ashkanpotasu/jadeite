@@ -22,7 +22,7 @@ use crate::interrupt;
 
 /// Wersja zapisu definicji w katalogu (klucz `[7] "public" 00 nazwa`).
 /// Wersja 2 (22e) ma na końcu komentarz.
-const COLLATION_VERSION: u8 = 2;
+const COLLATION_VERSION: u8 = 3;
 const MAX_CACHE: usize = 256;
 
 /// Dostawca reguł sortowania (jak `collprovider` w PostgreSQL).
@@ -55,10 +55,12 @@ pub struct CollationDef {
     pub locale: String,
     pub deterministic: bool,
     pub comment: super::catalog::Comment,
+    /// Numer z `pg_catalog` ([`super::catalog::Table::oid`]).
+    pub oid: u32,
 }
 
 impl CollationDef {
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self, oid: u32) -> Vec<u8> {
         let mut out = vec![COLLATION_VERSION, self.provider.code(), u8::from(self.deterministic)];
         super::codec::put_varint(&mut out, self.locale.len() as u64);
         out.extend(self.locale.as_bytes());
@@ -67,6 +69,7 @@ impl CollationDef {
         let comment = self.comment.as_deref().unwrap_or_default();
         super::codec::put_varint(&mut out, comment.len() as u64);
         out.extend(comment.as_bytes());
+        out.extend_from_slice(&oid.to_le_bytes());
         out
     }
 
@@ -86,8 +89,9 @@ impl CollationDef {
         let _rules = r.string().map_err(|_| corrupt())?;
         let comment = if version >= 2 { r.string().map_err(|_| corrupt())? } else { String::new() };
         let comment = (!comment.is_empty()).then(|| comment.into());
+        let oid = if version >= 3 { super::catalog::read_oid(&mut r, &corrupt).map_err(|_| corrupt())? } else { super::catalog::oid_of_name(&[schema, name]) };
         r.finish().map_err(|_| corrupt())?;
-        Ok(CollationDef { schema: schema.to_string(), name: name.to_string(), provider, locale, deterministic: flags & 1 != 0, comment })
+        Ok(CollationDef { schema: schema.to_string(), name: name.to_string(), provider, locale, deterministic: flags & 1 != 0, comment, oid })
     }
 
     /// Zwraca skompilowane `NamedCollation` dla tej definicji.

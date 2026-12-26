@@ -43,6 +43,8 @@ pub struct EnumDef {
     pub next_label_id: u32,
     pub labels: Vec<Arc<EnumLabel>>,
     pub comment: catalog::Comment,
+    /// Numer z `pg_catalog` ([`super::catalog::Table::oid`]).
+    pub oid: u32,
 }
 
 impl EnumDef {

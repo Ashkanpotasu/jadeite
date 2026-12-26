@@ -95,6 +95,13 @@ const ON_PK_INDEX: u8 = 7;
 const ON_PK: u8 = 8;
 
 const NEXT_ID: &[u8] = &[1];
+/// Następny wolny numer `oid` ([`assign_oids`], format 29).
+const NEXT_OID: &[u8] = &[17];
+/// Pierwszy numer obiektu użytkownika, jak w PostgreSQL.
+pub const FIRST_OID: u32 = 16_384;
+pub const PUBLIC_OID: u32 = 2200;
+/// Od tego numeru zaczynają się numery wyliczone z nazwy ([`oid_of_name`]); licznik nigdy tu nie dochodzi.
+const NAMED_OIDS: u32 = 1 << 30;
 const TABLE_TAG: u8 = 2;
 const SEQUENCE_TAG: u8 = 3;
 const INDEX_TAG: u8 = 4;
@@ -110,14 +117,14 @@ const SCHEMA_MARKER: &[u8] = &[9];
 const TYPE_TAG: u8 = 10;
 const TYPE_ID_TAG: u8 = 11;
 /// Wersja 2 (22e) ma na końcu komentarz.
-const ENUM_VERSION: u8 = 2;
+const ENUM_VERSION: u8 = 3;
 /// Wersja 2 (22e) ma na końcu komentarze domeny i jej warunków.
-const DOMAIN_VERSION: u8 = 2;
+const DOMAIN_VERSION: u8 = 3;
 const TYPE_KIND_ENUM: u8 = 1;
 const TYPE_KIND_DOMAIN: u8 = 2;
 /// Typ złożony (0.12.0, 24b, format 28).
 const TYPE_KIND_COMPOSITE: u8 = 3;
-const COMPOSITE_VERSION: u8 = 1;
+const COMPOSITE_VERSION: u8 = 2;
 /// Flagi domeny w katalogu (`TYPE_TAG`).
 const DOMAIN_NOT_NULL: u8 = 1;
 const DOMAIN_DEFAULT: u8 = 2;
@@ -180,7 +187,7 @@ impl UserType {
 }
 pub const DEFAULT_SCHEMA: &str = "public";
 /// Wersja 3 (22e) ma na końcu komentarz.
-const FUNCTION_VERSION: u8 = 3;
+const FUNCTION_VERSION: u8 = 4;
 /// Język treści funkcji.
 const LANGUAGE_SQL: u8 = 1;
 const LANGUAGE_PLPGSQL: u8 = 2;
@@ -202,7 +209,7 @@ const ARG_DEFAULT: u8 = 0x80;
 /// Wersja 2 (format 24) ma na końcu wyzwalacze.
 /// Wersja 3 (format 25) ma na końcu schematy zależności i funkcji wyzwalaczy.
 /// Wersja 4 (22e) ma na końcu komentarze.
-const VIEW_VERSION: u8 = 4;
+const VIEW_VERSION: u8 = 5;
 /// Flagi widoku: `WITH LOCAL CHECK OPTION` albo `WITH CASCADED CHECK OPTION`.
 const CHECK_LOCAL: u8 = 1;
 const CHECK_CASCADED: u8 = 2;
@@ -220,7 +227,7 @@ const SECURITY_INVOKER: u8 = 8;
 /// Wersja 13 (format 28) ma za nimi indeksy zakresów i operatory ograniczeń `EXCLUDE`.
 /// Wersja 14 (format 29) ma na końcu bajt flag: [`ROW_SECURITY`], [`FORCE_ROW_SECURITY`].
 /// Wersja 15 (też format 29) ma za nim partycje ([`put_partitions`]).
-const TABLE_VERSION: u8 = 15;
+const TABLE_VERSION: u8 = 16;
 const ROW_SECURITY: u8 = 1;
 const FORCE_ROW_SECURITY: u8 = 2;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
@@ -239,7 +246,7 @@ const INCLUDE: u8 = 64;
 const COMPACT: u8 = 128;
 const ACTIONS: [Action; 5] = [Action::Nothing, Action::Restrict, Action::Cascade, Action::SetNull, Action::SetDefault];
 /// Wersja 2 (22e) ma na końcu komentarz.
-const SEQUENCE_VERSION: u8 = 2;
+const SEQUENCE_VERSION: u8 = 3;
 const NOT_NULL: u8 = 1;
 const HAS_DEFAULT: u8 = 2;
 const ALWAYS: u8 = 4;
@@ -378,6 +385,9 @@ pub struct Index {
     pub comment: Comment,
     /// Komentarz ograniczenia UNIQUE, które ma ten indeks.
     pub constraint_comment: Comment,
+    /// Numer indeksu i jego ograniczenia ([`Table::oid`]).
+    pub oid: u32,
+    pub constraint_oid: u32,
     /// Indeks partycji: nazwa indeksu tabeli nadrzędnej, którego jest częścią (w jej schemacie).
     pub parent: Option<String>,
 }
@@ -462,6 +472,8 @@ impl Index {
             calls: false,
             comment: None,
             constraint_comment: None,
+            oid: 0,
+            constraint_oid: 0,
             parent: None,
         };
         ix.refresh();
@@ -833,6 +845,7 @@ pub struct Check {
     /// Dodane z `NOT VALID`: wiersze sprzed ograniczenia mogą go nie spełniać.
     pub not_valid: bool,
     pub comment: Comment,
+    pub oid: u32,
     pub origin: Origin,
 }
 
@@ -850,6 +863,7 @@ pub struct ForeignKey {
     /// Jak w [`Check`].
     pub not_valid: bool,
     pub comment: Comment,
+    pub oid: u32,
     /// Kopia klucza tabeli nadrzędnej (w partycji).
     pub inherited: bool,
 }
@@ -876,6 +890,9 @@ pub struct Trigger {
     /// Wyłączony przez `ALTER TABLE ... DISABLE TRIGGER`.
     pub disabled: bool,
     pub comment: Comment,
+    /// Numer wyzwalacza i ograniczenia (tylko `CONSTRAINT TRIGGER`).
+    pub oid: u32,
+    pub constraint_oid: u32,
     /// Kopia wyzwalacza tabeli nadrzędnej (w partycji).
     pub inherited: bool,
 }
@@ -907,6 +924,10 @@ pub struct Table {
     pub comment: Comment,
     /// Komentarze klucza głównego: jego indeksu i samego ograniczenia.
     pub pk_comments: [Comment; 2],
+    /// Numer z `pg_catalog`, nadawany przy pierwszym zapisie opisu ([`assign_oids`]); zostaje przy zmianie nazwy. `0` = jeszcze nienadany.
+    pub oid: u32,
+    /// Numery klucza głównego: jego indeksu i samego ograniczenia.
+    pub pk_oids: [u32; 2],
     /// Związane wyrażenia kolumn wirtualnych ([`Table::bind_virtuals`]).
     pub virtuals: Arc<[(usize, BoundExpr)]>,
     /// Kopia opisu, przy której kolumny wirtualne liczy już odczyt wiersza ([`Table::computing`]).
@@ -1077,7 +1098,7 @@ impl Table {
     ) -> Table {
         checks.sort_by(|a, b| a.name.cmp(&b.name));
         let (stored, foreign, triggers) = (vec![], vec![], vec![]);
-        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows, comment: None, pk_comments: [None, None], virtuals: Arc::default(), computes: false, denied: None, row_security: false, force_security: false, scheme: None, leaves: None, parent: None, above: Arc::default(), pk_parent: None };
+        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows, comment: None, pk_comments: [None, None], oid: 0, pk_oids: [0, 0], virtuals: Arc::default(), computes: false, denied: None, row_security: false, force_security: false, scheme: None, leaves: None, parent: None, above: Arc::default(), pk_parent: None };
         t.layout();
         t
     }
@@ -1088,6 +1109,40 @@ impl Table {
         self.primary_key.clear();
         self.pk_name.clear();
         self.pk_comments = [None, None];
+        self.pk_oids = [0, 0];
+    }
+
+    /// Miejsca na numery, zawsze w tej samej kolejności: tak leżą w pliku.
+    fn oids(&mut self) -> Vec<&mut u32> {
+        let mut out = vec![&mut self.oid];
+        if !self.primary_key.is_empty() {
+            out.extend(&mut self.pk_oids);
+        }
+        for ix in &mut self.indexes {
+            out.push(&mut ix.oid);
+            if ix.constraint {
+                out.push(&mut ix.constraint_oid);
+            }
+        }
+        out.extend(self.checks.iter_mut().map(|c| &mut c.oid));
+        out.extend(self.foreign.iter_mut().map(|f| &mut f.oid));
+        out.extend(trigger_oids(&mut self.triggers));
+        out
+    }
+
+    /// Plik sprzed numerów: każdy obiekt dostaje numer z nazwy i zatrzymuje go od pierwszego zapisu opisu.
+    fn name_oids(&mut self) {
+        let (schema, name) = (self.schema.as_str(), self.name.as_str());
+        self.oid = oid_of_name(&[schema, name]);
+        if !self.primary_key.is_empty() {
+            self.pk_oids = [oid_of_name(&[schema, &self.pk_name]), oid_of_name(&[schema, name, &self.pk_name])];
+        }
+        for ix in &mut self.indexes {
+            (ix.oid, ix.constraint_oid) = (oid_of_name(&[schema, &ix.name]), if ix.constraint { oid_of_name(&[schema, name, &ix.name]) } else { 0 });
+        }
+        self.checks.iter_mut().for_each(|c| c.oid = oid_of_name(&[schema, name, &c.name]));
+        self.foreign.iter_mut().for_each(|f| f.oid = oid_of_name(&[schema, name, &f.name]));
+        name_trigger_oids(schema, name, &mut self.triggers);
     }
 
     pub fn is_partitioned(&self) -> bool {
@@ -1433,31 +1488,57 @@ fn ensure_schema_list<P: PageWrite>(pager: &mut P) -> Result<()> {
     Ok(())
 }
 
-pub fn create_schema<P: PageWrite>(pager: &mut P, name: &str) -> Result<()> {
-    ensure_schema_list(pager)?;
-    let mut k = Vec::with_capacity(1 + name.len());
-    k.push(SCHEMA_MARKER[0]);
-    k.extend_from_slice(name.as_bytes());
-    BTree::new(&mut *pager, Root::Catalog).insert(&k, &[1])?;
+/// `[1][komentarz]` w starszych plikach i przy pierwszym `public` (ma stały numer), `[2][numer u32][komentarz]` przy pozostałych.
+fn schema_entry(name: &str, data: &[u8]) -> Result<(u32, Comment)> {
+    let corrupt = || Error::Corruption(format!("malformed catalog entry of schema \"{name}\""));
+    let mut r = Reader(data);
+    let oid = match r.u8()? {
+        1 if name == DEFAULT_SCHEMA => PUBLIC_OID,
+        1 => oid_of_name(&[name]),
+        2 if r.0.starts_with(&PUBLIC_OID.to_le_bytes()) => u32::from_le_bytes(r.array()?),
+        2 => read_oid(&mut r, &corrupt)?,
+        _ => return Err(corrupt()),
+    };
+    let text = std::str::from_utf8(r.0).map_err(|_| corrupt())?;
+    Ok((oid, (!text.is_empty()).then(|| text.into())))
+}
+
+/// Numer i komentarz schematu.
+pub fn schema_info<P: PageRead>(pager: P, name: &str) -> Result<(u32, Comment)> {
+    let data = BTree::new(pager, Root::Catalog).get(&[SCHEMA_MARKER, name.as_bytes()].concat())?;
+    schema_entry(name, data.as_deref().unwrap_or(&[1]))
+}
+
+fn save_schema<P: PageWrite>(pager: &mut P, name: &str, oid: u32, comment: &Comment) -> Result<()> {
+    let text = comment.as_deref().unwrap_or_default().as_bytes();
+    let value = if oid == PUBLIC_OID && name == DEFAULT_SCHEMA { [&[1], text].concat() } else { [&[2], &oid.to_le_bytes()[..], text].concat() };
+    BTree::new(&mut *pager, Root::Catalog).insert(&[SCHEMA_MARKER, name.as_bytes()].concat(), &value)?;
     pager.header_mut().schema_version += 1;
     Ok(())
 }
 
-/// Komentarz schematu stoi w wartości jego wpisu, za bajtem `1`.
+/// Nowa nazwa schematu: wpis z tym samym numerem i komentarzem; stary usuwa wołający, gdy przeniesie obiekty.
+pub fn copy_schema<P: PageWrite>(pager: &mut P, old: &str, new: &str) -> Result<()> {
+    ensure_schema_list(pager)?;
+    let (oid, comment) = schema_info(&mut *pager, old)?;
+    save_schema(pager, new, oid, &comment)
+}
+
+pub fn create_schema<P: PageWrite>(pager: &mut P, name: &str) -> Result<()> {
+    ensure_schema_list(pager)?;
+    let oid = assigned(pager, 0)?;
+    save_schema(pager, name, oid, &None)
+}
+
 pub fn schema_comment<P: PageRead>(pager: P, name: &str) -> Result<Comment> {
-    let data = BTree::new(pager, Root::Catalog).get(&[SCHEMA_MARKER, name.as_bytes()].concat())?;
-    let Some(text) = data.as_deref().and_then(|d| d.get(1..)).filter(|t| !t.is_empty()) else { return Ok(None) };
-    let text = std::str::from_utf8(text).map_err(|_| Error::Corruption(format!("malformed catalog entry of schema \"{name}\"")))?;
-    Ok(Some(text.into()))
+    Ok(schema_info(pager, name)?.1)
 }
 
 /// Ustawia komentarz istniejącego schematu.
 pub fn comment_schema<P: PageWrite>(pager: &mut P, name: &str, comment: &Comment) -> Result<()> {
     ensure_schema_list(pager)?;
-    let value = [&[1], comment.as_deref().unwrap_or_default().as_bytes()].concat();
-    BTree::new(&mut *pager, Root::Catalog).insert(&[SCHEMA_MARKER, name.as_bytes()].concat(), &value)?;
-    pager.header_mut().schema_version += 1;
-    Ok(())
+    let (oid, _) = schema_info(&mut *pager, name)?;
+    save_schema(pager, name, oid, comment)
 }
 
 pub fn drop_schema_entry<P: PageWrite>(pager: &mut P, name: &str) -> Result<()> {
@@ -1562,7 +1643,7 @@ fn put_type(out: &mut Vec<u8>, ty: DataType) {
     put_varint(out, len.into());
 }
 
-fn encode_table(t: &Table) -> Vec<u8> {
+fn encode_table(t: &mut Table) -> Vec<u8> {
     let mut out = vec![TABLE_VERSION];
     out.extend(t.id.to_le_bytes());
     out.extend(t.root.to_le_bytes());
@@ -1737,6 +1818,7 @@ fn encode_table(t: &Table) -> Vec<u8> {
     }
     out.push(if t.row_security { ROW_SECURITY } else { 0 } | if t.force_security { FORCE_ROW_SECURITY } else { 0 });
     put_partitions(&mut out, t);
+    put_oids(&mut out, t.oids());
     out
 }
 
@@ -1898,6 +1980,92 @@ fn read_scheme(r: &mut Reader, columns: &[Column], lookup: Option<&dyn Lookup>, 
         children.push(Child { schema, name, bounds });
     }
     Ok(Scheme::new(strategy, keys, children))
+}
+
+/// Numer wyliczony z nazwy: dla obiektów ze starszych plików. Zawsze parzysty, bo następny należy do typu tablicy.
+pub fn oid_of_name(parts: &[&str]) -> u32 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for b in parts.join("\0").bytes() {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    NAMED_OIDS | ((hash ^ hash >> 32) as u32 & (NAMED_OIDS - 1) & !1)
+}
+
+/// Nadaje numery obiektom, które go jeszcze nie mają. Każdy dostaje parę: przy typach i tabelach drugi numer to typ tablicy.
+/// Numery nie wracają po usunięciu obiektu.
+fn assign_oids<P: PageWrite>(pager: &mut P, slots: Vec<&mut u32>) -> Result<()> {
+    let empty: Vec<_> = slots.into_iter().filter(|o| **o == 0).collect();
+    if empty.is_empty() {
+        return Ok(());
+    }
+    let mut cat = BTree::new(pager, Root::Catalog);
+    let mut next = match cat.get(NEXT_OID)? {
+        None => FIRST_OID,
+        Some(b) => u32::from_le_bytes(Reader(&b).array()?),
+    };
+    for slot in empty {
+        if !(FIRST_OID..NAMED_OIDS).contains(&next) {
+            return Err(Error::Corruption("object numbers exhausted".into()));
+        }
+        *slot = next;
+        next += 2;
+    }
+    cat.insert(NEXT_OID, &next.to_le_bytes())
+}
+
+/// Numery z licznika nie powtarzają się i są od niego mniejsze. Te wyliczone z nazwy (starsze pliki) mogą się powtórzyć.
+pub fn check_oids(pager: &mut dyn PageRead, tables: &mut [Table], types: Types) -> Result<()> {
+    let mut all: Vec<u32> = tables.iter_mut().flat_map(Table::oids).map(|o| *o).collect();
+    for v in &mut load_queries(&mut *pager)? {
+        all.extend(v.oids().into_iter().map(|o| *o));
+    }
+    all.extend(load_sequences(&mut *pager)?.iter().map(|s| s.oid));
+    all.extend(load_all_functions(&mut *pager)?.iter().map(|f| f.oid));
+    all.extend(load_all_collations(&mut *pager)?.iter().map(|c| c.oid));
+    all.extend(types.enums.iter().map(|e| e.oid));
+    all.extend(types.composites.iter().map(|c| c.oid));
+    for mut d in types.domains {
+        all.extend(d.oids().into_iter().map(|o| *o));
+    }
+    for s in load_schemas(&mut *pager)? {
+        all.push(schema_info(&mut *pager, &s)?.0);
+    }
+    let next = match BTree::new(&mut *pager, Root::Catalog).get(NEXT_OID)? {
+        None => FIRST_OID,
+        Some(b) => u32::from_le_bytes(Reader(&b).array()?),
+    };
+    all.retain(|o| *o < NAMED_OIDS);
+    all.sort_unstable();
+    if let Some(o) = all.windows(2).find(|w| w[0] == w[1]).map(|w| w[0]).or(all.last().copied().filter(|o| *o >= next && *o != PUBLIC_OID)) {
+        return Err(Error::Corruption(format!("object number {o} is used twice or was never given")));
+    }
+    Ok(())
+}
+
+/// `oid` albo, gdy obiekt go jeszcze nie ma, nowy numer.
+fn assigned<P: PageWrite>(pager: &mut P, mut oid: u32) -> Result<u32> {
+    assign_oids(pager, vec![&mut oid])?;
+    Ok(oid)
+}
+
+pub(super) fn read_oid(r: &mut Reader, corrupt: &dyn Fn() -> Error) -> Result<u32> {
+    let oid = u32::from_le_bytes(r.array()?);
+    if oid < FIRST_OID || oid % 2 != 0 || oid >= 1 << 31 { Err(corrupt()) } else { Ok(oid) }
+}
+
+fn trigger_oids(list: &mut [Trigger]) -> impl Iterator<Item = &mut u32> {
+    list.iter_mut().flat_map(|tr| [Some(&mut tr.oid), tr.constraint.then_some(&mut tr.constraint_oid)]).flatten()
+}
+
+fn name_trigger_oids(schema: &str, owner: &str, list: &mut [Trigger]) {
+    for tr in list {
+        tr.oid = oid_of_name(&[schema, owner, &tr.name]);
+        tr.constraint_oid = if tr.constraint { oid_of_name(&[schema, owner, &tr.name, "trigger"]) } else { 0 };
+    }
+}
+
+fn put_oids(out: &mut Vec<u8>, list: Vec<&mut u32>) {
+    list.into_iter().for_each(|o| out.extend_from_slice(&o.to_le_bytes()));
 }
 
 /// Lista komentarzy na końcu opisu: `(rodzaj, numer, komentarz)`, bez pustych.
@@ -2082,6 +2250,8 @@ fn read_triggers(r: &mut Reader, width: usize, view: bool, corrupt: &dyn Fn() ->
             args,
             disabled: has(64),
             comment: None,
+            oid: 0,
+            constraint_oid: 0,
             inherited: false,
         });
     }
@@ -2321,7 +2491,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
         }
         for _ in 0..r.len()? {
             let (name, text) = (r.string()?, r.string()?);
-            checks.push(Check { name, expr: parse_expr(&text).map_err(|_| corrupt())?, text, not_valid: false, comment: None, origin: Origin::Own });
+            checks.push(Check { name, expr: parse_expr(&text).map_err(|_| corrupt())?, text, not_valid: false, comment: None, oid: 0, origin: Origin::Own });
         }
     }
     if version >= 3 {
@@ -2330,7 +2500,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             let target = columns.iter().map(|_| r.string()).collect::<Result<_>>()?;
             let mut action = || ACTIONS.get(usize::from(r.u8()?)).copied().ok_or_else(corrupt);
             let (on_delete, on_update) = (action()?, action()?);
-            foreign.push(ForeignKey { name, columns, schema: DEFAULT_SCHEMA.to_string(), table, target, on_delete, on_update, defer: Deferral::Never, not_valid: false, comment: None, inherited: false });
+            foreign.push(ForeignKey { name, columns, schema: DEFAULT_SCHEMA.to_string(), table, target, on_delete, on_update, defer: Deferral::Never, not_valid: false, comment: None, oid: 0, inherited: false });
         }
     }
     let kind = if version < 5 { 0 } else { r.u8()? };
@@ -2508,7 +2678,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             }
         }
     }
-    r.finish()?;
+    let mut numbers = Reader(r.0);
     // sortowania kolumn rozwiązujemy po wczytaniu wersji 9 (z pełnym schematem)
     for c in &mut columns {
         if let (Some(cschema), Some(cname)) = (&c.collation_schema, &c.collation_name) {
@@ -2547,6 +2717,14 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
     t.row_security = security & ROW_SECURITY != 0;
     t.force_security = security & FORCE_ROW_SECURITY != 0;
     (t.scheme, t.parent, t.pk_parent) = (scheme, parent, pk_parent);
+    if version >= 16 {
+        for slot in t.oids() {
+            *slot = read_oid(&mut numbers, &corrupt)?;
+        }
+    } else {
+        t.name_oids();
+    }
+    numbers.finish()?;
     Ok(t)
 }
 
@@ -2723,7 +2901,9 @@ pub(super) fn new_id<P: PageWrite>(pager: &mut P, objects: &Objects) -> Result<u
 
 /// Zapisuje (nowy lub zmieniony) opis tabeli.
 pub fn save_table<P: PageWrite>(pager: &mut P, t: &Table) -> Result<()> {
-    BTree::new(&mut *pager, Root::Catalog).insert(&obj_key(TABLE_TAG, &t.schema, &t.name), &encode_table(t))?;
+    let mut t = t.clone();
+    assign_oids(pager, t.oids())?;
+    BTree::new(&mut *pager, Root::Catalog).insert(&obj_key(TABLE_TAG, &t.schema, &t.name), &encode_table(&mut t))?;
     pager.header_mut().schema_version += 1;
     Ok(())
 }
@@ -2764,7 +2944,8 @@ pub fn create<P: PageWrite>(
     if !primary_key.is_empty() {
         register_index(pager, schema, &pk_name, name)?;
     }
-    let t = Table::in_schema(id, root, schema.to_string(), name.to_string(), columns, primary_key, pk_name, vec![], vec![]);
+    let mut t = Table::in_schema(id, root, schema.to_string(), name.to_string(), columns, primary_key, pk_name, vec![], vec![]);
+    assign_oids(pager, t.oids())?;
     save_table(pager, &t)?;
     privileges::created(pager, &table_key(schema, name))?;
     Ok(t)
@@ -2884,6 +3065,7 @@ pub struct Sequence {
     /// Należy do kolumny (IDENTITY, SERIAL).
     pub owned: bool,
     pub comment: Comment,
+    pub oid: u32,
     /// Wspólny dla wszystkich, którzy używają sekwencji o tym numerze.
     pub(super) state: Arc<Mutex<SequenceState>>,
 }
@@ -2957,7 +3139,7 @@ pub fn create_sequence<P: PageWrite>(
 ) -> Result<()> {
     let id = new_id(pager, objects)?;
     let state = Arc::new(Mutex::new(SequenceState { last: options.start, called: false }));
-    save_sequence_entry(pager, &Sequence { id, schema: schema.into(), name: name.into(), options, owned, comment: None, state })?;
+    save_sequence_entry(pager, &Sequence { id, schema: schema.into(), name: name.into(), options, owned, comment: None, oid: 0, state })?;
     privileges::created(pager, &sequence_key(schema, name))
 }
 
@@ -2970,6 +3152,7 @@ pub fn save_sequence_entry<P: PageWrite>(pager: &mut P, s: &Sequence) -> Result<
     }
     out.push(u8::from(s.options.cycle) | u8::from(s.owned) << 1);
     put_comment(&mut out, &s.comment);
+    out.extend_from_slice(&assigned(pager, s.oid)?.to_le_bytes());
     BTree::new(&mut *pager, Root::Catalog).insert(&obj_key(SEQUENCE_TAG, &s.schema, &s.name), &out)?;
     pager.header_mut().schema_version += 1;
     Ok(())
@@ -2993,10 +3176,8 @@ pub fn alter_sequence<P: PageWrite>(
     drop_sequence(pager, s)?;
     create_sequence(pager, objects, &s.schema, &s.name, options, s.owned)?;
     if let Some(mut new) = load_sequence(&mut *pager, &s.schema, &s.name)? {
-        if s.comment.is_some() {
-            new.comment = s.comment.clone();
-            save_sequence_entry(pager, &new)?;
-        }
+        (new.oid, new.comment) = (s.oid, s.comment.clone());
+        save_sequence_entry(pager, &new)?;
         *lock(&new.state) = state;
         save_sequence(pager, &new)?;
     }
@@ -3005,12 +3186,9 @@ pub fn alter_sequence<P: PageWrite>(
 
 /// Przenosi sekwencję do innego schematu, zachowując jej `id` i stan.
 pub fn move_sequence<P: PageWrite>(pager: &mut P, s: &Sequence, new_schema: &str) -> Result<()> {
-    let mut cat = BTree::new(&mut *pager, Root::Catalog);
     let old_key = obj_key(SEQUENCE_TAG, &s.schema, &s.name);
-    let data = cat.get(&old_key)?.ok_or_else(|| Error::Corruption(format!("missing sequence \"{}.{}\"", s.schema, s.name)))?;
-    cat.delete(&old_key)?;
-    cat.insert(&obj_key(SEQUENCE_TAG, new_schema, &s.name), &data)?;
-    pager.header_mut().schema_version += 1;
+    BTree::new(&mut *pager, Root::Catalog).delete(&old_key)?;
+    save_sequence_entry(pager, &Sequence { schema: new_schema.into(), ..s.clone() })?;
     privileges::moved(pager, &old_key, &sequence_key(new_schema, &s.name))
 }
 
@@ -3055,6 +3233,7 @@ pub fn load_sequence<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<
     let (increment, min, max, start) = (n()?, n()?, n()?, n()?);
     let flags = r.u8()?;
     let comment = if version >= 2 { read_comment(&mut r)? } else { None };
+    let oid = if version >= 3 { read_oid(&mut r, &corrupt)? } else { oid_of_name(&[schema, name]) };
     r.finish()?;
     let mut state = SequenceState { last: start, called: false };
     if let Some(saved) = cat.get(&state_key(id))? {
@@ -3066,7 +3245,7 @@ pub fn load_sequence<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<
     if increment == 0 || !(min..=max).contains(&state.last) {
         return Err(corrupt());
     }
-    Ok(Some(Sequence { id, schema: schema.into(), name: name.into(), options, owned: flags & 2 != 0, comment, state: Arc::new(Mutex::new(state)) }))
+    Ok(Some(Sequence { id, schema: schema.into(), name: name.into(), options, owned: flags & 2 != 0, comment, oid, state: Arc::new(Mutex::new(state)) }))
 }
 
 pub fn drop_sequence<P: PageWrite>(pager: &mut P, s: &Sequence) -> Result<()> {
@@ -3149,6 +3328,8 @@ pub struct View {
     pub comment: Comment,
     /// Tyle, co kolumn.
     pub column_comments: Vec<Comment>,
+    /// Zmaterializowany pokazuje numer swojej tabeli.
+    pub oid: u32,
     /// To nie widok, tylko polityka dostępu do wierszy ([`Policy`]).
     pub policy: Option<Policy>,
 }
@@ -3180,7 +3361,7 @@ impl PolicyCommand {
     const LIST: [PolicyCommand; 5] = [PolicyCommand::All, PolicyCommand::Select, PolicyCommand::Insert, PolicyCommand::Update, PolicyCommand::Delete];
 }
 
-const POLICY_VERSION: u8 = 1;
+const POLICY_VERSION: u8 = 2;
 const PERMISSIVE: u8 = 1;
 const HAS_USING: u8 = 2;
 const HAS_CHECK: u8 = 4;
@@ -3223,17 +3404,23 @@ impl View {
         let reusable = parsed.reusable;
         let super::ast::Statement::Select(query) = parsed.stmt else { return None };
         let column_comments = vec![None; columns.len()];
-        Some(View { schema, name, text, query: *query, columns, deps, reusable, options, materialized, triggers: Vec::new(), comment: None, column_comments, policy: None })
+        Some(View { schema, name, text, query: *query, columns, deps, reusable, options, materialized, triggers: Vec::new(), comment: None, column_comments, oid: 0, policy: None })
     }
 
-    /// Przejmuje z poprzedniej postaci tego widoku to, czego nie ma w jego zapytaniu: wyzwalacze i komentarze.
+    /// Przejmuje z poprzedniej postaci tego widoku to, czego nie ma w jego zapytaniu: numer, wyzwalacze i komentarze.
     pub fn replacing(mut self, old: &View) -> View {
         self.triggers = old.triggers.clone();
+        self.oid = old.oid;
         self.comment = old.comment.clone();
         self.policy = old.policy.clone();
         // `CREATE OR REPLACE VIEW` może tylko dopisać kolumny na końcu, a zmiana nazwy zostawia ich kolejność
         self.column_comments.iter_mut().zip(&old.column_comments).for_each(|(new, old)| new.clone_from(old));
         self
+    }
+
+    /// Jak [`Table::oids`].
+    fn oids(&mut self) -> Vec<&mut u32> {
+        std::iter::once(&mut self.oid).chain(trigger_oids(&mut self.triggers)).collect()
     }
 
     /// Nazwa polityki; `None` = to widok.
@@ -3249,7 +3436,7 @@ impl View {
     }
 }
 
-fn encode_view(v: &View) -> Vec<u8> {
+fn encode_view(v: &mut View) -> Vec<u8> {
     let flags = match v.options.check {
         None => 0,
         Some(CheckOption::Local) => CHECK_LOCAL,
@@ -3281,6 +3468,7 @@ fn encode_view(v: &View) -> Vec<u8> {
     let columns = v.column_comments.iter().enumerate().map(|(i, c)| (ON_COLUMN, i, c));
     let triggers = v.triggers.iter().enumerate().map(|(i, tr)| (ON_TRIGGER, i, &tr.comment));
     put_comments(&mut out, std::iter::once((ON_SELF, 0, &v.comment)).chain(columns).chain(triggers));
+    put_oids(&mut out, v.oids());
     out
 }
 
@@ -3340,11 +3528,21 @@ pub fn decode_view(schema: &str, name: &str, data: &[u8]) -> Result<View> {
             Some(std::mem::replace(slot, text))
         })?;
     }
-    if !r.0.is_empty() || columns.is_empty() || materialized && !triggers.is_empty() {
+    if columns.is_empty() || materialized && !triggers.is_empty() {
         return Err(corrupt());
     }
     let v = View::new(schema.to_string(), name.to_string(), text, columns, deps, options, materialized).ok_or_else(corrupt)?;
-    Ok(View { triggers, comment, column_comments, ..v })
+    let mut v = View { triggers, comment, column_comments, ..v };
+    if version >= 5 {
+        for slot in v.oids() {
+            *slot = read_oid(&mut r, &corrupt)?;
+        }
+    } else {
+        v.oid = oid_of_name(&[schema, name]);
+        name_trigger_oids(schema, name, &mut v.triggers);
+    }
+    r.finish()?;
+    Ok(v)
 }
 
 /// Klucz tabeli, której dotyczy polityka spod klucza `key`; `None` = to nie polityka.
@@ -3377,6 +3575,7 @@ fn encode_policy(v: &View, p: &Policy) -> Vec<u8> {
         d.columns.iter().for_each(|c| put_str(&mut out, c));
     }
     put_comment(&mut out, &v.comment);
+    out.extend_from_slice(&v.oid.to_le_bytes());
     out
 }
 
@@ -3386,7 +3585,8 @@ fn decode_policy(name: &str, data: &[u8]) -> Result<View> {
         return Err(corrupt());
     }
     let mut r = Reader(data);
-    if r.u8()? != POLICY_VERSION {
+    let version = r.u8()?;
+    if !(1..=POLICY_VERSION).contains(&version) {
         return Err(corrupt());
     }
     let command = *PolicyCommand::LIST.get(usize::from(r.u8()?)).ok_or_else(corrupt)?;
@@ -3416,10 +3616,11 @@ fn decode_policy(name: &str, data: &[u8]) -> Result<View> {
         deps.push(Dependency { schema, relation, columns });
     }
     let comment = read_comment(&mut r)?;
+    let oid = if version >= 2 { read_oid(&mut r, &corrupt)? } else { oid_of_name(&[name]) };
     r.finish()?;
     let policy = Policy { command, permissive: flags & PERMISSIVE != 0, roles, using, check };
     let v = View::new(String::new(), name.to_string(), text, policy_columns(), deps, ViewOptions::default(), false).ok_or_else(corrupt)?;
-    Ok(View { comment, policy: Some(policy), ..v })
+    Ok(View { comment, oid, policy: Some(policy), ..v })
 }
 
 fn read_policies(pager: &mut dyn PageRead, prefix: &[u8]) -> Result<Vec<View>> {
@@ -3503,7 +3704,12 @@ pub fn load_views_in(pager: &mut dyn PageRead, schema: &str) -> Result<Vec<View>
 
 /// Zapisuje (nowy lub zmieniony) widok albo politykę.
 pub fn save_view<P: PageWrite>(pager: &mut P, v: &View) -> Result<()> {
-    let data = v.policy.as_ref().map_or_else(|| encode_view(v), |p| encode_policy(v, p));
+    let mut v = v.clone();
+    assign_oids(pager, v.oids())?;
+    let data = match &v.policy {
+        Some(p) => encode_policy(&v, p),
+        None => encode_view(&mut v),
+    };
     BTree::new(&mut *pager, Root::Catalog).insert(&query_key(&v.schema, &v.name), &data)?;
     pager.header_mut().schema_version += 1;
     Ok(())
@@ -3547,7 +3753,8 @@ pub fn load_collations_in(pager: &mut dyn PageRead, schema: &str) -> Result<Vec<
 }
 
 pub fn save_collation<P: PageWrite>(pager: &mut P, c: &CollationDef) -> Result<()> {
-    BTree::new(&mut *pager, Root::Catalog).insert(&obj_key(COLLATION_TAG, &c.schema, &c.name), &c.encode())?;
+    let oid = assigned(pager, c.oid)?;
+    BTree::new(&mut *pager, Root::Catalog).insert(&obj_key(COLLATION_TAG, &c.schema, &c.name), &c.encode(oid))?;
     pager.header_mut().schema_version += 1;
     Ok(())
 }
@@ -3594,7 +3801,7 @@ pub(super) fn function_key(f: &Function) -> Vec<u8> {
     key
 }
 
-fn encode_function(f: &Function) -> Vec<u8> {
+fn encode_function(f: &Function, oid: u32) -> Vec<u8> {
     let volatility = match f.volatility {
         Volatility::Immutable => 0,
         Volatility::Stable => 1,
@@ -3636,6 +3843,7 @@ fn encode_function(f: &Function) -> Vec<u8> {
         None => put_str(&mut out, &f.body),
     }
     put_comment(&mut out, &f.comment);
+    out.extend_from_slice(&oid.to_le_bytes());
     out
 }
 
@@ -3719,15 +3927,18 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
         let plain = params.iter().all(|p| matches!(p.mode, ArgMode::In | ArgMode::Variadic) && p.default.is_none());
         let def = read_aggregate(&mut r)?;
         let comment = read_comment(&mut r)?;
+        let oid = if version >= 4 { Some(read_oid(&mut r, &corrupt)?) } else { None };
         if flags != 0 || volatility != Volatility::Volatile || !plain || schema.is_empty() || owner.is_empty() || !r.0.is_empty() {
             return Err(corrupt());
         }
         let mut f = Function::new_aggregate(schema.to_string(), owner, params, returns, def);
         f.comment = comment;
+        f.oid = oid.unwrap_or_else(|| oid_of_name(&[schema, &f.signature()]));
         return if function_key(&f) == key { Ok(f) } else { Err(corrupt()) };
     }
     let body = r.string()?;
     let comment = if version >= 3 { read_comment(&mut r)? } else { None };
+    let oid = if version >= 4 { Some(read_oid(&mut r, &corrupt)?) } else { None };
     let outputs: Vec<&Param> = params.iter().filter(|p| p.mode.is_output()).collect();
     let fits = match returns {
         ReturnType::Record => (outputs.len() > 1) != row_of.is_some(),
@@ -3741,6 +3952,7 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
     let head = Header { schema: schema.to_string(), name: owner, params, returns, set: flags & RETURNS_SET != 0, row_of };
     let mut f = Function::new(head, volatility, flags & 1 != 0, language, body).map_err(malformed)?;
     f.comment = comment;
+    f.oid = oid.unwrap_or_else(|| oid_of_name(&[schema, &f.signature()]));
     f.definer = flags & SECURITY_DEFINER != 0;
     if function_key(&f) != key {
         return Err(corrupt());
@@ -3799,7 +4011,8 @@ pub fn load_all_functions(pager: &mut dyn PageRead) -> Result<Vec<Function>> {
 }
 
 pub fn save_function<P: PageWrite>(pager: &mut P, f: &Function) -> Result<()> {
-    BTree::new(&mut *pager, Root::Catalog).insert(&function_key(f), &encode_function(f))?;
+    let oid = assigned(pager, f.oid)?;
+    BTree::new(&mut *pager, Root::Catalog).insert(&function_key(f), &encode_function(f, oid))?;
     pager.header_mut().schema_version += 1;
     Ok(())
 }
@@ -3819,7 +4032,7 @@ fn type_id_key(id: u32) -> [u8; 5] {
     k
 }
 
-fn encode_enum(def: &EnumDef) -> Vec<u8> {
+fn encode_enum(def: &EnumDef, oid: u32) -> Vec<u8> {
     let mut out = vec![ENUM_VERSION, TYPE_KIND_ENUM];
     out.extend_from_slice(&def.id.to_le_bytes());
     out.extend_from_slice(&def.next_label_id.to_le_bytes());
@@ -3830,6 +4043,7 @@ fn encode_enum(def: &EnumDef) -> Vec<u8> {
         put_str(&mut out, &l.label);
     }
     put_comment(&mut out, &def.comment);
+    out.extend_from_slice(&oid.to_le_bytes());
     out
 }
 
@@ -3858,9 +4072,10 @@ fn decode_enum(schema: &str, name: &str, data: &[u8]) -> Result<EnumDef> {
         labels.push(Arc::new(EnumLabel { type_id: id, label_id, sort_order, label }));
     }
     let comment = if version >= 2 { read_comment(&mut r)? } else { None };
+    let oid = if version >= 3 { read_oid(&mut r, &corrupt)? } else { oid_of_name(&[schema, name]) };
     r.finish()?;
     labels.sort_by(|a, b| a.sort_order.total_cmp(&b.sort_order));
-    Ok(EnumDef { id, schema: schema.to_string(), name: name.to_string(), next_label_id, labels, comment })
+    Ok(EnumDef { id, schema: schema.to_string(), name: name.to_string(), next_label_id, labels, comment, oid })
 }
 
 pub fn alloc_type_id<P: PageWrite>(pager: &mut P, objects: &Objects) -> Result<u32> {
@@ -3868,15 +4083,8 @@ pub fn alloc_type_id<P: PageWrite>(pager: &mut P, objects: &Objects) -> Result<u
 }
 
 pub fn save_enum<P: PageWrite>(pager: &mut P, def: &EnumDef) -> Result<()> {
-    let mut cat = BTree::new(&mut *pager, Root::Catalog);
-    cat.insert(&obj_key(TYPE_TAG, &def.schema, &def.name), &encode_enum(def))?;
-    let mut target = Vec::with_capacity(def.schema.len() + 1 + def.name.len());
-    target.extend_from_slice(def.schema.as_bytes());
-    target.push(0);
-    target.extend_from_slice(def.name.as_bytes());
-    cat.insert(&type_id_key(def.id), &target)?;
-    pager.header_mut().schema_version += 1;
-    Ok(())
+    let oid = assigned(pager, def.oid)?;
+    save_type(pager, &def.schema, &def.name, def.id, &encode_enum(def, oid))
 }
 
 pub fn drop_enum<P: PageWrite>(pager: &mut P, def: &EnumDef) -> Result<()> {
@@ -3888,23 +4096,14 @@ pub fn drop_enum<P: PageWrite>(pager: &mut P, def: &EnumDef) -> Result<()> {
 }
 
 pub fn move_enum<P: PageWrite>(pager: &mut P, old: &EnumDef, new_schema: &str, new_name: &str) -> Result<EnumDef> {
-    let mut moved = old.clone();
-    moved.schema = new_schema.to_string();
-    moved.name = new_name.to_string();
-    let mut cat = BTree::new(&mut *pager, Root::Catalog);
-    cat.delete(&obj_key(TYPE_TAG, &old.schema, &old.name))?;
-    cat.insert(&obj_key(TYPE_TAG, &moved.schema, &moved.name), &encode_enum(&moved))?;
-    let mut target = Vec::with_capacity(moved.schema.len() + 1 + moved.name.len());
-    target.extend_from_slice(moved.schema.as_bytes());
-    target.push(0);
-    target.extend_from_slice(moved.name.as_bytes());
-    cat.insert(&type_id_key(moved.id), &target)?;
-    pager.header_mut().schema_version += 1;
+    let moved = EnumDef { schema: new_schema.to_string(), name: new_name.to_string(), ..old.clone() };
+    BTree::new(&mut *pager, Root::Catalog).delete(&obj_key(TYPE_TAG, &old.schema, &old.name))?;
+    save_enum(pager, &moved)?;
     privileges::moved(pager, &type_key(&old.schema, &old.name), &type_key(new_schema, new_name))?;
     Ok(moved)
 }
 
-fn encode_domain(def: &DomainDef) -> Vec<u8> {
+fn encode_domain(def: &mut DomainDef) -> Vec<u8> {
     let mut out = vec![DOMAIN_VERSION, TYPE_KIND_DOMAIN];
     out.extend_from_slice(&def.id.to_le_bytes());
     put_type(&mut out, def.base_type);
@@ -3934,6 +4133,7 @@ fn encode_domain(def: &DomainDef) -> Vec<u8> {
     }
     let checks = def.checks.iter().enumerate().map(|(i, c)| (ON_CHECK, i, &c.comment));
     put_comments(&mut out, std::iter::once((ON_SELF, 0, &def.comment)).chain(checks));
+    put_oids(&mut out, def.oids());
     out
 }
 
@@ -3970,7 +4170,7 @@ fn decode_domain_raw(schema: &str, name: &str, data: &[u8]) -> Result<DomainDef>
         }
         let cname = r.string()?;
         let expr = r.string()?;
-        checks.push(DomainCheck { name: cname, expr, validated: cf & DOMAIN_CHECK_NOT_VALID == 0, comment: None });
+        checks.push(DomainCheck { name: cname, expr, validated: cf & DOMAIN_CHECK_NOT_VALID == 0, comment: None, oid: 0 });
     }
     let mut comment = None;
     if version >= 2 {
@@ -3983,8 +4183,7 @@ fn decode_domain_raw(schema: &str, name: &str, data: &[u8]) -> Result<DomainDef>
             Some(std::mem::replace(slot, text))
         })?;
     }
-    r.finish()?;
-    Ok(DomainDef {
+    let mut def = DomainDef {
         id,
         schema: schema.to_string(),
         name: name.to_string(),
@@ -3997,7 +4196,18 @@ fn decode_domain_raw(schema: &str, name: &str, data: &[u8]) -> Result<DomainDef>
         default,
         checks,
         comment,
-    })
+        oid: 0,
+    };
+    if version >= 3 {
+        for slot in def.oids() {
+            *slot = read_oid(&mut r, &corrupt)?;
+        }
+    } else {
+        def.oid = oid_of_name(&[schema, name]);
+        def.checks.iter_mut().for_each(|c| c.oid = oid_of_name(&[schema, name, &c.name]));
+    }
+    r.finish()?;
+    Ok(def)
 }
 
 fn load_collation_for_domain<P: PageRead + ?Sized>(pager: &mut P, def: &mut DomainDef) -> Result<()> {
@@ -4070,15 +4280,10 @@ fn resolve_single_domain<P: PageRead + ?Sized>(pager: &mut P, mut def: DomainDef
 }
 
 pub fn save_domain<P: PageWrite>(pager: &mut P, def: &DomainDef) -> Result<()> {
-    let mut cat = BTree::new(&mut *pager, Root::Catalog);
-    cat.insert(&obj_key(TYPE_TAG, &def.schema, &def.name), &encode_domain(def))?;
-    let mut target = Vec::with_capacity(def.schema.len() + 1 + def.name.len());
-    target.extend_from_slice(def.schema.as_bytes());
-    target.push(0);
-    target.extend_from_slice(def.name.as_bytes());
-    cat.insert(&type_id_key(def.id), &target)?;
-    pager.header_mut().schema_version += 1;
-    Ok(())
+    let mut def = def.clone();
+    assign_oids(pager, def.oids())?;
+    let data = encode_domain(&mut def);
+    save_type(pager, &def.schema, &def.name, def.id, &data)
 }
 
 pub fn drop_domain<P: PageWrite>(pager: &mut P, def: &DomainDef) -> Result<()> {
@@ -4090,18 +4295,9 @@ pub fn drop_domain<P: PageWrite>(pager: &mut P, def: &DomainDef) -> Result<()> {
 }
 
 pub fn move_domain<P: PageWrite>(pager: &mut P, old: &DomainDef, new_schema: &str, new_name: &str) -> Result<DomainDef> {
-    let mut moved = old.clone();
-    moved.schema = new_schema.to_string();
-    moved.name = new_name.to_string();
-    let mut cat = BTree::new(&mut *pager, Root::Catalog);
-    cat.delete(&obj_key(TYPE_TAG, &old.schema, &old.name))?;
-    cat.insert(&obj_key(TYPE_TAG, &moved.schema, &moved.name), &encode_domain(&moved))?;
-    let mut target = Vec::with_capacity(moved.schema.len() + 1 + moved.name.len());
-    target.extend_from_slice(moved.schema.as_bytes());
-    target.push(0);
-    target.extend_from_slice(moved.name.as_bytes());
-    cat.insert(&type_id_key(moved.id), &target)?;
-    pager.header_mut().schema_version += 1;
+    let moved = DomainDef { schema: new_schema.to_string(), name: new_name.to_string(), ..old.clone() };
+    BTree::new(&mut *pager, Root::Catalog).delete(&obj_key(TYPE_TAG, &old.schema, &old.name))?;
+    save_domain(pager, &moved)?;
     privileges::moved(pager, &type_key(&old.schema, &old.name), &type_key(new_schema, new_name))?;
     Ok(moved)
 }
@@ -4117,7 +4313,7 @@ fn save_type<P: PageWrite>(pager: &mut P, schema: &str, name: &str, id: u32, dat
 
 /// `[wersja][rodzaj 3][id u32][następny numer varint][liczba atrybutów varint]`, na atrybut `[numer varint][nazwa][typ]
 /// [0 albo 1 + schemat i nazwa sortowania]`, na końcu komentarze.
-fn encode_composite(def: &CompositeDef) -> Vec<u8> {
+fn encode_composite(def: &CompositeDef, oid: u32) -> Vec<u8> {
     let mut out = vec![COMPOSITE_VERSION, TYPE_KIND_COMPOSITE];
     out.extend_from_slice(&def.id.to_le_bytes());
     put_varint(&mut out, def.next_number.into());
@@ -4137,13 +4333,15 @@ fn encode_composite(def: &CompositeDef) -> Vec<u8> {
     }
     let attributes = def.attributes.iter().enumerate().map(|(i, a)| (ON_COLUMN, i, &a.comment));
     put_comments(&mut out, std::iter::once((ON_SELF, 0, &def.comment)).chain(attributes));
+    out.extend_from_slice(&oid.to_le_bytes());
     out
 }
 
 fn decode_composite(schema: &str, name: &str, data: &[u8]) -> Result<CompositeDef> {
     let corrupt = || Error::Corruption(format!("malformed catalog entry of type \"{name}\""));
     let mut r = Reader(data);
-    if r.u8()? != COMPOSITE_VERSION || r.u8()? != TYPE_KIND_COMPOSITE {
+    let version = r.u8()?;
+    if !(1..=COMPOSITE_VERSION).contains(&version) || r.u8()? != TYPE_KIND_COMPOSITE {
         return Err(corrupt());
     }
     let id = u32::from_le_bytes(r.array()?);
@@ -4172,8 +4370,9 @@ fn decode_composite(schema: &str, name: &str, data: &[u8]) -> Result<CompositeDe
         };
         Some(std::mem::replace(slot, text))
     })?;
+    let oid = if version >= 2 { read_oid(&mut r, &corrupt)? } else { oid_of_name(&[schema, name]) };
     r.finish()?;
-    Ok(CompositeDef { id, schema: schema.to_string(), name: name.to_string(), attributes, next_number, comment })
+    Ok(CompositeDef { id, schema: schema.to_string(), name: name.to_string(), attributes, next_number, comment, oid })
 }
 
 fn load_attribute_collations<P: PageRead + ?Sized>(pager: &mut P, def: &mut CompositeDef) -> Result<()> {
@@ -4190,7 +4389,8 @@ fn load_attribute_collations<P: PageRead + ?Sized>(pager: &mut P, def: &mut Comp
 }
 
 pub fn save_composite<P: PageWrite>(pager: &mut P, def: &CompositeDef) -> Result<()> {
-    save_type(pager, &def.schema, &def.name, def.id, &encode_composite(def))
+    let oid = assigned(pager, def.oid)?;
+    save_type(pager, &def.schema, &def.name, def.id, &encode_composite(def, oid))
 }
 
 pub fn drop_composite<P: PageWrite>(pager: &mut P, def: &CompositeDef) -> Result<()> {
