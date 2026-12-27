@@ -232,6 +232,8 @@ fn columns_of_regconfig() {
         "INSERT INTO h VALUES ('english')",
         "CREATE VIEW v AS SELECT 'english'::regconfig AS c",
     ]);
+    assert_eq!(rows(s, "SELECT min(c), max(c) = 'english'::regconfig, pg_typeof(max(c)) FROM k"), ["3748|true|oid"]);
+    assert_eq!(rows(s, "SELECT DISTINCT max(c) OVER () = 'english'::regconfig FROM k"), ["true"]);
     fails(s, "INSERT INTO k VALUES ('english')", "23505", "Key (c)=(english)");
     fails(s, "INSERT INTO h VALUES ('simple')", "23514", "");
     assert_eq!(rows(s, "SELECT k.c, h.tableoid::regclass FROM k JOIN h USING (c) JOIN v USING (c)"), ["english|h1"]);
@@ -377,19 +379,6 @@ fn owners_and_transactions() {
     }
     assert_eq!(one(s, "SELECT to_tsvector('c1', 'pg')"), "'pgsql':1");
     db.check_integrity().unwrap();
-}
-
-/// Zapytanie rosnące w pętli kończy się błędem, a nie przepełnieniem stosu.
-#[test]
-fn growing_queries_are_limited() {
-    let db = Db::memory().unwrap();
-    let s = &mut db.session();
-    for step in ["ts_rewrite(q, 'b', '!(a | b)')", "ts_rewrite(q, 'b', q)", "!!(q || 'a')", "('a' || q) <-> 'b'"] {
-        let body = format!("DECLARE q tsquery := '!(a | b)'; BEGIN FOR i IN 1..12 LOOP FOR j IN 1..200 LOOP q := {step}; EXIT WHEN length(q::text) > 200000; END LOOP; END LOOP; RAISE NOTICE '%', q @@ 'a'::tsvector; END");
-        if let Err(e) = s.execute(&format!("DO $$ {body} $$"), &[]) {
-            assert_eq!(e.sqlstate(), "54001", "{step}: {e}");
-        }
-    }
 }
 
 /// Losowe listy słów porównane z prostym modelem: najpierw synonimy, potem słowa pomijane, reszta małymi literami.

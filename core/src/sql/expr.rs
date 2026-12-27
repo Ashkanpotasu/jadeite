@@ -2336,7 +2336,13 @@ impl<'a> Binder<'a> {
                 if name.starts_with("json_agg") || name.starts_with("jsonb_agg") {
                     super::zone::depends_on_types(t, DataType::Text);
                 }
-                (Some(e), None, t, None, d)
+                match t {
+                    // jak w PostgreSQL: `regclass`, `regconfig` itd. mają min i max tylko jako `oid`
+                    DataType::Reg(_) if matches!(name, "min" | "max") => {
+                        (Some(Bound::Cast { expr: Box::new(e), to: DataType::Oid, explicit: false }), None, DataType::Oid, None, Derivation::None)
+                    }
+                    _ => (Some(e), None, t, None, d),
+                }
             }
             _ => return Err(no_match(format!("function {name} with these arguments does not exist"))),
         };

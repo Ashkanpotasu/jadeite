@@ -28,7 +28,9 @@ pub(crate) const MAX_POSITIONS: usize = 256;
 /// Największy odstęp w `<N>`.
 pub(crate) const MAX_DISTANCE: u16 = 1 << 14;
 /// Najwyższe drzewo `tsquery` (ochrona stosu; PostgreSQL ma tu limit głębokości stosu, `54001`).
-const MAX_DEPTH: usize = 1000;
+const MAX_DEPTH: usize = 500;
+/// Najwyższe drzewo w pliku: do 0.13.0 powstawały takie do 1000 poziomów.
+const MAX_STORED_DEPTH: usize = 1000;
 /// Najwięcej operatorów czekających na jednym poziomie nawiasów (`STACKDEPTH` w PostgreSQL).
 const MAX_PENDING: usize = 32;
 
@@ -428,57 +430,79 @@ impl Node {
         }
     }
 
-    fn decode(r: &mut Reader<'_>, depth: usize) -> Option<Node> {
-        if depth > MAX_DEPTH {
-            return None;
+    /// Drzewo z zapisu, bez rekurencji: drzewo ma do [`MAX_STORED_DEPTH`] poziomów, a wątek Javy ma mały stos.
+    fn decode(r: &mut Reader<'_>) -> Option<Node> {
+        struct Open {
+            tag: u8,
+            left: usize,
+            children: Vec<Node>,
+            distances: Vec<u16>,
         }
-        Some(match r.u8().ok()? {
-            1 => {
-                let flags = r.u8().ok()?;
-                if flags > 0x1F {
-                    return None;
-                }
-                let len = r.len().ok()?;
-                if len > MAX_LEXEME {
-                    return None;
-                }
-                let word = std::str::from_utf8(r.bytes(len).ok()?).ok()?;
-                Node::Word(Operand { word: word.into(), weights: flags & 0xF, prefix: flags & 0x10 != 0 })
+        let mut open: Vec<Open> = Vec::new();
+        loop {
+            if open.len() >= MAX_STORED_DEPTH {
+                return None;
             }
-            2 => Node::Not(Box::new(Node::decode(r, depth + 1)?)),
-            tag @ (3..=5) => {
-                let n = r.len().ok()?;
-                if n < 2 || n > r.0.len() {
-                    return None;
-                }
-                let mut distances = Vec::new();
-                if tag == 5 {
-                    for _ in 1..n {
-                        let d = u16::from_le_bytes(r.array().ok()?);
-                        if d > MAX_DISTANCE {
-                            return None;
-                        }
-                        distances.push(d);
+            let mut done = match r.u8().ok()? {
+                1 => {
+                    let flags = r.u8().ok()?;
+                    if flags > 0x1F {
+                        return None;
                     }
+                    let len = r.len().ok()?;
+                    if len > MAX_LEXEME {
+                        return None;
+                    }
+                    let word = std::str::from_utf8(r.bytes(len).ok()?).ok()?;
+                    Node::Word(Operand { word: word.into(), weights: flags & 0xF, prefix: flags & 0x10 != 0 })
                 }
-                let children = (0..n).map(|_| Node::decode(r, depth + 1)).collect::<Option<Vec<_>>>()?;
-                let node = match tag {
-                    3 => Node::And(children),
-                    4 => Node::Or(children),
-                    _ => Node::Phrase(children, distances),
+                2 => {
+                    open.push(Open { tag: 2, left: 1, children: Vec::new(), distances: Vec::new() });
+                    continue;
+                }
+                tag @ (3..=5) => {
+                    let n = r.len().ok()?;
+                    if n < 2 || n > r.0.len() {
+                        return None;
+                    }
+                    let mut distances = Vec::new();
+                    if tag == 5 {
+                        for _ in 1..n {
+                            let d = u16::from_le_bytes(r.array().ok()?);
+                            if d > MAX_DISTANCE {
+                                return None;
+                            }
+                            distances.push(d);
+                        }
+                    }
+                    open.push(Open { tag, left: n, children: Vec::new(), distances });
+                    continue;
+                }
+                _ => return None,
+            };
+            // gotowy węzeł domyka każdy operator, któremu brakowało już tylko jego
+            loop {
+                let Some(top) = open.last_mut() else { return Some(done) };
+                top.children.push(done);
+                top.left -= 1;
+                if top.left > 0 {
+                    break;
+                }
+                let mut top = open.pop()?;
+                done = match top.tag {
+                    2 => Node::Not(Box::new(top.children.pop()?)),
+                    3 => Node::And(top.children),
+                    4 => Node::Or(top.children),
+                    _ => Node::Phrase(top.children, top.distances),
                 };
                 // pierwsze dziecko nie może być tym samym operatorem (postać kanoniczna – inaczej równość by kłamała)
-                let first = match &node {
-                    Node::And(c) | Node::Or(c) | Node::Phrase(c, _) => &c[0],
-                    _ => unreachable!(),
-                };
-                if std::mem::discriminant(first) == std::mem::discriminant(&node) {
+                if let Node::And(c) | Node::Or(c) | Node::Phrase(c, _) = &done
+                    && std::mem::discriminant(&c[0]) == std::mem::discriminant(&done)
+                {
                     return None;
                 }
-                node
             }
-            _ => return None,
-        })
+        }
     }
 }
 
@@ -518,7 +542,7 @@ impl TsQuery {
             r.u8().ok()?;
             return Some(TsQuery(None));
         }
-        Some(TsQuery(Some(Arc::new(Node::decode(r, 1)?))))
+        Some(TsQuery(Some(Arc::new(Node::decode(r)?))))
     }
 }
 
@@ -915,7 +939,7 @@ pub(crate) fn parse_web(text: &str, operand: &mut dyn FnMut(&str) -> Result<Part
     TsQuery::new(any.and_then(|p| p.node))
 }
 
-/// Najgłębsze zagnieżdżenie nawiasów i `!` razem (drzewo zostaje niższe niż [`MAX_DEPTH`]).
+/// Najgłębsze zagnieżdżenie nawiasów i `!` razem.
 const MAX_NESTING: usize = 200;
 
 /// Jeden poziom nawiasów (`makepol`): algorytm stacji rozrządowej z priorytetami PostgreSQL. `nesting` – nawiasy

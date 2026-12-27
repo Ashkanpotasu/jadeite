@@ -1,0 +1,147 @@
+SELECT * FROM ts_debug('english', 'The fast-moving cats, a@b.pl')	asciiword|Word, all ASCII|The|{english_stem}|english_stem|{}\nblank|Space symbols| |{}|<NULL>|<NULL>\nasciihword|Hyphenated word, all ASCII|fast-moving|{english_stem}|english_stem|{fast-mov}\nhword_asciipart|Hyphenated word part, all ASCII|fast|{english_stem}|english_stem|{fast}\nblank|Space symbols|-|{}|<NULL>|<NULL>\nhword_asciipart|Hyphenated word part, all ASCII|moving|{english_stem}|english_stem|{move}\nblank|Space symbols| |{}|<NULL>|<NULL>\nasciiword|Word, all ASCII|cats|{english_stem}|english_stem|{cat}\nblank|Space symbols|, |{}|<NULL>|<NULL>\nemail|Email address|a@b.pl|{simple}|simple|{a@b.pl}
+SELECT ts_debug('running')	(asciiword,"Word, all ASCII",running,{english_stem},english_stem,{run})
+SELECT * FROM ts_debug('simple', 'x') AS t(a, b, c, d, e, f)	asciiword|Word, all ASCII|x|{simple}|simple|{x}
+SELECT * FROM ts_parse('default', 'foo 12-3 <b>') WITH ORDINALITY	1|foo|1\n12| |2\n22|12|3\n21|-3|4\n12| |5\n13|<b>|6
+SELECT * FROM ts_parse(3722, 'foo 12')	1|foo\n12| \n22|12
+SELECT * FROM ts_parse('nope', 'foo 12')	ERROR 42704
+SELECT ts_parse('default', 'foo')	(1,foo)
+SELECT * FROM ts_token_type('default')	1|asciiword|Word, all ASCII\n2|word|Word, all letters\n3|numword|Word, letters and digits\n4|email|Email address\n5|url|URL\n6|host|Host\n7|sfloat|Scientific notation\n8|version|Version number\n9|hword_numpart|Hyphenated word part, letters and digits\n10|hword_part|Hyphenated word part, all letters\n11|hword_asciipart|Hyphenated word part, all ASCII\n12|blank|Space symbols\n13|tag|XML tag\n14|protocol|Protocol head\n15|numhword|Hyphenated word, letters and digits\n16|asciihword|Hyphenated word, all ASCII\n17|hword|Hyphenated word, all letters\n18|url_path|URL path\n19|file|File or path name\n20|float|Decimal notation\n21|int|Signed integer\n22|uint|Unsigned integer\n23|entity|XML entity
+SELECT * FROM ts_token_type('nope')	ERROR 42704
+SELECT ts_lexize('english_stem', 'stars'), ts_lexize('english_stem', 'a'), ts_lexize('simple', 'ABC'), ts_lexize('english_stem', NULL)	{star}|{}|{abc}|<NULL>
+SELECT ts_lexize('nope', 'stars')	ERROR 42704
+SELECT get_current_ts_config(), pg_typeof(get_current_ts_config())	english|regconfig
+SELECT * FROM ts_stat('SELECT to_tsvector(''simple'', x) FROM (VALUES (''a b a''), (''b c''), (NULL)) v(x)') ORDER BY word	a|1|2\nb|2|2\nc|1|1
+SELECT * FROM ts_stat('SELECT ''a:1A,2B c:3''::tsvector', 'a')	a|1|1
+SELECT * FROM ts_stat('SELECT ''a:1A,2B c:3''::tsvector', 'ab') ORDER BY word	a|1|2
+SELECT * FROM ts_stat('SELECT 1')	ERROR 22023
+SELECT * FROM ts_stat('SELECT ''a''::tsvector, 1')	ERROR 22023
+SELECT * FROM unnest('a:1A,2 b'::tsvector)	a|{1,2}|{A,D}\nb|<NULL>|<NULL>
+SELECT unnest('a:1A,2 b'::tsvector)	(a,"{1,2}","{A,D}")\n(b,,)
+SELECT ts_rewrite('a & b', 'a', 'c'), ts_rewrite('a & b', 'a', ''), ts_rewrite('a', 'a', ''), ts_rewrite('a & b', 'x', 'y')	'b' & 'c'|'b'||'b' & 'a'
+SELECT ts_rewrite('a & b & c', 'a & c', 'x | y')	'b' & ( 'y' | 'x' )
+SELECT ts_rewrite('a & b & c', 'c & a', 'x')	'b' & 'x'
+SELECT ts_rewrite('a:* & b', 'a', 'x'), ts_rewrite('a:A & b', 'a', 'x')	'b' & 'x'|'b' & 'x'
+SELECT ts_rewrite('a <-> b & !c', 'a <-> b', 'q'), ts_rewrite('a <2> b', 'a <-> b', 'q'), ts_rewrite('!a', 'a', '')	!'c' & 'q'|'a' <2> 'b'|
+SELECT ts_rewrite('foo & bar & qq & new & york', 'new & york', 'big & apple | nyc')	'foo' & 'bar' & 'qq' & ( 'nyc' | 'big' & 'apple' )
+SELECT 'x y'::tsvector @@ ts_rewrite('a & b & c', 'a & c', 'x & y'), 'b x y'::tsvector @@ ts_rewrite('a & b & c', 'a & c', 'x & y')	f|t
+CREATE TABLE al (t tsquery, s tsquery)	
+INSERT INTO al VALUES ('a', 'c'), ('b', 'd')	
+SELECT ts_rewrite('a & b', 'SELECT t, s FROM al')	'c' & 'd'
+SELECT ts_rewrite('a & b', 'SELECT t FROM al')	ERROR 22023
+SELECT ts_rewrite('a & b', 'SELECT 1, 2')	ERROR 22023
+SELECT to_tsvector('english', '{"a": "the fat cats", "b": ["dogs run", 5], "c": {"d": "hats"}}'::jsonb), to_tsvector('{"a": "the fat cats"}'::json)	'cat':3 'dog':5 'fat':2 'hat':8 'run':6|'cat':3 'fat':2
+SELECT to_tsvector('english', '{"b": "one two", "a": "three", "a": "four"}'::json), to_tsvector('english', '{"b": "one two", "a": "three"}'::jsonb)	'four':6 'one':1 'three':4 'two':2|'one':3 'three':1 'two':4
+SELECT jsonb_to_tsvector('english', '{"cat": "The Fat Rats", "dog": 123, "x": true}'::jsonb, '["key","numeric","boolean"]')	'123':9 'cat':5 'dog':7 'true':3 'x':1
+SELECT json_to_tsvector('simple', '{"cat": "The Fat Rats", "dog": 1.50, "n": null}'::json, '"all"'), json_to_tsvector('{"a": "cats"}', '["STRING"]')	'1.50':9 'cat':1 'dog':7 'fat':4 'n':11 'rats':5 'the':3|'cat':1
+SELECT json_to_tsvector('{"a":1}', '{}')	ERROR 22023
+SELECT json_to_tsvector('{"a":1}', '"foo"')	ERROR 22023
+SELECT json_to_tsvector('{"a":1}', '[1]')	ERROR 22023
+SELECT json_to_tsvector('{"a":1}', '[]'), json_to_tsvector('{"a":1}', 'null')	ERROR 22023
+SELECT ts_headline('english', '{"cat": "the \"fat\" cats", "n": [1, "cat"], "z": null}'::json, 'cat')	{"cat":"the \\"fat\\" <b>cats</b>","n":[1,"<b>cat</b>"],"z":null}
+SELECT ts_headline('{"z": "fat cats", "a": 1}'::jsonb, 'cat', 'StartSel=<, StopSel=>'), ts_headline('fat cats'::text, 'cat', 'StartSel=<, StopSel=>')	{"a": 1, "z": "fat <cats>"}|fat <cats>
+CREATE TEXT SEARCH DICTIONARY few (TEMPLATE = simple, Accept = false)	
+CREATE TEXT SEARCH DICTIONARY few (TEMPLATE = simple)	ERROR 23505
+CREATE TEXT SEARCH DICTIONARY eng (TEMPLATE = snowball, Language = english, StopWords = english)	
+CREATE TEXT SEARCH DICTIONARY nostop (TEMPLATE = snowball, Language = 'english')	
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = nope)	ERROR 42704
+CREATE TEXT SEARCH DICTIONARY x (Accept = false)	ERROR 42P17
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = simple, Foo = 1)	ERROR 22023
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = simple, StopWords = '../x')	ERROR 22023
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = simple, StopWords = brak)	ERROR F0000
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = snowball)	ERROR 22023
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = snowball, Language = klingon)	ERROR 42704
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = synonym)	ERROR 22023
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = thesaurus)	ERROR 22023
+SELECT ts_lexize('few', 'Cats'), ts_lexize('eng', 'the'), ts_lexize('nostop', 'the'), ts_lexize('public.nostop', 'cats')	<NULL>|{}|{the}|{cat}
+SELECT dictname, dictnamespace::regnamespace, dictinitoption FROM pg_ts_dict WHERE oid >= 16384 ORDER BY 1	eng|public|language = 'english', stopwords = 'english'\nfew|public|accept = 'false'\nnostop|public|language = 'english'
+ALTER TEXT SEARCH DICTIONARY few (Accept = true)	
+ALTER TEXT SEARCH DICTIONARY few (Foo = 1)	ERROR 22023
+ALTER TEXT SEARCH DICTIONARY few (Accept = maybe)	ERROR 42601
+SELECT ts_lexize('few', 'Cats'), dictinitoption FROM pg_ts_dict WHERE dictname = 'few'	{cats}|accept = 'true'
+ALTER TEXT SEARCH DICTIONARY few (Accept)	
+SELECT dictinitoption FROM pg_ts_dict WHERE dictname = 'few'	<NULL>
+CREATE TEXT SEARCH CONFIGURATION c1 (COPY = english)	
+CREATE TEXT SEARCH CONFIGURATION c1 (COPY = english)	ERROR 23505
+CREATE TEXT SEARCH CONFIGURATION c0 (PARSER = default)	
+CREATE TEXT SEARCH CONFIGURATION x (COPY = nope)	ERROR 42704
+CREATE TEXT SEARCH CONFIGURATION x (PARSER = nope)	ERROR 42704
+CREATE TEXT SEARCH CONFIGURATION x (COPY = english, PARSER = default)	ERROR 42601
+CREATE TEXT SEARCH CONFIGURATION x (FOO = english)	ERROR 42601
+CREATE TEXT SEARCH CONFIGURATION x	ERROR 42601
+CREATE TEXT SEARCH CONFIGURATION nope.x (COPY = english)	ERROR 3F000
+SELECT to_tsvector('c0', 'cats dogs')	
+ALTER TEXT SEARCH CONFIGURATION c0 ADD MAPPING FOR asciiword, word WITH few, eng	
+ALTER TEXT SEARCH CONFIGURATION c0 ADD MAPPING FOR word WITH simple	ERROR 23505
+ALTER TEXT SEARCH CONFIGURATION c0 ALTER MAPPING FOR nope WITH simple	ERROR 22023
+ALTER TEXT SEARCH CONFIGURATION c0 ALTER MAPPING FOR word WITH nope	ERROR 42704
+SELECT to_tsvector('c0', 'cats dogs 12')	'cats':1 'dogs':2
+ALTER TEXT SEARCH CONFIGURATION c0 ALTER MAPPING REPLACE few WITH nostop	
+SELECT to_tsvector('c0', 'the cats 12')	'cat':2 'the':1
+ALTER TEXT SEARCH CONFIGURATION c0 ALTER MAPPING FOR asciiword REPLACE nostop WITH eng	
+SELECT to_tsvector('c0', 'the cats')	'cat':2
+ALTER TEXT SEARCH CONFIGURATION c0 DROP MAPPING FOR int	ERROR 42704
+ALTER TEXT SEARCH CONFIGURATION c0 DROP MAPPING IF EXISTS FOR int	
+ALTER TEXT SEARCH CONFIGURATION c0 DROP MAPPING FOR word	
+SELECT maptokentype, mapseqno, mapdict::regdictionary FROM pg_ts_config_map WHERE mapcfg = 'c0'::regconfig ORDER BY 1, 2	1|1|eng\n1|2|eng
+SELECT cfgname, cfgnamespace::regnamespace, cfgparser FROM pg_ts_config WHERE oid >= 16384 ORDER BY 1	c0|public|3722\nc1|public|3722
+SELECT to_tsquery('c1', 'cats & the'), plainto_tsquery('c1', 'the running cats'), phraseto_tsquery('c1', 'big cats'), websearch_to_tsquery('c1', '"big cats" -dogs')	'cat'|'run' & 'cat'|'big' <-> 'cat'|'big' <-> 'cat' & !'dog'
+CREATE TABLE d (id int PRIMARY KEY, lang regconfig, body text, v tsvector GENERATED ALWAYS AS (to_tsvector('c1', body)) STORED)	
+INSERT INTO d VALUES (1, 'c1', 'the running cats'), (2, 'simple', 'running cats')	
+INSERT INTO d VALUES (3, 'nope', 'x')	ERROR 42704
+SELECT *, to_tsvector(lang, body) FROM d ORDER BY id	1|c1|the running cats|'cat':3 'run':2|'cat':3 'run':2\n2|simple|running cats|'cat':2 'run':1|'cats':2 'running':1
+SELECT id FROM d WHERE lang = 'c1'::regconfig	1
+SELECT id FROM d WHERE lang = 'c1'	ERROR 22P02
+SELECT id, lang::text, lang::oid > 0, pg_typeof(lang) FROM d ORDER BY lang::text	1|c1|t|regconfig\n2|simple|t|regconfig
+CREATE VIEW vw AS SELECT id, to_tsvector('c1', body) @@ 'cat' AS hit FROM d	
+ALTER TEXT SEARCH CONFIGURATION c1 RENAME TO c2	
+SELECT * FROM vw ORDER BY id	1|t\n2|t
+SELECT id, lang FROM d ORDER BY id	1|c2\n2|simple
+DROP TEXT SEARCH CONFIGURATION c2	ERROR 2BP01
+DROP TEXT SEARCH DICTIONARY eng	ERROR 2BP01
+CREATE SCHEMA o	
+ALTER TEXT SEARCH CONFIGURATION c2 SET SCHEMA o	
+ALTER TEXT SEARCH CONFIGURATION o.c2 SET SCHEMA nope	ERROR 3F000
+SELECT * FROM vw ORDER BY id	1|t\n2|t
+SELECT id, lang FROM d ORDER BY id	1|o.c2\n2|simple
+SELECT 'o.c2'::regconfig, 'o.nope'::regconfig	ERROR 42704
+SELECT 'c2'::regconfig	ERROR 42704
+CREATE TABLE dd (a regconfig DEFAULT 'o.c2', b regdictionary DEFAULT 'few', c regconfig[] DEFAULT '{simple,o.c2}')	
+INSERT INTO dd DEFAULT VALUES RETURNING *	o.c2|few|{simple,o.c2}
+CREATE TABLE k (c regconfig PRIMARY KEY)	
+INSERT INTO k VALUES ('english'), ('simple')	
+INSERT INTO k VALUES ('english')	ERROR 23505
+SELECT c FROM k ORDER BY c	simple\nenglish
+SELECT min(c), max(c) FROM k	3748|13267
+SELECT c::text FROM k WHERE c > 'simple'::regconfig	english
+CREATE TABLE tr (id int, lang regconfig, body text, title text, v tsvector)	
+CREATE TRIGGER tg BEFORE INSERT OR UPDATE ON tr FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger_column(v, lang, title, body)	
+INSERT INTO tr VALUES (1, 'english', 'the cats', 'dogs'), (2, 'simple', 'the cats', NULL) RETURNING v	'cat':3 'dog':1\n'cats':2 'the':1
+INSERT INTO tr VALUES (3, NULL, 'the cats', 'dogs')	ERROR 22004
+UPDATE tr SET lang = 'simple' WHERE id = 1 RETURNING v	'cat':3 'dog':1
+UPDATE tr SET body = 'the cat' WHERE id = 1 RETURNING v	'cat':3 'dogs':1 'the':2
+CREATE TABLE tw (id int, body text, v tsvector)	
+CREATE TRIGGER tg BEFORE INSERT ON tw FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger_column(v, id, body)	
+INSERT INTO tw VALUES (1, 'x')	ERROR XX000
+SHOW default_text_search_config	pg_catalog.english
+SET default_text_search_config = 'nope'	ERROR 22023
+SET default_text_search_config = 'simple';; SELECT to_tsvector('the cats'), get_current_ts_config();; SHOW default_text_search_config	'cats':2 'the':1|simple\npg_catalog.simple
+CREATE TABLE bad (b text, v tsvector GENERATED ALWAYS AS (to_tsvector(b)) STORED)	ERROR 42P17
+CREATE INDEX bad_i ON d (to_tsvector(body::regconfig, body))	ERROR 42P17
+COMMENT ON TEXT SEARCH CONFIGURATION o.c2 IS 'moja'	
+COMMENT ON TEXT SEARCH DICTIONARY few IS 'mało'	
+SELECT obj_description('o.c2'::regconfig, 'pg_ts_config'), obj_description('few'::regdictionary, 'pg_ts_dict')	moja|mało
+ALTER TEXT SEARCH CONFIGURATION nope RENAME TO x	ERROR 42704
+ALTER TEXT SEARCH DICTIONARY nope RENAME TO x	ERROR 42704
+ALTER TEXT SEARCH DICTIONARY few RENAME TO eng	ERROR 42710
+ALTER TEXT SEARCH DICTIONARY few RENAME TO less	
+ALTER TEXT SEARCH DICTIONARY less SET SCHEMA o	
+SELECT 'o.less'::regdictionary, b FROM dd	o.less|o.less
+DROP TEXT SEARCH CONFIGURATION nope	ERROR 42704
+DROP TEXT SEARCH CONFIGURATION IF EXISTS nope, nope.x	
+DROP SCHEMA o	ERROR 2BP01
+CREATE FUNCTION f(l regconfig, t text) RETURNS tsvector LANGUAGE sql IMMUTABLE AS 'SELECT to_tsvector(l, t)'	
+SELECT f('english', 'cats'), f('simple', 'cats')	'cat':1|'cats':1
+DROP TEXT SEARCH CONFIGURATION o.c2 CASCADE	
+SELECT * FROM vw	ERROR 42P01
+SELECT id, body FROM d ORDER BY id	1|the running cats\n2|running cats
+SELECT cfgname FROM pg_ts_config WHERE oid >= 16384	c0

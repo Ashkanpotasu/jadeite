@@ -58,7 +58,9 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 - Adding a column to a table could change or break existing views. A view with `NATURAL JOIN` returned other rows when both tables got a column with the same name, and a view with `USING`, or with column names written without a table, could fail with `42702`. Views now keep the columns they were created with, as in PostgreSQL, also views created with an older version.
 - `MOVE FORWARD 0` in PL/pgSQL set `FOUND` to false and `ROW_COUNT` to 0 when the cursor stood on a row; now true and 1, as in PostgreSQL.
+- A `tsquery` built in a loop with `&&`, `||`, `!!` or `<->` could overflow the stack and stop the whole Java process. Reading and building it now needs a fraction of the stack, and a new query can have at most 500 levels (`54001`).
 - `pg_range` had no column `rngcollation`.
+- `min` and `max` of `regclass`, `regtype` and similar types return `oid`, as in PostgreSQL.
 - `date_part('hour', a_date)` returned an error; it is now 0, as in PostgreSQL.
 - The detail of the error about a foreign key with incompatible column types has the wording of PostgreSQL 19.
 - `'json'::regtype` and `format_type` printed `"json"` in quotes.

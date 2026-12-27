@@ -1,0 +1,10 @@
+# ts_rewrite zostawia kolejność słów z zapytania; PostgreSQL układa je według skrótu (CRC). Znaczenie jest to samo.
+SELECT ts_rewrite('a & b', 'a', 'c'), ts_rewrite('a & b', 'a', ''), ts_rewrite('a', 'a', ''), ts_rewrite('a & b', 'x', 'y')	'c' & 'b'|'b'||'a' & 'b'
+SELECT ts_rewrite('a & b & c', 'a & c', 'x | y')	'b' & ( 'x' | 'y' )
+SELECT ts_rewrite('a:* & b', 'a', 'x'), ts_rewrite('a:A & b', 'a', 'x')	'x' & 'b'|'x' & 'b'
+SELECT ts_rewrite('a <-> b & !c', 'a <-> b', 'q'), ts_rewrite('a <2> b', 'a <-> b', 'q'), ts_rewrite('!a', 'a', '')	'q' & !'c'|'a' <2> 'b'|
+SELECT ts_rewrite('foo & bar & qq & new & york', 'new & york', 'big & apple | nyc')	'foo' & 'bar' & 'qq' & ( 'big' & 'apple' | 'nyc' )
+# Kolumna integer w miejscu regconfig: PostgreSQL bierze jej liczbę za numer konfiguracji i kończy błędem wewnętrznym XX000.
+INSERT INTO tw VALUES (1, 'x')	ERROR 42804
+# Numer konfiguracji english nadaje w PostgreSQL instalator (initdb), więc zależy od wersji.
+SELECT min(c), max(c) FROM k	3748|13012

@@ -1964,5 +1964,6 @@ Zrzut bazy Pagila wczytywał się w 25f bez dwóch instrukcji z 482. Obie dotycz
 - **Zapisane teksty**: nazwa konfiguracji to zwykły napis w wywołaniu funkcji, więc trzeba go rozpoznać, dopisać schemat i poprawiać przy `RENAME`, także w samym `DEFAULT 'nazwa'`.
 - **Indeks a usunięta konfiguracja**: PostgreSQL pozwala usunąć konfigurację, której numer leży w wierszach, a potem indeks `to_tsvector(lang, body)` daje błędy. U nas `DROP` odmawia (2BP01).
 - **Znalezione przez losowy test schematu**: brak `regdictionary` w `pg_type` i brak klasy operatorów dla indeksu na `regconfig` w `pg_index`.
+- **Znalezione przy sprawdzaniu**: `tsquery` budowane w pętli przepełniało stos wątku Javy (błąd od 8c1). Odczyt drzewa jest teraz bez rekurencji, a nowe zapytanie ma do 500 poziomów (zapisane do 1000 dalej się czytają); pilnuje tego `deepest_inputs_fit_on_a_small_stack`.
 - **Format 30**: znaczniki katalogu 19, 20 i 21. Protokół bez zmian (do Javy tekst, jak `regclass`).
 - Testy: `tests/text_search_config.rs` (losowe listy słów wobec modelu), `schema_changes.rs`, `corruption.rs`, plik wzorcowy `format30_text_search.jdt`, Java `CatalogTest` i `FlywayTest`, sonda `text_search_config.sql`.

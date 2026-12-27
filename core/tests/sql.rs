@@ -5998,6 +5998,14 @@ fn deepest_inputs_fit_on_a_small_stack() {
     queries.insert(8, "SELECT json_to_tsvector(w, '\"all\"'), to_tsvector(v), ts_headline(w, 'a'), ts_headline(v, 'a') FROM j".into());
     queries.push(format!("SELECT ts_rewrite('{0}', 'b', 'c'), ts_rewrite('{0}', 'a & a', '{0}')", nest(199, "a & (", "b", ")")));
     queries.push(format!("SELECT ts_rewrite('{}', 'b', '')", nest(99, "!(a | ", "b", ")")));
+    // zapytanie rosnące w pętli dochodzi do limitu wysokości drzewa i kończy się błędem 54001
+    for step in ["ts_rewrite(q, ''b'', ''!(a | b)'')", "ts_rewrite(q, ''b'', q)", "!!(q || ''a'')", "(''a'' || q) <-> ''b''", "!!(q && ''a'')"] {
+        queries.push(format!(
+            "DO 'DECLARE q tsquery := ''!(a | b)''; p tsquery; BEGIN BEGIN FOR i IN 1..1200 LOOP p := {step}; q := p; END LOOP; EXCEPTION WHEN statement_too_complex THEN NULL; END; \
+             CREATE TABLE grown (g tsquery); INSERT INTO grown VALUES (q); PERFORM g @@ ''a''::tsvector, g::text, g = g, numnode(g), querytree(g), ts_rewrite(g, ''zz'', ''z''), ts_headline(''a b'', g), \
+             ts_rank(''a:1 b:2'', g), ts_rank_cd(''a:1 b:2'', g) FROM grown; DROP TABLE grown; END'"
+        ));
+    }
     // XML: najgłębszy dokument, najgłębsza ścieżka i najwięcej zagnieżdżonych wywołań
     let xml = nest(256, "<a>", "1", "</a>");
     queries.push("CREATE TABLE jx (x xml)".into());
