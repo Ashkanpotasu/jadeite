@@ -1068,7 +1068,7 @@ pub struct Exclusion {
     pub method: AccessMethod,
     pub keys: IndexKeys,
     /// Operator każdej części i jego miejsce w tekście.
-    pub operators: Vec<(BinOp, usize)>,
+    pub operators: Vec<(super::gist::Op, usize)>,
     pub predicate: Option<(Expr, String)>,
     pub defer: Deferral,
 }

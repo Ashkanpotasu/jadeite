@@ -15,6 +15,7 @@ use super::catalog::Table;
 use super::codec::Columns;
 use super::exec::ColumnInfo;
 use super::expr::Bound;
+use super::gist;
 use super::named;
 use super::lexer::{Tok, Token, tokenize};
 use super::plan::SelectPlan;
@@ -2741,7 +2742,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Części klucza indeksu; przy `EXCLUDE` każda ma za sobą `WITH operator`.
-    fn index_keys(&mut self, mut operators: Option<&mut Vec<(BinOp, usize)>>) -> Result<IndexKeys> {
+    fn index_keys(&mut self, mut operators: Option<&mut Vec<(gist::Op, usize)>>) -> Result<IndexKeys> {
         let mut keys = IndexKeys::default();
         keys.parts = self.comma_list(|p| {
             let part = p.index_part()?;
@@ -2779,7 +2780,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Operator za `WITH` w `EXCLUDE`: symetryczny, bo konflikt działa w obie strony.
-    fn exclusion_operator(&mut self) -> Result<(BinOp, usize)> {
+    fn exclusion_operator(&mut self) -> Result<(gist::Op, usize)> {
         let pos = self.pos();
         let long = self.is_kw("operator") && matches!(self.peek_at(1), Tok::Op("("));
         if long {
@@ -2791,10 +2792,15 @@ impl<'a> Parser<'a> {
             }
         }
         let op = match self.peek() {
-            Tok::Op("=") => BinOp::Eq,
-            Tok::Op("<>" | "!=") => BinOp::Ne,
-            Tok::Op("&&") => BinOp::TsAnd,
-            Tok::Op("-|-") => BinOp::Adjacent,
+            Tok::Op("=") => gist::Op::Equal,
+            Tok::Op("<>" | "!=") => gist::Op::NotEqual,
+            Tok::Op("&&") => gist::Op::Overlaps,
+            Tok::Op("-|-") => gist::Op::Adjacent,
+            Tok::Symbol(o) if o == "~=" => gist::Op::Same,
+            Tok::Symbol(o) if matches!(o.as_str(), "<<|" | "|>>" | "&<|" | "|&>" | "<^" | ">^") => {
+                return Err(sql_err_at("42809", format!("operator {o} is not commutative"), pos)
+                    .with_detail("Only commutative operators can be used in exclusion constraints."));
+            }
             Tok::Op(o @ ("<" | ">" | "<=" | ">=" | "@>" | "<@" | "<<" | ">>" | "<<=" | ">>=" | "&<" | "&>")) => {
                 return Err(sql_err_at("42809", format!("operator {o} is not commutative"), pos)
                     .with_detail("Only commutative operators can be used in exclusion constraints."));

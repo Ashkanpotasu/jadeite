@@ -2005,3 +2005,13 @@ Decyzje właściciela: generator jOOQ ma w 0.15.0 sam dopisywać rzutowanie (`bi
 - **Java**: `getString` i `getObject` dają tekst PostgreSQL; protokół bez zmian (jak `ENUM`: nazwa typu i tekst).
 - Testy: `tests/geometry.rs`, `schemas.rs`, nowe typy w `schema_changes.rs`, `write_paths.rs`, `corruption.rs` i `extreme_arguments.rs`, `GeometryTest`, sondy `geometry.sql` i `geometry_tables.sql`, pliki `format31_geometry.jdt` i `format30_user_types.jdt` (zapisany przez 0.14.0).
 - **Wyniki PostgreSQL z CI** (11 165): poprawione cztery ostatnie cyfry odległości (własny `hypot`, dokładniejszy niż w `libm` i taki sam na każdym systemie) i porównanie krotek z figurami (0A000). Została jedna różnica: ostatnia cyfra sinusa w `circle::polygon` (`geometry.differences`).
+
+## 27b: indeks na figurach, najbliższe miejsca, `EXCLUDE` (27 grudnia 2026)
+
+- **Pomysł**: zwykłe B+drzewo układa rzeczy w jednej linii, a figury leżą na płaszczyźnie. Każda figura dostaje więc prostokąt, w którym się mieści, a jego lewy dolny róg numer na „krzywej Z” (na zmianę bit x i bit y): miejsca bliskie na mapie mają zwykle bliskie numery, trochę jak kody pocztowe. Figury są jeszcze podzielone na poziomy według rozmiaru, żeby jedna ogromna nie psuła szukania małych.
+- **Dlaczego nie drzewo jak w PostgreSQL** (R-drzewo): WAL, MVCC, `VACUUM`, sprawdzanie pliku i `concurrentWrites` działają na zwykłym drzewie bez żadnej zmiany. Tak samo zrobiony jest indeks zakresów (24d).
+- **Szukanie w oknie**: odczyt po kolei według numerów, a po 16 nietrafionych wpisach z rzędu skok do następnego numeru, który leży w oknie.
+- **Najbliższe**: kolejka części płaszczyzny ułożona według najmniejszej możliwej odległości. Najbliższa część jest dzielona na pół, aż zostaną wiersze, więc `LIMIT 10` kończy pracę po kilkudziesięciu wpisach. Wiersze bez wartości są na końcu, jak w PostgreSQL.
+- **`EXCLUDE`**: `&&` dla `box`, `polygon` i `circle`, `~=` dla wszystkich czterech, także razem z zakresami i zwykłymi kolumnami.
+- **Błędy znalezione po drodze**: `&&` maleńkich wielokątów nie jest symetryczne (tolerancja), więc konflikt liczy się w tej samej kolejności co w PostgreSQL, a kontrola pliku wymaga konfliktu w obie strony; najbliższe prostokąty przy punkcie podanym parametrem dawały fałszywe „uszkodzenie indeksu” (wykrył to dopiero pomiar szybkości, teraz ma test).
+- Testy: `tests/geometry_index.rs` (losowo wobec pełnego skanu, ponad 600 tys. zapytań w długim przebiegu), figury w `write_paths.rs`, `schema_changes.rs`, `corruption.rs` i `concurrent_writes.rs`, Java `GeometryTest`, plik `format31_geometry_index.jdt`, sonda `geometry_index.sql`.

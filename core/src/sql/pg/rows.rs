@@ -5,7 +5,7 @@ use super::super::{tsdict::Template, tsobject::What, tsparse::Kind as TokenKind}
 use super::super::array::Array;
 use super::super::ast::{Action, ArgMode, Deferral, Identity, Language, Strategy};
 use super::super::catalog::{Column, KeyOpt, Part, PolicyCommand, Trigger};
-use super::super::gist;
+use super::super::{geofn, gist};
 use super::super::operator::Link;
 use super::super::partition::Bounds;
 use super::super::privileges::{self, Grant, Kind};
@@ -54,6 +54,8 @@ const CLASSES: &[(&str, &str, &str, &str, bool)] = &[
     ("gin", "array_ops", "array_ops", "anyarray", true), ("gin", "jsonb_ops", "jsonb_ops", "jsonb", true), ("gin", "jsonb_path_ops", "jsonb_path_ops", "jsonb", false),
     ("gin", "tsvector_ops", "tsvector_ops", "tsvector", true), ("gin", "cidr_ops", "cidr_ops", "cidr", true), ("gin", "varchar_ops", "varchar_ops", "varchar", true),
     ("gist", "range_ops", "range_ops", "anyrange", true), ("gist", "multirange_ops", "multirange_ops", "anymultirange", true), ("gist", "inet_ops", "network_ops", "inet", true),
+    ("gist", "point_ops", "point_ops", "point", true), ("gist", "box_ops", "box_ops", "box", true), ("gist", "poly_ops", "poly_ops", "polygon", true),
+    ("gist", "circle_ops", "circle_ops", "circle", true),
     ("hnsw", "vector_l2_ops", "vector_l2_ops", "vector", false), ("hnsw", "vector_ip_ops", "vector_ip_ops", "vector", false),
     ("hnsw", "vector_cosine_ops", "vector_cosine_ops", "vector", false), ("hnsw", "vector_l1_ops", "vector_l1_ops", "vector", false),
     ("hnsw", "halfvec_l2_ops", "halfvec_l2_ops", "halfvec", false), ("hnsw", "halfvec_ip_ops", "halfvec_ip_ops", "halfvec", false),
@@ -969,13 +971,20 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                         (defer, inherited) = (ix.defer, ix.parent.is_some());
                         index = d.relation_oid(&t.schema, &ix.name);
                         if !ix.exclude.is_empty() {
-                            let operator = |x: &gist::Op| o(match x {
+                            // operatory figur mają osobny numer dla każdego typu
+                            let own = |i: usize, x: &gist::Op| {
+                                let ty = ix.part_type(t, i).storage_type();
+                                operators::list().iter().find(|y| y.symbol == x.text() && y.types.as_deref() == Some(&[ty, ty][..])).map_or(0, |y| y.oid)
+                            };
+                            let operator = |(i, x): (usize, &gist::Op)| o(match x {
+                                _ if geofn::is_geo(ix.part_type(t, i)) => own(i, x),
+                                gist::Op::Same => 0,
                                 gist::Op::Equal => 96,
                                 gist::Op::NotEqual => 518,
                                 gist::Op::Overlaps => 3888,
                                 gist::Op::Adjacent => 3897,
                             });
-                            operators = list(DataType::Oid, ix.exclude.iter().map(operator).collect());
+                            operators = list(DataType::Oid, ix.exclude.iter().enumerate().map(operator).collect());
                         }
                     }
                     (Rule::Foreign(_, j), Some(t)) => {

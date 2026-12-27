@@ -46,7 +46,7 @@ fn schema(rng: &mut Rng) -> Vec<String> {
         rng.pick(&["s text", "s text COLLATE ci", "s varchar(3)", "s char(4)", "s text COLLATE \"pl-x-icu\""]).into(),
         rng.pick(&["m mood", "m mood NOT NULL", "m text"]).into(),
         rng.pick(&["q pos", "q int", "q numeric(4,1)", "q pos NOT NULL"]).into(),
-        rng.pick(&["x int[]", "x jsonb", "x text", "x pair", "x pair UNIQUE", "x inet UNIQUE", "x macaddr8 UNIQUE", "x money UNIQUE", "x xml", "x point", "x polygon", "x timetz", "x int4range", "x int4range UNIQUE", "x span UNIQUE", "x span, EXCLUDE USING gist (a WITH =, x WITH &&)", "x int4range, EXCLUDE USING gist (a WITH =, x WITH &&)", "x int4range, EXCLUDE USING gist (x WITH &&) WHERE (q > 1) DEFERRABLE INITIALLY DEFERRED",
+        rng.pick(&["x int[]", "x jsonb", "x text", "x pair", "x pair UNIQUE", "x inet UNIQUE", "x macaddr8 UNIQUE", "x money UNIQUE", "x xml", "x point", "x polygon", "x box, EXCLUDE USING gist (a WITH =, x WITH &&)", "x polygon, EXCLUDE USING gist (x WITH &&) DEFERRABLE INITIALLY DEFERRED", "x timetz", "x int4range", "x int4range UNIQUE", "x span UNIQUE", "x span, EXCLUDE USING gist (a WITH =, x WITH &&)", "x int4range, EXCLUDE USING gist (a WITH =, x WITH &&)", "x int4range, EXCLUDE USING gist (x WITH &&) WHERE (q > 1) DEFERRABLE INITIALLY DEFERRED",
             "x int4range, UNIQUE (a, x WITHOUT OVERLAPS)", "x int4range, UNIQUE (id, x WITHOUT OVERLAPS) DEFERRABLE INITIALLY DEFERRED", "x int4range, FOREIGN KEY (a, PERIOD x) REFERENCES spans"]).into(),
     ];
     for (part, n) in [
@@ -70,6 +70,7 @@ fn schema(rng: &mut Rng) -> Vec<String> {
         ("CREATE INDEX ON t (a DESC, s)", 2),
         ("CREATE INDEX ON t (lower(s)) INCLUDE (m)", 3),
         ("CREATE INDEX ON t USING gin (a, s, m, (q + 1))", 3),
+        ("CREATE INDEX ON t USING gist (a, point(id, a)) WHERE q > 0", 4),
         ("CREATE UNIQUE INDEX ON t (f(a::int), m) WHERE q IS NULL", 4),
         ("ALTER TABLE t ADD CONSTRAINT nv CHECK (a IS DISTINCT FROM 2) NOT VALID", 4),
     ] {
@@ -128,7 +129,7 @@ fn value(rng: &mut Rng, column: &str) -> &'static str {
         "s" => rng.pick(&["'a'", "'A'", "'b'", "''", "'ż'", "NULL", "'abcd'", "'x '", "E'\\t\\\\N'"]),
         "m" => rng.pick(&["'ok'", "'sad'", "'happy'", "NULL", "'ok'"]),
         "q" => rng.pick(&["1", "5", "0", "NULL", "9999", "2"]),
-        _ => rng.pick(&["'[1,2]'", "'{1,2}'", "NULL", "'{}'", "'(1,ok)'", "'(0,)'", "'(,sad)'", "'empty'", "'(,2]'"]),
+        _ => rng.pick(&["'[1,2]'", "'{1,2}'", "NULL", "'{}'", "'(1,ok)'", "'(0,)'", "'(,sad)'", "'empty'", "'(,2]'", "'((1,1),(2,2))'", "'((1.5,1),(3,3))'"]),
     }
 }
 

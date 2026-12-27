@@ -16,7 +16,7 @@ does not support gives an error, usually `0A000` (feature not supported). See th
 | Window functions | `row_number`, `rank`, `lag`, `lead`, `sum(...) OVER`, `ROWS`/`RANGE`/`GROUPS` frames (0.6.0), `EXCLUDE` and windows based on another window (0.11.0), and more |
 | Constraints | `PRIMARY KEY`, `UNIQUE`, `CHECK`, `NOT NULL`, `DEFAULT`, foreign keys (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`); `UNIQUE NULLS NOT DISTINCT` (0.11.0); `EXCLUDE`, e.g. no overlapping bookings (0.12.0); keys with a period of validity, `PRIMARY KEY (item, valid WITHOUT OVERLAPS)` and `FOREIGN KEY (item, PERIOD during)` (0.14.0); foreign keys, `UNIQUE` (0.8.0) and `PRIMARY KEY` (0.10.0) can be `DEFERRABLE`, with `SET CONSTRAINTS`; `NOT VALID` and `VALIDATE CONSTRAINT` (0.11.0); `UNIQUE` or `PRIMARY KEY` from an existing index with `USING INDEX` (0.14.0) |
 | Generated values | `GENERATED ... AS IDENTITY`, sequences (`nextval`, `setval`; `currval`, `lastval` and `ALTER COLUMN ... ADD GENERATED` since 0.10.0; `OWNED BY` since 0.11.0), generated columns `GENERATED ALWAYS AS (price * quantity) STORED` with `SET EXPRESSION` / `DROP EXPRESSION` (0.10.0), and `VIRTUAL` ones, computed when read (0.12.0) |
-| Indexes | `CREATE [UNIQUE] INDEX`, per-column `ASC`/`DESC`, `NULLS FIRST/LAST` and `INCLUDE` (0.5.0; in `UNIQUE` constraints 0.13.0), on expressions (`lower(email)`, `(body->>'email')`), partial (`WHERE deleted_at IS NULL`), GIN (since 0.12.0 also on several columns and on ordinary types), HNSW, GiST on ranges (0.12.0); `LIKE 'abc%'` reads a range of the index (0.11.0) |
+| Indexes | `CREATE [UNIQUE] INDEX`, per-column `ASC`/`DESC`, `NULLS FIRST/LAST` and `INCLUDE` (0.5.0; in `UNIQUE` constraints 0.13.0), on expressions (`lower(email)`, `(body->>'email')`), partial (`WHERE deleted_at IS NULL`), GIN (since 0.12.0 also on several columns and on ordinary types), HNSW, GiST on ranges (0.12.0) and [geometric types](#geometric-types) (0.15.0); `LIKE 'abc%'` reads a range of the index (0.11.0) |
 | User-defined functions | `CREATE [OR REPLACE] FUNCTION ... LANGUAGE sql` (one or more SQL statements, including DML and sequences in `VOLATILE` functions), overloading, recursion, default values, `OUT` / `INOUT` / `VARIADIC` parameters, named arguments, `STRICT`, `IMMUTABLE` / `STABLE` / `VOLATILE`, `RETURNS void`; `DROP FUNCTION` (0.9.0); bodies without quotes: `RETURN x + 1`, `BEGIN ATOMIC ... END` (0.11.0) |
 | User-defined operators (0.14.0) | `CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = near)`, prefix operators, existing signs for your own types (`+` for a composite type), `COMMUTATOR`, `NEGATOR`, `ALTER` / `DROP OPERATOR`, `OPERATOR(schema.===)`, `=== ANY (...)`, use in `CHECK`, `DEFAULT`, views, policies and indexes on expressions, `pg_operator` |
 | Functions in table definitions | your own functions in `DEFAULT`, `CHECK`, index expressions and predicates, `ALTER COLUMN ... USING` and trigger `WHEN`; replacing a function rebuilds the indexes that use it (0.9.0) |
@@ -230,6 +230,22 @@ SELECT name FROM shop WHERE place <@ box '(0,0),(5,5)';       -- inside
 SELECT name FROM shop WHERE area && polygon '((3,3),(9,3),(9,9))'; -- overlap
 UPDATE shop SET place[0] = 2.5;                               -- x coordinate
 ```
+
+A GiST index makes these conditions fast, and also finds the nearest rows without reading the whole table:
+
+```sql
+CREATE INDEX ON shop USING gist (place);
+SELECT name FROM shop ORDER BY place <-> point '(2,2)' LIMIT 10;
+
+-- the nearest shop for every customer
+SELECT c.id, s.name
+FROM customer c, LATERAL (SELECT name FROM shop ORDER BY place <-> c.home LIMIT 1) s;
+
+-- stands may not overlap
+CREATE TABLE stand (id INT PRIMARY KEY, place BOX, EXCLUDE USING gist (place WITH &&));
+```
+
+Indexes work for `point`, `box`, `polygon` and `circle`, as in PostgreSQL.
 
 All operators and functions of PostgreSQL for these types are available. In Java, read them with `getString` or `getObject` (text such as `(2,3)`) and write them with a cast: `INSERT INTO shop (place) VALUES (?::point)`.
 

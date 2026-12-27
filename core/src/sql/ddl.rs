@@ -14,6 +14,7 @@ use super::composite::{self, Attribute, CompositeDef};
 use super::domain::{self, DomainCheck, DomainDef};
 use super::enum_type::{self, EnumDef, EnumLabel};
 use super::geo::GeoKind;
+use super::geofn;
 use super::exec::{self, Checks, Moment, ColumnInfo, Env, add_index_entry, bind_checks, bind_generated, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
 use super::plan::output_name;
 use super::range::RangeKind;
@@ -1154,7 +1155,7 @@ fn check_period_key(columns: &[Column], key: &[usize], names: &[Name]) -> Result
             }
         } else {
             gist_class(ty, None, name.pos)?;
-            exclusion_op(AccessMethod::Gist, ty, (BinOp::Eq, name.pos))?;
+            exclusion_op(AccessMethod::Gist, ty, (gist::Op::Equal, name.pos))?;
         }
     }
     Ok(())
@@ -2944,7 +2945,7 @@ pub struct IndexDef<'a> {
     pub with: &'a [(Name, Option<String>)],
     pub predicate: Option<&'a (Expr, String)>,
     /// Operatory ograniczenia `EXCLUDE` z miejscem w tekście; puste = zwykły `CREATE INDEX`.
-    pub exclude: &'a [(BinOp, usize)],
+    pub exclude: &'a [(gist::Op, usize)],
 }
 
 /// Klasa operatorów części indeksu HNSW: zawsze podana (typy wektorowe nie mają domyślnej, jak w pgvector).
@@ -3064,6 +3065,9 @@ fn resolve_index_collation(w: &mut WriteView, search: &[String], non_btree: bool
     Ok(Some((resolved.schema, resolved.name)))
 }
 
+/// Klasy `gist`, których nazwa nie zaczyna się od `gist_`.
+const GIST_CLASSES: [&str; 7] = ["range_ops", "multirange_ops", "tsvector_ops", "point_ops", "box_ops", "poly_ops", "circle_ops"];
+
 /// Klasa operatorów części indeksu GiST: zakresy mają własną, a zwykłe typy te z rozszerzenia `btree_gist`.
 fn gist_class(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<()> {
     use DataType::*;
@@ -3098,6 +3102,10 @@ fn gist_class(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<()> {
         Bit(_) => "gist_bit_ops",
         VarBit(_) => "gist_vbit_ops",
         TsVector => "tsvector_ops",
+        Geo(GeoKind::Point) => "point_ops",
+        Geo(GeoKind::Box) => "box_ops",
+        Geo(GeoKind::Polygon) => "poly_ops",
+        Geo(GeoKind::Circle) => "circle_ops",
         TsQuery => return Err(sql_err_at("0A000", "GiST indexes on type tsquery are not supported yet", pos)),
         _ => {
             let msg = format!("data type {} has no default operator class for access method \"gist\"", ty.shown());
@@ -3105,7 +3113,7 @@ fn gist_class(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<()> {
         }
     };
     match opclass {
-        Some(n) if n.text != class && (n.text.starts_with("gist_") || matches!(n.text.as_str(), "range_ops" | "multirange_ops" | "tsvector_ops")) => {
+        Some(n) if n.text != class && (n.text.starts_with("gist_") || GIST_CLASSES.contains(&n.text.as_str())) => {
             Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {}", n.text, ty.shown()), n.pos))
         }
         Some(n) if n.text != class => {
@@ -3116,15 +3124,21 @@ fn gist_class(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<()> {
 }
 
 /// Czy metoda indeksu ma dla typu `ty` ten operator (B+drzewo i skróty: tylko równość)?
-fn exclusion_op(method: AccessMethod, ty: DataType, (op, pos): (BinOp, usize)) -> Result<gist::Op> {
+fn exclusion_op(method: AccessMethod, ty: DataType, (known, pos): (gist::Op, usize)) -> Result<gist::Op> {
     let name = ty.shown();
-    let known = gist::Op::of(op).ok_or_else(|| sql_err_at("0A000", format!("operator {} is not supported in exclusion constraints", op.symbol()), pos))?;
     let range = ty.range_kind().is_some();
-    if matches!(known, gist::Op::Overlaps | gist::Op::Adjacent) && !range && !ty.is_array() {
+    let exists = match known {
+        _ if geofn::is_geo(ty) => geofn::compares_itself(known.text(), ty),
+        gist::Op::Overlaps | gist::Op::Adjacent => range || ty.is_array(),
+        gist::Op::Same => false,
+        gist::Op::Equal | gist::Op::NotEqual => true,
+    };
+    if !exists {
         return Err(sql_err_at("42883", format!("operator does not exist: {name} {} {name}", known.text()), pos));
     }
     let member = match known {
         gist::Op::Equal | gist::Op::NotEqual if method == AccessMethod::Gist && ty.storage_type() == DataType::TsVector => false,
+        _ if geofn::is_geo(ty) => method == AccessMethod::Gist && matches!(known, gist::Op::Overlaps | gist::Op::Same),
         gist::Op::Equal => true,
         _ if method != AccessMethod::Gist => false,
         gist::Op::NotEqual => !range,

@@ -42,6 +42,7 @@ mod interval;
 mod ispell;
 mod json;
 mod jsonfn;
+mod spatial;
 mod sqljson;
 mod srf;
 mod labels;

@@ -14,17 +14,19 @@
 //!   zapisane jak w B+drzewie; poziom i koniec są tylko, gdy indeks ma część z zakresem;
 //! - wartość: pusta albo (`EXCLUDE`) wszystkie części jak w kolumnie.
 //!
+//! Część z figurą (`point`, `box`...) zamiast poziomu i końca zakresu ma poziom i miejsce na płaszczyźnie: [`super::spatial`].
+//!
 //! Poziomy: `0`–`64` jak wyżej (koniec = początek zakresu), `65` bez dolnej granicy (koniec = górna), `66` bez górnej (koniec = dolna),
 //! `67` bez obu, `68` pusty (koniec = 0). Wielozakres ma jeden wpis: od swojego początku do końca. NULL w dowolnej części = brak wpisu.
 
 use std::borrow::Cow;
 use std::ops::Bound as Limit;
 
-use super::ast::BinOp;
 use super::catalog::{Index, Table};
 use super::codec::{Reader, push_key_collated, push_part, put_value};
 use super::collation::Collation;
 use super::range;
+use super::spatial::{self, Rows, Window};
 use super::types::{DataType, Value};
 use crate::btree::{BTree, Root, Scan, prefix_end};
 use crate::error::{Error, Result, sql_err};
@@ -39,10 +41,12 @@ pub enum Op {
     Overlaps,
     /// `-|-`
     Adjacent,
+    /// `~=` (0.15.0, format 31)
+    Same,
 }
 
 impl Op {
-    const ALL: [Op; 4] = [Op::Equal, Op::NotEqual, Op::Overlaps, Op::Adjacent];
+    const ALL: [Op; 5] = [Op::Equal, Op::NotEqual, Op::Overlaps, Op::Adjacent, Op::Same];
 
     /// Numer w opisie indeksu (format pliku).
     pub fn code(self) -> u8 {
@@ -53,22 +57,13 @@ impl Op {
         Op::ALL.into_iter().find(|o| o.code() == c)
     }
 
-    pub fn of(op: BinOp) -> Option<Op> {
-        Some(match op {
-            BinOp::Eq => Op::Equal,
-            BinOp::Ne => Op::NotEqual,
-            BinOp::TsAnd => Op::Overlaps,
-            BinOp::Adjacent => Op::Adjacent,
-            _ => return None,
-        })
-    }
-
     pub fn text(self) -> &'static str {
         match self {
             Op::Equal => "=",
             Op::NotEqual => "<>",
             Op::Overlaps => "&&",
             Op::Adjacent => "-|-",
+            Op::Same => "~=",
         }
     }
 }
@@ -124,18 +119,21 @@ fn push_level(out: &mut Vec<u8>, v: &Value) {
 impl Index {
     /// Części zapisane na początku klucza, wszystkie szukane przez `=`.
     pub fn gist_equal(&self, t: &Table) -> impl Iterator<Item = usize> {
-        (0..self.parts.len()).filter(|&i| match self.exclude.get(i) {
-            Some(op) => *op == Op::Equal && self.part_type(t, i).range_kind().is_none(),
-            None => self.part_type(t, i).range_kind().is_none(),
+        (0..self.parts.len()).filter(|&i| {
+            let ty = self.part_type(t, i);
+            ty.range_kind().is_none() && !spatial::is_spatial(ty) && self.exclude.get(i).is_none_or(|op| *op == Op::Equal)
         })
     }
 
-    /// Część z zakresem, według której leżą wpisy.
+    /// Część z zakresem albo figurą, według której leżą wpisy.
     pub fn gist_range(&self, t: &Table) -> Option<usize> {
         let find = |ops: &[Option<Op>]| {
-            (0..self.parts.len()).find(|&i| self.part_type(t, i).range_kind().is_some() && ops.contains(&self.exclude.get(i).copied()))
+            (0..self.parts.len()).find(|&i| {
+                let ty = self.part_type(t, i);
+                (ty.range_kind().is_some() || spatial::is_spatial(ty)) && ops.contains(&self.exclude.get(i).copied())
+            })
         };
-        find(&[None, Some(Op::Overlaps), Some(Op::Adjacent)]).or_else(|| find(&[Some(Op::Equal)]))
+        find(&[None, Some(Op::Overlaps), Some(Op::Adjacent), Some(Op::Same)]).or_else(|| find(&[Some(Op::Equal)]))
     }
 }
 
@@ -144,7 +142,8 @@ pub fn check_types(t: &Table, ix: &Index) -> Result<()> {
     for i in 0..ix.parts.len() {
         let ty = ix.part_type(t, i);
         match ix.exclude.get(i) {
-            Some(op @ (Op::Overlaps | Op::Adjacent)) if ty.range_kind().is_none() => {
+            Some(Op::Overlaps | Op::Same) | None if spatial::is_spatial(ty) => {}
+            Some(op @ (Op::Overlaps | Op::Adjacent | Op::Same)) if ty.range_kind().is_none() || *op == Op::Same => {
                 let name = ty.shown();
                 return Err(sql_err("42883", format!("operator does not exist: {name} {} {name}", op.text())));
             }
@@ -164,11 +163,18 @@ pub fn entry(t: &Table, ix: &Index, values: &[Cow<Value>], row_key: &[u8]) -> Op
     }
     let mut key = Vec::with_capacity(32);
     ix.gist_equal(t).for_each(|i| push_part(&mut key, &values[i], ix, i));
-    if let Some(i) = ix.gist_range(t) {
-        push_level(&mut key, &values[i]);
+    let mut val = Vec::new();
+    match ix.gist_range(t) {
+        Some(i) if spatial::is_spatial(ix.part_type(t, i)) => {
+            let area = spatial::push(&mut key, &values[i]);
+            if ix.exclude.is_empty() {
+                val = area;
+            }
+        }
+        Some(i) => push_level(&mut key, &values[i]),
+        None => {}
     }
     key.extend(row_key);
-    let mut val = Vec::new();
     if !ix.exclude.is_empty() {
         values.iter().for_each(|v| put_value(&mut val, v));
     }
@@ -180,26 +186,38 @@ pub fn entry(t: &Table, ix: &Index, values: &[Cow<Value>], row_key: &[u8]) -> Op
 pub struct Query {
     /// Zapisane części równe.
     pub prefix: Vec<u8>,
-    /// Czy wpisy mają poziom i koniec zakresu.
-    pub ranged: bool,
-    /// Zakresy, które mogą dotykać tego odcinka; `None` = żadne.
-    pub span: Option<Span>,
-    /// Także zakresy puste.
-    pub empty: bool,
+    pub shape: Shape,
+}
+
+/// Czego szukamy w części, według której leżą wpisy.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shape {
+    /// Indeks ma same części równe.
+    Equal,
+    /// Zakresów, które mogą dotykać tego odcinka (`None` = żadnych); `empty` = także pustych.
+    Spans { span: Option<Span>, empty: bool },
+    /// Figur z tego okna; `rects` = prostokąt figury jest w wartości wpisu (nie przy `EXCLUDE`).
+    Window { window: Box<Window>, rects: bool },
 }
 
 impl Query {
     /// Jak daleko od początku leży klucz wiersza.
     fn head(&self) -> usize {
-        self.prefix.len() + if self.ranged { 9 } else { 0 }
+        self.prefix.len()
+            + match self.shape {
+                Shape::Equal => 0,
+                Shape::Spans { .. } => 9,
+                Shape::Window { .. } => spatial::HEAD,
+            }
     }
 
     /// Początki (albo końce) zakresów na tym poziomie, które mogą pasować; `None` = żadne.
     fn limits(&self, level: u8) -> Option<(u64, u64)> {
+        let Shape::Spans { span, empty } = self.shape else { return None };
         if level == EMPTY {
-            return self.empty.then_some((0, u64::MAX));
+            return empty.then_some((0, u64::MAX));
         }
-        let (low, high) = self.span?;
+        let (low, high) = span?;
         let (low, high) = (low.unwrap_or(0), high.unwrap_or(u64::MAX));
         Some(match level {
             0..=64 => {
@@ -215,7 +233,7 @@ impl Query {
     /// Przedziały kluczy do przeczytania, po jednym na poziom, który jest w indeksie. `visit` zwraca `false`, żeby skończyć.
     fn levels<P: PageRead>(&self, root: u64, source: &mut P, mut visit: impl FnMut(&mut P, Vec<u8>, Limit<Vec<u8>>) -> Result<bool>) -> Result<()> {
         let end = if self.prefix.is_empty() { Limit::Unbounded } else { prefix_end(&self.prefix) };
-        if !self.ranged {
+        if self.shape == Shape::Equal {
             return visit(source, self.prefix.clone(), end).map(drop);
         }
         let at = |level: u8, n: u64| [&self.prefix[..], &[level], &n.to_be_bytes()].concat();
@@ -239,6 +257,9 @@ impl Query {
 
     /// Szacowana liczba pasujących wpisów.
     pub fn estimate(&self, root: u64, source: &mut impl PageRead) -> Result<f64> {
+        if let Shape::Window { window, rects } = &self.shape {
+            return Rows::new(root, &self.prefix, window, *rects).estimate(source);
+        }
         let mut sum = 0.0;
         self.levels(root, source, |source, start, end| {
             let end = match &end {
@@ -253,6 +274,9 @@ impl Query {
 
     /// Wpisy, które mogą pasować: (klucz wiersza, wartość). `found` zwraca `false`, żeby skończyć.
     fn each(&self, root: u64, source: &mut impl PageRead, mut found: impl FnMut(&[u8], &[u8]) -> Result<bool>) -> Result<()> {
+        if let Shape::Window { window, rects } = &self.shape {
+            return Rows::new(root, &self.prefix, window, *rects).each(source, found);
+        }
         self.levels(root, source, |source, start, end| {
             let mut scan = Scan::new(Root::Fixed(root), Limit::Included(start), end);
             while let Some(more) = scan.next_entry(source, |k, v| found(k.get(self.head()..).ok_or_else(corrupt)?, v)) {
@@ -333,15 +357,32 @@ pub fn equal_prefix(t: &Table, ix: &Index, values: &[Value]) -> Vec<u8> {
 /// Wpis, który stoi w konflikcie z wierszem o częściach `mine`: (klucz wiersza, części). `stored` = ten wiersz ma już swój wpis,
 /// więc jeden taki sam wpis to on sam.
 pub fn conflict(t: &Table, ix: &Index, mine: &[Value], stored: bool, source: &mut impl PageRead) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
+    conflict_by(t, ix, mine, stored, source, |mine, theirs| all_related(ix, 0..mine.len(), mine, theirs))
+}
+
+#[allow(clippy::type_complexity)]
+fn conflict_by<P: PageRead>(
+    t: &Table,
+    ix: &Index,
+    mine: &[Value],
+    stored: bool,
+    source: &mut P,
+    related: impl Fn(&[Value], &[Value]) -> Result<bool>,
+) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
     if mine.iter().any(Value::is_null) {
         return Ok(None);
     }
     let prefix = equal_prefix(t, ix, mine);
-    let ranged = ix.gist_range(t);
-    let span = ranged.and_then(|i| span(&mine[i]));
-    // pusty zakres nie zachodzi na nic, ale jest równy pustemu
-    let empty = span.is_none() && ranged.is_some_and(|i| ix.exclude[i] == Op::Equal);
-    let query = Query { prefix, ranged: ranged.is_some(), span, empty };
+    let shape = match ix.gist_range(t) {
+        None => Shape::Equal,
+        Some(i) if spatial::is_spatial(ix.part_type(t, i)) => Shape::Window { window: Box::new(spatial::conflicts(ix.exclude[i], &mine[i])), rects: false },
+        Some(i) => {
+            let span = span(&mine[i]);
+            // pusty zakres nie zachodzi na nic, ale jest równy pustemu
+            Shape::Spans { span, empty: span.is_none() && ix.exclude[i] == Op::Equal }
+        }
+    };
+    let query = Query { prefix, shape };
     let mut own = Vec::new();
     mine.iter().for_each(|v| put_value(&mut own, v));
     // odłożone sprawdzenie: wiersza mogło już nie być, a wtedy cudze konflikty go nie dotyczą
@@ -353,7 +394,7 @@ pub fn conflict(t: &Table, ix: &Index, mine: &[Value], stored: bool, source: &mu
         }
         let mut r = Reader(val);
         let theirs = (0..mine.len()).map(|i| r.value(ix.part_type(t, i))).collect::<Result<Vec<_>>>()?;
-        if (0..mine.len()).all(|i| related(ix, i, &mine[i], &theirs[i])) {
+        if related(mine, &theirs)? {
             hit = Some((key.to_vec(), theirs));
             return Ok(stored && same == 0);
         }
@@ -367,13 +408,13 @@ pub fn conflict(t: &Table, ix: &Index, mine: &[Value], stored: bool, source: &mu
 pub fn covering(t: &Table, ix: &Index, wanted: &[Value], source: &mut impl PageRead) -> Result<Option<Vec<Vec<u8>>>> {
     let Some((period, scalars)) = wanted.split_last() else { return Ok(None) };
     let Some(span) = span(period) else { return Ok(None) };
-    let query = Query { prefix: equal_prefix(t, ix, wanted), ranged: true, span: Some(span), empty: false };
+    let query = Query { prefix: equal_prefix(t, ix, wanted), shape: Shape::Spans { span: Some(span), empty: false } };
     let (mut rows, mut periods) = (Vec::new(), Vec::new());
     query.each(ix.root, source, |key, val| {
         crate::interrupt::check()?;
         let mut r = Reader(val);
         let theirs = (0..wanted.len()).map(|i| r.value(ix.part_type(t, i))).collect::<Result<Vec<_>>>()?;
-        if (0..scalars.len()).all(|i| related(ix, i, &wanted[i], &theirs[i])) && range::overlaps(range::list(period), range::list(&theirs[scalars.len()])) {
+        if all_related(ix, 0..scalars.len(), wanted, &theirs)? && range::overlaps(range::list(period), range::list(&theirs[scalars.len()])) {
             rows.push(key.to_vec());
             periods.extend_from_slice(range::list(&theirs[scalars.len()]));
         }
@@ -386,14 +427,27 @@ pub fn covering(t: &Table, ix: &Index, wanted: &[Value], source: &mut impl PageR
     Ok(covered.then_some(rows))
 }
 
-fn related(ix: &Index, i: usize, a: &Value, b: &Value) -> bool {
-    let equal = || ix.part_collation(i).compare_value(a, b).is_eq();
-    match ix.exclude[i] {
-        Op::Equal => equal(),
-        Op::NotEqual => !equal(),
-        Op::Overlaps => range::overlaps(range::list(a), range::list(b)),
-        Op::Adjacent => range::adjacent(range::list(a), range::list(b)),
+fn all_related(ix: &Index, parts: std::ops::Range<usize>, mine: &[Value], theirs: &[Value]) -> Result<bool> {
+    for i in parts {
+        if !related(ix, i, &mine[i], &theirs[i])? {
+            return Ok(false);
+        }
     }
+    Ok(true)
+}
+
+fn related(ix: &Index, i: usize, a: &Value, b: &Value) -> Result<bool> {
+    let equal = || ix.part_collation(i).compare_value(a, b).is_eq();
+    Ok(match (ix.exclude[i], a, b) {
+        // tolerancja figur nie zawsze jest symetryczna; jak w PostgreSQL istniejący wiersz stoi po lewej
+        (Op::Overlaps, Value::Geo(a), Value::Geo(b)) => b.meets(a)?,
+        (Op::Same, Value::Geo(a), Value::Geo(b)) => b.same(a)?,
+        (Op::Equal, ..) => equal(),
+        (Op::NotEqual, ..) => !equal(),
+        (Op::Overlaps, ..) => range::overlaps(range::list(a), range::list(b)),
+        (Op::Adjacent, ..) => range::adjacent(range::list(a), range::list(b)),
+        (Op::Same, ..) => return Err(corrupt()),
+    })
 }
 
 /// Integralność ograniczenia `EXCLUDE`: żadne dwa wpisy nie stoją w konflikcie. Zgodność wpisów z wierszami sprawdza `catalog::check_indexes`.
@@ -403,7 +457,10 @@ pub fn check(t: &Table, ix: &Index, source: &mut impl PageRead) -> Result<()> {
         let (_, val) = e?;
         let mut r = Reader(&val);
         let mine = (0..ix.parts.len()).map(|i| r.value(ix.part_type(t, i))).collect::<Result<Vec<_>>>()?;
-        if conflict(t, ix, &mine, true, source)?.is_some() {
+        // przy figurach mniejszych niż tolerancja `a && b` nie zawsze znaczy `b && a`, a zapis sprawdzał tylko jedną stronę
+        let all = 0..mine.len();
+        let both = |a: &[Value], b: &[Value]| Ok(all_related(ix, all.clone(), a, b)? && all_related(ix, all.clone(), b, a)?);
+        if conflict_by(t, ix, &mine, true, source, both)?.is_some() {
             return Err(Error::Corruption(format!("exclusion constraint \"{}\" of table \"{}\" is broken", ix.name, t.name)));
         }
     }

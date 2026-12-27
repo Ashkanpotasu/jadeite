@@ -13,9 +13,12 @@ use super::codec::{VALUES, decode_row, index_target, push_key_collated, push_par
 use super::collation::Collation;
 use super::expr::{Bound, LikeExpr, Subqueries, cmp_with, eval};
 use super::gin::{self, Ops, Plan};
-use super::gist::{self, Relation};
+use super::gist::{self, Relation, Shape};
 use super::func::Scalar;
+use super::builtin;
+use super::geofn::GeoFn;
 use super::rangefn::RangeFn;
+use super::spatial::{self, Nearest, Target, Window};
 use super::hnsw;
 use super::settings;
 use super::zone;
@@ -44,6 +47,8 @@ pub enum Access {
     Gin { index: usize, plan: Box<Plan> },
     /// Najbliżsi sąsiedzi `query` z indeksu HNSW, od najbliższego (wynik przybliżony, jak w pgvector).
     Hnsw { index: usize, query: Box<Value>, settings: settings::Hnsw },
+    /// Wiersze od najbliższego podanemu punktowi, z indeksu `gist` na figurach (wynik dokładny).
+    Nearest { index: usize, target: Box<Target> },
     /// Tabela partycjonowana: numer partycji ([`Leaves::list`]), sposób jej odczytu i czy od końca. Z niepustym `order` wiersze partycji
     /// (każda jest już w tej kolejności) są łączone w jeden posortowany ciąg.
     Parts { list: Vec<(usize, Access, bool)>, order: Vec<SortKey> },
@@ -53,7 +58,7 @@ impl Access {
     /// Czy każdy wiersz kosztuje osobne szukanie przez indeks?
     pub fn by_index(&self) -> bool {
         match self {
-            Access::Index { .. } | Access::Gin { .. } | Access::Hnsw { .. } => true,
+            Access::Index { .. } | Access::Gin { .. } | Access::Hnsw { .. } | Access::Nearest { .. } => true,
             Access::Parts { list, .. } => list.iter().any(|p| p.1.by_index()),
             _ => false,
         }
@@ -558,42 +563,71 @@ fn gin_scalar(table: &Table, ix: &Index, i: usize, parts: &[&Bound], cx: Subquer
     Ok(gin::scalar_range(from.as_ref(), to.as_ref(), coll))
 }
 
-/// Indeksy zakresów pomocne dla warunku: wszystkie części równe muszą mieć `= stała`, a część z zakresem może mieć jeden z operatorów
-/// zakresów ze stałą po drugiej stronie.
+/// Początek wpisów indeksu `gist`: części równe, z których każda musi mieć `= stała`.
+enum Fixed {
+    /// Którejś części brakuje warunku, więc indeks nie pomoże.
+    Unknown,
+    /// Porównanie z NULL-em: nic nie pasuje.
+    Never,
+    Prefix(Vec<u8>),
+}
+
+fn gist_fixed(table: &Table, ix: &Index, parts: &[&Bound], cx: Subqueries) -> Result<Fixed> {
+    let (mut prefix, mut never) = (Vec::new(), false);
+    for i in ix.gist_equal(table) {
+        let part = &ix.parts[i];
+        let mut value = None;
+        for p in parts {
+            let Bound::Compare(BinOp::Eq, c, l, r) = p else { continue };
+            let other = if is_part(part, l) { r } else if is_part(part, r) { l } else { continue };
+            if fits(BinOp::Eq, c, ix.part_collation(i)) {
+                value = key_value(other, ix.part_type(table, i), cx)?;
+            }
+            if value.is_some() {
+                break;
+            }
+        }
+        let Some(v) = value else { return Ok(Fixed::Unknown) };
+        never |= v.is_null();
+        push_part(&mut prefix, &v, ix, i);
+    }
+    Ok(if never { Fixed::Never } else { Fixed::Prefix(prefix) })
+}
+
+/// Indeksy zakresów i figur pomocne dla warunku: wszystkie części równe muszą mieć `= stała`, a część z zakresem albo figurą może mieć jeden
+/// z jej operatorów ze stałą po drugiej stronie.
 fn gist_candidates(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
-    'indexes: for (index, ix) in table.indexes.iter().enumerate().filter(|(_, ix)| ix.gist) {
+    for (index, ix) in table.indexes.iter().enumerate().filter(|(_, ix)| ix.gist) {
         if !usable(ix, parts, cx) || !ix.parts.iter().all(|p| never_null(table, p, parts, cx)) {
             continue;
         }
         let mut found = |plan| out.push(Candidate { fixed: 0, access: Access::Gin { index, plan: Box::new(plan) } });
-        let (mut prefix, mut never) = (Vec::new(), false);
-        for i in ix.gist_equal(table) {
-            let part = &ix.parts[i];
-            let mut value = None;
-            for p in parts {
-                let Bound::Compare(BinOp::Eq, c, l, r) = p else { continue };
-                let other = if is_part(part, l) { r } else if is_part(part, r) { l } else { continue };
-                if fits(BinOp::Eq, c, ix.part_collation(i)) {
-                    value = key_value(other, ix.part_type(table, i), cx)?;
-                }
-                if value.is_some() {
-                    break;
-                }
+        let prefix = match gist_fixed(table, ix, parts, cx)? {
+            Fixed::Unknown => continue,
+            Fixed::Never => {
+                found(Plan::Empty);
+                continue;
             }
-            let Some(v) = value else { continue 'indexes };
-            never |= v.is_null();
-            push_part(&mut prefix, &v, ix, i);
-        }
-        if never {
-            found(Plan::Empty);
+            Fixed::Prefix(p) => p,
+        };
+        let Some(i) = ix.gist_range(table) else {
+            if !prefix.is_empty() {
+                found(Plan::Spans(gist::Query { prefix, shape: Shape::Equal }));
+            }
+            continue;
+        };
+        if spatial::is_spatial(ix.part_type(table, i)) {
+            match gist_window(&ix.parts[i], ix.part_type(table, i), parts, cx)? {
+                None => found(Plan::Empty),
+                Some(w) if w == Window::ALL && prefix.is_empty() => {}
+                Some(w) => found(Plan::Spans(window_query(ix, prefix, w))),
+            }
             continue;
         }
-        let ranged = ix.gist_range(table);
-        let plan = |(span, empty)| Plan::Spans(gist::Query { prefix: prefix.clone(), ranged: ranged.is_some(), span, empty });
+        let plan = |(span, empty)| Plan::Spans(gist::Query { prefix: prefix.clone(), shape: Shape::Spans { span, empty } });
         let mut plans = Vec::new();
         for p in parts {
-            let Some(i) = ranged else { break };
             let Some((relation, other)) = gist_relation(&ix.parts[i], p) else { continue };
             if !other.is_const() {
                 continue;
@@ -614,6 +648,60 @@ fn gist_candidates(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Ve
     Ok(out)
 }
 
+fn window_query(ix: &Index, prefix: Vec<u8>, window: Window) -> gist::Query {
+    gist::Query { prefix, shape: Shape::Window { window: Box::new(window), rects: ix.exclude.is_empty() } }
+}
+
+/// Gdzie mogą leżeć figury spełniające wszystkie warunki o tej części indeksu; `None` = nigdzie (porównanie z NULL-em).
+fn gist_window(part: &Part, ty: DataType, parts: &[&Bound], cx: Subqueries) -> Result<Option<Window>> {
+    let mut window = Window::ALL;
+    for p in parts {
+        let Bound::Call(c) = p else { continue };
+        let (Scalar::Table(builtin::F::Geo(f)), [a, b]) = (&c.f, &c.args[..]) else { continue };
+        let (flip, other) = if is_part(part, a) { (false, b) } else if is_part(part, b) { (true, a) } else { continue };
+        if !other.is_const() {
+            continue;
+        }
+        match eval(other, &[], cx)?.into_owned() {
+            Value::Null => return Ok(None),
+            v => window = spatial::window(*f, flip, &v, ty).map_or(window, |w| window.and(&w)),
+        }
+    }
+    Ok(Some(window))
+}
+
+/// `ORDER BY część <-> punkt LIMIT n` przez indeks `gist` na figurach. Warunki o tej samej figurze zawężają szukanie, a pozostałe sprawdza wiersz.
+fn nearest(table: &Table, parts: &[&Bound], wanted: Wanted, cx: Subqueries) -> Result<Option<Choice>> {
+    let ([key], Some(_)) = (wanted.order, wanted.rows) else { return Ok(None) };
+    let Bound::Call(call) = &key.expr else { return Ok(None) };
+    let (Scalar::Table(builtin::F::Geo(GeoFn::Distance)), [a, b]) = (&call.f, &call.args[..]) else { return Ok(None) };
+    // odległość liczy tu sam odczyt, bez dostępu do funkcji użytkownika
+    if key.desc || key.nulls_first || key.expr.has_subquery() {
+        return Ok(None);
+    }
+    for (index, ix) in table.indexes.iter().enumerate().filter(|(_, ix)| ix.gist) {
+        let Some(i) = ix.gist_range(table).filter(|&i| spatial::is_spatial(ix.part_type(table, i))) else { continue };
+        let other = if is_part(&ix.parts[i], a) { 1 } else if is_part(&ix.parts[i], b) { 0 } else { continue };
+        // pozostałe części mają `= stała`, więc wiersz z NULL-em w nich i tak nie pasuje
+        let complete = (0..ix.parts.len()).all(|n| n == i || never_null(table, &ix.parts[n], parts, cx));
+        if !call.args[other].is_const() || !complete || !usable(ix, parts, cx) {
+            continue;
+        }
+        let Fixed::Prefix(prefix) = gist_fixed(table, ix, parts, cx)? else { continue };
+        let ty = ix.part_type(table, i);
+        let Some(window) = gist_window(&ix.parts[i], ty, parts, cx)? else { continue };
+        let nullable = !never_null(table, &ix.parts[i], parts, cx);
+        // odczyt nie zna parametrów zapytania, więc dostaje odległość z gotowym punktem
+        let point = eval(&call.args[other], &[], cx)?.into_owned();
+        let mut distance = call.clone();
+        distance.args[other] = Bound::Const(point.clone());
+        let Some(target) = Target::new(prefix, window, &point, Bound::Call(distance), nullable, ty) else { continue };
+        let access = Access::Nearest { index, target: Box::new(target) };
+        return Ok(Some(Choice { access, fixed: 0, reverse: false, sorted: true }));
+    }
+    Ok(None)
+}
+
 /// Czy szukany wiersz na pewno ma wartość w tej części? Wiersz z NULL-em nie ma wpisu w indeksie `gist`.
 fn never_null(table: &Table, part: &Part, parts: &[&Bound], cx: Subqueries) -> bool {
     if matches!(part, Part::Column(c) if table.columns[*c].not_null) {
@@ -622,7 +710,7 @@ fn never_null(table: &Table, part: &Part, parts: &[&Bound], cx: Subqueries) -> b
     parts.iter().any(|p| match p {
         // porównanie z NULL-em i ścisła funkcja od NULL-a nigdy nie są prawdą
         Bound::Compare(_, _, a, b) => is_part(part, a) || is_part(part, b),
-        Bound::Call(c) if matches!(c.f, Scalar::Range(_)) => c.args.iter().any(|a| is_part(part, a)),
+        Bound::Call(c) if matches!(c.f, Scalar::Range(_) | Scalar::Table(builtin::F::Geo(_))) => c.args.iter().any(|a| is_part(part, a)),
         Bound::IsNull { expr, not: true } => is_part(part, expr),
         _ => match part {
             Part::Column(c) => implies(p, &Bound::IsNull { expr: Box::new(Bound::Column(*c)), not: true }, cx),
@@ -1056,6 +1144,10 @@ fn choose_plain(table: &Table, filter: Option<&Bound>, wanted: Wanted, cx: Subqu
             }
         }
     }
+    if let Some(c) = nearest(table, &parts, wanted, cx)? {
+        // szukanie najbliższych czyta po drodze także sąsiednie części płaszczyzny
+        options.push((estimate(table, &c.access, memo, source)?, LOOKUP_COST * 2.0, c));
+    }
     let cost = |(rows, each, c): &(f64, f64, Choice)| match (c.sorted || wanted.order.is_empty(), wanted.rows) {
         // zakładamy, że pasujące wiersze są rozłożone równo, więc LIMIT przerwie odczyt po tej części
         (true, Some(n)) => rows * each * (n / matching.min(rows.max(1.0))).min(1.0),
@@ -1124,7 +1216,7 @@ fn direction(t: &Table, c: &Choice, order: &[SortKey]) -> Option<bool> {
             (&ix.parts[..], &ix.options[..], ranges.len() <= 1)
         }
         Access::Points(keys) => (&[][..], &[][..], keys.len() <= 1),
-        Access::Gin { .. } | Access::Hnsw { .. } | Access::Parts { .. } => (&[][..], &[][..], false),
+        Access::Gin { .. } | Access::Hnsw { .. } | Access::Nearest { .. } | Access::Parts { .. } => (&[][..], &[][..], false),
         Access::Range(..) => (&[][..], &[][..], true),
     };
     let primary: Vec<Part> = t.primary_key.iter().map(|&c| Part::Column(c)).collect();
@@ -1223,6 +1315,8 @@ pub fn estimate(table: &Table, access: &Access, memo: &Estimates, source: &mut i
         Access::Index { ranges, exact: true, .. } => Ok(ranges.len() as f64),
         Access::Gin { index, plan } => gin::estimate(plan, table.indexes[*index].root, source),
         Access::Hnsw { settings, .. } => Ok(f64::from(settings.ef_search)),
+        Access::Nearest { index, target } if target.is_everywhere() && table.indexes[*index].predicate.is_none() => memo.get(table.tree(), &[], None, source),
+        Access::Nearest { index, target } => window_query(&table.indexes[*index], target.prefix.clone(), target.window).estimate(table.indexes[*index].root, source),
         Access::Index { index, ranges, .. } => {
             // cały indeks bez warunku: tyle wpisów, ile wierszy w tabeli
             if matches!(&ranges[..], [(from, Range::Unbounded)] if from.is_empty()) && table.indexes[*index].predicate.is_none() {
@@ -1344,6 +1438,7 @@ pub enum Cursor {
     Gin { index: usize, plan: Option<Box<Plan>>, keys: std::vec::IntoIter<Vec<u8>>, reverse: bool },
     /// Skan indeksu HNSW – zaczyna się przy pierwszym odczycie (`query` znika).
     Hnsw { index: usize, query: Option<(Box<Value>, settings::Hnsw)>, search: Option<Box<hnsw::Search>> },
+    Nearest { index: usize, search: Box<Nearest> },
     /// Partycje jedna po drugiej; `current` = czytana teraz.
     Parts { list: std::vec::IntoIter<(usize, Access, bool)>, current: Option<(usize, Box<Cursor>)> },
     /// Partycje, z których każda jest posortowana, łączone w jeden ciąg.
@@ -1434,6 +1529,7 @@ impl Cursor {
             Access::Gin { index, plan } => Cursor::Gin { index, plan: Some(plan), keys: Vec::new().into_iter(), reverse },
             Access::Parts { list, order } if order.is_empty() => Cursor::Parts { list: list.into_iter(), current: None },
             Access::Parts { list, order } => Cursor::Merge(Box::new(Merge { order, waiting: list, heads: Vec::new() })),
+            Access::Nearest { index, target } => Cursor::Nearest { index, search: Box::new(Nearest::new(*target)) },
             Access::Hnsw { index, query, settings } => Cursor::Hnsw { index, query: Some((query, settings)), search: None },
         }
     }
@@ -1507,6 +1603,14 @@ impl Cursor {
                 }
                 let Some(s) = search else { return Ok(None) };
                 let Some(key) = s.next(ix, source)? else { return Ok(None) };
+                BTree::new(&mut *source, table.tree())
+                    .get_with(&key, |v| f(&key, v))?
+                    .ok_or_else(|| Error::Corruption("index points to a missing row".into()))
+                    .map(Some)
+            }
+            Cursor::Nearest { index, search } => {
+                let ix = &table.indexes[*index];
+                let Some(key) = search.next(table, ix.root, ix.exclude.is_empty(), source)? else { return Ok(None) };
                 BTree::new(&mut *source, table.tree())
                     .get_with(&key, |v| f(&key, v))?
                     .ok_or_else(|| Error::Corruption("index points to a missing row".into()))

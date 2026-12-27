@@ -1081,3 +1081,20 @@ Porównanie z H2 i SQLite na stronę i do README (`Compare`, 5 rund, biblioteka 
 | delete by primary key, 1 transaction | 275,773/s (4%) | 57,640/s (4%) | 230,409/s (1%) |
 | insert, commit per row | 94,720/s (2%) | 116,411/s (8%) | 23,802/s (9%) |
 | insert, durable commit per row | 249/s (0%) | – | 255/s (1%) |
+
+## 27b: indeks na figurach (27 grudnia 2026, macOS arm64)
+
+Milion punktów i milion małych prostokątów w pamięci, losowe miejsca, punkt podany parametrem, jeden wątek. Bez indeksu każde zapytanie czyta całą tabelę.
+
+| zapytanie | bez indeksu | z indeksem |
+|---|---|---|
+| najbliższy punkt (`ORDER BY p <-> ... LIMIT 1`) | 279 ms | 0,029 ms |
+| 10 najbliższych punktów | 276 ms | 0,047 ms |
+| 100 najbliższych punktów | 283 ms | 0,17 ms |
+| punkty w kole, ok. 25 wierszy | 331 ms | 0,053 ms |
+| punkty w kole, ok. 660 wierszy | 338 ms | 1,5 ms |
+| prostokąty zawierające punkt | 255 ms | 0,025 ms |
+| prostokąty nachodzące na prostokąt, ok. 23 wiersze | 539 ms | 0,062 ms |
+| 10 najbliższych prostokątów | 707 ms | 0,15 ms |
+
+Budowa indeksu na milionie wierszy: 0,39 s (punkty) i 0,52 s (prostokąty). INSERT w jednej transakcji: 3,5 mln/s bez indeksów, 1,4 mln/s z dwoma (drugi z samymi NULL-ami, więc bez wpisów).

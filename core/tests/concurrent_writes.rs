@@ -103,6 +103,7 @@ fn conflicts_on_rows_and_values() {
     run(&db, "CREATE TABLE p (id INT PRIMARY KEY, u INT UNIQUE, d INT UNIQUE DEFERRABLE INITIALLY DEFERRED, v TEXT);
         CREATE TABLE c (id INT PRIMARY KEY, p INT REFERENCES p);
         CREATE TABLE r (room INT, span int4range, EXCLUDE USING gist (room WITH =, span WITH &&));
+        CREATE TABLE area (floor INT, place box, EXCLUDE USING gist (floor WITH =, place WITH &&));
         CREATE UNIQUE INDEX part ON p (lower(v)) WHERE id < 100;
         INSERT INTO p VALUES (1, 1, 1, 'a'), (2, 2, 2, 'b'), (3, 3, 3, 'c')");
     // co robi pierwsza transakcja, co druga, i czy druga musi poczekać
@@ -135,6 +136,8 @@ fn conflicts_on_rows_and_values() {
         ("SELECT * FROM p WHERE id = 1 FOR UPDATE", "UPDATE p SET v = 'y' WHERE id = 2", false),
         ("INSERT INTO r VALUES (1, '[1,5)')", "INSERT INTO r VALUES (1, '[3,9)')", true),
         ("INSERT INTO r VALUES (1, '[1,5)')", "INSERT INTO r VALUES (2, '[3,9)')", false),
+        ("INSERT INTO area VALUES (1, '(2,2),(0,0)')", "INSERT INTO area VALUES (1, '(3,3),(1,1)')", true),
+        ("INSERT INTO area VALUES (1, '(2,2),(0,0)')", "INSERT INTO area VALUES (2, '(3,3),(1,1)')", false),
         ("DELETE FROM p", "INSERT INTO p VALUES (8, 8, 8, 'w')", false),
         ("DELETE FROM p", "UPDATE p SET v = 'y' WHERE id = 1", true),
         ("SELECT pg_advisory_xact_lock(1)", "SELECT pg_try_advisory_xact_lock(1)", false),

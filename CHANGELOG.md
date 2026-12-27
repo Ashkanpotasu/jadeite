@@ -12,7 +12,11 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Added
 
-- **Geometric types** `point`, `line`, `lseg`, `box`, `path`, `polygon` and `circle`, also as arrays, with the operators and functions of PostgreSQL: distance `<->`, containment `@>` and `<@`, overlap `&&`, intersection `#`, `?#`, moving and scaling with `+ - * /`, `area`, `center`, `diameter`, `height`, `length`, `npoints`, `pclose`, `popen` and the conversions between the types. `p[0]` and `p[1]` read and change the coordinates of a point: `UPDATE shop SET place[0] = 21.0`. In Java, `getString` and `getObject` return the text of PostgreSQL, such as `(1,2)`. Indexes on these types are not available yet; an index on a coordinate is: `CREATE INDEX ON shop ((place[0]))`.
+- **Geometric types** `point`, `line`, `lseg`, `box`, `path`, `polygon` and `circle`, also as arrays, with the operators and functions of PostgreSQL: distance `<->`, containment `@>` and `<@`, overlap `&&`, intersection `#`, `?#`, moving and scaling with `+ - * /`, `area`, `center`, `diameter`, `height`, `length`, `npoints`, `pclose`, `popen` and the conversions between the types. `p[0]` and `p[1]` read and change the coordinates of a point: `UPDATE shop SET place[0] = 21.0`. In Java, `getString` and `getObject` return the text of PostgreSQL, such as `(1,2)`.
+- **Indexes on geometric types**: `CREATE INDEX ON shop USING gist (place)` for `point`, `box`, `polygon` and `circle`.
+  - Conditions with `<@`, `@>`, `&&`, `~=`, `<<`, `>>`, `&<`, `&>`, `<<|`, `|>>`, `&<|`, `|&>`, `<^` and `>^` read only the area they ask about.
+  - `ORDER BY place <-> point '(2,3)' LIMIT 10` finds the nearest rows without reading the whole table, also for each row of another table with `LATERAL`.
+  - `EXCLUDE USING gist (place WITH &&)` rejects overlapping shapes, `WITH ~=` rejects equal ones, also together with ordinary columns and ranges.
 
 ### Changed
 

@@ -87,6 +87,12 @@ pub fn is_symbol(symbol: &str, args: usize) -> bool {
     variants(symbol, args).next().is_some()
 }
 
+/// Czy istnieje operator `typ symbol typ`?
+pub fn compares_itself(symbol: &str, ty: DataType) -> bool {
+    let ty = ty.storage_type();
+    variants(symbol, 2).any(|b| types_of(b) == [ty, ty])
+}
+
 /// Czy ten operator trzeba wiązać tutaj? Porównań figur nie liczy wspólna droga, bo ich `=` nie jest zwykłą równością.
 pub fn handles_op(op: BinOp, l: Ty, r: Ty) -> bool {
     (is_geometric(l) || is_geometric(r)) && (op.compares() || is_symbol(op.symbol(), 2))

@@ -625,7 +625,7 @@ fn describe_access(t: &Table, access: &Access, reverse: bool, cx: &Cx) -> Result
     let text = match access {
         Access::Index { index, .. } => format!("Index Scan{back} using {} on {}", t.indexes[*index].name, t.name),
         Access::Gin { index, .. } => format!("Bitmap Index Scan using {} on {}", t.indexes[*index].name, t.name),
-        Access::Hnsw { index, .. } => format!("Index Scan using {} on {}", t.indexes[*index].name, t.name),
+        Access::Hnsw { index, .. } | Access::Nearest { index, .. } => format!("Index Scan using {} on {}", t.indexes[*index].name, t.name),
         Access::Range(..) if !reverse && rows >= whole()? => format!("Seq Scan on {}", t.name),
         _ => format!("Index Scan{back} using {} on {}", t.pk_name, t.name),
     };
