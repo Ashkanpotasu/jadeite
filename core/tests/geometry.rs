@@ -199,7 +199,6 @@ fn equality_is_the_operator_everywhere() {
     assert_eq!(rows(&db, "SELECT a.id, b.id FROM t a JOIN t b USING (s) ORDER BY 1, 2"), ["1|1", "1|2", "2|1", "2|2", "3|3"]);
     assert_eq!(rows(&db, "SELECT id FROM t WHERE c > ALL (SELECT circle '<(5,5),2>') ORDER BY id"), ["3"]);
     assert_eq!(rows(&db, "SELECT id FROM t WHERE c BETWEEN '<(0,0),2>' AND '<(0,0),2.5>' ORDER BY id"), ["1", "2"]);
-    assert_eq!(rows(&db, "SELECT id FROM t WHERE (id, c) = (2, '<(0,0),2>'::circle)"), ["2"]);
     assert_eq!(one(&db, "lseg '[(0,0),(3,4)]' < lseg '[(0,0),(0,9)]'"), "true");
     for sql in ["SELECT DISTINCT c FROM t", "SELECT c FROM t ORDER BY c", "SELECT c FROM t GROUP BY c", "SELECT max(c) FROM t", "SELECT c FROM t EXCEPT SELECT c FROM t",
         "SELECT point '(1,2)' = point '(1,2)'"]
@@ -272,6 +271,16 @@ fn format31_file_opens() {
     }
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+}
+
+/// Krotek z figurami nie da się porównać: `=` z tolerancją nie należy do żadnej kolejności.
+#[test]
+fn rows_with_figures_cannot_be_compared() {
+    let db = db(&["CREATE TABLE t (id int, c circle)", "INSERT INTO t VALUES (1, '<(0,0),1>')"]);
+    for cond in ["(c, id) = (c, id)", "(c, id) <> (c, id)", "(c, id) < (c, id)", "(c, id) IN ((c, id))", "(c, id) IN (SELECT c, id FROM t)"] {
+        assert_eq!(code(&db, &format!("SELECT {cond} FROM t")), "0A000", "{cond}");
+    }
+    assert_eq!(rows(&db, "SELECT id FROM t WHERE c = '<(5,5),1>' AND id = 1"), ["1"]);
 }
 
 /// Plik zapisany przez 0.14.0, w którym `point`, `path` i `box` to typy użytkownika. Nazwa bez schematu dalej znaczy tam te typy: w opisach tabel,

@@ -224,7 +224,7 @@ impl Point {
     }
 
     fn distance(self, p: Point) -> Result<f64> {
-        Ok(libm::hypot(sub(self.x, p.x)?, sub(self.y, p.y)?))
+        Ok(hypot(sub(self.x, p.x)?, sub(self.y, p.y)?))
     }
 
     fn plus(self, p: Point) -> Result<Point> {
@@ -261,6 +261,22 @@ fn slope(a: Point, b: Point) -> Result<f64> {
         return Ok(0.0);
     }
     div(sub(a.y, b.y)?, sub(a.x, b.x)?)
+}
+
+/// Długość wektora, w zwykłym zakresie liczb zaokrąglona najlepiej, jak się da. `libm::hypot` bywa obok o ostatnią cyfrę, a wersja systemowa
+/// daje co innego na każdym systemie. Pierwiastek poprawiamy o błąd `x² + y² - h²`, liczony dokładnie dzięki `mul_add`.
+fn hypot(x: f64, y: f64) -> f64 {
+    let (x, y) = if x.abs() < y.abs() { (y.abs(), x.abs()) } else { (x.abs(), y.abs()) };
+    if !(1e-140..1e140).contains(&x) || y < 1e-140 {
+        return libm::hypot(x, y); // kwadrat mógłby się nie zmieścić (także 0, NaN i nieskończoność)
+    }
+    let square = |v: f64| {
+        let s = v * v;
+        (s, v.mul_add(v, -s))
+    };
+    let h = (x * x + y * y).sqrt();
+    let ((x2, x3), (y2, y3), (h2, h3)) = (square(x), square(y), square(h));
+    h + ((x2 - h2) + y2 + (x3 + y3 - h3)) / (2.0 * h)
 }
 
 /// Nachylenie prostej prostopadłej do tej przez dwa punkty.
@@ -369,7 +385,7 @@ impl Line {
         } else {
             1.0
         };
-        div(sub(self.c, mul(ratio, l.c)?)?.abs(), libm::hypot(self.a, self.b))
+        div(sub(self.c, mul(ratio, l.c)?)?.abs(), hypot(self.a, self.b))
     }
 
     fn is_perpendicular(self, l: Line) -> Result<bool> {
@@ -1168,7 +1184,7 @@ impl Geometry {
             }
             G::Circle(c) => {
                 let center = go(c.center)?;
-                let scale = libm::hypot(p.x, p.y);
+                let scale = hypot(p.x, p.y);
                 let radius = match how {
                     Move::Mul => mul(c.radius, scale)?,
                     Move::Div => div(c.radius, scale)?,

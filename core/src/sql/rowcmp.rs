@@ -9,7 +9,7 @@
 use super::ast::{BinOp, Expr, Select};
 use super::collation::Collation;
 use super::expr::{BOOL, Binder, Bound, InExpr, Subquery, SubqueryKind, Ty, Typed, cmp_with, test, typed};
-use super::types::Value;
+use super::types::{DataType, Value};
 use super::run::too_many_rows;
 use crate::error::{Error, Result, no_match, sql_err, sql_err_at};
 
@@ -88,6 +88,7 @@ impl Binder<'_> {
         let pair = |(l, r)| {
             let (l, r) = self.comparable(op, self.bind(l)?, self.bind(r)?).map_err(|e| e.or_at(pos))?;
             let coll = l.2.combine(&r.2).and_then(|d| d.resolve(op)).map_err(|e| e.or_at(pos))?;
+            can_be_row_part(op, &l.1, pos)?;
             Ok((l.0, r.0, coll))
         };
         l.iter().zip(r.iter()).map(pair).collect()
@@ -140,6 +141,7 @@ impl Binder<'_> {
             let (l, r) = self.comparable(op.symbol(), self.bind(e)?, (Bound::Agg(0), Ty::Is(*ty), rd.clone()))
                 .map_err(|err| err.or_at(pos))?;
             let coll = l.2.combine(&r.2).and_then(|d| d.resolve(op.symbol())).map_err(|err| err.or_at(pos))?;
+            can_be_row_part(op.symbol(), &l.1, pos)?;
             exprs.push(l.0);
             collations.push(coll);
         }
@@ -173,6 +175,15 @@ fn compare(op: BinOp, mut pairs: Pairs, pos: usize) -> Result<Bound> {
         Bound::And(vec![one(loose, p.clone()), Bound::Or(vec![one(strict, p), rest])])
     });
     Ok(rest)
+}
+
+/// Figury mają `=`, ale nie kolejność, więc PostgreSQL nie wie, jak porównać wiersz, w którym stoją.
+fn can_be_row_part(op: &str, ty: &Ty, pos: usize) -> Result<()> {
+    if !matches!(ty, Ty::Is(t) if matches!(t.storage_type(), DataType::Geo(_))) {
+        return Ok(());
+    }
+    let e = sql_err_at("0A000", format!("could not determine interpretation of row comparison operator {op}"), pos);
+    Err(e.with_hint("Row comparison operators must be associated with btree operator families."))
 }
 
 /// Porównanie policzonych krotek; `None` = NULL.
