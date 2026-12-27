@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (26 grudnia 2026): tag `v0.13.0` wypchnięty, właściciel publikuje 0.13.0 tego dnia (mimo limitu Maven Central, `RELEASING.md`; gdyby portal odmówił, popraw datę w `CHANGELOG.md`, `RELEASING.md` i tabeli wersji).
-Wersje w repozytorium podbite do `0.14.0-SNAPSHOT` (Java) i `0.14.0` (crate-y), format 30 (niewydany, więc kolejne kroki 0.14.0 go nie podbijają), protokół 27 (wydany, następna zmiana to 28). Kroki 26a–26g gotowe, następny 26h (audyt i próby przed wydaniem).
+Wersje w repozytorium podbite do `0.14.0-SNAPSHOT` (Java) i `0.14.0` (crate-y), format 30 (niewydany, więc kolejne kroki 0.14.0 go nie podbijają), protokół 27 (wydany, następna zmiana to 28). Kroki 26a–26h gotowe: 0.14.0 czeka na decyzję właściciela o wydaniu (data w `CHANGELOG.md`, wersje w README i na stronie, `RELEASING.md`, tabela wersji, świeże `Compare` z H2 i SQLite).
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
 (domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
@@ -139,7 +139,7 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 
 Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`), ✅ 19g `SET synchronous_commit`, krotka równa podzapytaniu, `prepareCall` dla zwykłego SQL, ✅ 19h Java 17 i 21 (JNI), ✅ 19i Spring Boot 2.7 (Hibernate 5.6, Flyway 8.5 i 9, Liquibase 4.9), ✅ 19j szybsze commity, wyszukiwanie klucza i planowanie JOIN-ów, ✅ 19k krótkie klucze w nowych indeksach (format 22), ✅ 19l `REINDEX` i `ALTER COLUMN ... RESTART` (z próby aplikacji właściciela), ✅ 19m próba przejścia z 0.6.0 i dokumenty do wydania.
 
-Przed każdym wydaniem: próba przejścia z poprzedniej wersji (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w nowej; przebieg w `docs/history.md`, 19m, 20l, 21k, 22j, 23j, 24h i 25f), `cargo update`,
+Przed każdym wydaniem: próba przejścia z poprzedniej wersji (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w nowej; przebieg w `docs/history.md`, 19m, 20l, 21k, 22j, 23j, 24h, 25f i 26h), `cargo update`,
 nowe dane stref (`jiff-tzdb`), `cargo audit`.
 
 ### Plan 0.8.0 (decyzja właściciela, 18 grudnia 2026): codzienny SQL i porządek w pliku
@@ -249,7 +249,7 @@ Format pliku rośnie do 30 (zgoda właściciela), przy pierwszym kroku, który t
 7. ✅ **26g** Własne konfiguracje pełnego tekstu (dwa osobne commity). Decyzja właściciela (27 grudnia 2026): lista słów z pliku (`tsearch_data/` obok bazy, jak w PostgreSQL) **albo** wprost w SQL (`StopWordList = '...'`, nasze rozszerzenie), czytana raz i trzymana w pliku bazy.
    - ✅ **26g1** konfiguracje, słowniki `simple`, `synonym`, `thesaurus`, `snowball`, `ts_stat`, `ts_debug`, `ts_rewrite` i podobne, kolumny `regconfig`, `tsvector_update_trigger_column`, `default_text_search_config` (format 30; 27 grudnia 2026).
    - ✅ **26g2** słowniki `ispell` (pliki `.dict` i `.affix`, zapis Ispell i Hunspell; format 30; 27 grudnia 2026).
-8. **26h** Audyt (w nim: `DROP CONSTRAINT` klucza głównego a widok z `GROUP BY` po tym kluczu), próby z aplikacjami, próba przejścia z 0.13.0, dokumenty do wydania.
+8. ✅ **26h** Audyt (poprawiony `DROP CONSTRAINT` klucza głównego, od którego zależy widok z `GROUP BY`), próby z aplikacjami, próba przejścia z 0.13.0, pomiary (27 grudnia 2026).
 
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)
 
@@ -307,7 +307,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `tests/schema_changes.rs` | Losowe zmiany schematu na powiązanych obiektach (audyt 0.10.0); **nowy rodzaj obiektu albo zależności dopisz też tutaj**. `JADEITE_DDL_ROUNDS`/`SEED`/`LOG` |
 | `tests/logic.rs` | Prawa logiki SQL na losowych zapytaniach (audyt 0.10.0). `JADEITE_LOGIC_ROUNDS`/`SEED` |
 | `tests/join_changes.rs`, `tests/insert_plans.rs` | Szybkie drogi z 23a wobec wolnych: łączenie po wartości i sprawdzanie każdej pary, plan `INSERT` z pamięci i zwykłe wykonanie |
-| `tests/audit.rs`, Java `AuditTest` | Błędy znalezione w audytach 0.10.0, 0.11.0 i 0.12.0, po jednym teście na rodzaj |
+| `tests/audit.rs`, Java `AuditTest` | Błędy znalezione w audytach od 0.10.0, po jednym teście na rodzaj |
 | `tests/write_paths.rs` | Te same wiersze zapisane każdą drogą dają tę samą tabelę, dziennik wyzwalaczy i kod błędu (23j); **nową drogę zapisu wierszy dopisz też tutaj**. `JADEITE_PATHS_ROUNDS`/`SEED` |
 | `tests/extreme_arguments.rs` | Każda funkcja, operator i rzutowanie ze skrajnymi argumentami: nigdy panika ani długie liczenie (23j). `JADEITE_CALLS_ROUNDS`/`SEED` |
 | `tests/fuzz.rs` | Psucie tekstu SQL i PL/pgSQL (22i): materiałem są napisy z naszych testów; pilnuje też, że opis kolumn i widok dają to samo co zapytanie. `JADEITE_FUZZ_ROUNDS`/`SEED`/`LOG` |
@@ -1267,6 +1267,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Tabele tymczasowe (0.10.0, 22c, `temp.rs`)**: zwykłe tabele w ukrytym schemacie sesji `pg_temp_N` tego samego pliku, więc drzewa, MVCC i rollback nie mają osobnego kodu. Schemat jest na ścieżce tylko, gdy sesja ma obiekty tymczasowe;
   ścieżka jest częścią klucza pamięci planów, więc reszta sesji nadal dzieli plany. Nazwę schematu od użytkownika zamieniaj przez `temp::real` (`pg_temp` → `pg_temp_N`), a **nowe miejsce, które wypisuje albo przeszukuje wszystkie obiekty bazy na życzenie sesji, musi pominąć cudze (`temp::visible`)**.
   Cudze obiekty blokuje sprawdzenie tekstu instrukcji (`check_foreign`), nie `resolve_*`, bo silnik sam wiąże cudze widoki przy `DROP` i `RENAME`. Każda droga commitu instrukcji SQL woła `temp::finish` (po odłożonych sprawdzeniach, przed WAL). Po sesji sprząta następny pisarz (`Db::tidy`), po awarii – otwarcie.
+- **Widok zależny od klucza głównego (0.14.0, 26h)**: zapytanie, które czyta kolumny spoza `GROUP BY` tylko dzięki kluczowi, zgłasza przy planowaniu tabelę przez `operator::trace`, a `ddl::before_key_drop` znajduje takie widoki i polityki (`Target::PrimaryKey`) przed usunięciem klucza. Nowa instrukcja, która zabiera tabeli klucz, musi go wołać.
 - **Kolumny generowane (0.10.0, 22d, `Column::generated`, `exec::Generated`)**: wyrażenie siedzi w `Column::default`, więc **kod czytający `default` musi sprawdzić `generated`**. Wartość liczy się z gotowego wiersza: po wyzwalaczach `BEFORE`, a przed NOT NULL, CHECK
   i kluczami. **Nowa droga zapisu wierszy musi wołać `Generated::fill`/`compute`**, a listę zmienianych kolumn uzupełnić przez `Table::add_generated` (inaczej indeks, klucz obcy albo wyzwalacz `UPDATE OF` nie zauważy zmiany). Pilnuje tego `random_changes_keep_columns_in_step`.
   `ddl::drop_column` może usunąć więcej niż jedną kolumnę, więc numerów kolumn po nim nie używaj bez sprawdzenia.

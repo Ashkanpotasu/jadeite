@@ -236,6 +236,12 @@ fn updates(db: &Db, path: usize, id: &str, from: usize, new: &Row) -> Option<jad
         5 => query(format!("WITH c AS (UPDATE t SET {set} WHERE id = {id} RETURNING *) SELECT count(*) FROM c")),
         6 => run(format!("UPDATE t SET {set} WHERE id + 0 = {id}")),
         7 => Some(prepared(db, &format!("UPDATE t SET {set} WHERE id = {id}"))),
+        8 => {
+            let body = format!("OPEN c; FETCH c INTO r; IF FOUND THEN UPDATE t SET {set} WHERE CURRENT OF c; ELSE UPDATE t SET {set} WHERE id = {id}; END IF;");
+            let done = db.execute(&format!("DO $$ DECLARE c CURSOR FOR SELECT * FROM t WHERE id = {id}; r record; BEGIN {body} END $$"), &[]);
+            // kursor wskazuje wiersz tylko w tabeli ze zwykłym kluczem głównym
+            if matches!(&done, Err(e) if e.sqlstate() == "0A000") { None } else { Some(done.map(drop)) }
+        }
         _ => {
             db.execute("CREATE VIEW v AS SELECT * FROM t WHERE id > 0", &[]).unwrap();
             run(format!("UPDATE v SET {set} WHERE id = {id}"))
@@ -270,7 +276,7 @@ fn every_write_path_gives_the_same_result() {
         let start: Vec<Row> = (0..rng.next(6)).map(|_| row(&mut rng)).collect();
         let new: Vec<Row> = (0..if rng.chance(2) { 1 } else { 1 + rng.next(4) }).map(|_| row(&mut rng)).collect();
         let (id, from) = (rng.pick(&["1", "2", "3", "5"]), usize::from(!rng.chance(4)));
-        for (kind, paths) in [("insert", 11), ("update", 9)] {
+        for (kind, paths) in [("insert", 11), ("update", 10)] {
             let mut wanted = None;
             for path in 0..paths {
                 let db = database(&schema, &start);

@@ -666,3 +666,54 @@ fn tables_sharing_a_sequence_are_dropped_together() {
         db.check_integrity().unwrap();
     }
 }
+
+/// Audyt 0.14.0: `DROP CONSTRAINT` klucza głównego zostawiał widok, który czyta kolumny spoza `GROUP BY` dzięki temu kluczowi, więc widok przestawał działać.
+#[test]
+fn views_grouped_by_a_key_depend_on_it() {
+    let db = Db::memory().unwrap();
+    let s = db.session();
+    let run = |sql: &str| s.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let refused = |sql: &str, detail: &str| match s.execute(sql, &[]) {
+        Err(jadeite::Error::Sql(e)) => {
+            assert_eq!(e.code, "2BP01", "{sql}: {e:?}");
+            assert_eq!(e.detail.as_deref(), Some(detail), "{sql}");
+        }
+        other => panic!("{sql}: {other:?}"),
+    };
+    run("CREATE TABLE t (id int PRIMARY KEY, a int, b int)");
+    run("CREATE TABLE u (id int, t int)");
+    run("CREATE VIEW free AS SELECT id, count(*) AS n FROM t GROUP BY id");
+    run("CREATE VIEW whole AS SELECT id, a, b FROM t GROUP BY id, a, b");
+    run("ALTER TABLE t DROP CONSTRAINT t_pkey");
+    run("ALTER TABLE t ADD PRIMARY KEY (id)");
+    for (body, kind) in [
+        ("SELECT id, a FROM t GROUP BY id", "VIEW"),
+        ("SELECT count(*) AS n FROM t GROUP BY id HAVING t.a > 1", "VIEW"),
+        ("SELECT id FROM t GROUP BY id ORDER BY b", "VIEW"),
+        ("SELECT id, rank() OVER (ORDER BY a) AS r FROM t GROUP BY id", "VIEW"),
+        ("SELECT id, (SELECT count(*) FROM u WHERE u.t = x.a) AS n FROM t x GROUP BY id", "VIEW"),
+        ("SELECT id, generate_series(1, a) AS g FROM t GROUP BY id", "VIEW"),
+        ("SELECT q.a FROM (SELECT id, a FROM t GROUP BY id) q", "MATERIALIZED VIEW"),
+        ("SELECT t.id, a, sum(u.id) AS s FROM t JOIN u ON u.t = t.id GROUP BY t.id", "VIEW"),
+    ] {
+        run(&format!("CREATE {kind} v AS {body}"));
+        run("CREATE VIEW over AS SELECT * FROM v");
+        let shown = kind.to_lowercase();
+        refused("ALTER TABLE t DROP CONSTRAINT t_pkey", &format!("{shown} v depends on constraint t_pkey on table t"));
+        run("ALTER TABLE t DROP CONSTRAINT t_pkey CASCADE");
+        let left = s.query("SELECT count(*) FROM pg_class WHERE relname IN ('v', 'over')", &[]).unwrap().next().unwrap().unwrap();
+        assert_eq!(left[0].to_string(), "0", "{body}");
+        run("ALTER TABLE t ADD PRIMARY KEY (id)");
+    }
+    // partycje, klucz z okresem i polityka
+    run("CREATE TABLE p (id int PRIMARY KEY, a int) PARTITION BY RANGE (id)");
+    run("CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)");
+    run("CREATE VIEW vp AS SELECT id, a FROM p1 GROUP BY id");
+    refused("ALTER TABLE p DROP CONSTRAINT p_pkey", "view vp depends on constraint p1_pkey on table p1");
+    run("ALTER TABLE p DROP CONSTRAINT p_pkey CASCADE");
+    run("CREATE TABLE w (id int, d daterange, a int, PRIMARY KEY (id, d WITHOUT OVERLAPS))");
+    run("CREATE POLICY po ON u USING (t IN (SELECT a FROM w GROUP BY id, d))");
+    refused("ALTER TABLE w DROP CONSTRAINT w_pkey", "policy po on table u depends on constraint w_pkey on table w");
+    run("ALTER TABLE w DROP CONSTRAINT w_pkey CASCADE");
+    db.check_integrity().unwrap();
+}

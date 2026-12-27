@@ -10,12 +10,12 @@ use super::policy::{self, Rules};
 use super::privileges::{self, Object};
 use super::routine::Names;
 use super::ast::*;
-use super::catalog::{PolicyCommand, Table, View};
+use super::catalog::{self, PolicyCommand, Table, View};
 use super::collation::{Collation, Derivation};
 use super::exec::ColumnInfo;
 use super::expand::{self, Expansion};
 use super::explain;
-use super::operator::Plain;
+use super::operator::{self, Plain};
 use super::expr::{self, AggKind, Aggregate, Binder, Bound, Lookup, Merged, ScopeTable, TableRow, Typed, coerce, common_type};
 use super::sample::Sample;
 use super::sets::{Cte, Ctes, Recursive, SetPlan, derived_with, set_query, with_query};
@@ -1344,7 +1344,10 @@ impl Context<'_> {
         if !keys.is_empty() || !sets.is_empty() || !aggregates.is_empty() || having.is_some() {
             let distinct_keys = keys.len();
             let calls = grouping_calls(&mut aggregates, &keys)?;
+            // kolumny dopisane do kluczy dzięki kluczowi głównemu tabeli: zapytanie, które je czyta, od niego zależy
+            let mut by_key = Vec::new();
             for t in tables {
+                let first = keys.len();
                 let key = t.table.determining_key();
                 if !key.is_empty()
                     && key.iter().all(|c| {
@@ -1360,6 +1363,7 @@ impl Context<'_> {
                             key_collations.push(t.table.columns[c].collation.clone());
                         }
                     }
+                    by_key.push((t.table, first..keys.len()));
                 }
             }
             let mut place = vec![None; srfs.len()];
@@ -1399,6 +1403,17 @@ impl Context<'_> {
                 a.over_groups(&keys).map_err(|c| {
                     ungrouped(c).with_detail("Direct arguments of an ordered-set aggregate must use only grouped columns.")
                 })?;
+            }
+            if operator::is_traced() {
+                let mut read = Vec::new();
+                let args = later.iter().flat_map(|&i| &srfs[i].args).chain(aggregates.iter().flat_map(|a| &a.direct));
+                let rest = having.iter().chain(windows.iter_mut().flat_map(Window::exprs).map(|e| &*e)).chain(args);
+                items.iter().chain(order.iter().map(|o| &o.expr)).chain(rest).for_each(|e| e.columns(&mut read));
+                for (t, added) in by_key {
+                    if read.iter().any(|c| added.contains(c)) {
+                        operator::trace(|| catalog::table_key(&t.schema, &t.name));
+                    }
+                }
             }
             keys.iter_mut().for_each(|k| k.over_srfs(&place));
             width = keys.len() + aggregates.len();

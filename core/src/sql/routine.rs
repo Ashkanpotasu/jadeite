@@ -2263,6 +2263,8 @@ pub(super) enum Target<'a> {
     Operator(&'a Operator),
     /// Konfiguracja albo słownik pełnego tekstu: klucz w katalogu.
     Text(&'a [u8]),
+    /// Klucz główny tabeli (podany kluczem tabeli w katalogu): zapytanie z `GROUP BY` po nim czyta pozostałe kolumny.
+    PrimaryKey(&'a [u8]),
 }
 
 impl Target<'_> {
@@ -2280,7 +2282,7 @@ impl Target<'_> {
                 bound.iter().any(|e| calls_function(e, &signature))
             }
             Target::Operator(o) => operators.contains(&o.key()),
-            Target::Text(key) => operators.contains(*key),
+            Target::Text(key) | Target::PrimaryKey(key) => operators.contains(*key),
         })
     }
 }
@@ -2301,7 +2303,7 @@ pub(super) fn dependents(w: &mut WriteView, env: Env, target: Target) -> Result<
         let used = match target {
             Target::Function(f) => functions.contains(&f.qualified_signature()),
             Target::Operator(o) => operators.contains(&o.key()),
-            Target::Text(key) => operators.contains(key),
+            Target::Text(key) | Target::PrimaryKey(key) => operators.contains(key),
         };
         if used {
             out.push(Dependent::View { schema: v.schema, name: v.name, materialized: v.materialized });

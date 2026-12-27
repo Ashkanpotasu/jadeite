@@ -1043,3 +1043,21 @@ Porównanie z H2 i SQLite na stronę i do README (`Compare`, 5 rund, już z `lz4
 | delete by primary key, 1 transaction | 258,127/s (3%) | 53,369/s (12%) | 219,229/s (10%) |
 | insert, commit per row | 89,752/s (7%) | 108,562/s (13%) | 22,830/s (2%) |
 | insert, durable commit per row | 249/s (1%) | – | 255/s (0%) |
+
+## 0.14.0 wobec 0.13.0 (26h, 27 grudnia 2026)
+
+Obie wersje z LTO, naprzemiennie, mediana z 5 przebiegów, sterownik z JAR-a. Prawie wszystkie wyniki mieszczą się w ±2,5%.
+
+| operacja | 0.13.0 | 0.14.0 | zmiana |
+|---|---|---|---|
+| zapis masowy, 2 indeksy (JDBC) | 805 300 | 808 500 | +0,4% |
+| select po kluczu (JDBC) | 781 700 | 768 400 | −1,7% |
+| select po kluczu, 8 wątków (JDBC) | 3 275 000 | 3 169 000 | −3,2% |
+| update po kluczu (JDBC) | 1 047 000 | 1 045 000 | −0,2% |
+| delete po kluczu (JDBC) | 279 900 | 279 600 | −0,1% |
+| insert, commit co wiersz (JDBC) | 95 880 | 95 580 | −0,3% |
+| SQL select po kluczu (Rust) | 1 244 000 | 1 266 000 | +1,7% |
+| SQL JOIN po kluczu głównym (Rust) | 1 280 000 | 1 290 000 | +0,8% |
+
+„Join + group by” wypadło w tym przebiegu o 9,2% wolniej, bo wynik skacze między 0,48 a 0,53 s w obu wersjach. W osobnej pętli (6 procesów na zmianę, po 21 powtórzeń) mediana to 158 ms wobec 159,5 ms, czyli ok. 1%. Tak samo `generate_series`: −9,0% w dużym przebiegu, a przez JDBC 18,2 ms wobec 18,6 ms (ok. 2%).
+Skoki w drugą stronę (`pełny skan z filtrem` +9,0%, odczyt skompresowanych 64 KiB +7,3%) to ten sam szum. Pełny skan spoza cache wyszedł w dużym przebiegu o 4,4% wolniej (z szyfrowaniem o 3,9%), a w osobnej pętli (5 procesów na zmianę, po 41 skanów) tak samo szybko: 54,3 ms wobec 54,4 ms, z szyfrowaniem 80,9 ms wobec 80,5 ms.

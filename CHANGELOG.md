@@ -58,6 +58,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 ### Fixed
 
 - Adding a column to a table could change or break existing views. A view with `NATURAL JOIN` returned other rows when both tables got a column with the same name, and a view with `USING`, or with column names written without a table, could fail with `42702`. Views now keep the columns they were created with, as in PostgreSQL, also views created with an older version.
+- Dropping a primary key left behind views and policies that depend on it (`SELECT id, name FROM t GROUP BY id` reads `name` only thanks to the key), and they failed when used. `DROP CONSTRAINT` now returns `2BP01`, and with `CASCADE` it drops them too, as in PostgreSQL.
 - `MOVE FORWARD 0` in PL/pgSQL set `FOUND` to false and `ROW_COUNT` to 0 when the cursor stood on a row; now true and 1, as in PostgreSQL.
 - A `tsquery` built in a loop with `&&`, `||`, `!!` or `<->` could overflow the stack and stop the whole Java process. Reading and building it now needs a fraction of the stack, and a new query can have at most 500 levels (`54001`).
 - `pg_range` had no column `rngcollation`.

@@ -1965,6 +1965,24 @@ pub(super) fn column(t: &Table, n: &Name) -> Result<usize> {
     })
 }
 
+/// Widoki i polityki z `GROUP BY` po kluczu głównym czytają pozostałe kolumny tylko dzięki niemu: bez `CASCADE` blokują jego usunięcie.
+fn before_key_drop(w: &mut WriteView, env: Env, t: &mut Table, key: &str, cascade: bool) -> Result<()> {
+    let list = routine::dependents(w, env, routine::Target::PrimaryKey(&catalog::table_key(&t.schema, &t.name)))?;
+    if list.is_empty() {
+        return Ok(());
+    }
+    if !cascade {
+        let what = format!("constraint {} on table {}", catalog::quote_ident(key), catalog::display_object(&t.schema, &t.name));
+        let mut e = sql_err("2BP01", format!("cannot drop {what} because other objects depend on it"));
+        set_detail(&mut e, list.iter().map(|d| format!("{d} depends on {what}")).collect::<Vec<_>>().join("\n"));
+        return Err(e.with_hint(CASCADE_HINT));
+    }
+    routine::drop_list(w, env, &list)?;
+    // razem z widokiem mogła zniknąć też część tej tabeli
+    *t = catalog::load(&mut *w, &t.schema, &t.name)?.ok_or_else(|| sql_err("XX000", "table disappeared while its key was dropped"))?;
+    Ok(())
+}
+
 fn no_constraint(t: &Table, n: &Name) -> Error {
     sql_err_at("42704", format!("constraint \"{}\" of relation \"{}\" does not exist", n.text, t.name), n.pos)
 }
@@ -2042,6 +2060,9 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
         Alter::DropConstraint { name, if_exists, cascade } => {
             if !has_constraint(t, &name.text) {
                 return if *if_exists { Ok(()) } else { Err(no_constraint(t, name)) };
+            }
+            if t.has_determining_key(&name.text) {
+                before_key_drop(w, env, t, &name.text, *cascade)?;
             }
             let mut new = t.clone();
             new.checks.retain(|c| c.name != name.text);

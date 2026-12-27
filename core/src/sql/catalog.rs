@@ -1316,6 +1316,11 @@ impl Table {
         if self.primary_key.is_empty() { period().map(Index::key_columns).unwrap_or_default() } else { self.primary_key.clone() }
     }
 
+    /// Czy ograniczenie o tej nazwie to klucz z [`Self::determining_key`]?
+    pub fn has_determining_key(&self, name: &str) -> bool {
+        (!self.primary_key.is_empty() && self.pk_name == name) || self.indexes.iter().any(|ix| ix.primary && ix.period && ix.name == name)
+    }
+
     /// Ograniczenie, na którym może się oprzeć klucz obcy do tych kolumn; `period` = z okresem w ostatniej.
     pub fn referenced_key(&self, columns: &[usize], period: bool) -> Option<&str> {
         match period {

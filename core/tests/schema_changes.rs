@@ -183,6 +183,8 @@ const CHANGES: &[&str] = &[
     "CREATE TABLE {s}.{n} (LIKE {r} INCLUDING ALL)",
     "CREATE TABLE {s}.{n} (extra int, LIKE {r} INCLUDING ALL EXCLUDING GENERATED EXCLUDING IDENTITY)",
     "CREATE VIEW {s}.{n} AS SELECT * FROM {r}",
+    "CREATE VIEW {s}.{n} AS SELECT id, {c} FROM {t} GROUP BY id",
+    "ALTER TABLE t DROP CONSTRAINT t_pkey{k}",
     "CREATE VIEW {s}.{n} AS SELECT {x} AS a, x.* FROM {t} x WHERE {b}",
     "CREATE VIEW {s}.{n} AS SELECT x.id, y.{c} FROM {r} x JOIN {r} y USING (id)",
     "CREATE VIEW {s}.{n} AS SELECT to_jsonb(x) AS a, (x).{c}, (x.*) IS NULL AS b FROM {r} x",

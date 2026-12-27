@@ -351,6 +351,11 @@ pub fn trace(key: impl FnOnce() -> Vec<u8>) {
     });
 }
 
+/// Czy ktoś pyta o użyte obiekty ([`traced`])?
+pub fn is_traced() -> bool {
+    TRACE.with_borrow(Option::is_some)
+}
+
 /// Wykonuje `f` bez zbierania: warunek domeny to nie jest część wyrażenia, które na nią rzutuje.
 pub fn untraced<T>(f: impl FnOnce() -> T) -> T {
     let before = TRACE.replace(None);

@@ -1978,3 +1978,13 @@ Zrzut bazy Pagila wczytywał się w 25f bez dwóch instrukcji z 482. Obie dotycz
 - **Przy okazji** poprawione z 26g1: nazwa opcji w cudzysłowie zachowuje wielkość liter, więc `"DictFile"` jest odrzucana (22023), jak w PostgreSQL.
 - **Format 30**: rodzaj słownika `4`, treść plików pod numerami 4 (`.dict`) i 5 (`.affix`).
 - Testy: `tests/ispell.rs` (losowe reguły wobec modelu, który odmienia słowa w przód; zepsute pliki), `schema_changes.rs`, `corruption.rs`, plik wzorcowy `format30_ispell.jdt`, sonda `ispell.sql` z własnymi plikami w `tests/data/postgres/tsearch_data/`. Wszystkie przykłady `ispell` z testów PostgreSQL dają te same wyniki.
+
+## 26h: audyt i próby przed 0.14.0 (27 grudnia 2026)
+
+- **Znaleziony i poprawiony błąd**: `SELECT id, name FROM t GROUP BY id` wolno napisać tylko dlatego, że `id` jest kluczem głównym (jeden `id` = jedna nazwa). Widok z takim zapytaniem zależy więc od klucza, a `DROP CONSTRAINT` tego nie widział i zostawiał widok, który przestawał działać. Teraz odmawia (2BP01) albo z `CASCADE` usuwa też widok. Tak samo z politykami wierszy, widokami zmaterializowanymi, partycjami i kluczem z okresem.
+- **Próba przejścia z 0.13.0**: baza utworzona opublikowanym JAR-em (zwykła, zaszyfrowana i zamknięta czysto), otwarta w 0.14.0: 3077 linii wyników identycznych w każdej z trzech. Na starym pliku działają nowości 0.14.0, `REINDEX`, `VACUUM` i odtworzenie ze starej kopii z archiwum WAL. Wersja 0.13.0 odmawia otwarcia formatu 30 z czytelnym błędem.
+- **Aplikacje**: KZ-Stargard 392/392, JPetStore 98/98, RealWorld, Quarkus 3 i 4, Micronaut, Spring Data JDBC, Jdbi i jOOQ (znany wyjątek: wiązanie `bit`). Pagila: 482 instrukcje i 122 209 wierszy, nic nie pominięte. Zrzut w stylu `pg_dump` ze wszystkimi nowymi obiektami: 34 instrukcje, nic nie pominięte.
+- **Sprawdzone ręcznie**: kursory z partycjami i politykami, `ON CONFLICT DO SELECT` z politykami, klucze z okresem z `MERGE`, własne operatory i zakresy po zmianach nazw i schematów, próby obejścia uprawnień nowymi funkcjami. Zostały dwie drobne różnice: `DROP TABLE` przy otwartym kursorze jest dozwolone (PostgreSQL 55006), a `EXECUTE` po `ADD COLUMN` oddaje nową kolumnę (PostgreSQL 0A000).
+- **Obciążenie z wielu wątków** (kursory, `LOCK TABLE`, `EXECUTE`, klucze z okresem, savepointy; w pamięci, w pliku i po TCP, z `concurrentWrites` i bez): sumy dokładne, bez zawieszeń.
+- **30 długich przebiegów losowych** z nowymi ziarnami: bez błędów. `write_paths.rs` ma nową drogę: kursor z `WHERE CURRENT OF`, a `schema_changes.rs` usuwa klucze główne i tworzy widoki, które od nich zależą.
+- **Szybkość**: bez zmian wobec 0.13.0 (`docs/benchmarks.md`). **Zależności**: `lz4_flex` 1.0.1; reszta była najnowsza, `cargo audit` bez uwag.
