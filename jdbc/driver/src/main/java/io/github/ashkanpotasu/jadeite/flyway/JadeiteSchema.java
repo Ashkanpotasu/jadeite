@@ -71,6 +71,17 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
         return out;
     }
 
+    /** Operatory użytkownika jako gotowe do {@code DROP OPERATOR} nazwy z typami argumentów; znak zapytania pisze się w JDBC podwójnie. */
+    private List<String> operators() throws SQLException {
+        List<String> out = new ArrayList<>();
+        for (var row : jdbcTemplate.queryForList("SELECT oprname AS name, CASE oprleft WHEN 0 THEN 'NONE' ELSE format_type(oprleft, NULL) END"
+                + " || ', ' || format_type(oprright, NULL) AS args"
+                + " FROM pg_catalog.pg_operator o JOIN pg_catalog.pg_namespace n ON n.oid = o.oprnamespace WHERE nspname = ?", name)) {
+            out.add(database.quote(name) + "." + row.get("name").replace("?", "??") + " (" + row.get("args") + ")");
+        }
+        return out;
+    }
+
     @Override
     protected void doCreate() throws SQLException {
         jdbcTemplate.execute("CREATE SCHEMA IF NOT EXISTS " + database.quote(name));
@@ -91,6 +102,10 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
         for (String v : jdbcTemplate.queryForStringList(
                 "SELECT table_name FROM information_schema.views WHERE table_schema = ? ORDER BY table_name", name)) {
             jdbcTemplate.execute("DROP VIEW IF EXISTS " + database.quote(name, v) + " CASCADE");
+        }
+        // operator wbudowanej funkcji nie zniknie razem z funkcjami
+        for (String o : operators()) {
+            jdbcTemplate.execute("DROP OPERATOR IF EXISTS " + o + " CASCADE");
         }
         // przed tabelami, bo funkcja może zwracać wiersz tabeli (RETURNS SETOF tabela); CASCADE usuwa też wyzwalacze
         for (String[] r : routines()) {

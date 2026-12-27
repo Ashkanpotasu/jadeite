@@ -41,6 +41,10 @@ const SETUP: &[&str] = &[
     "CREATE FUNCTION add2(s int, x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT coalesce(s, 0) + x'",
     "CREATE AGGREGATE agg(int) (SFUNC = add2, STYPE = int, FINALFUNC = f)",
     "CREATE AGGREGATE s1.moods(mood) (SFUNC = array_append, STYPE = mood[], INITCOND = '{ok}')",
+    "CREATE OPERATOR <+> (LEFTARG = int, RIGHTARG = int, FUNCTION = add2, COMMUTATOR = <+>)",
+    "CREATE OPERATOR s1.@+ (RIGHTARG = int, FUNCTION = f)",
+    "CREATE FUNCTION first(x pair, y pair) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT (x).p + (y).p'",
+    "CREATE OPERATOR + (LEFTARG = pair, RIGHTARG = pair, FUNCTION = first)",
     "CREATE TABLE t (id int PRIMARY KEY, a int DEFAULT 5, b text, m mood DEFAULT 'ok', CHECK (a > 0))",
     "CREATE TABLE s1.u (id int DEFAULT nextval('sq') PRIMARY KEY, a pos, b text UNIQUE, r int REFERENCES t ON DELETE CASCADE, g int GENERATED ALWAYS AS (f(a)) STORED)",
     "INSERT INTO t (id, b) VALUES (1, 'x'), (2, 'y'), (3, NULL)",
@@ -263,6 +267,15 @@ const CHANGES: &[&str] = &[
     "CREATE VIEW {s}.{n} AS SELECT x FROM {f}(1) x, ROWS FROM ({f}(1), s1.g(2)) z",
     "COMMENT ON AGGREGATE {g}(int) IS 'agg'",
     "DROP AGGREGATE {g}(int){k}",
+    "CREATE OPERATOR {s}.{z} (LEFTARG = int, RIGHTARG = int, FUNCTION = add2, COMMUTATOR = ===)",
+    "CREATE OPERATOR {s}.{z} (LEFTARG = int, RIGHTARG = int, FUNCTION = {f}, COMMUTATOR = OPERATOR({s}.{z}))",
+    "CREATE OPERATOR {s}.{z} (RIGHTARG = int, FUNCTION = {f})",
+    "CREATE OPERATOR {s}.{z} (LEFTARG = {y}, RIGHTARG = {y}, FUNCTION = {f})",
+    "ALTER OPERATOR {h} SET SCHEMA {s}",
+    "ALTER OPERATOR {h} SET (RESTRICT = eqsel, JOIN = NONE)",
+    "COMMENT ON OPERATOR {h} IS 'op'",
+    "DROP OPERATOR {h}{k}",
+    "CREATE OR REPLACE VIEW {s}.{n} AS SELECT id, id <+> 1 AS a, OPERATOR(s1.@+) id AS b FROM t",
     "DROP FUNCTION add2(int, int){k}",
     "ALTER FUNCTION add2(int, int) SET SCHEMA {s}",
     "ALTER FUNCTION add2(int, int) RENAME TO {n}",
@@ -410,7 +423,7 @@ fn column(s: &Session, sql: &str) -> Vec<String> {
     s.query(sql, &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect()
 }
 
-struct Names { tables: Vec<String>, views: Vec<String>, functions: Vec<String>, aggregates: Vec<String>, composites: Vec<String>, enums: Vec<String>, domains: Vec<String>, sequences: Vec<String>, ranges: Vec<String> }
+struct Names { tables: Vec<String>, views: Vec<String>, functions: Vec<String>, aggregates: Vec<String>, composites: Vec<String>, enums: Vec<String>, domains: Vec<String>, sequences: Vec<String>, ranges: Vec<String>, operators: Vec<String> }
 
 fn names(s: &Session) -> Names {
     let list = |sql: &str| column(s, sql);
@@ -424,13 +437,15 @@ fn names(s: &Session) -> Names {
         enums: list(&format!("SELECT DISTINCT udt_schema || '.' || udt_name FROM information_schema.columns WHERE data_type = 'USER-DEFINED' AND table_schema {user} ORDER BY 1")),
         domains: list(&format!("SELECT domain_schema || '.' || domain_name FROM information_schema.domains WHERE domain_schema {user} ORDER BY 1")),
         ranges: list("SELECT nspname || '.' || typname FROM pg_type JOIN pg_namespace n ON n.oid = typnamespace WHERE typtype IN ('r', 'm') AND nspname <> 'pg_catalog' ORDER BY 1"),
+        operators: list("SELECT nspname || '.' || oprname || ' (' || CASE oprleft WHEN 0 THEN 'NONE' ELSE format_type(oprleft, NULL) END || ', ' || format_type(oprright, NULL) || ')' \
+            FROM pg_operator JOIN pg_namespace n ON n.oid = oprnamespace WHERE nspname <> 'pg_catalog' ORDER BY 1"),
         sequences: list(&format!("SELECT sequence_schema || '.' || sequence_name FROM information_schema.sequences WHERE sequence_schema {user} ORDER BY 1")),
     }
 }
 
 fn expression(rng: &mut Rng, depth: usize, constant: bool) -> String {
     let c = if constant { rng.pick(&["1", "2", "5"]) } else { rng.pick(&["a", "b", "id", "c", "m"]) };
-    match rng.next(if depth == 0 { 3 } else { 11 }) {
+    match rng.next(if depth == 0 { 3 } else { 14 }) {
         0 | 1 => c.to_string(),
         2 => rng.pick(&["1", "'ok'", "NULL", "nextval('sq')", "'sad'"]).to_string(),
         3 => format!("f({})", expression(rng, depth - 1, constant)),
@@ -439,6 +454,9 @@ fn expression(rng: &mut Rng, depth: usize, constant: bool) -> String {
         6 => format!("length({}::text)", expression(rng, depth - 1, constant)),
         7 => format!("({})::public.pos", expression(rng, depth - 1, constant)),
         8 => format!("JSON_VALUE(to_jsonb({}), '$' RETURNING {} DEFAULT 1 ON ERROR)", expression(rng, depth - 1, constant), rng.pick(&["int", "public.pos"])),
+        10 => format!("({} <+> {c})", expression(rng, depth - 1, constant)),
+        11 => format!("(OPERATOR(s1.@+) {})", expression(rng, depth - 1, constant)),
+        12 => format!("(ROW({}, 'ok', 'x')::public.pair + ROW(1, 'ok', 'x')::public.pair)", expression(rng, depth - 1, constant)),
         9 => format!("length(JSON_VALUE(JSON_OBJECT('a': {c} RETURNING jsonb), '$.a' RETURNING public.mood DEFAULT 'ok' ON ERROR)::text)"),
         _ => format!("CASE WHEN {c} IS NULL THEN 1 ELSE {} END", expression(rng, depth - 1, constant)),
     }
@@ -467,6 +485,8 @@ fn fill(rng: &mut Rng, template: &str, n: &Names) -> String {
             "r" => if rng.next(2) == 0 { of(rng, &n.tables) } else { of(rng, &n.views) },
             "f" => of(rng, &n.functions),
             "g" => of(rng, &n.aggregates),
+            "h" => if n.operators.is_empty() { "<+> (int, int)".into() } else { of(rng, &n.operators) },
+            "z" => rng.pick(&["<+>", "@+", "===", "+", "-"]).to_string(),
             "e" => of(rng, &n.enums),
             "o" => of(rng, &n.composites),
             "w" => of(rng, &n.ranges),
@@ -601,6 +621,9 @@ fn check_catalog(s: &Session) -> Result<(), String> {
          OR contypid <> 0 AND contypid NOT IN (SELECT oid FROM pg_type) OR pg_get_constraintdef(oid) IS NULL",
         "SELECT typname FROM pg_type WHERE typrelid <> 0 AND typrelid NOT IN (SELECT oid FROM pg_class) OR typbasetype <> 0 AND typbasetype NOT IN (SELECT oid FROM pg_type)",
         "SELECT proname FROM pg_proc WHERE prorettype NOT IN (SELECT oid FROM pg_type) OR EXISTS (SELECT 1 FROM unnest(proargtypes) t WHERE t NOT IN (SELECT oid FROM pg_type))",
+        "SELECT oprname FROM pg_operator o WHERE oprresult NOT IN (SELECT oid FROM pg_type) OR oprright NOT IN (SELECT oid FROM pg_type) OR oprleft <> 0 AND oprleft NOT IN (SELECT oid FROM pg_type) \
+         OR oid > 16383 AND oprcode NOT IN (SELECT oid FROM pg_proc) OR oprcom <> 0 AND NOT EXISTS (SELECT 1 FROM pg_operator c WHERE c.oid = o.oprcom AND c.oprcom = o.oid) \
+         OR oprnegate <> 0 AND NOT EXISTS (SELECT 1 FROM pg_operator c WHERE c.oid = o.oprnegate AND c.oprnegate = o.oid)",
         "SELECT tgname FROM pg_trigger WHERE tgrelid NOT IN (SELECT oid FROM pg_class) OR tgfoid NOT IN (SELECT oid FROM pg_proc)",
         "SELECT polname FROM pg_policy WHERE polrelid NOT IN (SELECT oid FROM pg_class)",
         "SELECT adrelid FROM pg_attrdef d WHERE NOT EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = d.adrelid AND a.attnum = d.adnum AND a.atthasdef)",
@@ -623,7 +646,7 @@ fn check_catalog(s: &Session) -> Result<(), String> {
 fn numbers(s: &Session) -> Result<std::collections::BTreeSet<String>, String> {
     let list = "SELECT 'c', oid, relkind::text FROM pg_class UNION ALL SELECT 't', oid, typtype::text FROM pg_type UNION ALL SELECT 'p', oid, prokind::text FROM pg_proc \
                 UNION ALL SELECT 'r', oid, contype::text FROM pg_constraint WHERE contype <> 'n' UNION ALL SELECT 'g', oid, '' FROM pg_trigger \
-                UNION ALL SELECT 'n', oid, '' FROM pg_namespace UNION ALL SELECT 'l', oid, '' FROM pg_collation UNION ALL SELECT 'y', oid, '' FROM pg_policy";
+                UNION ALL SELECT 'n', oid, '' FROM pg_namespace UNION ALL SELECT 'l', oid, '' FROM pg_collation UNION ALL SELECT 'y', oid, '' FROM pg_policy UNION ALL SELECT 'o', oid, '' FROM pg_operator";
     Ok(read(s, list)?.into_iter().collect())
 }
 
@@ -651,6 +674,8 @@ fn definitions(s: &Session) -> Result<String, String> {
         "SELECT oid::regprocedure::text, CASE prokind WHEN 'a' THEN NULL ELSE pg_get_functiondef(oid) END FROM pg_proc WHERE oid > 16383",
         "SELECT attrelid::regclass::text, attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid > 16383",
         "SELECT attacl::text AS x_privileges, attrelid::regclass::text, attname FROM pg_attribute WHERE attrelid > 16383",
+        "SELECT oprname, oprnamespace::regnamespace::text, oprleft, oprright, oprcode::text, oprcom, oprrest::text, obj_description(oid, 'pg_operator') FROM pg_operator WHERE oid > 16383",
+        "SELECT oprowner AS x_privileges, oid FROM pg_operator WHERE oid > 16383",
         "SELECT * FROM pg_policies",
         "SELECT schemaname, viewname, definition FROM pg_views WHERE schemaname NOT IN ('pg_catalog', 'information_schema')",
     ] {

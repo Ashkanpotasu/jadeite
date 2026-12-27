@@ -12,6 +12,7 @@
 pub mod columns;
 mod defs;
 mod func;
+pub mod operators;
 mod procs;
 mod rows;
 mod types;
@@ -24,6 +25,7 @@ use super::range::RangeKind;
 use super::ast::{ObjectName, TypeName, Volatility};
 use super::catalog::{self, FIRST_OID, Index, Sequence, Table, Types, View};
 use super::collation::CollationDef;
+use super::operator::Operator;
 use super::oid::{Reg, RegKind};
 use super::parser::{self, quote_ident_strict as quote_ident};
 use super::privileges::{AccessMap, Object};
@@ -66,6 +68,7 @@ pub enum Class {
     Policy,
     Role,
     Collation,
+    Operator,
 }
 
 /// Co stoi za wierszem `pg_class`.
@@ -202,6 +205,8 @@ pub struct Dump {
     pub policies: Vec<View>,
     pub sequences: Vec<Sequence>,
     pub functions: Vec<Function>,
+    /// Operatory użytkownika z numerami.
+    pub operators: Vec<(u32, Operator)>,
     pub types: Types,
     pub collations: Vec<CollationDef>,
     pub relations: Vec<Relation>,
@@ -283,6 +288,9 @@ impl Dump {
         }
         for c in &d.collations {
             n.own(Class::Collation, key(&c.schema, &c.name), c.oid);
+        }
+        for o in super::operator::load(&mut *p)? {
+            d.operators.push((n.own(Class::Operator, key(&o.schema, &o.signature()), o.oid), o));
         }
         d.number_relations(&mut n);
         d.number_types(&mut n);
@@ -789,7 +797,7 @@ impl Dump {
 }
 
 /// Nasz typ o tej nazwie z `pg_type`; `None` = znamy tylko nazwę.
-fn builtin_type(name: &str) -> Option<DataType> {
+pub(super) fn builtin_type(name: &str) -> Option<DataType> {
     match name {
         "name" | "char" | "unknown" => None,
         "bit" => Some(DataType::Bit(None)),

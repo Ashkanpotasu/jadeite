@@ -80,6 +80,10 @@ class FlywayTest {
                 $$;
                 CREATE AGGREGATE joined(text) (SFUNC = textcat, STYPE = text, INITCOND = '');
                 CREATE AGGREGATE rows_seen(*) (SFUNC = int8inc, STYPE = bigint, INITCOND = '0');
+                CREATE FUNCTION near(a int, b int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT abs(a - b) <= 1; $$;
+                CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = near, COMMUTATOR = ===);
+                CREATE OPERATOR public.<~?> (LEFTARG = int, RIGHTARG = int, FUNCTION = int4eq);
+                CREATE VIEW near_parents AS SELECT id FROM parent WHERE id::int === 1;
                 CREATE FUNCTION all_parents() RETURNS SETOF parent LANGUAGE sql AS $$ SELECT * FROM parent; $$;
                 CREATE PROCEDURE add_parent(p_name text) LANGUAGE plpgsql AS $$
                 BEGIN
@@ -116,6 +120,7 @@ class FlywayTest {
 
         assertEquals(2, count(url, "SELECT count(*) FROM labels WHERE l IN (';x', ';y')"));
         assertEquals(1, count(url, "SELECT parents('x')"));
+        assertEquals(2, count(url, "SELECT count(*) FROM near_parents"));
         assertEquals(2, count(url, "SELECT rows_seen(*) FROM parent"));
         try (Connection c = DriverManager.getConnection(url); Statement s = c.createStatement()) {
             s.execute("CALL add_parent('z')");
@@ -130,6 +135,7 @@ class FlywayTest {
         assertEquals(0, count(url, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'"));
         assertEquals(0, count(url, "SELECT count(*) FROM information_schema.sequences"));
         assertEquals(0, count(url, "SELECT count(*) FROM information_schema.routines"));
+        assertEquals(0, count(url, "SELECT count(*) FROM pg_operator WHERE oprnamespace = 'public'::regnamespace"));
         assertEquals(2, flyway(url, migrations).migrate().migrationsExecuted);
         assertEquals(2, count(url, "SELECT n FROM parent_count")); // bez clean widoku zmaterializowanego – 42P07
 

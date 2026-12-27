@@ -18,7 +18,8 @@ use super::ast::Expr;
 use super::catalog::{self, Part, UserType};
 use super::exec::Env;
 use super::expr::{parse_regclass, stored_path};
-use super::lexer::{Tok, Token, tokenize};
+use super::lexer::{Tok, Token, is_operator, tokenize};
+use super::operator;
 use super::parser::{parse_expr, quote_ident};
 use super::routine::Dependent;
 use super::temp;
@@ -30,6 +31,8 @@ pub enum Kind {
     Type,
     Collation,
     Sequence,
+    /// Operator użytkownika, także zapisany jako `OPERATOR(schemat.znak)`.
+    Operator,
     /// Tabela albo widok: nie występuje w wyrażeniach, ale jej teksty zależą od jej schematu.
     Relation,
 }
@@ -76,6 +79,40 @@ fn count_args(tokens: &[Token], open: usize) -> usize {
     commas + 1
 }
 
+/// Operator, który może być tylko operatorem użytkownika (`===`), albo zapis `OPERATOR(...)`: co w nim stoi i numer następnego słowa.
+fn operator_at(tokens: &[Token], i: usize) -> Option<(Option<Found>, usize)> {
+    let sign = |t: Option<&Token>| match &t?.tok {
+        Tok::Symbol(s) => Some(s.clone()),
+        Tok::Op(o) if is_operator(o) => Some(o.to_string()),
+        _ => None,
+    };
+    let found = |schema: Option<&str>, name: String, first: usize, last: usize| {
+        Found { kind: Kind::Operator, start: tokens[first].pos, end: tokens[last].end, schema: schema.map(String::from), name, args: 0 }
+    };
+    match &tokens[i].tok {
+        Tok::Symbol(s) => Some((Some(found(None, s.clone(), i, i)), i + 1)),
+        Tok::Word(w) if w == "operator" && is_op(tokens.get(i + 1), "(") => {
+            if is_op(tokens.get(i + 3), ".")
+                && let (Some(schema), Some(name)) = (ident(tokens.get(i + 2)), sign(tokens.get(i + 4)))
+            {
+                return Some((Some(found(Some(schema), name, i + 2, i + 4)), i + 6));
+            }
+            let name = sign(tokens.get(i + 2)).filter(|_| is_op(tokens.get(i + 3), ")"))?;
+            // `OPERATOR(+)` to zwykły zapis `+`, tylko z inną mocą
+            let unknown = matches!(tokens[i + 2].tok, Tok::Symbol(_));
+            Some((unknown.then(|| found(None, name, i, i + 3)), i + 4))
+        }
+        _ => None,
+    }
+}
+
+/// Tekst, w którym operatory `OPERATOR(from.znak)` mają schemat `to` (`symbol` = `None`: każdy znak). `None` = bez zmian.
+pub fn move_operators(text: &str, from: &str, symbol: Option<&str>, to: &str) -> Result<Option<String>> {
+    let hit = |f: &Found| f.kind == Kind::Operator && f.schema.as_deref() == Some(from) && symbol.is_none_or(|s| s == f.name);
+    let edits = find(text)?.into_iter().filter(hit).map(|f| (f.start, f.end, shown(Kind::Operator, Some(to), &f.name)));
+    Ok(replace(text, edits.collect()))
+}
+
 fn find(text: &str) -> Result<Vec<Found>> {
     let tokens = tokenize(text)?;
     let mut out = Vec::new();
@@ -84,6 +121,11 @@ fn find(text: &str) -> Result<Vec<Found>> {
         let before = i.checked_sub(1).map(|b| &tokens[b]);
         let first = i;
         i += 1;
+        if let Some((found, next)) = operator_at(&tokens, first) {
+            out.extend(found);
+            i = next;
+            continue;
+        }
         let Some(name) = ident(tokens.get(first)) else { continue };
         if is_op(before, ".") {
             continue;
@@ -129,6 +171,7 @@ fn exists(p: &mut dyn PageRead, schema: &str, f: &Found) -> Result<bool> {
         Kind::Type => catalog::load_type(p, schema, &f.name)?.is_some(),
         Kind::Collation => catalog::load_collation(p, schema, &f.name)?.is_some(),
         Kind::Sequence => catalog::load_sequence(p, schema, &f.name)?.is_some(),
+        Kind::Operator => operator::load(p)?.iter().any(|o| o.schema == schema && o.name == f.name),
         Kind::Relation => false,
     })
 }
@@ -162,6 +205,9 @@ fn identify(p: &mut dyn PageRead, path: &[String], f: &Found) -> Result<Option<(
 
 /// Zapis nazwy do wstawienia w tekst (`schema` = `None`: bez schematu).
 fn shown(kind: Kind, schema: Option<&str>, name: &str) -> String {
+    if kind == Kind::Operator {
+        return schema.map_or_else(|| name.into(), |s| format!("{}.{name}", quote_ident(s)));
+    }
     let full = match schema {
         Some(s) => format!("{}.{}", quote_ident(s), quote_ident(name)),
         None => quote_ident(name),
@@ -291,7 +337,11 @@ pub(super) fn dependents(w: &mut WriteView, kind: Kind, schema: &str, name: &str
 
 /// Tekst wyrażenia ze schematami przy nazwach spoza schematu `schema`. `None` = bez zmian.
 pub fn anchor(w: &mut WriteView, env: Env, schema: &str, text: &str) -> Result<Option<String>> {
-    anchor_from(w, env.search_path(), schema, text)
+    let path = env.search_path();
+    if overloads(w, path, text)? {
+        operator::remember_path(path);
+    }
+    anchor_from(w, path, schema, text)
 }
 
 /// [`anchor`] dla tekstu zapisanego już w opisie obiektu ze schematu `from`.
@@ -327,6 +377,16 @@ pub fn takes_from(text: &str, schema: &str, sequence: &str) -> bool {
     matches!(parse_regclass(literal), Ok((s, name)) if name == sequence && s.as_deref().is_none_or(|s| s == schema))
 }
 
+/// Czy w tekście jest znak operatora wbudowanego (`+`), który na tej ścieżce ma też operator użytkownika?
+fn overloads(w: &mut WriteView, path: &[String], text: &str) -> Result<bool> {
+    let list = operator::load(w)?;
+    if list.is_empty() {
+        return Ok(false);
+    }
+    let visible = |sign: &str| list.iter().any(|o| o.name == sign && path.contains(&o.schema));
+    Ok(tokenize(text)?.iter().any(|t| matches!(t.tok, Tok::Op(o) if is_operator(o) && visible(o))))
+}
+
 fn anchor_from(w: &mut WriteView, path: &[String], schema: &str, text: &str) -> Result<Option<String>> {
     let mut edits = Vec::new();
     for f in find(text)?.into_iter().filter(|f| f.schema.is_none()) {
@@ -337,6 +397,11 @@ fn anchor_from(w: &mut WriteView, path: &[String], schema: &str, text: &str) -> 
             found => found,
         };
         let Some((_, here)) = found else { continue };
+        if f.kind == Kind::Operator {
+            // zawsze ze schematem, także własnym: bez niego operator w zapisanym tekście jest wbudowany
+            edits.push((f.start, f.end, operator::reference(&here, &f.name)));
+            continue;
+        }
         // obiekt tymczasowy zniknie z sesją, więc trwały nie może od niego zależeć
         if here != schema && !temp::is_temp_schema(&here) {
             edits.push((f.start, f.end, shown(f.kind, Some(&here), &f.name)));
@@ -382,6 +447,9 @@ impl Moves {
         let path = stored_path(home);
         let mut edits = Vec::new();
         for f in find(text)? {
+            if f.kind == Kind::Operator && f.schema.is_none() {
+                continue;
+            }
             let Some((kind, schema)) = identify(p, &path, &f)? else { continue };
             let to = self.target(kind, &schema, &f.name);
             let same = to[0] == schema && to[1] == f.name;

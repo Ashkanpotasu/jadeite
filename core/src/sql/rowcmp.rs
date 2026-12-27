@@ -8,7 +8,7 @@
 
 use super::ast::{BinOp, Expr, Select};
 use super::collation::Collation;
-use super::expr::{BOOL, Binder, Bound, InExpr, Subquery, SubqueryKind, Ty, Typed, cmp_with, comparable, test, typed};
+use super::expr::{BOOL, Binder, Bound, InExpr, Subquery, SubqueryKind, Ty, Typed, cmp_with, test, typed};
 use super::types::Value;
 use super::run::too_many_rows;
 use crate::error::{Error, Result, no_match, sql_err, sql_err_at};
@@ -25,7 +25,7 @@ pub fn involved(e: &Expr) -> bool {
         Expr::Distinct { left, right, .. } => row(left) && row(right),
         Expr::In { expr, list, .. } => row(expr) && list.iter().all(row),
         Expr::Between { expr, low, high, .. } => row(expr) && row_or_query(low) && row_or_query(high),
-        Expr::IsNull { expr, .. } | Expr::Quantified { expr, .. } => row(expr),
+        Expr::IsNull { expr, .. } | Expr::Quantified { expr, named: None, .. } => row(expr),
         _ => false,
     }
 }
@@ -35,7 +35,7 @@ impl Binder<'_> {
     #[inline(never)]
     pub fn bind_rows(&self, e: &Expr) -> Result<Typed> {
         let bound = match e {
-            Expr::Binary { op, left, right, pos } => self.row_compare(*op, left, right, *pos)?,
+            Expr::Binary { op, left, right, pos, .. } => self.row_compare(*op, left, right, *pos)?,
             Expr::Distinct { left, right, not, pos } => {
                 let parts = self.pairs("=", left, right, *pos)?.into_iter();
                 let parts = parts
@@ -61,7 +61,7 @@ impl Binder<'_> {
                     Bound::And(parts.into_iter().map(|p| Bound::IsNull { expr: Box::new(p.0), not: *not }).collect())
                 }
             }
-            Expr::Quantified { expr, op, all, select, pos } => self.row_subquery(expr, *op, *all, false, select, *pos)?,
+            Expr::Quantified { expr, op, named: None, all, select, pos } => self.row_subquery(expr, *op, *all, false, select, *pos)?,
             _ => return Err(unexpected()),
         };
         Ok(typed(bound, BOOL))
@@ -86,7 +86,7 @@ impl Binder<'_> {
             return Err(sql_err_at("0A000", "cannot compare rows of zero length", pos));
         }
         let pair = |(l, r)| {
-            let (l, r) = comparable(op, self.bind(l)?, self.bind(r)?).map_err(|e| e.or_at(pos))?;
+            let (l, r) = self.comparable(op, self.bind(l)?, self.bind(r)?).map_err(|e| e.or_at(pos))?;
             let coll = l.2.combine(&r.2).and_then(|d| d.resolve(op)).map_err(|e| e.or_at(pos))?;
             Ok((l.0, r.0, coll))
         };
@@ -137,7 +137,7 @@ impl Binder<'_> {
         let mut exprs = Vec::with_capacity(items.len());
         let mut collations = Vec::with_capacity(items.len());
         for (e, (ty, rd)) in items.iter().zip(&types) {
-            let (l, r) = comparable(op.symbol(), self.bind(e)?, (Bound::Agg(0), Ty::Is(*ty), rd.clone()))
+            let (l, r) = self.comparable(op.symbol(), self.bind(e)?, (Bound::Agg(0), Ty::Is(*ty), rd.clone()))
                 .map_err(|err| err.or_at(pos))?;
             let coll = l.2.combine(&r.2).and_then(|d| d.resolve(op.symbol())).map_err(|err| err.or_at(pos))?;
             exprs.push(l.0);

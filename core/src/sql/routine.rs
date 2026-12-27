@@ -18,6 +18,7 @@ use super::ddl::CASCADE_HINT;
 use super::exec::{self, Env, set_detail};
 use super::expr::{self, Binder, Bound, RunSubquery, ScopeTable, TableRow, Session, Ty, Typed, coerce, typed};
 use super::foreign::Deferred;
+use super::operator::{self, Operator};
 use super::parser::{self, Parsed, PlanKey, SharedPlan};
 use super::privileges;
 use super::plan::{self, Context};
@@ -872,21 +873,24 @@ impl Function {
     }
 }
 
+/// Argument zamieniony na typ parametru.
+pub fn to_parameter(b: &Binder, a: Typed, to: DataType) -> Result<Bound> {
+    let storage = to.storage_type();
+    let mut a = coerce(a, storage)?;
+    if let DataType::Composite(id) = storage {
+        a = super::composite::bind_cast(a, id, false)?;
+    }
+    let (e, ty, _) = a;
+    if to.has_domain() {
+        return b.wrap_domain(e, to, false);
+    }
+    Ok(if ty == Ty::Is(to) { e } else { Bound::Cast { expr: Box::new(e), to, explicit: false } })
+}
+
 impl Chosen {
     /// Argumenty w kolejności parametrów wejściowych, zamienione na typy z definicji i uzupełnione wartościami domyślnymi.
     pub fn bind(self, b: &Binder, args: Vec<Typed>) -> Result<(Arc<Function>, Vec<Bound>)> {
-        let convert = |a: Typed, to: DataType| -> Result<Bound> {
-            let storage = to.storage_type();
-            let mut a = coerce(a, storage)?;
-            if let DataType::Composite(id) = storage {
-                a = super::composite::bind_cast(a, id, false)?;
-            }
-            let (e, ty, _) = a;
-            if to.has_domain() {
-                return b.wrap_domain(e, to, false);
-            }
-            Ok(if ty == Ty::Is(to) { e } else { Bound::Cast { expr: Box::new(e), to, explicit: false } })
-        };
+        let convert = |a, to| to_parameter(b, a, to);
         let mut given: Vec<Vec<Bound>> = self.func.params.iter().map(|_| Vec::new()).collect();
         for ((a, &place), &to) in args.into_iter().zip(&self.places).zip(&self.types) {
             given[place].push(convert(a, to)?);
@@ -1881,7 +1885,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     let shadows = schema != catalog::DEFAULT_SCHEMA && !catalog::load_functions(&mut *w, catalog::DEFAULT_SCHEMA, &name.name.text)?.is_empty();
     let captures = (!variants.is_empty() || shadows) && !same_defaults;
     let before = match &old {
-        Some(old) if captures => dependents(w, env, old)?,
+        Some(old) if captures => dependents(w, env, Target::Function(old))?,
         _ => Vec::new(),
     };
     new.comment = old.as_ref().and_then(|o| o.comment.clone());
@@ -1927,7 +1931,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
         }
     }
     // Widoki i tabele zapamiętują funkcję tekstem, więc lepiej pasujący wariant po cichu zmieniłby ich znaczenie.
-    if captures && let Some(d) = dependents(w, env, &new)?.into_iter().find(|d| !before.contains(d)) {
+    if captures && let Some(d) = dependents(w, env, Target::Function(&new))?.into_iter().find(|d| !before.contains(d)) {
         let msg = format!("cannot create function {}: {d} would start to use it", new.display_signature());
         return Err(sql_err_at("0A000", msg, name.pos()));
     }
@@ -2195,6 +2199,8 @@ pub(super) enum Dependent {
     DomainCheck { schema: String, domain: String, name: String },
     /// Funkcja z wartością domyślną parametru, która tego używa; `signature` = `qualified_signature()`.
     Function { shown: String, signature: String },
+    /// Operator tej funkcji.
+    Operator { shown: String, key: Vec<u8> },
 }
 
 impl std::fmt::Display for Dependent {
@@ -2210,6 +2216,7 @@ impl std::fmt::Display for Dependent {
             Dependent::Domain { schema, domain } => write!(f, "type {}", catalog::display_object(schema, domain)),
             Dependent::DomainCheck { schema, domain, name } => write!(f, "constraint {name} on domain {}", catalog::display_object(schema, domain)),
             Dependent::Function { shown, .. } => write!(f, "function {shown}"),
+            Dependent::Operator { shown, .. } => write!(f, "operator {shown}"),
             Dependent::Index { name, .. } => write!(f, "index {name}"),
             Dependent::Trigger { schema, table, name } => write!(f, "trigger {name} on table {}", catalog::display_object(schema, table)),
             Dependent::ViewDefault { schema, view, column } => write!(f, "default value for column {column} of view {}", catalog::display_object(schema, view)),
@@ -2227,7 +2234,8 @@ impl Dependent {
             | Dependent::ViewDefault { .. }
             | Dependent::Domain { .. }
             | Dependent::DomainCheck { .. }
-            | Dependent::Function { .. } => None,
+            | Dependent::Function { .. }
+            | Dependent::Operator { .. } => None,
             Dependent::Default { schema, table, .. }
             | Dependent::Generated { schema, table, .. }
             | Dependent::Check { schema, table, .. }
@@ -2246,14 +2254,50 @@ fn calls_function(e: &Bound, signature: &str) -> bool {
     })
 }
 
-/// Widoki i części tabel, które wołają funkcję.
-pub(super) fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Vec<Dependent>> {
+/// Obiekt, którego użycia szuka [`dependents`].
+#[derive(Clone, Copy)]
+pub(super) enum Target<'a> {
+    Function(&'a Function),
+    Operator(&'a Operator),
+}
+
+impl Target<'_> {
+    /// Czy wyrażenie, które wiąże `bind`, używa tego obiektu?
+    fn is_in(&self, bind: impl FnOnce() -> Result<Bound>) -> Result<bool> {
+        self.is_in_any(|| bind().map(|b| vec![b]))
+    }
+
+    fn is_in_any(&self, bind: impl FnOnce() -> Result<Vec<Bound>>) -> Result<bool> {
+        let (bound, operators) = operator::traced(bind);
+        let bound = bound?;
+        Ok(match self {
+            Target::Function(f) => {
+                let signature = f.qualified_signature();
+                bound.iter().any(|e| calls_function(e, &signature))
+            }
+            Target::Operator(o) => operators.contains(&o.key()),
+        })
+    }
+}
+
+/// Widoki, operatory i części tabel, które wołają funkcję albo używają operatora.
+pub(super) fn dependents(w: &mut WriteView, env: Env, target: Target) -> Result<Vec<Dependent>> {
     let _guard = privileges::trusted();
     let env = Env { private: true, ctes: None, params: &[], ..env };
-    let signature = f.qualified_signature();
+    let handles = |schema: &str, name: &str| matches!(target, Target::Function(f) if f.vars.list.is_empty() && schema == f.schema && name == f.name());
     let mut out = Vec::new();
+    if let Target::Function(f) = target {
+        let list = operator::load(&mut *w)?.into_iter().filter(|o| o.calls(f));
+        out.extend(list.map(|o| Dependent::Operator { shown: o.signature(), key: o.key() }));
+    }
     for v in catalog::load_queries(&mut *w)? {
-        if view::plan_recorded(w, env, &v.query)?.2.functions().contains(&signature) {
+        let (planned, operators) = operator::traced(|| view::plan_recorded(w, env, &v.query, true));
+        let functions = planned?.2.functions();
+        let used = match target {
+            Target::Function(f) => functions.contains(&f.qualified_signature()),
+            Target::Operator(o) => operators.contains(&o.key()),
+        };
+        if used {
             out.push(Dependent::View { schema: v.schema, name: v.name, materialized: v.materialized });
             continue; // wyzwalacze znikną razem z widokiem
         }
@@ -2265,37 +2309,36 @@ pub(super) fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Ve
         for (c, d) in v.columns.iter().zip(&v.defaults) {
             let _literals = super::zone::literals(super::zone::Literals::Utc);
             if let Some((e, _)) = d
-                && calls_function(&Binder::plain(&[], env.now, Some(&session)).assign(e, &c.name, c.data_type)?, &signature)
+                && target.is_in(|| Binder::plain(&[], env.now, Some(&session)).assign(e, &c.name, c.data_type))?
             {
                 out.push(Dependent::ViewDefault { schema: v.schema.clone(), view: v.name.clone(), column: c.name.clone() });
             }
         }
         for tr in &v.triggers {
             let in_when = match &tr.when {
-                Some((e, _)) => calls_function(&super::trigger::bind_when(&shape, tr.level, tr.events, e, env.now, &session)?, &signature),
+                Some((e, _)) => target.is_in(|| super::trigger::bind_when(&shape, tr.level, tr.events, e, env.now, &session))?,
                 None => false,
             };
-            if in_when || (f.vars.list.is_empty() && tr.function_schema == f.schema && tr.function == f.name()) {
+            if in_when || handles(&tr.function_schema, &tr.function) {
                 out.push(Dependent::ViewTrigger { schema: v.schema.clone(), view: v.name.clone(), name: tr.name.clone() });
             }
         }
     }
-    for mut t in catalog::load_all_unbound(w)? {
+    for t in catalog::load_all_unbound(w)? {
         let schema = t.schema.clone();
         let table = t.name.clone();
-        let path = [schema.clone(), "public".into()];
         {
-            let session = Session::new(&mut *w, &env.shared.objects, true, true).with_search_path(&path);
+            let session = Session::new(&mut *w, &env.shared.objects, true, true).with_stored_path(&schema);
             let _literals = super::zone::literals(super::zone::Literals::Utc);
             let plain = Binder::plain(&[], env.now, Some(&session));
             for (i, c) in t.columns.iter().enumerate().filter(|(_, c)| c.generated) {
-                if calls_function(&catalog::bind_generated(&t, i, true, Some(&session))?, &signature) {
+                if target.is_in(|| catalog::bind_generated(&t, i, true, Some(&session)))? {
                     out.push(Dependent::Generated { schema: schema.clone(), table: table.clone(), column: c.name.clone() });
                 }
             }
             for c in t.columns.iter().filter(|c| !c.generated) {
                 if let Some((e, _)) = &c.default
-                    && calls_function(&plain.assign(e, &c.name, c.ty)?, &signature)
+                    && target.is_in(|| plain.assign(e, &c.name, c.ty))?
                 {
                     out.push(Dependent::Default { schema: schema.clone(), table: table.clone(), column: c.name.clone() });
                 }
@@ -2303,55 +2346,76 @@ pub(super) fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Ve
             let scope = [ScopeTable { schema: Some(&schema), visible: &table, table: &t, offset: 0, row: TableRow::Stored }];
             let b = Binder { tables: &scope, ..plain };
             for c in &t.checks {
-                if calls_function(&b.boolean(&c.expr, "CHECK")?, &signature) {
+                if target.is_in(|| b.boolean(&c.expr, "CHECK"))? {
                     out.push(Dependent::Check { schema: schema.clone(), table: table.clone(), name: c.name.clone() });
                 }
             }
             for tr in &t.triggers {
                 let in_when = match &tr.when {
-                    Some((e, _)) => calls_function(&super::trigger::bind_when(&t, tr.level, tr.events, e, env.now, &session)?, &signature),
+                    Some((e, _)) => target.is_in(|| super::trigger::bind_when(&t, tr.level, tr.events, e, env.now, &session))?,
                     None => false,
                 };
-                if in_when || (f.vars.list.is_empty() && tr.function_schema == f.schema && tr.function == f.name()) {
+                if in_when || handles(&tr.function_schema, &tr.function) {
                     out.push(Dependent::Trigger { schema: schema.clone(), table: table.clone(), name: tr.name.clone() });
                 }
             }
         }
-        t.bind_indexes(Some(&CatalogCollations::with_schema(w, &t.schema)))?;
-        let in_key = |k: &super::partition::Key| matches!(&k.part, catalog::Part::Expr(e) if calls_function(&e.bound, &signature));
-        if t.scheme.as_ref().is_some_and(|s| s.keys.iter().any(in_key)) {
+        let used: Vec<bool> = {
+            let lookup = CatalogCollations::with_schema(&mut *w, &t.schema);
+            let mut bound = t.clone();
+            bound.bind_indexes(Some(&lookup))?;
+            let has = |e: &catalog::IndexExpr, predicate| target.is_in(|| catalog::bind_index_expr(&bound, &e.expr, predicate, true, Some(&lookup)).map(|b| b.0));
+            let keys = t.scheme.iter().flat_map(|s| &s.keys).filter_map(|k| if let catalog::Part::Expr(e) = &k.part { Some(e) } else { None });
+            let mut in_key = false;
+            for e in keys {
+                in_key |= has(e, false)?;
+            }
+            let mut used = vec![in_key];
+            for ix in &t.indexes {
+                let mut found = false;
+                for p in &ix.parts {
+                    if let catalog::Part::Expr(e) = p {
+                        found |= has(e, false)?;
+                    }
+                }
+                if let Some(e) = &ix.predicate {
+                    found |= has(e, true)?;
+                }
+                used.push(found);
+            }
+            used
+        };
+        if used[0] {
             out.push(Dependent::Table { schema: schema.clone(), table: table.clone() });
         }
-        let uses = |ix: &&catalog::Index| ix.exprs().any(|e| calls_function(&e.bound, &signature));
-        out.extend(t.indexes.iter().filter(uses).map(|ix| Dependent::Index { schema: schema.clone(), table: table.clone(), name: ix.name.clone() }));
+        let list = t.indexes.iter().zip(&used[1..]).filter(|(_, used)| **used);
+        out.extend(list.map(|(ix, _)| Dependent::Index { schema: schema.clone(), table: table.clone(), name: ix.name.clone() }));
     }
     let all_domains = catalog::load_all_types(&mut *w)?.domains;
     for d in &all_domains {
-        let path = [d.schema.clone(), "public".into()];
-        let session = Session::new(&mut *w, &env.shared.objects, true, true).with_search_path(&path);
+        let session = Session::new(&mut *w, &env.shared.objects, true, true).with_stored_path(&d.schema);
         let _literals = super::zone::literals(super::zone::Literals::Utc);
         let plain = Binder::plain(&[], env.now, Some(&session));
         if let Some(def_sql) = &d.default
             && let Ok(e) = super::parser::parse_expr(def_sql)
-            && calls_function(&plain.assign(&e, &d.name, d.root_type)?, &signature)
+            && target.is_in(|| plain.assign(&e, &d.name, d.root_type))?
         {
             out.push(Dependent::Domain { schema: d.schema.clone(), domain: d.name.clone() });
         }
         for chk in &d.checks {
-            if let Ok(b) = super::domain::bind_check_expr(Some(&session), d, &chk.expr, super::zone::Literals::Utc)
-                && calls_function(&b, &signature)
-            {
+            if target.is_in(|| super::domain::bind_check_expr(Some(&session), d, &chk.expr, super::zone::Literals::Utc)).unwrap_or(false) {
                 out.push(Dependent::DomainCheck { schema: d.schema.clone(), domain: d.name.clone(), name: chk.name.clone() });
             }
         }
     }
-    for g in catalog::load_all_functions(&mut *w)?.into_iter().filter(|g| g.qualified_signature() != signature) {
+    let itself = if let Target::Function(f) = target { f.qualified_signature() } else { String::new() };
+    for g in catalog::load_all_functions(&mut *w)?.into_iter().filter(|g| g.qualified_signature() != itself) {
         let session = Session::new(&mut *w, &env.shared.objects, true, true).with_stored_path(&g.schema);
         let _literals = super::zone::literals(super::zone::Literals::Utc);
         let plain = Binder::plain(&[], env.now, Some(&session));
         for p in &g.params {
             if let Some((_, text)) = &p.default
-                && calls_function(&plain.assign(&parser::parse_expr(text)?, &p.name, p.ty)?, &signature)
+                && target.is_in(|| plain.assign(&parser::parse_expr(text)?, &p.name, p.ty))?
             {
                 out.push(Dependent::Function { shown: g.display_signature(), signature: g.qualified_signature() });
                 break;
@@ -2359,7 +2423,7 @@ pub(super) fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Ve
         }
         if g.is_aggregate() {
             let (shown, own) = (g.display_signature(), g.qualified_signature());
-            if aggregate::parts(&plain, g)?.iter().any(|e| calls_function(e, &signature)) {
+            if target.is_in_any(|| aggregate::parts(&plain, g))? {
                 out.push(Dependent::Function { shown, signature: own });
             }
         }
@@ -2369,11 +2433,11 @@ pub(super) fn dependents(w: &mut WriteView, env: Env, f: &Function) -> Result<Ve
 
 /// Opis pierwszego obiektu, który używa tej funkcji.
 pub fn first_dependent(w: &mut WriteView, env: Env, f: &Function) -> Result<Option<String>> {
-    Ok(dependents(w, env, f)?.first().map(|d| d.to_string()))
+    Ok(dependents(w, env, Target::Function(f))?.first().map(|d| d.to_string()))
 }
 
 pub(crate) fn drop_dependents(w: &mut WriteView, env: Env, f: &Function, cascade: bool) -> Result<()> {
-    let list = dependents(w, env, f)?;
+    let list = dependents(w, env, Target::Function(f))?;
     if !list.is_empty() && !cascade {
         let kind = if f.is_procedure() { "procedure" } else { "function" };
         let mut e = sql_err("2BP01", format!("cannot drop {kind} {} because other objects depend on it", f.display_signature()));
@@ -2392,6 +2456,11 @@ pub(super) fn drop_list(w: &mut WriteView, env: Env, list: &[Dependent]) -> Resu
         {
             drop_dependents(w, env, &f, true)?;
             catalog::drop_function(w, &f)?;
+        }
+        if let Dependent::Operator { key, .. } = d
+            && let Some(o) = operator::load(&mut *w)?.into_iter().find(|o| o.key() == *key)
+        {
+            operator::drop_with_dependents(w, env, &o, true)?;
         }
         if let Dependent::Table { schema, table } = d {
             super::ddl::drop_whole_table(w, env, schema, table)?;
@@ -2466,7 +2535,8 @@ pub(super) fn drop_list(w: &mut WriteView, env: Env, list: &[Dependent]) -> Resu
                 | Dependent::ViewDefault { .. }
                 | Dependent::Domain { .. }
                 | Dependent::DomainCheck { .. }
-                | Dependent::Function { .. } => {}
+                | Dependent::Function { .. }
+                | Dependent::Operator { .. } => {}
                 Dependent::Generated { column, .. } => gone.push(column),
                 Dependent::Default { column, .. } => t.columns.iter_mut().filter(|c| c.name == *column).for_each(|c| c.default = None),
                 Dependent::Check { name, .. } => t.checks.retain(|c| c.name != *name),
@@ -2503,6 +2573,15 @@ fn rebuild_indexes(w: &mut WriteView, env: Env, schema: &str, name: &str) -> Res
     let _ = schema;
     while let Some(f) = all.iter().find(|f| !changed.contains(f.name()) && f.calls.iter().any(|c| changed.contains(c))) {
         changed.insert(f.name().to_string());
+    }
+    let operators = operator::load(&mut *w)?;
+    // znak operatora stoi na liście wywołań tak jak nazwa funkcji
+    let mut known = 0;
+    while known != changed.len() {
+        known = changed.len();
+        let signs: Vec<_> = operators.iter().filter(|o| changed.contains(&o.function.1)).map(|o| o.name.clone()).collect();
+        changed.extend(signs);
+        changed.extend(all.iter().filter(|f| f.calls.iter().any(|c| changed.contains(c))).map(|f| f.name().to_string()).collect::<Vec<_>>());
     }
     rebuild_indexes_with(w, env, &|e| calls_any(e, &changed))
 }

@@ -147,7 +147,7 @@ const TABLE: &[Row] = &[
     ("pg_type_is_visible", &[OID], BOO, F::Visible(Class::Type)),
     ("pg_function_is_visible", &[OID], BOO, F::Visible(Class::Proc)),
     ("pg_collation_is_visible", &[OID], BOO, F::Visible(Class::Collation)),
-    ("pg_operator_is_visible", &[OID], BOO, F::Yes), ("pg_opclass_is_visible", &[OID], BOO, F::Yes),
+    ("pg_operator_is_visible", &[OID], BOO, F::Visible(Class::Operator)), ("pg_opclass_is_visible", &[OID], BOO, F::Yes),
     ("pg_opfamily_is_visible", &[OID], BOO, F::Yes), ("pg_conversion_is_visible", &[OID], BOO, F::Yes),
     ("pg_statistics_obj_is_visible", &[OID], BOO, F::Yes), ("pg_ts_config_is_visible", &[OID], BOO, F::Yes),
     ("pg_ts_dict_is_visible", &[OID], BOO, F::Yes), ("pg_ts_parser_is_visible", &[OID], BOO, F::Yes),
@@ -812,6 +812,16 @@ impl PgCall {
                 Class::Relation => d.relation(oid).map(|r| d.relation_visible(r)),
                 Class::Type => d.type_row(oid).map(|t| d.type_visible(t)),
                 Class::Proc => d.proc(oid).map(|p| d.proc_visible(p)),
+                Class::Operator => match d.operators.iter().find(|o| o.0 == oid) {
+                    // widać pierwszy na ścieżce o tym znaku i typach
+                    Some((_, o)) => {
+                        let same = |x: &Operator, s: &str| x.schema == s && x.name == o.name && x.types() == o.types();
+                        let builtin = operators::list().iter().any(|b| b.symbol == o.name && b.types.as_ref() == Some(&o.types()));
+                        let first = d.path.iter().find(|s| *s == PG_CATALOG && builtin || d.operators.iter().any(|x| same(&x.1, s)));
+                        Some(first == Some(&o.schema))
+                    }
+                    None => operators::list().iter().any(|b| b.oid == oid).then_some(true),
+                },
                 _ => d.collation_name(oid).map(|(schema, _)| d.path.contains(&schema)),
             }
             .map_or(Value::Null, Value::Boolean)),

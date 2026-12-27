@@ -277,7 +277,15 @@ fn collect_calls_expr(e: &Expr, calls: &mut Vec<String>, tables: &mut Vec<String
         | Expr::FieldAt { expr: x, .. }
         | Expr::Expand(x)
         | Expr::Named(_, x) => collect_calls_expr(x, calls, tables),
+        Expr::Operator { name, left, right, .. } => {
+            push_unique(calls, &name.name.text);
+            left.iter().chain([right]).for_each(|x| collect_calls_expr(x, calls, tables));
+        }
         Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
+            match e {
+                Expr::Binary { op, .. } => push_unique(calls, op.symbol()),
+                _ => push_unique(calls, "="),
+            }
             collect_calls_expr(left, calls, tables);
             collect_calls_expr(right, calls, tables);
         }
@@ -391,7 +399,15 @@ pub fn collect_calls(stmt: &Statement, calls: &mut Vec<String>, tables: &mut Vec
             | Expr::FieldAt { expr: x, .. }
             | Expr::Expand(x)
             | Expr::Named(_, x) => walk_expr(x, calls, tables),
+            Expr::Operator { name, left, right, .. } => {
+                push_unique(calls, &name.name.text);
+                left.iter().chain([right]).for_each(|x| walk_expr(x, calls, tables));
+            }
             Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
+                match e {
+                    Expr::Binary { op, .. } => push_unique(calls, op.symbol()),
+                    _ => push_unique(calls, "="),
+                }
                 walk_expr(left, calls, tables);
                 walk_expr(right, calls, tables);
             }
@@ -770,6 +786,27 @@ pub fn parse_expr(sql: &str) -> Result<Expr> {
     Ok(e)
 }
 
+/// Budowa instrukcji bez miejsc w tekście i bez schematów operatorów: `a + b` i `a OPERATOR(lib.+) b` dają to samo, jeśli tylko argumenty są te same.
+pub fn shape(sql: &str) -> Result<String> {
+    let mut p = Parser::new(sql)?;
+    p.neutral = true;
+    let shown = format!("{:?}", p.statement()?);
+    let mut quoted = false;
+    let mut escaped = false;
+    Ok(shown
+        .chars()
+        .filter(|c| {
+            if escaped {
+                escaped = false;
+            } else {
+                escaped = *c == '\\';
+                quoted ^= *c == '"';
+            }
+            quoted || !c.is_ascii_digit()
+        })
+        .collect())
+}
+
 /// Cały tekst jako jedna rzecz: nazwa, typ albo funkcja z argumentami (dla `has_*_privilege`). Błąd nie ma miejsca w zapytaniu.
 fn parse_whole<T>(text: &str, part: impl FnOnce(&mut Parser) -> Result<T>) -> Result<T> {
     let whole = || {
@@ -836,6 +873,7 @@ pub fn rename_in_expr(text: &str, old: &str, new: &str, table: bool) -> Result<S
 mod copy;
 mod cursor;
 mod json;
+mod operator;
 mod roles;
 mod xml;
 pub mod plpgsql;
@@ -863,6 +901,8 @@ struct Parser<'a> {
     ignored: Vec<String>,
     /// `SEQUENCE NAME` z opcji ostatnio czytanej sekwencji kolumny IDENTITY.
     sequence_name: Option<ObjectName>,
+    /// Każdy operator jako [`Expr::Operator`] bez schematu ([`shape`]).
+    neutral: bool,
 }
 
 /// Siły wiązania, od najsłabszej (kolejność z dokumentacji PostgreSQL).
@@ -901,7 +941,7 @@ fn function(name: &str, args: Vec<Expr>, pos: usize) -> Expr {
 
 impl<'a> Parser<'a> {
     fn new(sql: &'a str) -> Result<Parser<'a>> {
-        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, outer: 0, params: 0, sequences: false, notifies: false, srfs: 0, lock: None, tallest: 0, no_subquery: None, tables: Vec::new(), ignored: Vec::new(), sequence_name: None })
+        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, outer: 0, params: 0, sequences: false, notifies: false, srfs: 0, lock: None, tallest: 0, no_subquery: None, tables: Vec::new(), ignored: Vec::new(), sequence_name: None, neutral: false })
     }
 
     // ------------------------------------------------------------ tokeny
@@ -1522,6 +1562,9 @@ impl<'a> Parser<'a> {
                 let cascade = self.cascade();
                 Ok(Statement::DropFunction { list, if_exists, cascade, kind: RoutineKind::Aggregate })
             }
+            "create" if self.is_kw_at(1, "operator") => self.create_operator(),
+            "alter" if self.is_kw_at(1, "operator") => self.alter_operator(),
+            "drop" if self.is_kw_at(1, "operator") => self.drop_operator(),
             "do" => self.do_block(),
             "call" => self.call_stmt(),
             "create"
@@ -2227,6 +2270,7 @@ impl<'a> Parser<'a> {
                 return Ok(Statement::NoEffect { on: None, if_exists: false });
             }
             "aggregate" => CommentOn::Routine(self.aggregate_ref()?, RoutineKind::Aggregate),
+            "operator" if !self.is_kw("class") && !self.is_kw("family") => CommentOn::Operator(self.operator_ref()?),
             "role" => CommentOn::Role(self.role_spec()?),
             "policy" => {
                 let name = self.name()?;
@@ -2745,6 +2789,7 @@ impl<'a> Parser<'a> {
                     .with_detail("Only commutative operators can be used in exclusion constraints."));
             }
             Tok::Op(o) => return Err(sql_err_at("0A000", format!("operator {o} is not supported in exclusion constraints"), pos)),
+            Tok::Symbol(o) => return Err(sql_err_at("0A000", format!("operator {o} is not supported in exclusion constraints"), pos)),
             _ => return Err(self.unexpected()),
         };
         self.advance();
@@ -6264,6 +6309,7 @@ impl<'a> Parser<'a> {
     /// Siła operatora na bieżącej pozycji; `None` = koniec wyrażenia.
     fn infix_power(&self) -> Option<u8> {
         Some(match self.peek() {
+            Tok::Symbol(_) => bp::OTHER,
             Tok::Op(o) => match *o {
                 "=" | "<>" | "<" | "<=" | ">" | ">=" => bp::CMP,
                 "||" | "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "?" | "?|" | "?&" | "#-" | "@@" | "@?" | "^@" | "&&" | "<->" | "&" | "|" | "#" | "<<" | ">>" | "<#>" | "<=>" | "<+>" | "<~>" | "<%>" | "~" | "~*" | "!~" | "!~*" | "&<" | "&>" | "-|-" | "<<=" | ">>=" | "~~" | "~~*" | "!~~" | "!~~*" => bp::OTHER,
@@ -6293,6 +6339,9 @@ impl<'a> Parser<'a> {
         if min < bp::NOT && self.eat_kw("not") {
             let (e, h) = self.expr_bp(bp::NOT - 1)?;
             return Ok((Expr::Not(bx(e)), h + 1));
+        }
+        if self.neutral && ["-", "+", "~", "|/", "||/", "!!"].iter().any(|o| self.is_op(o)) {
+            return self.neutral_prefix();
         }
         if self.eat_op("-") {
             let (e, h) = self.expr_bp(bp::NEG)?;
@@ -6332,6 +6381,9 @@ impl<'a> Parser<'a> {
                 e => (Expr::Plus(bx(e), pos), h + 1),
             });
         }
+        if self.is_prefix_operator() {
+            return self.prefix_operator();
+        }
         // indeksy tablicy tylko za kolumną, parametrem i nawiasem (jak w gramatyce PostgreSQL)
         let paren = self.is_op("(");
         let mut e = self.primary()?;
@@ -6356,26 +6408,74 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `OPERATOR(schemat.znak)`, jak pisze `pg_dump`: ustawia się na samym znaku. `false` = zwykły zapis.
-    fn qualified_operator(&mut self) -> Result<bool> {
+    /// Znak operatora, także ze schematem (`lib.+`), jak w `CREATE OPERATOR`.
+    fn operator_name(&mut self) -> Result<ObjectName> {
+        let schema = match self.peek() {
+            Tok::Op(_) | Tok::Symbol(_) => None,
+            _ => {
+                let schema = self.name()?;
+                self.expect_op(".")?;
+                Some(schema)
+            }
+        };
+        let pos = self.pos();
+        let text = match self.peek() {
+            Tok::Symbol(s) => s.clone(),
+            Tok::Op(o) if super::lexer::is_operator(o) => o.to_string(),
+            _ => return Err(self.unexpected()),
+        };
+        self.advance();
+        let name = Name { text, pos };
+        Ok(match schema {
+            Some(s) => ObjectName::qualified(s, name),
+            None => ObjectName::unqualified(name),
+        })
+    }
+
+    /// Operator w wyrażeniu: znak albo `OPERATOR(schemat.znak)`, jak pisze `pg_dump`.
+    fn operator(&mut self) -> Result<ObjectName> {
         if !self.eat_kw("operator") {
-            return Ok(false);
+            return self.operator_name();
         }
         self.expect_op("(")?;
-        if !matches!(self.peek(), Tok::Op(_)) {
-            let schema = self.name()?;
-            self.expect_op(".")?;
-            if !["pg_catalog", "public"].contains(&schema.text.as_str()) {
-                let Tok::Op(op) = *self.peek() else { return Err(self.unexpected()) };
-                return Err(sql_err_at("42883", format!("operator does not exist: {}.{op}", schema.text), schema.pos));
-            }
+        let name = self.operator_name()?;
+        self.expect_op(")")?;
+        Ok(name)
+    }
+
+    /// Operator przedrostkowy inny niż te, które mają własną gałąź w [`Parser::prefix`].
+    #[inline(never)]
+    fn prefix_operator(&mut self) -> Result<Tall> {
+        let pos = self.pos();
+        let mut name = self.operator()?;
+        name.schema = name.schema.filter(|_| !self.neutral);
+        let (right, h) = self.expr_bp(bp::OTHER)?;
+        Ok((Expr::Operator { name, left: None, right: bx(right), pos }, self.check_height(h + 1)?))
+    }
+
+    /// Operator przedrostkowy z własną gałęzią, czytany dla [`shape`].
+    #[inline(never)]
+    fn neutral_prefix(&mut self) -> Result<Tall> {
+        let pos = self.pos();
+        let power = if self.is_op("-") || self.is_op("+") { bp::NEG } else { bp::OTHER };
+        let name = self.operator_name()?;
+        let (right, h) = self.expr_bp(power)?;
+        Ok((Expr::Operator { name, left: None, right: bx(right), pos }, h + 1))
+    }
+
+    /// Czy stoi tu operator, dla którego [`Parser::prefix`] nie ma własnej gałęzi? Jak w PostgreSQL przedrostkiem nie może być znak
+    /// działania ani porównania, chyba że w `OPERATOR(...)`.
+    fn is_prefix_operator(&self) -> bool {
+        match self.peek() {
+            Tok::Symbol(_) => true,
+            Tok::Op(o) => self.infix_power() == Some(bp::OTHER) && super::lexer::is_operator(o),
+            Tok::Word(w) => w == "operator" && matches!(self.peek_at(1), Tok::Op("(")) && self.infix_power() == Some(bp::OTHER),
+            _ => false,
         }
-        Ok(true)
     }
 
     fn infix(&mut self, (left, lh): Tall, power: u8) -> Result<Tall> {
         let pos = self.pos();
-        let qualified = power == bp::OTHER && self.qualified_operator()?;
         match power {
             bp::AND | bp::OR => {
                 let word = if power == bp::AND { "and" } else { "or" };
@@ -6421,72 +6521,23 @@ impl<'a> Parser<'a> {
                 Ok((Expr::Call { schema: None, name: "timezone".into(), args, star: false, distinct: false, variadic: false, agg: None, pos }, height + 1))
             }
             _ => {
-                let op = match self.peek() {
-                    Tok::Op("=") => BinOp::Eq,
-                    Tok::Op("<>") => BinOp::Ne,
-                    Tok::Op("<") => BinOp::Lt,
-                    Tok::Op("<=") => BinOp::Le,
-                    Tok::Op(">") => BinOp::Gt,
-                    Tok::Op(">=") => BinOp::Ge,
-                    Tok::Op("+") => BinOp::Add,
-                    Tok::Op("-") => BinOp::Sub,
-                    Tok::Op("*") => BinOp::Mul,
-                    Tok::Op("/") => BinOp::Div,
-                    Tok::Op("%") => BinOp::Mod,
-                    Tok::Op("^") => BinOp::Pow,
-                    Tok::Op("||") => BinOp::Concat,
-                    Tok::Op("->") => BinOp::Get,
-                    Tok::Op("->>") => BinOp::GetText,
-                    Tok::Op("#>") => BinOp::Path,
-                    Tok::Op("#>>") => BinOp::PathText,
-                    Tok::Op("@>") => BinOp::Contains,
-                    Tok::Op("<@") => BinOp::ContainedBy,
-                    Tok::Op("?") => BinOp::Exists,
-                    Tok::Op("?|") => BinOp::ExistsAny,
-                    Tok::Op("?&") => BinOp::ExistsAll,
-                    Tok::Op("#-") => BinOp::DeletePath,
-                    Tok::Op("@@") => BinOp::Match,
-                    Tok::Op("@?") => BinOp::JsonpathExists,
-                    Tok::Op("~") => BinOp::Regex,
-                    Tok::Op("~*") => BinOp::RegexIc,
-                    Tok::Op("!~") => BinOp::NotRegex,
-                    Tok::Op("!~*") => BinOp::NotRegexIc,
-                    Tok::Op("&&") => BinOp::TsAnd,
-                    Tok::Op("<->") => BinOp::Phrase,
-                    Tok::Op("&") => BinOp::BitAnd,
-                    Tok::Op("|") => BinOp::BitOr,
-                    Tok::Op("#") => BinOp::BitXor,
-                    Tok::Op("<<") => BinOp::ShiftLeft,
-                    Tok::Op(">>") => BinOp::ShiftRight,
-                    Tok::Op("<#>") => BinOp::NegInner,
-                    Tok::Op("<=>") => BinOp::Cosine,
-                    Tok::Op("<+>") => BinOp::L1Distance,
-                    Tok::Op("<~>") => BinOp::Hamming,
-                    Tok::Op("<%>") => BinOp::Jaccard,
-                    Tok::Op("&<") => BinOp::Overleft,
-                    Tok::Op("&>") => BinOp::Overright,
-                    Tok::Op("-|-") => BinOp::Adjacent,
-                    Tok::Op("<<=") => BinOp::InsideEq,
-                    Tok::Op(">>=") => BinOp::AroundEq,
-                    Tok::Op("^@") => BinOp::StartsWith,
-                    Tok::Op("~~") => BinOp::Like,
-                    Tok::Op("!~~") => BinOp::NotLike,
-                    Tok::Op("~~*") => BinOp::ILike,
-                    Tok::Op("!~~*") => BinOp::NotILike,
-                    Tok::Word(w) => return Err(self.unsupported(&w.to_uppercase())),
-                    _ => return Err(self.unexpected()),
-                };
-                self.advance();
-                if qualified {
-                    self.expect_op(")")?;
-                }
+                let mut name = self.operator()?;
+                name.schema = name.schema.filter(|_| !self.neutral);
+                let builtin = name.schema_str() == Some("pg_catalog");
+                // znany operator zostaje zwykłym działaniem; inny (albo z innego schematu) wybiera dopiero wiązanie
+                let known = BinOp::of(&name.name.text).filter(|_| (builtin || name.schema.is_none()) && !self.neutral);
                 if let Some(all) = self.eat_quantifier() {
-                    return self.quantified((bx(left), lh), op, all, pos);
+                    let named = known.is_none().then(|| Box::new(name));
+                    return self.quantified((bx(left), lh), (known.unwrap_or(BinOp::Match), named), all, pos);
                 }
+                let Some(op) = known else {
+                    let (right, rh) = self.expr_bp(power)?;
+                    return Ok((Expr::Operator { name, left: Some(bx(left)), right: bx(right), pos }, lh.max(rh) + 1));
+                };
                 let (right, rh) = self.expr_bp(power)?;
                 let ordered = matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
                 let rh = if ordered { self.check_height(rh + nested_by(&right))? } else { rh };
-                Ok((Expr::Binary { op, left: bx(left), right: bx(right), pos }, lh.max(rh) + 1))
+                Ok((Expr::Binary { op, left: bx(left), right: bx(right), builtin, pos }, lh.max(rh) + 1))
             }
         }
     }
@@ -6498,15 +6549,15 @@ impl<'a> Parser<'a> {
 
     /// Reszta `x op ANY (tablica)` albo `x op ANY (SELECT ...)`, od nawiasu.
     #[inline(never)]
-    fn quantified(&mut self, (expr, lh): (Box<Expr>, usize), op: BinOp, all: bool, pos: usize) -> Result<Tall> {
+    fn quantified(&mut self, (expr, lh): (Box<Expr>, usize), (op, named): (BinOp, Option<Box<ObjectName>>), all: bool, pos: usize) -> Result<Tall> {
         self.expect_op("(")?;
         if self.inner_query() {
             let (select, h) = self.subquery()?;
-            return Ok((Expr::Quantified { expr, op, all, select, pos }, lh.max(h) + 1));
+            return Ok((Expr::Quantified { expr, op, named, all, select, pos }, lh.max(h) + 1));
         }
         let (array, h) = self.expr_bp(0)?;
         self.expect_op(")")?;
-        Ok((Expr::QuantifiedArray { expr, op, all, array: bx(array), pos }, self.check_height(lh.max(h) + 1)?))
+        Ok((Expr::QuantifiedArray { expr, op, named, all, array: bx(array), pos }, self.check_height(lh.max(h) + 1)?))
     }
 
     fn is_test(&mut self, left: Expr, lh: usize) -> Result<Tall> {
@@ -6586,7 +6637,7 @@ impl<'a> Parser<'a> {
             if self.inner_query() {
                 let (select, h) = self.subquery()?;
                 let op = if not { BinOp::Ne } else { BinOp::Eq };
-                return Ok((Expr::Quantified { expr, op, all: not, select, pos }, lh.max(h) + 1));
+                return Ok((Expr::Quantified { expr, op, named: None, all: not, select, pos }, lh.max(h) + 1));
             }
             let mut height = lh;
             let list = self.comma_list(|p| {
@@ -6605,7 +6656,7 @@ impl<'a> Parser<'a> {
                 (true, false) => BinOp::ILike,
                 (true, true) => BinOp::NotILike,
             };
-            return self.quantified((expr, lh), op, all, pos);
+            return self.quantified((expr, lh), (op, None), all, pos);
         }
         let (pattern, h1) = self.expr_bp(bp::RANGE)?;
         let (escape, h2) = if self.eat_kw("escape") {

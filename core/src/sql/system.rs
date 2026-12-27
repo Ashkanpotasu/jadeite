@@ -255,7 +255,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
             BINDING.set(true);
             let _guard = privileges::trusted();
             let objects = catalog::Objects::default();
-            let session = Session::new(&mut *p, &objects, true, false).with_search_path(search_path);
+            let session = Session::new(&mut *p, &objects, true, false).with_search_path(search_path).with_plain_operators();
             let now = OnceCell::new();
             let b = Binder::plain(&[], &now, Some(&session));
             let out = views.iter().map(|v| super::view::updatability(&b, v)).collect::<Result<_>>();

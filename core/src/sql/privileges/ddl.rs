@@ -5,7 +5,7 @@
 use super::super::ast::{Alter, AlterTypeAction, AstReturnType, AttributeAction, AttributeSpec, ColumnSpec, CommentOn, Copy, CreateTable, FunctionArg, FunctionRef, Name, ObjectName, References, Reindex, RoutineKind, SchemaObjKind, Statement, TypeName};
 use super::super::catalog::{Table, UserType};
 use super::super::exec::Env;
-use super::super::{ddl, routine};
+use super::super::{ddl, operator, routine};
 use super::*;
 use crate::pager::WriteView;
 
@@ -142,6 +142,10 @@ impl Rules<'_, '_> {
     fn collation(&mut self, n: &ObjectName) -> Result<Option<Object>> {
         let found = lenient(self.env.shared.objects.resolve_collation(&mut *self.w, self.env.private, self.env.search_path(), n))?;
         Ok(found.map(|c| Object::collation(&c.schema, &c.name)))
+    }
+
+    fn operator(&mut self, f: &FunctionRef) -> Result<Option<Object>> {
+        Ok(lenient(operator::resolve(self.w, self.env, f))?.map(|o| Object::operator(&o)))
     }
 
     fn schema(&mut self, n: &Name) -> Result<Option<Object>> {
@@ -327,6 +331,10 @@ impl Rules<'_, '_> {
                 let o = self.routine(f, *kind)?;
                 self.own_and_rename(o, false)
             }
+            CommentOn::Operator(f) => {
+                let o = self.operator(f)?;
+                self.own_and_rename(o, false)
+            }
             CommentOn::Role(_) => Ok(()), // sprawdza `roles::change`
         }
     }
@@ -424,6 +432,10 @@ impl Rules<'_, '_> {
                         let o = self.collation(name)?;
                         return self.own_and_rename(o, false);
                     }
+                    SchemaObjKind::Operator => {
+                        let o = self.operator(&FunctionRef { name: name.clone(), args: args.clone() })?;
+                        return self.own_and_rename(o, false);
+                    }
                     SchemaObjKind::Function => routine(RoutineKind::Function),
                     SchemaObjKind::Procedure => routine(RoutineKind::Procedure),
                     SchemaObjKind::Aggregate => routine(RoutineKind::Aggregate),
@@ -503,6 +515,18 @@ impl Rules<'_, '_> {
                 self.arguments(&c.args)?;
                 self.uses(&c.stype)?;
                 if c.or_replace { self.replace_function(&c.name, &c.args) } else { Ok(()) }
+            }
+            Statement::CreateOperator(c) => c.left.iter().chain(&c.right).try_for_each(|t| self.uses(t)),
+            Statement::AlterOperator { target, .. } => {
+                let o = self.operator(target)?;
+                self.own_and_rename(o, false)
+            }
+            Statement::DropOperator { list, .. } => {
+                for f in list {
+                    let o = self.operator(f)?;
+                    self.drop(o)?;
+                }
+                Ok(())
             }
             Statement::DropFunction { list, kind, .. } => {
                 for f in list {

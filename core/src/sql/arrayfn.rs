@@ -8,7 +8,7 @@ use super::array::{self, Array};
 use super::ast::BinOp;
 use super::collation::{Collation, Derivation};
 use super::exec::expected_type;
-use super::expr::{Bound, Quantifier, Subqueries, binary, Ty, Typed, coerce, common_type, comparable, eval, no_operator, output_with_derivation, quantified_with, typed};
+use super::expr::{Bound, Quantifier, Subqueries, Ty, Typed, coerce, common_type, comparable, eval, no_operator, output_with_derivation, quantified_with, typed};
 use super::types::{DataType, Value, can_cast};
 use crate::error::{Error, Result, no_match, sql_err};
 
@@ -495,11 +495,11 @@ pub fn subscript(array: Typed, parts: Vec<Part>, bounds: Vec<Bound>) -> Result<T
     Ok(call_with(ArrayFn::Subscript(parts), args, ty, Collation::default(), array.2))
 }
 
-/// `x op ANY/ALL (a)`.
-pub fn quantify(op: BinOp, all: bool, left: Typed, right: Typed) -> Result<Typed> {
-    if !op.compares() {
-        return quantify_test(op, all, left, right);
-    }
+type Operation<'a> = &'a dyn Fn(Typed, Typed) -> Result<Typed>;
+
+/// `x op ANY/ALL (a)`. `standard` = zwykły operator wbudowany; inny liczy tylko `operate`.
+pub fn quantify(standard: Option<BinOp>, operate: Operation, all: bool, left: Typed, right: Typed) -> Result<Typed> {
+    let Some(op) = standard.filter(|op| op.compares()) else { return quantify_test(operate, all, left, right) };
     let right = match (left.1, right.1) {
         (Ty::Is(t), Ty::Unknown) => coerce(right, t.general().array_of())?,
         (Ty::Unknown, Ty::Unknown) => coerce(right, DataType::Text.array_of())?,
@@ -516,11 +516,11 @@ pub fn quantify(op: BinOp, all: bool, left: Typed, right: Typed) -> Result<Typed
 }
 
 /// `x op ANY/ALL (a)` dla operatora innego niż porównanie. Literał bez typu dostaje typ, którego spodziewa się operator.
-fn quantify_test(op: BinOp, all: bool, left: Typed, right: Typed) -> Result<Typed> {
+fn quantify_test(op: Operation, all: bool, left: Typed, right: Typed) -> Result<Typed> {
     let right = match (left.1, right.1) {
         (l, Ty::Unknown) => {
             let known = (Bound::Column(0), l, left.2.clone());
-            let elem = if l == Ty::Unknown { None } else { expected_type(|r| binary(op, known, r))? };
+            let elem = if l == Ty::Unknown { None } else { expected_type(|r| op(known, r))? };
             coerce(right, elem.unwrap_or(DataType::Text).general().array_of())?
         }
         _ => right,

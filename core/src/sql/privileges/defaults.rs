@@ -37,7 +37,7 @@ fn stored_kind(kind: Kind) -> Option<Kind> {
         Kind::Function | Kind::Procedure | Kind::Aggregate => Some(Kind::Function),
         Kind::Type | Kind::Domain => Some(Kind::Type),
         Kind::Sequence | Kind::Schema => Some(kind),
-        Kind::Collation | Kind::Database => None,
+        Kind::Collation | Kind::Operator | Kind::Database => None,
     }
 }
 

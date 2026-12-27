@@ -7,6 +7,7 @@ use super::catalog::{self, Comment, Sequence, Table, UserType, View};
 use super::collation;
 use super::ddl;
 use super::exec::Env;
+use super::operator;
 use super::routine;
 use super::temp;
 use super::types::Value;
@@ -181,6 +182,11 @@ pub fn set(w: &mut WriteView, env: Env, on: &CommentOn, text: Option<&str>) -> R
             f.comment = text;
             catalog::save_function(w, &f)
         }
+        CommentOn::Operator(target) => {
+            let mut o = operator::required(w, env, target)?;
+            o.comment = text;
+            operator::save(w, &o)
+        }
     }
 }
 
@@ -211,6 +217,7 @@ fn found(w: &mut WriteView, env: Env, on: &CommentOn) -> Result<()> {
             c.map(drop).ok_or_else(|| collation::unknown(&n.name))
         }
         CommentOn::Routine(target, kind) => routine::resolve_target(w, env, target, *kind)?.map(drop).ok_or_else(|| routine::missing(target, *kind)),
+        CommentOn::Operator(target) => operator::required(w, env, target).map(drop),
         // te miejsca mają tylko komentarze
         CommentOn::Column(..) | CommentOn::Constraint(..) | CommentOn::Trigger(..) | CommentOn::DomainConstraint(..) | CommentOn::Role(_) | CommentOn::Policy(..) => Ok(()),
     }
@@ -343,6 +350,9 @@ pub fn rows(p: &mut dyn PageRead, search_path: &[String]) -> Result<Vec<Vec<Valu
     }
     for c in catalog::load_all_collations(p)? {
         add("COLLATION", &c.schema, &c.name, None, &c.comment);
+    }
+    for o in operator::load(p)? {
+        add("OPERATOR", &o.schema, &o.signature(), None, &o.comment);
     }
     for f in catalog::load_all_functions(p)? {
         add("ROUTINE", &f.schema, &f.signature(), None, &f.comment);

@@ -23,6 +23,7 @@ use super::domain::{self, DomainMap, TypeChecks};
 use super::enum_type::{self, EnumMap};
 use super::gist;
 use super::matview;
+use super::operator;
 use super::explain;
 use super::expr::{Binder, Bound, Lookup, Merged, RunSubquery, ScopeTable, TableRow, Session, SharedRow, Subqueries, Subquery, SubqueryKind, Ty, assign, eval, eval_bool, in_schema, typed};
 use super::foreign::{self, Deferred, Effects};
@@ -1412,7 +1413,9 @@ fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Re
     }
     let version = w.header().schema_version;
     privileges::ddl::check(w, env, stmt)?;
-    let out = perform(w, env, p, stmt)?;
+    let out = perform(w, env, p, stmt);
+    operator::forget_path();
+    let out = out?;
     if w.header().schema_version != version && privileges::ddl::may_remove(stmt) {
         privileges::tidy(w)?;
     }
@@ -1527,6 +1530,9 @@ fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<
         Statement::Prepare(_) | Statement::Execute(_) | Statement::Deallocate(_) | Statement::Discard(_) => return Err(super::prepared::no_session()),
         Statement::CreateFunction(c) => routine::create(w, env, c)?,
         Statement::CreateAggregate(c) => super::aggregate::create(w, env, c)?,
+        Statement::CreateOperator(c) => operator::create(w, env, c)?,
+        Statement::AlterOperator { target, options } => operator::alter(w, env, target, options)?,
+        Statement::DropOperator { list, if_exists, cascade } => operator::drop_operators(w, env, list, *if_exists, *cascade)?,
         Statement::DropFunction { list, if_exists, cascade, kind } => routine::drop_functions(w, env, list, *if_exists, *cascade, *kind)?,
         Statement::Do { language, body } => return exec_do(w, env, *language, body),
         Statement::Call { name, args, variadic } => return exec_call(w, env, name, args, *variadic),

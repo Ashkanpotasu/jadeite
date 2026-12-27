@@ -155,6 +155,8 @@ pub enum SchemaObjKind {
     Collation,
     Type,
     Domain,
+    /// Typy argumentów jak w [`CommentOn::Operator`].
+    Operator,
 }
 
 /// Obiekt w `COMMENT ON`.
@@ -174,6 +176,8 @@ pub enum CommentOn {
     Domain(ObjectName),
     Collation(ObjectName),
     Routine(FunctionRef, RoutineKind),
+    /// Zawsze z typami: jeden = operator przedrostkowy.
+    Operator(FunctionRef),
     Role(RoleSpec),
     Policy(Name, ObjectName),
 }
@@ -303,7 +307,10 @@ pub enum Expr {
     Not(Box<Expr>),
     Neg(Box<Expr>, usize),
     Plus(Box<Expr>, usize),
-    Binary { op: BinOp, left: Box<Expr>, right: Box<Expr>, pos: usize },
+    /// `builtin` = zapisane jako `OPERATOR(pg_catalog.x)`, więc operator użytkownika nie wchodzi w grę.
+    Binary { op: BinOp, left: Box<Expr>, right: Box<Expr>, builtin: bool, pos: usize },
+    /// Operator, którego nie ma w [`BinOp`], podany ze schematem (`OPERATOR(lib.+)`) albo nietypowy przedrostkowy (`left` = `None`).
+    Operator { name: ObjectName, left: Option<Box<Expr>>, right: Box<Expr>, pos: usize },
     Distinct { left: Box<Expr>, right: Box<Expr>, not: bool, pos: usize },
     IsNull { expr: Box<Expr>, not: bool },
     /// `IS [NOT] TRUE/FALSE`
@@ -346,9 +353,10 @@ pub enum Expr {
     Scalar(Box<Select>, usize),
     Exists(Box<Select>),
     /// `expr op ANY (SELECT ...)`, `expr op ALL (SELECT ...)`; IN to `= ANY`, NOT IN to `<> ALL`.
-    Quantified { expr: Box<Expr>, op: BinOp, all: bool, select: Box<Select>, pos: usize },
+    /// `named` = operator jak w [`Expr::Operator`]; `op` nic wtedy nie znaczy.
+    Quantified { expr: Box<Expr>, op: BinOp, named: Option<Box<ObjectName>>, all: bool, select: Box<Select>, pos: usize },
     /// `expr op ANY (tablica)`, `expr op ALL (tablica)`
-    QuantifiedArray { expr: Box<Expr>, op: BinOp, all: bool, array: Box<Expr>, pos: usize },
+    QuantifiedArray { expr: Box<Expr>, op: BinOp, named: Option<Box<ObjectName>>, all: bool, array: Box<Expr>, pos: usize },
     /// Funkcja zwykła lub agregująca; `star` = `count(*)`.
     /// Funkcja (zawsze `Call`) z OVER.
     Window { call: Box<Expr>, over: Box<Over>, pos: usize },
@@ -455,6 +463,19 @@ pub enum BinOp {
 }
 
 impl BinOp {
+    pub const ALL: [BinOp; 51] = [
+        BinOp::Eq, BinOp::Ne, BinOp::Lt, BinOp::Le, BinOp::Gt, BinOp::Ge, BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div, BinOp::Mod, BinOp::Pow, BinOp::Concat,
+        BinOp::Get, BinOp::GetText, BinOp::Path, BinOp::PathText, BinOp::Contains, BinOp::ContainedBy, BinOp::Exists, BinOp::ExistsAny, BinOp::ExistsAll,
+        BinOp::DeletePath, BinOp::Match, BinOp::TsAnd, BinOp::Phrase, BinOp::JsonpathExists, BinOp::Regex, BinOp::RegexIc, BinOp::NotRegex, BinOp::NotRegexIc,
+        BinOp::BitAnd, BinOp::BitOr, BinOp::BitXor, BinOp::ShiftLeft, BinOp::ShiftRight, BinOp::NegInner, BinOp::Cosine, BinOp::L1Distance, BinOp::Hamming,
+        BinOp::Jaccard, BinOp::Overleft, BinOp::Overright, BinOp::Adjacent, BinOp::InsideEq, BinOp::AroundEq, BinOp::StartsWith, BinOp::Like, BinOp::NotLike,
+        BinOp::ILike, BinOp::NotILike,
+    ];
+
+    pub fn of(symbol: &str) -> Option<BinOp> {
+        BinOp::ALL.into_iter().find(|o| o.symbol() == symbol)
+    }
+
     /// Porównanie, czyli operator, który ma sens dla każdego typu z kolejnością.
     pub fn compares(self) -> bool {
         matches!(self, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
@@ -679,6 +700,9 @@ pub enum Statement {
     CloseCursor(Option<String>),
     CreateFunction(Box<CreateFunction>),
     CreateAggregate(Box<CreateAggregate>),
+    CreateOperator(Box<CreateOperator>),
+    AlterOperator { target: FunctionRef, options: OperatorOptions },
+    DropOperator { list: Vec<FunctionRef>, if_exists: bool, cascade: bool },
     /// `DROP FUNCTION|PROCEDURE|ROUTINE [IF EXISTS] nazwa [(typy)], ... [CASCADE | RESTRICT]`.
     DropFunction { list: Vec<FunctionRef>, if_exists: bool, cascade: bool, kind: RoutineKind },
     /// `DO [LANGUAGE lang] 'treść' [LANGUAGE lang]`.
@@ -1484,6 +1508,7 @@ impl Expr {
                 left.visit_columns(f);
                 right.visit_columns(f);
             }
+            Expr::Operator { left, right, .. } => left.iter().chain([right]).for_each(|e| e.visit_columns(f)),
             Expr::Like { expr, pattern, escape, .. } => {
                 expr.visit_columns(f);
                 pattern.visit_columns(f);
@@ -1990,6 +2015,28 @@ pub struct CreateAggregate {
     /// `FINALFUNC_EXTRA`: funkcja końcowa dostaje jeszcze NULL-e typów argumentów (wybierają jej wariant).
     pub final_extra: bool,
     pub init: Option<String>,
+}
+
+/// `CREATE OPERATOR` (0.14.0). `None` przy typie = nie podano go.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateOperator {
+    pub name: ObjectName,
+    pub left: Option<TypeName>,
+    pub right: Option<TypeName>,
+    pub function: Option<ObjectName>,
+    pub options: OperatorOptions,
+}
+
+/// Cechy operatora, które da się też zmienić przez `ALTER OPERATOR`; `None` = nie podano.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OperatorOptions {
+    pub commutator: Option<ObjectName>,
+    pub negator: Option<ObjectName>,
+    /// Wewnętrzne `None` = `NONE`.
+    pub restrict: Option<Option<ObjectName>>,
+    pub join: Option<Option<ObjectName>>,
+    pub hashes: Option<bool>,
+    pub merges: Option<bool>,
 }
 
 /// Moment wywołania wyzwalacza.

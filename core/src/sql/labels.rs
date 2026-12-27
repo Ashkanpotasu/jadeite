@@ -204,14 +204,14 @@ impl Rename<'_> {
     fn view(&self, w: &mut WriteView, env: Env, old: &View) -> Result<Option<View>> {
         let mut items = Vec::new();
         if let Rename::Attribute { .. } = self {
-            let session = Session::new(&mut *w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
+            let session = Session::new(&mut *w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_plain_operators().with_recorder();
             let _literals = zone::literals(zone::Literals::Utc);
             plan::select(plan::Context { level: 1, ..env.context(&session) }, &old.query, &[])?;
             items = session.into_recorder().into_items();
         }
         let mut bind = |t: &str| {
             let query = super::view::parse_query(t)?;
-            let session = Session::new(&mut *w, &env.shared.objects, true, false).with_search_path(env.search_path());
+            let session = Session::new(&mut *w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_plain_operators();
             let _literals = zone::literals(zone::Literals::Utc);
             let (_, columns) = plan::select(plan::Context { level: 1, ..env.context(&session) }, &query, &[])?;
             // `(kolumna).*` po zmianie atrybutów daje inne kolumny niż zapisane w opisie widoku

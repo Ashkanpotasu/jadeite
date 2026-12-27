@@ -22,6 +22,7 @@ use super::builtin;
 use super::stats::Regression;
 use super::plan::{self, Context, SelectPlan, SortKey};
 use super::orderedset::{self, OrderedSet};
+use super::operator::{self, Operators};
 use super::privileges::{self, ask::{Ask, Directory}};
 use super::record::{self, RecordOp, eval_record};
 use super::sqljson::{self, SqlJson};
@@ -208,10 +209,10 @@ pub struct Quantifier {
 impl Quantifier {
     /// Warunek i lewa strona do policzenia. `elem` i `deriv` opisują wartości z prawej strony, a `array` mówi, czy to tablica, czy
     /// podzapytanie (PostgreSQL ma dla nich różne błędy).
-    pub fn new(op: BinOp, all: bool, left: Typed, elem: DataType, deriv: Derivation, array: bool) -> Result<(Quantifier, Bound)> {
+    pub fn new(op: &dyn Fn(Typed, Typed) -> Result<Typed>, all: bool, left: Typed, elem: DataType, deriv: Derivation, array: bool) -> Result<(Quantifier, Bound)> {
         // literał bez typu zostaje w warunku, bo typ nadaje mu dopiero operator
         let x = if left.1 == Ty::Unknown { left.0.clone() } else { Bound::Column(0) };
-        let (test, ty, _) = binary(op, (x, left.1, left.2), (Bound::Column(1), Ty::Is(elem), deriv))?;
+        let (test, ty, _) = op((x, left.1, left.2), (Bound::Column(1), Ty::Is(elem), deriv))?;
         if ty != Ty::Is(DataType::Boolean) {
             return Err(match array {
                 true => sql_err("42809", "op ANY/ALL (array) requires operator to yield boolean"),
@@ -1085,12 +1086,15 @@ pub struct Session<'a> {
     volatile: Cell<bool>,
     /// Spis dla `pg_catalog`, wspólny dla całej instrukcji.
     dump: RefCell<Option<Arc<Dump>>>,
+    operators: OnceCell<Option<Arc<Operators>>>,
+    /// Ile zapisanych zapytań (widoków) jest właśnie wiązanych ([`Lookup::plain_operators`]).
+    plain: Cell<i32>,
 }
 
 impl<'a> Session<'a> {
     pub fn new(pager: &'a mut (dyn PageRead + 'a), objects: &'a Objects, private: bool, writer: bool) -> Session<'a> {
         let search_path = super::settings::default_search_path().as_ref();
-        Session { pager: RefCell::new(pager), objects, private, writer, search_path, stored_path: RefCell::new(None), stored: Cell::new(0), used: RefCell::default(), points: None, recorder: None, volatile: Cell::new(false), dump: RefCell::new(None) }
+        Session { pager: RefCell::new(pager), objects, private, writer, search_path, stored_path: RefCell::new(None), stored: Cell::new(0), used: RefCell::default(), points: None, recorder: None, volatile: Cell::new(false), dump: RefCell::new(None), operators: OnceCell::new(), plain: Cell::new(0) }
     }
 
     /// Ustawia aktywną ścieżkę wyszukiwania schematów (`search_path`).
@@ -1102,6 +1106,12 @@ impl<'a> Session<'a> {
     /// Wiąże wyrażenia zapisane w opisie obiektu z tego schematu, np. CHECK albo WHEN ([`stored_path`]).
     pub fn with_stored_path(self, schema: &str) -> Session<'a> {
         self.swap_path(Some(schema));
+        self
+    }
+
+    /// Wiąże zapisany tekst widoku: operator bez schematu jest w nim wbudowany.
+    pub fn with_plain_operators(self) -> Session<'a> {
+        self.plain.set(1);
         self
     }
 
@@ -1213,6 +1223,22 @@ pub trait Lookup {
     fn functions(&self, _schema: Option<&str>, _name: &str) -> Result<Arc<[Arc<Function>]>> {
         Ok(Arc::default())
     }
+    /// Operatory użytkownika; `None` = baza nie ma żadnego.
+    fn operators(&self) -> Result<Option<Arc<Operators>>> {
+        Ok(None)
+    }
+    /// Zmienia o `delta` liczbę wiązanych zapisanych tekstów i mówi, czy operator bez schematu może być teraz tylko wbudowany.
+    fn plain_operators(&self, _delta: i32) -> bool {
+        false
+    }
+    /// Czy wolno używać nazw z tego schematu ze ścieżki?
+    fn usable(&self, _schema: &str) -> Result<bool> {
+        Ok(true)
+    }
+    /// Prawdziwa nazwa schematu podanego wprost; błąd, gdy go nie ma albo nie wolno z niego korzystać.
+    fn enter(&self, schema: &Name) -> Result<String> {
+        Ok(schema.text.clone())
+    }
     /// Reguła sortowania z katalogu albo wbudowana.
     fn collation(&self, name: &ObjectName) -> Result<NamedCollation> {
         if name.schema_str().is_some_and(|s| s != "pg_catalog") {
@@ -1306,6 +1332,23 @@ impl Lookup for Session<'_> {
     }
     fn schemas(&self) -> Vec<String> {
         self.path().into_owned()
+    }
+    fn operators(&self) -> Result<Option<Arc<Operators>>> {
+        if let Some(o) = self.operators.get() {
+            return Ok(o.clone());
+        }
+        let all = self.objects.operators(&mut **self.pager.borrow_mut(), self.private)?;
+        Ok(self.operators.get_or_init(|| all).clone())
+    }
+    fn plain_operators(&self, delta: i32) -> bool {
+        self.plain.set(self.plain.get() + delta);
+        self.stored.get() > 0 || self.plain.get() > 0
+    }
+    fn usable(&self, schema: &str) -> Result<bool> {
+        self.objects.usable(&mut **self.pager.borrow_mut(), self.private, schema)
+    }
+    fn enter(&self, schema: &Name) -> Result<String> {
+        self.objects.enter(&mut **self.pager.borrow_mut(), self.private, &self.path(), schema)
     }
     fn functions(&self, schema: Option<&str>, name: &str) -> Result<Arc<[Arc<Function>]>> {
         self.objects.resolve_functions(&mut **self.pager.borrow_mut(), self.private, &self.path(), schema, name)
@@ -1637,7 +1680,7 @@ impl<'a> Binder<'a> {
                         // `Agg(0)` zastępuje operand: tu liczy się tylko jego typ
                         Some(o) => {
                             let w = self.bind(when)?;
-                            let (_, w) = at(comparable("=", (Bound::Agg(0), o.1, o.2.clone()), w), *pos)?;
+                            let (_, w) = at(self.comparable("=", (Bound::Agg(0), o.1, o.2.clone()), w), *pos)?;
                             when_deriv = when_deriv.combine(&w.2)?;
                             w.0
                         }
@@ -1662,16 +1705,20 @@ impl<'a> Binder<'a> {
                 let (plan, _, _) = self.subquery(s, false)?;
                 typed(Bound::Subquery(Box::new(Subquery::new(SubqueryKind::Exists, plan))), BOOL)
             }
-            Expr::Quantified { expr, op, all, select, pos } => {
+            Expr::Quantified { expr, op, named, all, select, pos } => {
                 let (plan, ty, right_deriv) = at(self.subquery(select, true), *pos)?;
-                if !op.compares() {
-                    let (test, expr) = at(Quantifier::new(*op, *all, self.bind(expr)?, ty, right_deriv, false), *pos)?;
+                let e = self.bind(expr)?;
+                let right = (Bound::Agg(0), Ty::Is(ty), right_deriv);
+                let sign = named.as_deref();
+                let standard = at(self.standard_operator(*op, sign, &e, &right), *pos)?;
+                let Some(op) = standard.filter(|op| op.compares()) else {
+                    let (test, expr) = at(Quantifier::new(&self.operation(standard, sign, *op, *pos), *all, e, ty, right.2, false), *pos)?;
                     return Ok(typed(Bound::Subquery(Box::new(Subquery::new(SubqueryKind::Test { expr, test }, plan))), BOOL));
-                }
+                };
                 // sama zgodność typów; wartości podzapytania poznamy przy wykonaniu
-                let (e, right) = at(comparable(op.symbol(), self.bind(expr)?, (Bound::Agg(0), Ty::Is(ty), right_deriv)), *pos)?;
+                let (e, right) = at(comparable(op.symbol(), e, right), *pos)?;
                 let collation = at(e.2.combine(&right.2)?.resolve(op.symbol()), *pos)?;
-                let kind = SubqueryKind::Compare { expr: e.0, op: *op, all: *all, collation };
+                let kind = SubqueryKind::Compare { expr: e.0, op, all: *all, collation };
                 typed(Bound::Subquery(Box::new(Subquery::new(kind, plan))), BOOL)
             }
             Expr::Window { call, over, pos } => at(self.window(call, over, *pos), *pos)?,
@@ -1684,6 +1731,13 @@ impl<'a> Binder<'a> {
         let user_only = schema.is_some_and(|s| s.text != "pg_catalog" && !(s.text == "information_schema" && pg::in_information_schema(name)));
         if schema.is_none() && name == "grouping" {
             return self.grouping(args);
+        }
+        // te operatory przedrostkowe parser zapisuje jako wywołania
+        if let ([arg], None) = (args, schema)
+            && let Some(sign) = operator::prefix_sign(name)
+            && self.overloaded(sign)?
+        {
+            return self.operate(None, sign, vec![self.bind(arg)?], pos);
         }
         if let Some(s) = agg.filter(|s| s.within) {
             return self.ordered_set(schema.filter(|_| user_only), name, args, s);
@@ -1760,7 +1814,7 @@ impl<'a> Binder<'a> {
     /// Wywołanie ze związanymi już argumentami. Osobno od [`Binder::call`], bo duża ramka stosu nie może leżeć na nim
     /// w trakcie wiązania argumentów, czyli na każdym poziomie zagnieżdżenia (na Windows x64 ramki są największe).
     #[inline(never)]
-    fn call_with(&self, schema: Option<&Name>, name: &str, mut bound: Vec<Typed>, variadic: bool, pos: usize) -> Result<Typed> {
+    pub fn call_with(&self, schema: Option<&Name>, name: &str, mut bound: Vec<Typed>, variadic: bool, pos: usize) -> Result<Typed> {
         let standard = schema.is_some_and(|s| s.text == "information_schema") && pg::in_information_schema(name);
         let user_only = schema.is_some_and(|s| s.text != "pg_catalog") && !standard;
         if user_only {
@@ -1934,7 +1988,7 @@ impl<'a> Binder<'a> {
             }
             ("nullif", 2) => {
                 let r = bound.remove(1);
-                let (l, r) = comparable("=", bound.remove(0), r)?;
+                let (l, r) = self.comparable("=", bound.remove(0), r)?;
                 let d = l.2.combine(&r.2)?;
                 let coll = d.resolve("=")?;
                 Ok((Bound::NullIf(Box::new(l.0), Box::new(r.0), coll), l.1, d))
@@ -2641,6 +2695,9 @@ impl<'a> Binder<'a> {
             Expr::And(list) => typed(Bound::And(self.booleans(list, "AND")?), BOOL),
             Expr::Or(list) => typed(Bound::Or(self.booleans(list, "OR")?), BOOL),
             Expr::Not(e) => typed(Bound::Not(Box::new(self.boolean(e, "NOT")?)), BOOL),
+            Expr::Neg(e, pos) if self.overloaded("-")? => at(self.operate(None, "-", vec![self.bind(e)?], *pos), *pos)?,
+            Expr::Plus(e, pos) if self.overloaded("+")? => at(self.operate(None, "+", vec![self.bind(e)?], *pos), *pos)?,
+            Expr::Operator { name, left, right, pos } => self.named_operator(name, left.as_deref(), right, *pos)?,
             Expr::Neg(e, pos) => {
                 let (e, ty) = self.sign(e, "-", *pos)?;
                 typed(Bound::Neg(ty, Box::new(e)), Ty::Is(ty))
@@ -2649,9 +2706,12 @@ impl<'a> Binder<'a> {
                 let (e, ty) = self.sign(e, "+", *pos)?;
                 typed(e, Ty::Is(ty))
             }
-            Expr::Binary { op, left, right, pos } => {
+            Expr::Binary { op, left, right, builtin, pos } => {
                 let (l, r) = (self.bind(left)?, self.bind(right)?);
-                at(binary(*op, l, r), *pos)?
+                match *builtin || !self.overloaded(op.symbol())? {
+                    true => at(binary(*op, l, r), *pos)?,
+                    false => at(self.operate(None, op.symbol(), vec![l, r], *pos), *pos)?,
+                }
             }
             Expr::IsNull { expr, not } => match self.bind(expr)? {
                 (e, Ty::Is(t), _) if matches!(t.storage_type(), DataType::Composite(_)) => {
@@ -2683,13 +2743,20 @@ impl<'a> Binder<'a> {
     fn bind_test(&self, e: &Expr) -> Result<Typed> {
         Ok(match e {
             Expr::Distinct { left, right, not, pos } => {
-                let (l, r) = at(comparable("=", self.bind(left)?, self.bind(right)?), *pos)?;
+                let (l, r) = at(self.comparable("=", self.bind(left)?, self.bind(right)?), *pos)?;
                 let collation = at(l.2.combine(&r.2)?.resolve("IS DISTINCT FROM"), *pos)?;
                 typed(Bound::Distinct { left: Box::new(l.0), right: Box::new(r.0), not: *not, collation }, BOOL)
             }
             Expr::Like { expr, pattern, escape, not, ci, pos } => {
                 let (l, r) = (self.bind(expr)?, self.bind(pattern)?);
                 let escape = escape.as_ref().map(|e| self.bind(e)).transpose()?;
+                let sign = match (*not, *ci) {
+                    (false, false) => "~~",
+                    (true, false) => "!~~",
+                    (false, true) => "~~*",
+                    (true, true) => "!~~*",
+                };
+                at(self.only_standard(sign, &l, &r), *pos)?;
                 at(bind_like(l, r, escape, *not, *ci), *pos)?
             }
             Expr::SimilarTo { expr, pattern, escape, not, pos } => {
@@ -2724,7 +2791,7 @@ impl<'a> Binder<'a> {
                 let mut deriv = e.2.clone();
                 let mut items = Vec::with_capacity(list.len());
                 for item in list {
-                    let (l, r) = at(comparable(op, e, self.bind(item)?), *pos)?;
+                    let (l, r) = at(self.comparable(op, e, self.bind(item)?), *pos)?;
                     deriv = at(deriv.combine(&l.2)?.combine(&r.2), *pos)?;
                     e = l;
                     items.push(r.0);
@@ -2733,8 +2800,8 @@ impl<'a> Binder<'a> {
                 typed(Bound::In(Box::new(InExpr { expr: e.0, list: items, not: *not, collation })), BOOL)
             }
             Expr::Between { expr, low, high, not, symmetric, pos } => {
-                let (e, low) = at(comparable(">=", self.bind(expr)?, self.bind(low)?), *pos)?;
-                let (e, high) = at(comparable("<=", e, self.bind(high)?), *pos)?;
+                let (e, low) = at(self.comparable(">=", self.bind(expr)?, self.bind(low)?), *pos)?;
+                let (e, high) = at(self.comparable("<=", e, self.bind(high)?), *pos)?;
                 let collation = at(e.2.combine(&low.2)?.combine(&high.2)?.resolve("BETWEEN"), *pos)?;
                 typed(Bound::Between(Box::new(BetweenExpr { expr: e.0, low: low.0, high: high.0, not: *not, symmetric: *symmetric, collation })), BOOL)
             }
@@ -2796,7 +2863,7 @@ impl<'a> Binder<'a> {
             return Ok(Bound::Cast { expr: Box::new(e), to: to.storage_type(), explicit });
         };
         let storage_type = domain::storage_type_in(Some(&map), to);
-        let (checks, calls) = domain::bind_target(self.session, &map, to)?;
+        let (checks, calls) = operator::untraced(|| domain::bind_target(self.session, &map, to))?;
         if checks.is_empty() {
             return Ok(Bound::Cast { expr: Box::new(e), to: storage_type, explicit });
         }
@@ -2931,8 +2998,9 @@ impl<'a> Binder<'a> {
                 let (parts, bounds) = at(self.subscripts(subs, false), *pos)?;
                 at(arrayfn::subscript(array, parts, bounds), *pos)?
             }
-            Expr::QuantifiedArray { expr, op, all, array, pos } => {
-                at(arrayfn::quantify(*op, *all, self.bind(expr)?, self.bind(array)?), *pos)?
+            Expr::QuantifiedArray { expr, op, named, all, array, pos } => {
+                let (left, right) = (self.bind(expr)?, self.bind(array)?);
+                at(self.quantified_array((*op, named.as_deref()), *all, left, right, *pos), *pos)?
             }
             Expr::ArraySelect(s, pos) => {
                 let (plan, ty, deriv) = at(self.subquery(s, true), *pos)?;
@@ -2968,11 +3036,7 @@ impl<'a> Binder<'a> {
 
     /// Argument jednoargumentowego `+` lub `-`.
     fn sign(&self, e: &Expr, op: &str, pos: usize) -> Result<(Bound, DataType)> {
-        match self.bind(e)? {
-            (e, Ty::Is(t), _) if t.is_number() || is_interval(t.storage_type()) => Ok((e, t.storage_type().general())),
-            (_, Ty::Unknown, _) => Err(sql_err_at("42725", format!("operator is not unique: {op} unknown"), pos)),
-            (_, t, _) => Err(no_match(format!("operator does not exist: {op} {}", t.name())).or_at(pos)),
-        }
+        sign_of(self.bind(e)?, op, pos)
     }
 
     fn booleans(&self, list: &[Expr], what: &str) -> Result<Vec<Bound>> {
@@ -3107,6 +3171,15 @@ fn bind_like(l: Typed, r: Typed, escape: Option<Typed>, not: bool, ci: bool) -> 
         return Err(sql_err("0A000", "nondeterministic collations are not supported for ILIKE"));
     }
     Ok(typed(Bound::Like(Box::new(LikeExpr { expr, pattern, escape, not, ci, collation })), BOOL))
+}
+
+/// Argument jednoargumentowego `+` albo `-`.
+pub fn sign_of(e: Typed, op: &str, pos: usize) -> Result<(Bound, DataType)> {
+    match e {
+        (e, Ty::Is(t), _) if t.is_number() || is_interval(t.storage_type()) => Ok((e, t.storage_type().general())),
+        (_, Ty::Unknown, _) => Err(sql_err_at("42725", format!("operator is not unique: {op} unknown"), pos)),
+        (_, t, _) => Err(no_match(format!("operator does not exist: {op} {}", t.name())).or_at(pos)),
+    }
 }
 
 pub fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {

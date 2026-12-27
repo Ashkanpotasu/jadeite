@@ -53,6 +53,7 @@ mod names;
 mod net;
 mod numeric;
 mod oid;
+mod operator;
 mod order;
 mod orderedset;
 mod parser;
@@ -1059,6 +1060,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
     }
     view::check(&mut pager)?;
     routine::check(&mut pager)?;
+    operator::check(&mut pager)?;
     trigger::check(&mut pager, &tables)?;
     for t in tables.iter().filter(|t| !t.is_partitioned()) {
         BTree::new(&mut pager, t.tree()).check(&mut c)?;

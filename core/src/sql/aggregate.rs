@@ -324,7 +324,7 @@ fn step(w: &mut WriteView, env: Env, schema: &str, name: &ObjectName, args: &[St
         // schemat dopisujemy dopiero do tekstu, więc szukamy jeszcze ścieżką sesji
         let text = names::anchor(w, env, schema, &text)?.unwrap_or(text);
         let step = Step::new(text)?;
-        let session = Session::new(&mut *w, &env.shared.objects, true, false).with_search_path(env.search_path());
+        let session = Session::new(&mut *w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_plain_operators();
         let row = takes.iter().map(|t| (*t, Derivation::for_ty(Ty::Is(*t)))).collect();
         match bind_step(&Binder::plain(&[], env.now, Some(&session)), schema, &step, row) {
             Ok((e, ty, _)) => {

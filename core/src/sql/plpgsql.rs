@@ -62,6 +62,8 @@ pub struct Code {
     /// Treść czyta `TG_RELID`; bez tego nie szukamy numeru tabeli.
     pub relid: bool,
     pub calls: Vec<String>,
+    /// Wśród `calls` jest prawdziwa funkcja, a nie same znaki operatorów.
+    calls_functions: bool,
     pub tables: Vec<String>,
     pub body: Block,
     /// Typy zmiennych ważne dla jednej wersji schematu i `search_path` (`tabela.kolumna%TYPE` zależy od tabeli).
@@ -444,7 +446,8 @@ impl Code {
         body: Block,
     ) -> Code {
         let (inputs, outputs) = (Vec::new(), Vec::new());
-        Code { vars, levels, conflict, snippets, args, inputs, outputs, void, has_writes, calls, tables, body, relid: false, layout: RwLock::default() }
+        let calls_functions = calls.iter().any(|c| !super::lexer::is_operator(c));
+        Code { calls_functions, vars, levels, conflict, snippets, args, inputs, outputs, void, has_writes, calls, tables, body, relid: false, layout: RwLock::default() }
     }
 
     /// Parametry i `FOUND` na początku wywołania; wyjściowe zaczynają od NULL-a.
@@ -1398,13 +1401,19 @@ impl Run<'_> {
         })
     }
 
+    /// Czy treść woła jakąś funkcję, wprost albo operatorem użytkownika?
+    fn calls_functions(&self) -> Result<bool> {
+        Ok(self.code.calls_functions
+            || !self.code.calls.is_empty() && self.host.shared.objects.operators(&mut *self.cx.source.borrow_mut(), self.host.private)?.is_some())
+    }
+
     /// Blok z `EXCEPTION`: błąd cofa jego zapisy do savepointu z początku bloku, a zmienne zostają, jak w PostgreSQL.
     #[inline(never)]
     fn block_with_handlers(&mut self, b: &Block) -> Result<Flow> {
         let mut mark = None;
         // funkcja, która tylko liczy (typowe „spróbuj zamienić tekst na liczbę”), nie ma czego cofać;
         // widok lub podindeks tablicy może wołać funkcję zapisującą
-        if self.code.has_writes || !self.code.calls.is_empty() || !self.code.tables.is_empty() {
+        if self.code.has_writes || !self.code.tables.is_empty() || self.calls_functions()? {
             self.cx.source.borrow_mut().write_with(&mut |w| {
                 mark = Some(w.savepoint()?);
                 Ok(())
@@ -1994,7 +2003,7 @@ impl Run<'_> {
     #[inline(never)]
     fn rows(&mut self, l: &Loop, target: &Target, s: &Snippet) -> Result<Flow> {
         // treść pętli albo funkcja, którą woła, może zmienić czytaną tabelę
-        let buffered = if is_dml_snippet(s) || (self.code.has_writes || !self.code.calls.is_empty()) && self.cx.source.borrow().is_writable() {
+        let buffered = if is_dml_snippet(s) || self.cx.source.borrow().is_writable() && (self.code.has_writes || self.calls_functions()?) {
             Some(self.materialize_snippet(s)?)
         } else {
             None

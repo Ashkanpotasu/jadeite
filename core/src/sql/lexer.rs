@@ -15,6 +15,8 @@ pub enum Tok {
     /// `$1` → 1
     Param(usize),
     Op(&'static str),
+    /// Operator, którego nie znamy, czyli może być tylko operatorem użytkownika.
+    Symbol(String),
     Eof,
 }
 
@@ -119,6 +121,11 @@ fn is_word(c: u8) -> bool {
 fn truncate_name(mut s: String) -> String {
     s.truncate(s.floor_char_boundary(MAX_NAME));
     s
+}
+
+/// Czy napis jest poprawną nazwą operatora?
+pub fn is_operator(s: &str) -> bool {
+    s != "=>" && matches!(tokenize(s).as_deref(), Ok([Token { tok: Tok::Op(_) | Tok::Symbol(_), pos: 0, end }, _]) if *end == s.len() && s.bytes().all(|c| OP_CHARS.contains(&c)))
 }
 
 impl Lexer<'_> {
@@ -254,7 +261,8 @@ impl Lexer<'_> {
         match KNOWN_OPS.iter().find(|o| **o == text) {
             Some(&"!=") => Ok(Tok::Op("<>")),
             Some(op) => Ok(Tok::Op(op)),
-            None => Err(sql_err_at("0A000", format!("operator {text} is not supported"), pos)),
+            None if text.len() > MAX_NAME => Err(sql_err_at("42601", "operator too long", pos)),
+            None => Ok(Tok::Symbol(text.to_string())),
         }
     }
 

@@ -8,7 +8,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Not yet supported:**
     - Tables: `INHERITS`. `CREATE TABLE ... AS` (0.10.0) does not take a query with a data change in `WITH`.
     - [Partitioned tables](features.md#partitioned-tables) (0.13.0): `ATTACH PARTITION` needs the columns in the same order as in the partitioned table. A change of a function or type that would move rows to other partitions is refused (`55000`; `0A000` for the attributes of a composite type in the key), while PostgreSQL accepts it and then cannot find the rows. Partitions are skipped by conditions with constants and parameters; in a join only when the rows are looked up through a key or an index.
-    - Your own operators: `CREATE OPERATOR` (`CREATE TYPE ... AS ENUM` and `CREATE DOMAIN` are supported since 0.10.0; arrays of domains over arrays return `0A000`, and `NOT VALID` is not supported for domain `NOT NULL` constraints).
+    - `CREATE DOMAIN` (0.10.0): arrays of domains over arrays return `0A000`, and `NOT VALID` is not supported for domain `NOT NULL` constraints.
+    - `CREATE OPERATOR CLASS` and `CREATE OPERATOR FAMILY`.
     - `CREATE AGGREGATE` (0.12.0): no ordered-set or hypothetical-set aggregates and no `anyelement` arguments, and the name of a built-in function cannot be used (`0A000`). The options for parallel queries and moving windows are accepted with a warning and do nothing: a window with a moving start computes the aggregate again for each row.
     - Types: geometric types.
     - Queries: subqueries in `RETURNING`. (`ROLLUP` / `CUBE` / `GROUPING SETS`, `WITHIN GROUP`, `FETCH ... WITH TIES`,
@@ -48,7 +49,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
     - The number (`oid`) of a `NOT NULL` constraint changes when its column is renamed. All other objects keep their numbers.
     - `CHECK`, `DEFAULT`, indexes, generated columns, `WHEN` of triggers and defaults of function parameters cannot read the catalog (`0A000`). A view can, but it cannot contain a constant such as `'person'::regclass` for one of your own objects.
     - Expressions are shown as you wrote them, so `pg_get_viewdef` and `pg_get_constraintdef` differ from PostgreSQL in brackets, casts and line breaks.
-    - `pg_operator`, `pg_amop` and `pg_amproc` are empty. There are no statistics (`pg_stats`), and views about replication, locks and progress have no rows. `ctid`, `xmin` and other system columns except `tableoid` cannot be read.
+    - `pg_amop` and `pg_amproc` are empty. The functions behind built-in operators (`int4eq`) are not in `pg_proc`. There are no statistics (`pg_stats`), and views about replication, locks and progress have no rows. `ctid`, `xmin` and other system columns except `tableoid` cannot be read.
     - Columns cannot have the type `regclass` or another `reg...` type (`0A000`); use `oid` or `text`. `name` is stored as `varchar(63)` and `"char"` as `varchar(1)`.
     - `information_schema.tables` and `columns` list the system tables too (0.14.0), as in PostgreSQL, but `information_schema.schemata` and `views` list only your own objects and `information_schema`.
     - There is no `server_version_num`, because Jadeite does not pretend to be a version of PostgreSQL.
@@ -83,6 +84,11 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Generated columns** (0.10.0): replacing a function with `CREATE OR REPLACE FUNCTION` does not recompute stored values (as in PostgreSQL); use `ALTER COLUMN ... SET EXPRESSION` to recompute them. Changing the type of a generated column
   computes its values again from the expression, while PostgreSQL casts the stored ones.
 - **Composite types** (0.12.0): `ALTER ATTRIBUTE ... TYPE` works only while no table column uses the type, as in PostgreSQL. `ADD` and `DROP ATTRIBUTE` are refused (`2BP01`) when a view or a stored expression would stop working, for example a `DEFAULT ROW(...)` with a fixed number of values. Types can be nested up to 24 levels, with up to 10,000 attributes in total.
+- **Your own operators** (0.14.0, `CREATE OPERATOR`):
+    - Where the syntax implies an operator (`IN`, `BETWEEN`, `CASE x WHEN`, `NULLIF`, `IS DISTINCT FROM`, `LIKE`, `USING`), only built-in operators work; if yours would be chosen there, you get `0A000`. Write the operator explicitly, for example `x = ANY (...)`.
+    - A built-in operator that matches the types exactly always wins, even with `pg_catalog` at the end of `search_path`. Use `OPERATOR(schema.=)` to choose yours.
+    - In a stored expression, an operator with the sign of a built-in one must be written with its schema: `CHECK (a OPERATOR(public.<) b)`. In a view, an operation such as `a * 2 + 1` with your own `*` needs parentheses.
+    - `HASHES`, `MERGES`, `RESTRICT` and `JOIN` are stored but have no effect. Your operators cannot be used in `EXCLUDE` or in `VIRTUAL` columns, and the types `regoper` and `regoperator` do not exist.
 - **Your own range types** (0.14.0, `CREATE TYPE ... AS RANGE`): `CANONICAL` returns `42P17` (it needs a function in C, as in PostgreSQL), and `SUBTYPE_DIFF` is checked but has no effect. A range type and a function cannot have the same name in one schema (`42723`); PostgreSQL only refuses the same argument types. The constructor function always has the
   name of the type, also after `ALTER TYPE ... RENAME TO`, and is not listed in `pg_proc`. `ADD`, `DROP` and `ALTER ATTRIBUTE` return `0A000` for a composite type that is the subtype of a range type. Functions with `anyrange` arguments are not supported.
 - **`inet` and `cidr`** (0.12.0): `=`, `<`, `>` and `ORDER BY` use an index, but `<<`, `<<=`, `>>`, `>>=` and `&&` do not (there is no GiST operator class for addresses). `inet_client_addr()` and similar functions do not exist.

@@ -5,7 +5,7 @@ use super::super::ast::{Name, ObjectName, RoleSpec};
 use super::super::exec::Env;
 use super::super::roles::change::{forget_grantor, resolve};
 use super::super::roles::{CREATEDB, SUPERUSER};
-use super::super::{ddl, policy, routine, temp, view};
+use super::super::{ddl, operator, policy, routine, temp, view};
 use super::change::{List, check_set_role, hand_over, known};
 use super::*;
 use crate::pager::WriteView;
@@ -159,6 +159,11 @@ fn remove_objects(w: &mut WriteView, env: Env, owned: &[Vec<u8>]) -> Result<()> 
     }
     if !tables.is_empty() {
         ddl::drop_tables(w, env, &tables, true, true)?;
+    }
+    for k in owned.iter().filter(|k| catalog::kind_of_key(k) == Some(Kind::Operator)) {
+        if let Some(o) = operator::load(&mut *w)?.into_iter().find(|o| o.key() == *k) {
+            operator::drop_with_dependents(w, env, &o, true)?;
+        }
     }
     for k in owned.iter().filter(|k| catalog::kind_of_key(k) == Some(Kind::Function)) {
         let (schema, rest) = catalog::parts_of_key(k)?;

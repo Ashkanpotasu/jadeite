@@ -36,13 +36,13 @@ pub fn create(w: &mut WriteView, env: Env, name: &ObjectName, if_not_exists: boo
         }
         return Err(sql_err_at("42P07", format!("relation \"{rel}\" already exists"), name.name.pos));
     }
-    let (columns, _, rec) = view::plan_recorded(w, env, &view::parse_query(text)?)?;
+    let (columns, _, rec) = view::plan_recorded(w, env, &view::parse_query(text)?, false)?;
     if rec.deps().iter().any(|d| temp::is_temp_schema(&d.schema)) {
         return Err(sql_err("0A000", "materialized views must not use temporary objects"));
     }
     let columns = view::view_columns(columns, names, "too many column names were specified")?;
     let text = view::normalize(text, &rec)?;
-    let (again, derivs, rec) = view::plan_recorded(w, env, &view::parse_query(&text)?)?;
+    let (again, derivs, rec) = view::plan_recorded(w, env, &view::parse_query(&text)?, true)?;
     if again.len() != columns.len() || again.iter().zip(&columns).any(|(a, c)| a.data_type != c.data_type) {
         return Err(sql_err("XX000", format!("materialized view \"{rel}\" changed its columns when its text was normalized")));
     }
@@ -61,7 +61,7 @@ pub fn create(w: &mut WriteView, env: Env, name: &ObjectName, if_not_exists: boo
 
 /// Wiersze zapytania widoku (wszystkie naraz – zapytanie widzi stan sprzed zmiany).
 fn rows(w: &mut WriteView, env: Env, v: &View, private: bool) -> Result<Vec<Vec<Value>>> {
-    let session = Session::new(w, &env.shared.objects, private, true).with_search_path(env.search_path());
+    let session = Session::new(w, &env.shared.objects, private, true).with_search_path(env.search_path()).with_plain_operators();
     let literals = zone::literals(zone::Literals::Utc);
     let (plan, columns) = plan::select(env.context(&session), &v.query, &[])?;
     drop((session, literals));

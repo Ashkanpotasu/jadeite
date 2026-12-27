@@ -26,6 +26,7 @@ use super::temp;
 use super::types::Value;
 use super::zone;
 use super::names;
+use super::operator::{self, Operator, Plain};
 use super::lexer::{Tok, Token, tokenize};
 use super::parser::{parse, quote_ident};
 use super::policy::Rules;
@@ -97,6 +98,8 @@ pub struct Recorder {
     functions: RefCell<HashSet<String>>,
     /// Wywołania funkcji użytkownika: (pozycja, schemat, nazwa).
     func_calls: RefCell<Vec<(usize, String, String)>>,
+    /// Operatory użytkownika: (pozycja operatora, schemat, znak).
+    operators: RefCell<Vec<(usize, String, String)>>,
     /// Sortowania użytkownika: (pozycja, schemat, nazwa).
     collations: RefCell<Vec<(usize, String, String)>>,
     /// Typy użytkownika (`ENUM`): (pozycja, schemat, nazwa).
@@ -208,6 +211,13 @@ impl Recorder {
         }
     }
 
+    /// Użycie operatora użytkownika.
+    pub fn operator(&self, o: &Operator, pos: usize) {
+        if self.active() {
+            self.operators.borrow_mut().push((pos, o.schema.clone(), o.name.clone()));
+        }
+    }
+
     /// Użycie sortowania w `COLLATE` (utrwalamy schemat dla sortowań spoza `pg_catalog`).
     pub fn collation(&self, c: &NamedCollation, name: &ObjectName) {
         if self.active() && c.schema != "pg_catalog" {
@@ -293,7 +303,7 @@ impl Recorder {
     /// Wykonuje `f` (planowanie innego widoku) bez zbierania.
     pub fn nested<T>(&self, f: impl FnOnce() -> T) -> T {
         self.nested.set(self.nested.get() + 1);
-        let out = f();
+        let out = operator::untraced(f);
         self.nested.set(self.nested.get() - 1);
         out
     }
@@ -410,15 +420,46 @@ pub(super) fn normalize(text: &str, rec: &Recorder) -> Result<String> {
             edits.push((start, end, qualified_ident(schema, name)));
         }
     }
-    apply(text, edits)
+    let mut known = None;
+    for (pos, schema, symbol) in rec.operators.borrow().iter() {
+        // zapis `OPERATOR(...)` stoi w całości
+        let i = token_at(&tokens, *pos)?;
+        let named = matches!(tok(i), Some(Tok::Word(w)) if w == "operator");
+        if !named && !matches!(tok(i), Some(Tok::Op(_) | Tok::Symbol(_))) {
+            return Err(sql_err_at("0A000", format!("operator {symbol} must be written explicitly in a stored query"), *pos)
+                .with_hint(format!("Write {} ANY (...) instead of IN (...).", operator::reference(schema, symbol))));
+        }
+        let end = if named { tokens[i..].iter().find(|t| t.tok == Tok::Op(")")).map_or(tokens[i].end, |t| t.end) } else { tokens[i].end };
+        edits.push((*pos, end, operator::reference(schema, symbol)));
+        if matches!(tok(i), Some(Tok::Op(_))) {
+            known = Some((*pos, symbol.clone()));
+        }
+    }
+    let new = apply(text, edits)?;
+    if let Some((pos, symbol)) = known {
+        // `a * b + c`: zapis `OPERATOR(lib.*)` wiąże słabiej niż `*`
+        let plain = rec.operators.borrow().iter().try_fold(Vec::new(), |mut edits, (pos, schema, symbol)| {
+            let i = token_at(&tokens, *pos)?;
+            if matches!(tok(i), Some(Tok::Op(_))) {
+                edits.push((*pos, tokens[i].end, operator::reference(schema, symbol)));
+            }
+            Ok::<_, crate::error::Error>(edits)
+        })?;
+        if super::parser::shape(text)? != super::parser::shape(&apply(text, plain)?)? {
+            return Err(sql_err_at("0A000", format!("operator {symbol} must be used with parentheses in a stored query"), pos)
+                .with_hint(format!("Put parentheses around the operation, for example (a {symbol} b).")));
+        }
+    }
+    Ok(new)
 }
 
-/// Planuje zapytanie widoku i zbiera, z czego korzysta.
-pub(super) fn plan_recorded(w: &mut WriteView, env: Env, query: &Select) -> Result<(Vec<ColumnInfo>, Vec<Derivation>, Recorder)> {
+/// Planuje zapytanie widoku i zbiera, z czego korzysta. `stored` = tekst jest już znormalizowany.
+pub(super) fn plan_recorded(w: &mut WriteView, env: Env, query: &Select, stored: bool) -> Result<(Vec<ColumnInfo>, Vec<Derivation>, Recorder)> {
     let _guard = privileges::names();
-    let session = Session::new(w, &env.shared.objects, env.private, false)
-        .with_search_path(env.search_path())
-        .with_recorder();
+    let mut session = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path()).with_recorder();
+    if stored {
+        session = session.with_plain_operators();
+    }
     // poziom 1: tak głęboko będzie leżało to zapytanie, gdy ktoś przeczyta widok
     let _literals = zone::literals(zone::Literals::Stored);
     let (plan, columns) = plan::select(plan::Context { level: 1, ..env.context(&session) }, query, &[])?;
@@ -469,7 +510,7 @@ pub fn create_view(
     options: ViewOptions,
 ) -> Result<()> {
     let rel = &name.name.text;
-    let (columns, _, rec) = plan_recorded(w, env, &parse_query(text)?)?;
+    let (columns, _, rec) = plan_recorded(w, env, &parse_query(text)?, false)?;
     let mut schema = temp::relation_schema(w, env, name, temporary)?;
     if !temp::is_temp_schema(&schema) && rec.deps().iter().any(|d| temp::is_temp_schema(&d.schema)) {
         schema = temp::relation_schema(w, env, name, true)?;
@@ -491,7 +532,7 @@ pub fn create_view(
     let columns = view_columns(columns, names, "CREATE VIEW specifies more column names than columns")?;
     // zapisany tekst planujemy jeszcze raz: tak samo będzie wiązany przy każdym użyciu
     let text = normalize(text, &rec)?;
-    let (again, _, rec) = plan_recorded(w, env, &parse_query(&text)?)?;
+    let (again, _, rec) = plan_recorded(w, env, &parse_query(&text)?, true)?;
     if again.len() != columns.len() || again.iter().zip(&columns).any(|(a, c)| a.data_type != c.data_type) {
         return Err(sql_err("XX000", format!("view \"{rel}\" changed its columns when its text was normalized")));
     }
@@ -525,7 +566,7 @@ fn check_options(w: &mut WriteView, env: Env, view: &View) -> Result<()> {
     }
     // jak w PostgreSQL sprawdzany jest tylko ten poziom (widok pod spodem – dopiero przy zapisie)
     let _guard = privileges::names();
-    let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path());
+    let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_plain_operators();
     let b = Binder::plain(&[], env.now, Some(&session));
     match bind_level(&b, &view.query, true)? {
         Err(reason) => Err(sql_err("0A000", "WITH CHECK OPTION is supported only on automatically updatable views").with_hint(reason)),
@@ -734,7 +775,7 @@ struct Reread {
 
 fn reread(w: &mut WriteView, env: Env, v: &View) -> Result<Reread> {
     let _guard = privileges::trusted();
-    let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
+    let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_plain_operators().with_recorder();
     let _literals = zone::literals(zone::Literals::Utc);
     plan::select(env.context(&session), &v.query, &[])?;
     let rec = session.into_recorder();
@@ -966,7 +1007,7 @@ pub fn before_set_schema(w: &mut WriteView, env: Env, old_schema: &str, relation
     let views = catalog::load_queries(&mut *w)?;
     for v in views.iter().filter(|v| v.uses(old_schema, relation, None)) {
         let _guard = privileges::trusted();
-        let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
+        let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_plain_operators().with_recorder();
         let _literals = zone::literals(zone::Literals::Utc);
         plan::select(env.context(&session), &v.query, &[])?;
         let rec = session.into_recorder();
@@ -1003,7 +1044,7 @@ pub fn before_schema_rename(w: &mut WriteView, env: Env, old_schema: &str, new_s
     let views = catalog::load_queries(&mut *w)?;
     for v in &views {
         let _guard = privileges::trusted();
-        let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
+        let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_plain_operators().with_recorder();
         let _literals = zone::literals(zone::Literals::Utc);
         let Ok(_) = plan::select(env.context(&session), &v.query, &[]) else {
             // Jeśli widok nie zależy od tego schematu, nie ruszamy go; w przeciwnym razie błąd
@@ -1051,13 +1092,24 @@ pub fn before_schema_rename(w: &mut WriteView, env: Env, old_schema: &str, new_s
     Ok(())
 }
 
+/// Poprawia w widokach i politykach operatory `OPERATOR(from.znak)` (`None` = każdy znak), które zaraz znajdą się w schemacie `to`.
+pub fn operator_moved(w: &mut WriteView, from: &str, symbol: Option<&str>, to: &str) -> Result<()> {
+    for v in catalog::load_queries(&mut *w)? {
+        let Some(text) = super::names::move_operators(&v.text, from, symbol, to)? else { continue };
+        let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), v.deps.clone(), v.options, v.materialized)
+            .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
+        catalog::save_view(w, &view.replacing(&v))?;
+    }
+    Ok(())
+}
+
 /// Poprawia w widokach wywołania funkcji, która zaraz zmieni schemat albo nazwę (`[schemat, nazwa]`). Wynik widoku ma się nie
 /// zmienić, więc gdy nazwa funkcji była nazwą kolumny albo tabeli w FROM, dopisujemy ją jako alias.
 pub fn before_function_move(w: &mut WriteView, env: Env, from: [&str; 2], to: [&str; 2]) -> Result<()> {
     let views = catalog::load_queries(&mut *w)?;
     for v in &views {
         let _guard = privileges::trusted();
-        let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
+        let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_plain_operators().with_recorder();
         let _literals = zone::literals(zone::Literals::Utc);
         if plan::select(env.context(&session), &v.query, &[]).is_err() {
             continue;
@@ -1132,7 +1184,7 @@ pub fn before_type_move(w: &mut WriteView, env: Env, from: [&str; 2], to: [&str;
     let views = catalog::load_queries(&mut *w)?;
     for v in &views {
         let _guard = privileges::trusted();
-        let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
+        let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_plain_operators().with_recorder();
         let _literals = zone::literals(zone::Literals::Utc);
         if plan::select(env.context(&session), &v.query, &[]).is_err() {
             continue;
@@ -1159,7 +1211,7 @@ pub fn before_collation_set_schema(w: &mut WriteView, env: Env, old_schema: &str
     let views = catalog::load_queries(&mut *w)?;
     for v in &views {
         let _guard = privileges::trusted();
-        let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_recorder();
+        let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_plain_operators().with_recorder();
         let _literals = zone::literals(zone::Literals::Utc);
         if plan::select(env.context(&session), &v.query, &[]).is_err() {
             continue;
@@ -1559,6 +1611,7 @@ fn resolve(b: &Binder, v: &View, op: Op, instead: Instead, above: bool, depth: u
     let level = {
         let _literals = zone::literals(zone::Literals::Utc);
         let _guard = b.session.map(|s| privileges::as_owner(s, v)).transpose()?;
+        let _plain = b.session.map(Plain::new);
         bind_level(b, &v.query, op != Op::Delete)?
     };
     let level = level.map_err(|reason| {

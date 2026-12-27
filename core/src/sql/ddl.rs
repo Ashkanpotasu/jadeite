@@ -30,6 +30,7 @@ use super::gin::Ops;
 use super::gist;
 use super::hnsw;
 use super::like;
+use super::operator;
 use super::temp;
 use super::view;
 use super::zone::{self, Dependence};
@@ -138,6 +139,7 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
         let sequences = catalog::load_sequences_in(&mut *w, s)?;
         let functions = catalog::load_functions_in(&mut *w, s)?;
         let collations = catalog::load_collations_in(&mut *w, s)?;
+        let operators: Vec<_> = operator::load(&mut *w)?.into_iter().filter(|o| o.schema == *s).collect();
         let mut types = catalog::load_types_in(&mut *w, s)?;
         // wielozakres może leżeć w innym schemacie niż jego zakres
         let apart = |r: &RangeDef| r.schema != *s && r.multi_schema == *s;
@@ -147,6 +149,7 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
             && sequences.is_empty()
             && functions.is_empty()
             && collations.is_empty()
+            && operators.is_empty()
             && types.len() == 0;
         if !empty && !cascade {
             let mut details = Vec::new();
@@ -165,6 +168,9 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
             }
             for c in &collations {
                 details.push(format!("collation {} depends on schema {s}", catalog::display_object(s, &c.name)));
+            }
+            for o in &operators {
+                details.push(format!("operator {} depends on schema {s}", o.signature()));
             }
             for name in types.enums.iter().map(|e| &e.name).chain(types.composites.iter().map(|c| &c.name)) {
                 details.push(format!("type {} depends on schema {s}", catalog::display_object(s, name)));
@@ -211,6 +217,13 @@ pub(super) fn drop_schema_contents(w: &mut WriteView, env: Env, s: &str, pos: us
         .collect();
     if !table_names.is_empty() {
         drop_tables(w, env, &table_names, true, true)?;
+    }
+    let keys: Vec<_> = operator::load(&mut *w)?.into_iter().filter(|o| o.schema == s).map(|o| o.key()).collect();
+    for k in keys {
+        // poprzedni mógł pociągnąć ten za sobą
+        if let Some(o) = operator::load(&mut *w)?.into_iter().find(|o| o.key() == k) {
+            operator::drop_with_dependents(w, env, &o, true)?;
+        }
     }
     // Funkcje i procedury
     for f in functions {
@@ -314,6 +327,7 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
     }
     // Najpierw przepisz teksty i zależności widoków (gdy obiekty wciąż leżą pod starą nazwą schematu)
     view::before_schema_rename(w, env, old_s, new_s)?;
+    view::operator_moved(w, old_s, None, new_s)?;
     names::moved(w, &Moves { schema: Some((old_s.clone(), new_s.clone())), objects: Vec::new() })?;
     catalog::copy_schema(w, old_s, new_s)?;
     // Opisy wskazują na siebie nawzajem (sortowania, typy, wiersze tabel), więc wszystkie trzeba przeczytać, zanim ruszy się pierwszy
@@ -382,6 +396,7 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
         }
         catalog::save_function(w, &f)?;
     }
+    operator::schema_renamed(w, old_s, new_s)?;
     // Przenieś widoki i zaktualizuj schematy funkcji wyzwalaczy
     for mut v in views {
         let in_old = v.schema == *old_s;
@@ -726,6 +741,10 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
             refresh_types(w, env)?;
             Ok(())
         }
+        SchemaObjKind::Operator => {
+            let o = operator::required(w, env, &FunctionRef { name: name.clone(), args: args.map(|a| a.to_vec()) })?;
+            operator::set_schema(w, env, &o, &target)
+        }
         SchemaObjKind::Function | SchemaObjKind::Procedure | SchemaObjKind::Aggregate | SchemaObjKind::Routine => {
             let rk = match kind {
                 SchemaObjKind::Function => RoutineKind::Function,
@@ -781,7 +800,7 @@ fn move_routine(w: &mut WriteView, env: Env, mut f: routine::Function, target: &
     // kto woła którą z funkcji, które za chwilę będą wariantami tej samej nazwy
     let mut users = Vec::new();
     for g in existing.iter().chain((!existing.is_empty()).then_some(&f)) {
-        users.push(routine::dependents(w, env, g)?);
+        users.push(routine::dependents(w, env, routine::Target::Function(g))?);
     }
     if catalog::load_functions(&mut *w, &old_schema, &fname)?.len() == 1 {
         view::before_function_move(w, env, [&old_schema, &fname], [target, new_name])?;
@@ -796,6 +815,7 @@ fn move_routine(w: &mut WriteView, env: Env, mut f: routine::Function, target: &
         f.rewrite(|text| none.text(w, &old_schema, target, text))?;
     }
     catalog::drop_function(w, &f)?;
+    operator::function_moved(w, &f, [target, new_name])?;
     let old_key = catalog::function_key(&f);
     f.schema = target.to_string();
     f.vars.owner = new_name.to_string();
@@ -832,7 +852,7 @@ fn move_routine(w: &mut WriteView, env: Env, mut f: routine::Function, target: &
     }
     // w tekstach jest sama nazwa, więc obok innego wariantu zapisane wywołanie mogłoby zmienić znaczenie albo stać się niejednoznaczne
     for (g, before) in existing.iter().chain(std::iter::once(&f)).zip(users) {
-        let same = match routine::dependents(w, env, g) {
+        let same = match routine::dependents(w, env, routine::Target::Function(g)) {
             Ok(after) => after == before,
             Err(Error::Sql(e)) if e.code == "42725" => false,
             Err(e) => return Err(e),
@@ -2351,7 +2371,7 @@ fn add_column(w: &mut WriteView, env: Env, t: &mut Table, col: &ColumnSpec, prim
         check_generated(w, &new, c)?;
         return recompute(w, env, t, new, c);
     }
-    let sequences = Session::new(w, &env.shared.objects, true, true).with_search_path(env.search_path());
+    let sequences = Session::new(w, &env.shared.objects, true, true).with_search_path(env.search_path()).with_plain_operators();
     let default = default_expr(&Binder::plain(&[], env.now, Some(&sequences)), &new, c)?;
     let used = sequences.into_used();
     if default == Bound::Const(Value::Null) && !new.columns[c].ty.has_domain() {
@@ -3986,6 +4006,7 @@ fn expr_uses_collation(e: &Expr, schema: &str, name: &str) -> bool {
         Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
             expr_uses_collation(left, schema, name) || expr_uses_collation(right, schema, name)
         }
+        Expr::Operator { left, right, .. } => left.iter().chain([right]).any(|x| expr_uses_collation(x, schema, name)),
         Expr::SimilarTo { expr, pattern, escape, .. } | Expr::Like { expr, pattern, escape, .. } => {
             expr_uses_collation(expr, schema, name)
                 || expr_uses_collation(pattern, schema, name)
@@ -4537,7 +4558,7 @@ fn validate_domain_in_tables(
         env.check_unused(w, &t.schema, &t.name, "ALTER DOMAIN")?;
         let bound = match check_constraint {
             Some(chk) => {
-                let lookup = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path());
+                let lookup = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_plain_operators();
                 Some(domain::bind_check_expr(Some(&lookup), def, &chk.expr, zone::Literals::Utc)?)
             }
             None => None,
@@ -4788,7 +4809,11 @@ pub(super) fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usi
                 || f.row_of.as_ref().is_some_and(|r| named.contains(r))
         })
         .collect();
-    if (!dep_domains.is_empty() || !dep_composites.is_empty() || !dep_ranges.is_empty() || !dep_views.is_empty() || table_depends || !dependents.is_empty() || !dep_funcs.is_empty()) && !cascade {
+    let dep_operators: Vec<_> = operator::load(&mut *w)?
+        .into_iter()
+        .filter(|o| o.types().into_iter().chain([o.returns]).any(|t| raw_user_type_id_of(t) == Some(id)))
+        .collect();
+    if (!dep_operators.is_empty() || !dep_domains.is_empty() || !dep_composites.is_empty() || !dep_ranges.is_empty() || !dep_views.is_empty() || table_depends || !dependents.is_empty() || !dep_funcs.is_empty()) && !cascade {
         let what = match ut {
             UserType::Domain(_) => "domain",
             _ => "type",
@@ -4803,6 +4828,12 @@ pub(super) fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usi
     }
     for c in dep_composites {
         drop_attributes(w, env, &c, &on_attribute)?;
+    }
+    for o in dep_operators {
+        // poprzedni mógł pociągnąć ten za sobą
+        if operator::load(&mut *w)?.iter().any(|x| x.key() == o.key()) {
+            operator::drop_with_dependents(w, env, &o, true)?;
+        }
     }
     for f in dep_funcs {
         let exists = catalog::load_functions(&mut *w, &f.schema, f.name())?
@@ -4853,6 +4884,7 @@ fn expr_uses_type(e: &Expr, schema: &str, name: &str) -> bool {
         Expr::Binary { left, right, .. } | Expr::Distinct { left, right, .. } => {
             expr_uses_type(left, schema, name) || expr_uses_type(right, schema, name)
         }
+        Expr::Operator { left, right, .. } => left.iter().chain([right]).any(|x| expr_uses_type(x, schema, name)),
         Expr::SimilarTo { expr, pattern, escape, .. } | Expr::Like { expr, pattern, escape, .. } => {
             expr_uses_type(expr, schema, name)
                 || expr_uses_type(pattern, schema, name)

@@ -283,7 +283,7 @@ fn names_with_the_schema_of_an_extension() {
     assert_eq!(all(&s, "SELECT id FROM e ORDER BY v OPERATOR(public.<->) '[0,2,0]'::public.vector LIMIT 1"), "2");
     assert_eq!(all(&s, "SELECT 1 operator(pg_catalog.+) 2 * 3, 'a' OPERATOR(||) 'b', 2 OPERATOR(pg_catalog.=) ANY (ARRAY[1, 2]), 'abc' OPERATOR(pg_catalog.^@) 'ab'"), "7|ab|true|true");
     assert_eq!(all(&s, "SELECT 1 OPERATOR(pg_catalog.+) 2 OPERATOR(pg_catalog.*) 3"), "9"); // zapis z OPERATOR ma jedną moc
-    for (sql, want) in [("SELECT 1 OPERATOR(app.+) 2", "42883"), ("SELECT 1 OPERATOR(pg_catalog.) 2", "42601"), ("SELECT 1 OPERATOR(pg_catalog.+ 2", "42601")] {
+    for (sql, want) in [("SELECT 1 OPERATOR(app.+) 2", "3F000"), ("SELECT 1 OPERATOR(pg_catalog.) 2", "42601"), ("SELECT 1 OPERATOR(pg_catalog.+ 2", "42601")] {
         assert_eq!(code(s.query(sql, &[])), want, "{sql}");
     }
     ok(&s, "CREATE SEQUENCE q");

@@ -68,6 +68,7 @@ use super::expr::{Binder, Bound as BoundExpr, Lookup, ScopeTable, TableRow, Subq
 use super::gin::Ops;
 use super::gist;
 use super::hnsw;
+use super::operator::{self, OPERATOR_TAG, Operators};
 use super::parser::parse_expr;
 use super::partition::{Above, Bounds, Child, Key, Leaves, Level, Limit, MAX_LEVELS, Scheme, Step as Below, matching_index};
 use super::record::Shape;
@@ -688,11 +689,12 @@ pub struct CatalogCollations<'a> {
     pager: RefCell<&'a mut (dyn PageRead + 'a)>,
     /// Zmienia się na czas wiązania wyrażenia innego obiektu, np. CHECK domeny z innego schematu ([`super::expr::in_schema`]).
     search: RefCell<Vec<String>>,
+    operators: std::cell::OnceCell<Option<Arc<Operators>>>,
 }
 
 impl<'a> CatalogCollations<'a> {
     pub fn with_schema(pager: &'a mut (dyn PageRead + 'a), schema: &str) -> Self {
-        CatalogCollations { pager: RefCell::new(pager), search: RefCell::new(super::expr::stored_path(schema)) }
+        CatalogCollations { pager: RefCell::new(pager), search: RefCell::new(super::expr::stored_path(schema)), operators: std::cell::OnceCell::new() }
     }
 }
 
@@ -728,6 +730,17 @@ impl Lookup for CatalogCollations<'_> {
     }
     fn schemas(&self) -> Vec<String> {
         self.search.borrow().clone()
+    }
+    fn operators(&self) -> Result<Option<Arc<Operators>>> {
+        if let Some(o) = self.operators.get() {
+            return Ok(o.clone());
+        }
+        let all = Operators::new(operator::load(&mut **self.pager.borrow_mut())?);
+        Ok(self.operators.get_or_init(|| all).clone())
+    }
+    /// Stąd wiążemy tylko zapisane wyrażenia.
+    fn plain_operators(&self, _: i32) -> bool {
+        true
     }
     fn functions(&self, schema: Option<&str>, name: &str) -> Result<Arc<[Arc<Function>]>> {
         let mut p = self.pager.borrow_mut();
@@ -1411,7 +1424,7 @@ impl Table {
 }
 
 /// Klucz `[tag] <schemat> \0 <nazwa>` w drzewie katalogu.
-fn obj_key(tag: u8, schema: &str, name: &str) -> Vec<u8> {
+pub(super) fn obj_key(tag: u8, schema: &str, name: &str) -> Vec<u8> {
     let mut k = Vec::with_capacity(2 + schema.len() + name.len());
     k.push(tag);
     k.extend_from_slice(schema.as_bytes());
@@ -1456,6 +1469,7 @@ pub(super) fn kind_of_key(key: &[u8]) -> Option<Kind> {
         FUNCTION_TAG => Kind::Function,
         TYPE_TAG => Kind::Type,
         COLLATION_TAG => Kind::Collation,
+        OPERATOR_TAG => Kind::Operator,
         9 => Kind::Schema,
         _ => return None,
     })
@@ -1493,6 +1507,10 @@ pub(super) fn describe_key(p: &mut dyn PageRead, key: &[u8]) -> Result<String> {
         }
         None => format!("database {}", super::system::CATALOG),
         Some(Kind::Schema) => format!("schema {}", String::from_utf8_lossy(&key[1..])),
+        Some(Kind::Operator) => {
+            let found = operator::load(p)?.into_iter().find(|o| o.key() == key);
+            found.map_or_else(|| "operator".into(), |o| format!("operator {}", o.signature()))
+        }
         Some(Kind::Function) => {
             let (schema, rest) = split_key(key, FUNCTION_TAG)?;
             let name = rest.split(|b| *b == 0).next().unwrap_or_default();
@@ -1694,7 +1712,7 @@ pub(super) fn put_str(out: &mut Vec<u8>, s: &str) {
 }
 
 /// Typ kolumny: kod i parametr (długość, precyzja...).
-fn put_type(out: &mut Vec<u8>, ty: DataType) {
+pub(super) fn put_type(out: &mut Vec<u8>, ty: DataType) {
     let (tag, len) = match ty {
         DataType::Boolean => (1, 0),
         DataType::SmallInt => (2, 0),
@@ -2148,6 +2166,7 @@ pub fn check_oids(pager: &mut dyn PageRead, tables: &mut [Table], types: Types) 
     all.extend(load_sequences(&mut *pager)?.iter().map(|s| s.oid));
     all.extend(load_all_functions(&mut *pager)?.iter().map(|f| f.oid));
     all.extend(load_all_collations(&mut *pager)?.iter().map(|c| c.oid));
+    all.extend(operator::load(&mut *pager)?.iter().map(|o| o.oid));
     all.extend(types.enums.iter().map(|e| e.oid));
     all.extend(types.composites.iter().map(|c| c.oid));
     for mut r in types.ranges {
@@ -2172,7 +2191,7 @@ pub fn check_oids(pager: &mut dyn PageRead, tables: &mut [Table], types: Types) 
 }
 
 /// `oid` albo, gdy obiekt go jeszcze nie ma, nowy numer.
-fn assigned<P: PageWrite>(pager: &mut P, mut oid: u32) -> Result<u32> {
+pub(super) fn assigned<P: PageWrite>(pager: &mut P, mut oid: u32) -> Result<u32> {
     assign_oids(pager, vec![&mut oid])?;
     Ok(oid)
 }
@@ -2220,11 +2239,11 @@ fn read_comments(r: &mut Reader, corrupt: &dyn Fn() -> Error, mut put: impl FnMu
 }
 
 /// Komentarz obiektu, który ma tylko jeden; pusty tekst = brak.
-fn put_comment(out: &mut Vec<u8>, c: &Comment) {
+pub(super) fn put_comment(out: &mut Vec<u8>, c: &Comment) {
     put_str(out, c.as_deref().unwrap_or_default());
 }
 
-fn read_comment(r: &mut Reader) -> Result<Comment> {
+pub(super) fn read_comment(r: &mut Reader) -> Result<Comment> {
     let text = r.string()?;
     Ok((!text.is_empty()).then(|| text.into()))
 }
@@ -2389,7 +2408,7 @@ fn read_triggers(r: &mut Reader, width: usize, view: bool, corrupt: &dyn Fn() ->
 }
 
 /// Typ zapisany przez [`put_type`]; `None` = uszkodzony.
-fn read_type(r: &mut Reader) -> Option<DataType> {
+pub(super) fn read_type(r: &mut Reader) -> Option<DataType> {
     let tag = r.u8().ok()?;
     let len = u32::try_from(r.varint().ok()?).ok()?;
     Some(match tag {
@@ -4845,6 +4864,8 @@ pub struct Objects {
     no_writing_version: AtomicU64,
     /// To samo dla typów użytkownika: pyta o nie każda instrukcja, a wspólna blokada `known` dławiłaby odczyty z wielu wątków.
     no_types_version: AtomicU64,
+    /// To samo dla operatorów użytkownika: pyta o nie prawie każde wyrażenie.
+    no_operators_version: AtomicU64,
     /// To samo dla wpisów o właścicielach i uprawnieniach.
     no_access_version: AtomicU64,
     /// Ostatnie spisy dla `pg_catalog` ([`Objects::dump`]).
@@ -4865,6 +4886,7 @@ impl Default for Objects {
             next_id: AtomicU32::default(),
             no_writing_version: AtomicU64::new(u64::MAX),
             no_types_version: AtomicU64::new(u64::MAX),
+            no_operators_version: AtomicU64::new(u64::MAX),
             no_access_version: AtomicU64::new(u64::MAX),
             dumps: Mutex::default(),
         }
@@ -4962,6 +4984,7 @@ struct Known {
     domain_map: Option<Option<Arc<DomainMap>>>,
     roles: Option<Arc<Roles>>,
     access: Option<Arc<AccessMap>>,
+    operators: Option<Arc<Operators>>,
 }
 
 impl Objects {
@@ -4979,6 +5002,37 @@ impl Objects {
             *k = Known { version, ..Known::default() };
         }
         put(&mut k);
+    }
+
+    /// Operatory użytkownika; `None` = nie ma żadnego (zwykły przypadek, bez blokady `known`).
+    pub fn operators(&self, p: &mut dyn PageRead, private: bool) -> Result<Option<Arc<Operators>>> {
+        let (version, private) = (p.header().schema_version, private || p.has_private_schema());
+        if !private {
+            if self.no_operators_version.load(Ordering::Relaxed) == version {
+                return Ok(None);
+            }
+            if let Some(o) = self.known(version, |k| k.operators.clone()) {
+                return Ok(Some(o));
+            }
+        }
+        let all = Operators::new(operator::load(p)?);
+        if !private {
+            self.remember(version, |k| {
+                self.no_operators_version.store(if all.is_none() { version } else { u64::MAX }, Ordering::Relaxed);
+                k.operators = all.clone();
+            });
+        }
+        Ok(all)
+    }
+
+    /// Prawdziwa nazwa schematu podanego wprost; brak schematu albo prawa `USAGE` to błąd.
+    pub fn enter(&self, p: &mut dyn PageRead, private: bool, search_path: &[String], schema: &Name) -> Result<String> {
+        let real = super::temp::real(Some(&schema.text), search_path).unwrap_or(&schema.text);
+        if !self.schema_exists(p, private, real)? {
+            return Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", schema.text), schema.pos));
+        }
+        self.entered(p, private, real)?;
+        Ok(real.to_string())
     }
 
     /// Role i członkostwa.
@@ -5288,8 +5342,16 @@ impl Objects {
                 .collect()
         };
         if !writing_fns.is_empty() {
+            let operators = operator::load(p)?;
             loop {
                 let mut changed = false;
+                // znak operatora stoi na liście wywołań tak jak nazwa funkcji
+                for o in &operators {
+                    if writing_fns.contains(&o.function.1) && !writing_fns.contains(&o.name) {
+                        writing_fns.insert(o.name.clone());
+                        changed = true;
+                    }
+                }
                 for f in &funcs {
                     if f.volatility == Volatility::Volatile
                         && !writing_fns.contains(f.name())

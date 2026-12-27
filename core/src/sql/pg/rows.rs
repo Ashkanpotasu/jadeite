@@ -5,6 +5,7 @@ use super::super::array::Array;
 use super::super::ast::{Action, ArgMode, Deferral, Identity, Language, Strategy};
 use super::super::catalog::{Column, KeyOpt, Part, PolicyCommand, Trigger};
 use super::super::gist;
+use super::super::operator::Link;
 use super::super::partition::Bounds;
 use super::super::privileges::{self, Grant, Kind};
 use super::super::range::RangeKind;
@@ -247,6 +248,9 @@ pub fn comments(d: &Dump) -> Vec<Comment> {
     }
     for p in &d.own_procs {
         add(1255, p.oid, 0, p.own.map_or(&None, |i| &d.functions[i].comment));
+    }
+    for (oid, k) in &d.operators {
+        add(2617, *oid, 0, &k.comment);
     }
     for k in &d.collations {
         add(3456, d.collation_oid(Some(&k.schema), &k.name), 0, &k.comment);
@@ -1348,6 +1352,52 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                 let method = METHODS.iter().find(|m| m.1 == am).map_or(0, |m| m.0);
                 let space = if am == "hnsw" || ty.ends_with("vec") || ty == "vector" { schema(catalog::DEFAULT_SCHEMA) } else { o(PG_CATALOG_OID) };
                 out.push([o(class_oid(am, name)), o(method), t(name), space, o(ADMIN_OID), o(hashed(&["opfamily", am, family])), o(input), b(default)]);
+            }
+        }
+        "pg_operator" => {
+            out = start("oid oprname oprnamespace oprowner oprkind oprcanmerge oprcanhash oprleft oprright oprresult oprcom oprnegate oprcode oprrest oprjoin");
+            let mut types: HashMap<&str, u32> = HashMap::new();
+            for r in d.type_rows.iter().filter(|r| r.schema == PG_CATALOG) {
+                types.insert(&r.name, r.oid);
+            }
+            let ty = |n: &str| types.get(n).copied().unwrap_or(0);
+            let mut functions: HashMap<&str, Vec<&super::Proc>> = HashMap::new();
+            builtins().iter().for_each(|p| functions.entry(&p.name).or_default().push(p));
+            let code = |name: &str, args: &[u32]| {
+                let list = functions.get(name).map_or(&[][..], |l| l);
+                let oid = list.iter().find(|p| p.args == args).or(list.first()).map_or(0, |p| p.oid);
+                Value::Reg(Box::new(Reg { kind: RegKind::Proc, oid, text: name.into() }))
+            };
+            for x in operators::list() {
+                let (left, right) = (x.left.map(ty), ty(x.right));
+                let args: Vec<u32> = left.into_iter().chain([right]).collect();
+                out.push([
+                    o(x.oid), t(x.symbol), o(PG_CATALOG_OID), o(ADMIN_OID), c(if left.is_some() { 'b' } else { 'l' }), b(x.flags.contains('m')), b(x.flags.contains('h')),
+                    o(left.unwrap_or(0)), o(right), o(ty(x.result)), o(x.commutator), o(x.negator), code(x.function, &args), code(x.restrict, &[]), code(x.join, &[]),
+                ]);
+            }
+            for (oid, x) in &d.operators {
+                let link = |l: Link| {
+                    let target = x.target(l);
+                    let own = target.as_ref().and_then(|(n, types)| d.operators.iter().find(|y| y.1.schema == n.0 && y.1.name == n.1 && y.1.types() == *types));
+                    let builtin = || {
+                        let (n, types) = target.as_ref().filter(|(n, _)| n.0 == PG_CATALOG)?;
+                        operators::list().iter().find(|y| y.symbol == n.1 && y.types.as_ref() == Some(types)).map(|y| y.oid)
+                    };
+                    o(own.map(|y| y.0).or_else(builtin).unwrap_or(0))
+                };
+                let args: Vec<u32> = x.types().iter().map(|a| d.type_oid(*a)).collect();
+                let function = if x.function.0 == PG_CATALOG {
+                    code(&x.function.1, &args)
+                } else {
+                    d.reg(RegKind::Proc, d.procs().find(|p| p.schema == x.function.0 && p.name == x.function.1 && p.args == args).map_or(0, |p| p.oid))
+                };
+                let estimate = |n: &Option<String>| code(n.as_deref().unwrap_or("-"), &[]);
+                out.push([
+                    o(*oid), t(&x.name), schema(&x.schema), o(d.owner_oid(&Object::operator(x))), c(if x.left.is_some() { 'b' } else { 'l' }), b(x.merges), b(x.hashes),
+                    o(x.left.map_or(0, |a| d.type_oid(a))), o(d.type_oid(x.right)), o(d.type_oid(x.returns)), link(Link::Commutator), link(Link::Negator),
+                    function, estimate(&x.restrict), estimate(&x.join),
+                ]);
             }
         }
         "pg_opfamily" => {

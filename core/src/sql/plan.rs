@@ -15,7 +15,8 @@ use super::collation::{Collation, Derivation};
 use super::exec::ColumnInfo;
 use super::expand::{self, Expansion};
 use super::explain;
-use super::expr::{self, AggKind, Aggregate, Binder, Bound, Lookup, Merged, ScopeTable, TableRow, Typed, coerce, common_type, comparable};
+use super::operator::Plain;
+use super::expr::{self, AggKind, Aggregate, Binder, Bound, Lookup, Merged, ScopeTable, TableRow, Typed, coerce, common_type};
 use super::sample::Sample;
 use super::sets::{Cte, Ctes, Recursive, SetPlan, derived_with, set_query, with_query};
 use super::srf::{self, FuncScan};
@@ -682,6 +683,7 @@ impl<'a> Context<'a> {
         let cx = Context { outer: None, ctes: None, params: &[], level: self.level + 1, deepest: None, vars: None, ..*self };
         let _literals = zone::literals(zone::Literals::Utc);
         let _guard = privileges::as_owner(self.session, v)?;
+        let _plain = Plain::new(self.session);
         let planned = match self.session.recorder() {
             Some(r) => r.nested(|| select(cx, &v.query, &[])),
             None => select(cx, &v.query, &[]),
@@ -830,7 +832,7 @@ impl<'a> Context<'a> {
         for n in names {
             let l = self.using(n, &tables[first..middle], &left_merged)?;
             let r = self.using(n, &tables[middle..*next], &right_merged)?;
-            let (l, r) = comparable("=", l, r).map_err(|e| e.or_at(n.pos))?;
+            let (l, r) = self.binder(tables, &[]).comparable("=", l, r).map_err(|e| e.or_at(n.pos))?;
             let coll = l.2.combine(&r.2).and_then(|d| d.resolve("=")).map_err(|e| e.or_at(n.pos))?;
             conditions.push(Bound::Compare(BinOp::Eq, coll, Box::new(l.0.clone()), Box::new(r.0.clone())));
             let named = |t: &ScopeTable| t.table.column(&n.text).map(|i| t.offset + i);

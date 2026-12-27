@@ -85,6 +85,7 @@ pub enum Kind {
     Type,
     Domain,
     Collation,
+    Operator,
     Schema,
     Database,
 }
@@ -103,6 +104,7 @@ impl Kind {
             Kind::Type => "type",
             Kind::Domain => "domain",
             Kind::Collation => "collation",
+            Kind::Operator => "operator",
             Kind::Schema => "schema",
             Kind::Database => "database",
         }
@@ -121,7 +123,7 @@ impl Kind {
             Kind::Type | Kind::Domain => USAGE,
             Kind::Schema => USAGE | CREATE,
             Kind::Database => CREATE | CONNECT | TEMP,
-            Kind::Collation => 0,
+            Kind::Collation | Kind::Operator => 0,
         }
     }
 }
@@ -188,6 +190,10 @@ impl Object {
 
     pub fn collation(schema: &str, name: &str) -> Object {
         Object { kind: Kind::Collation, key: catalog::collation_key(schema, name), name: name.into() }
+    }
+
+    pub fn operator(o: &super::operator::Operator) -> Object {
+        Object { kind: Kind::Operator, key: o.key(), name: o.name.clone() }
     }
 
     pub fn schema(name: &str) -> Object {

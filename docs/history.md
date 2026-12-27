@@ -1933,6 +1933,17 @@ Zrzut bazy Pagila wczytywał się w 25f bez dwóch instrukcji z 482. Obie dotycz
 - **`ALTER SEQUENCE ... RENAME TO`**, którego brakowało, razem z poprawianiem tekstów i kolumny SERIAL.
 - Testy: `tests/view_columns.rs`, nowa zasada w `schema_changes.rs` (dodanie kolumny, zmiana nazwy ani schematu nie zmienia kolumn ani wierszy żadnego widoku), nowe typy w `net_types.rs`, `write_paths.rs`, `differential.rs` i `corruption.rs`, Java `NetTest`, sondy `macaddr.sql` i `view_columns.sql`.
 
+## 26f3: własne operatory (27 grudnia 2026)
+
+- **`CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = near)`** daje funkcji znak. `a === b` to potem zwykłe wywołanie `near(a, b)`, więc prawa zapisu, blokady i błędy działają jak przy funkcji. Znak może już istnieć: `+` dla własnego typu złożonego. Są też operatory przedrostkowe, `ALTER`/`DROP OPERATOR`, komentarze, właściciele i `SET SCHEMA`.
+- **Wybór operatora** jak w PostgreSQL potrzebuje listy operatorów wbudowanych, a u nas żyły one tylko w kodzie. Powstała tabela 624 operatorów z numerami PostgreSQL (`pg/operators.rs`); przy okazji wypełnia widok `pg_operator`, dotąd pusty. Test sprawdza każdy jej wiersz z tym, co naprawdę liczy silnik.
+- **Zapisane teksty**: w CHECK-ach, widokach i indeksach operator użytkownika jest zawsze zapisany ze schematem, a bez schematu znaczy wbudowany. Dzięki temu nowy operator nie zmieni działania starych widoków, a stare bazy nie wymagają żadnej konwersji. Zapis `OPERATOR(...)` ma inną siłę wiązania niż `*`, więc widok z `a * 2 + 1` i własnym `*` prosi o nawiasy,
+  zamiast po cichu policzyć co innego.
+- **Miejsca bez zapisanego operatora** (`IN`, `CASE x WHEN`, `BETWEEN`...) znają tylko operatory wbudowane; gdyby miał tam zadziałać własny, jest błąd 0A000.
+- **Szybkość**: baza bez własnych operatorów sprawdza jedną liczbę, pomiar prostych zapytań bez zmian.
+- **Format 30**: w katalogu klucz ze znacznikiem 18.
+- Testy: `tests/operators.rs`, operatory w `schema_changes.rs` (180 rund) i `corruption.rs`, plik wzorcowy `format30_operators.jdt`, zapis z `pg_dump`, Java `FlywayTest`, sonda `user_operators.sql`. Zniknęła jedna świadoma różnica: nieistniejący schemat w `OPERATOR(app.+)` daje teraz 3F000, jak w PostgreSQL.
+
 ## 26f2: własne typy zakresów (27 grudnia 2026)
 
 - **`CREATE TYPE span AS RANGE (subtype = time)`** tworzy od razu dwa typy: zakres `span` i wielozakres `span_multirange`. Mają jedną definicję i jeden numer (`RangeKind::User`), więc cały kod sześciu wbudowanych zakresów (działania na listach, klucze, `gist`, `EXCLUDE`, agregaty) działa bez kopii. Końcem może być każdy typ, który da się posortować,

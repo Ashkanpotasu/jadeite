@@ -103,10 +103,10 @@ fn store(w: &mut WriteView, env: Env, t: &Table, name: &str, mut policy: Policy,
     let part = |e: Option<&str>| e.map_or("(true)".into(), |e| format!("({e}\n)"));
     let text = format!("SELECT {} AS \"using\", {} AS \"check\" FROM {}.{}", part(using), part(check), quote_ident(&t.schema), quote_ident(&t.name));
     validate(w, env, t, &text)?;
-    let (_, _, rec) = view::plan_recorded(w, env, &view::parse_query(&text)?)?;
+    let (_, _, rec) = view::plan_recorded(w, env, &view::parse_query(&text)?, false)?;
     // zapisany tekst planujemy jeszcze raz, jak w widokach: z niego biorą się zależności
     let text = view::normalize(&text, &rec)?;
-    let (_, _, rec) = view::plan_recorded(w, env, &view::parse_query(&text)?)?;
+    let (_, _, rec) = view::plan_recorded(w, env, &view::parse_query(&text)?, true)?;
     let made = View::new(String::new(), full_name(t, name), text, catalog::policy_columns(), rec.deps(), Default::default(), false);
     let mut made = made.ok_or_else(|| sql_err("XX000", "policy text cannot be parsed"))?;
     made.policy = Some(policy);

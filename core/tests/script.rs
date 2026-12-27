@@ -243,7 +243,7 @@ fn errors_can_be_skipped() {
     let r = db.import_dump(script.as_bytes(), skip_errors()).unwrap();
     assert_eq!(skipped(&r), [
         "3: INSERT INTO a VALUES (1, 'twice') [23505]",
-        "4: CREATE OPERATOR === (LEFTARG = int) [0A000]",
+        "4: CREATE OPERATOR === (LEFTARG = int) [42P13]",
         "6: INSERT INTO a VALUES (2, missing) [42703]",
         "10: COPY a FROM stdin [23505]",
         "13: COPY nothing (id) FROM stdin [42P01]",

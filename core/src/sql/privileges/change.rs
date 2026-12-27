@@ -9,7 +9,7 @@ use super::super::exec::Env;
 use super::super::roles::change::resolve;
 use super::super::routine::{self, Function, Notice, warn};
 use super::super::view;
-use super::super::{comment, ddl};
+use super::super::{comment, ddl, operator};
 use super::*;
 use crate::error::sql_err_at;
 use crate::pager::WriteView;
@@ -469,6 +469,7 @@ fn owned(w: &mut WriteView, env: Env, on: &CommentOn, if_exists: bool) -> Result
             Object::user_type(&t)
         }
         CommentOn::Routine(f, kind) => routine_target(w, env, f, *kind)?,
+        CommentOn::Operator(f) => Object::operator(&operator::required(w, env, f)?),
         CommentOn::Schema(n) => Object::schema(&n.text),
         CommentOn::Collation(n) => {
             let c = env.shared.objects.resolve_collation(&mut *w, true, env.search_path(), n)?;
