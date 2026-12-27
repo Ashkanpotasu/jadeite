@@ -37,6 +37,7 @@ mod builtin;
 mod vecfn;
 mod vector;
 mod interval;
+mod ispell;
 mod json;
 mod jsonfn;
 mod sqljson;

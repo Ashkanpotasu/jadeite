@@ -113,6 +113,29 @@ struct Setup {
     role: Option<String>,
 }
 
+/// Baza na instrukcje jednego pliku: w pamięci, a przy linii `-- files: tsearch_data` na dysku, obok kopii katalogu z listami słów
+/// (te same pliki skrypt `pg-expected.py` kopiuje do PostgreSQL).
+fn probe(sql: &Path) -> (Db, Option<PathBuf>) {
+    if !std::fs::read_to_string(sql).unwrap().lines().any(|l| l.trim() == "-- files: tsearch_data") {
+        return (Db::memory().unwrap(), None);
+    }
+    let home = std::env::temp_dir().join(format!("jadeite-postgres-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("tsearch_data")).unwrap();
+    for file in std::fs::read_dir(dir().join("tsearch_data")).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), home.join("tsearch_data").join(file.file_name())).unwrap();
+    }
+    (Db::open(home.join("probe.jdt")).unwrap(), Some(home))
+}
+
+fn remove_probe((db, home): (Db, Option<PathBuf>)) {
+    drop(db);
+    if let Some(home) = home {
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
 /// Wyrażenia albo instrukcje z pliku `.sql` (bez pustych linii i komentarzy), każde ze strefą i `search_path`
 /// z ostatnich linii `-- timezone: ...` oraz `-- search_path: ...`; `-- role: ...` działa tak samo i trafia do `Setup`.
 fn expressions(sql: &Path) -> (bool, Vec<(String, Setup, String)>) {
@@ -182,12 +205,13 @@ fn compare_all() {
         let Ok(text) = std::fs::read_to_string(&expected) else {
             eprintln!("{}: brak wyników z PostgreSQL – uruchom zadanie CI `postgres` (README.md)", sql.display());
             if statement_mode {
-                let probe = Db::memory().unwrap();
+                let own = probe(&sql);
                 for (zone, setup, stmt) in &ours {
-                    let session = probe.session();
+                    let session = own.0.session();
                     apply_session(&session, zone, setup);
                     let _ = statement_result(&session, stmt);
                 }
+                remove_probe(own);
             }
             continue;
         };
@@ -204,8 +228,8 @@ fn compare_all() {
         for (e, _) in &known {
             assert!(stored.contains(&e.as_str()), "{}: różnica dla wyrażenia spoza pliku: {e}", sql.display());
         }
-        let probe = statement_mode.then(|| Db::memory().unwrap());
-        let target = probe.as_ref().unwrap_or(&db);
+        let own = statement_mode.then(|| probe(&sql));
+        let target = own.as_ref().map_or(&db, |o| &o.0);
         let mut session = target.session();
         for ((zone, setup, _), (expr, want)) in ours.iter().zip(pairs) {
             checked += 1;
@@ -225,6 +249,8 @@ fn compare_all() {
                 failures.push(format!("{expr}\n    PostgreSQL: {want}\n    Jadeite:    {got}"));
             }
         }
+        drop(session);
+        own.into_iter().for_each(remove_probe);
     }
     drop(db);
     let _ = std::fs::remove_file(&path);

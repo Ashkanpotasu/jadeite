@@ -12,6 +12,7 @@ use std::ops::Range;
 
 use snowball_stemmers_rs::Stemmer;
 
+use super::ispell::Ispell;
 use super::tsconfig::{self, lower};
 use super::tsparse::Token;
 use crate::error::{Error, Result, SqlError, sql_err};
@@ -23,17 +24,19 @@ pub enum Template {
     Simple,
     Synonym,
     Thesaurus,
+    Ispell,
     Snowball,
 }
 
 impl Template {
-    pub const ALL: [Template; 4] = [Template::Simple, Template::Synonym, Template::Thesaurus, Template::Snowball];
+    pub const ALL: [Template; 5] = [Template::Simple, Template::Synonym, Template::Thesaurus, Template::Ispell, Template::Snowball];
 
     pub fn name(self) -> &'static str {
         match self {
             Template::Simple => "simple",
             Template::Synonym => "synonym",
             Template::Thesaurus => "thesaurus",
+            Template::Ispell => "ispell",
             Template::Snowball => "snowball",
         }
     }
@@ -44,6 +47,7 @@ impl Template {
             Template::Simple => 1,
             Template::Synonym => 2,
             Template::Thesaurus => 3,
+            Template::Ispell => 4,
             Template::Snowball => 5,
         }
     }
@@ -54,42 +58,44 @@ impl Template {
             Template::Simple => 3727,
             Template::Synonym => 3730,
             Template::Thesaurus => 3742,
+            Template::Ispell => 3733,
             Template::Snowball => 13_100,
         }
     }
 
-    /// Opcja z nazwą pliku i ta, w której listę podaje się wprost (nasze rozszerzenie): `(plik, wprost, końcówka pliku, opis)`.
+    /// Listy słów: opcja z nazwą pliku i ta, w której treść podaje się wprost (nasze rozszerzenie).
     pub fn sources(self) -> &'static [Source] {
-        const STOP: Source = Source { slot: 1, file: "stopwords", inline: "stopwordlist", extension: "stop", what: "stop-word file" };
+        const STOP: Source = Source { slot: 1, file: "StopWords", inline: "StopWordList", extension: "stop", what: "stop-word file", required: false };
+        const fn needed(slot: u8, file: &'static str, inline: &'static str, extension: &'static str, what: &'static str) -> Source {
+            Source { slot, file, inline, extension, what, required: true }
+        }
         match self {
             Template::Simple | Template::Snowball => &[STOP],
-            Template::Synonym => &[Source { slot: 2, file: "synonyms", inline: "synonymlist", extension: "syn", what: "synonym file" }],
-            Template::Thesaurus => &[Source { slot: 3, file: "dictfile", inline: "thesauruslist", extension: "ths", what: "thesaurus file" }],
+            Template::Synonym => &[const { needed(2, "Synonyms", "SynonymList", "syn", "synonym file") }],
+            Template::Thesaurus => &[const { needed(3, "DictFile", "ThesaurusList", "ths", "thesaurus file") }],
+            Template::Ispell => &[
+                const { needed(5, "AffFile", "AffList", "affix", "affix file") },
+                const { needed(4, "DictFile", "DictList", "dict", "dictionary file") },
+                STOP,
+            ],
         }
     }
 
-    /// Pozostałe opcje: nazwa i jej zapis w komunikacie.
-    fn others(self) -> &'static [(&'static str, &'static str)] {
+    /// Pozostałe opcje, w zapisie z komunikatów.
+    fn others(self) -> &'static [&'static str] {
         match self {
-            Template::Simple => &[("accept", "Accept")],
-            Template::Synonym => &[("casesensitive", "CaseSensitive")],
-            Template::Thesaurus => &[("dictionary", "Dictionary")],
-            Template::Snowball => &[("language", "Language")],
+            Template::Simple => &["Accept"],
+            Template::Synonym => &["CaseSensitive"],
+            Template::Thesaurus => &["Dictionary"],
+            Template::Ispell => &[],
+            Template::Snowball => &["Language"],
         }
     }
 
-    /// Nazwa opcji jak w komunikatach PostgreSQL.
+    /// Nazwa opcji jak w komunikatach PostgreSQL. `option` musi być małymi literami.
     pub fn label(self, option: &str) -> Option<&'static str> {
-        let list = self.sources().iter().find_map(|s| match (s.file == option, s.inline == option, s.slot) {
-            (true, _, 1) => Some("StopWords"),
-            (true, _, 2) => Some("Synonyms"),
-            (true, ..) => Some("DictFile"),
-            (_, true, 1) => Some("StopWordList"),
-            (_, true, 2) => Some("SynonymList"),
-            (_, true, _) => Some("ThesaurusList"),
-            _ => None,
-        });
-        list.or_else(|| self.others().iter().find(|o| o.0 == option).map(|o| o.1))
+        let names = self.sources().iter().flat_map(|s| [s.file, s.inline]).chain(self.others().iter().copied());
+        names.into_iter().find(|n| is_option(option, n))
     }
 
     /// Sprawdza nazwy opcji, jak przy `CREATE TEXT SEARCH DICTIONARY` w PostgreSQL.
@@ -101,6 +107,7 @@ impl Template {
                     Template::Simple => format!("unrecognized simple dictionary parameter: \"{name}\""),
                     Template::Synonym => format!("unrecognized synonym parameter: \"{name}\""),
                     Template::Thesaurus => format!("unrecognized Thesaurus parameter: \"{name}\""),
+                    Template::Ispell => format!("unrecognized Ispell parameter: \"{name}\""),
                     Template::Snowball => format!("unrecognized Snowball parameter: \"{name}\""),
                 });
             };
@@ -108,22 +115,26 @@ impl Template {
                 return bad(format!("multiple {label} parameters"));
             }
         }
-        let has = |n: &str| options.iter().any(|o| o.0 == n);
+        let has = |n: &str| options.iter().any(|o| is_option(&o.0, n));
         for s in self.sources() {
             if has(s.file) && has(s.inline) {
-                let (a, b) = (self.label(s.file).unwrap_or_default(), self.label(s.inline).unwrap_or_default());
-                return bad(format!("{a} and {b} cannot be used together"));
+                return bad(format!("{} and {} cannot be used together", s.file, s.inline));
             }
-            if s.slot != 1 && !has(s.file) && !has(s.inline) {
-                return bad(format!("missing {} parameter", self.label(s.file).unwrap_or_default()));
+            if s.required && !has(s.file) && !has(s.inline) {
+                return bad(format!("missing {} parameter", s.file));
             }
         }
         match self {
-            Template::Thesaurus if !has("dictionary") => bad("missing Dictionary parameter".into()),
-            Template::Snowball if !has("language") => bad("missing Language parameter".into()),
+            Template::Thesaurus if !has("Dictionary") => bad("missing Dictionary parameter".into()),
+            Template::Snowball if !has("Language") => bad("missing Language parameter".into()),
             _ => Ok(()),
         }
     }
+}
+
+/// Czy zapisana opcja (małymi literami) to ta o nazwie z komunikatów.
+pub fn is_option(option: &str, label: &str) -> bool {
+    option.len() == label.len() && option.bytes().zip(label.bytes()).all(|(a, b)| a == b.to_ascii_lowercase())
 }
 
 /// Lista słów słownika: w jakiej opcji jest nazwa pliku, a w jakiej sama lista.
@@ -134,6 +145,7 @@ pub struct Source {
     pub inline: &'static str,
     pub extension: &'static str,
     pub what: &'static str,
+    pub required: bool,
 }
 
 /// Opcja logiczna, jak `defGetBoolean` w PostgreSQL.
@@ -175,6 +187,7 @@ pub enum Engine {
     Simple { stop: Option<Words>, accept: bool },
     Synonym { map: HashMap<Box<str>, (Box<str>, bool)>, exact: bool },
     Thesaurus(Thesaurus),
+    Ispell { stop: Option<Words>, rules: Box<Ispell> },
     Snowball { language: usize, stop: Option<Words> },
     /// Wbudowany słownik języka: listy i stemmery są wspólne z wbudowanymi konfiguracjami.
     Language(usize),
@@ -204,13 +217,19 @@ impl Engine {
     /// Buduje słownik. `file(slot)` = treść wczytanego pliku, `sub` = słownik, przez który tezaurus przepuszcza swoje słowa.
     pub fn build(template: Template, options: &[(String, String)], file: &dyn Fn(u8) -> Option<String>, sub: Option<Arc<Engine>>) -> Result<Engine> {
         let option = |n: &str| options.iter().find(|o| o.0 == n).map(|o| o.1.as_str());
-        let list = |s: &Source| match option(s.inline) {
+        let list = |s: &Source| match options.iter().find(|o| is_option(&o.0, s.inline)).map(|o| o.1.as_str()) {
             Some(text) => Some((text.to_string(), true)),
             None => file(s.slot).map(|t| (t, false)),
         };
         let words = list(&template.sources()[0]);
         let stop = || words.as_ref().map(|(t, inline)| stop_list(t, *inline));
         Ok(match template {
+            Template::Ispell => {
+                let text = |i: usize| list(&template.sources()[i]);
+                let affix = words.unwrap_or_default().0;
+                let rules = Box::new(Ispell::build(&text(1).unwrap_or_default().0, &affix)?);
+                Engine::Ispell { stop: text(2).map(|(t, inline)| stop_list(&t, inline)), rules }
+            }
             Template::Simple => Engine::Simple { stop: stop(), accept: switch(options, "accept", true)? },
             Template::Snowball => {
                 let name = option("language").unwrap_or_default();
@@ -278,6 +297,13 @@ impl Engine {
                 Some(w) => one(w),
                 None => Some(Vec::new()),
             },
+            Engine::Ispell { stop, rules } => {
+                let mut found = rules.lexize(&lower(word))?;
+                if let Some(stop) = stop {
+                    found.retain(|l| !stop.contains(l.word.as_str()));
+                }
+                Some(found)
+            }
             Engine::Thesaurus(_) => None,
         }
     }

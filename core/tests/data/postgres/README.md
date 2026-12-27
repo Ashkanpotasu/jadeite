@@ -22,6 +22,10 @@ Gdy pierwsza niepusta linia pliku to `-- mode: statements`, każda linia jest ur
 funkcji, procedur, bloków `DO` i wyzwalaczy (`routines.sql`, `triggers.sql`, `schemas.sql`, `plpgsql.sql`) oraz zapytań, tabel i zależności (`queries.sql`, `ddl.sql`, `dependencies.sql`).
 `;; ` w linii rozdziela kilka instrukcji wykonywanych w jednej transakcji i sesji (`prepared.sql`); wyniki idą jeden pod drugim.
 
+Linia `-- files: tsearch_data` (`ispell.sql`) znaczy, że instrukcje potrzebują plików ze słowami z katalogu `tsearch_data/`. Skrypt kopiuje je (przez `sudo`)
+do katalogu PostgreSQL, a test w Jadeite tworzy wtedy bazę na dysku i kładzie je obok niej. Pliki są nasze, wymyślone do testów; nazwy zaczynają się od `jd_`,
+żeby nie nadpisać plików PostgreSQL.
+
 Sortowania `jd_ci` (bez wielkości liter), `jd_ai` (także bez akcentów) i `jd_num` (liczby w tekście według wartości) tworzy
 przed uruchomieniem zadanie CI, a w Jadeite test.
 

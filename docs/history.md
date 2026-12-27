@@ -1967,3 +1967,14 @@ Zrzut bazy Pagila wczytywał się w 25f bez dwóch instrukcji z 482. Obie dotycz
 - **Znalezione przy sprawdzaniu**: `tsquery` budowane w pętli przepełniało stos wątku Javy (błąd od 8c1). Odczyt drzewa jest teraz bez rekurencji, a nowe zapytanie ma do 500 poziomów (zapisane do 1000 dalej się czytają); pilnuje tego `deepest_inputs_fit_on_a_small_stack`.
 - **Format 30**: znaczniki katalogu 19, 20 i 21. Protokół bez zmian (do Javy tekst, jak `regclass`).
 - Testy: `tests/text_search_config.rs` (losowe listy słów wobec modelu), `schema_changes.rs`, `corruption.rs`, plik wzorcowy `format30_text_search.jdt`, Java `CatalogTest` i `FlywayTest`, sonda `text_search_config.sql`.
+
+## 26g2: słowniki `ispell` (27 grudnia 2026)
+
+- **Po co**: stemmer ucina końcówki według ogólnych zasad, a `ispell` zna prawdziwe słowa. Lista ma słowa podstawowe z oznaczeniami (`sky/A`), a reguły mówią, co znaczy oznaczenie („po spółgłosce `y` zmienia się w `ies`”), więc `skies` wraca dokładnie do `sky`. Czego słownik nie zna, to dostaje następny z listy konfiguracji.
+- **Jakie pliki**: Ispell (dawny zapis), MySpell i Hunspell, z oznaczeniami jednoznakowymi, dwuznakowymi i liczbowymi, skrótami `AF` i wyrazami złożonymi (`footballklubber` → `foot`, `ball`, `klubber`). Można je też podać wprost w SQL (`DictList`, `AffList`). Gotowych słowników nie dołączamy, bo mają własne licencje.
+- **Budowa nasza, wyniki jak w PostgreSQL** (także ich kolejność, bo widać ją w `ts_lexize`): zamiast drzewa z liter posortowana lista słów w jednym tekście, reguły w tablicy skrótów według końcówki, a dzielenie wyrazów złożonych bez rekurencji i z limitem kroków, bo liczba podziałów może rosnąć wykładniczo (w PostgreSQL bez limitu).
+- **Szybkość** (235 tys. słów, 4,4 tys. reguł): budowa słownika ok. 60 ms, raz na proces; jedno słowo tekstu ok. 3 µs (`simple`: 0,25 µs). Transakcja zmieniająca schemat czyta opisy słowników przy każdej instrukcji, więc gotowe słowniki z ostatniego wczytania zostają w pamięci (`tsobject::RECENT`); bez tego 20 instrukcji DDL trwało 1,4 s, teraz 70 ms.
+- **Świadoma różnica**: błędne oznaczenia na liście słów są zgłaszane od razu przy `CREATE`; PostgreSQL bez wyrazów złożonych zgłasza je dopiero przy szukaniu takiego słowa.
+- **Przy okazji** poprawione z 26g1: nazwa opcji w cudzysłowie zachowuje wielkość liter, więc `"DictFile"` jest odrzucana (22023), jak w PostgreSQL.
+- **Format 30**: rodzaj słownika `4`, treść plików pod numerami 4 (`.dict`) i 5 (`.affix`).
+- Testy: `tests/ispell.rs` (losowe reguły wobec modelu, który odmienia słowa w przód; zepsute pliki), `schema_changes.rs`, `corruption.rs`, plik wzorcowy `format30_ispell.jdt`, sonda `ispell.sql` z własnymi plikami w `tests/data/postgres/tsearch_data/`. Wszystkie przykłady `ispell` z testów PostgreSQL dają te same wyniki.

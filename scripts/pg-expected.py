@@ -52,8 +52,21 @@ def probe_psql_args(psql, db_name):
     return args + ["-d", db_name]
 
 
+def install_word_lists(directory, psql):
+    """Kopiuje nasze listy słów i reguł do katalogu, w którym szuka ich PostgreSQL (należy do roota, stąd sudo)."""
+    files = sorted((directory / "tsearch_data").glob("*.*"))
+    if not files:
+        return
+    query = "SELECT setting FROM pg_config WHERE name = 'SHAREDIR'"
+    share = subprocess.run(psql + ["-X", "-A", "-t", "-c", query], check=True, capture_output=True, text=True).stdout.strip()
+    target = Path(share) / "tsearch_data"
+    sudo = [] if os.access(target, os.W_OK) else ["sudo", "-n"]
+    subprocess.run(sudo + ["install", "-m", "644"] + [str(f) for f in files] + [str(target)], check=True)
+
+
 def main():
     directory, psql = Path(sys.argv[1]), sys.argv[2:]
+    install_word_lists(directory, psql)
     for sql in sorted(directory.glob("*.sql")):
         raw_lines = [l.strip() for l in sql.read_text(encoding="utf-8").splitlines()]
         first = next((l for l in raw_lines if l), "")

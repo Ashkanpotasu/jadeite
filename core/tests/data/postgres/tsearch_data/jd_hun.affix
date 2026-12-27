@@ -1,0 +1,43 @@
+SET UTF-8
+# comment
+COMPOUNDMIN 1
+COMPOUNDFLAG Z
+COMPOUNDBEGIN B
+COMPOUNDMIDDLE M
+COMPOUNDEND L
+ONLYINCOMPOUND O
+COMPOUNDPERMITFLAG Q
+COMPOUNDFORBIDFLAG F
+
+PFX U Y 2 # header
+PFX U   0   un    .
+PFX U   c   sc    c[^x]
+
+PFX P N 1
+PFX P   0   re/Q  .
+
+SFX S Y 3
+SFX S   0   s     [^sxzhy]
+SFX S   0   es    [sxzh]
+SFX S   y   ies   [^aeiou]y
+
+SFX X Y 1
+SFX X   0   ed/F  .
+
+SFX E N 1
+SFX E   0   en/O  .
+
+SFX V Y 2
+SFX V   0   ing   k{1}
+SFX V   y   ying/Z y
+
+SFX I N 1
+SFX I   0   able  (rk|lk) extra fields
+
+SFX Y N 1
+SFX Y   y   0     y
+
+SFX s N 1
+SFX s   e   ing   e
+SFX TooLong Y 1
+SFX TooLong 0 zzz .

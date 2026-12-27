@@ -138,8 +138,9 @@ const SETUP: &[&str] = &[
     "CREATE TEXT SEARCH DICTIONARY s1.swap (TEMPLATE = synonym, SynonymList = 'ok fine, sad blue')",
     "CREATE TEXT SEARCH DICTIONARY few (TEMPLATE = simple, StopWordList = 'the, x')",
     "CREATE TEXT SEARCH DICTIONARY s2.phrases (TEMPLATE = thesaurus, ThesaurusList = 'big cat : lion', Dictionary = few)",
+    "CREATE TEXT SEARCH DICTIONARY s1.forms (TEMPLATE = ispell, DictList = 'dog/S', AffList = 'SFX S Y 1\nSFX S 0 s .')",
     "CREATE TEXT SEARCH CONFIGURATION s1.tc (COPY = english)",
-    "ALTER TEXT SEARCH CONFIGURATION s1.tc ALTER MAPPING FOR asciiword WITH s2.phrases, s1.swap, few",
+    "ALTER TEXT SEARCH CONFIGURATION s1.tc ALTER MAPPING FOR asciiword WITH s2.phrases, s1.swap, s1.forms, few",
     "CREATE TEXT SEARCH CONFIGURATION tc (COPY = s1.tc)",
     "CREATE TABLE s2.txt (id int PRIMARY KEY, a regconfig DEFAULT 's1.tc', b text CHECK (NOT to_tsvector('tc', b) @@ 'never'), c tsvector GENERATED ALWAYS AS (to_tsvector('s1.tc', b)) STORED, k regdictionary)",
     "INSERT INTO s2.txt VALUES (1, 's1.tc', 'the big cat'), (2, 'simple', 'ok sad'), (3, 'tc', NULL)",
@@ -290,6 +291,8 @@ const CHANGES: &[&str] = &[
     "DROP TEXT SEARCH CONFIGURATION {j}{k}",
     "CREATE TEXT SEARCH DICTIONARY {s}.{n} (TEMPLATE = simple, StopWordList = '{l}')",
     "CREATE TEXT SEARCH DICTIONARY {s}.{n} (TEMPLATE = thesaurus, ThesaurusList = '{l} : big', Dictionary = {p})",
+    "CREATE TEXT SEARCH DICTIONARY {s}.{n} (TEMPLATE = ispell, DictList = '{l}/S', AffList = 'SFX S Y 1\nSFX S 0 s .')",
+    "ALTER TEXT SEARCH DICTIONARY {p} (DictList = '{l}/S\ncat/S')",
     "ALTER TEXT SEARCH DICTIONARY {p} (StopWordList = '{l}, cat')",
     "ALTER TEXT SEARCH DICTIONARY {p} (SynonymList = 'cat {l}')",
     "ALTER TEXT SEARCH DICTIONARY {p} RENAME TO {n}",
@@ -633,6 +636,13 @@ fn views(s: &Session) -> Option<Vec<String>> {
         let v = quoted(v);
         let columns = column(s, &format!("SELECT string_agg(attname, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = '{}'::regclass", v.replace('\'', "''")));
         let mut rows = read(s, &format!("SELECT * FROM {v}")).unwrap_or_default();
+        // `regconfig` pokazuje nazwę, a ta po `RENAME` słusznie jest inna; numer ma zostać ten sam
+        for row in &mut rows {
+            while let Some(from) = row.find(", text: \"") {
+                let to = row[from..].find("\" })").expect("end of a reg value");
+                row.replace_range(from..from + to + 1, "");
+            }
+        }
         rows.sort();
         format!("{columns:?} {rows:?}")
     }).collect();

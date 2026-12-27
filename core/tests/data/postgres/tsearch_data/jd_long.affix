@@ -1,0 +1,20 @@
+COMPOUNDFLAG cc
+COMPOUNDBEGIN cb
+ONLYINCOMPOUND co
+COMPOUNDPERMITFLAG cp
+AF 5
+AF ccSs
+AF ccSsPp
+AF cc
+AF SsEr
+AF cbErPp
+FLAG long
+SFX Ss Y 2
+SFX Ss 0 s/3 [^sy]
+SFX Ss 0 n/3 e
+SFX Er Y 1
+SFX Er 0 er .
+PFX Pp Y 1
+PFX Pp 0 pre .
+SFX Lng Y 1
+SFX Lng 0 zzz .

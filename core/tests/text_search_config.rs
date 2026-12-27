@@ -95,7 +95,7 @@ fn wrong_definitions() {
         ("CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = simple, StopWords = '../x')", "22023"),
         ("CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = simple, StopWords = brak)", "F0000"),
         ("CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = snowball, Language = klingon)", "42704"),
-        ("CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = a, AffFile = a)", "0A000"),
+        ("CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = a, AffFile = a)", "F0000"),
         ("CREATE TEXT SEARCH CONFIGURATION x (COPY = nope)", "42704"),
         ("CREATE TEXT SEARCH CONFIGURATION x (COPY = english, PARSER = default)", "42601"),
         ("CREATE TEXT SEARCH CONFIGURATION x", "42601"),

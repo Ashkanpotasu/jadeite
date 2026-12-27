@@ -1,0 +1,38 @@
+# Dawny zapis Ispell, reguły wymyślone do testów (nie prawdziwa gramatyka)
+compoundwords controlled Z
+
+prefixes
+
+flag *P:
+    .           >   NAJ         # szybki > najszybki
+
+flag T:
+    [^N]        >   PRZE
+    [CK].*      >   WY          # wyrażenie regularne
+
+suffixes
+
+flag *A:
+    [^AĄĆ]      >   A           # kot > kota
+    [^AĄĆ]      >   OWI
+    ŁW          >   IE
+
+flag *B:
+    .           >   'Y
+
+flag *W:
+    ÓŁ          >   -ÓŁ,OŁY     # wół > woły
+
+flag R:
+    ŻA          >   -A,Y
+
+flag *T:
+    AĆ          >   -Ć,Ł
+    AĆ          >   -Ć,-        # czytać > czyta
+
+flag *K:
+    [KG]A       >   -A,I
+    K[AI]       >   -I,IEGO
+
+flag ~\\:
+    [^Y]        >   O

@@ -21,12 +21,11 @@ impl Parser<'_> {
         Err(self.unexpected())
     }
 
-    /// `(nazwa [= wartość], ...)`; nazwy małymi literami.
+    /// `(nazwa [= wartość], ...)`; w cudzysłowie wielkość liter zostaje, więc `"DictFile"` nie jest znaną opcją, jak w PostgreSQL.
     fn text_options(&mut self) -> Result<Vec<(Name, Option<ObjectName>)>> {
         self.expect_op("(")?;
         let list = self.comma_list(|p| {
-            let mut name = p.attribute_name()?;
-            name.text = name.text.to_lowercase();
+            let name = p.attribute_name()?;
             let value = if p.eat_op("=") { Some(p.text_option_value()?) } else { None };
             Ok((name, value))
         })?;

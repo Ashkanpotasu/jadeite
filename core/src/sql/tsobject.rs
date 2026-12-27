@@ -30,7 +30,7 @@ use super::oid::{Reg, RegKind};
 use super::privileges::{self, Object};
 use super::routine::{self, Target};
 use super::tsconfig::{self, Builtin, Config};
-use super::tsdict::{Engine, Ready, Template};
+use super::tsdict::{Engine, Ready, Template, is_option};
 use super::tsparse::Kind;
 use super::types::Value;
 use super::{ddl, domain, names, operator, pg, temp, view, zone};
@@ -420,6 +420,10 @@ fn prepare(p: &mut dyn PageRead, d: &TextDictionary, sub: Option<(&[u8; 32], Rea
     })
 }
 
+/// Słowniki z ostatniego wczytania. Transakcja, która zmieniła schemat, czyta go przy każdej instrukcji i nikt inny by ich między instrukcjami nie
+/// trzymał, a zbudowanie dużego słownika `ispell` trwa kilkadziesiąt milisekund.
+static RECENT: Mutex<Vec<Arc<Engine>>> = Mutex::new(Vec::new());
+
 /// Wczytuje wszystkie konfiguracje i słowniki.
 pub fn load(p: &mut dyn PageRead) -> Result<TextObjects> {
     let mut raw = Vec::new();
@@ -449,6 +453,11 @@ pub fn load(p: &mut dyn PageRead) -> Result<TextObjects> {
         ready.insert(d.oid, (key, engine.clone()));
         d.engine = engine;
         out.dictionaries.push(Arc::new(d));
+    }
+    if !out.dictionaries.is_empty() {
+        let engines = out.dictionaries.iter().filter_map(|d| d.engine.clone().ok()).collect();
+        // poprzednie zwalniają się dopiero po oddaniu blokady
+        let _before = std::mem::replace(&mut *lock(&RECENT), engines);
     }
     out.dictionaries.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
     for (k, v) in entries(&mut *p, CONFIG_TAG)? {
@@ -820,12 +829,12 @@ pub fn alter_config(w: &mut WriteView, env: Env, name: &ObjectName, change: &Con
 fn read_lists(env: Env, template: Template, options: &[(String, String)], kept: &dyn Fn(u8, &str) -> Option<String>) -> Result<Vec<(u8, String)>> {
     let mut out = Vec::new();
     for s in template.sources() {
-        let Some((_, name)) = options.iter().find(|o| o.0 == s.file) else { continue };
+        let Some((_, name)) = options.iter().find(|o| is_option(&o.0, s.file)) else { continue };
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
             return Err(sql_err("22023", format!("invalid text search configuration file name \"{name}\"")));
         }
         let file = format!("{name}.{}", s.extension);
-        let inline = template.label(s.inline).unwrap_or(s.inline);
+        let inline = s.inline;
         let own = env.shared.text_directory().map(|d| read_file(&d.join(&file), s.what)).transpose()?.flatten();
         let builtin = || (s.slot == 1).then(|| tsconfig::stop_file(name)).flatten().map(String::from);
         let text = own.or_else(|| kept(s.slot, name)).or_else(builtin).ok_or_else(|| {
@@ -870,9 +879,6 @@ pub fn create_dictionary(w: &mut WriteView, env: Env, name: &ObjectName, templat
     let schema = vacant(w, env, What::Dictionary, name)?;
     let known = matches!(template.schema_str(), None | Some(pg::PG_CATALOG));
     let template = Template::ALL.into_iter().find(|t| known && t.name() == template.name.text).ok_or_else(|| {
-        if known && template.name.text == "ispell" {
-            return sql_err_at("0A000", "text search template \"ispell\" is not supported yet", template.pos());
-        }
         sql_err_at("42704", format!("text search template \"{}\" does not exist", template.name.text), template.pos())
     })?;
     let options: Vec<_> = options.iter().map(|(n, v)| (n.clone(), v.clone().unwrap_or_else(|| "true".into()))).collect();
@@ -896,7 +902,7 @@ pub fn alter_dictionary(w: &mut WriteView, env: Env, name: &ObjectName, changes:
     d.template.check(&d.options)?;
     d.sub = subdictionary(w, env, d.template, &d.options, d.oid)?;
     let old = content(&mut *w, &d)?;
-    let same = |slot: u8, file: &str| d.template.sources().iter().any(|s| s.slot == slot && before.iter().any(|o| o.0 == s.file && o.1 == file));
+    let same = |slot: u8, file: &str| d.template.sources().iter().any(|s| s.slot == slot && before.iter().any(|o| is_option(&o.0, s.file) && o.1 == file));
     let lists = read_lists(env, d.template, &d.options, &|slot, file| old.iter().find(|l| l.0 == slot && same(slot, file)).map(|l| l.1.clone()))?;
     save_dictionary(w, &d, Some(&lists))?;
     refresh(w, env, true)

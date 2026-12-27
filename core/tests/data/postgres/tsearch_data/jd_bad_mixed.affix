@@ -1,0 +1,4 @@
+flag *A:
+suffixes
+. > A
+SFX A Y 1

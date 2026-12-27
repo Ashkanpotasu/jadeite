@@ -1,0 +1,14 @@
+FLAG num
+COMPOUNDFLAG 7
+SFX 10 Y 2
+SFX 10 0 ning n
+SFX 10 0 ring/7 r
+SFX 200 N 1
+SFX 200 0 ny [^m]n
+SFX 030 Y 1
+SFX 030 0 zero .
+SFX 30 Y 2
+SFX 30 y ies y
+SFX 30 0 y (st)$
+PFX 7 Y 1
+PFX 7 0 super .

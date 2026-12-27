@@ -366,6 +366,23 @@ SELECT to_tsvector('my_english', 'please update pg');   -- 'postgresql':3 'updat
 
 A longer list can be a file, as in PostgreSQL: `StopWords = my_words` reads `tsearch_data/my_words.stop` next to the database file
 (`Synonyms` reads `.syn`, `DictFile` of a thesaurus reads `.ths`). The file is read once, by `CREATE` or `ALTER`, and its content is kept in the database, so backups are complete.
+
+An `ispell` dictionary knows real words and their forms. It takes a word list and inflection rules in the Ispell, MySpell or Hunspell format
+(`DictFile = pl, AffFile = pl` reads `tsearch_data/pl.dict` and `pl.affix`, both in UTF-8), or straight from SQL. Put it before a stemmer, which then gets only the words the dictionary does not know:
+
+```sql
+CREATE TEXT SEARCH DICTIONARY my_forms (TEMPLATE = ispell, DictList = 'sky/A
+goose/B', AffList = 'SFX A Y 1
+SFX A y ies [^aeiou]y
+SFX B Y 1
+SFX B oose eese goose');
+ALTER TEXT SEARCH CONFIGURATION my_english ALTER MAPPING FOR asciiword WITH my_syn, my_forms, my_stop;
+
+SELECT to_tsvector('my_english', 'geese in the skies');   -- 'goose':1 'in':2 'sky':4
+```
+
+No word lists are included; dictionaries of LibreOffice and Firefox use the Hunspell format (rename `.dic` to `.dict` and `.aff` to `.affix`, and convert them to UTF-8).
+
 After changing a dictionary, stored `tsvector` values stay as they were, as in PostgreSQL; indexes are rebuilt automatically.
 
 ## Vectors
