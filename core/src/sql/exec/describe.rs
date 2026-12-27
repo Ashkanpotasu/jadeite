@@ -13,6 +13,7 @@ use crate::sql::array::{Array, Dimension};
 use crate::sql::datetime::{DAY, TimeTz};
 use crate::sql::domain::{self, DomainMap};
 use crate::sql::range::RangeKind;
+use crate::sql::range_type;
 use crate::sql::expr::Typed;
 
 thread_local! {
@@ -77,14 +78,14 @@ pub struct Description {
 impl Description {
     /// Nazwa typu z uwzględnieniem nazw `ENUM` i `DOMAIN` (np. `mood`, `mood[]`).
     pub fn type_name(&self, ty: DataType) -> String {
+        let _domains = domain::enter(self.domains.clone());
         enum_type::type_name_in(self.enums.as_deref(), ty)
     }
 
     /// Nazwa bazowa typu `ENUM` do protokołu JDBC (np. `mood` dla `mood` i `mood[]`).
     #[doc(hidden)]
     pub fn wire_type_name(&self, ty: DataType) -> Option<String> {
-        let storage = domain::storage_type_in(self.domains.as_deref(), ty);
-        enum_type::wire_type_name_in(self.enums.as_deref(), storage)
+        self.enums().wire_type_name(ty)
     }
 
     /// Mapa typów użytkownika tego opisu (używana przez FFI).
@@ -178,6 +179,7 @@ impl Open {
             (Open::Array { type_name, dims, items }, target) => {
                 let elem = match target.element() {
                     Some(t @ (DataType::Enum(_) | DataType::Composite(_))) => t,
+                    Some(t) if range_type::is_user(t) => t,
                     Some(DataType::Domain(id)) => DataType::Domain(id).storage_type(),
                     _ if let Some((kind, multi)) = RangeKind::by_name(&type_name) => {
                         if multi { DataType::Multirange(kind) } else { DataType::Range(kind) }
@@ -217,7 +219,17 @@ impl Open {
                                     None => search_path.iter().find_map(|s| named(s, &type_name)),
                                 }
                             });
+                            let found_range = dmap.as_deref().and_then(|m| {
+                                let named = |s: &str, n: &str| [false, true].into_iter().find_map(|multi| {
+                                    m.ranges.values().find(|r| r.def.schema_of(multi) == s && r.def.name_of(multi) == n).map(|r| r.def.data_type(multi))
+                                });
+                                match type_name.split_once('.') {
+                                    Some((schema, name)) => named(schema, name),
+                                    None => search_path.iter().find_map(|s| named(s, &type_name)),
+                                }
+                            });
                             match found_domain {
+                                None if let Some(t) = found_range => t,
                                 None if let Some(c) = found_composite => DataType::Composite(c.def.id),
                                 Some(def) => DataType::Domain(def.id).storage_type(),
                                 None => return Err(sql_err("42704", format!("type \"{type_name}\" does not exist"))),

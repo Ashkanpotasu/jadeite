@@ -1932,3 +1932,14 @@ Zrzut bazy Pagila wczytywał się w 25f bez dwóch instrukcji z 482. Obie dotycz
 - **`USING INDEX`**: dla `UNIQUE` wystarczy zmienić znacznik w opisie indeksu. Klucz główny układa u nas wiersze tabeli, więc tabela jest przepisywana, a indeks znika.
 - **`ALTER SEQUENCE ... RENAME TO`**, którego brakowało, razem z poprawianiem tekstów i kolumny SERIAL.
 - Testy: `tests/view_columns.rs`, nowa zasada w `schema_changes.rs` (dodanie kolumny, zmiana nazwy ani schematu nie zmienia kolumn ani wierszy żadnego widoku), nowe typy w `net_types.rs`, `write_paths.rs`, `differential.rs` i `corruption.rs`, Java `NetTest`, sondy `macaddr.sql` i `view_columns.sql`.
+
+## 26f2: własne typy zakresów (27 grudnia 2026)
+
+- **`CREATE TYPE span AS RANGE (subtype = time)`** tworzy od razu dwa typy: zakres `span` i wielozakres `span_multirange`. Mają jedną definicję i jeden numer (`RangeKind::User`), więc cały kod sześciu wbudowanych zakresów (działania na listach, klucze, `gist`, `EXCLUDE`, agregaty) działa bez kopii. Końcem może być każdy typ, który da się posortować,
+  także `ENUM`, domena, typ złożony, tablica i inny zakres.
+- **Bez postaci kanonicznej**: `[1,5)` i `[1,4]` są przy własnym typie różne, bo tylko autor typu wiedziałby, że to to samo (w PostgreSQL służy do tego funkcja `canonical` w C, której nie da się u nas wczytać).
+- **Konstruktor** `span('8:00', '16:00')` nie jest osobną funkcją, tylko wynika z nazwy typu, więc działa też po jej zmianie. Ceną jest zasada, że funkcja i zakres nie mogą się w jednym schemacie nazywać tak samo.
+- **`gist` dla dowolnych końców**: położenie to pierwsze 8 bajtów klucza końca, więc indeks jest nadzbiorem, a wiersz i tak sprawdza cały WHERE.
+- **Format 30**: w katalogu osobny wpis zakresu (rodzaj 4) i krótki wpis wielozakresu (rodzaj 5), kody typów 44 i 45.
+- Znalezione po drodze: zmiana etykiety `ENUM` psuła CHECK z zakresem etykiet w tekście, indeks gubił wiersze przy zakresie zakresów, a sterownik pokazywał `range` zamiast nazwy typu parametru.
+- Testy: `tests/user_ranges.rs` (11 rodzajów końców wobec modelu zbiorów punktów), własne zakresy w `schema_changes.rs`, `write_paths.rs`, `differential.rs`, `corruption.rs`, plik wzorcowy `format30_user_ranges.jdt`, Java `RangeTest`, `FlywayTest`, `JooqGeneratorTest`, sonda `user_ranges.sql`.

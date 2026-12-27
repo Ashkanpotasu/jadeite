@@ -14,6 +14,8 @@ use std::sync::Arc;
 use super::catalog;
 use super::composite;
 use super::domain::{self, DomainMap};
+use super::range::RangeKind;
+use super::range_type::{self, RangeDef};
 use super::types::{DataType, Value};
 use crate::error::{Result, sql_err};
 
@@ -85,6 +87,10 @@ impl RowsEnums {
         if let DataType::Composite(id) = storage.element().unwrap_or(storage) {
             return self.domains.as_ref()?.composites.get(&id).map(|c| c.def.name.clone());
         }
+        // z map wyniku, nie z wątku: opis i wiersze idą do Javy już po instrukcji
+        if let Some((r, multi)) = range_type::of(self.domains.as_deref(), storage.element().unwrap_or(storage)) {
+            return Some(r.def.name_of(multi).to_string());
+        }
         wire_type_name_in(self.enums.as_deref(), storage)
     }
 }
@@ -135,6 +141,12 @@ pub fn get(id: u32) -> Option<Arc<EnumDef>> {
     ACTIVE.with(|slot| slot.borrow().as_ref().and_then(|m| m.get(&id).cloned()))
 }
 
+/// Nazwa zakresu użytkownika (albo elementu tablicy takich).
+fn range_name(ty: DataType, name: impl FnOnce(&RangeDef, bool) -> String) -> Option<String> {
+    let (RangeKind::User(id), multi) = ty.element().unwrap_or(ty).range_kind()? else { return None };
+    range_type::with(id, |r| name(&r.def, multi))
+}
+
 /// Nazwa typu w podanej mapie (bez schematu, np. `mood` lub `mood[]`).
 pub fn type_name_in(map: Option<&EnumMap>, ty: DataType) -> String {
     if let DataType::Enum(id) = ty
@@ -161,6 +173,9 @@ pub fn type_name_in(map: Option<&EnumMap>, ty: DataType) -> String {
         && let Some(c) = composite::get(id)
     {
         return if ty.is_array() { format!("{}[]", c.def.name) } else { c.def.name.clone() };
+    }
+    if let Some(name) = range_name(ty, |r, multi| r.name_of(multi).to_string()) {
+        return if ty.is_array() { format!("{name}[]") } else { name };
     }
     ty.base_name().to_string()
 }
@@ -192,6 +207,9 @@ pub fn display_type_name_in(map: Option<&EnumMap>, ty: DataType) -> String {
     {
         return if ty.is_array() { format!("{}[]", c.def.display_name()) } else { c.def.display_name() };
     }
+    if let Some(name) = range_name(ty, |r, multi| r.display_name(multi)) {
+        return if ty.is_array() { format!("{name}[]") } else { name };
+    }
     ty.base_name().to_string()
 }
 
@@ -201,7 +219,7 @@ pub fn display_type_name(ty: DataType) -> String {
 }
 
 /// Nazwa bazowa typu w protokole JDBC / `information_schema` (`mood` lub `_mood`).
-pub fn wire_type_name_in(map: Option<&EnumMap>, ty: DataType) -> Option<String> {
+fn wire_type_name_in(map: Option<&EnumMap>, ty: DataType) -> Option<String> {
     if let t @ (DataType::Range(_) | DataType::Multirange(_) | DataType::Inet | DataType::Cidr | DataType::MacAddr | DataType::MacAddr8 | DataType::Money | DataType::Xml | DataType::RefCursor | DataType::Reg(_)) = ty.element().unwrap_or(ty) {
         return Some(t.base_name().into());
     }
@@ -231,11 +249,11 @@ pub(crate) fn probe(id: u32, f: impl FnOnce()) -> bool {
 }
 
 thread_local! {
-    /// Teksty czytane jako typ złożony albo tablica w trakcie [`literals`].
+    /// Teksty czytane jako typ złożony, zakres albo tablica w trakcie [`literals`].
     static READ: RefCell<Option<Vec<(String, DataType)>>> = const { RefCell::new(None) };
 }
 
-/// Teksty, które w trakcie `f` zostały przeczytane jako typ złożony albo tablica, i ich typy.
+/// Teksty, które w trakcie `f` zostały przeczytane jako typ złożony, zakres albo tablica, i ich typy.
 pub(crate) fn literals(f: impl FnOnce()) -> Vec<(String, DataType)> {
     READ.set(Some(Vec::new()));
     f();

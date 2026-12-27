@@ -15,6 +15,8 @@ use super::codec::{Reader, put_value, put_varint};
 use super::collation::{Collation, Derivation};
 use super::domain::{self, DomainMap};
 use super::expr::{Bound, Ty, Typed, coerce};
+use super::range::RangeKind;
+use super::range_type::{self, RangeDef, UserRange};
 use super::record::{Field, Kind, Record, RecordOp, Shape, build_as};
 use super::types::{DataType, Value, can_cast, cast, parse_text};
 use crate::error::{Error, Result, sql_err};
@@ -87,47 +89,101 @@ pub struct Composite {
     expanded: usize,
 }
 
+/// Definicja, która czeka na typy ze swojego środka.
+enum Waiting {
+    Composite(CompositeDef),
+    Range(RangeDef),
+}
+
 impl DomainMap {
-    /// Mapa wszystkich domen i typów złożonych; `None`, gdy baza nie ma żadnych.
-    pub fn build(domains: Vec<super::domain::DomainDef>, composites: Vec<CompositeDef>) -> Result<Option<Arc<DomainMap>>> {
-        if domains.is_empty() && composites.is_empty() {
+    /// Mapa wszystkich domen, typów złożonych i zakresów użytkownika; `None`, gdy baza nie ma żadnych.
+    pub fn build(domains: Vec<super::domain::DomainDef>, composites: Vec<CompositeDef>, ranges: Vec<RangeDef>) -> Result<Option<Arc<DomainMap>>> {
+        if domains.is_empty() && composites.is_empty() && ranges.is_empty() {
             return Ok(None);
         }
-        let mut map = DomainMap { domains: domains.into_iter().map(|d| (d.id, Arc::new(d))).collect(), composites: HashMap::new() };
-        let mut waiting: HashMap<u32, CompositeDef> = composites.into_iter().map(|d| (d.id, d)).collect();
+        let mut map = DomainMap { domains: domains.into_iter().map(|d| (d.id, Arc::new(d))).collect(), ..DomainMap::default() };
+        let mut waiting: HashMap<u32, Waiting> = composites.into_iter().map(|d| (d.id, Waiting::Composite(d))).collect();
+        waiting.extend(ranges.into_iter().map(|d| (d.id, Waiting::Range(d))));
+        let too_deep = |name: &str| sql_err("54001", format!("type \"{name}\" is nested too deeply (maximum {} levels)", super::record::MAX_DEPTH));
         // typ w typie: najpierw ten wewnętrzny, żeby znać jego pola
         while !waiting.is_empty() {
-            let ready = |def: &CompositeDef| def.attributes.iter().all(|a| map.inner(a.ty).is_none_or(|id| map.composites.contains_key(&id)));
-            let Some(id) = waiting.values().filter(|d| ready(d)).map(|d| d.id).min() else {
+            let ready = |def: &Waiting| match def {
+                Waiting::Composite(def) => def.attributes.iter().all(|a| map.is_ready(a.ty)),
+                Waiting::Range(def) => map.is_ready(def.subtype),
+            };
+            let Some(id) = waiting.iter().filter(|(_, d)| ready(d)).map(|(id, _)| *id).min() else {
                 return Err(Error::Corruption("composite types contain each other or a missing type".into()));
             };
-            if let Some(def) = waiting.remove(&id) {
-                let done = map.prepare(def);
-                if done.depth > super::record::MAX_DEPTH {
-                    let msg = format!("type \"{}\" is nested too deeply (maximum {} levels)", done.def.name, super::record::MAX_DEPTH);
-                    return Err(sql_err("54001", msg));
+            match waiting.remove(&id) {
+                Some(Waiting::Composite(def)) => {
+                    let done = map.prepare(def);
+                    if done.depth > super::record::MAX_DEPTH {
+                        return Err(too_deep(&done.def.name));
+                    }
+                    if done.expanded > MAX_EXPANDED {
+                        return Err(sql_err("54011", format!("type \"{}\" has too many nested attributes (maximum {MAX_EXPANDED})", done.def.name)));
+                    }
+                    map.composites.insert(id, Arc::new(done));
                 }
-                if done.expanded > MAX_EXPANDED {
-                    return Err(sql_err("54011", format!("type \"{}\" has too many nested attributes (maximum {MAX_EXPANDED})", done.def.name)));
+                Some(Waiting::Range(def)) => {
+                    let depth = 1 + map.depth_of(def.subtype);
+                    if depth > super::record::MAX_DEPTH {
+                        return Err(too_deep(&def.name));
+                    }
+                    map.ranges.insert(id, Arc::new(UserRange { has_domain: map.is_checked(def.subtype), depth, def }));
                 }
-                map.composites.insert(id, Arc::new(done));
+                None => {}
             }
         }
         Ok(Some(Arc::new(map)))
     }
 
-    /// Typ złożony, z którego składa się `ty` (przez tablicę albo domenę).
-    fn inner(&self, ty: DataType) -> Option<u32> {
+    /// Typ, z którego składa się `ty`, bez domen i tablicy.
+    fn core(&self, ty: DataType) -> DataType {
         let root = |t: DataType| match t {
             DataType::Domain(id) => self.domains.get(&id).map_or(t, |d| d.root_type),
             t => t,
         };
-        let t = root(ty);
-        let t = match t {
+        match root(ty) {
             DataType::Array(a) => root(a.element()),
             t => t,
+        }
+    }
+
+    /// Typ złożony, z którego składa się `ty` (przez tablicę albo domenę).
+    fn inner(&self, ty: DataType) -> Option<u32> {
+        if let DataType::Composite(id) = self.core(ty) { Some(id) } else { None }
+    }
+
+    fn range(&self, ty: DataType) -> Option<&Arc<UserRange>> {
+        match self.core(ty) {
+            DataType::Range(RangeKind::User(id)) | DataType::Multirange(RangeKind::User(id)) => self.ranges.get(&id),
+            _ => None,
+        }
+    }
+
+    /// Czy definicja typu użytkownika w środku `ty` jest już w mapie?
+    fn is_ready(&self, ty: DataType) -> bool {
+        match self.core(ty) {
+            DataType::Composite(id) => self.composites.contains_key(&id),
+            t if range_type::is_user(t) => self.range(t).is_some(),
+            _ => true,
+        }
+    }
+
+    fn depth_of(&self, ty: DataType) -> u32 {
+        let composite = self.inner(ty).and_then(|id| self.composites.get(&id)).map(|c| c.depth);
+        composite.or(self.range(ty).map(|r| r.depth)).unwrap_or(0)
+    }
+
+    /// Czy wartość typu `ty` trzeba sprawdzać warunkami domeny?
+    fn is_checked(&self, ty: DataType) -> bool {
+        let domain = match ty {
+            DataType::Domain(_) => true,
+            DataType::Array(a) => matches!(a.element(), DataType::Domain(_)),
+            _ => false,
         };
-        if let DataType::Composite(id) = t { Some(id) } else { None }
+        domain || self.inner(ty).and_then(|id| self.composites.get(&id)).is_some_and(|c| c.has_domain) || self.range(ty).is_some_and(|r| r.has_domain)
     }
 
     fn prepare(&self, def: CompositeDef) -> Composite {
@@ -140,14 +196,9 @@ impl DomainMap {
         };
         let fields: Vec<Field> = def.attributes.iter().map(field).collect();
         let numbers = def.attributes.iter().map(|a| a.number).collect();
-        let checked = |t: DataType| match t {
-            DataType::Domain(_) => true,
-            DataType::Array(a) => matches!(a.element(), DataType::Domain(_)),
-            _ => false,
-        };
         let inside: Vec<&Arc<Composite>> = def.attributes.iter().filter_map(|a| self.composites.get(&self.inner(a.ty)?)).collect();
-        let has_domain = def.attributes.iter().any(|a| checked(a.ty)) || inside.iter().any(|c| c.has_domain);
-        let depth = 1 + inside.iter().map(|c| c.depth).max().unwrap_or(0);
+        let has_domain = def.attributes.iter().any(|a| self.is_checked(a.ty));
+        let depth = 1 + def.attributes.iter().map(|a| self.depth_of(a.ty)).max().unwrap_or(0);
         let expanded = def.attributes.len() + inside.iter().map(|c| c.expanded).sum::<usize>();
         Composite { shape: Arc::new(Shape { fields, known: true, kind: Some(Kind { id: def.id, numbers }) }), def, has_domain, depth, expanded }
     }
@@ -155,7 +206,7 @@ impl DomainMap {
 
 impl Types {
     pub fn len(&self) -> usize {
-        self.enums.len() + self.domains.len() + self.composites.len()
+        self.enums.len() + self.domains.len() + self.composites.len() + self.ranges.len()
     }
 
     /// Sprawdza, że typ `ty` z opisu innego obiektu istnieje; `message` dostaje opis brakującego typu.
@@ -165,14 +216,15 @@ impl Types {
             DataType::Enum(id) if !self.enums.iter().any(|e| e.id == id) => format!("missing enum type id {id}"),
             DataType::Domain(id) if !self.domains.iter().any(|d| d.id == id) => format!("missing domain id {id}"),
             DataType::Composite(id) if !self.composites.iter().any(|c| c.id == id) => format!("missing composite type id {id}"),
+            DataType::Range(RangeKind::User(id)) | DataType::Multirange(RangeKind::User(id)) if !self.ranges.iter().any(|r| r.id == id) => format!("missing range type id {id}"),
             _ => return Ok(()),
         };
         Err(Error::Corruption(message(missing)))
     }
 
-    /// Mapa domen i typów złożonych z tej listy.
+    /// Mapa domen, typów złożonych i zakresów z tej listy.
     pub fn domain_map(self) -> Result<Option<Arc<DomainMap>>> {
-        DomainMap::build(self.domains, self.composites)
+        DomainMap::build(self.domains, self.composites, self.ranges)
     }
 }
 

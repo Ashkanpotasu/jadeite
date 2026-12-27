@@ -108,11 +108,16 @@ impl Directory {
                 }
             }
             Ask::Function | Ask::Type => {
-                let catalog::Types { enums, domains, composites } = catalog::load_all_types(&mut *p)?;
+                let catalog::Types { enums, domains, composites, ranges } = catalog::load_all_types(&mut *p)?;
                 let all = enums.iter().map(|e| (&e.schema, &e.name, DataType::Enum(e.id), Kind::Type));
                 let all = all.chain(domains.iter().map(|e| (&e.schema, &e.name, DataType::Domain(e.id), Kind::Domain)));
                 let all = all.chain(composites.iter().map(|e| (&e.schema, &e.name, DataType::Composite(e.id), Kind::Type)));
                 d.types = all.map(|(s, n, ty, kind)| ((s.clone(), n.clone()), (ty, Object::type_at(kind, s, n)))).collect();
+                for r in ranges {
+                    for multi in [false, true] {
+                        d.types.insert((r.schema_of(multi).into(), r.name_of(multi).into()), (r.data_type(multi), Object::range(&r, multi)));
+                    }
+                }
                 if ask == Ask::Function {
                     let types = |f: &Function| f.vars.list.iter().map(|v| v.1).collect();
                     d.functions = catalog::load_all_functions(p)?.iter().map(|f| (f.schema.clone(), f.name().to_string(), types(f), Object::function(f))).collect();

@@ -103,7 +103,6 @@ fn ranges_in_expressions_that_are_stored() {
     assert_eq!(rows(&db, "SELECT len('[1,4)'), len(grow())"), ["3|8"]);
     assert!(error(&db, "INSERT INTO g (id, r) VALUES (2, 'empty')").starts_with("23514 value for domain filled"));
     assert!(error(&db, "INSERT INTO g (id, r) VALUES (2, '[1,200)')").starts_with("23514 new row"));
-    assert!(error(&db, "CREATE TYPE fr AS RANGE (subtype = float8)").starts_with("0A000"));
     assert_eq!(rows(&db, "SELECT * FROM jsonb_to_record('{\"r\":\"[1,2]\"}') AS x(r int4range)"), ["[1,3)"]);
     assert_eq!(rows(&db, "SELECT to_jsonb(g) -> 'r' FROM g"), ["\"[1,4)\""]);
     run(&db, &["DROP VIEW v", "ALTER TABLE g ALTER COLUMN p TYPE text USING (p).days::text", "ALTER TABLE g ALTER COLUMN p TYPE daterange USING p::daterange"]);

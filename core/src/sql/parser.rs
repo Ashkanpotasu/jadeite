@@ -2265,8 +2265,11 @@ impl<'a> Parser<'a> {
             self.expect_op(")")?;
             return Ok(Statement::CreateComposite { name, attributes });
         }
+        if defined && self.eat_kw("range") {
+            return self.create_range(name);
+        }
         if !defined || !self.eat_kw("enum") {
-            return Err(self.unsupported("this form of CREATE TYPE (only ENUM and composite types are supported)"));
+            return Err(self.unsupported("this form of CREATE TYPE (only ENUM, composite and range types are supported)"));
         }
         self.expect_op("(")?;
         let labels = if self.eat_op(")") {
@@ -2277,6 +2280,43 @@ impl<'a> Parser<'a> {
             list
         };
         Ok(Statement::CreateType { name, labels })
+    }
+
+    fn create_range(&mut self, name: ObjectName) -> Result<Statement> {
+        let mut subtype = None;
+        let [mut opclass, mut collation, mut canonical, mut diff, mut multirange] = [const { None }; 5];
+        self.expect_op("(")?;
+        loop {
+            // `collation` jest słowem zastrzeżonym
+            let pos = self.pos();
+            let key = if self.eat_kw("collation") { Name { text: "collation".into(), pos } } else { self.name()? };
+            self.expect_op("=")?;
+            let slot = match key.text.as_str() {
+                "subtype" if subtype.is_none() => {
+                    subtype = Some(self.type_name()?);
+                    None
+                }
+                "subtype" => return Err(sql_err_at("42601", "conflicting or redundant options", key.pos)),
+                "subtype_opclass" => Some(&mut opclass),
+                "collation" => Some(&mut collation),
+                "canonical" => Some(&mut canonical),
+                "subtype_diff" => Some(&mut diff),
+                "multirange_type_name" => Some(&mut multirange),
+                other => return Err(sql_err_at("42601", format!("type attribute \"{other}\" not recognized"), key.pos)),
+            };
+            if let Some(slot) = slot {
+                if slot.is_some() {
+                    return Err(sql_err_at("42601", "conflicting or redundant options", key.pos));
+                }
+                *slot = Some(self.step_name()?);
+            }
+            if !self.eat_op(",") {
+                break;
+            }
+        }
+        self.expect_op(")")?;
+        let subtype = subtype.ok_or_else(|| sql_err_at("42601", "type attribute \"subtype\" is required", name.pos()))?;
+        Ok(Statement::CreateRange(Box::new(CreateRange { name, subtype, opclass, collation, canonical, diff, multirange })))
     }
 
     /// Nawias z listą kolumn, a nie z zapytaniem.

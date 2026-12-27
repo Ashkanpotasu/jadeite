@@ -20,6 +20,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use super::range::RangeKind;
 use super::ast::{ObjectName, TypeName, Volatility};
 use super::catalog::{self, FIRST_OID, Index, Sequence, Table, Types, View};
 use super::collation::CollationDef;
@@ -364,6 +365,14 @@ impl Dump {
             let row = TypeRow::new(n, &r.schema, &r.name, ('c', 'C'), Some(DataType::Composite(self.types.composites[i].id)), r.oid);
             out.extend(TypeRow { relation: r.oid, align: 'd', input: "record_in".into(), ..row }.pair());
         }
+        for r in &self.types.ranges {
+            for (multi, kind, oid) in [(false, 'r', r.oid), (true, 'm', r.multi_oid)] {
+                let row = TypeRow::new(n, r.schema_of(multi), r.name_of(multi), (kind, 'R'), Some(r.data_type(multi)), oid);
+                let base = out.iter().find(|t| t.ty == Some(r.subtype)).map_or('i', |t| if t.align == 'd' { 'd' } else { 'i' });
+                let input = if multi { "multirange_in" } else { "range_in" };
+                out.extend(TypeRow { input: input.into(), align: base, ..row }.pair());
+            }
+        }
         // domena bierze cechy typu, na którym stoi
         for d in &self.types.domains {
             let base = out.iter().find(|t| t.ty.is_some_and(|t| t == d.root_type.general())).cloned();
@@ -525,6 +534,10 @@ impl Dump {
             DataType::Enum(id) => t.enums.iter().find(|e| e.id == id).map_or(0, |e| own(&e.schema, &e.name)),
             DataType::Domain(id) => t.domains.iter().find(|e| e.id == id).map_or(0, |e| own(&e.schema, &e.name)),
             DataType::Composite(id) => t.composites.iter().find(|e| e.id == id).map_or(0, |e| own(&e.schema, &e.name)),
+            DataType::Range(RangeKind::User(id)) | DataType::Multirange(RangeKind::User(id)) => {
+                let multi = matches!(ty.element().unwrap_or(ty), DataType::Multirange(_));
+                t.ranges.iter().find(|r| r.id == id).map_or(0, |r| own(r.schema_of(multi), r.name_of(multi)))
+            }
             e => own(if e.is_vector() { self.vector_schema() } else { PG_CATALOG }, e.udt_name()),
         }
     }
@@ -891,6 +904,20 @@ fn current() -> Option<Arc<Dump>> {
 }
 
 /// Typ wbudowany jako `regtype`, bez spisu.
+/// Funkcje `subtype_diff` wbudowanych zakresów: nazwa i typ argumentów. Nie da się ich zawołać, ale `CREATE TYPE ... AS RANGE` może je wskazać.
+pub fn subtype_diffs() -> impl Iterator<Item = (&'static str, &'static str)> {
+    [("int4range_subdiff", "int4"), ("int8range_subdiff", "int8"), ("numrange_subdiff", "numeric"), ("daterange_subdiff", "date"), ("tsrange_subdiff", "timestamp"), ("tstzrange_subdiff", "timestamptz")].into_iter()
+}
+
+/// Typ wyniku wbudowanej funkcji o tych typach argumentów i czy jest niezmienna.
+pub fn builtin_function(name: &str, args: &[&str]) -> Option<(&'static str, bool)> {
+    procs::PROCS.lines().find_map(|l| {
+        let mut words = l.split(' ').skip(1);
+        let (n, returns, types, letters) = (words.next()?, words.next()?, words.next()?, words.next()?);
+        (n == name && types.split(',').eq(args.iter().copied()) && letters.starts_with('f')).then(|| (returns, letters[1..].starts_with('i')))
+    })
+}
+
 pub fn builtin_reg(t: DataType) -> Value {
     let t = t.general();
     let name = t.element().unwrap_or(t).udt_name();
@@ -904,6 +931,8 @@ pub fn own_reg(t: DataType) -> Value {
         DataType::Enum(id) => super::enum_type::get(id).map(|d| d.oid),
         DataType::Domain(id) => super::domain::get(id).map(|d| d.oid),
         DataType::Composite(id) => super::composite::get(id).map(|c| c.def.oid),
+        DataType::Range(RangeKind::User(id)) => super::range_type::with(id, |r| r.def.oid),
+        DataType::Multirange(RangeKind::User(id)) => super::range_type::with(id, |r| r.def.multi_oid),
         _ => None,
     };
     let oid = oid.map_or(0, |o| o + u32::from(t.is_array()));

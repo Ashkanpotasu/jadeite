@@ -14,8 +14,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::codec::{self, Reader, put_varint};
+use super::collation::Collation;
 use super::datetime;
-use super::types::{DataType, Value, compare, parse_text};
+use super::range_type;
+use super::types::{DataType, Value, parse_text};
 use crate::error::{Error, Result, sql_err};
 
 /// Rodzaj zakresu: jaki typ mają jego końce.
@@ -27,6 +29,8 @@ pub enum RangeKind {
     Timestamp,
     Timestamptz,
     Date,
+    /// Zakres użytkownika (`CREATE TYPE ... AS RANGE`), identyfikowany numerem z katalogu.
+    User(u32),
 }
 
 impl RangeKind {
@@ -34,7 +38,7 @@ impl RangeKind {
         [RangeKind::Integer, RangeKind::BigInt, RangeKind::Numeric, RangeKind::Timestamp, RangeKind::Timestamptz, RangeKind::Date];
 
     /// Typ końców zakresu.
-    pub const fn element(self) -> DataType {
+    pub fn element(self) -> DataType {
         match self {
             RangeKind::Integer => DataType::Integer,
             RangeKind::BigInt => DataType::BigInt,
@@ -42,31 +46,55 @@ impl RangeKind {
             RangeKind::Timestamp => DataType::Timestamp(6),
             RangeKind::Timestamptz => DataType::Timestamptz(6),
             RangeKind::Date => DataType::Date,
+            RangeKind::User(id) => range_type::with(id, |r| r.def.subtype).unwrap_or(DataType::Text),
+        }
+    }
+
+    /// Typ, jaki mają same wartości końców: `varchar`, `varbit` i domena leżą w nich tak jak typ, na którym stoją.
+    pub(crate) fn stored_element(self) -> DataType {
+        match self.element().storage_type().general() {
+            DataType::Varchar(_) => DataType::Text,
+            DataType::VarBit(_) => DataType::Bit(None),
+            t => t,
+        }
+    }
+
+    /// Sortowanie końców.
+    pub(crate) fn collation(self) -> Collation {
+        match self {
+            RangeKind::User(id) => range_type::with(id, |r| r.def.collation.clone()).unwrap_or_default(),
+            _ => Collation::default(),
+        }
+    }
+
+    /// Nazwa wbudowanego typu zakresu albo wielozakresu; typ użytkownika ma ją w katalogu, tu dostaje ogólną.
+    pub(crate) const fn base_name(self, multi: bool) -> &'static str {
+        match (self, multi) {
+            (RangeKind::Integer, false) => "int4range",
+            (RangeKind::BigInt, false) => "int8range",
+            (RangeKind::Numeric, false) => "numrange",
+            (RangeKind::Timestamp, false) => "tsrange",
+            (RangeKind::Timestamptz, false) => "tstzrange",
+            (RangeKind::Date, false) => "daterange",
+            (RangeKind::User(_), false) => "range",
+            (RangeKind::Integer, true) => "int4multirange",
+            (RangeKind::BigInt, true) => "int8multirange",
+            (RangeKind::Numeric, true) => "nummultirange",
+            (RangeKind::Timestamp, true) => "tsmultirange",
+            (RangeKind::Timestamptz, true) => "tstzmultirange",
+            (RangeKind::Date, true) => "datemultirange",
+            (RangeKind::User(_), true) => "multirange",
         }
     }
 
     /// Nazwa typu zakresu.
-    pub const fn name(self) -> &'static str {
-        match self {
-            RangeKind::Integer => "int4range",
-            RangeKind::BigInt => "int8range",
-            RangeKind::Numeric => "numrange",
-            RangeKind::Timestamp => "tsrange",
-            RangeKind::Timestamptz => "tstzrange",
-            RangeKind::Date => "daterange",
-        }
+    pub fn name(self) -> String {
+        DataType::Range(self).shown().into_owned()
     }
 
     /// Nazwa typu wielozakresu.
-    pub const fn multi_name(self) -> &'static str {
-        match self {
-            RangeKind::Integer => "int4multirange",
-            RangeKind::BigInt => "int8multirange",
-            RangeKind::Numeric => "nummultirange",
-            RangeKind::Timestamp => "tsmultirange",
-            RangeKind::Timestamptz => "tstzmultirange",
-            RangeKind::Date => "datemultirange",
-        }
+    pub fn multi_name(self) -> String {
+        DataType::Multirange(self).shown().into_owned()
     }
 
     pub(crate) const fn array_name(self, multi: bool) -> &'static str {
@@ -77,12 +105,14 @@ impl RangeKind {
             (RangeKind::Timestamp, false) => "tsrange[]",
             (RangeKind::Timestamptz, false) => "tstzrange[]",
             (RangeKind::Date, false) => "daterange[]",
+            (RangeKind::User(_), false) => "range[]",
             (RangeKind::Integer, true) => "int4multirange[]",
             (RangeKind::BigInt, true) => "int8multirange[]",
             (RangeKind::Numeric, true) => "nummultirange[]",
             (RangeKind::Timestamp, true) => "tsmultirange[]",
             (RangeKind::Timestamptz, true) => "tstzmultirange[]",
             (RangeKind::Date, true) => "datemultirange[]",
+            (RangeKind::User(_), true) => "multirange[]",
         }
     }
 
@@ -94,29 +124,31 @@ impl RangeKind {
             (RangeKind::Timestamp, false) => "_tsrange",
             (RangeKind::Timestamptz, false) => "_tstzrange",
             (RangeKind::Date, false) => "_daterange",
+            (RangeKind::User(_), false) => "_range",
             (RangeKind::Integer, true) => "_int4multirange",
             (RangeKind::BigInt, true) => "_int8multirange",
             (RangeKind::Numeric, true) => "_nummultirange",
             (RangeKind::Timestamp, true) => "_tsmultirange",
             (RangeKind::Timestamptz, true) => "_tstzmultirange",
             (RangeKind::Date, true) => "_datemultirange",
+            (RangeKind::User(_), true) => "_multirange",
         }
     }
 
-    /// Kod w katalogu (1–6).
+    /// Kod wbudowanego rodzaju w katalogu (1–6).
     pub(crate) fn code(self) -> u32 {
-        self as u32 + 1
+        RangeKind::ALL.iter().position(|k| *k == self).map_or(0, |i| i as u32 + 1)
     }
 
     pub(crate) fn from_code(code: u32) -> Option<RangeKind> {
         RangeKind::ALL.get((code as usize).checked_sub(1)?).copied()
     }
 
-    /// Typ o tej nazwie: zakres (`false`) albo wielozakres (`true`).
+    /// Wbudowany typ o tej nazwie: zakres (`false`) albo wielozakres (`true`).
     pub(crate) fn by_name(name: &str) -> Option<(RangeKind, bool)> {
         RangeKind::ALL.iter().find_map(|&k| match name {
-            n if n == k.name() => Some((k, false)),
-            n if n == k.multi_name() => Some((k, true)),
+            n if n == k.base_name(false) => Some((k, false)),
+            n if n == k.base_name(true) => Some((k, true)),
             _ => None,
         })
     }
@@ -136,31 +168,31 @@ enum Side {
 }
 
 /// Porównanie samych wartości końców (bez tego, czy koniec należy do zakresu).
-fn cmp_values(a: &Edge, sa: Side, b: &Edge, sb: Side) -> Ordering {
+fn cmp_values(coll: &Collation, a: &Edge, sa: Side, b: &Edge, sb: Side) -> Ordering {
     let outside = |s: Side| if s == Side::Lower { Ordering::Less } else { Ordering::Greater };
     match (&a.value, &b.value) {
         (None, None) if sa == sb => Ordering::Equal,
         (None, _) => outside(sa),
         (_, None) => outside(sb).reverse(),
-        (Some(x), Some(y)) => compare(x, y),
+        (Some(x), Some(y)) => coll.compare_value(x, y),
     }
 }
 
 /// Kolejność końców na osi: `[1` jest przed `(1`, a `1)` przed `1]`.
-fn cmp_edges(a: &Edge, sa: Side, b: &Edge, sb: Side) -> Ordering {
+fn cmp_edges(coll: &Collation, a: &Edge, sa: Side, b: &Edge, sb: Side) -> Ordering {
     // przesunięcie końca, który nie należy: dolny zaczyna się tuż za wartością, górny kończy się tuż przed nią
     let shift = |e: &Edge, s: Side| match (e.inclusive || e.value.is_none(), s) {
         (true, _) => 0,
         (false, Side::Lower) => 1,
         (false, Side::Upper) => -1,
     };
-    cmp_values(a, sa, b, sb).then_with(|| shift(a, sa).cmp(&shift(b, sb)))
+    cmp_values(coll, a, sa, b, sb).then_with(|| shift(a, sa).cmp(&shift(b, sb)))
 }
 
 /// Czy górny koniec `a` i dolny koniec `b` stykają się bez dziury i bez wspólnego punktu?
 /// (Zakresy liczb całkowitych i dat mają postać `[a,b)`, więc wystarczy porównać wartości).
-fn touch(a: &Edge, b: &Edge) -> bool {
-    a.value.is_some() && b.value.is_some() && cmp_values(a, Side::Upper, b, Side::Lower).is_eq() && a.inclusive != b.inclusive
+fn touch(coll: &Collation, a: &Edge, b: &Edge) -> bool {
+    a.value.is_some() && b.value.is_some() && cmp_values(coll, a, Side::Upper, b, Side::Lower).is_eq() && a.inclusive != b.inclusive
 }
 
 /// Wartość zakresu, np. `[2026-12-01,2026-12-24)`.
@@ -169,6 +201,8 @@ pub struct Range {
     kind: RangeKind,
     /// `None` = pusty.
     edges: Option<(Edge, Edge)>,
+    /// Sortowanie końców, żeby porównania nie szukały definicji typu. Pusty zakres ma domyślne, bo nie ma czego porównać.
+    coll: Collation,
 }
 
 fn malformed(s: &str, multi: bool, detail: &str) -> Error {
@@ -207,14 +241,15 @@ fn parse_edge<'t>(rest: &'t str, whole: &str) -> Result<(Option<String>, &'t str
 
 impl Range {
     pub fn empty(kind: RangeKind) -> Range {
-        Range { kind, edges: None }
+        Range { kind, edges: None, coll: Collation::default() }
     }
 
     /// Zakres z końcami `lower` i `upper` (`None` = bez ograniczenia); `lower_inc`/`upper_inc` = czy koniec należy do zakresu.
     pub fn new(kind: RangeKind, lower: Option<Value>, upper: Option<Value>, lower_inc: bool, upper_inc: bool) -> Result<Range> {
+        let stored = kind.stored_element();
         for v in lower.iter().chain(&upper) {
-            if v.data_type() != Some(kind.element()) {
-                let given = v.data_type().map_or("null", DataType::base_name);
+            if v.data_type().map(DataType::general) != Some(stored) {
+                let given = v.data_type().map_or("null".into(), DataType::shown);
                 return Err(sql_err("22023", format!("range bound of type {given} does not match range type {}", kind.name())));
             }
             v.validate()?;
@@ -225,7 +260,8 @@ impl Range {
     fn build(kind: RangeKind, mut lower: Edge, mut upper: Edge) -> Result<Range> {
         lower.inclusive &= lower.value.is_some();
         upper.inclusive &= upper.value.is_some();
-        if !Range::ordered(&lower, &upper)? {
+        let coll = kind.collation();
+        if !Range::ordered(&coll, &lower, &upper)? {
             return Ok(Range::empty(kind));
         }
         if matches!(kind, RangeKind::Integer | RangeKind::BigInt | RangeKind::Date) {
@@ -240,16 +276,16 @@ impl Range {
                 step(v)?;
                 upper.inclusive = false;
             }
-            if !Range::ordered(&lower, &upper)? {
+            if !Range::ordered(&coll, &lower, &upper)? {
                 return Ok(Range::empty(kind));
             }
         }
-        Ok(Range { kind, edges: Some((lower, upper)) })
+        Ok(Range { kind, edges: Some((lower, upper)), coll })
     }
 
     /// Czy między końcami coś leży? Końce w złej kolejności to błąd.
-    fn ordered(lower: &Edge, upper: &Edge) -> Result<bool> {
-        match cmp_values(lower, Side::Lower, upper, Side::Upper) {
+    fn ordered(coll: &Collation, lower: &Edge, upper: &Edge) -> Result<bool> {
+        match cmp_values(coll, lower, Side::Lower, upper, Side::Upper) {
             Ordering::Greater => Err(sql_err("22000", "range lower bound must be less than or equal to range upper bound")),
             Ordering::Equal => Ok(lower.inclusive && upper.inclusive),
             Ordering::Less => Ok(true),
@@ -283,6 +319,10 @@ impl Range {
         self.kind
     }
 
+    pub(crate) fn collation(&self) -> &Collation {
+        &self.coll
+    }
+
     pub fn is_empty(&self) -> bool {
         self.edges.is_none()
     }
@@ -295,6 +335,12 @@ impl Range {
     /// Górny koniec; `None`, gdy go nie ma albo zakres jest pusty.
     pub fn upper(&self) -> Option<&Value> {
         self.edges.as_ref()?.1.value.as_ref()
+    }
+
+    /// Ten sam zakres z końcami zamienionymi przez `f`, która nie zmienia ich kolejności (nowa nazwa etykiety `ENUM`).
+    pub(crate) fn relabeled(&self, mut f: impl FnMut(&Value) -> Value) -> Range {
+        let mut edge = |e: &Edge| Edge { value: e.value.as_ref().map(&mut f), inclusive: e.inclusive };
+        Range { edges: self.edges.as_ref().map(|(a, b)| (edge(a), edge(b))), ..self.clone() }
     }
 
     pub fn lower_inclusive(&self) -> bool {
@@ -317,12 +363,12 @@ impl Range {
 
     fn holds(&self, other: &Range) -> bool {
         let ((al, au), (bl, bu)) = (self.ends(), other.ends());
-        cmp_edges(al, Side::Lower, bl, Side::Lower).is_le() && cmp_edges(au, Side::Upper, bu, Side::Upper).is_ge()
+        cmp_edges(&self.coll, al, Side::Lower, bl, Side::Lower).is_le() && cmp_edges(&self.coll, au, Side::Upper, bu, Side::Upper).is_ge()
     }
 
     fn meets(&self, other: &Range) -> bool {
         let ((al, au), (bl, bu)) = (self.ends(), other.ends());
-        cmp_edges(al, Side::Lower, bu, Side::Upper).is_le() && cmp_edges(bl, Side::Lower, au, Side::Upper).is_le()
+        cmp_edges(&self.coll, al, Side::Lower, bu, Side::Upper).is_le() && cmp_edges(&self.coll, bl, Side::Lower, au, Side::Upper).is_le()
     }
 
     /// Najmniejszy zakres, w którym mieszczą się oba (`range_merge`).
@@ -334,9 +380,9 @@ impl Range {
             return self.clone();
         }
         let ((al, au), (bl, bu)) = (self.ends(), other.ends());
-        let lower = if cmp_edges(al, Side::Lower, bl, Side::Lower).is_le() { al } else { bl };
-        let upper = if cmp_edges(au, Side::Upper, bu, Side::Upper).is_ge() { au } else { bu };
-        Range { kind: self.kind, edges: Some((lower.clone(), upper.clone())) }
+        let lower = if cmp_edges(&self.coll, al, Side::Lower, bl, Side::Lower).is_le() { al } else { bl };
+        let upper = if cmp_edges(&self.coll, au, Side::Upper, bu, Side::Upper).is_ge() { au } else { bu };
+        Range { kind: self.kind, edges: Some((lower.clone(), upper.clone())), coll: self.coll.clone() }
     }
 
     pub(crate) fn intersect(&self, other: &Range) -> Range {
@@ -344,9 +390,9 @@ impl Range {
             return Range::empty(self.kind);
         }
         let ((al, au), (bl, bu)) = (self.ends(), other.ends());
-        let lower = if cmp_edges(al, Side::Lower, bl, Side::Lower).is_ge() { al } else { bl };
-        let upper = if cmp_edges(au, Side::Upper, bu, Side::Upper).is_le() { au } else { bu };
-        Range { kind: self.kind, edges: Some((lower.clone(), upper.clone())) }
+        let lower = if cmp_edges(&self.coll, al, Side::Lower, bl, Side::Lower).is_ge() { al } else { bl };
+        let upper = if cmp_edges(&self.coll, au, Side::Upper, bu, Side::Upper).is_le() { au } else { bu };
+        Range { kind: self.kind, edges: Some((lower.clone(), upper.clone())), coll: self.coll.clone() }
     }
 
     pub(crate) fn union(&self, other: &Range) -> Result<Range> {
@@ -365,11 +411,11 @@ impl Range {
         let ((al, au), (bl, bu)) = (self.ends(), other.ends());
         let mut out = Vec::new();
         let flip = |e: &Edge| Edge { value: e.value.clone(), inclusive: !e.inclusive };
-        if cmp_edges(al, Side::Lower, bl, Side::Lower).is_lt() {
-            out.push(Range { kind: self.kind, edges: Some((al.clone(), flip(bl))) });
+        if cmp_edges(&self.coll, al, Side::Lower, bl, Side::Lower).is_lt() {
+            out.push(Range { kind: self.kind, edges: Some((al.clone(), flip(bl))), coll: self.coll.clone() });
         }
-        if cmp_edges(au, Side::Upper, bu, Side::Upper).is_gt() {
-            out.push(Range { kind: self.kind, edges: Some((flip(bu), au.clone())) });
+        if cmp_edges(&self.coll, au, Side::Upper, bu, Side::Upper).is_gt() {
+            out.push(Range { kind: self.kind, edges: Some((flip(bu), au.clone())), coll: self.coll.clone() });
         }
         out
     }
@@ -412,7 +458,12 @@ impl Range {
         let (lower, upper) = (edge(HAS_LOWER, LOWER_INC)?, edge(HAS_UPPER, UPPER_INC)?);
         // zapisany zakres ma już swoją jedyną postać
         let built = Range::build(kind, lower.clone(), upper.clone()).ok()?;
-        (built.edges == Some((lower, upper))).then_some(built)
+        // końców zakresu użytkownika nikt nie przelicza, a porównanie wprost odrzuciłoby `NaN`
+        let same = match (&built.edges, kind) {
+            (Some((l, u)), RangeKind::User(_)) => l.inclusive == lower.inclusive && u.inclusive == upper.inclusive,
+            (edges, _) => edges.as_ref().is_some_and(|(l, u)| *l == lower && *u == upper),
+        };
+        same.then_some(built)
     }
 
     pub(crate) fn push_key(&self, out: &mut Vec<u8>) {
@@ -422,7 +473,7 @@ impl Range {
             None => out.push(0),
             Some(v) => {
                 out.push(1);
-                codec::push_key(out, v);
+                codec::push_key_collated(out, v, &self.coll);
                 out.push(!lower.inclusive as u8);
             }
         }
@@ -430,7 +481,7 @@ impl Range {
             None => out.push(2),
             Some(v) => {
                 out.push(1);
-                codec::push_key(out, v);
+                codec::push_key_collated(out, v, &self.coll);
                 out.push(upper.inclusive as u8);
             }
         }
@@ -464,7 +515,7 @@ impl fmt::Display for Range {
         let Some((lower, upper)) = &self.edges else { return f.write_str("empty") };
         let edge = |f: &mut fmt::Formatter<'_>, e: &Edge| {
             let Some(v) = &e.value else { return Ok(()) };
-            let s = v.to_string();
+            let s = super::array::element_text(v);
             if s.is_empty() || s.contains(|c: char| matches!(c, '"' | '\\' | '(' | ')' | '[' | ']' | ',') || is_space(c)) {
                 write!(f, "\"{}\"", s.replace('\\', "\\\\").replace('"', "\"\""))
             } else {
@@ -484,7 +535,7 @@ impl fmt::Display for Range {
 pub(crate) fn compare_lists(a: &[Range], b: &[Range]) -> Ordering {
     for (x, y) in a.iter().zip(b) {
         let ((al, au), (bl, bu)) = (x.ends(), y.ends());
-        let o = cmp_edges(al, Side::Lower, bl, Side::Lower).then_with(|| cmp_edges(au, Side::Upper, bu, Side::Upper));
+        let o = cmp_edges(&x.coll, al, Side::Lower, bl, Side::Lower).then_with(|| cmp_edges(&x.coll, au, Side::Upper, bu, Side::Upper));
         if o.is_ne() {
             return o;
         }
@@ -494,8 +545,8 @@ pub(crate) fn compare_lists(a: &[Range], b: &[Range]) -> Ordering {
 
 /// Zakresy z `list`, które mogą sięgać do `r` (lista jest posortowana i rozłączna, więc wystarczy szukanie binarne).
 fn reaching<'a>(list: &'a [Range], r: &Range) -> &'a [Range] {
-    let from = list.partition_point(|x| cmp_edges(x.ends().1, Side::Upper, r.ends().0, Side::Lower).is_lt());
-    let to = list.partition_point(|x| cmp_edges(x.ends().0, Side::Lower, r.ends().1, Side::Upper).is_le());
+    let from = list.partition_point(|x| cmp_edges(&x.coll, x.ends().1, Side::Upper, r.ends().0, Side::Lower).is_lt());
+    let to = list.partition_point(|x| cmp_edges(&x.coll, x.ends().0, Side::Lower, r.ends().1, Side::Upper).is_le());
     &list[from.min(to)..to]
 }
 
@@ -507,7 +558,7 @@ pub(crate) fn contains_value(a: &[Range], v: &Value) -> bool {
     let edge = Edge { value: Some(v.clone()), inclusive: true };
     a.iter().any(|x| {
         let (l, u) = x.ends();
-        cmp_edges(l, Side::Lower, &edge, Side::Lower).is_le() && cmp_edges(u, Side::Upper, &edge, Side::Upper).is_ge()
+        cmp_edges(&x.coll, l, Side::Lower, &edge, Side::Lower).is_le() && cmp_edges(&x.coll, u, Side::Upper, &edge, Side::Upper).is_ge()
     })
 }
 
@@ -516,29 +567,30 @@ pub(crate) fn overlaps(a: &[Range], b: &[Range]) -> bool {
     few.iter().any(|x| !reaching(many, x).is_empty())
 }
 
-/// Końce całej listy: dolny pierwszego i górny ostatniego zakresu.
-fn span(list: &[Range]) -> Option<(&Edge, &Edge)> {
-    Some((list.first()?.ends().0, list.last()?.ends().1))
+/// Końce całej listy: dolny pierwszego i górny ostatniego zakresu; przy nich sortowanie, według którego się je porównuje.
+fn span(list: &[Range]) -> Option<(&Edge, &Edge, &Collation)> {
+    let first = list.first()?;
+    Some((first.ends().0, list.last()?.ends().1, &first.coll))
 }
 
 /// `a << b`: całe `a` leży przed `b`.
 pub(crate) fn before(a: &[Range], b: &[Range]) -> bool {
-    matches!((span(a), span(b)), (Some((_, au)), Some((bl, _))) if cmp_edges(au, Side::Upper, bl, Side::Lower).is_lt())
+    matches!((span(a), span(b)), (Some((_, au, c)), Some((bl, ..))) if cmp_edges(c, au, Side::Upper, bl, Side::Lower).is_lt())
 }
 
 /// `a &< b`: `a` nie wystaje za koniec `b`.
 pub(crate) fn not_right(a: &[Range], b: &[Range]) -> bool {
-    matches!((span(a), span(b)), (Some((_, au)), Some((_, bu))) if cmp_edges(au, Side::Upper, bu, Side::Upper).is_le())
+    matches!((span(a), span(b)), (Some((_, au, c)), Some((_, bu, _))) if cmp_edges(c, au, Side::Upper, bu, Side::Upper).is_le())
 }
 
 /// `a &> b`: `a` nie zaczyna się przed początkiem `b`.
 pub(crate) fn not_left(a: &[Range], b: &[Range]) -> bool {
-    matches!((span(a), span(b)), (Some((al, _)), Some((bl, _))) if cmp_edges(al, Side::Lower, bl, Side::Lower).is_ge())
+    matches!((span(a), span(b)), (Some((al, _, c)), Some((bl, ..))) if cmp_edges(c, al, Side::Lower, bl, Side::Lower).is_ge())
 }
 
 /// `a -|- b`: stykają się, bez wspólnego punktu.
 pub(crate) fn adjacent(a: &[Range], b: &[Range]) -> bool {
-    matches!((span(a), span(b)), (Some((al, au)), Some((bl, bu))) if touch(au, bl) || touch(bu, al))
+    matches!((span(a), span(b)), (Some((al, au, c)), Some((bl, bu, _))) if touch(c, au, bl) || touch(c, bu, al))
 }
 
 /// Wartość wielozakresu, np. `{[1,3),[5,9)}`.
@@ -559,7 +611,7 @@ impl Multirange {
         let mut out: Vec<Range> = Vec::with_capacity(ranges.len());
         for r in ranges {
             match out.last_mut() {
-                Some(last) if last.meets(&r) || touch(last.ends().1, r.ends().0) => *last = last.merge(&r),
+                Some(last) if last.meets(&r) || touch(&last.coll, last.ends().1, r.ends().0) => *last = last.merge(&r),
                 _ => out.push(r),
             }
         }
@@ -614,6 +666,10 @@ impl Multirange {
         &self.ranges
     }
 
+    pub(crate) fn relabeled(&self, mut f: impl FnMut(&Value) -> Value) -> Multirange {
+        Multirange { kind: self.kind, ranges: self.ranges.iter().map(|r| r.relabeled(&mut f)).collect() }
+    }
+
     pub(crate) fn union(&self, other: &Multirange) -> Result<Multirange> {
         Multirange::new(self.kind, self.ranges.iter().chain(&other.ranges).cloned().collect())
     }
@@ -656,7 +712,7 @@ impl Multirange {
         let mut ranges: Vec<Range> = Vec::new();
         for _ in 0..n {
             let next = Range::decode(r, kind)?;
-            if next.is_empty() || ranges.last().is_some_and(|last| !before(last.as_slice(), next.as_slice()) || touch(last.ends().1, next.ends().0)) {
+            if next.is_empty() || ranges.last().is_some_and(|last| !before(last.as_slice(), next.as_slice()) || touch(&last.coll, last.ends().1, next.ends().0)) {
                 return None;
             }
             ranges.push(next);

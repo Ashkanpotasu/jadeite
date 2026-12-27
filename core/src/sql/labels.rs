@@ -48,7 +48,7 @@ fn edited(text: &str, edits: Vec<(usize, usize, String)>) -> Option<String> {
     Some(out)
 }
 
-/// Wartość z nową etykietą w środku tablic i typów złożonych; `None`, gdy starej w niej nie ma.
+/// Wartość z nową etykietą w środku tablic, zakresów i typów złożonych; `None`, gdy starej w niej nie ma.
 fn relabel(def: &EnumDef, old: &str, new: &str, v: &Value) -> Option<Value> {
     let mut found = false;
     let mut item = |v: &Value| match relabel(def, old, new, v) {
@@ -66,6 +66,8 @@ fn relabel(def: &EnumDef, old: &str, new: &str, v: &Value) -> Option<Value> {
         }
         Value::Array(a) => Value::from((**a).clone().map(a.element_type(), |v| Ok(item(&v))).ok()?),
         Value::Record(r) => Value::Record(Box::new(Record::new(r.shape().clone(), r.values().iter().map(item).collect()).ok()?)),
+        Value::Range(r) => r.relabeled(item).into(),
+        Value::Multirange(m) => m.relabeled(item).into(),
         _ => return None,
     };
     found.then_some(out)
@@ -110,7 +112,7 @@ impl Rename<'_> {
             Rename::Verify => return bind(text).map(|()| None),
         };
         let mut edits = Vec::new();
-        // typy literałów tablic i typów złożonych (`'{a,b}'`, `'(1,a)'`); potrzebne tylko, gdy etykieta jest w środku dłuższego napisu
+        // typy literałów tablic, zakresów i typów złożonych (`'{a,b}'`, `'[a,b)'`, `'(1,a)'`); potrzebne tylko, gdy etykieta jest w środku dłuższego napisu
         let mut read = None;
         for t in tokenize(text)? {
             let Tok::String(s) = &t.tok else { continue };

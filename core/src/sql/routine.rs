@@ -1842,6 +1842,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
             *p = Param::new(p.name.clone(), p.ty, p.mode, Some(text))?;
         }
     }
+    super::ddl::ranges::no_constructor(w, &schema, &name.name)?;
     let mut variants = catalog::load_functions(&mut *w, &schema, &name.name.text)?;
     let old = variants.iter().position(|f| f.types().eq(new.types())).map(|i| variants.swap_remove(i));
     if let Some(old) = &old {

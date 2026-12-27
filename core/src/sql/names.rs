@@ -15,7 +15,7 @@ use crate::pager::{PageRead, WriteView};
 use crate::sync::Arc;
 
 use super::ast::Expr;
-use super::catalog::{self, Part};
+use super::catalog::{self, Part, UserType};
 use super::exec::Env;
 use super::expr::{parse_regclass, stored_path};
 use super::lexer::{Tok, Token, tokenize};
@@ -26,7 +26,7 @@ use super::temp;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
     Function,
-    /// `ENUM` albo domena.
+    /// Typ użytkownika.
     Type,
     Collation,
     Sequence,
@@ -133,14 +133,31 @@ fn exists(p: &mut dyn PageRead, schema: &str, f: &Found) -> Result<bool> {
     })
 }
 
-/// Pierwszy schemat ze ścieżki, w którym jest ten obiekt (`None` = nazwa wbudowana albo nieznana).
-fn resolve(p: &mut dyn PageRead, path: &[String], f: &Found) -> Result<Option<String>> {
+/// Czym jest ta nazwa w podanym schemacie. Wywołanie może być konstruktorem zakresu użytkownika (`czas(a, b)`), czyli nazwą typu.
+fn kind_in(p: &mut dyn PageRead, schema: &str, f: &Found) -> Result<Option<Kind>> {
+    if exists(p, schema, f)? {
+        return Ok(Some(f.kind));
+    }
+    let constructor = f.kind == Kind::Function && matches!(catalog::load_type(p, schema, &f.name)?, Some(UserType::Range(_) | UserType::Multirange(_)));
+    Ok(constructor.then_some(Kind::Type))
+}
+
+/// Pierwszy schemat ze ścieżki, w którym jest ten obiekt, i jego rodzaj (`None` = nazwa wbudowana albo nieznana).
+fn resolve(p: &mut dyn PageRead, path: &[String], f: &Found) -> Result<Option<(Kind, String)>> {
     for s in path.iter().filter(|s| !temp::skipped(s)) {
-        if exists(p, s, f)? {
-            return Ok(Some(s.clone()));
+        if let Some(kind) = kind_in(p, s, f)? {
+            return Ok(Some((kind, s.clone())));
         }
     }
     Ok(None)
+}
+
+/// [`resolve`], a dla nazwy ze schematem tylko ten schemat.
+fn identify(p: &mut dyn PageRead, path: &[String], f: &Found) -> Result<Option<(Kind, String)>> {
+    match &f.schema {
+        Some(s) => Ok(Some((kind_in(p, s, f)?.unwrap_or(f.kind), s.clone()))),
+        None => resolve(p, path, f),
+    }
 }
 
 /// Zapis nazwy do wstawienia w tekst (`schema` = `None`: bez schematu).
@@ -176,12 +193,8 @@ impl Wanted<'_> {
         if !text.to_lowercase().contains(&self.name.to_lowercase()) {
             return Ok(false); // zwykły przypadek, bez dzielenia tekstu na słowa
         }
-        for f in find(text)?.into_iter().filter(|f| f.kind == self.kind && f.name == self.name) {
-            let schema = match f.schema {
-                Some(s) => Some(s),
-                None => resolve(p, &stored_path(home), &f)?,
-            };
-            if schema.as_deref() == Some(self.schema) {
+        for f in find(text)?.into_iter().filter(|f| f.name == self.name && (f.kind == self.kind || f.kind == Kind::Function)) {
+            if identify(p, &stored_path(home), &f)?.is_some_and(|(kind, schema)| kind == self.kind && schema == self.schema) {
                 return Ok(true);
             }
         }
@@ -323,7 +336,7 @@ fn anchor_from(w: &mut WriteView, path: &[String], schema: &str, text: &str) -> 
             None => resolve(w, &stored_path(schema), &f)?,
             found => found,
         };
-        let Some(here) = found else { continue };
+        let Some((_, here)) = found else { continue };
         // obiekt tymczasowy zniknie z sesją, więc trwały nie może od niego zależeć
         if here != schema && !temp::is_temp_schema(&here) {
             edits.push((f.start, f.end, shown(f.kind, Some(&here), &f.name)));
@@ -369,13 +382,8 @@ impl Moves {
         let path = stored_path(home);
         let mut edits = Vec::new();
         for f in find(text)? {
-            let Some(schema) = (match &f.schema {
-                Some(s) => Some(s.clone()),
-                None => resolve(p, &path, &f)?,
-            }) else {
-                continue;
-            };
-            let to = self.target(f.kind, &schema, &f.name);
+            let Some((kind, schema)) = identify(p, &path, &f)? else { continue };
+            let to = self.target(kind, &schema, &f.name);
             let same = to[0] == schema && to[1] == f.name;
             let new = if f.schema.is_some() {
                 (!same).then(|| shown(f.kind, Some(&to[0]), &to[1]))

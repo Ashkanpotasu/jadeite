@@ -169,7 +169,17 @@ impl Object {
     }
 
     pub fn user_type(t: &catalog::UserType) -> Object {
-        Object::type_at(if let catalog::UserType::Domain(_) = t { Kind::Domain } else { Kind::Type }, t.schema(), t.name())
+        match t {
+            catalog::UserType::Domain(d) => Object::type_at(Kind::Domain, &d.schema, &d.name),
+            catalog::UserType::Range(r) => Object::range(r, false),
+            catalog::UserType::Multirange(r) => Object::range(r, true),
+            t => Object::type_at(Kind::Type, t.schema(), t.name()),
+        }
+    }
+
+    /// Zakres użytkownika albo jego wielozakres, który właściciela i uprawnienia ma zawsze takie jak zakres.
+    pub fn range(r: &super::range_type::RangeDef, multi: bool) -> Object {
+        Object { kind: Kind::Type, key: catalog::type_key(&r.schema, &r.name), name: r.name_of(multi).into() }
     }
 
     pub fn type_at(kind: Kind, schema: &str, name: &str) -> Object {

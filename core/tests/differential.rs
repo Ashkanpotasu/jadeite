@@ -136,6 +136,12 @@ const COLS: &[Col] = &[
         consts: &["'empty'", "'(,)'", "'[1,3)'", "'(0,5)'", "'[3,)'", "int4range(1, 3)", "int4range(NULL, 2)", "NULL::int4range"],
     },
     Col {
+        name: "ur",
+        ty: "WORDS",
+        values: &["NULL", "'empty'", "'(,)'", "'[a,C)'", "'[a,b]'", "'(A,b]'", "'[b,)'", "'(,A]'", "'[b,b]'"],
+        consts: &["'empty'", "'(,)'", "'[a,c)'", "'[A,b]'", "'(a,b]'", "'[B,)'", "words('a', 'C')", "words(NULL, 'B')", "NULL::words"],
+    },
+    Col {
         name: "ip",
         ty: "INET",
         values: &["NULL", "'10.0.0.1'", "'10.0.0.1/8'", "'10.0.0.0/8'", "'10.0.0.0/16'", "'::1'", "'::1/64'", "'0.0.0.0/0'"],
@@ -213,6 +219,8 @@ const INDEXES: &[&str] = &[
     "CREATE INDEX ON {T} USING gist (rg)",
     "CREATE INDEX ON {T} USING gist (a, rg)",
     "CREATE INDEX ON {T} USING gist (s, rg) WHERE a > 0",
+    "CREATE INDEX ON {T} (ur)",
+    "CREATE INDEX ON {T} USING gist (ur, a)",
     "CREATE INDEX ON {T} (sc)",
     "CREATE INDEX ON {T} (sp)",
     "CREATE INDEX ON {T} (ac)",
@@ -517,6 +525,7 @@ fn random_queries_match_tables_without_indexes() {
             let sql = format!("CREATE COLLATION {name} (provider = icu, locale = 'und-u-ks-level{level}', deterministic = false)");
             db.execute(&sql, &[]).unwrap();
         }
+        db.execute("CREATE TYPE words AS RANGE (subtype = text, collation = ci)", &[]).unwrap();
         let cols: Vec<String> = COLS.iter().map(|c| format!("{} {}", c.name, c.ty)).collect();
         // co druga runda: tabela z indeksami jest też podzielona na partycje
         let split = rng.below(2) == 0;

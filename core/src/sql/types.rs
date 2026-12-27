@@ -19,6 +19,7 @@ use super::interval::{self, Interval, IntervalFields};
 use super::json::{self, Json, Jsonb};
 use super::bits::{self, BitString};
 use super::range::{self, Multirange, Range, RangeKind};
+use super::range_type;
 use super::tsearch::{TsQuery, TsVector};
 use super::vector::{self as vecs, HalfVec, SparseVec, Vector};
 use super::numeric::Numeric;
@@ -409,7 +410,8 @@ impl DataType {
         match self {
             DataType::Domain(_) => true,
             DataType::Composite(id) => composite::has_domain(id),
-            DataType::Array(a) => matches!(a.element(), DataType::Domain(_)) || matches!(a.element(), DataType::Composite(id) if composite::has_domain(id)),
+            DataType::Array(a) => a.element().has_domain(),
+            DataType::Range(RangeKind::User(id)) | DataType::Multirange(RangeKind::User(id)) => range_type::with(id, |r| r.has_domain).unwrap_or(false),
             _ => false,
         }
     }
@@ -427,7 +429,7 @@ impl DataType {
         match self {
             DataType::Domain(id) => domain::get(id).is_some_and(|d| d.base_type.holds(f)),
             DataType::Array(a) => a.element().holds(f),
-            DataType::Range(k) | DataType::Multirange(k) => f(k.element()),
+            DataType::Range(k) | DataType::Multirange(k) => k.element().holds(f),
             DataType::Composite(id) => composite::get(id).is_some_and(|c| c.def.attributes.iter().any(|a| a.ty.holds(f))),
             _ => false,
         }
@@ -494,7 +496,7 @@ impl DataType {
     /// Nazwa do komunikatów: jak `base_name`, a typ użytkownika pod własną nazwą.
     pub(crate) fn shown(self) -> Cow<'static, str> {
         match self.element().unwrap_or(self) {
-            DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_) => super::enum_type::display_type_name(self).into(),
+            DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_) | DataType::Range(RangeKind::User(_)) | DataType::Multirange(RangeKind::User(_)) => super::enum_type::display_type_name(self).into(),
             _ => self.base_name().into(),
         }
     }
@@ -544,8 +546,8 @@ impl DataType {
             DataType::Domain(_) => "domain",
             DataType::Record => "record",
             DataType::Composite(_) => "composite",
-            DataType::Range(k) => k.name(),
-            DataType::Multirange(k) => k.multi_name(),
+            DataType::Range(k) => k.base_name(false),
+            DataType::Multirange(k) => k.base_name(true),
             DataType::Array(a) => a.base_name(),
         }
     }
@@ -603,8 +605,8 @@ impl DataType {
             DataType::Domain(_) => "domain",
             DataType::Record => "record",
             DataType::Composite(_) => "composite",
-            DataType::Range(k) => k.name(),
-            DataType::Multirange(k) => k.multi_name(),
+            DataType::Range(k) => k.base_name(false),
+            DataType::Multirange(k) => k.base_name(true),
             // `'{1}'::int[]` ma w PostgreSQL kolumnę `int4` (nazwa z typu w rzutowaniu)
             DataType::Array(a) => a.element().internal_name(),
         }
@@ -711,6 +713,9 @@ impl DataType {
         let s = self.storage_type();
         if let DataType::Composite(id) = s.element().unwrap_or(s) {
             return composite::get(id).map_or(Ok(()), |c| c.shape.check_comparable(!ordering));
+        }
+        if let DataType::Range(RangeKind::User(_)) | DataType::Multirange(RangeKind::User(_)) = s.element().unwrap_or(s) {
+            return s.element().unwrap_or(s).range_kind().map_or(Ok(()), |(k, _)| k.element().require(ordering));
         }
         if !matches!(s.element().unwrap_or(s), DataType::Json | DataType::Jsonpath | DataType::Xml | DataType::RefCursor) {
             return Ok(());
@@ -1276,8 +1281,14 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
             enum_type::note_literal(s, t);
             composite::parse(id, s)
         }
-        DataType::Range(k) => Range::parse(s, k).map(Value::from),
-        DataType::Multirange(k) => Multirange::parse(s, k).map(Value::from),
+        DataType::Range(k) => {
+            enum_type::note_literal(s, t);
+            Range::parse(s, k).map(Value::from)
+        }
+        DataType::Multirange(k) => {
+            enum_type::note_literal(s, t);
+            Multirange::parse(s, k).map(Value::from)
+        }
         DataType::Record => Err(sql_err("0A000", "input of anonymous composite types is not implemented")),
         DataType::Array(a) => {
             enum_type::note_literal(s, t);

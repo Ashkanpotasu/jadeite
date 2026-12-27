@@ -633,8 +633,8 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
         List<String> parts = new ArrayList<>();
         for (int t : types == null ? new int[] {java.sql.Types.OTHER, java.sql.Types.STRUCT, java.sql.Types.DISTINCT} : types) {
             String part = switch (t) {
-                case java.sql.Types.OTHER -> userTypes(t, "ENUM");
-                case java.sql.Types.STRUCT -> userTypes(t, "STRUCTURED");
+                case java.sql.Types.OTHER -> userTypes(t, "'ENUM', 'RANGE'");
+                case java.sql.Types.STRUCT -> userTypes(t, "'STRUCTURED'");
                 case java.sql.Types.DISTINCT -> "SELECT NULL::text AS \"TYPE_CAT\", domain_schema AS \"TYPE_SCHEM\","
                         + " domain_name AS \"TYPE_NAME\", ''::text AS \"CLASS_NAME\","
                         + " " + t + "::integer AS \"DATA_TYPE\", k.comment AS \"REMARKS\","
@@ -654,13 +654,13 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
         return q.like("\"TYPE_SCHEM\"", schemaPattern).like("\"TYPE_NAME\"", typeNamePattern).run("5, 2, 3");
     }
 
-    private static String userTypes(int code, String category) {
+    private static String userTypes(int code, String categories) {
         return "SELECT NULL::text AS \"TYPE_CAT\", user_defined_type_schema AS \"TYPE_SCHEM\","
                 + " user_defined_type_name AS \"TYPE_NAME\", ''::text AS \"CLASS_NAME\","
                 + " " + code + "::integer AS \"DATA_TYPE\", k.comment AS \"REMARKS\", NULL::smallint AS \"BASE_TYPE\""
                 + " FROM information_schema.user_defined_types"
                 + comments("TYPE", "user_defined_type_schema", "user_defined_type_name", null)
-                + " WHERE user_defined_type_category = '" + category + "'";
+                + " WHERE user_defined_type_category IN (" + categories + ")";
     }
 
     @Override

@@ -192,7 +192,12 @@ fn targets(w: &mut WriteView, env: Env, on: &GrantOn) -> Result<Vec<Target>> {
         }
         GrantOn::Types(list) => {
             for n in list {
-                out.push(plain(Object::user_type(&user_type(w, env, n)?)));
+                let t = user_type(w, env, n)?;
+                if let UserType::Multirange(_) = t {
+                    let e = sql_err_at("0LP01", "cannot set privileges of multirange types", n.pos());
+                    return Err(e.with_hint("Set the privileges of the range type instead."));
+                }
+                out.push(plain(Object::user_type(&t)));
             }
         }
         GrantOn::Domains(list) => {
@@ -455,7 +460,14 @@ fn owned(w: &mut WriteView, env: Env, on: &CommentOn, if_exists: bool) -> Result
     }
     Ok(Some(match on {
         CommentOn::Table(n) | CommentOn::View(n) | CommentOn::MatView(n) | CommentOn::Sequence(n) => relation(w, env, n)?.object,
-        CommentOn::Type(n) | CommentOn::Domain(n) => Object::user_type(&user_type(w, env, n)?),
+        CommentOn::Type(n) | CommentOn::Domain(n) => {
+            let t = user_type(w, env, n)?;
+            if let UserType::Multirange(r) = &t {
+                let e = sql_err_at("42809", format!("cannot alter multirange type {}", r.display_name(true)), n.pos());
+                return Err(e.with_hint(format!("You can alter type {}, which will alter the multirange type as well.", r.display_name(false))));
+            }
+            Object::user_type(&t)
+        }
         CommentOn::Routine(f, kind) => routine_target(w, env, f, *kind)?,
         CommentOn::Schema(n) => Object::schema(&n.text),
         CommentOn::Collation(n) => {

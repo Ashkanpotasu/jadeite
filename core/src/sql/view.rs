@@ -1066,22 +1066,7 @@ pub fn before_function_move(w: &mut WriteView, env: Env, from: [&str; 2], to: [&
         let tokens = tokenize(&v.text)?;
         let mut edits = Vec::new();
         for (pos, ..) in rec.func_calls.borrow().iter().filter(|(_, s, n)| [s, n] == from) {
-            let Ok((start, end)) = relation_span(&tokens, *pos) else { continue };
-            edits.push((start, end, qualified_ident(to[0], to[1])));
-            if from[1] == to[1] {
-                continue;
-            }
-            let alias = format!(" AS {}", quote_ident(from[1]));
-            if let Some(&(_, end)) = rec.call_items.borrow().iter().find(|(p, _)| p == pos) {
-                edits.push((end, end, alias));
-            } else if let Some((_, together)) = rec.scans.borrow().iter().find(|(p, _)| p == pos) {
-                if *together {
-                    let msg = format!("renaming function \"{}\" is not supported yet: view \"{}\" uses it in ROWS FROM", from[1], v.name);
-                    return Err(sql_err("0A000", msg));
-                }
-                let end = call_end(&tokens, end)?;
-                edits.push((end, end, alias));
-            }
+            rename_call(&rec, &tokens, *pos, from, to, &v.name, &mut edits)?;
         }
         if edits.is_empty() {
             continue;
@@ -1090,6 +1075,27 @@ pub fn before_function_move(w: &mut WriteView, env: Env, from: [&str; 2], to: [&
         let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), v.deps.clone(), v.options, v.materialized)
             .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
         catalog::save_view(w, &view.replacing(v))?;
+    }
+    Ok(())
+}
+
+/// Nowa nazwa w miejscu `pos`, a gdy od starej wzięła nazwę kolumna albo tabela z FROM, także alias ze starą.
+fn rename_call(rec: &Recorder, tokens: &[Token], pos: usize, from: [&str; 2], to: [&str; 2], view: &str, edits: &mut Vec<(usize, usize, String)>) -> Result<()> {
+    let Ok((start, end)) = relation_span(tokens, pos) else { return Ok(()) };
+    edits.push((start, end, qualified_ident(to[0], to[1])));
+    if from[1] == to[1] {
+        return Ok(());
+    }
+    let alias = format!(" AS {}", quote_ident(from[1]));
+    if let Some(&(_, end)) = rec.call_items.borrow().iter().find(|(p, _)| *p == pos) {
+        edits.push((end, end, alias));
+    } else if let Some((_, together)) = rec.scans.borrow().iter().find(|(p, _)| *p == pos) {
+        if *together {
+            let msg = format!("renaming function \"{}\" is not supported yet: view \"{view}\" uses it in ROWS FROM", from[1]);
+            return Err(sql_err("0A000", msg));
+        }
+        let end = call_end(tokens, end)?;
+        edits.push((end, end, alias));
     }
     Ok(())
 }
@@ -1113,15 +1119,16 @@ fn call_end(tokens: &[Token], name_end: usize) -> Result<usize> {
 
 /// Poprawia odwołania do przenoszonego typu użytkownika w tekstach widoków.
 pub fn before_type_set_schema(w: &mut WriteView, env: Env, old_schema: &str, name: &str, new_schema: &str) -> Result<()> {
-    rewrite_type_refs(w, env, old_schema, name, new_schema, name)
+    before_type_move(w, env, [old_schema, name], [new_schema, name])
 }
 
 /// Poprawia odwołania do przemianowanego typu użytkownika w tekstach widoków.
 pub fn before_type_rename(w: &mut WriteView, env: Env, schema: &str, old_name: &str, new_name: &str) -> Result<()> {
-    rewrite_type_refs(w, env, schema, old_name, schema, new_name)
+    before_type_move(w, env, [schema, old_name], [schema, new_name])
 }
 
-fn rewrite_type_refs(w: &mut WriteView, env: Env, old_schema: &str, old_name: &str, new_schema: &str, new_name: &str) -> Result<()> {
+/// Nowa nazwa albo schemat typu (`[schemat, nazwa]`), także tam, gdzie nazwa zakresu jest wołana jak funkcja.
+pub fn before_type_move(w: &mut WriteView, env: Env, from: [&str; 2], to: [&str; 2]) -> Result<()> {
     let views = catalog::load_queries(&mut *w)?;
     for v in &views {
         let _guard = privileges::trusted();
@@ -1133,10 +1140,8 @@ fn rewrite_type_refs(w: &mut WriteView, env: Env, old_schema: &str, old_name: &s
         let rec = session.into_recorder();
         let tokens = tokenize(&v.text)?;
         let mut edits = Vec::new();
-        for (pos, _s, _n) in rec.types.borrow().iter().filter(|(_, s, n)| s == old_schema && n == old_name) {
-            if let Ok((start, end)) = relation_span(&tokens, *pos) {
-                edits.push((start, end, qualified_ident(new_schema, new_name)));
-            }
+        for (pos, ..) in rec.types.borrow().iter().filter(|(_, s, n)| [s, n] == from) {
+            rename_call(&rec, &tokens, *pos, from, to, &v.name, &mut edits)?;
         }
         if edits.is_empty() {
             continue;

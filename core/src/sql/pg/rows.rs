@@ -224,7 +224,8 @@ pub fn comments(d: &Dump) -> Vec<Comment> {
     }
     let types = d.types.enums.iter().map(|e| (&e.schema, &e.name, &e.comment));
     let types = types.chain(d.types.domains.iter().map(|e| (&e.schema, &e.name, &e.comment)));
-    for (schema, name, text) in types.chain(d.types.composites.iter().map(|e| (&e.schema, &e.name, &e.comment))) {
+    let ranges = d.types.ranges.iter().flat_map(|r| [(&r.schema, &r.name, &r.comment), (&r.multi_schema, &r.multi_name, &r.multi_comment)]);
+    for (schema, name, text) in types.chain(ranges).chain(d.types.composites.iter().map(|e| (&e.schema, &e.name, &e.comment))) {
         add(1247, d.row_type_oid(schema, name), 0, text);
     }
     for k in &d.constraints {
@@ -706,7 +707,10 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                     Some(DataType::Domain(id)) => d.types.domains.iter().find(|x| x.id == id),
                     _ => None,
                 };
+                let range = ty.ty.and_then(|t| t.element().unwrap_or(t).range_kind());
+                let range = range.and_then(|(k, multi)| d.types.ranges.iter().find(|r| r.kind() == k).map(|r| (r, multi)));
                 let object = match ty.kind {
+                    _ if let Some((r, multi)) = range => Object::range(r, multi),
                     'd' => Object::type_at(Kind::Domain, &ty.schema, &ty.name),
                     'e' => Object::type_at(Kind::Type, &ty.schema, &ty.name),
                     'c' => d.relation(ty.relation).and_then(|r| d.relation_object(r)).unwrap_or_else(|| Object::type_at(Kind::Type, &ty.schema, &ty.name)),
@@ -765,14 +769,21 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
             }
         }
         "pg_range" => {
-            out = start("rngtypid rngsubtype rngmultitypid rngsubopc rngconstruct2 rngconstruct3 rngmltconstruct0 rngmltconstruct1 rngmltconstruct2 rngcanonical rngsubdiff");
+            out = start("rngtypid rngsubtype rngmultitypid rngcollation rngsubopc rngconstruct2 rngconstruct3 rngmltconstruct0 rngmltconstruct1 rngmltconstruct2 rngcanonical rngsubdiff");
             for kind in RangeKind::ALL {
                 let item = kind.element();
                 let [range, many] = [DataType::Range(kind), DataType::Multirange(kind)];
                 let [r, m] = [proc(range.udt_name()), proc(many.udt_name())];
                 out.push([
-                    o(d.type_oid(range)), o(d.type_oid(item)), o(d.type_oid(many)), o(d.default_class("btree", item)), r.clone(), r, m.clone(), m.clone(), m, proc(""), proc(""),
+                    o(d.type_oid(range)), o(d.type_oid(item)), o(d.type_oid(many)), o(0), o(d.default_class("btree", item)), r.clone(), r, m.clone(), m.clone(), m, proc(""), proc(""),
                 ]);
+            }
+            // konstruktorów zakresów użytkownika nie ma w `pg_proc`
+            for r in &d.types.ranges {
+                let collation = d.collation_of(r.subtype, r.collation_schema.as_deref(), r.collation_name.as_deref());
+                let mut row = vec![o(r.oid), o(d.type_oid(r.subtype)), o(r.multi_oid), o(collation), o(d.default_class("btree", r.subtype))];
+                row.extend((0..7).map(|_| proc("")));
+                out.push(row);
             }
         }
         "pg_collation" => {

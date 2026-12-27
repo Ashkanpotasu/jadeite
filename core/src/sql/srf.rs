@@ -269,7 +269,18 @@ fn scalar(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Der
 /// Funkcja użytkownika w FROM.
 #[inline(never)]
 fn user(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Derivation>)> {
-    let (func, args) = b.choose(f.name.schema.as_ref(), &f.name.name.text, b.call_args(&f.args, f.variadic)?, f.name.pos())?;
+    let name = f.name.name.text.as_str();
+    let call = b.call_args(&f.args, f.variadic)?;
+    // konstruktor zakresu użytkownika
+    let call = match b.range_constructor(f.name.schema.as_ref(), name, &call, f.name.pos())? {
+        Some((kind, multi)) => {
+            let (e, _, d) = b.new_range(kind, multi, name, call)?;
+            let ty = if multi { DataType::Multirange(kind) } else { DataType::Range(kind) };
+            return Ok((FuncScan::new(Func::Scalar, name, vec![e], f.ordinality), vec![column(name, ty)], vec![d]));
+        }
+        None => call,
+    };
+    let (func, args) = b.choose(f.name.schema.as_ref(), name, call, f.name.pos())?;
     let scan = user_scan(func, args, f.ordinality);
     let Bound::User(c) = &scan.args[0] else { unreachable!("just built") };
     let columns = match c.func.outs.is_empty() {

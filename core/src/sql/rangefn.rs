@@ -81,7 +81,7 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Option<Result<Typed>> {
         if matches!(args[..], [(_, Ty::Unknown, _)]) {
             return Some(coerce(args.remove(0), if multi { DataType::Multirange(kind) } else { DataType::Range(kind) }));
         }
-        return if multi { new_multi(kind, args) } else { new_range(kind, args) };
+        return construct(kind, multi, false, args);
     }
     let (kind, multi) = args.iter().find_map(|a| kind_of(a.1))?;
     if name == "multirange" {
@@ -114,8 +114,19 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Option<Result<Typed>> {
     Some(Ok(call(f, vec![args.remove(0).0], t)))
 }
 
+/// Konstruktor zakresu albo wielozakresu; `None` = nie ma wariantu z takimi argumentami.
+pub fn construct(kind: RangeKind, multi: bool, variadic: bool, args: Vec<Typed>) -> Option<Result<Typed>> {
+    match (multi, variadic) {
+        (true, true) => new_multi_from_array(kind, args),
+        (true, false) => new_multi(kind, args),
+        (false, false) => new_range(kind, args),
+        (false, true) => None,
+    }
+}
+
 fn new_range(kind: RangeKind, args: Vec<Typed>) -> Option<Result<Typed>> {
-    let to = [kind.element(), kind.element(), DataType::Text];
+    let element = kind.element().storage_type().general();
+    let to = [element, element, DataType::Text];
     if !(2..=3).contains(&args.len()) || !routine::fits(&to, &args) {
         return None;
     }
@@ -147,8 +158,12 @@ fn new_multi(kind: RangeKind, args: Vec<Typed>) -> Option<Result<Typed>> {
 }
 
 /// `int4multirange(VARIADIC tablica)`.
-pub fn bind_variadic(name: &str, mut args: Vec<Typed>) -> Option<Result<Typed>> {
+pub fn bind_variadic(name: &str, args: Vec<Typed>) -> Option<Result<Typed>> {
     let (kind, true) = RangeKind::by_name(name)? else { return None };
+    new_multi_from_array(kind, args)
+}
+
+fn new_multi_from_array(kind: RangeKind, mut args: Vec<Typed>) -> Option<Result<Typed>> {
     if args.len() != 1 {
         return None;
     }
@@ -179,11 +194,11 @@ pub fn bind_op(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     };
     let boolean = DataType::Boolean;
     let (a, b) = (kind_of(l.1), kind_of(r.1));
-    // element po jednej stronie: typ musi być dokładnie ten, co w zakresie (`int8range @> 1` nie istnieje także w PostgreSQL)
-    let element = |t: Ty, k: RangeKind| matches!(t, Ty::Is(t) if t.general() == k.element());
+    // element po jednej stronie: typ musi być dokładnie ten, co w zakresie (`int8range @> 1` nie istnieje także w PostgreSQL). Element bywa sam zakresem
+    let element = |t: Ty, k: RangeKind| matches!(t, Ty::Is(t) if t.storage_type().general() == k.element().storage_type().general());
     match (op, a, b) {
-        (BinOp::Contains, Some((k, _)), None) if element(r.1, k) => return Ok(call(RangeFn::ContainsValue, vec![l.0, r.0], boolean)),
-        (BinOp::ContainedBy, None, Some((k, _))) if element(l.1, k) => return Ok(call(RangeFn::ContainsValue, vec![r.0, l.0], boolean)),
+        (BinOp::Contains, Some((k, _)), _) if element(r.1, k) => return Ok(call(RangeFn::ContainsValue, vec![l.0, r.0], boolean)),
+        (BinOp::ContainedBy, _, Some((k, _))) if element(l.1, k) => return Ok(call(RangeFn::ContainsValue, vec![r.0, l.0], boolean)),
         _ => {}
     }
     let (Some((ka, ma)), Some((kb, mb))) = (a, b) else { return Err(missing()) };

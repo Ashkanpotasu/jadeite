@@ -304,14 +304,15 @@ public final class JadeiteDatabase extends AbstractDatabase {
             if (schema == null) {
                 continue;
             }
-            try (ResultSet rs = metaData().getUDTs(null, exactly(name), "%", new int[] {Types.OTHER})) {
-                while (rs.next()) {
-                    String type = rs.getString("TYPE_NAME");
-                    DefaultEnumDefinition e = new DefaultEnumDefinition(schema, type, rs.getString("REMARKS"));
-                    create().fetch("SELECT unnest(enum_range(NULL::{0}))::text", DSL.name(name, type)).forEach(r -> e.addLiteral(r.get(0, String.class)));
-                    if (!e.getLiterals().isEmpty()) { // enum bez wartości nie byłby poprawną klasą
-                        out.add(e);
-                    }
+            // `getUDTs` podaje jako OTHER także zakresy
+            for (var row : create().fetch("""
+                    SELECT t.typname::text, obj_description(t.oid, 'pg_type') FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+                    WHERE t.typtype = 'e' AND n.nspname = ? ORDER BY 1""", name)) {
+                String type = row.get(0, String.class);
+                DefaultEnumDefinition e = new DefaultEnumDefinition(schema, type, row.get(1, String.class));
+                create().fetch("SELECT unnest(enum_range(NULL::{0}))::text", DSL.name(name, type)).forEach(r -> e.addLiteral(r.get(0, String.class)));
+                if (!e.getLiterals().isEmpty()) { // enum bez wartości nie byłby poprawną klasą
+                    out.add(e);
                 }
             }
         }

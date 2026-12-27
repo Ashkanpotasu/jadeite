@@ -26,6 +26,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **`UPDATE` and `DELETE ... WHERE CURRENT OF cursor`** change the row on which the cursor stands, in SQL and in PL/pgSQL.
 - **`refcursor`** for variables, arguments and results of functions, so a function can open a cursor and return it. In JDBC `getObject` on such a column or `OUT` parameter returns a `ResultSet` with the rows, and `registerOutParameter(1, Types.REF_CURSOR)` works. As with the PostgreSQL driver, turn autocommit off first.
 - **Keys with a period of validity**: `PRIMARY KEY (item, valid WITHOUT OVERLAPS)`, also `UNIQUE`, allows many rows for one `item` as long as their ranges do not overlap (`23P01`). `FOREIGN KEY (item, PERIOD during) REFERENCES price (item, PERIOD valid)` requires that the referenced rows together cover the whole period.
+- **Your own range types**: `CREATE TYPE span AS RANGE (subtype = time)` creates the range `span` and the multirange `span_multirange` over any type that can be sorted, also over `ENUM`, `DOMAIN` and composite types, with an optional `collation` and `multirange_type_name`. All operators and functions of ranges, `EXCLUDE`, GiST indexes and `WITHOUT OVERLAPS` work with them. `DatabaseMetaData.getUDTs` lists them, and Flyway `clean` drops them.
 - **`macaddr` and `macaddr8`**, addresses of network cards: `'08:00:2b:01:02:03'::macaddr`, also written with `-`, `.` or without separators, with `trunc`, `&`, `|`, `~` and `macaddr8_set7bit`. In JDBC they are text, as with the PostgreSQL driver.
 - **Defaults of view columns**: `ALTER VIEW v ALTER COLUMN status SET DEFAULT 'new'` is used by `INSERT` through the view, before the default of the table.
 - **`CREATE RECURSIVE VIEW nums (n) AS ...`**, a short form of a view with `WITH RECURSIVE`.
@@ -42,13 +43,14 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - `specific_name` in `information_schema.routines`, `parameters` and `routine_privileges` is the name with the number of the function (`total_16412`), as in PostgreSQL. It was the name with argument types; use `oid::regprocedure` from `pg_proc` for that. JDBC metadata still returns the types in `SPECIFIC_NAME`.
 - A cast from text to a date or time type (`s::date`) is no longer allowed in a new index or generated column (`42P17`), as in PostgreSQL, because the text can be `'today'`. Existing indexes and columns keep working. Use `to_date` in a function of your own, or store the date.
 - `'NaN'::float8::numeric` and similar casts return `NaN` or infinity instead of an error.
-
+- Rust: `RangeKind::name()` and `multi_name()` return `String` instead of `&'static str`, because a range type can now be your own (`RangeKind::User`).
 - In PL/pgSQL, `FOR r IN a_cursor` always creates its own `r`, visible only in the loop, as in PostgreSQL; `r` no longer has to be declared, and a declared variable of that name is not changed. After the loop the cursor variable is null again, so `CLOSE` gives `22004` instead of `34000`.
 
 ### Fixed
 
 - Adding a column to a table could change or break existing views. A view with `NATURAL JOIN` returned other rows when both tables got a column with the same name, and a view with `USING`, or with column names written without a table, could fail with `42702`. Views now keep the columns they were created with, as in PostgreSQL, also views created with an older version.
 - `MOVE FORWARD 0` in PL/pgSQL set `FOUND` to false and `ROW_COUNT` to 0 when the cursor stood on a row; now true and 1, as in PostgreSQL.
+- `pg_range` had no column `rngcollation`.
 - `date_part('hour', a_date)` returned an error; it is now 0, as in PostgreSQL.
 - The detail of the error about a foreign key with incompatible column types has the wording of PostgreSQL 19.
 - `'json'::regtype` and `format_type` printed `"json"` in quotes.

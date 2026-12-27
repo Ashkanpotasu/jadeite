@@ -58,6 +58,8 @@ use super::ast::{ArgMode, Language, ObjectName, OnCommit, ReturnType, TRIG_DELET
 use super::privileges::{self, AccessMap, Kind, Object};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
 use super::composite::{self, Attribute, CompositeDef};
+use super::range::RangeKind;
+use super::range_type::{self, RangeDef};
 use super::domain::{self, DomainCheck, DomainDef, DomainMap, MAX_DOMAIN_DEPTH};
 use super::enum_type::{EnumDef, EnumLabel, EnumMap};
 use super::exec::ColumnInfo;
@@ -125,6 +127,10 @@ const TYPE_KIND_DOMAIN: u8 = 2;
 /// Typ złożony (0.12.0, 24b, format 28).
 const TYPE_KIND_COMPOSITE: u8 = 3;
 const COMPOSITE_VERSION: u8 = 2;
+/// Zakres użytkownika i jego wielozakres (0.14.0, 26f2, format 30).
+const TYPE_KIND_RANGE: u8 = 4;
+const TYPE_KIND_MULTIRANGE: u8 = 5;
+const RANGE_VERSION: u8 = 1;
 /// Flagi domeny w katalogu (`TYPE_TAG`).
 const DOMAIN_NOT_NULL: u8 = 1;
 const DOMAIN_DEFAULT: u8 = 2;
@@ -138,6 +144,9 @@ pub enum UserType {
     Enum(Arc<EnumDef>),
     Domain(Arc<DomainDef>),
     Composite(Arc<CompositeDef>),
+    Range(Arc<RangeDef>),
+    /// Wielozakres zakresu z tą definicją.
+    Multirange(Arc<RangeDef>),
 }
 
 /// Definicje typów użytkownika wczytane z katalogu.
@@ -146,6 +155,8 @@ pub struct Types {
     pub enums: Vec<EnumDef>,
     pub domains: Vec<DomainDef>,
     pub composites: Vec<CompositeDef>,
+    /// Zakresy użytkownika, każdy razem ze swoim wielozakresem.
+    pub ranges: Vec<RangeDef>,
 }
 
 impl UserType {
@@ -154,6 +165,7 @@ impl UserType {
             UserType::Enum(d) => d.id,
             UserType::Domain(d) => d.id,
             UserType::Composite(d) => d.id,
+            UserType::Range(d) | UserType::Multirange(d) => d.id,
         }
     }
 
@@ -162,6 +174,8 @@ impl UserType {
             UserType::Enum(d) => &d.schema,
             UserType::Domain(d) => &d.schema,
             UserType::Composite(d) => &d.schema,
+            UserType::Range(d) => &d.schema,
+            UserType::Multirange(d) => &d.multi_schema,
         }
     }
 
@@ -170,6 +184,8 @@ impl UserType {
             UserType::Enum(d) => &d.name,
             UserType::Domain(d) => &d.name,
             UserType::Composite(d) => &d.name,
+            UserType::Range(d) => &d.name,
+            UserType::Multirange(d) => &d.multi_name,
         }
     }
 
@@ -178,6 +194,8 @@ impl UserType {
             UserType::Enum(d) => DataType::Enum(d.id),
             UserType::Domain(d) => DataType::Domain(d.id),
             UserType::Composite(d) => DataType::Composite(d.id),
+            UserType::Range(d) => d.data_type(false),
+            UserType::Multirange(d) => d.data_type(true),
         }
     }
 
@@ -708,6 +726,9 @@ impl Lookup for CatalogCollations<'_> {
     fn system(&self, name: &ObjectName) -> Result<(Table, Vec<Vec<Value>>)> {
         Err(sql_err_at("42P01", format!("relation \"{}\" does not exist", name.name.text), name.pos()))
     }
+    fn schemas(&self) -> Vec<String> {
+        self.search.borrow().clone()
+    }
     fn functions(&self, schema: Option<&str>, name: &str) -> Result<Arc<[Arc<Function>]>> {
         let mut p = self.pager.borrow_mut();
         match schema {
@@ -804,7 +825,7 @@ pub fn bind_index_expr(
 
 /// Typ użytkownika (`ENUM`, domena) albo tablica takich?
 pub fn is_user_type(ty: DataType) -> bool {
-    let user = |t| matches!(t, DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_));
+    let user = |t| matches!(t, DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_)) || range_type::is_user(t);
     user(ty) || ty.element().is_some_and(user)
 }
 
@@ -1724,6 +1745,9 @@ fn put_type(out: &mut Vec<u8>, ty: DataType) {
         DataType::Domain(id) => (30, id),
         DataType::Composite(id) => (31, id),
         // zakresy (format 28): parametr = rodzaj
+        // zakresy użytkownika (format 30): parametr = numer typu
+        DataType::Range(RangeKind::User(id)) => (44, id),
+        DataType::Multirange(RangeKind::User(id)) => (45, id),
         DataType::Range(k) => (32, k.code()),
         DataType::Multirange(k) => (33, k.code()),
         // tablica (format 19): kod 27, długość 0, potem typ elementów (nigdy tablica)
@@ -2126,6 +2150,9 @@ pub fn check_oids(pager: &mut dyn PageRead, tables: &mut [Table], types: Types) 
     all.extend(load_all_collations(&mut *pager)?.iter().map(|c| c.oid));
     all.extend(types.enums.iter().map(|e| e.oid));
     all.extend(types.composites.iter().map(|c| c.oid));
+    for mut r in types.ranges {
+        all.extend(r.oids().into_iter().map(|o| *o));
+    }
     for mut d in types.domains {
         all.extend(d.oids().into_iter().map(|o| *o));
     }
@@ -2419,8 +2446,11 @@ fn read_type(r: &mut Reader) -> Option<DataType> {
         30 => DataType::Domain(len),
         31 if len == 0 => return None,
         31 => DataType::Composite(len),
-        32 => DataType::Range(super::range::RangeKind::from_code(len)?),
-        33 => DataType::Multirange(super::range::RangeKind::from_code(len)?),
+        32 => DataType::Range(RangeKind::from_code(len)?),
+        33 => DataType::Multirange(RangeKind::from_code(len)?),
+        44 | 45 if len == 0 => return None,
+        44 => DataType::Range(RangeKind::User(len)),
+        45 => DataType::Multirange(RangeKind::User(len)),
         // uszkodzony łańcuch `27 0 27 0 ...` nie może zejść w głęboką rekurencję
         27 if len == 0 && r.0.first() != Some(&27) => match read_type(r)? {
             DataType::Array(_) => return None,
@@ -4553,6 +4583,113 @@ pub fn move_composite<P: PageWrite>(pager: &mut P, old: &CompositeDef, schema: &
     privileges::moved(pager, &type_key(&old.schema, &old.name), &type_key(schema, name))
 }
 
+/// `[wersja][rodzaj 4][id u32][typ końców][0 albo 1 + schemat i nazwa sortowania][schemat i nazwa wielozakresu][komentarze: zakresu, wielozakresu]
+/// [numery: zakresu, wielozakresu]`. Wpis wielozakresu: `[wersja][rodzaj 5][id u32]`.
+fn encode_range(def: &mut RangeDef) -> Vec<u8> {
+    let mut out = vec![RANGE_VERSION, TYPE_KIND_RANGE];
+    out.extend_from_slice(&def.id.to_le_bytes());
+    put_type(&mut out, def.subtype);
+    match (&def.collation_schema, &def.collation_name) {
+        (Some(s), Some(n)) => {
+            out.push(1);
+            put_str(&mut out, s);
+            put_str(&mut out, n);
+        }
+        _ => out.push(0),
+    }
+    put_str(&mut out, &def.multi_schema);
+    put_str(&mut out, &def.multi_name);
+    put_comment(&mut out, &def.comment);
+    put_comment(&mut out, &def.multi_comment);
+    put_oids(&mut out, def.oids());
+    out
+}
+
+fn decode_range<P: PageRead + ?Sized>(pager: &mut P, schema: &str, name: &str, data: &[u8]) -> Result<RangeDef> {
+    let corrupt = || Error::Corruption(format!("malformed catalog entry of type \"{name}\""));
+    let mut r = Reader(data);
+    if r.u8()? != RANGE_VERSION || r.u8()? != TYPE_KIND_RANGE {
+        return Err(corrupt());
+    }
+    let id = u32::from_le_bytes(r.array()?);
+    let subtype = read_type(&mut r).filter(|t| id != 0 && *t == t.general()).ok_or_else(corrupt)?;
+    let (collation_schema, collation_name) = if r.bool()? { (Some(r.string()?), Some(r.string()?)) } else { (None, None) };
+    let collation = match (&collation_schema, &collation_name) {
+        (Some(s), Some(n)) => {
+            let found = if s == "pg_catalog" { collation::builtin(n)? } else { load_collation(&mut *pager, s, n)?.map(|d| d.compile()).transpose()? };
+            found.ok_or_else(|| Error::Corruption(format!("type \"{name}\" references missing collation \"{s}.{n}\"")))?.collation
+        }
+        _ => Collation::default(),
+    };
+    let (multi_schema, multi_name) = (r.string()?, r.string()?);
+    let (comment, multi_comment) = (read_comment(&mut r)?, read_comment(&mut r)?);
+    let (oid, multi_oid) = (read_oid(&mut r, &corrupt)?, read_oid(&mut r, &corrupt)?);
+    r.finish()?;
+    Ok(RangeDef {
+        id, schema: schema.into(), name: name.into(), subtype, collation_schema, collation_name, collation, multi_schema, multi_name, comment, multi_comment, oid, multi_oid,
+    })
+}
+
+/// Zakres, do którego należy wpis wielozakresu.
+fn range_of_multi<P: PageRead>(mut pager: P, schema: &str, name: &str, data: &[u8]) -> Result<RangeDef> {
+    let corrupt = || Error::Corruption(format!("malformed catalog entry of type \"{name}\""));
+    let mut r = Reader(data);
+    if r.u8()? != RANGE_VERSION || r.u8()? != TYPE_KIND_MULTIRANGE {
+        return Err(corrupt());
+    }
+    let id = u32::from_le_bytes(r.array()?);
+    r.finish()?;
+    let target = BTree::new(&mut pager, Root::Catalog).get(&type_id_key(id))?.ok_or_else(corrupt)?;
+    let target = std::str::from_utf8(&target).map_err(|_| corrupt())?;
+    let (range_schema, range_name) = target.split_once('\0').ok_or_else(corrupt)?;
+    let data = BTree::new(&mut pager, Root::Catalog).get(&obj_key(TYPE_TAG, range_schema, range_name))?.ok_or_else(corrupt)?;
+    let def = decode_range(&mut pager, range_schema, range_name, &data)?;
+    if def.id != id || def.multi_schema != schema || def.multi_name != name {
+        return Err(corrupt());
+    }
+    Ok(def)
+}
+
+/// Zapisuje zakres razem z wpisem jego wielozakresu.
+pub fn save_range<P: PageWrite>(pager: &mut P, def: &RangeDef) -> Result<()> {
+    let mut def = def.clone();
+    assign_oids(pager, def.oids())?;
+    let data = encode_range(&mut def);
+    save_type(pager, &def.schema, &def.name, def.id, &data)?;
+    let multi = [&[RANGE_VERSION, TYPE_KIND_MULTIRANGE][..], &def.id.to_le_bytes()].concat();
+    BTree::new(&mut *pager, Root::Catalog).insert(&obj_key(TYPE_TAG, &def.multi_schema, &def.multi_name), &multi)
+}
+
+/// Klucz zakresu, gdy wpis należy do wielozakresu (ma właściciela i los swojego zakresu).
+pub(super) fn range_of_entry(p: &mut dyn PageRead, key: &[u8], value: &[u8]) -> Result<Option<Vec<u8>>> {
+    if key.first() != Some(&TYPE_TAG) || value.get(1) != Some(&TYPE_KIND_MULTIRANGE) {
+        return Ok(None);
+    }
+    let id = value.get(2..6).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+    let id = id.ok_or_else(|| Error::Corruption("malformed catalog entry of a multirange type".into()))?;
+    let target = BTree::new(p, Root::Catalog).get(&type_id_key(id))?;
+    Ok(target.map(|t| [&[TYPE_TAG][..], &t].concat()))
+}
+
+pub fn drop_range<P: PageWrite>(pager: &mut P, def: &RangeDef) -> Result<()> {
+    let mut cat = BTree::new(&mut *pager, Root::Catalog);
+    cat.delete(&obj_key(TYPE_TAG, &def.schema, &def.name))?;
+    cat.delete(&obj_key(TYPE_TAG, &def.multi_schema, &def.multi_name))?;
+    cat.delete(&type_id_key(def.id))?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+/// Zmienia nazwę albo schemat zakresu (`multi` = jego wielozakresu).
+pub fn move_range<P: PageWrite>(pager: &mut P, old: &RangeDef, multi: bool, schema: &str, name: &str) -> Result<()> {
+    drop_range(pager, old)?;
+    if multi {
+        return save_range(pager, &RangeDef { multi_schema: schema.into(), multi_name: name.into(), ..old.clone() });
+    }
+    save_range(pager, &RangeDef { schema: schema.into(), name: name.into(), ..old.clone() })?;
+    privileges::moved(pager, &type_key(&old.schema, &old.name), &type_key(schema, name))
+}
+
 pub fn load_type<P: PageRead>(mut pager: P, schema: &str, name: &str) -> Result<Option<UserType>> {
     let Some(data) = BTree::new(&mut pager, Root::Catalog).get(&obj_key(TYPE_TAG, schema, name))? else {
         return Ok(None);
@@ -4568,6 +4705,8 @@ pub fn load_type<P: PageRead>(mut pager: P, schema: &str, name: &str) -> Result<
             load_attribute_collations(&mut pager, &mut def)?;
             Ok(Some(UserType::Composite(Arc::new(def))))
         }
+        Some(&TYPE_KIND_RANGE) => Ok(Some(UserType::Range(Arc::new(decode_range(&mut pager, schema, name, &data)?)))),
+        Some(&TYPE_KIND_MULTIRANGE) => Ok(Some(UserType::Multirange(Arc::new(range_of_multi(&mut pager, schema, name, &data)?)))),
         _ => Err(Error::Corruption(format!("malformed catalog entry of type \"{name}\""))),
     }
 }
@@ -4576,7 +4715,7 @@ pub fn load_enum<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<Opti
     let data = BTree::new(pager, Root::Catalog).get(&obj_key(TYPE_TAG, schema, name))?;
     match data {
         Some(d) if d.get(1) == Some(&TYPE_KIND_ENUM) => decode_enum(schema, name, &d).map(Some),
-        Some(d) if matches!(d.get(1), Some(&TYPE_KIND_DOMAIN | &TYPE_KIND_COMPOSITE)) => Ok(None),
+        Some(d) if matches!(d.get(1), Some(&TYPE_KIND_DOMAIN | &TYPE_KIND_COMPOSITE | &TYPE_KIND_RANGE | &TYPE_KIND_MULTIRANGE)) => Ok(None),
         Some(_) => Err(Error::Corruption(format!("malformed catalog entry of type \"{name}\""))),
         None => Ok(None),
     }
@@ -4621,12 +4760,16 @@ pub fn load_types_in(pager: &mut dyn PageRead, schema: &str) -> Result<Types> {
     let mut enums = Vec::new();
     let mut domains = Vec::new();
     let mut composites = Vec::new();
+    let mut ranges = Vec::new();
     for (k, v) in entries {
         let (_, name) = entry_pair(&k, TYPE_TAG)?;
         match v.get(1) {
             Some(&TYPE_KIND_ENUM) => enums.push(decode_enum(schema, name, &v)?),
             Some(&TYPE_KIND_DOMAIN) => domains.push(decode_domain_raw(schema, name, &v)?),
             Some(&TYPE_KIND_COMPOSITE) => composites.push(decode_composite(schema, name, &v)?),
+            Some(&TYPE_KIND_RANGE) => ranges.push(decode_range(&mut *pager, schema, name, &v)?),
+            // opis jest przy zakresie; zgodność obu wpisów sprawdza `check_ranges`
+            Some(&TYPE_KIND_MULTIRANGE) => {}
             _ => return Err(Error::Corruption(format!("malformed catalog entry of type \"{name}\""))),
         }
     }
@@ -4635,7 +4778,7 @@ pub fn load_types_in(pager: &mut dyn PageRead, schema: &str) -> Result<Types> {
         resolved.push(resolve_single_domain(&mut *pager, d)?);
     }
     composites.iter_mut().try_for_each(|c| load_attribute_collations(&mut *pager, c))?;
-    Ok(Types { enums, domains: resolved, composites })
+    Ok(Types { enums, domains: resolved, composites, ranges })
 }
 
 pub fn load_all_types(pager: &mut dyn PageRead) -> Result<Types> {
@@ -4648,18 +4791,45 @@ pub fn load_all_types(pager: &mut dyn PageRead) -> Result<Types> {
     let mut enums = Vec::new();
     let mut domains = Vec::new();
     let mut composites = Vec::new();
+    let mut ranges = Vec::new();
     for (k, v) in entries {
         let (schema, name) = entry_pair(&k, TYPE_TAG)?;
         match v.get(1) {
             Some(&TYPE_KIND_ENUM) => enums.push(decode_enum(schema, name, &v)?),
             Some(&TYPE_KIND_DOMAIN) => domains.push(decode_domain_raw(schema, name, &v)?),
             Some(&TYPE_KIND_COMPOSITE) => composites.push(decode_composite(schema, name, &v)?),
+            Some(&TYPE_KIND_RANGE) => ranges.push(decode_range(&mut *pager, schema, name, &v)?),
+            // opis jest przy zakresie; zgodność obu wpisów sprawdza `check_ranges`
+            Some(&TYPE_KIND_MULTIRANGE) => {}
             _ => return Err(Error::Corruption(format!("malformed catalog entry of type \"{name}\""))),
         }
     }
     resolve_domains_in_list(&mut *pager, &mut domains)?;
     composites.iter_mut().try_for_each(|c| load_attribute_collations(&mut *pager, c))?;
-    Ok(Types { enums, domains, composites })
+    Ok(Types { enums, domains, composites, ranges })
+}
+
+/// Każdy zakres ma wpis swojego wielozakresu, a każdy wielozakres swój zakres.
+pub fn check_ranges(pager: &mut dyn PageRead, ranges: &[RangeDef]) -> Result<()> {
+    let prefix = &[TYPE_TAG];
+    let mut it = Iter::new(Source::Borrowed(&mut *pager), Root::Catalog, Bound::Included(prefix), Bound::Unbounded);
+    it.set_end(prefix_end(prefix));
+    let mut found = 0;
+    for entry in it {
+        let (k, v) = entry?;
+        if v.get(1) != Some(&TYPE_KIND_MULTIRANGE) {
+            continue;
+        }
+        let (schema, name) = entry_pair(&k, TYPE_TAG)?;
+        if v[0] != RANGE_VERSION || !ranges.iter().any(|r| r.multi_schema == schema && r.multi_name == name && v[2..] == r.id.to_le_bytes()) {
+            return Err(Error::Corruption(format!("multirange type \"{name}\" has no range type")));
+        }
+        found += 1;
+    }
+    if found != ranges.len() {
+        return Err(Error::Corruption("a range type has no multirange type".into()));
+    }
+    Ok(())
 }
 
 /// Opisy obiektów w pamięci, ważne dla jednej wersji schematu (numer w nagłówku pliku).

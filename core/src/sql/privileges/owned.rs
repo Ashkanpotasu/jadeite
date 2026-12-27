@@ -118,6 +118,7 @@ fn others(w: &mut WriteView, owned: &[Vec<u8>]) -> Result<Vec<Entry>> {
         // zapytanie widoku zmaterializowanego to osobny wpis; właściciela ma jego tabela
         let twin = match catalog::kind_of_key(&k) {
             Some(Kind::View) => name_of(&k).map(|(s, n)| catalog::table_key(&s, &n))?,
+            Some(Kind::Type) => catalog::range_of_entry(&mut *w, &k, &v)?.unwrap_or_default(),
             _ => catalog::table_of_policy(&k).unwrap_or_default(), // polityki znikają ze swoją tabelą
         };
         if !owned.contains(&twin) {

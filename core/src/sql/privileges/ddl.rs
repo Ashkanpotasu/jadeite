@@ -441,6 +441,7 @@ impl Rules<'_, '_> {
                 self.own_and_rename(o, false)
             }
             Statement::CreateType { .. } => Ok(()),
+            Statement::CreateRange(c) => self.uses(&c.subtype),
             Statement::CreateComposite { attributes, .. } => self.attributes(attributes),
             Statement::AlterType { name, action } => {
                 self.own_type(name)?;

@@ -432,6 +432,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateAggregate) -> Result<()> {
     let def = Definition { state, transition, strict, finish, init: c.init.clone() };
     let mut new = Function::new_aggregate(schema.clone(), name.name.text.clone(), params, result.general(), def);
 
+    super::ddl::ranges::no_constructor(w, &schema, &name.name)?;
     let mut variants = catalog::load_functions(&mut *w, &schema, &name.name.text)?;
     let old = variants.iter().position(|f| f.types().eq(new.types())).map(|i| variants.swap_remove(i));
     if let Some(old) = &old {

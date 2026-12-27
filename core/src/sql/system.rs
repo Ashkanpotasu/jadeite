@@ -9,6 +9,7 @@ use super::expr::{Binder, Session};
 use super::interval::IntervalFields;
 use super::pg::columns::CATALOGS;
 use super::privileges::{self, Kind, Object, lists};
+use super::range::RangeKind;
 use super::roles::Via;
 use super::routine::Function;
 use super::temp;
@@ -229,7 +230,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
     }
     let catalog_scope = CATALOG_SCOPE.get();
     let types = catalog::load_all_types(p)?;
-    let Types { enums, domains, composites } = &types;
+    let Types { enums, domains, composites, ranges } = &types;
     let mut tables = catalog::load_all(p)?;
     let mut views = catalog::load_all_views(p)?;
     // obiekty tymczasowe widzi tylko ich sesja
@@ -334,9 +335,16 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
                 row.extend(std::iter::repeat_n(Value::Null, 24));
                 rows.push(row);
             }
-            // W PostgreSQL 19 `information_schema.user_defined_types` nie pokazuje typów ENUM;
+            // W PostgreSQL 19 `information_schema.user_defined_types` nie pokazuje typów ENUM ani zakresów;
             // udostępniamy je tylko w zakresie katalogowym (`CATALOG_SCOPE`) dla JDBC/Flyway.
             if catalog_scope {
+                for (r, multi) in ranges.iter().flat_map(|r| [(r, false), (r, true)]) {
+                    let mut row = Vec::with_capacity(29);
+                    let category = if multi { "MULTIRANGE" } else { "RANGE" };
+                    row.extend([text(CATALOG), text(r.schema_of(multi)), text(r.name_of(multi)), text(category), text("NO"), text("YES")]);
+                    row.extend(std::iter::repeat_n(Value::Null, 23));
+                    rows.push(row);
+                }
                 for e in enums {
                     let mut row = Vec::with_capacity(29);
                     row.extend([text(CATALOG), text(&e.schema), text(&e.name), text("ENUM"), text("NO"), text("YES")]);
@@ -730,7 +738,7 @@ fn system_columns(types: &Types, rows: &mut Vec<Vec<Value>>) {
 /// `data_type`, `udt_schema` i `udt_name`. Typy pgvector są w PostgreSQL typami rozszerzenia (w schemacie `public`).
 /// Same domeny są `USER-DEFINED`; widoki `domains`/`columns` rozpakowują je o jeden poziom (`d.base_type`).
 fn type_names(ty: DataType, types: &Types) -> (String, String, String) {
-    let Types { enums, domains, composites } = types;
+    let Types { enums, domains, composites, ranges } = types;
     if let DataType::Composite(id) = ty.element().unwrap_or(ty)
         && let Some(c) = composites.iter().find(|c| c.id == id)
     {
@@ -738,6 +746,12 @@ fn type_names(ty: DataType, types: &Types) -> (String, String, String) {
             Some(_) => ("ARRAY".into(), c.schema.clone(), format!("_{}", c.name)),
             None => ("USER-DEFINED".into(), c.schema.clone(), c.name.clone()),
         };
+    }
+    if let Some((RangeKind::User(id), multi)) = ty.element().unwrap_or(ty).range_kind()
+        && let Some(r) = ranges.iter().find(|r| r.id == id)
+    {
+        let (schema, name) = (r.schema_of(multi).to_string(), r.name_of(multi));
+        return if ty.is_array() { ("ARRAY".into(), schema, format!("_{name}")) } else { ("USER-DEFINED".into(), schema, name.into()) };
     }
     if let DataType::Domain(id) = ty
         && let Some(d) = domains.iter().find(|d| d.id == id)

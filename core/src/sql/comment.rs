@@ -136,6 +136,16 @@ pub fn set(w: &mut WriteView, env: Env, on: &CommentOn, text: Option<&str>) -> R
                     def.comment = text;
                     catalog::save_composite(w, &def)?;
                 }
+                UserType::Range(def) => {
+                    let mut def = (*def).clone();
+                    def.comment = text;
+                    catalog::save_range(w, &def)?;
+                }
+                UserType::Multirange(def) => {
+                    let mut def = (*def).clone();
+                    def.multi_comment = text;
+                    catalog::save_range(w, &def)?;
+                }
             }
             ddl::refresh_types(w, env)
         }
@@ -317,10 +327,14 @@ pub fn rows(p: &mut dyn PageRead, search_path: &[String]) -> Result<Vec<Vec<Valu
     for s in catalog::load_sequences(p)? {
         add("RELATION", &s.schema, &s.name, None, &s.comment);
     }
-    let catalog::Types { enums, domains, composites } = catalog::load_all_types(p)?;
+    let catalog::Types { enums, domains, composites, ranges } = catalog::load_all_types(p)?;
     for c in &composites {
         add("TYPE", &c.schema, &c.name, None, &c.comment);
         c.attributes.iter().for_each(|a| add("ATTRIBUTE", &c.schema, &c.name, Some(&a.name), &a.comment));
+    }
+    for r in &ranges {
+        add("TYPE", &r.schema, &r.name, None, &r.comment);
+        add("TYPE", &r.multi_schema, &r.multi_name, None, &r.multi_comment);
     }
     enums.iter().for_each(|e| add("TYPE", &e.schema, &e.name, None, &e.comment));
     for d in &domains {

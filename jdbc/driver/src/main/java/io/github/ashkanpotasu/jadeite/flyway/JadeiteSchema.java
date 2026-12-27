@@ -27,7 +27,7 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
                 && materializedViews().isEmpty()
                 && routines().isEmpty()
                 && domains().isEmpty()
-                && enums().isEmpty();
+                && enumsAndRanges().isEmpty();
     }
 
     /** Domeny użytkownika w schemacie. */
@@ -36,8 +36,8 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
                 "SELECT domain_name FROM information_schema.domains WHERE domain_schema = ? ORDER BY domain_name", name);
     }
 
-    /** Typy {@code ENUM} schematu (udostępniane przez {@code getUDTs} w zakresie katalogowym). */
-    private List<String> enums() throws SQLException {
+    /** Typy {@code ENUM} i zakresy schematu (udostępniane przez {@code getUDTs} w zakresie katalogowym); wielozakres znika ze swoim zakresem. */
+    private List<String> enumsAndRanges() throws SQLException {
         List<String> out = new ArrayList<>();
         try (ResultSet rs = jdbcTemplate.getConnection().getMetaData().getUDTs(null, name, null, new int[] {java.sql.Types.OTHER})) {
             while (rs.next()) {
@@ -110,7 +110,7 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
         for (String d : domains()) {
             jdbcTemplate.execute("DROP DOMAIN IF EXISTS " + database.quote(name, d) + " CASCADE");
         }
-        for (String t : enums()) {
+        for (String t : enumsAndRanges()) {
             jdbcTemplate.execute("DROP TYPE IF EXISTS " + database.quote(name, t) + " CASCADE");
         }
     }

@@ -63,6 +63,7 @@ mod plpgsql;
 mod policy;
 mod privileges;
 mod range;
+mod range_type;
 mod rangefn;
 mod record;
 mod routine;
@@ -956,7 +957,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
     let schemas = catalog::load_schemas(&mut pager)?;
     let schema_set: std::collections::HashSet<&str> = schemas.iter().map(String::as_str).collect();
     let types = catalog::load_all_types(&mut pager)?;
-    let catalog::Types { enums, domains, composites } = &types;
+    let catalog::Types { enums, domains, composites, ranges } = &types;
     let enum_map = (!enums.is_empty()).then(|| Arc::new(enums.iter().cloned().map(|d| (d.id, Arc::new(d))).collect::<enum_type::EnumMap>()));
     let domain_map = types.clone().domain_map()?;
     let _enums = enum_type::enter(enum_map);
@@ -995,6 +996,13 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
             types.check_reference(a.ty, &|what| format!("type \"{}\" references {what}", c.name))?;
         }
     }
+    for r in ranges {
+        if !schema_set.contains(r.schema.as_str()) || !schema_set.contains(r.multi_schema.as_str()) {
+            return Err(Error::Corruption(format!("type \"{}\" belongs to a missing schema", r.name)));
+        }
+        types.check_reference(r.subtype, &|what| format!("type \"{}\" references {what}", r.name))?;
+    }
+    catalog::check_ranges(&mut pager, ranges)?;
     let type_ids = catalog::load_all_type_ids(&mut pager)?;
     if type_ids.len() != types.len() {
         return Err(Error::Corruption(format!(
@@ -1006,7 +1014,8 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
     for (id, s, n) in &type_ids {
         let found = enums.iter().any(|e| e.id == *id && e.schema == *s && e.name == *n)
             || domains.iter().any(|d| d.id == *id && d.schema == *s && d.name == *n)
-            || composites.iter().any(|d| d.id == *id && d.schema == *s && d.name == *n);
+            || composites.iter().any(|d| d.id == *id && d.schema == *s && d.name == *n)
+            || ranges.iter().any(|d| d.id == *id && d.schema == *s && d.name == *n);
         if !found {
             return Err(Error::Corruption(format!("user type id {id} points to missing type \"{s}.{n}\"")));
         }

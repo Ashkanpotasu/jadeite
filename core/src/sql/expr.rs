@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::aggregate::UserAggregate;
 use super::arrayfn::{self, ArrayCall, Part};
 use super::ast::{Volatility, AggSpec, BinOp, Expr, Name, ObjectName, Over, Select, Subscript, TypeName};
-use super::catalog::{Objects, Sequence, Table, View};
+use super::catalog::{Objects, Sequence, Table, UserType, View};
 use super::collation::{self, Collation, Derivation, NamedCollation};
 use super::view::Recorder;
 use super::mac;
@@ -1206,6 +1206,10 @@ pub trait Lookup {
         true
     }
     /// Warianty funkcji użytkownika o tej nazwie.
+    /// Schematy, w których są szukane nazwy, po kolei.
+    fn schemas(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn functions(&self, _schema: Option<&str>, _name: &str) -> Result<Arc<[Arc<Function>]>> {
         Ok(Arc::default())
     }
@@ -1299,6 +1303,9 @@ impl Lookup for Session<'_> {
 
     fn not_reusable(&self) {
         self.volatile.set(true);
+    }
+    fn schemas(&self) -> Vec<String> {
+        self.path().into_owned()
     }
     fn functions(&self, schema: Option<&str>, name: &str) -> Result<Arc<[Arc<Function>]>> {
         self.objects.resolve_functions(&mut **self.pager.borrow_mut(), self.private, &self.path(), schema, name)
@@ -2125,11 +2132,51 @@ impl<'a> Binder<'a> {
     /// Funkcja użytkownika (nazwy wbudowane mają pierwszeństwo).
     #[inline(never)]
     fn user_call(&self, schema: Option<&Name>, name: &str, call: CallArgs, pos: usize) -> Result<Typed> {
+        if let Some((kind, multi)) = self.range_constructor(schema, name, &call, pos)? {
+            return self.new_range(kind, multi, name, call);
+        }
         let (func, args) = self.choose(schema, name, call, pos)?;
         if !func.set {
             return Ok(routine::value(func, args));
         }
         self.user_rows(func, args)
+    }
+
+    /// Zakres użytkownika, którego konstruktorem jest to wywołanie. W jednym schemacie funkcja i zakres nie mogą mieć tej samej nazwy, więc
+    /// o wyborze decyduje kolejność schematów na ścieżce; tak samo szuka [`super::names`].
+    pub fn range_constructor(&self, schema: Option<&Name>, name: &str, call: &CallArgs, pos: usize) -> Result<Option<(RangeKind, bool)>> {
+        let Some(session) = self.session.filter(|_| !self.only_builtin) else { return Ok(None) };
+        let path = session.schemas();
+        let list = session.functions(schema.map(|s| s.text.as_str()), name)?;
+        let place = |s: &str| path.iter().position(|x| x == s);
+        let first = list.iter().filter(|f| f.accepts(call.args.len())).map(|f| place(&f.schema)).min();
+        let full = ObjectName { schema: schema.cloned(), name: Name { text: name.to_string(), pos } };
+        let Some(found) = session.resolve_type(&full)? else { return Ok(None) };
+        let (UserType::Range(r) | UserType::Multirange(r)) = &found else { return Ok(None) };
+        if first.is_some_and(|f| f < place(found.schema())) {
+            return Ok(None);
+        }
+        if let Some(rec) = session.recorder() {
+            rec.user_type(found.schema(), found.name(), &full);
+        }
+        Ok(Some((r.kind(), matches!(found, UserType::Multirange(_)))))
+    }
+
+    #[inline(never)]
+    pub fn new_range(&self, kind: RangeKind, multi: bool, name: &str, mut call: CallArgs) -> Result<Typed> {
+        let to = if multi { DataType::Multirange(kind) } else { DataType::Range(kind) };
+        // jeden literał bez typu to rzutowanie, jak przy każdej nazwie typu w PostgreSQL
+        if !call.variadic && matches!(call.args[..], [(_, Ty::Unknown, _)]) {
+            return self.explicit_cast(call.args.remove(0), to);
+        }
+        let shown = call.shown();
+        let args = call.args.into_iter().map(|(e, t, d)| match t {
+            Ty::Is(t) if t.has_domain() => (e, Ty::Is(t.storage_type()), d),
+            t => (e, t, d),
+        });
+        let made = if !call.names.is_empty() { None } else { rangefn::construct(kind, multi, call.variadic, args.collect()) };
+        let (e, ..) = made.unwrap_or_else(|| Err(no_match(format!("function {name}({shown}) does not exist or is not supported"))))?;
+        Ok(typed(self.wrap_domain(e, to, false)?, Ty::Is(to)))
     }
 
     /// Wybiera wariant funkcji użytkownika i dopasowuje do niego argumenty.

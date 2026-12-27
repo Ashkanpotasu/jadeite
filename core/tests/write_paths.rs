@@ -30,6 +30,7 @@ fn schema(rng: &mut Rng) -> Vec<String> {
         "CREATE DOMAIN pos AS int CHECK (VALUE > 0)",
         "CREATE TYPE pair AS (p pos, m mood)",
         "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+        "CREATE TYPE span AS RANGE (subtype = pos)",
         "CREATE TABLE parent (id int PRIMARY KEY)",
         "INSERT INTO parent VALUES (1), (2), (3)",
         "CREATE TABLE spans (id int, r int4range, PRIMARY KEY (id, r WITHOUT OVERLAPS))",
@@ -45,7 +46,7 @@ fn schema(rng: &mut Rng) -> Vec<String> {
         rng.pick(&["s text", "s text COLLATE ci", "s varchar(3)", "s char(4)", "s text COLLATE \"pl-x-icu\""]).into(),
         rng.pick(&["m mood", "m mood NOT NULL", "m text"]).into(),
         rng.pick(&["q pos", "q int", "q numeric(4,1)", "q pos NOT NULL"]).into(),
-        rng.pick(&["x int[]", "x jsonb", "x text", "x pair", "x pair UNIQUE", "x inet UNIQUE", "x macaddr8 UNIQUE", "x money UNIQUE", "x xml", "x timetz", "x int4range", "x int4range UNIQUE", "x int4range, EXCLUDE USING gist (a WITH =, x WITH &&)", "x int4range, EXCLUDE USING gist (x WITH &&) WHERE (q > 1) DEFERRABLE INITIALLY DEFERRED",
+        rng.pick(&["x int[]", "x jsonb", "x text", "x pair", "x pair UNIQUE", "x inet UNIQUE", "x macaddr8 UNIQUE", "x money UNIQUE", "x xml", "x timetz", "x int4range", "x int4range UNIQUE", "x span UNIQUE", "x span, EXCLUDE USING gist (a WITH =, x WITH &&)", "x int4range, EXCLUDE USING gist (a WITH =, x WITH &&)", "x int4range, EXCLUDE USING gist (x WITH &&) WHERE (q > 1) DEFERRABLE INITIALLY DEFERRED",
             "x int4range, UNIQUE (a, x WITHOUT OVERLAPS)", "x int4range, UNIQUE (id, x WITHOUT OVERLAPS) DEFERRABLE INITIALLY DEFERRED", "x int4range, FOREIGN KEY (a, PERIOD x) REFERENCES spans"]).into(),
     ];
     for (part, n) in [

@@ -17,6 +17,8 @@ use super::composite::Composite;
 use super::expr::{self, Binder, Bound, Lookup, ScopeTable, TableRow, Subqueries, eval};
 use super::parser;
 use super::privileges;
+use super::range;
+use super::range_type::{self, UserRange};
 use super::types::{DataType, Value};
 use super::zone;
 use crate::error::{Result, sql_err};
@@ -69,11 +71,12 @@ impl DomainDef {
     }
 }
 
-/// Domeny (`type_id -> DomainDef`, przez [`std::ops::Deref`]) i typy złożone aktywnego stanu bazy lub transakcji.
+/// Domeny (`type_id -> DomainDef`, przez [`std::ops::Deref`]), typy złożone i zakresy użytkownika aktywnego stanu bazy lub transakcji.
 #[derive(Debug, Default)]
 pub struct DomainMap {
     pub(super) domains: HashMap<u32, Arc<DomainDef>>,
     pub(super) composites: HashMap<u32, Arc<Composite>>,
+    pub(super) ranges: HashMap<u32, Arc<UserRange>>,
 }
 
 impl std::ops::Deref for DomainMap {
@@ -260,7 +263,7 @@ pub struct BoundDomainLevel {
 pub struct TypeChecks {
     /// Ograniczenia samej domeny.
     pub levels: Vec<BoundDomainLevel>,
-    /// Sprawdzenia każdego elementu tablicy.
+    /// Sprawdzenia każdego elementu tablicy albo każdego końca zakresu.
     pub element: Option<Box<TypeChecks>>,
     /// Sprawdzenia pól typu złożonego: numer pola i co sprawdzić.
     pub fields: Vec<(usize, TypeChecks)>,
@@ -283,6 +286,11 @@ impl TypeChecks {
         if let (Some(e), Value::Array(a)) = (&self.element, val) {
             for item in a.elements() {
                 e.check(item, cx)?;
+            }
+        }
+        if let (Some(e), Value::Range(_) | Value::Multirange(_)) = (&self.element, val) {
+            for end in range::list(val).iter().flat_map(|r| r.lower().into_iter().chain(r.upper())) {
+                e.check(end, cx)?;
             }
         }
         if let Value::Record(r) = val {
@@ -378,6 +386,11 @@ pub(crate) fn bind_target(lookup: Option<&dyn Lookup>, map: &DomainMap, ty: Data
     match inner {
         DataType::Array(a) => {
             let (c, used) = bind_target(lookup, map, a.element())?;
+            calls |= used;
+            out.element = (!c.is_empty()).then(|| Box::new(c));
+        }
+        t if let Some((r, _)) = range_type::of(Some(map), t) => {
+            let (c, used) = bind_target(lookup, map, r.def.subtype)?;
             calls |= used;
             out.element = (!c.is_empty()).then(|| Box::new(c));
         }

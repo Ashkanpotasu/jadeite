@@ -203,7 +203,8 @@ class FlywayTest {
         Path migrations = Files.createDirectories(dir.resolve("migrations-enums"));
         Files.writeString(migrations.resolve("V1__enums.sql"), """
                 CREATE TYPE job_state AS ENUM ('pending', 'running', 'done');
-                CREATE TABLE job (id INT PRIMARY KEY, st job_state NOT NULL);
+                CREATE TYPE job_states AS RANGE (subtype = job_state);
+                CREATE TABLE job (id INT PRIMARY KEY, st job_state NOT NULL, allowed job_states DEFAULT job_states('pending', 'done'));
                 INSERT INTO job VALUES (1, 'running');
                 """);
         String url = "jdbc:jadeite:" + dir.resolve("flyway-enums.jdt");

@@ -121,6 +121,16 @@ const SETUP: &[&str] = &[
     "INSERT INTO s1.price VALUES (1, '[1,5)', 1), (1, '[5,9)', 2), (2, '(,)', 3)",
     "CREATE TABLE s2.sale (id int PRIMARY KEY, k int, a int4range, b int4range, FOREIGN KEY (k, PERIOD a) REFERENCES s1.price (id, PERIOD a), UNIQUE (k, b WITHOUT OVERLAPS) DEFERRABLE)",
     "INSERT INTO s2.sale VALUES (1, 1, '[2,8)', '[1,2)'), (2, 2, '(,)', NULL), (3, NULL, NULL, '[1,2)')",
+    "CREATE TYPE moods AS RANGE (subtype = mood)",
+    "CREATE TYPE s1.posrange AS RANGE (subtype = pos, multirange_type_name = s2.posits)",
+    "CREATE TYPE s2.names AS RANGE (subtype = text, collation = s1.ci)",
+    "CREATE TYPE pairrange AS RANGE (subtype = pair)",
+    "CREATE TABLE s2.own (id int PRIMARY KEY, a s1.posrange DEFAULT s1.posrange(1, 9), m moods UNIQUE, b s2.posits GENERATED ALWAYS AS (s2.posits(a)) STORED, k s2.names[], c pairrange, CHECK (m <> '[ok,happy)'), CHECK (a && s1.posrange(1, 900)), EXCLUDE USING gist (c WITH &&))",
+    "INSERT INTO s2.own (id, m, k, c) VALUES (1, '[sad,ok]', ARRAY[s2.names('a', 'B')], '[\"(1,ok,a)\",\"(2,ok,)\")'), (2, NULL, NULL, NULL)",
+    "CREATE INDEX og ON s2.own USING gist (a)",
+    "CREATE INDEX oe ON s2.own ((moods('sad', upper(m))), (upper(k[1]))) WHERE k[1] <> s2.names('x', 'y')",
+    "CREATE VIEW s1.ov AS SELECT id, moods('sad', 'ok', '[]') * m AS m, a, s1.posrange(lower(a), 7) AS b, unnest(b) AS c, (lower(c)).s FROM s2.own WHERE m <> '[ok,ok]' OR id > 0",
+    "CREATE FUNCTION span(x int) RETURNS s1.posrange LANGUAGE sql IMMUTABLE AS 'SELECT s1.posrange(x, x + 1)'",
 ];
 
 /// `{t}` tabela, `{v}` widok, `{r}` dowolna relacja, `{c}` kolumna, `{n}` nowa nazwa, `{s}` schemat, `{f}` funkcja, `{e}` typ, `{d}` domena,
@@ -199,6 +209,25 @@ const CHANGES: &[&str] = &[
     "ALTER TYPE {o} DROP ATTRIBUTE {i}{k}",
     "ALTER TYPE {o} ALTER ATTRIBUTE {i} TYPE {y}",
     "CREATE TYPE {s}.{n} AS ({i} {y}, list {o}[])",
+    "ALTER TYPE {w} RENAME TO {n}",
+    "ALTER TYPE {w} SET SCHEMA {s}",
+    "ALTER TYPE {w} OWNER TO other",
+    "DROP TYPE {w}{k}",
+    "COMMENT ON TYPE {w} IS 'w'",
+    "REVOKE USAGE ON TYPE {w} FROM PUBLIC",
+    "CREATE TYPE {s}.{n} AS RANGE (subtype = {y})",
+    "CREATE TYPE {s}.{n} AS RANGE (subtype = {y}, multirange_type_name = {s}.{n})",
+    "CREATE VIEW {s}.{n} AS SELECT id, {w}(id, id + 9) AS a, '[1,2)'::{w} AS b FROM {t}",
+    "CREATE VIEW {s}.{n} AS SELECT * FROM {w}(3, 4) x",
+    "CREATE INDEX ON {t} (({w}(id, 90)))",
+    "ALTER TABLE {t} ADD CHECK ({w}(id, 9000) IS NOT NULL)",
+    "ALTER TABLE {t} ADD COLUMN {c} {w} DEFAULT {w}(1, 2)",
+    "ALTER TABLE {t} ADD COLUMN {c} {w}[]",
+    "ALTER TABLE {t} ADD EXCLUDE USING gist (a WITH &&)",
+    "INSERT INTO s2.own (id, m) VALUES (50, moods('{l}', NULL)) ON CONFLICT DO NOTHING",
+    "CREATE FUNCTION {s}.{n}(x int, y int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + y'",
+    "CREATE DOMAIN {s}.{n} AS {w} CHECK (NOT isempty(VALUE))",
+    "ALTER FUNCTION span(int) SET SCHEMA {s}",
     "DROP TYPE {o}{k}",
     "COMMENT ON COLUMN {o}.{i} IS 'i'",
     "UPDATE s1.pairs SET a.{i} = NULL, b.one.{i} = '5'",
@@ -381,7 +410,7 @@ fn column(s: &Session, sql: &str) -> Vec<String> {
     s.query(sql, &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect()
 }
 
-struct Names { tables: Vec<String>, views: Vec<String>, functions: Vec<String>, aggregates: Vec<String>, composites: Vec<String>, enums: Vec<String>, domains: Vec<String>, sequences: Vec<String> }
+struct Names { tables: Vec<String>, views: Vec<String>, functions: Vec<String>, aggregates: Vec<String>, composites: Vec<String>, enums: Vec<String>, domains: Vec<String>, sequences: Vec<String>, ranges: Vec<String> }
 
 fn names(s: &Session) -> Names {
     let list = |sql: &str| column(s, sql);
@@ -394,6 +423,7 @@ fn names(s: &Session) -> Names {
         composites: list(&format!("SELECT user_defined_type_schema || '.' || user_defined_type_name FROM information_schema.user_defined_types WHERE user_defined_type_category = 'STRUCTURED' AND user_defined_type_schema {user} ORDER BY 1")),
         enums: list(&format!("SELECT DISTINCT udt_schema || '.' || udt_name FROM information_schema.columns WHERE data_type = 'USER-DEFINED' AND table_schema {user} ORDER BY 1")),
         domains: list(&format!("SELECT domain_schema || '.' || domain_name FROM information_schema.domains WHERE domain_schema {user} ORDER BY 1")),
+        ranges: list("SELECT nspname || '.' || typname FROM pg_type JOIN pg_namespace n ON n.oid = typnamespace WHERE typtype IN ('r', 'm') AND nspname <> 'pg_catalog' ORDER BY 1"),
         sequences: list(&format!("SELECT sequence_schema || '.' || sequence_name FROM information_schema.sequences WHERE sequence_schema {user} ORDER BY 1")),
     }
 }
@@ -439,6 +469,7 @@ fn fill(rng: &mut Rng, template: &str, n: &Names) -> String {
             "g" => of(rng, &n.aggregates),
             "e" => of(rng, &n.enums),
             "o" => of(rng, &n.composites),
+            "w" => of(rng, &n.ranges),
             "i" => rng.pick(&["p", "m", "s", "one", "\"X y\""]).to_string(),
             "d" => of(rng, &n.domains),
             "q" => of(rng, &n.sequences),
@@ -446,7 +477,8 @@ fn fill(rng: &mut Rng, template: &str, n: &Names) -> String {
             "n" => rng.pick(&["t", "u", "v", "w", "x", "f", "g", "sq", "mood", "pos", "\"user\"", "ti", "\"A b\"", "tg", "u_b_key", "t_a_check"]).to_string(),
             "s" => rng.pick(SCHEMAS).to_string(),
             "l" => rng.pick(&["sad", "ok", "happy", "new", "it''s"]).to_string(),
-            "y" => match rng.next(9) {
+            "y" => match rng.next(10) {
+                9 => of(rng, &n.ranges),
                 8 => rng.pick(&["int4range", "tstzrange", "datemultirange", "inet", "macaddr", "macaddr8", "timetz", "money", "xml"]).to_string(),
                 7 => of(rng, &n.composites),
                 0 => of(rng, &n.enums),

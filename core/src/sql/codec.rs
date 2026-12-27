@@ -937,7 +937,8 @@ impl<'a> Reader<'a> {
             DataType::Composite(_) => self.key_value(DataType::Bytea).map(|_| Value::Null),
             // pełna wartość jest w wierszu
             DataType::Range(k) | DataType::Multirange(k) => {
-                let mut end = |r: &mut Reader| r.key_value(k.element()).map(drop);
+                let (element, coll) = (k.element(), k.collation());
+                let mut end = |r: &mut Reader| r.skip_key_collated(element, &coll);
                 while super::range::skip_key(self, &mut end).ok_or_else(corrupt)? && matches!(t, DataType::Multirange(_)) {}
                 Ok(Value::Null)
             }

@@ -153,14 +153,14 @@ impl<'a> Rows<'a> {
 
     /// Nazwa typu kolumny z uwzględnieniem nazw `ENUM` (np. `mood`, `mood[]`).
     pub fn type_name(&self, ty: DataType) -> String {
+        let _domains = domain::enter(self.domains.clone());
         enum_type::type_name_in(self.enums.as_deref(), ty)
     }
 
     /// Nazwa bazowa typu `ENUM` do protokołu JDBC (np. `mood` dla `mood` i `mood[]`).
     #[doc(hidden)]
     pub fn wire_type_name(&self, ty: DataType) -> Option<String> {
-        let storage = domain::storage_type_in(self.domains.as_deref(), ty);
-        enum_type::wire_type_name_in(self.enums.as_deref(), storage)
+        self.enums().wire_type_name(ty)
     }
 
     /// Mapa typów użytkownika tego wyniku (używana przez FFI dla buforowanych kursorów).
@@ -1446,6 +1446,7 @@ fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<
         Statement::SetSchema { kind, name, args, if_exists, schema } => ddl::set_schema(w, env, *kind, name, args.as_deref(), *if_exists, schema)?,
         Statement::Comment { on, text } => super::comment::set(w, env, on, text.as_deref())?,
         Statement::CreateType { name, labels } => ddl::create_type(w, env, name, labels)?,
+        Statement::CreateRange(c) => ddl::ranges::create(w, env, c)?,
         Statement::CreateComposite { name, attributes } => ddl::create_composite(w, env, name, attributes)?,
         Statement::AlterType { name, action } => ddl::alter_type(w, env, name, action)?,
         Statement::DropType { names, if_exists, cascade } => ddl::drop_type(w, env, names, *if_exists, *cascade)?,

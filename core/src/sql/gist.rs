@@ -22,7 +22,8 @@ use std::ops::Bound as Limit;
 
 use super::ast::BinOp;
 use super::catalog::{Index, Table};
-use super::codec::{Reader, push_part, put_value};
+use super::codec::{Reader, push_key_collated, push_part, put_value};
+use super::collation::Collation;
 use super::range;
 use super::types::{DataType, Value};
 use crate::btree::{BTree, Root, Scan, prefix_end};
@@ -81,7 +82,7 @@ const EMPTY: u8 = 68;
 type Span = (Option<u64>, Option<u64>);
 
 /// Miejsce wartości na osi; kolejność ta sama co wartości (różne mogą dostać to samo miejsce).
-fn place(v: &Value) -> u64 {
+fn place(v: &Value, coll: &Collation) -> u64 {
     let signed = |n: i64| n as u64 ^ 1 << 63;
     match v {
         Value::Integer(n) | Value::Date(n) => signed(i64::from(*n)),
@@ -91,14 +92,21 @@ fn place(v: &Value) -> u64 {
             let bits = (n.to_f64() + 0.0).to_bits();
             if bits >> 63 == 1 { !bits } else { bits | 1 << 63 }
         }
-        _ => 0,
+        // końce zakresu użytkownika (0.14.0): początek klucza, bo jego bajty mają kolejność wartości
+        v => {
+            let mut key = Vec::with_capacity(16);
+            push_key_collated(&mut key, v, coll);
+            key.resize(key.len().max(8), 0);
+            u64::from_be_bytes(key[..8].try_into().expect("eight bytes"))
+        }
     }
 }
 
 /// Od początku do końca zakresu albo wielozakresu; `None` = pusty.
 fn span(v: &Value) -> Option<Span> {
     let list = range::list(v);
-    Some((list.first()?.lower().map(place), list.last()?.upper().map(place)))
+    let coll = list.first()?.collation();
+    Some((list.first()?.lower().map(|v| place(v, coll)), list.last()?.upper().map(|v| place(v, coll))))
 }
 
 fn push_level(out: &mut Vec<u8>, v: &Value) {
@@ -295,9 +303,12 @@ pub enum Relation {
 pub fn search(relation: Relation, v: &Value, part: DataType) -> Option<(Option<Span>, bool)> {
     let kind = part.range_kind()?.0;
     let span = match v {
+        // miejsca na osi mają sens tylko w obrębie jednego typu; element pierwszy, bo sam może być zakresem
+        v if v.data_type().map(DataType::general) == Some(kind.stored_element()) => {
+            let at = place(v, &kind.collation());
+            Some((Some(at), Some(at)))
+        }
         Value::Range(_) | Value::Multirange(_) => span(v),
-        // miejsca na osi mają sens tylko w obrębie jednego typu
-        v if v.data_type().map(DataType::general) == Some(kind.element().general()) => Some((Some(place(v)), Some(place(v)))),
         _ => return None,
     };
     let side = |f: &dyn Fn(Span) -> Span| (span.map(f), false);

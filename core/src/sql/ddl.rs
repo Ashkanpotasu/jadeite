@@ -14,6 +14,8 @@ use super::domain::{self, DomainCheck, DomainDef};
 use super::enum_type::{self, EnumDef, EnumLabel};
 use super::exec::{self, Checks, Moment, ColumnInfo, Env, add_index_entry, bind_checks, bind_generated, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
 use super::plan::output_name;
+use super::range::RangeKind;
+use super::range_type::RangeDef;
 use super::routine::{self, Dependent, InUse};
 use super::expr::{Binder, Bound, ScopeTable, TableRow, Session, eval};
 use super::names::{self, Kind, Moves};
@@ -38,6 +40,7 @@ use crate::pager::{PageRead, PageWrite, WriteView, freelist_pages};
 use crate::rowlock;
 
 pub mod partitions;
+pub mod ranges;
 
 /// Limit PostgreSQL.
 pub(super) const MAX_COLUMNS: usize = 1600;
@@ -135,7 +138,10 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
         let sequences = catalog::load_sequences_in(&mut *w, s)?;
         let functions = catalog::load_functions_in(&mut *w, s)?;
         let collations = catalog::load_collations_in(&mut *w, s)?;
-        let types = catalog::load_types_in(&mut *w, s)?;
+        let mut types = catalog::load_types_in(&mut *w, s)?;
+        // wielozakres może leżeć w innym schemacie niż jego zakres
+        let apart = |r: &RangeDef| r.schema != *s && r.multi_schema == *s;
+        types.ranges.extend(catalog::load_all_types(&mut *w)?.ranges.into_iter().filter(apart));
         let empty = views.is_empty()
             && tables.is_empty()
             && sequences.is_empty()
@@ -163,6 +169,9 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
             for name in types.enums.iter().map(|e| &e.name).chain(types.composites.iter().map(|c| &c.name)) {
                 details.push(format!("type {} depends on schema {s}", catalog::display_object(s, name)));
             }
+            for r in types.ranges.iter() {
+                details.push(format!("type {} depends on schema {s}", r.display_name(r.schema != *s)));
+            }
             for d in &types.domains {
                 details.push(format!("domain {} depends on schema {s}", catalog::display_object(s, &d.name)));
             }
@@ -185,7 +194,8 @@ pub(super) fn drop_schema_contents(w: &mut WriteView, env: Env, s: &str, pos: us
     let sequences = catalog::load_sequences_in(&mut *w, s)?;
     let functions = catalog::load_functions_in(&mut *w, s)?;
     let collations = catalog::load_collations_in(&mut *w, s)?;
-    let catalog::Types { enums, domains, composites } = catalog::load_types_in(&mut *w, s)?;
+    let catalog::Types { enums, domains, composites, mut ranges } = catalog::load_types_in(&mut *w, s)?;
+    ranges.extend(catalog::load_all_types(&mut *w)?.ranges.into_iter().filter(|r| r.schema != s && r.multi_schema == s));
     // Najpierw widoki (także zmaterializowane)
     for v in views {
         if catalog::load_view(&mut *w, s, &v.name)?.is_some() {
@@ -226,10 +236,11 @@ pub(super) fn drop_schema_contents(w: &mut WriteView, env: Env, s: &str, pos: us
         drop_collation(w, env, &coll_names, true, true)?;
     }
     let domains = domains.into_iter().map(|d| UserType::Domain(Arc::new(d)));
-    let types = domains.chain(composites.into_iter().map(|c| UserType::Composite(Arc::new(c)))).chain(enums.into_iter().map(|e| UserType::Enum(Arc::new(e))));
+    let ranges = ranges.into_iter().map(|r| UserType::Range(Arc::new(r)));
+    let types = domains.chain(ranges).chain(composites.into_iter().map(|c| UserType::Composite(Arc::new(c)))).chain(enums.into_iter().map(|e| UserType::Enum(Arc::new(e))));
     let type_names = users_first(w, types.collect())?
         .into_iter()
-        .map(|t| ObjectName::qualified(Name { text: s.to_string(), pos }, Name { text: t.name().to_string(), pos }))
+        .map(|t| ObjectName::qualified(Name { text: t.schema().to_string(), pos }, Name { text: t.name().to_string(), pos }))
         .collect::<Vec<_>>();
     if !type_names.is_empty() {
         drop_type(w, env, &type_names, true, true)?;
@@ -247,6 +258,9 @@ pub(super) fn users_first(w: &mut WriteView, mut list: Vec<UserType>) -> Result<
     }
     for c in &all.composites {
         uses.insert(c.id, c.attributes.iter().filter_map(|a| raw_user_type_id_of(a.ty)).collect());
+    }
+    for r in &all.ranges {
+        uses.insert(r.id, raw_user_type_id_of(r.subtype).into_iter().collect());
     }
     // zagnieżdżenie typów ma limit, więc rekurencja jest płytka
     fn depth(uses: &HashMap<u32, Vec<u32>>, id: u32) -> usize {
@@ -274,7 +288,7 @@ fn move_type(w: &mut WriteView, ut: &UserType, schema: &str, name: &str) -> Resu
             }
             Ok(())
         }
-        None => Err(sql_err("XX000", "type disappeared")),
+        Some(UserType::Range(_) | UserType::Multirange(_)) | None => Err(sql_err("XX000", "type disappeared")),
     }
 }
 
@@ -303,7 +317,7 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
     names::moved(w, &Moves { schema: Some((old_s.clone(), new_s.clone())), objects: Vec::new() })?;
     catalog::copy_schema(w, old_s, new_s)?;
     // Opisy wskazują na siebie nawzajem (sortowania, typy, wiersze tabel), więc wszystkie trzeba przeczytać, zanim ruszy się pierwszy
-    let catalog::Types { enums, domains, composites } = catalog::load_all_types(&mut *w)?;
+    let catalog::Types { enums, domains, composites, ranges } = catalog::load_all_types(&mut *w)?;
     let functions = catalog::load_all_functions(&mut *w)?;
     let views = catalog::load_all_views(&mut *w)?;
     let tables = catalog::load_all_unbound(&mut *w)?;
@@ -336,6 +350,19 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
             catalog::move_composite(w, &c, new_s, &c.name)?;
         } else if moved {
             catalog::save_composite(w, &c)?;
+        }
+    }
+    for r in ranges {
+        let mut new = r.clone();
+        move_collation(&mut new.collation_schema, new.collation_name.as_deref(), &to_new);
+        for schema in [&mut new.schema, &mut new.multi_schema] {
+            if schema == old_s {
+                *schema = new_s.clone();
+            }
+        }
+        if (&new.schema, &new.multi_schema, &new.collation_schema) != (&r.schema, &r.multi_schema, &r.collation_schema) {
+            catalog::drop_range(w, &r)?;
+            catalog::save_range(w, &new)?;
         }
     }
     refresh_types(w, env)?;
@@ -597,6 +624,10 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
             if catalog::type_name_taken(&mut *w, &target, ut.name())? {
                 return Err(sql_err_at("42710", format!("type \"{}\" already exists in schema \"{target}\"", ut.name()), new_schema.pos));
             }
+            if let UserType::Range(_) | UserType::Multirange(_) = &ut {
+                let pos = new_schema.pos;
+                return ranges::relocate(w, env, &ut, &target, &Name { text: ut.name().to_string(), pos });
+            }
             view::before_type_set_schema(w, env, ut.schema(), ut.name(), &target)?;
             move_type(w, &ut, &target, ut.name())?;
             refresh_types(w, env)
@@ -666,7 +697,7 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
             names::moved(w, &Moves::one(Kind::Collation, [&old_schema, &coll.name], [&target, &coll.name]))?;
             // przed przeniesieniem: potem tabel i domen z tym sortowaniem nie dałoby się przeczytać
             let tables = catalog::load_all_unbound(&mut *w)?;
-            let catalog::Types { domains, composites, .. } = catalog::load_all_types(&mut *w)?;
+            let catalog::Types { domains, composites, ranges, .. } = catalog::load_all_types(&mut *w)?;
             catalog::drop_collation(w, &old_schema, &coll.name)?;
             privileges::moved(w, &catalog::collation_key(&old_schema, &coll.name), &catalog::collation_key(&target, &coll.name))?;
             def.schema = target.clone();
@@ -685,6 +716,11 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
             for mut c in composites {
                 if move_attribute_collations(&mut c, &to) {
                     catalog::save_composite(w, &c)?;
+                }
+            }
+            for mut r in ranges {
+                if move_collation(&mut r.collation_schema, r.collation_name.as_deref(), &to) {
+                    catalog::save_range(w, &r)?;
                 }
             }
             refresh_types(w, env)?;
@@ -730,6 +766,7 @@ pub fn rename_routine(w: &mut WriteView, env: Env, target: &FunctionRef, kind: R
 fn move_routine(w: &mut WriteView, env: Env, mut f: routine::Function, target: &str, new_name: &str, pos: usize) -> Result<()> {
     let what = format!("cannot {} function {}", if f.name() == new_name { "move" } else { "rename" }, f.display_signature());
     let refused = |why: String| sql_err_at("0A000", format!("{what} because {why}"), pos);
+    ranges::no_constructor(w, target, &Name { text: new_name.to_string(), pos })?;
     let mut existing = catalog::load_functions(&mut *w, target, new_name)?;
     if existing.iter().any(|x| x.types().eq(f.types())) {
         f.vars.owner = new_name.to_string();
@@ -968,8 +1005,8 @@ fn resolve_type_name(w: &mut WriteView, env: Env, ty: &TypeName) -> Result<(Data
                     };
                     Ok((full, enum_def))
                 }
-                UserType::Composite(def) => {
-                    let d = DataType::Composite(def.id);
+                UserType::Composite(_) | UserType::Range(_) | UserType::Multirange(_) => {
+                    let d = ut.data_type();
                     Ok((if *array { d.array_of() } else { d }, None))
                 }
             }
@@ -2888,6 +2925,7 @@ fn btree_class(ty: DataType, n: &Name) -> Result<()> {
         "jsonb_ops" => ty == Jsonb,
         "array_ops" => ty.is_array(),
         "enum_ops" => matches!(ty, Enum(_)),
+        "record_ops" => ty.is_row(),
         "timetz_ops" => matches!(ty, TimeTz(_)),
         "inet_ops" | "cidr_ops" => matches!(ty, Inet | Cidr),
         "macaddr_ops" => ty == MacAddr,
@@ -3827,10 +3865,11 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[ObjectName], if_exis
             .into_iter()
             .filter(|d| d.collation_name.as_deref() == Some(target) && d.collation_schema.as_deref() == Some(target_schema))
             .collect();
+        let dep_ranges = ranges::using(w, &|r| r.collation_name.as_deref() == Some(target) && r.collation_schema.as_deref() == Some(target_schema))?;
         let tables = catalog::load_all_unbound(&mut *w)?;
         let in_table = |t: &Table| t.columns.iter().any(matches_col) || t.indexes.iter().any(|ix| ix.collations.iter().any(matches_ix));
         let dependents = names::dependents(w, names::Kind::Collation, target_schema, target)?;
-        if (!dep_views.is_empty() || !dep_domains.is_empty() || !dep_composites.is_empty() || !dependents.is_empty() || tables.iter().any(in_table)) && !cascade {
+        if (!dep_views.is_empty() || !dep_domains.is_empty() || !dep_composites.is_empty() || !dep_ranges.is_empty() || !dependents.is_empty() || tables.iter().any(in_table)) && !cascade {
             let msg = format!("cannot drop collation \"{}\" because other objects depend on it", n.name.text);
             return Err(sql_err_at("2BP01", msg, n.pos()).with_hint(CASCADE_HINT));
         }
@@ -3838,8 +3877,8 @@ pub fn drop_collation(w: &mut WriteView, env: Env, names: &[ObjectName], if_exis
             drop_whole_view(w, env, &v.schema, &v.name, v.materialized)?;
         }
         routine::drop_list(w, env, &dependents)?;
-        for d in dep_domains {
-            if let Some(still) = catalog::load_type(&mut *w, &d.schema, &d.name)? {
+        for (schema, name) in dep_domains.iter().map(|d| (&*d.schema, &*d.name)).chain(dep_ranges.iter().map(|r| (r.schema(), r.name()))) {
+            if let Some(still) = catalog::load_type(&mut *w, schema, name)? {
                 drop_user_type(w, env, still, n.pos(), true, "DROP COLLATION")?;
             }
         }
@@ -4038,12 +4077,9 @@ fn check_enum_label_len(label: &str, pos: usize) -> Result<()> {
 }
 
 fn raw_user_type_id_of(ty: DataType) -> Option<u32> {
-    match ty {
+    match ty.element().unwrap_or(ty) {
         DataType::Enum(id) | DataType::Domain(id) | DataType::Composite(id) => Some(id),
-        DataType::Array(a) => match a.element() {
-            DataType::Enum(id) | DataType::Domain(id) | DataType::Composite(id) => Some(id),
-            _ => None,
-        },
+        DataType::Range(RangeKind::User(id)) | DataType::Multirange(RangeKind::User(id)) => Some(id),
         _ => None,
     }
 }
@@ -4085,6 +4121,14 @@ pub fn alter_type(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alter
         .ok_or_else(|| sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()))?;
     if let AlterTypeAction::RenameTo(new_name) = action && let UserType::Domain(def) = ut {
         return rename_domain(w, env, &def, new_name);
+    }
+    if let UserType::Range(_) | UserType::Multirange(_) = &ut
+        && let AlterTypeAction::RenameTo(to) = action
+    {
+        if catalog::type_name_taken(&mut *w, ut.schema(), &to.text)? {
+            return Err(sql_err_at("42710", format!("type \"{}\" already exists", to.text), to.pos));
+        }
+        return ranges::relocate(w, env, &ut, ut.schema(), to);
     }
     if let UserType::Composite(def) = &ut {
         return alter_composite(w, env, name, def, action);
@@ -4281,6 +4325,7 @@ fn alter_composite(w: &mut WriteView, env: Env, name: &ObjectName, old: &Composi
         }
         AlterTypeAction::Attributes(list) => list,
     };
+    ranges::check_attributes(w, old.id, &old.name)?;
     let mut def = old.clone();
     for a in actions {
         let missing = |n: &Name| sql_err_at("42703", format!("column \"{}\" of relation \"{}\" does not exist", n.text, old.name), n.pos);
@@ -4359,6 +4404,12 @@ fn drop_attributes(w: &mut WriteView, env: Env, def: &CompositeDef, gone: &dyn F
     let old = (*now).clone();
     let mut now = old.clone();
     now.attributes.retain(|a| !gone(a));
+    // zakres z końcami tego typu straciłby kolejność, więc znika
+    for r in ranges::using(w, &|r| r.subtype.holds(&|t| t == DataType::Composite(def.id)))? {
+        if let Some(still) = catalog::load_type(&mut *w, r.schema(), r.name())? {
+            drop_user_type(w, env, still, 0, true, "DROP TYPE")?;
+        }
+    }
     for t in partitions::blocked(w, &old, &now)? {
         drop_whole_table(w, env, &t.schema, &t.name)?;
     }
@@ -4694,8 +4745,15 @@ pub fn drop_type(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists: b
 
 pub(super) fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usize, cascade: bool, cmd: &str) -> Result<()> {
     let id = ut.id();
-    let t_schema = ut.schema().to_string();
-    let t_name = ut.name().to_string();
+    // zakres ma dwie nazwy: własną i swojego wielozakresu
+    let named: Vec<(String, String)> = match &ut {
+        UserType::Multirange(r) => {
+            let msg = format!("cannot drop type {} because type {} requires it", r.display_name(true), r.display_name(false));
+            return Err(sql_err_at("2BP01", msg, pos).with_hint(format!("You can drop type {} instead.", r.display_name(false))));
+        }
+        UserType::Range(r) => [false, true].map(|m| (r.schema_of(m).to_string(), r.name_of(m).to_string())).into(),
+        ut => vec![(ut.schema().to_string(), ut.name().to_string())],
+    };
     let matches_col = |c: &Column| raw_user_type_id_of(c.ty) == Some(id);
     let types = catalog::load_all_types(&mut *w)?;
     let dep_domains: Vec<DomainDef> =
@@ -4706,12 +4764,20 @@ pub(super) fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usi
         .into_iter()
         .filter(|v| {
             v.columns.iter().any(|c| raw_user_type_id_of(c.data_type) == Some(id))
-                || select_uses_type(&v.query, &t_schema, &t_name)
+                || named.iter().any(|(s, n)| select_uses_type(&v.query, s, n))
         })
         .collect();
     let tables = catalog::load_all_unbound(&mut *w)?;
     let table_depends = tables.iter().any(|t| t.columns.iter().any(matches_col));
-    let dependents = names::dependents(w, names::Kind::Type, &t_schema, &t_name)?;
+    let mut dependents = Vec::new();
+    for (s, n) in &named {
+        for d in names::dependents(w, names::Kind::Type, s, n)? {
+            if !dependents.contains(&d) {
+                dependents.push(d);
+            }
+        }
+    }
+    let dep_ranges = ranges::using(w, &|r| r.id != id && raw_user_type_id_of(r.subtype) == Some(id))?;
     let dep_funcs: Vec<_> = catalog::load_all_functions(&mut *w)?
         .into_iter()
         .filter(|f| {
@@ -4719,19 +4785,19 @@ pub(super) fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usi
                 || matches!(f.return_type, ReturnType::Value(ty) if raw_user_type_id_of(ty) == Some(id))
                 || f.outs.iter().any(|(_, ty)| raw_user_type_id_of(*ty) == Some(id))
                 || f.aggregate().is_some_and(|d| raw_user_type_id_of(d.state) == Some(id))
-                || f.row_of.as_ref().is_some_and(|(s, n)| *s == t_schema && *n == t_name)
+                || f.row_of.as_ref().is_some_and(|r| named.contains(r))
         })
         .collect();
-    if (!dep_domains.is_empty() || !dep_composites.is_empty() || !dep_views.is_empty() || table_depends || !dependents.is_empty() || !dep_funcs.is_empty()) && !cascade {
+    if (!dep_domains.is_empty() || !dep_composites.is_empty() || !dep_ranges.is_empty() || !dep_views.is_empty() || table_depends || !dependents.is_empty() || !dep_funcs.is_empty()) && !cascade {
         let what = match ut {
-            UserType::Enum(_) | UserType::Composite(_) => "type",
             UserType::Domain(_) => "domain",
+            _ => "type",
         };
         let msg = format!("cannot drop {what} {} because other objects depend on it", ut.display_name());
         return Err(sql_err_at("2BP01", msg, pos).with_hint(CASCADE_HINT));
     }
-    for d in dep_domains {
-        if let Some(still) = catalog::load_type(&mut *w, &d.schema, &d.name)? {
+    for (schema, name) in dep_domains.iter().map(|d| (&*d.schema, &*d.name)).chain(dep_ranges.iter().map(|r| (r.schema(), r.name()))) {
+        if let Some(still) = catalog::load_type(&mut *w, schema, name)? {
             drop_user_type(w, env, still, pos, true, cmd)?;
         }
     }
@@ -4756,6 +4822,7 @@ pub(super) fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usi
         UserType::Enum(def) => catalog::drop_enum(w, &def)?,
         UserType::Domain(def) => catalog::drop_domain(w, &def)?,
         UserType::Composite(def) => catalog::drop_composite(w, &def)?,
+        UserType::Range(def) | UserType::Multirange(def) => catalog::drop_range(w, &def)?,
     }
     refresh_types(w, env)
 }
@@ -4815,6 +4882,7 @@ fn expr_uses_type(e: &Expr, schema: &str, name: &str) -> bool {
             expr_uses_type(call, schema, name)
                 || over.partition.iter().chain(over.order.iter().map(|o| &o.expr)).any(|x| expr_uses_type(x, schema, name))
         }
+        Expr::Call { schema: Some(s), name: n, .. } if s.text == schema && n == name => true, // konstruktor zakresu
         Expr::Call { args, agg, .. } => {
             args.iter().any(|x| expr_uses_type(x, schema, name))
                 || agg.as_ref().is_some_and(|a| {
@@ -4835,7 +4903,8 @@ fn from_uses_type(f: &From, schema: &str, name: &str) -> bool {
                 || matches!(on, JoinOn::On(e) if expr_uses_type(e, schema, name))
         }
         From::Function(f) => {
-            f.types().any(|t| type_name_matches(t, schema, name)) || f.all_args().any(|e| expr_uses_type(e, schema, name))
+            let constructor = |f: &FuncRef| f.name.name.text == name && f.name.schema_str() == Some(schema);
+            constructor(f) || f.others.iter().any(constructor) || f.types().any(|t| type_name_matches(t, schema, name)) || f.all_args().any(|e| expr_uses_type(e, schema, name))
         }
     }
 }

@@ -84,7 +84,7 @@ See the [Rust guide](https://ashkanpotasu.github.io/jadeite/rust/) for transacti
 ## Features
 
 - **PostgreSQL SQL:** joins, window functions, recursive and data-modifying `WITH`, `MERGE`, `ON CONFLICT`, views, foreign keys,
-  schemas, enums, domains and composite types, generated columns, partitioned and temporary tables, partial and expression indexes, `EXPLAIN ANALYZE`, `information_schema`, `pg_catalog`.
+  schemas, enums, domains, composite and range types, generated columns, partitioned and temporary tables, partial and expression indexes, `EXPLAIN ANALYZE`, `information_schema`, `pg_catalog`.
 - **Roles and privileges:** `GRANT`, row-level security, and logging in as a role in server mode.
 - **Functions, procedures and triggers** in SQL and PL/pgSQL.
 - **PostgreSQL types:** arrays, `jsonb` with GIN indexes and SQL/JSON path, ranges with `EXCLUDE` constraints, network addresses, `xml`, `money`, intervals, time zones, ICU collations.

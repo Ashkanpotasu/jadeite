@@ -15,6 +15,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -96,12 +97,54 @@ class RangeTest {
             }
             assertEquals("22000", assertThrows(SQLException.class, () -> s.execute("SELECT '[3,1]'::int4range")).getSQLState());
         }
+        own(c);
         try (ResultSet r = c.getMetaData().getColumns(null, null, "booking", "%")) {
             StringBuilder types = new StringBuilder();
             while (r.next()) {
                 types.append(r.getString("TYPE_NAME")).append(' ').append(r.getInt("DATA_TYPE")).append(' ');
             }
             assertEquals("int4 4 daterange 1111 tstzrange 1111 int4multirange 1111 _daterange 2003 ", types.toString());
+        }
+    }
+
+    /** Własny typ zakresu (0.14.0, 26f2). */
+    private static void own(Connection c) throws SQLException {
+        try (Statement s = c.createStatement()) {
+            s.execute("CREATE TYPE shift AS RANGE (subtype = time, multirange_type_name = shifts)");
+            s.execute("CREATE TABLE duty (id int PRIMARY KEY, at shift, free shifts, more shift[], EXCLUDE USING gist (at WITH &&))");
+        }
+        try (var p = c.prepareStatement("INSERT INTO duty VALUES (?, ?, ?, ?)")) {
+            assertEquals("shift", p.getParameterMetaData().getParameterTypeName(2));
+            p.setInt(1, 1);
+            p.setObject(2, "[08:00,16:00)", Types.OTHER);
+            p.setObject(3, "{[6:00,7:00),[7:00,8:00)}", Types.OTHER);
+            p.setArray(4, c.createArrayOf("shift", new Object[] {"[1:00,2:00]", null}));
+            assertEquals(1, p.executeUpdate());
+            p.setInt(1, 2);
+            assertEquals("23P01", assertThrows(SQLException.class, p::executeUpdate).getSQLState());
+        }
+        try (var p = c.prepareStatement("SELECT at, free, more, upper(at) FROM duty WHERE at @> ? AND free = ANY (?)")) {
+            p.setObject(1, LocalTime.of(9, 30));
+            p.setArray(2, c.createArrayOf("shifts", new Object[] {"{[6:00,8:00)}"}));
+            try (ResultSet r = p.executeQuery()) {
+                var meta = r.getMetaData();
+                assertEquals("shift", meta.getColumnTypeName(1));
+                assertEquals(Types.OTHER, meta.getColumnType(1));
+                assertEquals("shifts", meta.getColumnTypeName(2));
+                assertEquals("_shift", meta.getColumnTypeName(3));
+                assertTrue(r.next());
+                assertEquals("[08:00:00,16:00:00)", r.getObject(1));
+                assertEquals("{[06:00:00,08:00:00)}", r.getString(2));
+                assertArrayEquals(new Object[] {"[01:00:00,02:00:00]", null}, (Object[]) r.getArray(3).getArray());
+                assertEquals(LocalTime.of(16, 0), r.getObject(4, LocalTime.class));
+                assertFalse(r.next());
+            }
+        }
+        try (ResultSet r = c.getMetaData().getUDTs(null, "public", "%", null)) {
+            assertTrue(r.next());
+            assertEquals("shift", r.getString("TYPE_NAME"));
+            assertEquals(Types.OTHER, r.getInt("DATA_TYPE"));
+            assertFalse(r.next());
         }
     }
 }

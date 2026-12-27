@@ -356,6 +356,19 @@ pub enum Expr {
     Call { schema: Option<Name>, name: String, args: Vec<Expr>, star: bool, distinct: bool, variadic: bool, agg: Option<Box<AggSpec>>, pos: usize },
 }
 
+/// `CREATE TYPE nazwa AS RANGE (...)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateRange {
+    pub name: ObjectName,
+    pub subtype: TypeName,
+    pub opclass: Option<ObjectName>,
+    pub collation: Option<ObjectName>,
+    pub canonical: Option<ObjectName>,
+    /// Funkcja, którą PostgreSQL mierzy odległość końców w indeksie GiST. U nas niepotrzebna, więc tylko sprawdzamy, czy jest poprawna.
+    pub diff: Option<ObjectName>,
+    pub multirange: Option<ObjectName>,
+}
+
 /// Klauzule agregatu: `ORDER BY ...` oraz `FILTER (WHERE ...)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AggSpec {
@@ -567,6 +580,7 @@ pub enum Statement {
     Comment { on: CommentOn, text: Option<String> },
     CreateType { name: ObjectName, labels: Vec<String> },
     CreateComposite { name: ObjectName, attributes: Vec<AttributeSpec> },
+    CreateRange(Box<CreateRange>),
     AlterType { name: ObjectName, action: AlterTypeAction },
     DropType { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     CreateDomain {
