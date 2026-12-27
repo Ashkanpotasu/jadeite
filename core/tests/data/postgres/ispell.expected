@@ -1,0 +1,80 @@
+CREATE TEXT SEARCH DICTIONARY pl (TEMPLATE = ispell, DictFile = jd_pl, AffFile = jd_pl)	
+CREATE TEXT SEARCH DICTIONARY hun (TEMPLATE = pg_catalog.ispell, DictFile = jd_hun, AffFile = jd_hun)	
+CREATE TEXT SEARCH DICTIONARY hstop (TEMPLATE = ispell, DictFile = jd_hun, AffFile = jd_hun, StopWords = jd_hun)	
+CREATE TEXT SEARCH DICTIONARY long (TEMPLATE = ispell, DictFile = jd_long, AffFile = jd_long)	
+CREATE TEXT SEARCH DICTIONARY num (TEMPLATE = ispell, DictFile = jd_num, AffFile = jd_num)	
+CREATE TEXT SEARCH DICTIONARY plain (TEMPLATE = ispell, DictFile = jd_num, AffFile = jd_pl)	
+SELECT ts_lexize('pl', 'kot'), ts_lexize('pl', 'kota'), ts_lexize('pl', 'KOTOWI'), ts_lexize('pl', 'kot''y'), ts_lexize('pl', 'żółwie'), ts_lexize('pl', 'żółwa')	{kot}|{kot}|{kot}|{kot}|{żółw}|{żółw}
+SELECT ts_lexize('pl', 'Żółwowi'), ts_lexize('pl', 'domowi'), ts_lexize('pl', 'domokno'), ts_lexize('pl', 'domokna'), ts_lexize('pl', 'domparapet'), ts_lexize('pl', 'domparapetowi')	{żółw}|{dom}|{dom,okno}|<NULL>|{dom,parapet}|{dom,parapet}
+SELECT ts_lexize('pl', 'oknodom'), ts_lexize('pl', 'woły'), ts_lexize('pl', 'wół'), ts_lexize('pl', 'róży'), ts_lexize('pl', 'róża'), ts_lexize('pl', 'przeczyta')	{okno,dom}|{wół}|{wół}|{róża}|{róża}|{czytać}
+SELECT ts_lexize('pl', 'wyczyta'), ts_lexize('pl', 'wyczytać'), ts_lexize('pl', 'przepisał'), ts_lexize('pl', 'pisał'), ts_lexize('pl', 'wypisał'), ts_lexize('pl', 'najszybki')	{czytać}|{czytać}|{pisać}|{pisać}|<NULL>|{szybki}
+SELECT ts_lexize('pl', 'najszybkiego'), ts_lexize('pl', 'szybkiego'), ts_lexize('pl', 'ławki'), ts_lexize('pl', 'książki'), ts_lexize('pl', 'książkiego'), ts_lexize('pl', 'misia')	{szybki}|{szybki}|{ławka}|{książka}|<NULL>|<NULL>
+SELECT ts_lexize('pl', 'miśa'), ts_lexize('pl', 'drzwi'), ts_lexize('pl', 'drzwia'), ts_lexize('pl', 'ogrodu'), ts_lexize('pl', 'ogródowi'), ts_lexize('pl', 'ogródy')	{miś}|{drzwi}|<NULL>|<NULL>|{ogród}|<NULL>
+SELECT ts_lexize('pl', 'oknoparapetdom'), ts_lexize('pl', 'domodom'), ts_lexize('pl', 'domoksiążka'), ts_lexize('pl', '16'), ts_lexize('pl', 'komentarz'), ts_lexize('pl', 'naj')	{okno,parapet,dom}|<NULL>|<NULL>|<NULL>|<NULL>|<NULL>
+SELECT ts_lexize('pl', '''y')	<NULL>
+SELECT ts_lexize('hun', 'foo'), ts_lexize('hun', 'foos'), ts_lexize('hun', 'foobar'), ts_lexize('hun', 'foobars'), ts_lexize('hun', 'barfoo'), ts_lexize('hun', 'foobarball')	{foo}|{foo}|{foo,bar}|{foo,bar}|{bar,foo}|{foo,bar,ball}
+SELECT ts_lexize('hun', 'rebar'), ts_lexize('hun', 'rebars'), ts_lexize('hun', 'refoo'), ts_lexize('hun', 'refoobar'), ts_lexize('hun', 'foorebar'), ts_lexize('hun', 'unfoo')	{bar}|{bar}|<NULL>|<NULL>|{foo,bar,foo,bar}|<NULL>
+SELECT ts_lexize('hun', 'balls'), ts_lexize('hun', 'ballen'), ts_lexize('hun', 'ballenfoo'), ts_lexize('hun', 'fooballen'), ts_lexize('hun', 'only'), ts_lexize('hun', 'onlyfoo')	{ball}|<NULL>|{ball,foo}|{foo,ball}|<NULL>|{only,foo}
+SELECT ts_lexize('hun', 'fooonly'), ts_lexize('hun', 'mid'), ts_lexize('hun', 'foomidbar'), ts_lexize('hun', 'midfoo'), ts_lexize('hun', 'foomid'), ts_lexize('hun', 'last')	{foo,only}|{mid}|{foo,mid,bar}|<NULL>|<NULL>|{last}
+SELECT ts_lexize('hun', 'foolast'), ts_lexize('hun', 'lastfoo'), ts_lexize('hun', 'begin'), ts_lexize('hun', 'beginfoo'), ts_lexize('hun', 'foobegin'), ts_lexize('hun', 'tries')	{foo,last}|<NULL>|{begin}|{begin,foo}|<NULL>|{try}
+SELECT ts_lexize('hun', 'try'), ts_lexize('hun', 'tr'), ts_lexize('hun', 'trying'), ts_lexize('hun', 'tryingfoo'), ts_lexize('hun', 'crossed'), ts_lexize('hun', 'crosses')	{try}|{try}|{try}|<NULL>|{cross}|<NULL>
+SELECT ts_lexize('hun', 'uncross'), ts_lexize('hun', 'uncrossed'), ts_lexize('hun', 'unscross'), ts_lexize('hun', 'scross'), ts_lexize('hun', 'unplain'), ts_lexize('hun', 'plain')	{cross}|{cross}|<NULL>|{cross}|{plain}|{plain}
+SELECT ts_lexize('hun', 'dup'), ts_lexize('hun', 'dups'), ts_lexize('hun', 'foodup'), ts_lexize('hun', 'żuk'), ts_lexize('hun', 'żuki'), ts_lexize('hun', 'żuks')	{dup}|{dup}|{foo,dup}|{żuk}|<NULL>|{żuk}
+SELECT ts_lexize('hun', 'żukfoo'), ts_lexize('hun', 'foożuk'), ts_lexize('hun', 'working'), ts_lexize('hun', 'workable'), ts_lexize('hun', 'tryable'), ts_lexize('hun', 'casing')	{żuk,foo}|{foo,żuk}|{work}|{work}|<NULL>|{case}
+SELECT ts_lexize('hun', 'case'), ts_lexize('hun', 'Case'), ts_lexize('hun', 'zzz'), ts_lexize('hun', 'a'), ts_lexize('hun', 'aa'), ts_lexize('hun', 'aaa')	{case}|{case}|<NULL>|{a}|{aa,a,a}|{a,a,a,aa,a,a,aa}
+SELECT ts_lexize('hun', 'aaaa'), ts_lexize('hun', 'baz'), ts_lexize('hun', 'bazfooball')	{a,a,a,a,aa,a,a,aa,aa,a,aa,a,a,a,aa}|{baz}|{baz,foo,ball}
+SELECT ts_lexize('hstop', 'foo'), ts_lexize('hstop', 'foos'), ts_lexize('hstop', 'bars'), ts_lexize('hstop', 'żuk'), ts_lexize('hstop', 'żukfoo'), ts_lexize('hstop', 'foobar')	{}|{}|{bar}|{}|{}|{bar}
+SELECT ts_lexize('hstop', 'nope')	<NULL>
+SELECT ts_lexize('long', 'tree'), ts_lexize('long', 'trees'), ts_lexize('long', 'treehouse'), ts_lexize('long', 'treeshouse'), ts_lexize('long', 'treenhouse'), ts_lexize('long', 'housetree')	{tree}|{tree}|{tree,house}|{tree,house}|{tree,house}|{house,tree}
+SELECT ts_lexize('long', 'houseboat'), ts_lexize('long', 'boathouse'), ts_lexize('long', 'flower'), ts_lexize('long', 'flowers'), ts_lexize('long', 'flowerer'), ts_lexize('long', 'flowern')	{house,boat}|{boat,house}|{flower}|{flower}|{flower}|<NULL>
+SELECT ts_lexize('long', 'pretree'), ts_lexize('long', 'prehouse'), ts_lexize('long', 'prehouses'), ts_lexize('long', 'prehousen'), ts_lexize('long', 'greentree'), ts_lexize('long', 'treegreen')	<NULL>|{house}|{house}|{house}|{green,tree}|<NULL>
+SELECT ts_lexize('long', 'greenertree'), ts_lexize('long', 'pregreen'), ts_lexize('long', 'pregreener'), ts_lexize('long', 'stone'), ts_lexize('long', 'stones'), ts_lexize('long', 'red')	<NULL>|{green}|{green}|{stone}|<NULL>|{red}
+SELECT ts_lexize('long', 'reds'), ts_lexize('long', 'stonetree'), ts_lexize('long', 'boats'), ts_lexize('long', 'treezzz')	<NULL>|<NULL>|<NULL>|<NULL>
+SELECT ts_lexize('num', 'run'), ts_lexize('num', 'running'), ts_lexize('num', 'runny'), ts_lexize('num', 'sunny'), ts_lexize('num', 'sun'), ts_lexize('num', 'suns')	{run}|{run}|{run}|{sun}|{sun}|<NULL>
+SELECT ts_lexize('num', 'sunmoon'), ts_lexize('num', 'moonsun'), ts_lexize('num', 'moonning'), ts_lexize('num', 'star'), ts_lexize('num', 'starring'), ts_lexize('num', 'sky')	{sun,moon}|{moon,sun}|<NULL>|{star}|{star}|{sky}
+SELECT ts_lexize('num', 'skies'), ts_lexize('num', 'skyzero'), ts_lexize('num', 'dusty'), ts_lexize('num', 'dust'), ts_lexize('num', 'supersun'), ts_lexize('num', 'superrun')	{sky}|<NULL>|{dust}|{dust}|{sun}|<NULL>
+SELECT ts_lexize('num', 'superstar'), ts_lexize('num', 'supersky'), ts_lexize('num', 'stardust'), ts_lexize('num', 'starringmoon'), ts_lexize('num', 'moondusty')	{star}|<NULL>|{star,dust}|{star,moon}|{moon,dust}
+SELECT ts_lexize('plain', 'run'), ts_lexize('plain', 'star'), ts_lexize('plain', 'kota'), ts_lexize('plain', 'runstar')	{run}|{star}|<NULL>|<NULL>
+SELECT ts_lexize('hun', ''), ts_lexize('hun', NULL)	<NULL>|<NULL>
+CREATE TEXT SEARCH CONFIGURATION c (COPY = simple)	
+ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING FOR asciiword, word, asciihword, hword, hword_asciipart, hword_part WITH hun, pl, simple	
+SELECT to_tsvector('c', 'Foobars i żółwie: foobar trying foo-bars nieznane kota')	'bar':1,4,8 'foo':1,4,7 'foo-bars':6 'i':2 'kot':10 'nieznane':9 'try':5 'żółw':3
+SELECT to_tsquery('c', 'foobar'), to_tsquery('c', 'foobar:B & tries'), to_tsquery('c', 'bazfooball:*'), to_tsquery('c', 'foobar <-> kota')	'foo' & 'bar'|'foo':B & 'bar':B & 'try'|'baz':* & 'foo':* & 'ball':*|( 'foo' & 'bar' ) <-> 'kot'
+SELECT plainto_tsquery('c', 'foobar kota'), phraseto_tsquery('c', 'foobar kota'), websearch_to_tsquery('c', '"foobar kota" -tries')	'foo' & 'bar' & 'kot'|( 'foo' & 'bar' ) <-> 'kot'|( 'foo' & 'bar' ) <-> 'kot' & !'try'
+SELECT to_tsvector('c', 'the foobars') @@ to_tsquery('c', 'bar'), to_tsvector('c', 'foobars') @@ to_tsquery('c', 'foobar')	t|t
+SELECT alias, token, dictionaries, dictionary, lexemes FROM ts_debug('c', 'foobar kota xyz')	asciiword|foobar|{hun,pl,simple}|hun|{foo,bar}\nblank| |{}|<NULL>|<NULL>\nasciiword|kota|{hun,pl,simple}|pl|{kot}\nblank| |{}|<NULL>|<NULL>\nasciiword|xyz|{hun,pl,simple}|simple|{xyz}
+SELECT ts_headline('c', 'some foobars and tries', to_tsquery('c', 'foobar | try'))	some <b>foobars</b> and <b>tries</b>
+ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING REPLACE hun WITH hstop	
+SELECT to_tsvector('c', 'foo bars żuk foobar')	'bar':2,4
+SELECT dictname, dicttemplate, dictinitoption FROM pg_ts_dict WHERE oid >= 16384 ORDER BY 1	hstop|3733|dictfile = 'jd_hun', afffile = 'jd_hun', stopwords = 'jd_hun'\nhun|3733|dictfile = 'jd_hun', afffile = 'jd_hun'\nlong|3733|dictfile = 'jd_long', afffile = 'jd_long'\nnum|3733|dictfile = 'jd_num', afffile = 'jd_num'\npl|3733|dictfile = 'jd_pl', afffile = 'jd_pl'\nplain|3733|dictfile = 'jd_num', afffile = 'jd_pl'
+SELECT oid, tmplname, tmplnamespace::regnamespace FROM pg_ts_template WHERE tmplname = 'ispell'	3733|ispell|pg_catalog
+ALTER TEXT SEARCH DICTIONARY hstop (StopWords)	
+SELECT ts_lexize('hstop', 'foo'), dictinitoption FROM pg_ts_dict WHERE dictname = 'hstop'	{foo}|dictfile = 'jd_hun', afffile = 'jd_hun'
+ALTER TEXT SEARCH DICTIONARY hstop (AffFile = jd_num)	ERROR F0000
+ALTER TEXT SEARCH DICTIONARY hstop (AffFile)	ERROR 22023
+ALTER TEXT SEARCH DICTIONARY hstop (AffFile = jd_num, DictFile = jd_num)	
+SELECT ts_lexize('hstop', 'running')	{run}
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell)	ERROR 22023
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_hun)	ERROR 22023
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, AffFile = jd_hun)	ERROR 22023
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_brak, AffFile = jd_hun)	ERROR F0000
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_hun, AffFile = jd_brak)	ERROR F0000
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, "DictFile" = jd_hun, AffFile = jd_hun)	ERROR 22023
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_hun, AffFile = jd_hun, Accept = true)	ERROR 22023
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_hun, AffFile = jd_hun, DictFile = jd_hun)	ERROR 22023
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = 'JD_HUN', AffFile = jd_hun)	ERROR 22023
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_hun, AffFile = jd_bad_mixed)	ERROR F0000
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_hun, AffFile = jd_bad_syntax)	ERROR F0000
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_hun, AffFile = jd_bad_flag)	ERROR F0000
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_hun, AffFile = jd_bad_alias)	ERROR F0000
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_hun, AffFile = jd_bad_many)	ERROR F0000
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_hun, AffFile = jd_bad_count)	ERROR F0000
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_hun, AffFile = jd_bad_regex)	ERROR 2201B
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_hun, AffFile = jd_bad_num)	ERROR F0000
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_hun, AffFile = jd_bad_range)	ERROR F0000
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_hun, AffFile = jd_bad_empty)	ERROR F0000
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_hun, AffFile = jd_long)	ERROR F0000
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_bad, AffFile = jd_long)	ERROR F0000
+CREATE TEXT SEARCH DICTIONARY x (TEMPLATE = ispell, DictFile = jd_bad, AffFile = jd_num)	ERROR F0000
+DROP TEXT SEARCH DICTIONARY pl	ERROR 2BP01
+DROP TEXT SEARCH DICTIONARY pl CASCADE	
