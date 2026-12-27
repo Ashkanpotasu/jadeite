@@ -1987,4 +1987,9 @@ Zrzut bazy Pagila wczytywał się w 25f bez dwóch instrukcji z 482. Obie dotycz
 - **Sprawdzone ręcznie**: kursory z partycjami i politykami, `ON CONFLICT DO SELECT` z politykami, klucze z okresem z `MERGE`, własne operatory i zakresy po zmianach nazw i schematów, próby obejścia uprawnień nowymi funkcjami. Zostały dwie drobne różnice: `DROP TABLE` przy otwartym kursorze jest dozwolone (PostgreSQL 55006), a `EXECUTE` po `ADD COLUMN` oddaje nową kolumnę (PostgreSQL 0A000).
 - **Obciążenie z wielu wątków** (kursory, `LOCK TABLE`, `EXECUTE`, klucze z okresem, savepointy; w pamięci, w pliku i po TCP, z `concurrentWrites` i bez): sumy dokładne, bez zawieszeń.
 - **30 długich przebiegów losowych** z nowymi ziarnami: bez błędów. `write_paths.rs` ma nową drogę: kursor z `WHERE CURRENT OF`, a `schema_changes.rs` usuwa klucze główne i tworzy widoki, które od nich zależą.
-- **Szybkość**: bez zmian wobec 0.13.0 (`docs/benchmarks.md`). **Zależności**: `lz4_flex` 1.0.1; reszta była najnowsza, `cargo audit` bez uwag.
+- **Szybkość**: praktycznie bez zmian wobec 0.13.0; wyjątki opisuje `docs/benchmarks.md`. **Zależności**: `lz4_flex` 1.0.1; reszta była najnowsza, `cargo audit` bez uwag.
+
+## Przygotowanie wydania 0.14.0 (27 grudnia 2026)
+
+Kod taki sam jak po 26h, więc jego próby są ważne. Nowe porównanie z H2 i SQLite (koniec `benchmarks.md`), wersja w README i na stronie. Przy okazji wyjaśnione, czemu „join + group by” skacze między przebiegami: zależy od ułożenia pamięci procesu, w obu wersjach.
+Decyzje właściciela: generator jOOQ ma w 0.15.0 sam dopisywać rzutowanie (`bit`, `vector`, `tsvector`), a usuwanie tabeli z otwartym kursorem i `EXECUTE` po `ADD COLUMN` zostają dozwolone, bo nic nie psują.

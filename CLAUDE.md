@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (26 grudnia 2026): tag `v0.13.0` wypchnięty, właściciel publikuje 0.13.0 tego dnia (mimo limitu Maven Central, `RELEASING.md`; gdyby portal odmówił, popraw datę w `CHANGELOG.md`, `RELEASING.md` i tabeli wersji).
-Wersje w repozytorium podbite do `0.14.0-SNAPSHOT` (Java) i `0.14.0` (crate-y), format 30 (niewydany, więc kolejne kroki 0.14.0 go nie podbijają), protokół 27 (wydany, następna zmiana to 28). Kroki 26a–26h gotowe: 0.14.0 czeka na decyzję właściciela o wydaniu (data w `CHANGELOG.md`, wersje w README i na stronie, `RELEASING.md`, tabela wersji, świeże `Compare` z H2 i SQLite).
+Stan (27 grudnia 2026): 0.13.0 jest w Maven Central. Plan 0.14.0 (26a–26h) gotowy i 0.14.0 przygotowane do wydania: tag `v0.14.0` stawia właściciel, a gdy data będzie inna niż 27 grudnia (limit Maven Central, `RELEASING.md`), trzeba ją poprawić w `CHANGELOG.md`, `RELEASING.md` i tabeli wersji.
+Wersje w repozytorium: `0.14.0-SNAPSHOT` (Java) i `0.14.0` (crate-y), format 30, protokół 27. Po wydaniu: podbić wersje do 0.15.0 i potwierdzić z właścicielem listę rozszerzeń.
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
 (domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
@@ -130,6 +130,7 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 | 0.11.0 (24 grudnia 2026) | ok. 90 funkcji, blokady doradcze, zestawy grupowania i `WITHIN GROUP`, `RETURNING old/new`, `CREATE TABLE (LIKE)`, `NULLS NOT DISTINCT`, wiersz jako wartość, SQL/JSON, `COPY`, wczytywanie `pg_dump`, szybsze trwałe commity i sprawiedliwsza kolejka przy zapisie z wielu wątków (format 27, protokół 25) |
 | 0.12.0 (25 grudnia 2026) | typy złożone, zakresy, `EXCLUDE` i `gist`, `inet`/`cidr`/`timetz`, `LISTEN`/`NOTIFY`, `CREATE AGGREGATE`, kolumny `VIRTUAL`, GIN na kilku kolumnach, dowolny operator z `ANY`/`ALL`, `RENAME` funkcji (format 28, protokół 26) |
 | 0.13.0 (26 grudnia 2026) | role, uprawnienia i RLS, logowanie rolą, partycje, `pg_catalog`, `oid`/`reg*`, `concurrentWrites=true`, `money` i `xml`, `lz4_flex` 1.0 (format 29, protokół 27) |
+| 0.14.0 (27 grudnia 2026) | kursory, `PREPARE`/`EXECUTE`, `LOCK TABLE`, `infinity` i `NaN`, `WITHOUT OVERLAPS` i `PERIOD`, własne typy zakresów, operatory i pełny tekst (też `ispell`), `macaddr`, `USING INDEX` (format 30, protokół 27) |
 
 ### Kroki wersji 0.6.0 i 0.7.0
 
@@ -255,6 +256,7 @@ Format pliku rośnie do 30 (zgoda właściciela), przy pierwszym kroku, który t
 
 - **0.15.0:** typy geometryczne (`point`, `line`, `lseg`, `box`, `path`, `polygon`, `circle`) z indeksem `gist`, dziedziczenie tabel (`INHERITS`), rozszerzenia. Rozszerzenia piszemy sami i wbudowujemy, jak `vector` (`CREATE EXTENSION` tylko je włącza): bibliotek C z PostgreSQL nie da się wczytać. Propozycja listy, do
   potwierdzenia przed krokiem: `pgcrypto`, `uuid-ossp`, `citext`, `pg_trgm`, `unaccent`, `hstore`, `ltree`, `fuzzystrmatch`, `tablefunc`; bez PostGIS.
+  Także generator jOOQ (decyzja właściciela, 27 grudnia 2026): ma sam dopisywać rzutowanie przy zapisie typów, które jOOQ wysyła jako tekst (`bit`, `vector`, `tsvector`, potem geometryczne). Świadomie zostają: `DROP TABLE` przy otwartym kursorze i `EXECUTE` po `ADD COLUMN` działają, choć PostgreSQL zgłasza błąd.
 - **0.16.0:** duże dane i szybkość: strumieniowe BLOB-y, sortowanie i duże wyniki na dysku zamiast w pamięci, mniejsze indeksy GIN, szybsza budowa HNSW, `CREATE INDEX CONCURRENTLY`.
 - **0.17.0:** stabilizacja, bez dużych nowości: przegląd publicznego API Javy i Rusta, decyzja o domyślnym `concurrentWrites`, długi fuzzing, naprawianie uszkodzonych plików, dokumentacja.
 - **1.0.0:** 0.17 z poprawkami, po sprawdzeniu w prawdziwych aplikacjach. Znaczy: API się nie psuje, a plik z 1.0 otworzy każda wersja 1.x. Nie znaczy „wszystko, co ma PostgreSQL”.
@@ -283,7 +285,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 - **Testy zgodności:** wyniki `*.expected` liczy zadanie CI `postgres` na PostgreSQL 19 z pgvector; lokalnie nie ma PostgreSQL ani Dockera.
   Nowy plik `.sql` bez `.expected` powoduje czerwone CI: właściciel pobiera wtedy artefakt `postgres-expected` i zatwierdza wynik.
 
-## Stan obecny (fazy 1–9; wydania 0.1.0–0.13.0)
+## Stan obecny (fazy 1–9; wydania 0.1.0–0.14.0)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 

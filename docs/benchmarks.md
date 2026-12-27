@@ -1059,5 +1059,25 @@ Obie wersje z LTO, naprzemiennie, mediana z 5 przebiegów, sterownik z JAR-a. Pr
 | SQL select po kluczu (Rust) | 1 244 000 | 1 266 000 | +1,7% |
 | SQL JOIN po kluczu głównym (Rust) | 1 280 000 | 1 290 000 | +0,8% |
 
-„Join + group by” wypadło w tym przebiegu o 9,2% wolniej, bo wynik skacze między 0,48 a 0,53 s w obu wersjach. W osobnej pętli (6 procesów na zmianę, po 21 powtórzeń) mediana to 158 ms wobec 159,5 ms, czyli ok. 1%. Tak samo `generate_series`: −9,0% w dużym przebiegu, a przez JDBC 18,2 ms wobec 18,6 ms (ok. 2%).
+„Join + group by” jest w tym benchmarku wolniejsze o 4–9%, ale nie z powodu wolniejszego kodu. Jeden pomiar to trzy wykonania zapytania i w **obu** wersjach ma on kilka stałych „biegów”, zależnie od tego, jak wcześniejsze zapytania ułożyły pamięć procesu: 0.13.0 ok. 0,485 albo 0,52 s, 0.14.0 ok. 0,485, 0,525 albo 0,565 s.
+W świeżym procesie, na tym samym pliku, obie wersje dają 162 ms na wykonanie. Po 300 tys. odczytów po kluczu 0.13.0 miało 161, 170 albo 181 ms, a 0.14.0 162–170 ms. Profil w szybkim i wolnym stanie jest prawie taki sam, tylko wszystko trwa trochę dłużej. Wniosek na później: to zapytanie mierz w kilku osobnych procesach, a nie w jednej pętli.
+`generate_series` spadło w dużym przebiegu o 9,0%, a przez JDBC w osobnej pętli o ok. 2% (18,2 ms wobec 18,6 ms).
 Skoki w drugą stronę (`pełny skan z filtrem` +9,0%, odczyt skompresowanych 64 KiB +7,3%) to ten sam szum. Pełny skan spoza cache wyszedł w dużym przebiegu o 4,4% wolniej (z szyfrowaniem o 3,9%), a w osobnej pętli (5 procesów na zmianę, po 41 skanów) tak samo szybko: 54,3 ms wobec 54,4 ms, z szyfrowaniem 80,9 ms wobec 80,5 ms.
+
+Porównanie z H2 i SQLite na stronę i do README (`Compare`, 5 rund, biblioteka z LTO):
+
+| operation | JADEITE | H2 | SQLITE |
+|---|---|---|---|
+| bulk insert, 2 indexes | 805,627/s (6%) | 134,191/s (5%) | 596,437/s (1%) |
+| size after load | 151 MiB | 1876 MiB | 136 MiB |
+| select by primary key | 759,525/s (8%) | 444,399/s (17%) | 508,908/s (2%) |
+| select by unique text index | 497,331/s (3%) | 270,644/s (3%) | 370,221/s (2%) |
+| index range, 20 rows + join | 83,137/s (4%) | 1,303/s (5%) | 76,302/s (3%) |
+| read all rows | 5,110,267/s (6%) | 2,121,676/s (16%) | 2,383,928/s (2%) |
+| group by, 1000 groups | 8,376,956/s (1%) | 4,113,239/s (16%) | 2,780,344/s (2%) |
+| join + group by | 5,362,817/s (14%) | 4,940,855/s (4%) | 2,734,870/s (1%) |
+| select by primary key, 8 threads | 3,174,120/s (2%) | 1,504,901/s (19%) | 890,837/s (1%) |
+| update by primary key, 1 transaction | 1,040,081/s (2%) | 160,374/s (14%) | 954,431/s (2%) |
+| delete by primary key, 1 transaction | 275,773/s (4%) | 57,640/s (4%) | 230,409/s (1%) |
+| insert, commit per row | 94,720/s (2%) | 116,411/s (8%) | 23,802/s (9%) |
+| insert, durable commit per row | 249/s (0%) | – | 255/s (1%) |

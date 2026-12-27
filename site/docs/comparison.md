@@ -53,29 +53,29 @@ their documentation for details.
 The same JDBC code and the same random data on all three databases: 1 million rows with a primary key and two secondary indexes.
 Higher is better, the best result in each row is bold.
 
-| Operation | Jadeite 0.13.0 | H2 2.6.260 | SQLite (sqlite-jdbc 3.55.0.0) |
+| Operation | Jadeite 0.14.0 | H2 2.6.260 | SQLite (sqlite-jdbc 3.55.0.0) |
 |---|---|---|---|
-| Bulk insert in one transaction, 2 indexes | **765,000/s** | 131,000/s | 559,000/s |
-| Select by primary key | **696,000/s** | 452,000/s | 480,000/s |
-| Select by primary key, 8 threads | **2,960,000/s** | 1,500,000/s | 878,000/s |
-| Select by unique text index | **440,000/s** | 253,000/s | 346,000/s |
-| First 20 rows of an index range, with a join | **79,300/s** | 1,220/s | 74,100/s |
-| Read all rows | **4,880,000/s** | 2,160,000/s | 2,380,000/s |
-| Group by, 1000 groups | **7,590,000/s** | 4,120,000/s | 2,390,000/s |
-| Join and group by | **5,850,000/s** | 4,460,000/s | 2,370,000/s |
-| Update by primary key, one transaction | **968,000/s** | 156,000/s | 890,000/s |
-| Delete by primary key, one transaction | **258,000/s** | 53,400/s | 219,000/s |
-| Insert, commit per row | 89,800/s | **109,000/s** | 22,800/s |
+| Bulk insert in one transaction, 2 indexes | **806,000/s** | 134,000/s | 596,000/s |
+| Select by primary key | **760,000/s** | 444,000/s | 509,000/s |
+| Select by primary key, 8 threads | **3,170,000/s** | 1,500,000/s | 891,000/s |
+| Select by unique text index | **497,000/s** | 271,000/s | 370,000/s |
+| First 20 rows of an index range, with a join | **83,100/s** | 1,300/s | 76,300/s |
+| Read all rows | **5,110,000/s** | 2,120,000/s | 2,380,000/s |
+| Group by, 1000 groups | **8,380,000/s** | 4,110,000/s | 2,780,000/s |
+| Join and group by | **5,360,000/s** | 4,940,000/s | 2,730,000/s |
+| Update by primary key, one transaction | **1,040,000/s** | 160,000/s | 954,000/s |
+| Delete by primary key, one transaction | **276,000/s** | 57,600/s | 230,000/s |
+| Insert, commit per row | 94,700/s | **116,000/s** | 23,800/s |
 | Insert, commit per row, waiting for the disk | 249/s | not available | 255/s |
-| File size after the load | 151 MiB | 1,799 MiB | **136 MiB** |
+| File size after the load | 151 MiB | 1,876 MiB | **136 MiB** |
 
 How to read it:
 
-- **Jadeite is not the fastest at everything.** H2 leads non-durable single-row commits, and SQLite produces a slightly smaller file. The short index range is about 7% faster than in SQLite, updates 9%,
-  and durable single-row commits are tied within 2% (fsync limit of the disk). Jadeite leads bulk inserts, key lookups, full reads, grouping, updates and deletes.
-- **The weakest results** are one non-durable commit per row (1.21 times slower than H2, see the next point) and file size (15 MiB larger than SQLite).
-- **0.13.0 is about as fast as 0.12.0**, measured side by side: most rows are within 1.5%, and lookups from 8 threads are 3% slower, because every statement now checks roles and privileges. All three databases were slower on the day of this run than in the table published for 0.12.0, so do not compare the two tables with each other.
-- **H2's key lookups depend on the run.** Across rounds in this run they varied by 37% (and in 12 separate earlier processes between 370,000/s and 700,000/s), apparently depending on how Java compiled the code.
+- **Jadeite is not the fastest at everything.** H2 leads non-durable single-row commits, and SQLite produces a slightly smaller file. The short index range is about 9% faster than in SQLite, updates 9%,
+  and durable single-row commits are tied within 3% (fsync limit of the disk). Jadeite leads bulk inserts, key lookups, full reads, grouping, updates and deletes.
+- **The weakest results** are one non-durable commit per row (1.23 times slower than H2, see the next point) and file size (15 MiB larger than SQLite).
+- **0.14.0 is about as fast as 0.13.0**, measured side by side: most rows are within 2%, and lookups from 8 threads are 3% slower. "Join and group by" depends on how earlier statements arranged the memory of the process, in both versions: it varied by 14% in this run and was 4 to 9% slower than in 0.13.0, while in a fresh process both versions take the same time. Results change from day to day, so do not compare this table with the ones published for older versions.
+- **H2's key lookups depend on the run.** Across rounds in this run they varied by 17% (and in 12 separate earlier processes between 370,000/s and 700,000/s), apparently depending on how Java compiled the code.
 - **"Commit per row" includes few checkpoints.** Jadeite moves the log into the database file when the log has grown to the size of the database
   (16 to 128 MiB). A separate test with three times as many commits measured 68,000/s.
 - **A commit means different things.** In "commit per row", a power failure can lose the last commits in all three databases. By default
@@ -87,7 +87,7 @@ How to read it:
 
     MacBook Air (Apple M5, 24 GB), macOS, Java 25. Every database runs in its own JVM with a 4 GB heap and a 128 MiB page cache, after a warm-up.
     The numbers are medians of 5 interleaved rounds. The difference between the best and the worst
-    round was at most 11% of the median for Jadeite, 10% for SQLite and 37% for H2. Results also change from day to day. The benchmark checks that all databases return the same results.
+    round was at most 14% of the median for Jadeite, 9% for SQLite and 19% for H2. Results also change from day to day. The benchmark checks that all databases return the same results.
 
     - Jadeite: `sync=normal` (`sync=full` in the durable row)
     - SQLite: WAL mode, `synchronous=NORMAL` (`synchronous=FULL` and `fullfsync=1` in the durable row)

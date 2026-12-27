@@ -15,7 +15,7 @@ same way in tests and in embedded deployments.
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.13.0</version>
+    <version>0.14.0</version>
 </dependency>
 ```
 
@@ -68,14 +68,14 @@ spring.datasource.url=jdbc:jadeite:./data/app.jdt
     ---
 
     MVCC readers that never block the writer, group commit, a cost-based planner and LZ4 compression of large
-    values. About a million SQL primary-key lookups per second (Rust API; ~700,000 through JDBC).
+    values. About a million SQL primary-key lookups per second (Rust API; ~750,000 through JDBC).
 
 </div>
 
 !!! info "Project status"
 
-    Version **0.13.0** is the latest in Maven Central. It adds roles, privileges and row-level security, partitioned tables, `pg_catalog`, `xml` and `money`,
-    and an option that lets several transactions write at once.
+    Version **0.14.0** is the latest in Maven Central. It adds SQL cursors, `PREPARE` / `EXECUTE`, keys with a period of validity (`WITHOUT OVERLAPS`), your own range types and operators,
+    your own full-text search configurations with `ispell` dictionaries, and `infinity` and `NaN` values.
     See the [changelog](changelog.md).
 
 Jadeite is open source under the [Apache License 2.0](https://github.com/Ashkanpotasu/jadeite/blob/main/LICENSE).

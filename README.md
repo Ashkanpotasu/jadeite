@@ -32,7 +32,7 @@ Java 17 or newer, on Linux, macOS or Windows (x64 and arm64):
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.13.0</version>
+    <version>0.14.0</version>
 </dependency>
 ```
 
@@ -67,7 +67,7 @@ The crate is not on crates.io yet:
 
 ```toml
 [dependencies]
-jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.13.0" }
+jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.14.0" }
 ```
 
 ```rust
@@ -87,8 +87,8 @@ See the [Rust guide](https://ashkanpotasu.github.io/jadeite/rust/) for transacti
   schemas, enums, domains, composite and range types, generated columns, partitioned and temporary tables, partial and expression indexes, `EXPLAIN ANALYZE`, `information_schema`, `pg_catalog`.
 - **Roles and privileges:** `GRANT`, row-level security, and logging in as a role in server mode.
 - **Functions, procedures and triggers** in SQL and PL/pgSQL.
-- **PostgreSQL types:** arrays, `jsonb` with GIN indexes and SQL/JSON path, ranges with `EXCLUDE` constraints, network addresses, `xml`, `money`, intervals, time zones, ICU collations.
-- **Full-text search** in 31 languages, and **vector search** compatible with pgvector, including HNSW indexes.
+- **PostgreSQL types:** arrays, `jsonb` with GIN indexes and SQL/JSON path, ranges with `EXCLUDE` constraints, network addresses, `xml`, `money`, intervals, time zones, ICU collations, and your own range types and operators.
+- **Full-text search** in 31 languages, also with your own dictionaries, and **vector search** compatible with pgvector, including HNSW indexes.
 - **ACID transactions:** write-ahead log, MVCC readers that never wait, savepoints, row locks.
 - **Encryption** of the database and its log (XAES-256-GCM, password through Argon2id).
 - **Online backup** and **point-in-time recovery** from a log archive.
@@ -110,15 +110,15 @@ See [all limitations](https://ashkanpotasu.github.io/jadeite/limitations/).
 
 ## Performance
 
-The same JDBC code on 1 million rows, Jadeite 0.13.0 on a MacBook Air (Apple M5), operations per second:
+The same JDBC code on 1 million rows, Jadeite 0.14.0 on a MacBook Air (Apple M5), operations per second:
 
 | Operation | Jadeite | H2 | SQLite |
 |---|---|---|---|
-| Bulk insert, 2 indexes | **765,000** | 131,000 | 559,000 |
-| Select by primary key | **696,000** | 452,000 | 480,000 |
-| Update by primary key | **968,000** | 156,000 | 890,000 |
-| Join and group by, rows | **5,850,000** | 4,460,000 | 2,370,000 |
-| Insert, commit per row, not waiting for the disk | 89,800 | **109,000** | 22,800 |
+| Bulk insert, 2 indexes | **806,000** | 134,000 | 596,000 |
+| Select by primary key | **760,000** | 444,000 | 509,000 |
+| Update by primary key | **1,040,000** | 160,000 | 954,000 |
+| Join and group by, rows | **5,360,000** | 4,940,000 | 2,730,000 |
+| Insert, commit per row, not waiting for the disk | 94,700 | **116,000** | 23,800 |
 
 This is one machine and a synthetic workload written by the author of Jadeite. The
 [full comparison](https://ashkanpotasu.github.io/jadeite/comparison/#benchmark) has all results, the settings and how to run it.

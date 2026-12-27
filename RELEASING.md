@@ -66,6 +66,7 @@ Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https
 
 | Wersja | Data | Uwagi |
 |---|---|---|
+| 0.14.0 | 27 grudnia 2026 | kursory (`DECLARE`, `FETCH`, `WHERE CURRENT OF`), `PREPARE`/`EXECUTE`, `ON CONFLICT DO SELECT`, klucze z okresem (`WITHOUT OVERLAPS`, `PERIOD`), własne typy zakresów i operatory, własne konfiguracje i słowniki pełnego tekstu (też `ispell`), `infinity` i `NaN`, `macaddr` (format 30) |
 | 0.13.0 | 26 grudnia 2026 | role, uprawnienia (`GRANT`) i polityki wierszy (RLS), logowanie rolą po TCP, partycje, `pg_catalog`, `oid` i `regclass`, kilku piszących naraz (`concurrentWrites=true`), `money` i `xml` (format 29) |
 | 0.12.0 | 25 grudnia 2026 | typy złożone, zakresy i wielozakresy, `EXCLUDE` i indeksy `gist`, `inet`/`cidr`, `timetz`, `LISTEN`/`NOTIFY` (`getNotifications`), `CREATE AGGREGATE`, kolumny `VIRTUAL`, GIN na kilku kolumnach, dowolny operator z `ANY`/`ALL`, zmiana nazwy funkcji (format 28) |
 | 0.11.0 | 24 grudnia 2026 | ok. 90 funkcji PostgreSQL, `GROUPING SETS`/`ROLLUP`/`CUBE`, `WITHIN GROUP`, `RETURNING old/new`, `LIKE ... INCLUDING ALL`, `NULLS NOT DISTINCT`, wiersz jako wartość, SQL/JSON (`JSON_TABLE`), `COPY`, wczytywanie plików `pg_dump`, blokady doradcze, szybsze trwałe commity z wielu wątków (format 27, protokół 25) |
@@ -81,7 +82,7 @@ Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https
 | 0.1.0 | 11 grudnia 2026 | pierwsze wydanie: fazy 1–8, sterownik JDBC z Hibernate, Flyway i Liquibase |
 
 Limit Maven Central dla `io.github.ashkanpotasu` (od 22 grudnia 2026, wyjątek dla projektów open source): **16 wydań, 300 MB i 1000 plików miesięcznie**; jedno wydanie ma ok. 31 MB (0.9.0; 0.1.0 miało 14 MB), limit liczy się
-od nowa co miesiąc. W grudniu 2026 wydania 0.1.0–0.12.0 zajęły 284,5 MB (zsumowane z `repo1.maven.org`), a 0.13.0 ma ok. 45 MB, więc przekracza limit. Zmiana limitu: `central-support@sonatype.com`. Tag `v0.6.0` leży na osobnej gałęzi, nie na `main`, bo `main` miał już wtedy nowe funkcje.
+od nowa co miesiąc. W grudniu 2026 wydania 0.1.0–0.12.0 zajęły 284,5 MB (zsumowane z `repo1.maven.org`), a 0.13.0 ok. 46 MB, razem ok. 330 MB: portal przyjął je mimo przekroczenia limitu. 0.14.0 będzie trochę większe niż 0.13.0; gdyby portal odmówił, publikacja poczeka do stycznia. Zmiana limitu: `central-support@sonatype.com`. Tag `v0.6.0` leży na osobnej gałęzi, nie na `main`, bo `main` miał już wtedy nowe funkcje.
 
 ## Platformy
 
