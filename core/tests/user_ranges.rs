@@ -199,7 +199,7 @@ fn bounds_of_user_types() {
     for sql in ["SELECT posrange(-1, 5)", "SELECT '[-1,5)'::posrange", "UPDATE t SET p = '(,0)'", "SELECT posmultirange(posrange(0, 1))", "SELECT '{[0,1)}'::posmultirange"] {
         assert_eq!(error(&db, sql), refused, "{sql}");
     }
-    assert_eq!(rows(&db, "SELECT p @> 5, upper(p), (lower(c)).y, c @> ROW(1, 'ab')::pt FROM t"), ["true|5|a|true"]);
+    assert_eq!(rows(&db, "SELECT p @> 5::pos, upper(p), (lower(c)).y, c @> ROW(1, 'ab')::pt FROM t"), ["true|5|a|true"]);
     // etykieta przed innymi zmienia kolejność, więc indeksy są budowane od nowa
     run(&db, &["ALTER TYPE size ADD VALUE 'xs' BEFORE 's'", "INSERT INTO t (id, s) VALUES (2, '[xs,s)')", "ALTER TYPE size RENAME VALUE 'm' TO 'mid'"]);
     assert_eq!(rows(&db, "SELECT s FROM t ORDER BY s"), ["[xs,s)", "[mid,l]"]);

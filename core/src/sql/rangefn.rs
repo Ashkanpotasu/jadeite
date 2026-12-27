@@ -182,23 +182,28 @@ pub fn handles_op(op: BinOp, l: Ty, r: Ty) -> bool {
         || matches!(op, Contains | ContainedBy | TsAnd | ShiftLeft | ShiftRight | Add | Sub | Mul) && (kind_of(l).is_some() || kind_of(r).is_some())
 }
 
+/// `types` to typy sprzed zamiany domen na ich typy bazowe.
 #[inline(never)]
-pub fn bind_op(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
-    let types = (l.1, r.1);
+pub fn bind_op(op: BinOp, l: Typed, r: Typed, types: (Ty, Ty)) -> Result<Typed> {
     let missing = || no_operator(op.symbol(), types.0, types.1);
     // literał bez typu ma typ drugiej strony, jak przy każdym operatorze w PostgreSQL
-    let (l, r) = match types {
+    let (l, r) = match (l.1, r.1) {
         (Ty::Is(t), Ty::Unknown) => (l, coerce(r, t)?),
         (Ty::Unknown, Ty::Is(t)) => (coerce(l, t)?, r),
         _ => (l, r),
     };
     let boolean = DataType::Boolean;
     let (a, b) = (kind_of(l.1), kind_of(r.1));
-    // element po jednej stronie: typ musi być dokładnie ten, co w zakresie (`int8range @> 1` nie istnieje także w PostgreSQL). Element bywa sam zakresem
-    let element = |t: Ty, k: RangeKind| matches!(t, Ty::Is(t) if t.storage_type().general() == k.element().storage_type().general());
+    // element po jednej stronie: typ musi być dokładnie ten, co w zakresie (`int8range @> 1` nie istnieje także w PostgreSQL). Element bywa sam
+    // zakresem. Gdy końcem jest domena, liczba nie wystarczy, trzeba rzutowania: `posrange @> 7::pos`
+    let element = |t: Ty, k: RangeKind| match (t, k.element()) {
+        (Ty::Is(t), e @ DataType::Domain(_)) => t == e,
+        (Ty::Is(t), e) => t.storage_type().general() == e.storage_type().general(),
+        _ => false,
+    };
     match (op, a, b) {
-        (BinOp::Contains, Some((k, _)), _) if element(r.1, k) => return Ok(call(RangeFn::ContainsValue, vec![l.0, r.0], boolean)),
-        (BinOp::ContainedBy, _, Some((k, _))) if element(l.1, k) => return Ok(call(RangeFn::ContainsValue, vec![r.0, l.0], boolean)),
+        (BinOp::Contains, Some((k, _)), _) if element(types.1, k) => return Ok(call(RangeFn::ContainsValue, vec![l.0, r.0], boolean)),
+        (BinOp::ContainedBy, _, Some((k, _))) if element(types.0, k) => return Ok(call(RangeFn::ContainsValue, vec![r.0, l.0], boolean)),
         _ => {}
     }
     let (Some((ka, ma)), Some((kb, mb))) = (a, b) else { return Err(missing()) };

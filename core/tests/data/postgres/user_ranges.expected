@@ -1,0 +1,96 @@
+CREATE EXTENSION IF NOT EXISTS btree_gist	
+CREATE TYPE textrange AS RANGE (subtype = text, collation = "C")	
+CREATE TYPE textrange1 AS RANGE (subtype = text, multirange_type_name = multitextrange1, collation = "en-x-icu")	
+CREATE TYPE span AS RANGE (subtype = time)	
+CREATE TYPE f8range AS RANGE (subtype = float8, subtype_diff = float8mi)	
+SELECT textrange('a', 'b'), textrange('a', 'b', '[]'), textrange(NULL, 'x'), textrange('b', 'b'), textrange('[a,b]')	[a,b)|[a,b]|(,x)|empty|[a,b]
+SELECT textrange('a', 'Z')	ERROR 22000
+SELECT textrange1('a', 'Z') @> 'b'::text, textrange1('a', 'Z') @> 'Zz'::text	t|f
+SELECT textrange('a', 'b') = textrange1('a', 'b')	ERROR 42883
+SELECT textrange('a', 'b', 'x')	ERROR 42601
+SELECT textrange(1, 2)	ERROR 42883
+SELECT textmultirange(), textmultirange(textrange('a', 'c'), textrange('b', 'd')), textmultirange(VARIADIC ARRAY[textrange('x', NULL)]), textmultirange('{[a,b),[c,d)}')	{}|{[a,d)}|{[x,)}|{[a,b),[c,d)}
+SELECT multitextrange1(textrange1('a', 'c')), multitextrange1(textrange('a', 'c'))	ERROR 42883
+SELECT multirange(textrange('a', 'c')), range_merge(textrange('a', 'c'), textrange('x', 'z')), range_merge('{[a,b),[y,z)}'::textmultirange)	{[a,c)}|[a,z)|[a,z)
+SELECT pg_typeof(textrange('a', 'b')), pg_typeof(textmultirange()), pg_typeof(span_multirange()), pg_typeof(ARRAY[textrange('a', 'b')])	textrange|textmultirange|span_multirange|textrange[]
+SELECT span('8:00', '16:00') * span('12:00', '20:00'), span('8:00', '9:00') + span('9:00', '10:00'), span('8:00', '9:00') -|- span('9:00', '10:00'), span('8:00', '9:00', '[]') -|- span('9:00', '10:00')	[12:00:00,16:00:00)|[08:00:00,10:00:00)|t|f
+SELECT span('8:00', '9:00') + span('10:00', '11:00')	ERROR 22000
+SELECT '[123.001, 5.e9)'::f8range @> 888.882::float8, f8range(1, 'NaN'), upper(f8range(1, 'infinity')), upper_inf(f8range(1, 'infinity')), f8range('-0', '0', '[]')	t|[1,NaN)|Infinity|f|[-0,0]
+SELECT '(,)'::span, 'empty'::span, isempty(span('8:00', '8:00')), lower(span('8:00', NULL)), upper_inc(span('8:00', '9:00', '[]'))	(,)|empty|t|08:00:00|t
+SELECT int4range(1, 2)::f8range	ERROR 42846
+SELECT x::textmultirange, x::text FROM textrange('a', 'b') x	{[a,b)}|[a,b)
+SELECT * FROM unnest(textmultirange(textrange('a', 'b'), textrange('c', 'd'))) WITH ORDINALITY	[a,b)|1\n[c,d)|2
+SELECT span('8:00', '9:00') @> 1	ERROR 42883
+SELECT span('8:00', '9:00') && textrange('a', 'b')	ERROR 42883
+CREATE TYPE bogus AS RANGE (subtype = float8, subtype_diff = float4mi)	ERROR 42883
+CREATE TYPE bogus AS RANGE (collation = "C")	ERROR 42601
+CREATE TYPE bogus AS RANGE (subtype = int, collation = "C")	ERROR 42809
+CREATE TYPE bogus AS RANGE (subtype = json)	ERROR 42704
+CREATE TYPE bogus AS RANGE (subtype = nope)	ERROR 42704
+CREATE TYPE bogus AS RANGE (subtype = int, whatever = 1)	ERROR 42601
+CREATE TYPE bogus AS RANGE (subtype = int, subtype = int)	ERROR 42601
+CREATE TYPE bogus AS RANGE (subtype = int, subtype_opclass = text_ops)	ERROR 42804
+CREATE TYPE bogus AS RANGE (subtype = int, subtype_opclass = nope_ops)	ERROR 42704
+CREATE TYPE bogus AS RANGE (subtype = int, multirange_type_name = span)	ERROR 42710
+CREATE TYPE bogus AS RANGE (subtype = int, multirange_type_name = bogus)	ERROR 23505
+CREATE TYPE span_multirange AS RANGE (subtype = int)	ERROR 42710
+CREATE TYPE textrange AS RANGE (subtype = int)	ERROR 42710
+CREATE TABLE shift (id int PRIMARY KEY, at span, free span_multirange, names textrange[] DEFAULT ARRAY[textrange('a', 'c')], EXCLUDE USING gist (at WITH &&))	
+INSERT INTO shift (id, at, free) VALUES (1, '[8:00,12:00)', '{[8:00,9:00),[9:00,10:00)}'), (2, span('12:00', '16:30', '[]'), '{}'), (3, 'empty', NULL)	
+INSERT INTO shift (id, at) VALUES (4, '[11:00,12:00]')	ERROR 23P01
+SELECT * FROM shift ORDER BY at	3|empty|<NULL>|{"[a,c)"}\n1|[08:00:00,12:00:00)|{[08:00:00,10:00:00)}|{"[a,c)"}\n2|[12:00:00,16:30:00]|{}|{"[a,c)"}
+SELECT id FROM shift WHERE at @> time '16:30'	2
+SELECT id FROM shift WHERE at && '[11:30,12:30)' ORDER BY id	1\n2
+SELECT range_agg(at), range_intersect_agg(at) FROM shift WHERE id < 3	{[08:00:00,16:30:00]}|empty
+SELECT json_agg(at ORDER BY id), to_jsonb(max(free::text)) FROM shift	["[08:00:00,12:00:00)", "[12:00:00,16:30:00]", "empty"]|"{}"
+CREATE INDEX shift_free ON shift (free)	
+SELECT count(*), at FROM shift GROUP BY at ORDER BY at	1|empty\n1|[08:00:00,12:00:00)\n1|[12:00:00,16:30:00]
+CREATE VIEW late AS SELECT id, span(lower(at), '23:00') AS rest FROM shift WHERE at <> span('1:00', '2:00')	
+SELECT * FROM late ORDER BY id	1|[08:00:00,23:00:00)\n2|[12:00:00,23:00:00)\n3|(,23:00:00)
+ALTER TYPE span RENAME TO hours	
+SELECT * FROM late ORDER BY id	1|[08:00:00,23:00:00)\n2|[12:00:00,23:00:00)\n3|(,23:00:00)
+SELECT pg_typeof(at), pg_typeof(free) FROM shift WHERE id = 1	hours|span_multirange
+SELECT column_name, data_type, udt_name FROM information_schema.columns WHERE table_name = 'shift' ORDER BY ordinal_position	id|integer|int4\nat|USER-DEFINED|hours\nfree|USER-DEFINED|span_multirange\nnames|ARRAY|_textrange
+SELECT rngtypid::regtype, rngsubtype::regtype, rngmultitypid::regtype, rngcollation::regcollation, opcname FROM pg_range JOIN pg_opclass o ON o.oid = rngsubopc WHERE rngtypid > 16383 ORDER BY rngtypid::regtype::text	f8range|double precision|f8multirange|-|float8_ops\nhours|time without time zone|span_multirange|-|time_ops\ntextrange|text|textmultirange|"C"|text_ops\ntextrange1|text|multitextrange1|"en-x-icu"|text_ops
+SELECT typname, typtype, typcategory, typlen, typbyval, typalign, typstorage FROM pg_type WHERE oid IN (SELECT rngtypid FROM pg_range UNION SELECT rngmultitypid FROM pg_range) AND oid > 16383 ORDER BY 1	f8multirange|m|R|-1|f|d|x\nf8range|r|R|-1|f|d|x\nhours|r|R|-1|f|d|x\nmultitextrange1|m|R|-1|f|i|x\nspan_multirange|m|R|-1|f|d|x\ntextmultirange|m|R|-1|f|i|x\ntextrange|r|R|-1|f|i|x\ntextrange1|r|R|-1|f|i|x
+COMMENT ON TYPE hours IS 'working hours'	
+SELECT obj_description('hours'::regtype, 'pg_type')	working hours
+DROP TYPE span_multirange	ERROR 2BP01
+DROP TYPE hours	ERROR 2BP01
+DROP TYPE hours CASCADE	
+SELECT * FROM shift ORDER BY id	1|{"[a,c)"}\n2|{"[a,c)"}\n3|{"[a,c)"}
+SELECT to_regtype('hours'), to_regtype('span_multirange')	<NULL>|<NULL>
+CREATE DOMAIN pos AS int CHECK (VALUE > 0)	
+CREATE TYPE posrange AS RANGE (subtype = pos)	
+SELECT posrange(1, 5), '[4,51)'::posrange @> 7, posrange(1, 5, '[]')	ERROR 42883
+SELECT posrange(-1, 5)	ERROR 23514
+SELECT '[-1,5)'::posrange	ERROR 23514
+CREATE TYPE size AS ENUM ('s', 'm', 'l')	
+CREATE TYPE sizes AS RANGE (subtype = size)	
+CREATE TABLE cloth (id int, s sizes, CHECK (s <> '[s,m)'), CHECK (s <> sizes('m', 'l')))	
+INSERT INTO cloth VALUES (1, '[m,l]'), (2, '[s,s]')	
+ALTER TYPE size RENAME VALUE 'm' TO 'mid'	
+INSERT INTO cloth VALUES (3, '[s,mid)')	ERROR 23514
+SELECT s, s @> 'mid'::size FROM cloth ORDER BY id	[mid,l]|t\n[s,s]|f
+DROP TYPE size	ERROR 2BP01
+CREATE TYPE pt AS (x int, y text)	
+CREATE TYPE pts AS RANGE (subtype = pt)	
+SELECT pts(ROW(1, 'a'), ROW(1, 'b')), (lower(pts(ROW(1, 'a'), ROW(1, 'b')))).y, row_to_json(upper(pts(ROW(1, 'a'), ROW(1, 'b'))))	["(1,a)","(1,b)")|a|{"x":1,"y":"b"}
+SELECT pts(ROW(1, 'b'), ROW(1, 'a'))	ERROR 22000
+CREATE TYPE arrayrange AS RANGE (subtype = int4[])	
+SELECT arrayrange(ARRAY[1,2], ARRAY[2,1]), ARRAY[1,1] <@ arraymultirange(arrayrange(ARRAY[1,2], ARRAY[2,1])), ARRAY[1,3] <@ arraymultirange(arrayrange(ARRAY[1,2], ARRAY[2,1]))	["{1,2}","{2,1}")|f|t
+SELECT arrayrange(ARRAY[2,1], ARRAY[1,2])	ERROR 22000
+CREATE FUNCTION longer(a f8range, by float8 DEFAULT 1) RETURNS f8range LANGUAGE plpgsql AS $$DECLARE r f8range := f8range(lower(a), upper(a) + by); BEGIN RETURN r; END$$	
+SELECT longer('[1,2)'), longer(f8range(1, 2), 0.5)	[1,3)|[1,2.5)
+CREATE ROLE jd_range_owner	
+ALTER TYPE multitextrange1 OWNER TO jd_range_owner	ERROR 42809
+ALTER TYPE textrange1 OWNER TO jd_range_owner	
+REVOKE USAGE ON TYPE multitextrange1 FROM public	ERROR 0LP01
+REVOKE USAGE ON TYPE textrange1 FROM public	
+SELECT has_type_privilege('jd_range_owner', 'multitextrange1', 'usage'), has_type_privilege('jd_range_owner', 'textrange1', 'usage')	t|t
+CREATE SCHEMA jd_ranges	
+ALTER TYPE textrange1 SET SCHEMA jd_ranges	
+SELECT 'jd_ranges.textrange1'::regtype, 'multitextrange1'::regtype	jd_ranges.textrange1|multitextrange1
+DROP OWNED BY jd_range_owner	
+SELECT to_regtype('jd_ranges.textrange1'), to_regtype('multitextrange1')	<NULL>|<NULL>
+DROP ROLE jd_range_owner	

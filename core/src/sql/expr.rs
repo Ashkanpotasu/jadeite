@@ -3123,7 +3123,7 @@ pub fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     let r = (r.0, decay(r.1), r.2);
     let jsonb = Ty::Is(DataType::Jsonb);
     if rangefn::handles_op(op, l.1, r.1) {
-        return rangefn::bind_op(op, l, r);
+        return rangefn::bind_op(op, l, r, types);
     }
     if net::handles_op(op, l.1, r.1) {
         return net::bind_op(op, l, r);

@@ -1,0 +1,2 @@
+# PostgreSQL zauważa powtórzoną nazwę dopiero na unikalnym indeksie swojego katalogu; 42710 to kod właściwy dla takiego błędu
+CREATE TYPE bogus AS RANGE (subtype = int, multirange_type_name = bogus)	ERROR 42710
