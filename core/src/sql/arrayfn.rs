@@ -9,6 +9,7 @@ use super::ast::BinOp;
 use super::collation::{Collation, Derivation};
 use super::exec::expected_type;
 use super::expr::{Bound, Quantifier, Subqueries, Ty, Typed, coerce, common_type, comparable, eval, no_operator, output_with_derivation, quantified_with, typed};
+use super::geofn;
 use super::types::{DataType, Value, can_cast};
 use crate::error::{Error, Result, no_match, sql_err};
 
@@ -487,6 +488,9 @@ fn not_array(t: Ty) -> Error {
 /// `a[...]`; `bounds` = podane granice (już jako liczby całkowite) w kolejności `parts`.
 pub fn subscript(array: Typed, parts: Vec<Part>, bounds: Vec<Bound>) -> Result<Typed> {
     let Ty::Is(t) = array.1 else { return Err(not_array(array.1)) };
+    if let DataType::Geo(k) = t.storage_type() {
+        return geofn::subscript(array.0, k, parts, bounds);
+    }
     let Some(elem) = t.element() else { return Err(not_array(array.1)) };
     let slice = parts.iter().any(|p| matches!(p, Part::Slice { .. }));
     let ty = if slice { t } else { elem };
@@ -499,7 +503,8 @@ type Operation<'a> = &'a dyn Fn(Typed, Typed) -> Result<Typed>;
 
 /// `x op ANY/ALL (a)`. `standard` = zwykły operator wbudowany; inny liczy tylko `operate`.
 pub fn quantify(standard: Option<BinOp>, operate: Operation, all: bool, left: Typed, right: Typed) -> Result<Typed> {
-    let Some(op) = standard.filter(|op| op.compares()) else { return quantify_test(operate, all, left, right) };
+    let element = if let Ty::Is(t) = right.1 { t.element().map_or(Ty::Unknown, Ty::Is) } else { Ty::Unknown };
+    let Some(op) = standard.filter(|op| op.compares() && !geofn::handles_op(*op, left.1, element)) else { return quantify_test(operate, all, left, right) };
     let right = match (left.1, right.1) {
         (Ty::Is(t), Ty::Unknown) => coerce(right, t.general().array_of())?,
         (Ty::Unknown, Ty::Unknown) => coerce(right, DataType::Text.array_of())?,
@@ -533,12 +538,15 @@ fn quantify_test(op: Operation, all: bool, left: Typed, right: Typed) -> Result<
 }
 
 /// `SET kolumna[...] = wartość` – `value` już dopasowana do typu elementu (indeks) albo tablicy (wycinek).
-pub fn assign(old: Bound, parts: Vec<Part>, bounds: Vec<Bound>, value: Bound, ty: DataType) -> Typed {
+pub fn assign(old: Bound, parts: Vec<Part>, bounds: Vec<Bound>, value: Bound, ty: DataType) -> Result<Typed> {
+    if let DataType::Geo(k) = ty.storage_type() {
+        return geofn::assign(old, k, &parts, bounds, value);
+    }
     let mut args = vec![old];
     args.extend(bounds);
     args.push(value);
     let elem = ty.element().unwrap_or(ty);
-    call(ArrayFn::Assign { parts, elem }, args, ty)
+    Ok(call(ArrayFn::Assign { parts, elem }, args, ty))
 }
 
 // ---------------------------------------------------------------- wykonanie

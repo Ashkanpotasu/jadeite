@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::array::{self, Array};
 use super::datetime::{self, DAY, TimeTz};
 use super::money::Money;
+use super::geo::{GeoKind, Geometry};
 use super::mac::Mac;
 use super::net::Inet;
 use super::composite;
@@ -107,6 +108,7 @@ pub enum DataType {
     Money,
     /// Dokument XML albo jego fragment.
     Xml,
+    Geo(GeoKind),
     /// `oid`: numer obiektu w `pg_catalog`.
     Oid,
     /// `regclass`, `regtype`...: numer obiektu pokazywany jako jego nazwa. Tylko w wyrażeniach i widokach.
@@ -161,6 +163,7 @@ enum ScalarType {
     MacAddr8,
     Money,
     Xml,
+    Geo(GeoKind),
     Oid,
     Reg(RegKind),
 }
@@ -196,6 +199,7 @@ impl ArrayType {
             ScalarType::MacAddr8 => DataType::MacAddr8,
             ScalarType::Money => DataType::Money,
             ScalarType::Xml => DataType::Xml,
+            ScalarType::Geo(k) => DataType::Geo(k),
             ScalarType::Oid => DataType::Oid,
             ScalarType::Reg(k) => DataType::Reg(k),
             ScalarType::Json => DataType::Json,
@@ -244,6 +248,7 @@ impl ArrayType {
             ScalarType::MacAddr8 => "macaddr8[]",
             ScalarType::Money => "money[]",
             ScalarType::Xml => "xml[]",
+            ScalarType::Geo(k) => k.names().1,
             ScalarType::Oid => "oid[]",
             ScalarType::Reg(k) => k.array_name(),
             ScalarType::Json => "json[]",
@@ -292,6 +297,7 @@ impl ArrayType {
             ScalarType::MacAddr8 => "_macaddr8",
             ScalarType::Money => "_money",
             ScalarType::Xml => "_xml",
+            ScalarType::Geo(k) => k.names().2,
             ScalarType::Oid => "_oid",
             ScalarType::Reg(k) => k.array_udt(),
             ScalarType::Json => "_json",
@@ -372,6 +378,7 @@ impl DataType {
             DataType::MacAddr8 => ScalarType::MacAddr8,
             DataType::Money => ScalarType::Money,
             DataType::Xml => ScalarType::Xml,
+            DataType::Geo(k) => ScalarType::Geo(k),
             DataType::Oid => ScalarType::Oid,
             DataType::Reg(k) => ScalarType::Reg(k),
             DataType::Json => ScalarType::Json,
@@ -481,6 +488,11 @@ impl DataType {
         }
     }
 
+    /// Typ tego, co daje `x[i]`: element tablicy albo część figury (`point[0]`).
+    pub(crate) fn subscript_type(self) -> Option<DataType> {
+        if let DataType::Geo(k) = self.storage_type() { k.part() } else { self.element() }
+    }
+
     pub fn is_array(self) -> bool {
         matches!(self.unwrap_domain(), DataType::Array(_))
     }
@@ -516,6 +528,7 @@ impl DataType {
             DataType::MacAddr8 => "macaddr8",
             DataType::Money => "money",
             DataType::Xml => "xml",
+            DataType::Geo(k) => k.name(),
             DataType::Oid => "oid",
             DataType::Reg(k) => k.name(),
             DataType::Timestamp(_) => "timestamp without time zone",
@@ -574,6 +587,7 @@ impl DataType {
             DataType::MacAddr8 => "macaddr8",
             DataType::Money => "money",
             DataType::Xml => "xml",
+            DataType::Geo(k) => k.name(),
             DataType::Oid => "oid",
             DataType::Reg(k) => k.name(),
             DataType::Timestamp(_) => "timestamp",
@@ -698,7 +712,8 @@ impl DataType {
     }
 
     /// Sprawdza, czy typ ma kolejność (`ordering`) albo choć równość – potrzebne w ORDER BY,
-    /// GROUP BY, DISTINCT, UNION itd. Nie mają ich `json`, `jsonpath`, `xml` i `refcursor`.
+    /// GROUP BY, DISTINCT, UNION itd. Nie mają ich `json`, `jsonpath`, `xml`, `refcursor` i typy geometryczne (ich `=` to
+    /// tylko operator, bez klasy dla kluczy).
     pub(crate) fn require(self, ordering: bool) -> crate::error::Result<()> {
         let s = self.storage_type();
         if let DataType::Composite(id) = s.element().unwrap_or(s) {
@@ -707,7 +722,7 @@ impl DataType {
         if let DataType::Range(RangeKind::User(_)) | DataType::Multirange(RangeKind::User(_)) = s.element().unwrap_or(s) {
             return s.element().unwrap_or(s).range_kind().map_or(Ok(()), |(k, _)| k.element().require(ordering));
         }
-        if !matches!(s.element().unwrap_or(s), DataType::Json | DataType::Jsonpath | DataType::Xml | DataType::RefCursor) {
+        if !matches!(s.element().unwrap_or(s), DataType::Json | DataType::Jsonpath | DataType::Xml | DataType::RefCursor | DataType::Geo(_)) {
             return Ok(());
         }
         let what = if ordering { "an ordering" } else { "an equality" };
@@ -718,6 +733,9 @@ impl DataType {
     /// `json` nie ma nawet równości (jak w PostgreSQL); `jsonb` porównuje się tylko z `jsonb`.
     pub(crate) fn comparable(self, other: DataType) -> bool {
         let (a, b) = (self.storage_type(), other.storage_type());
+        if let (DataType::Geo(a), DataType::Geo(b)) = (a, b) {
+            return a == b;
+        }
         if a.require(false).is_err() || b.require(false).is_err() {
             return false;
         }
@@ -801,6 +819,8 @@ pub enum Value {
     /// `MONEY`: kwota w setnych częściach waluty.
     Money(Money),
     Xml(Xml),
+    /// Typy geometryczne: `POINT`, `LSEG`, `PATH`, `BOX`, `POLYGON`, `LINE`, `CIRCLE`.
+    Geo(Box<Geometry>),
     /// Numer obiektu w `pg_catalog`.
     Oid(u32),
     /// `regclass`, `regtype`...: numer i nazwa obiektu.
@@ -823,6 +843,12 @@ value_from!(bool => Boolean, i16 => SmallInt, i32 => Integer, i64 => BigInt, f64
             &str => Text, String => Text, &[u8] => Bytea, Vec<u8> => Bytea, Numeric => Numeric,
             Json => Json, Jsonb => Jsonb, Interval => Interval, TsVector => TsVector, TsQuery => TsQuery,
             Vector => Vector, HalfVec => HalfVec, SparseVec => SparseVec, BitString => Bit, TimeTz => TimeTz, Inet => Inet, Mac => Mac, Money => Money, Xml => Xml);
+
+impl From<Geometry> for Value {
+    fn from(g: Geometry) -> Value {
+        Value::Geo(Box::new(g))
+    }
+}
 
 impl From<Array> for Value {
     fn from(a: Array) -> Value {
@@ -891,6 +917,7 @@ impl fmt::Display for Value {
             Value::Mac(a) => write!(f, "{a}"),
             Value::Money(m) => write!(f, "{m}"),
             Value::Xml(x) => write!(f, "{x}"),
+            Value::Geo(g) => write!(f, "{g}"),
             Value::Oid(n) => write!(f, "{n}"),
             Value::Reg(r) => write!(f, "{r}"),
         }
@@ -1039,6 +1066,7 @@ impl Value {
             Value::Mac(a) => a.data_type(),
             Value::Money(_) => DataType::Money,
             Value::Xml(_) => DataType::Xml,
+            Value::Geo(g) => DataType::Geo(g.kind()),
             Value::Oid(_) => DataType::Oid,
             Value::Reg(r) => DataType::Reg(r.kind),
             Value::Json(_) => DataType::Json,
@@ -1093,6 +1121,7 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
         }
         (Value::Inet(a), Value::Inet(b)) => a.compare(b),
         (Value::Mac(a), Value::Mac(b)) => a.cmp(b),
+        (Value::Geo(a), Value::Geo(b)) => a.compare(b),
         (Value::Money(a), Value::Money(b)) => a.cmp(b),
         (Value::Interval(a), Value::Interval(b)) => a.span().cmp(&b.span()),
         // kolejność postaci binarnej – nasza, nie PostgreSQL (opis w tsearch.rs); równość jak w PostgreSQL
@@ -1138,7 +1167,7 @@ pub(crate) fn as_timetz(v: &Value) -> TimeTz {
     }
 }
 
-fn compare_f64(a: f64, b: f64) -> Ordering {
+pub(crate) fn compare_f64(a: f64, b: f64) -> Ordering {
     a.partial_cmp(&b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
 }
 
@@ -1153,6 +1182,11 @@ impl From<f64> for Float {
     fn from(d: f64) -> Float {
         Float::Double(d)
     }
+}
+
+/// Tekst liczby `double precision`.
+pub(crate) fn double_text(d: f64) -> String {
+    float_to_text(d.into(), 15)
 }
 
 /// Tekst liczby zmiennoprzecinkowej: najkrótszy, który po odczytaniu daje tę samą liczbę. Postać wykładnicza,
@@ -1247,6 +1281,7 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         DataType::MacAddr | DataType::MacAddr8 => Mac::parse(s, t == DataType::MacAddr8).map(Value::Mac),
         DataType::Money => Money::parse(s).map(Value::Money),
         DataType::Xml => Xml::parse(s).map(Value::Xml),
+        DataType::Geo(k) => Geometry::parse(s, k).map(Value::from),
         DataType::Uuid => parse_uuid(s).map(Value::Uuid).ok_or_else(|| invalid_input(t, s)),
         DataType::Json => Json::parse(s).map(Value::Json),
         DataType::Jsonb => Jsonb::parse(s).map(Value::Jsonb),
@@ -1398,7 +1433,7 @@ fn fit(v: Value, t: DataType) -> Result<Value> {
 }
 
 /// Tekst → `double precision` albo (dla `ty` = `real`) wartość do dalszego zawężenia przez [`real`].
-fn parse_double(s: &str, ty: DataType) -> Result<f64> {
+pub(crate) fn parse_double(s: &str, ty: DataType) -> Result<f64> {
     let t = trim(s);
     let d: f64 = t.parse().map_err(|_| invalid_input(ty, s))?;
     // Rust po cichu zamienia za duże liczby na nieskończoność, a za małe na zero.
@@ -1538,6 +1573,7 @@ pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
         || clocks
         || (from.is_net() && to.is_net())
         || (from.is_mac() && to.is_mac())
+        || matches!((from, to), (DataType::Geo(f), DataType::Geo(t)) if f.cast_to(t).is_some_and(|assignment| assignment || explicit))
         || (from.is_oid() && (to.is_oid() || matches!(to, DataType::Integer | DataType::BigInt)))
         || (from.is_int() && to.is_oid())
         || vec_array
@@ -1621,6 +1657,7 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
         (v @ Value::Numeric(_), DataType::Money) => Money::from_numeric(v).map(Value::Money),
         (Value::Inet(a), DataType::Cidr) => Ok(Value::Inet(a.network())),
         (Value::Inet(a), DataType::Inet) => Ok(Value::Inet(a.as_inet())),
+        (Value::Geo(g), DataType::Geo(k)) => g.convert(k).map(Value::from),
         (Value::Mac(a), DataType::MacAddr | DataType::MacAddr8) => a.convert(to == DataType::MacAddr8).map(Value::Mac),
         (v @ (Value::Time(_) | Value::TimeTz(_)), DataType::TimeTz(_)) => fit(Value::TimeTz(as_timetz(&v)), to),
         // jak w PostgreSQL nieskończoność nie ma godziny

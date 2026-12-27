@@ -1993,3 +1993,14 @@ Zrzut bazy Pagila wczytywał się w 25f bez dwóch instrukcji z 482. Obie dotycz
 
 Kod taki sam jak po 26h, więc jego próby są ważne. Nowe porównanie z H2 i SQLite (koniec `benchmarks.md`), wersja w README i na stronie. Przy okazji wyjaśnione, czemu „join + group by” skacze między przebiegami: zależy od ułożenia pamięci procesu, w obu wersjach.
 Decyzje właściciela: generator jOOQ ma w 0.15.0 sam dopisywać rzutowanie (`bit`, `vector`, `tsvector`), a usuwanie tabeli z otwartym kursorem i `EXECUTE` po `ADD COLUMN` zostają dozwolone, bo nic nie psują.
+
+## 27a: typy geometryczne (27 grudnia 2026)
+
+- **Typy**: `point`, `line`, `lseg`, `box`, `path`, `polygon`, `circle` i ich tablice (w `box[]` elementy rozdziela średnik), 157 operatorów i 78 funkcji z PostgreSQL. Osobny kod (`geo.rs`), napisany według zachowania PostgreSQL, nie skopiowany. Porównanie z wynikami testów regresji PostgreSQL: 384 zgodne, 2 różne, obie przez wewnętrzną funkcję `poly_center`, której nie mamy.
+- **Tolerancja**: współrzędne różniące się najwyżej o 0,000001 są „równe”, a `=` dla `box`, `path` i `circle` porównuje tylko pole albo liczbę punktów. Dlatego te typy nie mają kolejności ani kluczy, jak w PostgreSQL.
+- **Operatory z jednej tabeli**: `pg/operators.rs` zasila i `pg_operator`, i wybór wariantu, więc katalog nie może się rozjechać z tym, co działa.
+- **Znaleziony problem z aktualizacją**: plik z 0.14.0, w którym ktoś miał własny typ `point`, `path` albo `box`, nie dawał się odczytać, bo nazwa zaczęła znaczyć typ wbudowany. Teraz w takiej bazie nazwa bez schematu dalej znaczy typ użytkownika (także w funkcjach i zapytaniach aplikacji), a typ wbudowany to `pg_catalog.point`. Nowych typów o tych nazwach utworzyć się nie da.
+- **Przy okazji** poprawiony starszy błąd: po `ALTER TYPE mood RENAME` albo `SET SCHEMA` zapisane wyrażenia z typem przed literałem (`mood 'ok'`) przestawały działać (42704), a `DROP TYPE` ich nie widział.
+- **Błąd z 26g1**, znaleziony przez losowe testy: `x::regconfig` w widoku nie znajdował własnej konfiguracji podanej bez schematu (42704). Teraz szuka jej na ścieżce sesji, która czyta widok, jak PostgreSQL (`Literals::View`); w opisach tabel i domen bez zmian.
+- **Java**: `getString` i `getObject` dają tekst PostgreSQL; protokół bez zmian (jak `ENUM`: nazwa typu i tekst).
+- Testy: `tests/geometry.rs`, `schemas.rs`, nowe typy w `schema_changes.rs`, `write_paths.rs`, `corruption.rs` i `extreme_arguments.rs`, `GeometryTest`, sondy `geometry.sql` i `geometry_tables.sql`, pliki `format31_geometry.jdt` i `format30_user_types.jdt` (zapisany przez 0.14.0).

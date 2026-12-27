@@ -2,6 +2,7 @@
 //! nazwy rozwiązuje `bind`.
 
 use super::catalog::PolicyCommand;
+use super::geo::GeoKind;
 use super::tsobject::What;
 use super::types::DataType;
 
@@ -86,6 +87,16 @@ impl TypeName {
             TypeName::Builtin(d) => Some(*d),
             TypeName::Custom { .. } => None,
         }
+    }
+
+    /// Typ geometryczny podany bez schematu, gdy użytkownik nie ma typu o tej nazwie. Takie nazwy (`point`, `path`, `box`...) doszły dopiero
+    /// w 0.15.0, a w starszym pliku mogą już należeć do typu użytkownika: wtedy znaczą to, co dotąd, więc plik i aplikacja działają dalej.
+    /// Nowych typów o tych nazwach utworzyć się nie da (`ddl::may_name_type`), więc nic, co już zapisane, nie zmieni znaczenia.
+    /// **Kto nie znajdzie typu użytkownika dla [`TypeName::Custom`], pyta tutaj, zanim zgłosi błąd.**
+    pub fn geometric(name: &ObjectName, array: bool) -> Option<DataType> {
+        let kind = name.schema_str().is_none().then(|| GeoKind::from_name(&name.name.text))??;
+        let ty = DataType::Geo(kind);
+        Some(if array { ty.array_of() } else { ty })
     }
 }
 

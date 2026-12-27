@@ -31,7 +31,7 @@ use super::ast::ReturnType;
 use super::routine::{self, Function};
 use super::types::{DataType, Value};
 use super::collation::Derivation;
-use super::{arrayfn, ddl, pg, temp};
+use super::{arrayfn, ddl, geofn, pg, temp};
 use crate::btree::{BTree, Iter, Root, Source, prefix_end};
 use crate::error::{Error, Result, no_match, sql_err, sql_err_at};
 use crate::pager::{PageRead, PageWrite, WriteView};
@@ -585,7 +585,9 @@ impl Binder<'_> {
     /// Operator wbudowany; `None` = takiego znaku nie mamy.
     fn standard(&self, symbol: &str, mut args: Vec<Typed>, pos: usize) -> Result<Option<Typed>> {
         if args.len() == 2 {
-            let Some(op) = BinOp::of(symbol) else { return Ok(None) };
+            let Some(op) = BinOp::of(symbol) else {
+                return if geofn::is_symbol(symbol, 2) { geofn::bind(symbol, args).map(Some) } else { Ok(None) };
+            };
             let r = args.remove(1);
             return binary(op, args.remove(0), r).map(Some);
         }
@@ -598,6 +600,7 @@ impl Binder<'_> {
             "~" | "|/" | "||/" => symbol,
             "!!" => "tsquery_not",
             "@" => "abs",
+            _ if geofn::is_symbol(symbol, 1) => return geofn::bind(symbol, args).map(Some),
             _ => return Ok(None),
         };
         self.call_with(None, function, args, false, pos).map(Some)

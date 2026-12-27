@@ -1737,11 +1737,9 @@ pub fn resolve_type_name_in(w: &mut WriteView, env: Env, ty: &TypeName) -> Resul
     match ty {
         TypeName::Builtin(d) => Ok(*d),
         TypeName::Custom { name, array } => {
-            let ut = env
-                .shared
-                .objects
-                .resolve_type(&mut *w, env.private, env.search_path(), name)?
-                .ok_or_else(|| crate::error::unknown_type(name))?;
+            let Some(ut) = env.shared.objects.resolve_type(&mut *w, env.private, env.search_path(), name)? else {
+                return TypeName::geometric(name, *array).ok_or_else(|| crate::error::unknown_type(name));
+            };
             if *array && let catalog::UserType::Domain(d) = &ut && d.root_type.is_array() {
                 return Err(sql_err_at("0A000", "arrays of domains over array types are not supported", name.pos()));
             }
@@ -1804,6 +1802,8 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
                 }
                 let d = ut.data_type();
                 Some(if resolved_row_of.is_some() { ReturnType::Record } else { ReturnType::Value(if *array { d.array_of() } else { d }) })
+            } else if let Some(d) = TypeName::geometric(tname, *array) {
+                Some(ReturnType::Value(d))
             } else {
                 let is_rel = env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), tname)?.is_some()
                     || env.shared.objects.resolve_view(&mut *w, env.private, env.search_path(), tname)?.is_some();
@@ -2149,6 +2149,7 @@ pub fn missing(target: &FunctionRef, kind: RoutineKind) -> Error {
                 .iter()
                 .map(|t| match t {
                     TypeName::Builtin(d) => enum_type::display_type_name(d.general()),
+                    TypeName::Custom { name, array } if let Some(d) = TypeName::geometric(name, *array) => enum_type::display_type_name(d),
                     TypeName::Custom { name, array } => {
                         let base = catalog::display_object(name.schema_str().unwrap_or(catalog::DEFAULT_SCHEMA), &name.name.text);
                         if *array { format!("{base}[]") } else { base }

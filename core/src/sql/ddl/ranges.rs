@@ -24,6 +24,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateRange) -> Result<()> {
     if catalog::type_name_taken(&mut *w, &schema, &name.name.text)? {
         return Err(taken(&name.name.text, name.pos()));
     }
+    super::may_name_type(&name.name.text, name.pos())?;
     let (subtype, _) = resolve_type_name(w, env, &c.subtype)?;
     let subtype = subtype.general();
     // schemat wielozakresu sprawdzany tu, tak jak w PostgreSQL: przed resztą opcji
@@ -53,6 +54,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateRange) -> Result<()> {
         Some(m) => m.name.text.clone(),
         None => default_multi_name(&name.name.text),
     };
+    super::may_name_type(&multi_name, c.multirange.as_ref().unwrap_or(name).pos())?;
     let own = multi_schema == schema && multi_name == name.name.text;
     if own || catalog::type_name_taken(&mut *w, &multi_schema, &multi_name)? {
         let e = taken(&multi_name, c.multirange.as_ref().unwrap_or(name).pos());
@@ -143,6 +145,7 @@ pub fn relocate(w: &mut WriteView, env: Env, ut: &UserType, schema: &str, name: 
     if from == to {
         return Ok(());
     }
+    super::may_name_type(&name.text, name.pos)?;
     no_function(w, schema, name)?;
     view::before_type_move(w, env, from, to)?;
     names::moved(w, &Moves::one(Kind::Type, from, to))?;

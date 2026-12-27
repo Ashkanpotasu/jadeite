@@ -1235,7 +1235,10 @@ impl<'a> Parser<'a> {
             let type_name = self.name()?;
             return Ok(TypeName::Custom { name: ObjectName::qualified(schema_name, type_name), array: false });
         }
-        if let Some(ty) = self.builtin_type(&word, pos)? {
+        // co znaczy `point` bez schematu, wiadomo dopiero przy wiązaniu (`TypeName::geometric`)
+        if super::geo::GeoKind::from_name(&word).is_none()
+            && let Some(ty) = self.builtin_type(&word, pos)?
+        {
             return Ok(TypeName::Builtin(ty));
         }
         Ok(TypeName::Custom { name: ObjectName::unqualified(Name { text: word, pos }), array: false })
@@ -1277,6 +1280,7 @@ impl<'a> Parser<'a> {
             "macaddr8" => DataType::MacAddr8,
             "money" => DataType::Money,
             "xml" => DataType::Xml,
+            _ if let Some(kind) = super::geo::GeoKind::from_name(word) => DataType::Geo(kind),
             "json" => DataType::Json,
             "jsonb" => DataType::Jsonb,
             "jsonpath" => DataType::Jsonpath,

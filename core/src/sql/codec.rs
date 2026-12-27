@@ -54,6 +54,7 @@ use super::datetime::TimeTz;
 use super::interval::Interval;
 use super::json::{self, Json, Jsonb};
 use super::money::Money;
+use super::geo::Geometry;
 use super::mac::Mac;
 use super::net::Inet;
 use super::xml::Xml;
@@ -134,6 +135,8 @@ pub fn push_key_collated(out: &mut Vec<u8>, v: &Value, coll: &Collation) {
         }
         Value::Inet(a) => a.push_key(out),
         Value::Mac(a) => out.extend(a.bytes()),
+        // nie bywa kluczem; w tablicy skrótów o równości i tak decyduje porównanie, bo `=` ma tolerancję
+        Value::Geo(_) => {}
         Value::Money(m) => out.extend((m.0 as u64 ^ SIGN).to_be_bytes()),
         Value::Numeric(n) => n.push_key(out),
         Value::Jsonb(j) => j.push_key(out),
@@ -737,6 +740,7 @@ pub(crate) fn put_value(out: &mut Vec<u8>, v: &Value) {
             put_varint(out, j.bytes().len() as u64);
             out.extend(j.bytes());
         }
+        Value::Geo(g) => g.encode(out),
         Value::Interval(i) => {
             for n in [i.months().into(), i.days().into(), i.micros()] {
                 put_varint(out, zigzag(n));
@@ -943,7 +947,7 @@ impl<'a> Reader<'a> {
                 while super::range::skip_key(self, &mut end).ok_or_else(corrupt)? && matches!(t, DataType::Multirange(_)) {}
                 Ok(Value::Null)
             }
-            DataType::Json | DataType::Jsonpath | DataType::Xml | DataType::Record => Err(corrupt()),
+            DataType::Json | DataType::Jsonpath | DataType::Xml | DataType::Record | DataType::Geo(_) => Err(corrupt()),
             t if !t.is_string() && t != DataType::Bytea => {
                 from_integer((u64::from_be_bytes(self.array()?) ^ SIGN) as i64, t)
             }
@@ -1069,6 +1073,7 @@ impl<'a> Reader<'a> {
             DataType::Jsonpath => self.string().map(Value::Jsonpath),
             DataType::Money => self.zigzag().map(|n| Value::Money(Money(n))),
             DataType::Xml => self.string().map(|s| Value::Xml(Xml::trusted(s))),
+            DataType::Geo(k) => Geometry::decode(self, k).map(Value::from),
             DataType::Jsonb => {
                 let n = self.len()?;
                 Jsonb::from_stored(self.bytes(n)?).map(Value::Jsonb).ok_or_else(corrupt)

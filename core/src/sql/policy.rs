@@ -380,7 +380,7 @@ impl Rules {
         }
         let binding = Binding::begin(&self.table)?;
         let _guard = privileges::guard(self.guard);
-        let _literals = zone::literals(zone::Literals::Utc);
+        let _literals = zone::literals(zone::Literals::View);
         let tables = own_scope(&self.table);
         // polityka nie widzi parametrów, zmiennych ani WITH instrukcji
         let b = Binder { tables: &tables, level: b.level + 1, ..Binder::plain(&[], b.now, b.session) };

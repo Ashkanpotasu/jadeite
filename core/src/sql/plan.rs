@@ -681,7 +681,7 @@ impl<'a> Context<'a> {
             return Err(sql_err_at("54001", "views are nested too deeply", pos));
         }
         let cx = Context { outer: None, ctes: None, params: &[], level: self.level + 1, deepest: None, vars: None, ..*self };
-        let _literals = zone::literals(zone::Literals::Utc);
+        let _literals = zone::literals(zone::Literals::View);
         let _guard = privileges::as_owner(self.session, v)?;
         let _plain = Plain::new(self.session);
         let planned = match self.session.recorder() {

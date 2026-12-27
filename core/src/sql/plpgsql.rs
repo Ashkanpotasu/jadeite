@@ -483,6 +483,7 @@ impl Code {
                                 let d = ut.data_type();
                                 SlotType::Is(if *array { d.array_of() } else { d })
                             }
+                            Ok(None) if let Some(d) = TypeName::geometric(name, *array) => SlotType::Is(d),
                             Ok(None) | Err(_) if *array => match columns_of(session, name) {
                                 Ok(_) => return Err(sql_err_at("0A000", "an array of rows is not supported yet", name.pos())),
                                 Err(_) => return Err(crate::error::unknown_type(name)),
@@ -1245,7 +1246,7 @@ impl Run<'_> {
                 let name = place.field.as_ref().unwrap_or(&self.code.vars[place.var].name);
                 return Ok(Some((super::exec::assign_part(&b, names.bind(place)?.0, ty, subs, e, name)?, ty)));
             }
-            let Some(elem) = ty.element() else {
+            let Some(elem) = ty.subscript_type() else {
                 return Err(sql_err("42804", format!("cannot subscript type {} because it does not support subscripting", ty.shown())));
             };
             let (parts, bounds) = b.subscripts(subs, true)?;
@@ -1257,7 +1258,7 @@ impl Run<'_> {
                 return Err(sql_err("42804", format!("subscripted assignment to \"{}\" requires type {} but expression is of type {}", self.code.vars[place.var].name, to.shown(), from.shown())));
             }
             let value = Bound::Cast { expr: Box::new(value), to, explicit: false };
-            return Ok(Some((arrayfn::assign(names.bind(place)?.0, parts, bounds, value, ty).0, ty)));
+            return Ok(Some((arrayfn::assign(names.bind(place)?.0, parts, bounds, value, ty)?.0, ty)));
         }
         let bound = b.bind(e)?;
         let bound = match want {

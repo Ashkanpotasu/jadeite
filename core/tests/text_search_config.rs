@@ -262,6 +262,12 @@ fn names_follow_the_search_path() {
     // widok pamięta to, co znaczyła nazwa przy tworzeniu
     all(s, &["CREATE VIEW public.v AS SELECT to_tsvector('c', 'cats') x", "SET search_path = a"]);
     assert_eq!(one(s, "SELECT x FROM public.v"), "'cat':1");
+    // a nazwa, która jest dopiero danymi, znaczy to, co w sesji czytającej widok
+    run(s, "CREATE VIEW public.late AS SELECT to_tsvector(x::regconfig, 'cats') AS w FROM (VALUES ('c'), ('b.c')) v(x)");
+    assert_eq!(rows(s, "SELECT w FROM public.late"), ["'cats':1", "'cat':1"]);
+    run(s, "SET search_path = b, a");
+    assert_eq!(rows(s, "SELECT w FROM public.late"), ["'cat':1", "'cat':1"]);
+    all(s, &["DROP VIEW public.late", "SET search_path = a"]);
     fails(s, "DROP SCHEMA b", "2BP01", "text search configuration b.c");
     all(s, &["DROP SCHEMA b CASCADE", "ALTER SCHEMA a RENAME TO aa", "SET search_path = aa", "CREATE TEXT SEARCH CONFIGURATION simple (COPY = english)"]);
     fails(s, "SELECT x FROM public.v", "42P01", "");

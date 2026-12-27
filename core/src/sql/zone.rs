@@ -223,6 +223,9 @@ pub enum Literals {
     Session,
     /// W UTC: teksty zapisane w katalogu (widoki, CHECK, DEFAULT, indeksy) muszą znaczyć to samo w każdej sesji.
     Utc,
+    /// Jak [`Utc`](Literals::Utc), w zapytaniu widoku i warunku polityki. Tam tekst zamieniany na `regconfig` dopiero przy wykonaniu
+    /// (`x::regconfig`) szuka nazwy na ścieżce sesji, jak w PostgreSQL.
+    View,
     /// Przy tworzeniu takiego tekstu: błąd, gdy w UTC literał znaczyłby co innego niż w strefie sesji.
     Stored,
 }
@@ -292,6 +295,11 @@ pub fn is_storing() -> bool {
 /// Czy wiązane wyrażenie jest zapisane w katalogu albo właśnie tam trafia?
 pub fn is_stored() -> bool {
     LITERALS.get() != Literals::Session
+}
+
+/// Czy to, co powstaje w trakcie wykonania, ma szukać nazw na ścieżce sesji? Tylko opisy tabel i domen są wspólne dla wszystkich ścieżek.
+pub fn uses_session_path() -> bool {
+    matches!(LITERALS.get(), Literals::Session | Literals::View)
 }
 
 /// Zamienia literał na wartość zgodnie z [`Literals`].

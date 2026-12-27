@@ -2097,7 +2097,7 @@ fn part_type(ty: DataType, path: &[Subscript]) -> DataType {
         } else {
             let (subs, after) = rest.split_at(rest.iter().position(|s| matches!(s, Subscript::Field(_))).unwrap_or(rest.len()));
             rest = after;
-            if subs.iter().any(|s| matches!(s, Subscript::Slice(..))) { Some(ty) } else { ty.element() }
+            if subs.iter().any(|s| matches!(s, Subscript::Slice(..))) { Some(ty) } else { ty.subscript_type() }
         };
         match next {
             Some(t) => ty = t,
@@ -4233,7 +4233,7 @@ fn assign_path(at: &mut PathTarget, old: Bound, ty: DataType, path: &[Subscript]
         let value = assign_path(at, part, shape.fields[index].ty, &path[1..], &f.text)?;
         return Ok(Bound::Record(Box::new(RecordOp::Set { expr: old, index, value, shape })));
     }
-    let Some(elem) = ty.element() else {
+    let Some(elem) = ty.subscript_type() else {
         let msg = format!("cannot subscript type {} because it does not support subscripting", enum_type::display_type_name(ty));
         return Err(sql_err_at("42804", msg, at.column.pos));
     };
@@ -4246,7 +4246,7 @@ fn assign_path(at: &mut PathTarget, old: Bound, ty: DataType, path: &[Subscript]
         false => arrayfn::subscript((old.clone(), Ty::Is(ty), Derivation::for_ty(Ty::Is(ty))), parts.clone(), bounds.clone())?.0,
     };
     let value = assign_path(at, part, if slice { ty } else { elem }, rest, name)?;
-    Ok(arrayfn::assign(old, parts, bounds, value, ty).0)
+    Ok(arrayfn::assign(old, parts, bounds, value, ty)?.0)
 }
 
 /// Przypisania z SET (UPDATE, MERGE, ON CONFLICT): kolumna tabeli i wyrażenie po `remap`. `plain` wiąże wartości domyślne.

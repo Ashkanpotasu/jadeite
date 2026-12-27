@@ -186,7 +186,7 @@ the same name and disappear when the connection closes. `ON COMMIT PRESERVE ROWS
 `smallint`, `integer`, `bigint`, `numeric(p,s)`, `real`, `double precision`, `boolean`, `text`, `varchar(n)`,
 `char(n)`, `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, `interval` (with fields and precision, e.g.
 `interval day to second(3)`), `json`, `jsonb`, `jsonpath`, `tsvector`, `tsquery`, `vector(n)`, `halfvec(n)`, `sparsevec(n)`,
-`bit(n)`, `bit varying(n)`, user-defined `ENUM` types and `DOMAIN`s (0.10.0), composite types `CREATE TYPE ... AS (...)` (0.12.0), range and multirange types such as `daterange` and `int4multirange` (0.12.0), your own range types `CREATE TYPE span AS RANGE (subtype = time)` (0.14.0), network addresses `inet` and `cidr` (0.12.0), `macaddr` and `macaddr8` (0.14.0), `time with time zone` (0.12.0), `money` and `xml` (0.13.0), and arrays of any of them (0.3.0).
+`bit(n)`, `bit varying(n)`, user-defined `ENUM` types and `DOMAIN`s (0.10.0), composite types `CREATE TYPE ... AS (...)` (0.12.0), range and multirange types such as `daterange` and `int4multirange` (0.12.0), your own range types `CREATE TYPE span AS RANGE (subtype = time)` (0.14.0), network addresses `inet` and `cidr` (0.12.0), `macaddr` and `macaddr8` (0.14.0), `time with time zone` (0.12.0), `money` and `xml` (0.13.0), [geometric types](#geometric-types) such as `point` and `polygon` (0.15.0), and arrays of any of them (0.3.0).
 
 Bit strings support `B'1010'` and `X'A5'` literals, `&`, `|`, `#`, `~`, `<<`, `>>`, `||`, `length`, `bit_count`, `get_bit`, `set_bit` and casts
 to and from integers.
@@ -216,6 +216,22 @@ SELECT tag FROM post, unnest(post.tags) tag;
 - Full JDBC support (`createArrayOf`, `setArray`, `getArray`, `setObject`/`getObject` with Java arrays) and Hibernate
   array mappings (`List<String>`, `String[]`, `int[]`) with Flyway and Liquibase.
 - GIN indexes (`USING gin (tags)` / `array_ops`) for `@>`, `<@`, `&&` and `=`.
+
+### Geometric types
+
+`point`, `line`, `lseg` (line segment), `box`, `path`, `polygon` and `circle` (0.15.0) work as in PostgreSQL. They describe shapes on a flat plane, not on the globe.
+
+```sql
+CREATE TABLE shop (id INT PRIMARY KEY, name TEXT, place POINT, area POLYGON);
+INSERT INTO shop VALUES (1, 'Bakery', '(2,3)', '((0,0),(4,0),(4,4),(0,4))');
+
+SELECT name, place <-> point '(0,0)' AS distance FROM shop ORDER BY distance;
+SELECT name FROM shop WHERE place <@ box '(0,0),(5,5)';       -- inside
+SELECT name FROM shop WHERE area && polygon '((3,3),(9,3),(9,9))'; -- overlap
+UPDATE shop SET place[0] = 2.5;                               -- x coordinate
+```
+
+All operators and functions of PostgreSQL for these types are available. In Java, read them with `getString` or `getObject` (text such as `(2,3)`) and write them with a cast: `INSERT INTO shop (place) VALUES (?::point)`.
 
 ### Collations
 

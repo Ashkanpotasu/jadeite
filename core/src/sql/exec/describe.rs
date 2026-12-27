@@ -9,6 +9,7 @@
 use std::cell::{Cell, RefCell};
 
 use super::*;
+use super::super::geo::GeoKind;
 use crate::sql::array::{Array, Dimension};
 use crate::sql::datetime::{DAY, TimeTz};
 use crate::sql::domain::{self, DomainMap};
@@ -192,6 +193,7 @@ impl Open {
                     _ if type_name == "macaddr8" => DataType::MacAddr8,
                     _ if type_name == "money" => DataType::Money,
                     _ if type_name == "xml" => DataType::Xml,
+                    _ if let Some(kind) = GeoKind::from_name(&type_name) => DataType::Geo(kind),
                     _ if type_name == "refcursor" => DataType::RefCursor,
                     _ if type_name == "regconfig" => DataType::Reg(RegKind::Config),
                     _ if type_name == "regdictionary" => DataType::Reg(RegKind::Dictionary),

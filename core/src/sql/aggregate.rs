@@ -480,6 +480,9 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateAggregate) -> Result<()> {
 fn type_text(w: &mut WriteView, env: Env, written: &TypeName, ty: DataType) -> Result<String> {
     let TypeName::Custom { name, array } = written else { return Ok(enum_type::display_type_name(ty)) };
     let found = env.shared.objects.resolve_type(&mut *w, env.private, env.search_path(), name)?;
+    if found.is_none() && TypeName::geometric(name, *array).is_some() {
+        return Ok(enum_type::display_type_name(ty));
+    }
     let t = found.ok_or_else(|| sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()))?;
     Ok(format!("{}.{}{}", quote_ident(t.schema()), quote_ident(t.name()), if *array { "[]" } else { "" }))
 }

@@ -6,6 +6,23 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
+## [0.15.0] – unreleased
+
+**Upgrading from 0.14.0:** open the database with 0.15.0; no conversion is needed. Creating or altering schema objects upgrades the file to format 31, which 0.14.0 cannot open, so make a backup first.
+
+### Added
+
+- **Geometric types** `point`, `line`, `lseg`, `box`, `path`, `polygon` and `circle`, also as arrays, with the operators and functions of PostgreSQL: distance `<->`, containment `@>` and `<@`, overlap `&&`, intersection `#`, `?#`, moving and scaling with `+ - * /`, `area`, `center`, `diameter`, `height`, `length`, `npoints`, `pclose`, `popen` and the conversions between the types. `p[0]` and `p[1]` read and change the coordinates of a point: `UPDATE shop SET place[0] = 21.0`. In Java, `getString` and `getObject` return the text of PostgreSQL, such as `(1,2)`. Indexes on these types are not available yet; an index on a coordinate is: `CREATE INDEX ON shop ((place[0]))`.
+
+### Changed
+
+- New user-defined types cannot be named `point`, `line`, `lseg`, `box`, `path`, `polygon` or `circle` (`0A000`). A database that already has such a type keeps working: there the name without a schema still means your type, and `pg_catalog.point` the built-in one.
+
+### Fixed
+
+- Renaming a type, or moving it to another schema, broke `CHECK`, `DEFAULT` and other stored expressions that use it in front of a literal (`mood 'ok'` instead of `'ok'::mood`): inserting into the table failed with `42704`. `DROP TYPE` did not notice such expressions either.
+- `x::regconfig` in a view failed with `42704` when `x` contained the name of your own text search configuration without its schema. It now uses the `search_path` of the session that reads the view.
+
 ## [0.14.0] – 2026-12-27
 
 **Upgrading from 0.13.0:** open the database with 0.14.0; no conversion is needed. The first change of any data upgrades the file to format 30, which 0.13.0 cannot open, so make a backup first.

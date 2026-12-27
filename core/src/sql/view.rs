@@ -1628,7 +1628,7 @@ fn resolve(b: &Binder, v: &View, op: Op, instead: Instead, above: bool, depth: u
         }
     }
     let level = {
-        let _literals = zone::literals(zone::Literals::Utc);
+        let _literals = zone::literals(zone::Literals::View);
         let _guard = b.session.map(|s| privileges::as_owner(s, v)).transpose()?;
         let _plain = b.session.map(Plain::new);
         bind_level(b, &v.query, op != Op::Delete)?

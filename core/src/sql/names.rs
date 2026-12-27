@@ -19,6 +19,7 @@ use super::ast::Expr;
 use super::catalog::{self, Part, UserType};
 use super::exec::Env;
 use super::expr::{parse_regclass, stored_path};
+use super::geo::GeoKind;
 use super::lexer::{Tok, Token, is_operator, tokenize};
 use super::operator;
 use super::parser::{parse_expr, quote_ident};
@@ -174,6 +175,21 @@ fn closing(tokens: &[Token], open: usize) -> usize {
     tokens.len()
 }
 
+/// Czy nazwa `tokens[first..=last]` stoi przed literałem jako jego typ (`mood 'ok'`)? Wątpliwości rozstrzyga to, czy taki typ istnieje.
+fn names_literal(tokens: &[Token], before: Option<&Token>, first: usize, last: usize) -> bool {
+    if !matches!(tokens.get(last + 1), Some(Token { tok: Tok::String(_), .. })) {
+        return false;
+    }
+    match &tokens[first].tok {
+        // `AT TIME ZONE 'x'`, `LIKE 'x' ESCAPE 'y'` i słowa kluczowe
+        Tok::Word(w) if first == last => {
+            let zone = w == "zone" && matches!(before, Some(Token { tok: Tok::Word(b), .. }) if b == "time");
+            !zone && w != "escape" && quote_ident(w) == *w
+        }
+        _ => true,
+    }
+}
+
 fn find(text: &str) -> Result<Vec<Found>> {
     let tokens = tokenize(text)?;
     let mut out = Vec::new();
@@ -223,6 +239,8 @@ fn find(text: &str) -> Result<Vec<Found>> {
                 continue;
             }
             Kind::Function
+        } else if names_literal(&tokens, before, first, last) {
+            Kind::Type
         } else {
             continue;
         };
@@ -465,6 +483,13 @@ fn anchor_from(w: &mut WriteView, path: &[String], schema: &str, text: &str) -> 
         // Nazwę, której ścieżka sesji nie widzi, znajdzie później ścieżka zapisanych wyrażeń, więc ona też musi dostać schemat:
         // inaczej przejąłby ją obiekt o tej nazwie utworzony kiedyś w `schema`.
         let found = match resolve(w, path, &f)? {
+            // sesja ma na myśli typ wbudowany, a zapisany tekst trafiłby na typ użytkownika sprzed 0.15.0 (`TypeName::geometric`)
+            None if f.kind == Kind::Type && GeoKind::from_name(&f.name).is_some() => {
+                if resolve(w, &stored_path(schema), &f)?.is_some() {
+                    edits.push((f.start, f.end, shown(Kind::Type, Some("pg_catalog"), &f.name)));
+                }
+                continue;
+            }
             None => resolve(w, &stored_path(schema), &f)?,
             found => found,
         };

@@ -652,3 +652,34 @@ fn qualified_functions_and_operator_classes_in_indexes() {
         assert_eq!(db.execute(sql, &[]).unwrap_err().sqlstate(), code, "{sql}");
     }
 }
+
+/// Typ podany przed literałem (`mood 'ok'`) też idzie w zapisanych wyrażeniach za zmianą nazwy i schematu typu.
+#[test]
+fn type_before_a_literal_follows_the_type() {
+    let db = Db::memory().unwrap();
+    let run = |sql: &str| db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TYPE mood AS ENUM ('ok', 'bad')",
+        "CREATE TYPE zone AS ENUM ('UTC')",
+        "CREATE TABLE app.t (id int PRIMARY KEY, m mood DEFAULT mood 'ok', at timestamptz, CHECK (m <> mood 'bad'), CHECK (at AT TIME ZONE 'UTC' > timestamp '2000-01-01'))",
+        "CREATE VIEW v AS SELECT id, mood 'ok' AS k FROM app.t",
+        "ALTER TYPE mood RENAME TO feeling",
+        "INSERT INTO app.t (id) VALUES (1)",
+        "ALTER TYPE feeling SET SCHEMA app",
+        "ALTER TYPE zone RENAME TO area",
+        "INSERT INTO app.t (id, at) VALUES (2, now())",
+        "ALTER TYPE app.feeling RENAME VALUE 'bad' TO 'awful'",
+        "INSERT INTO app.t (id) VALUES (3)",
+    ] {
+        run(sql);
+    }
+    let e = db.execute("INSERT INTO app.t VALUES (4, 'awful')", &[]).unwrap_err();
+    assert_eq!(e.sqlstate(), "23514");
+    assert_eq!(db.query("SELECT * FROM v WHERE k = 'ok'", &[]).unwrap().count(), 3);
+    // typ użyty tylko w ten sposób też trzyma zależność
+    run("CREATE TYPE lone AS ENUM ('x')");
+    run("CREATE TABLE w (a text CHECK (a <> (lone 'x')::text))");
+    assert_eq!(db.execute("DROP TYPE lone", &[]).unwrap_err().sqlstate(), "2BP01");
+    db.check_integrity().unwrap();
+}

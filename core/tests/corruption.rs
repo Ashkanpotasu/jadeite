@@ -53,6 +53,8 @@ const SETUP: &[&str] = &[
     "CREATE INDEX hosts_c ON hosts (c, z DESC)",
     "CREATE TABLE macs (m macaddr PRIMARY KEY, l macaddr8 UNIQUE, a macaddr[])",
     "INSERT INTO macs SELECT ('08:00:2b:01:02:' || to_hex(g + 16))::macaddr, ('08:00:2b:01:02:' || to_hex(g + 16))::macaddr8, ARRAY[macaddr '1:2:3:4:5:6'] FROM generate_series(1, 30) g",
+    "CREATE TABLE shapes (id int PRIMARY KEY, p point, s lseg, h path, b box, g polygon, l line, c circle, a box[])",
+    "INSERT INTO shapes SELECT g, point(g, -g), lseg(point(g, 0), point(0, g)), '[(1,2),(3,4),(5,6)]', box(point(g, g), point(0, 1)), polygon(g + 2, circle '<(1,2),3>'), line(point(0, 0), point(g, 1)), circle(point(g, g), g), ARRAY[box '(1,1),(0,0)', NULL] FROM generate_series(1, 30) g",
     "INSERT INTO hosts SELECT inet '10.0.0.0/8' + g, network(set_masklen(inet '::ffff:0:0' + g, g)), timetz '10:00+02' + g * interval '1 min', ARRAY[inet '1.1.1.1' + g], ARRAY[timetz '10:00-03:30'] FROM generate_series(1, 30) g",
     "CREATE TABLE booked (r int4range PRIMARY KEY, d daterange, n numrange UNIQUE, m tstzmultirange, list int8range[])",
     "CREATE INDEX booked_m ON booked (m, d DESC)",

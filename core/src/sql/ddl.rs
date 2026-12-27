@@ -13,6 +13,7 @@ use super::collation::{self, Collation, CollationDef, Provider};
 use super::composite::{self, Attribute, CompositeDef};
 use super::domain::{self, DomainCheck, DomainDef};
 use super::enum_type::{self, EnumDef, EnumLabel};
+use super::geo::GeoKind;
 use super::exec::{self, Checks, Moment, ColumnInfo, Env, add_index_entry, bind_checks, bind_generated, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
 use super::plan::output_name;
 use super::range::RangeKind;
@@ -292,8 +293,19 @@ pub(super) fn users_first(w: &mut WriteView, mut list: Vec<UserType>) -> Result<
     Ok(list)
 }
 
+/// Nazwy typów geometrycznych bez schematu znaczą typ użytkownika tylko w bazach sprzed 0.15.0, które już taki typ mają (`TypeName::geometric`).
+/// Nowy zmieniłby znaczenie nazwy we wszystkim, co zapisano wcześniej (CHECK, DEFAULT, treści funkcji).
+pub(super) fn may_name_type(name: &str, pos: usize) -> Result<()> {
+    if GeoKind::from_name(name).is_none() {
+        return Ok(());
+    }
+    let msg = format!("a user-defined type named \"{name}\" is not supported");
+    Err(sql_err_at("0A000", msg, pos).with_detail("This is the name of a built-in geometric type."))
+}
+
 /// Przenosi albo przemianowuje typ użytkownika razem z jego nazwą w zapisanych wyrażeniach.
 fn move_type(w: &mut WriteView, ut: &UserType, schema: &str, name: &str) -> Result<()> {
+    may_name_type(name, 0)?;
     names::moved(w, &Moves::one(Kind::Type, [ut.schema(), ut.name()], [schema, name]))?;
     // czytany jeszcze raz, bo `moved` mogło poprawić wyrażenia samej domeny
     match catalog::load_type(&mut *w, ut.schema(), ut.name())? {
@@ -1005,11 +1017,9 @@ fn resolve_type_name(w: &mut WriteView, env: Env, ty: &TypeName) -> Result<(Data
     match ty {
         TypeName::Builtin(d) => Ok((*d, None)),
         TypeName::Custom { name, array } => {
-            let ut = env
-                .shared
-                .objects
-                .resolve_type(&mut *w, env.private, env.search_path(), name)?
-                .ok_or_else(|| unknown_type(name))?;
+            let Some(ut) = env.shared.objects.resolve_type(&mut *w, env.private, env.search_path(), name)? else {
+                return TypeName::geometric(name, *array).map(|d| (d, None)).ok_or_else(|| unknown_type(name));
+            };
             match ut {
                 UserType::Enum(def) => {
                     let d = DataType::Enum(def.id);
@@ -4143,6 +4153,7 @@ pub fn create_type(w: &mut WriteView, env: Env, name: &ObjectName, labels: &[Str
     if catalog::type_name_taken(&mut *w, &schema, &name.name.text)? {
         return Err(sql_err_at("42710", format!("type \"{}\" already exists", name.name.text), name.name.pos));
     }
+    may_name_type(&name.name.text, name.name.pos)?;
     let mut seen = HashSet::new();
     for l in labels {
         check_enum_label_len(l, name.name.pos)?;
@@ -4334,6 +4345,7 @@ pub fn create_composite(w: &mut WriteView, env: Env, name: &ObjectName, specs: &
     if catalog::type_name_taken(&mut *w, &schema, &name.name.text)? {
         return Err(sql_err_at("42710", format!("type \"{}\" already exists", name.name.text), name.name.pos));
     }
+    may_name_type(&name.name.text, name.name.pos)?;
     if specs.len() > composite::MAX_ATTRIBUTES {
         return Err(sql_err("54011", format!("tables can have at most {} columns", composite::MAX_ATTRIBUTES)));
     }
@@ -4493,6 +4505,7 @@ pub fn create_domain(
     if catalog::type_name_taken(&mut *w, &schema, &name.name.text)? {
         return Err(sql_err_at("42710", format!("type \"{}\" already exists", name.name.text), name.name.pos));
     }
+    may_name_type(&name.name.text, name.name.pos)?;
     let (base_type, _) = resolve_type_name(w, env, ty)?;
     if base_type.element().unwrap_or(base_type) == DataType::Record {
         return Err(sql_err_at("42804", format!("\"{}\" is not a valid base type for a domain", base_type.shown()), name.name.pos));

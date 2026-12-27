@@ -459,7 +459,7 @@ fn int(v: &Value) -> Result<i64> {
 
 /// Rzutowanie tekstu, który nie jest literałem, na `regconfig` albo `regdictionary`.
 pub fn to_reg(e: Typed, to: DataType) -> Result<Typed> {
-    let path = if zone::is_stored() { None } else { tsobject::current_path() };
+    let path = if zone::uses_session_path() { tsobject::current_path() } else { None };
     let mut b = call(TsFn::ToReg { to, path: path.unwrap_or_else(|| [].into()) }, vec![e.0], to);
     b.0 = stable(b.0);
     Ok(b)

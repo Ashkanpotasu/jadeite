@@ -15,6 +15,8 @@ use super::expr::{Bound, Ty, Typed, coerce, output, typed};
 use super::func::{Call, Scalar, random, seed};
 use super::interval::{self, IntervalFields};
 use super::money::{self, MoneyFn};
+use super::geo::GeoKind;
+use super::geofn::{self, GeoFn};
 use super::mac::{self, MacFn};
 use super::net::{self, NetFn};
 use super::xmlfn::{self, XmlFn};
@@ -46,6 +48,13 @@ const NET: DataType = DataType::Inet;
 const CID: DataType = DataType::Cidr;
 const XML: DataType = DataType::Xml;
 const XMLS: DataType = DataType::Xml.array_of();
+const PNT: DataType = DataType::Geo(GeoKind::Point);
+const SEG: DataType = DataType::Geo(GeoKind::Segment);
+const PTH: DataType = DataType::Geo(GeoKind::Path);
+const BOX: DataType = DataType::Geo(GeoKind::Box);
+const POL: DataType = DataType::Geo(GeoKind::Polygon);
+const LIN: DataType = DataType::Geo(GeoKind::Line);
+const CIR: DataType = DataType::Geo(GeoKind::Circle);
 const TXTS: DataType = DataType::Text.array_of();
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -71,6 +80,7 @@ pub enum F {
     /// Funkcje i operatory adresów.
     Net(NetFn),
     Mac(MacFn),
+    Geo(GeoFn),
     Money(MoneyFn),
     Xml(XmlFn),
 }
@@ -157,6 +167,32 @@ const TABLE: &[Row] = &[
     ("hostmask", &[NET], NET, F::Net(NetFn::HostMask)), ("netmask", &[NET], NET, F::Net(NetFn::NetMask)), ("masklen", &[NET], I4, F::Net(NetFn::MaskLen)),
     ("network", &[NET], CID, F::Net(NetFn::Network)), ("inet_merge", &[NET, NET], CID, F::Net(NetFn::Merge)),
     ("trunc", &[DataType::MacAddr], DataType::MacAddr, F::Mac(MacFn::Trunc)), ("trunc", &[DataType::MacAddr8], DataType::MacAddr8, F::Mac(MacFn::Trunc)),
+    ("area", &[BOX], F8, F::Geo(GeoFn::Area)), ("area", &[PTH], F8, F::Geo(GeoFn::Area)), ("area", &[CIR], F8, F::Geo(GeoFn::Area)),
+    ("width", &[BOX], F8, F::Geo(GeoFn::Extent { vertical: false })), ("height", &[BOX], F8, F::Geo(GeoFn::Extent { vertical: true })),
+    ("diagonal", &[BOX], SEG, F::Geo(GeoFn::Convert(GeoKind::Segment))), ("bound_box", &[BOX, BOX], BOX, F::Geo(GeoFn::BoundBox)),
+    ("diameter", &[CIR], F8, F::Geo(GeoFn::Diameter)), ("radius", &[CIR], F8, F::Geo(GeoFn::Radius)),
+    ("center", &[BOX], PNT, F::Geo(GeoFn::Center)), ("center", &[CIR], PNT, F::Geo(GeoFn::Center)),
+    ("length", &[SEG], F8, F::Geo(GeoFn::Length)), ("length", &[PTH], F8, F::Geo(GeoFn::Length)),
+    ("npoints", &[PTH], I4, F::Geo(GeoFn::Points)), ("npoints", &[POL], I4, F::Geo(GeoFn::Points)),
+    ("isclosed", &[PTH], BOO, F::Geo(GeoFn::IsClosed(true))), ("isopen", &[PTH], BOO, F::Geo(GeoFn::IsClosed(false))),
+    ("pclose", &[PTH], PTH, F::Geo(GeoFn::Close(true))), ("popen", &[PTH], PTH, F::Geo(GeoFn::Close(false))),
+    ("slope", &[PNT, PNT], F8, F::Geo(GeoFn::Slope)),
+    ("isvertical", &[PNT, PNT], BOO, F::Geo(GeoFn::Level { vertical: true })), ("ishorizontal", &[PNT, PNT], BOO, F::Geo(GeoFn::Level { vertical: false })),
+    ("isvertical", &[SEG], BOO, F::Geo(GeoFn::Level { vertical: true })), ("ishorizontal", &[SEG], BOO, F::Geo(GeoFn::Level { vertical: false })),
+    ("isvertical", &[LIN], BOO, F::Geo(GeoFn::Level { vertical: true })), ("ishorizontal", &[LIN], BOO, F::Geo(GeoFn::Level { vertical: false })),
+    ("isparallel", &[SEG, SEG], BOO, F::Geo(GeoFn::Parallel)), ("isparallel", &[LIN, LIN], BOO, F::Geo(GeoFn::Parallel)),
+    ("isperp", &[SEG, SEG], BOO, F::Geo(GeoFn::Perpendicular)), ("isperp", &[LIN, LIN], BOO, F::Geo(GeoFn::Perpendicular)),
+    ("point", &[F8, F8], PNT, F::Geo(GeoFn::MakePoint)), ("point", &[SEG], PNT, F::Geo(GeoFn::Center)), ("point", &[BOX], PNT, F::Geo(GeoFn::Center)),
+    ("point", &[POL], PNT, F::Geo(GeoFn::Center)), ("point", &[CIR], PNT, F::Geo(GeoFn::Center)),
+    ("lseg", &[PNT, PNT], SEG, F::Geo(GeoFn::Make(GeoKind::Segment))), ("lseg", &[BOX], SEG, F::Geo(GeoFn::Convert(GeoKind::Segment))),
+    ("line", &[PNT, PNT], LIN, F::Geo(GeoFn::Make(GeoKind::Line))),
+    ("box", &[PNT, PNT], BOX, F::Geo(GeoFn::Make(GeoKind::Box))), ("box", &[PNT], BOX, F::Geo(GeoFn::Convert(GeoKind::Box))),
+    ("box", &[POL], BOX, F::Geo(GeoFn::Convert(GeoKind::Box))), ("box", &[CIR], BOX, F::Geo(GeoFn::Convert(GeoKind::Box))),
+    ("path", &[POL], PTH, F::Geo(GeoFn::Convert(GeoKind::Path))),
+    ("polygon", &[BOX], POL, F::Geo(GeoFn::Convert(GeoKind::Polygon))), ("polygon", &[PTH], POL, F::Geo(GeoFn::Convert(GeoKind::Polygon))),
+    ("polygon", &[CIR], POL, F::Geo(GeoFn::Convert(GeoKind::Polygon))), ("polygon", &[I4, CIR], POL, F::Geo(GeoFn::RegularPolygon)),
+    ("circle", &[PNT, F8], CIR, F::Geo(GeoFn::MakeCircle)), ("circle", &[BOX], CIR, F::Geo(GeoFn::Convert(GeoKind::Circle))),
+    ("circle", &[POL], CIR, F::Geo(GeoFn::Convert(GeoKind::Circle))),
     ("macaddr8_set7bit", &[DataType::MacAddr8], DataType::MacAddr8, F::Mac(MacFn::SetSeventhBit)),
     ("inet_same_family", &[NET, NET], BOO, F::Net(NetFn::SameFamily)),
     ("set_masklen", &[NET, I4], NET, F::Net(NetFn::SetMaskLen)), ("set_masklen", &[CID, I4], CID, F::Net(NetFn::SetMaskLen)),
@@ -291,6 +327,11 @@ fn call(f: F, args: Vec<Bound>, t: DataType, d: Derivation) -> Typed {
     (Bound::Call(Box::new(Call { f: Scalar::Table(f), args, collation: Collation::default(), stable: false })), Ty::Is(t), d)
 }
 
+/// Operator albo indeks na figurze, już z wybranym wariantem.
+pub fn geometric(f: GeoFn, args: Vec<Bound>, result: DataType) -> Typed {
+    call(F::Geo(f), args, result, Derivation::None)
+}
+
 /// `pg_typeof`: typ jako `regtype`. Spis obiektów jest potrzebny tylko typom użytkownika.
 pub fn type_of(ty: Ty, session: Option<&dyn super::expr::Lookup>) -> Result<Typed> {
     let own = |t: DataType| matches!(t.element().unwrap_or(t), DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_));
@@ -328,6 +369,7 @@ pub fn cast_target(name: &str) -> Option<DataType> {
         "bytea" => BYT,
         "money" => DataType::Money,
         "xml" => DataType::Xml,
+        _ if let Some(kind) = GeoKind::from_name(name) => DataType::Geo(kind),
         "json" => DataType::Json,
         "jsonb" => DataType::Jsonb,
         _ => return None,
@@ -344,6 +386,7 @@ pub fn eval(f: F, v: &[Value]) -> Result<Value> {
     match f {
         F::Xml(f) if xmlfn::takes_nulls(f) => return xmlfn::eval(f, v),
         F::QuoteNullable if v[0].is_null() => return Ok(Value::Text("NULL".into())),
+        F::Geo(GeoFn::SetPart) => return geofn::set_part(v),
         F::CountNulls(present) => return Ok(count(v.iter().filter(|v| v.is_null() != present).count())),
         F::Overlaps => return overlaps(v),
         F::SetConfig => {
@@ -373,6 +416,7 @@ pub fn eval(f: F, v: &[Value]) -> Result<Value> {
     match f {
         F::Net(f) => net::eval(f, v),
         F::Mac(f) => mac::eval(f, v),
+        F::Geo(f) => geofn::eval(f, v),
         F::Money(f) => money::eval(f, v),
         F::Xml(f) => xmlfn::eval(f, v),
         F::CurrentSetting => {
@@ -1175,6 +1219,7 @@ mod tests {
                 DataType::Inet => ["0.0.0.0/0", "255.255.255.255", "::/0", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/127"].map(|s| Value::Inet(super::net::Inet::parse(s, false).unwrap())).to_vec(),
                 DataType::Cidr => vec![Value::Inet(super::net::Inet::parse("10.1/16", true).unwrap())],
                 DataType::MacAddr => vec![Value::Mac(mac::Mac::new([0xff; 6]))],
+                DataType::Geo(k) => geofn::samples(k),
                 DataType::MacAddr8 => vec![Value::Mac(mac::Mac::new8([0x80; 8]))],
                 DataType::Money => vec![Value::Money(money::Money(i64::MIN)), Value::Money(money::Money(i64::MAX)), Value::Money(money::Money(101))],
                 DataType::Oid => vec![Value::Oid(0), Value::Oid(u32::MAX)],

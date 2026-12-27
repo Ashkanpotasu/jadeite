@@ -41,6 +41,7 @@ use super::interval::{self, Interval, IntervalFields};
 use super::jsonfn::{self, JsonCall};
 use super::tsfn::{self, TsCall, TsFn};
 use super::range::RangeKind;
+use super::geofn;
 use super::rangefn;
 use super::vecfn::{self, VecCall};
 use super::sets::Ctes;
@@ -962,6 +963,10 @@ pub fn comparable(op: &str, l: Typed, r: Typed) -> Result<(Typed, Typed)> {
     let before = (l.1, r.1);
     let (l, r) = unify(l, r)?;
     match (l.1, r.1) {
+        (Ty::Is(a), Ty::Is(b)) if geofn::is_geo(a) || geofn::is_geo(b) => {
+            geofn::check_comparable(op, a, b)?;
+            Ok((l, r))
+        }
         // w PostgreSQL porównania tablic wymagają tego samego typu elementów (`anyarray = anyarray`)
         (Ty::Is(a), Ty::Is(b)) if a.is_array() || b.is_array() => {
             let (Some(ea), Some(eb)) = (a.element(), b.element()) else { return Err(no_operator(op, before.0, before.1)) };
@@ -1712,7 +1717,7 @@ impl<'a> Binder<'a> {
                 let right = (Bound::Agg(0), Ty::Is(ty), right_deriv);
                 let sign = named.as_deref();
                 let standard = at(self.standard_operator(*op, sign, &e, &right), *pos)?;
-                let Some(op) = standard.filter(|op| op.compares()) else {
+                let Some(op) = standard.filter(|op| op.compares() && !geofn::handles_op(*op, e.1, right.1)) else {
                     let (test, expr) = at(Quantifier::new(&self.operation(standard, sign, *op, *pos), *all, e, ty, right.2, false), *pos)?;
                     return Ok(typed(Bound::Subquery(Box::new(Subquery::new(SubqueryKind::Test { expr, test }, plan))), BOOL));
                 };
@@ -1994,6 +1999,7 @@ impl<'a> Binder<'a> {
                 let coll = d.resolve("=")?;
                 Ok((Bound::NullIf(Box::new(l.0), Box::new(r.0), coll), l.1, d))
             }
+            ("length", 1) if matches!(bound[0].1, Ty::Is(ty) if geofn::is_geo(ty)) => self.table_call(schema, name, bound, pos),
             ("lower" | "upper" | "length" | "char_length" | "character_length", 1) => {
                 let (e, t, d) = output_with_derivation(bound.remove(0))?;
                 if !t.is_string() {
@@ -2077,6 +2083,11 @@ impl<'a> Binder<'a> {
             _ if sqljson::is_function(name) => self.record_call(name, bound),
             _ if jsonfn::is_function(name) => jsonfn::bind_call(name, decay_args(bound)),
             _ if arrayfn::is_function(name) => arrayfn::bind_call(name, decay_args(bound)),
+            // `point('(1,2)')`, `box(prostokąt)`: jak w PostgreSQL to rzutowanie, zanim zacznie się wybór wariantu
+            _ if geofn::is_cast(name, &bound) => match builtin::cast_target(name) {
+                Some(to) => self.explicit_cast(bound.remove(0), to),
+                None => Err(missing()),
+            },
             _ if builtin::is_function(name) => self.table_call(schema, name, decay_args(bound), pos),
             _ if is_advisory(name) => self.advisory(name, decay_args(bound)).map_err(|e| e.unwrap_or_else(missing)),
             _ if schema.is_some() => Err(missing()),
@@ -2840,10 +2851,11 @@ impl<'a> Binder<'a> {
             TypeName::Builtin(d) => Ok(*d),
             TypeName::Custom { name, array } => {
                 let Some(session) = self.session else {
-                    return Err(sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()));
+                    let unknown = || sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos());
+                    return TypeName::geometric(name, *array).ok_or_else(unknown);
                 };
                 let Some(ut) = session.resolve_type(name)? else {
-                    return Err(unknown_type(name));
+                    return TypeName::geometric(name, *array).ok_or_else(|| unknown_type(name));
                 };
                 if let Some(r) = session.recorder() {
                     r.user_type(ut.schema(), ut.name(), name);
@@ -3211,6 +3223,9 @@ pub fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     let l = (l.0, decay(l.1), l.2);
     let r = (r.0, decay(r.1), r.2);
     let jsonb = Ty::Is(DataType::Jsonb);
+    if geofn::handles_op(op, l.1, r.1) {
+        return geofn::bind(op.symbol(), vec![l, r]);
+    }
     if rangefn::handles_op(op, l.1, r.1) {
         return rangefn::bind_op(op, l, r, types);
     }

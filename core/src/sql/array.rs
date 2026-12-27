@@ -53,6 +53,7 @@ fn value_bytes(v: &Value) -> usize {
         Value::Enum(e) => e.label.len(),
         Value::Multirange(m) => m.ranges().len() * 128,
         Value::Range(_) => 128,
+        Value::Geo(g) => g.heap_size(),
         _ => 0,
     };
     std::mem::size_of::<Value>().saturating_add(extra)
@@ -1049,12 +1050,18 @@ impl fmt::Display for Array {
     }
 }
 
+/// Znak między elementami: `,`, a dla `box` `;`, bo w tekście prostokąta jest przecinek.
+fn delimiter(element: DataType) -> char {
+    if element.storage_type() == DataType::Geo(super::geo::GeoKind::Box) { ';' } else { ',' }
+}
+
 impl Array {
     fn write_level(&self, f: &mut fmt::Formatter<'_>, depth: usize, next: &mut usize) -> fmt::Result {
+        let delimiter = delimiter(self.elem);
         f.write_str("{")?;
         for i in 0..self.dims[depth].len {
             if i > 0 {
-                f.write_str(",")?;
+                fmt::Write::write_char(f, delimiter)?;
             }
             if depth + 1 < self.dims.len() {
                 self.write_level(f, depth + 1, next)?;
@@ -1069,7 +1076,7 @@ impl Array {
             let s = element_text(v);
             let quote = s.is_empty()
                 || s.eq_ignore_ascii_case("null")
-                || s.contains(|c: char| matches!(c, '"' | '\\' | '{' | '}' | ',') || is_space(c));
+                || s.contains(|c: char| matches!(c, '"' | '\\' | '{' | '}') || c == delimiter || is_space(c));
             if !quote {
                 f.write_str(&s)?;
                 continue;
@@ -1089,7 +1096,7 @@ impl Array {
 
 /// Czyta tablicę z tekstu (`array_in`); elementy czyta wejście typu `elem` (z jego parametrami, np. `varchar(5)`).
 pub(crate) fn parse(s: &str, elem: DataType) -> Result<Array> {
-    let mut p = TextParser { s, i: 0 };
+    let mut p = TextParser { s, i: 0, delimiter: delimiter(elem) };
     let (dims, raw) = p.structure()?;
     let mut items = Vec::with_capacity(raw.len());
     for r in raw {
@@ -1106,6 +1113,7 @@ pub(crate) fn parse(s: &str, elem: DataType) -> Result<Array> {
 struct TextParser<'a> {
     s: &'a str,
     i: usize,
+    delimiter: char,
 }
 
 impl TextParser<'_> {
@@ -1264,7 +1272,7 @@ impl TextParser<'_> {
                 count += 1;
                 self.skip_space();
                 match self.bump() {
-                    Some(',') => continue,
+                    Some(c) if c == self.delimiter => continue,
                     Some('}') => break,
                     c => return Err(self.unexpected(c)),
                 }
@@ -1294,7 +1302,7 @@ impl TextParser<'_> {
                 }
             }
             self.skip_space();
-            if !matches!(self.peek(), Some(',' | '}')) {
+            if !self.peek().is_some_and(|c| c == '}' || c == self.delimiter) {
                 return Err(self.malformed("Incorrectly quoted array element."));
             }
             return Ok(Some(out));
@@ -1303,7 +1311,7 @@ impl TextParser<'_> {
         let mut escaped = false;
         loop {
             match self.peek() {
-                Some(',' | '}') => break,
+                Some(c) if c == '}' || c == self.delimiter => break,
                 None => return Err(self.unexpected(None)),
                 Some(c @ ('"' | '{')) => return Err(self.unexpected(Some(c))),
                 Some('\\') => {

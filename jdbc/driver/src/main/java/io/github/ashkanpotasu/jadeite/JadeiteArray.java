@@ -578,7 +578,8 @@ final class JadeiteArray implements Array {
     private static final Set<String> TEXT_TYPES = Set.of(
             "int4range", "int8range", "numrange", "tsrange", "tstzrange", "daterange",
             "int4multirange", "int8multirange", "nummultirange", "tsmultirange", "tstzmultirange", "datemultirange",
-            "inet", "cidr", "macaddr", "macaddr8", "money", "xml", "refcursor", "regconfig", "regdictionary");
+            "inet", "cidr", "macaddr", "macaddr8", "money", "xml", "refcursor", "regconfig", "regdictionary",
+            "point", "line", "lseg", "box", "path", "polygon", "circle");
 
     /** Nazwa takiego typu ({@code int4range[]} i {@code pg_catalog.int4range} też) albo {@code null}. */
     static String textTypeName(String raw) {
@@ -1098,7 +1099,7 @@ final class JadeiteArray implements Array {
         sb.append('{');
         for (int i = 0; i < dims[depth]; i++) {
             if (i > 0) {
-                sb.append(',');
+                sb.append(delimiter());
             }
             if (depth + 1 < dims.length) {
                 formatLevel(sb, depth + 1, cursor);
@@ -1128,10 +1129,16 @@ final class JadeiteArray implements Array {
         sb.append('}');
     }
 
-    private static boolean needsQuoting(String s) {
+    /** Znak między elementami: przecinek, a dla {@code box} średnik, jak w PostgreSQL. */
+    private char delimiter() {
+        return elemKind == Wire.ENUM && "box".equals(elemTypeName) ? ';' : ',';
+    }
+
+    private boolean needsQuoting(String s) {
+        char delimiter = delimiter();
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
-            if (c == '"' || c == '\\' || c == '{' || c == '}' || c == ',' || Character.isWhitespace(c)) {
+            if (c == '"' || c == '\\' || c == '{' || c == '}' || c == delimiter || Character.isWhitespace(c)) {
                 return true;
             }
         }

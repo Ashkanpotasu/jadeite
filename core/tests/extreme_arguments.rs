@@ -35,6 +35,8 @@ const VALUES: &[&str] = &[
     "'empty'::int4range", "'(,)'::int4range", "'[-2147483648,2147483647)'::int4range", "int8range(9223372036854775806, NULL)", "'[1e100,1e200]'::numrange",
     "'[2024-01-01,5000000-01-01)'::daterange", "'(,2024-02-29 12:00]'::tsrange", "'[2024-01-01,)'::tstzrange", "'{}'::int4multirange", "'{(,1),[3,5),[9,)}'::int4multirange",
     "timetz '24:00-15:59'", "timetz '00:00+15:59'", "inet '255.255.255.255'", "inet '0.0.0.0/0'", "inet '::/0'", "inet 'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'", "cidr '10/8'",
+    "point '(1,2)'", "point '(NaN,Infinity)'", "point '(1e308,-1e308)'", "lseg '[(0,0),(1,1)]'", "lseg '[(1,1),(1,1)]'", "path '[(0,0),(1e308,1),(2,NaN)]'", "path '((0,0),(1,1),(2,0))'", "box '(1e308,1e308),(-1e308,-1e308)'",
+    "box '(1,2),(1,2)'", "polygon '((0,0),(4,0),(0,4))'", "polygon '((1,1))'", "line '{1,-1,0}'", "line '{NaN,1,1e308}'", "circle '<(1,2),3>'", "circle '<(0,0),1e308>'", "circle '<(0,0),0>'", "'{(1,1),(0,0);(2,2),(1,1)}'::box[]",
     "99999999999999999999999999999999999999.99", "0::oid", "4294967295::oid", "'pg_class'::regclass", "'pg_class'::regclass::oid", "'t'::regclass", "'t'::regclass::oid",
     "'int4[]'::regtype", "1043::oid", "'pg_catalog'::regnamespace", "'lower(text)'::regprocedure", "'{1,4294967295}'::oid[]", "(SELECT oid FROM pg_constraint LIMIT 1)",
     "'92233720368547758.07'::money", "'-92233720368547758.08'::money", "'0.01'::money", "'{$1,-2}'::money[]", "'<a xmlns:p=\"u\"><b c=\"1\">x</b><p:b/>&amp;</a>'::xml", "'text'::xml",
@@ -44,7 +46,7 @@ const VALUES: &[&str] = &[
 
 const OPERATORS: &[&str] = &[
     "+", "-", "*", "/", "%", "^", "||", "&&", "@>", "<@", "->", "->>", "#>", "#>>", "#-", "@@", "@?", "?", "?|", "<->", "<#>", "<=>", "<+>", "<~>", "<%>",
-    "<<", ">>", "&", "|", "#", "~", "~*", "=", "<", "IS DISTINCT FROM", "LIKE", "SIMILAR TO", "AT TIME ZONE", "&<", "&>", "-|-", "<<=", ">>=",
+    "<<", ">>", "&", "|", "#", "~", "~*", "=", "<", "IS DISTINCT FROM", "LIKE", "SIMILAR TO", "AT TIME ZONE", "&<", "&>", "-|-", "<<|", "|>>", "&<|", "|&>", "##", "?#", "?-", "?-|", "?||", "~=", "<^", ">^", "@@", "+", "*", "/", "<<=", ">>=",
 ];
 
 const TYPES: &[&str] = &[
@@ -53,6 +55,7 @@ const TYPES: &[&str] = &[
     "bit(64)", "vector(3)", "halfvec", "sparsevec", "tsvector", "tsquery",
     "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange", "int4multirange", "datemultirange", "int4range[]", "timetz(0)", "inet", "cidr", "cidr[]", "oid", "oid[]",
     "regclass", "regtype", "regproc", "regprocedure", "regnamespace", "regrole", "regcollation", "name", "\"char\"", "money", "money[]", "xml", "xml[]",
+    "point", "lseg", "path", "box", "polygon", "line", "circle", "box[]",
 ];
 
 struct Rng(u64);

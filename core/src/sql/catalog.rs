@@ -1750,6 +1750,8 @@ pub(super) fn put_type(out: &mut Vec<u8>, ty: DataType) {
         // format 30
         DataType::MacAddr => (42, 0),
         DataType::MacAddr8 => (43, 0),
+        // format 31
+        DataType::Geo(k) => (46, k.code()),
         DataType::Json => (15, 0),
         DataType::Jsonb => (16, 0),
         DataType::Jsonpath => (28, 0),
@@ -2457,6 +2459,7 @@ pub(super) fn read_type(r: &mut Reader) -> Option<DataType> {
         41 => DataType::RefCursor,
         42 => DataType::MacAddr,
         43 => DataType::MacAddr8,
+        46 => DataType::Geo(super::geo::GeoKind::from_code(len)?),
         15 => DataType::Json,
         16 => DataType::Jsonb,
         20 => DataType::TsVector,

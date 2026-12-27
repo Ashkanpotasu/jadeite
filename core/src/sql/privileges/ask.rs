@@ -155,7 +155,10 @@ impl Directory {
         match t {
             TypeName::Builtin(d) => Ok((d.general(), None)),
             TypeName::Custom { name, array } => {
-                let found = self.find(name, |s| self.types.get(&(s.to_string(), name.name.text.clone())).cloned())?.ok_or_else(|| without_position(unknown_type(name)))?;
+                let found = self.find(name, |s| self.types.get(&(s.to_string(), name.name.text.clone())).cloned())?;
+                let Some(found) = found else {
+                    return TypeName::geometric(name, *array).map(|d| (d, None)).ok_or_else(|| without_position(unknown_type(name)));
+                };
                 Ok((if *array { found.0.array_of() } else { found.0 }, Some(found.1)))
             }
         }

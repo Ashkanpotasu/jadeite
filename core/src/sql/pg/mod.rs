@@ -703,7 +703,7 @@ impl Dump {
             TypeName::Custom { name, array } => {
                 let text = if *array { format!("_{}", name.name.text) } else { name.name.text.clone() };
                 match self.find(name, |s| self.number(Class::Type, key(s, &text)))? {
-                    0 => Err(crate::error::unknown_type(name)),
+                    0 => TypeName::geometric(name, *array).map(|t| (self.type_oid(t), -1)).ok_or_else(|| crate::error::unknown_type(name)),
                     n => Ok((n, -1)),
                 }
             }
@@ -807,12 +807,20 @@ impl Dump {
     }
 }
 
+/// Typ wbudowany podany tekstem.
+fn written_builtin(text: &str) -> Option<DataType> {
+    match parser::parse_type(text).ok()? {
+        TypeName::Builtin(t) => Some(t),
+        TypeName::Custom { name, array } => TypeName::geometric(&name, array),
+    }
+}
+
 /// Nasz typ o tej nazwie z `pg_type`; `None` = znamy tylko nazwę.
 pub(super) fn builtin_type(name: &str) -> Option<DataType> {
     match name {
         "name" | "char" | "unknown" => None,
         "bit" => Some(DataType::Bit(None)),
-        _ => parser::parse_type(name).ok().and_then(|t| if let TypeName::Builtin(t) = t { Some(t.general()) } else { None }),
+        _ => written_builtin(name).map(DataType::general),
     }
 }
 
@@ -965,7 +973,7 @@ pub fn parse_reg(kind: RegKind, text: &str) -> Result<Value> {
     }
     let Some(d) = current() else {
         // `pg_typeof(x) = 'integer'` nie potrzebuje spisu
-        if kind == RegKind::Type && let Ok(TypeName::Builtin(t)) = parser::parse_type(text) {
+        if kind == RegKind::Type && let Some(t) = written_builtin(text) {
             return Ok(builtin_reg(t));
         }
         return Err(sql_err("0A000", format!("a value of type {} cannot be read from text here", kind.name())));
