@@ -84,10 +84,13 @@ mod temp;
 mod trigger;
 mod tsearch;
 mod tsconfig;
+mod tsdict;
 mod tsfn;
 mod tsheadline;
 mod tsmatch;
+mod tsobject;
 mod tsparse;
+mod tsset;
 mod types;
 mod view;
 mod window;
@@ -172,6 +175,20 @@ pub(crate) struct Shared {
     hot: [Padded<Statements<Arc<parser::Parsed>>>; READER_SHARDS],
     /// Schematy tymczasowe zakończonych sesji, do usunięcia przez najbliższego wolnego pisarza.
     pub(crate) graves: Arc<temp::Graves>,
+    /// Katalog z listami słów (`tsearch_data` obok pliku bazy); puste = baza w pamięci.
+    pub(crate) text_directory: Option<std::path::PathBuf>,
+}
+
+impl Shared {
+    pub(crate) fn text_directory(&self) -> Option<&std::path::Path> {
+        self.text_directory.as_deref()
+    }
+
+    /// Ustawia go otwarcie bazy z pliku.
+    pub(crate) fn lies_at(&mut self, database: &std::path::Path) {
+        let full = std::path::absolute(database).unwrap_or_else(|_| database.into());
+        self.text_directory = full.parent().map(|d| d.join(tsobject::DIRECTORY));
+    }
 }
 
 /// Wpisuje instrukcję do pamięci; pełna pamięć jest najpierw czyszczona.
@@ -569,6 +586,7 @@ impl Shared {
     pub(crate) fn log_in(&self, p: &mut dyn PageRead, logins: &Arc<roles::Logins>, session: &SessionHandle, name: &str, password: &str) -> Result<()> {
         let all = self.objects.roles(p, false)?;
         let access = self.objects.access(p, false)?;
+        let _types = self.role_source(p).types()?;
         let (role, seat) = roles::log_in(&all, &access, logins, name, password, now())?;
         session.log_in(role, seat);
         Ok(())
@@ -695,6 +713,7 @@ impl Shared {
         let _clock = p.0.clock.then(|| datetime::words::at(*clock.get_or_init(now)));
         let (enums, domains) = self.objects.type_maps(&mut source, false)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
+        let _texts = tsobject::in_path(settings.search_path());
         composite::check_params(params)?;
         let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
         if let (ast::Statement::Select(_), Some((strength, _))) = (p.executed(), &p.0.lock) {
@@ -733,6 +752,7 @@ impl Shared {
         routine::enter();
         let (enums, domains) = self.objects.type_maps(p, private)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
+        let _texts = tsobject::in_path(settings.search_path());
         indexes(p, settings)
     }
 
@@ -752,6 +772,7 @@ impl Shared {
         let _acting = roles::enter(settings.identity());
         let (enums, domains) = self.objects.type_maps(p, private)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
+        let _texts = tsobject::in_path(settings.search_path());
         composite::check_params(params)?;
         let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
         exec::describe(p, env, &prepared.0.stmt, prepared.returns_rows(), types).map_err(|e| e.with_char_position(sql))
@@ -774,6 +795,7 @@ impl Shared {
         let _zone = zone::enter(&settings.zone);
         let (enums, domains) = self.objects.type_maps(p, private)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
+        let _texts = tsobject::in_path(settings.search_path());
         for (i, value) in open {
             params[i] = value.settle(types.get(i).copied().unwrap_or(DataType::Text), settings.search_path())?;
         }
@@ -804,6 +826,7 @@ impl Shared {
         let changed = w.schema_changed();
         let (enums, domains) = self.objects.type_maps(&mut *w, changed)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
+        let _texts = tsobject::in_path(settings.search_path());
         composite::check_params(params)?;
         let in_use = InUse::statement(p.executed(), None);
         // autocommit: instrukcja jest całą transakcją, więc odłożone sprawdzenia i wyzwalacze wykonują się po niej
@@ -869,6 +892,7 @@ impl Shared {
         let changed = w.schema_changed();
         let (enums, domains) = self.objects.type_maps(&mut *w, changed)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
+        let _texts = tsobject::in_path(settings.search_path());
         op(w, exec::Env { shared: self, params: &[], now: &clock, private: changed, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None })
     }
 }
@@ -958,7 +982,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
     let schemas = catalog::load_schemas(&mut pager)?;
     let schema_set: std::collections::HashSet<&str> = schemas.iter().map(String::as_str).collect();
     let types = catalog::load_all_types(&mut pager)?;
-    let catalog::Types { enums, domains, composites, ranges } = &types;
+    let catalog::Types { enums, domains, composites, ranges, .. } = &types;
     let enum_map = (!enums.is_empty()).then(|| Arc::new(enums.iter().cloned().map(|d| (d.id, Arc::new(d))).collect::<enum_type::EnumMap>()));
     let domain_map = types.clone().domain_map()?;
     let _enums = enum_type::enter(enum_map);
@@ -1061,6 +1085,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
     view::check(&mut pager)?;
     routine::check(&mut pager)?;
     operator::check(&mut pager)?;
+    tsobject::check(&mut pager, &|s| schema_set.contains(s))?;
     trigger::check(&mut pager, &tables)?;
     for t in tables.iter().filter(|t| !t.is_partitioned()) {
         BTree::new(&mut pager, t.tree()).check(&mut c)?;

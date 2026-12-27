@@ -21,6 +21,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use super::tsobject::{self, What};
 use super::range::RangeKind;
 use super::ast::{ObjectName, TypeName, Volatility};
 use super::catalog::{self, FIRST_OID, Index, Sequence, Table, Types, View};
@@ -69,6 +70,8 @@ pub enum Class {
     Role,
     Collation,
     Operator,
+    TextConfig,
+    TextDictionary,
 }
 
 /// Co stoi za wierszem `pg_class`.
@@ -291,6 +294,11 @@ impl Dump {
         }
         for o in super::operator::load(&mut *p)? {
             d.operators.push((n.own(Class::Operator, key(&o.schema, &o.signature()), o.oid), o));
+        }
+        for (class, what) in [(Class::TextConfig, What::Configuration), (Class::TextDictionary, What::Dictionary)] {
+            for (s, name, oid) in d.types.texts.list(what) {
+                n.own(class, key(s, name), oid);
+            }
         }
         d.number_relations(&mut n);
         d.number_types(&mut n);
@@ -599,6 +607,8 @@ impl Dump {
             if n.schema.is_some() { Err(sql_err("42602", "invalid name syntax")) } else { Ok(n.name.text) }
         };
         let oid = match kind {
+            // zwykle nie trafiają tutaj: nie potrzebują spisu
+            RegKind::Config | RegKind::Dictionary => return Err(sql_err("XX000", "text search objects are not in the catalog dump")),
             RegKind::Namespace => match self.schema_oid(&single()?) {
                 0 => return missing("schema", "3F000"),
                 n => n,
@@ -711,6 +721,7 @@ impl Dump {
             return "-".into();
         }
         let found = match kind {
+            RegKind::Config | RegKind::Dictionary => None,
             RegKind::Class => self.relation(oid).map(|r| self.qualified(self.relation_visible(r), &r.schema, &r.name)),
             RegKind::Type => self.type_row(oid).map(|_| self.format_type(oid, None)),
             RegKind::Proc => self.proc(oid).map(|p| {
@@ -949,6 +960,9 @@ pub fn own_reg(t: DataType) -> Value {
 
 /// Literał `reg*` ([`super::types::parse_text`]).
 pub fn parse_reg(kind: RegKind, text: &str) -> Result<Value> {
+    if let Some(what) = tsobject::What::of(kind) {
+        return tsobject::parse(what, text);
+    }
     let Some(d) = current() else {
         // `pg_typeof(x) = 'integer'` nie potrzebuje spisu
         if kind == RegKind::Type && let Ok(TypeName::Builtin(t)) = parser::parse_type(text) {
@@ -962,6 +976,9 @@ pub fn parse_reg(kind: RegKind, text: &str) -> Result<Value> {
 /// Rzutowanie numeru na `reg*` poza [`bind_reg`]: bez spisu widać sam numer.
 pub fn shown_reg(kind: RegKind, oid: i64) -> Result<Value> {
     let oid = u32::try_from(oid).or_else(|_| i32::try_from(oid).map(|n| n as u32)).map_err(|_| sql_err("22003", "OID out of range"))?;
+    if let Some(what) = tsobject::What::of(kind) {
+        return Ok(tsobject::value(what, oid));
+    }
     let text = || if oid == 0 { "-".to_string() } else { oid.to_string() };
     Ok(current().map_or_else(|| Value::Reg(Box::new(Reg { kind, oid, text: text().into() })), |d| d.reg(kind, oid)))
 }

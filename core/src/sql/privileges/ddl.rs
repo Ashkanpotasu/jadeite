@@ -148,6 +148,10 @@ impl Rules<'_, '_> {
         Ok(lenient(operator::resolve(self.w, self.env, f))?.map(|o| Object::operator(&o)))
     }
 
+    fn text(&mut self, what: What, n: &ObjectName) -> Result<Option<Object>> {
+        Ok(lenient(tsobject::resolve(self.w, self.env, what, n))?.map(|o| tsobject::privilege_object(&o)))
+    }
+
     fn schema(&mut self, n: &Name) -> Result<Option<Object>> {
         Ok(catalog::schema_exists(&mut *self.w, &n.text)?.then(|| Object::schema(&n.text)))
     }
@@ -335,6 +339,10 @@ impl Rules<'_, '_> {
                 let o = self.operator(f)?;
                 self.own_and_rename(o, false)
             }
+            CommentOn::Text(what, n) => {
+                let o = self.text(*what, n)?;
+                self.own_and_rename(o, false)
+            }
             CommentOn::Role(_) => Ok(()), // sprawdza `roles::change`
         }
     }
@@ -436,6 +444,10 @@ impl Rules<'_, '_> {
                         let o = self.operator(&FunctionRef { name: name.clone(), args: args.clone() })?;
                         return self.own_and_rename(o, false);
                     }
+                    SchemaObjKind::Text(what) => {
+                        let o = self.text(*what, name)?;
+                        return self.own_and_rename(o, false);
+                    }
                     SchemaObjKind::Function => routine(RoutineKind::Function),
                     SchemaObjKind::Procedure => routine(RoutineKind::Procedure),
                     SchemaObjKind::Aggregate => routine(RoutineKind::Aggregate),
@@ -524,6 +536,26 @@ impl Rules<'_, '_> {
             Statement::DropOperator { list, .. } => {
                 for f in list {
                     let o = self.operator(f)?;
+                    self.drop(o)?;
+                }
+                Ok(())
+            }
+            Statement::CreateTextConfig { .. } | Statement::CreateTextDictionary { .. } => Ok(()),
+            Statement::AlterTextConfig { name, .. } => {
+                let o = self.text(What::Configuration, name)?;
+                self.own_and_rename(o, false)
+            }
+            Statement::AlterTextDictionary { name, .. } => {
+                let o = self.text(What::Dictionary, name)?;
+                self.own_and_rename(o, false)
+            }
+            Statement::RenameTextObject { what, name, .. } => {
+                let o = self.text(*what, name)?;
+                self.own_and_rename(o, true)
+            }
+            Statement::DropTextObject { what, list, .. } => {
+                for n in list {
+                    let o = self.text(*what, n)?;
                     self.drop(o)?;
                 }
                 Ok(())

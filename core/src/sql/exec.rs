@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Index;
+use super::tsobject;
 use crate::sync::{Arc, Mutex};
 
 use super::record::RecordOp;
@@ -107,6 +108,8 @@ pub struct Rows<'a> {
     enums: Option<Arc<EnumMap>>,
     /// Mapa domen z chwili wykonania zapytania (do leniwego czytania i protokołu).
     domains: Option<Arc<DomainMap>>,
+    /// Ścieżka, na której zapytanie szuka własnych konfiguracji pełnego tekstu.
+    path: Option<Arc<[String]>>,
     /// Sesja, której numery z sekwencji widzi `currval` przy leniwym czytaniu.
     seen: seqmem::Reading,
 }
@@ -123,7 +126,7 @@ enum State<'a> {
 impl<'a> Rows<'a> {
     pub(crate) fn ready(columns: Arc<[ColumnInfo]>, rows: Vec<Vec<Value>>) -> Rows<'a> {
         let rows: Vec<Row> = rows.into_iter().map(|values| Row { columns: columns.clone(), values }).collect();
-        Rows { columns, state: State::Ready(rows.into_iter()), zone: None, acting: roles::acting(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::Reading::NONE }
+        Rows { columns, state: State::Ready(rows.into_iter()), zone: None, acting: roles::acting(), enums: enum_type::current(), domains: domain::current(), path: tsobject::current_path(), seen: seqmem::Reading::NONE }
     }
 
     /// Wiersze otwartego kursora, z mapami typów z chwili jego otwarcia.
@@ -188,9 +191,9 @@ impl<'a> Rows<'a> {
 
     /// Liczy wszystkie wiersze od razu i uwalnia źródło danych.
     pub(crate) fn into_ready<'b>(self) -> Result<Rows<'b>> {
-        let (columns, zone, acting, enums, domains) = (self.columns.clone(), self.zone.clone(), self.acting, self.enums.clone(), self.domains.clone());
+        let (columns, zone, acting, enums, domains, path) = (self.columns.clone(), self.zone.clone(), self.acting, self.enums.clone(), self.domains.clone(), self.path.clone());
         let rows: Vec<Row> = self.collect::<Result<_>>()?;
-        Ok(Rows { columns, state: State::Ready(rows.into_iter()), zone, acting, enums, domains, seen: seqmem::Reading::NONE })
+        Ok(Rows { columns, state: State::Ready(rows.into_iter()), zone, acting, enums, domains, path, seen: seqmem::Reading::NONE })
     }
 }
 
@@ -208,6 +211,7 @@ impl Iterator for Rows<'_> {
                 let _acting = roles::enter(self.acting);
                 let _enums = self.enums.as_ref().map(|_| enum_type::enter(self.enums.clone()));
                 let _domains = self.domains.as_ref().map(|_| domain::enter(self.domains.clone()));
+                let _texts = self.path.as_deref().and_then(tsobject::in_path);
                 let _seen = seqmem::Swapped::new(&mut self.seen.session);
                 match state {
                     State::Running(r) => r.1.next(&r.0).transpose(),
@@ -1068,7 +1072,7 @@ pub(crate) fn select<'a>(mut source: Source<'a>, shared: &'a Shared, env: Env, p
     if p.reusable && !env.private && env.ctes.is_none() && env.vars.is_none() {
         let known = shared_plan(&mut source, env, p, s)?;
         let running = (cx(source, Cow::Owned(env.params.to_vec())), Query::new(known.plan.clone()));
-        return Ok((Rows { columns: known.columns.clone(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), acting: roles::acting(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::Reading::current() }, Used::default()));
+        return Ok((Rows { columns: known.columns.clone(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), acting: roles::acting(), enums: enum_type::current(), domains: domain::current(), path: tsobject::current_path(), seen: seqmem::Reading::current() }, Used::default()));
     }
     let session = Session::new(&mut source, &env.shared.objects, env.private, writer).with_search_path(env.search_path());
     let (session, points) = if writer { let (s, p) = session.with_points(); (s, Some(p)) } else { (session, None) };
@@ -1076,7 +1080,7 @@ pub(crate) fn select<'a>(mut source: Source<'a>, shared: &'a Shared, env: Env, p
     let sequences = session.into_used();
     let running = (cx(source, Cow::Borrowed(&[])), Query::new(Arc::new(plan)));
     note_query(env, &running)?;
-    Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), acting: roles::acting(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::Reading::current() }, Used { sequences, points }))
+    Ok((Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), acting: roles::acting(), enums: enum_type::current(), domains: domain::current(), path: tsobject::current_path(), seen: seqmem::Reading::current() }, Used { sequences, points }))
 }
 
 /// `WITH` ze zmianami danych: na liście (18c), jako główna instrukcja (`body`, 0.7.0) albo tu i tu. Jak w PostgreSQL
@@ -1110,7 +1114,7 @@ fn with_changes(w: &mut WriteView, env: Env, s: &Select, body: Option<&Statement
             };
             let running = (env.cx_rw(&mut read, w), Query::new(Arc::new(plan)));
             note_query(env, &running)?;
-            let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), acting: roles::acting(), enums: enum_type::current(), domains: domain::current(), seen: seqmem::Reading::current() }.into_ready()?;
+            let rows = Rows { columns: columns.into(), state: State::Running(Box::new(running)), zone: env.settings.zone.clone(), acting: roles::acting(), enums: enum_type::current(), domains: domain::current(), path: tsobject::current_path(), seen: seqmem::Reading::current() }.into_ready()?;
             points = local_pts;
             Outcome { rows: Some(rows), ..Outcome::default() }
         }
@@ -1533,6 +1537,12 @@ fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<
         Statement::CreateOperator(c) => operator::create(w, env, c)?,
         Statement::AlterOperator { target, options } => operator::alter(w, env, target, options)?,
         Statement::DropOperator { list, if_exists, cascade } => operator::drop_operators(w, env, list, *if_exists, *cascade)?,
+        Statement::CreateTextConfig { name, copy } => tsobject::create_config(w, env, name, copy.as_ref())?,
+        Statement::AlterTextConfig { name, change } => tsobject::alter_config(w, env, name, change)?,
+        Statement::CreateTextDictionary { name, template, options } => tsobject::create_dictionary(w, env, name, template, options)?,
+        Statement::AlterTextDictionary { name, options } => tsobject::alter_dictionary(w, env, name, options)?,
+        Statement::RenameTextObject { what, name, to } => tsobject::rename(w, env, *what, name, to)?,
+        Statement::DropTextObject { what, list, if_exists, cascade } => tsobject::drop_objects(w, env, *what, list, *if_exists, *cascade)?,
         Statement::DropFunction { list, if_exists, cascade, kind } => routine::drop_functions(w, env, list, *if_exists, *cascade, *kind)?,
         Statement::Do { language, body } => return exec_do(w, env, *language, body),
         Statement::Call { name, args, variadic } => return exec_call(w, env, name, args, *variadic),

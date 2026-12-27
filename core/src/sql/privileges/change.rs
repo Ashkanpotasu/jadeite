@@ -470,6 +470,7 @@ fn owned(w: &mut WriteView, env: Env, on: &CommentOn, if_exists: bool) -> Result
         }
         CommentOn::Routine(f, kind) => routine_target(w, env, f, *kind)?,
         CommentOn::Operator(f) => Object::operator(&operator::required(w, env, f)?),
+        CommentOn::Text(what, n) => tsobject::privilege_object(&tsobject::required(w, env, *what, n)?),
         CommentOn::Schema(n) => Object::schema(&n.text),
         CommentOn::Collation(n) => {
             let c = env.shared.objects.resolve_collation(&mut *w, true, env.search_path(), n)?;

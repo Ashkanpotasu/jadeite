@@ -1,6 +1,7 @@
 //! Funkcje katalogu (`pg_get_indexdef`, `obj_description`, `to_regclass`...) i jawne rzutowania na `reg*`. Wywołanie trzyma spis obiektów ([`Dump`])
 //! z chwili wiązania, bo przy liczeniu wiersza źródło stron może być zajęte.
 
+use super::super::tsobject::What as TextKind;
 use super::super::array::Array;
 use super::super::ast::BinOp;
 use super::super::collation::{Collation, Derivation};
@@ -149,8 +150,8 @@ const TABLE: &[Row] = &[
     ("pg_collation_is_visible", &[OID], BOO, F::Visible(Class::Collation)),
     ("pg_operator_is_visible", &[OID], BOO, F::Visible(Class::Operator)), ("pg_opclass_is_visible", &[OID], BOO, F::Yes),
     ("pg_opfamily_is_visible", &[OID], BOO, F::Yes), ("pg_conversion_is_visible", &[OID], BOO, F::Yes),
-    ("pg_statistics_obj_is_visible", &[OID], BOO, F::Yes), ("pg_ts_config_is_visible", &[OID], BOO, F::Yes),
-    ("pg_ts_dict_is_visible", &[OID], BOO, F::Yes), ("pg_ts_parser_is_visible", &[OID], BOO, F::Yes),
+    ("pg_statistics_obj_is_visible", &[OID], BOO, F::Yes), ("pg_ts_config_is_visible", &[OID], BOO, F::Visible(Class::TextConfig)),
+    ("pg_ts_dict_is_visible", &[OID], BOO, F::Visible(Class::TextDictionary)), ("pg_ts_parser_is_visible", &[OID], BOO, F::Yes),
     ("pg_ts_template_is_visible", &[OID], BOO, F::Yes),
     ("to_regclass", &[TXT], REL, F::To(RegKind::Class)),
     ("to_regtype", &[TXT], DataType::Reg(RegKind::Type), F::To(RegKind::Type)),
@@ -614,6 +615,25 @@ impl Dump {
         })
     }
 
+    /// Schemat i nazwa konfiguracji albo słownika użytkownika.
+    fn text_object(&self, what: TextKind, oid: u32) -> Option<(&str, &str)> {
+        self.types.texts.list(what).into_iter().find(|x| x.2 == oid).map(|x| (x.0, x.1))
+    }
+
+    fn text_visible(&self, what: TextKind, oid: u32) -> Option<bool> {
+        let Some((schema, name)) = self.text_object(what, oid) else {
+            return what.builtin_name(oid).map(|_| true);
+        };
+        let all = self.types.texts.list(what);
+        let first = self.path.iter().find(|s| all.iter().any(|x| x.0 == **s && x.1 == name));
+        Some(what.builtin(name).is_none() && first.is_some_and(|s| s == schema))
+    }
+
+    fn text_name(&self, what: TextKind, oid: u32) -> Option<String> {
+        let Some((schema, name)) = self.text_object(what, oid) else { return what.builtin_name(oid) };
+        Some(if self.text_visible(what, oid)? { quote_ident(name) } else { self.qualified(false, schema, name) })
+    }
+
     fn describe(&self, class: u32, oid: u32, column: i32) -> Option<String> {
         let class = &self.relation(class)?.name;
         Some(match class.as_str() {
@@ -635,6 +655,8 @@ impl Dump {
             "pg_namespace" => format!("schema {}", self.schemas.iter().find(|s| s.0 == oid)?.1),
             "pg_authid" => format!("role {}", self.roles.list.iter().find(|r| self.role_oid(r.id) == oid)?.name),
             "pg_collation" => format!("collation {}", self.shown(RegKind::Collation, oid)),
+            "pg_ts_config" => format!("text search configuration {}", self.text_name(TextKind::Configuration, oid)?),
+            "pg_ts_dict" => format!("text search dictionary {}", self.text_name(TextKind::Dictionary, oid)?),
             "pg_constraint" => format!("constraint {}", self.constraints.iter().find(|c| c.oid == oid)?.name),
             _ => return None,
         })
@@ -822,6 +844,8 @@ impl PgCall {
                     }
                     None => operators::list().iter().any(|b| b.oid == oid).then_some(true),
                 },
+                Class::TextConfig => d.text_visible(TextKind::Configuration, oid),
+                Class::TextDictionary => d.text_visible(TextKind::Dictionary, oid),
                 _ => d.collation_name(oid).map(|(schema, _)| d.path.contains(&schema)),
             }
             .map_or(Value::Null, Value::Boolean)),
@@ -891,7 +915,7 @@ impl PgCall {
                     let args: Vec<_> = p.args.iter().map(|t| d.format_type(*t, None)).collect();
                     format!("{}.{}({})", quote_ident(&p.schema), quote_ident(&p.name), args.join(", "))
                 }),
-                RegKind::Collation => None,
+                RegKind::Collation | RegKind::Config | RegKind::Dictionary => None,
             })
             .flatten()),
             F::ColumnOf => {

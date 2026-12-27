@@ -7,7 +7,7 @@
 
 use super::tsconfig::Config;
 use super::tsearch::{MAX_LEXEME, MAX_POS, Node, Operand, TsQuery};
-use super::tsparse::{self, Kind};
+use super::tsparse::{self, Kind, Token};
 use crate::error::{Result, sql_err};
 
 struct Options {
@@ -460,6 +460,10 @@ fn operand_matches(o: &Operand, lexeme: &str) -> bool {
     if o.prefix { lexeme.starts_with(&*o.word) } else { *o.word == *lexeme }
 }
 
+fn blank<'a, 'q>(t: &Token<'a>) -> Word<'a, 'q> {
+    Word { kind: t.kind, text: t.text, pos: 0, items: Vec::new(), repeated: false, selected: false, in_fragment: false, replace: false, skip: false }
+}
+
 pub(crate) fn headline(config: &Config, text: &str, q: &TsQuery, options_text: &str) -> Result<String> {
     let o = options(options_text)?;
     let mut operands = Vec::new();
@@ -468,38 +472,38 @@ pub(crate) fn headline(config: &Config, text: &str, q: &TsQuery, options_text: &
     }
     let mut words: Vec<Word> = Vec::new();
     let mut pos = 0u32;
-    for t in tsparse::tokenize(text) {
-        let mut w = Word {
-            kind: t.kind,
-            text: t.text,
-            pos: 0,
-            items: Vec::new(),
-            repeated: false,
-            selected: false,
-            in_fragment: false,
-            replace: false,
-            skip: false,
-        };
-        let lexeme = if t.text.len() >= MAX_LEXEME { None } else { config.lexize(t) };
-        if let Some(lexeme) = lexeme {
-            pos += 1;
-            if let Some(lexeme) = lexeme {
-                w.pos = pos.min(u32::from(MAX_POS));
-                let matching: Vec<&Operand> = operands.iter().copied().filter(|op| operand_matches(op, &lexeme)).collect();
-                if let Some((first, rest)) = matching.split_first() {
-                    w.items = vec![first];
-                    let copies: Vec<Word> = rest
-                        .iter()
-                        .map(|op| Word { items: vec![op], repeated: true, ..clone_word(&w) })
-                        .collect();
-                    words.push(w);
-                    words.extend(copies);
-                    continue;
+    let tokens = tsparse::tokenize(text);
+    // za długie słowa zostają w tekście, ale słownik ich nie widzi
+    let known: Vec<usize> = (0..tokens.len()).filter(|&i| tokens[i].text.len() < MAX_LEXEME).collect();
+    let short: Vec<Token> = known.iter().map(|&i| tokens[i]).collect();
+    let mut next = 0;
+    config.groups(&short, |group, lexemes| {
+        let end = known[group.end - 1] + 1;
+        let start = pos + 1;
+        pos += u32::from(lexemes.is_some());
+        for t in &tokens[next..end] {
+            let mut w = blank(t);
+            let mut place = start;
+            let mut found: Vec<(u32, &Operand)> = Vec::new();
+            if t.text.len() < MAX_LEXEME {
+                for l in lexemes.iter().flatten() {
+                    place += u32::from(l.next_position);
+                    w.pos = place.min(u32::from(MAX_POS));
+                    found.extend(operands.iter().filter(|op| operand_matches(op, &l.word)).map(|op| (w.pos, *op)));
                 }
             }
+            let mut found = found.into_iter();
+            if let Some((at, op)) = found.next() {
+                (w.pos, w.items) = (at, vec![op]);
+            }
+            let copies: Vec<Word> = found.map(|(pos, op)| Word { pos, items: vec![op], repeated: true, ..clone_word(&w) }).collect();
+            words.push(w);
+            words.extend(copies);
         }
-        words.push(w);
-    }
+        pos += lexemes.iter().flatten().map(|l| u32::from(l.next_position)).sum::<u32>();
+        next = end;
+    })?;
+    words.extend(tokens[next..].iter().map(blank));
     let mut doc = Doc { words, short_word: o.short_word };
     match q.root() {
         Some(root) => {

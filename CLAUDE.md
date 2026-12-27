@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (26 grudnia 2026): tag `v0.13.0` wypchnięty, właściciel publikuje 0.13.0 tego dnia (mimo limitu Maven Central, `RELEASING.md`; gdyby portal odmówił, popraw datę w `CHANGELOG.md`, `RELEASING.md` i tabeli wersji).
-Wersje w repozytorium podbite do `0.14.0-SNAPSHOT` (Java) i `0.14.0` (crate-y), format 30 (niewydany, więc kolejne kroki 0.14.0 go nie podbijają), protokół 27 (wydany, następna zmiana to 28). Kroki 26a–26f3 gotowe.
+Wersje w repozytorium podbite do `0.14.0-SNAPSHOT` (Java) i `0.14.0` (crate-y), format 30 (niewydany, więc kolejne kroki 0.14.0 go nie podbijają), protokół 27 (wydany, następna zmiana to 28). Kroki 26a–26g1 gotowe, następny 26g2 (`ispell`).
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
 (domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
@@ -246,7 +246,9 @@ Format pliku rośnie do 30 (zgoda właściciela), przy pierwszym kroku, który t
    - ✅ **26f1** `macaddr`, `CREATE RECURSIVE VIEW`, wartości domyślne kolumn widoku, `RENAME COLUMN` kolumny z `USING`, aliasy kolumn tabel, `USING INDEX`, `ALTER SEQUENCE ... RENAME TO` (format 30; 26 grudnia 2026).
    - ✅ **26f2** własne typy zakresów (`CREATE TYPE ... AS RANGE`; format 30; 27 grudnia 2026).
    - ✅ **26f3** własne operatory: `CREATE`/`ALTER`/`DROP OPERATOR`, `OPERATOR(schemat.znak)`, pełny `pg_operator` (format 30; 27 grudnia 2026).
-7. **26g** Własne konfiguracje pełnego tekstu: słowniki, stop-słowa, `ts_stat`, `ts_debug`, kolumny `regconfig` i `tsvector_update_trigger_column`.
+7. **26g** Własne konfiguracje pełnego tekstu (dwa osobne commity). Decyzja właściciela (27 grudnia 2026): lista słów z pliku (`tsearch_data/` obok bazy, jak w PostgreSQL) **albo** wprost w SQL (`StopWordList = '...'`, nasze rozszerzenie), czytana raz i trzymana w pliku bazy.
+   - ✅ **26g1** konfiguracje, słowniki `simple`, `synonym`, `thesaurus`, `snowball`, `ts_stat`, `ts_debug`, `ts_rewrite` i podobne, kolumny `regconfig`, `tsvector_update_trigger_column`, `default_text_search_config` (format 30; 27 grudnia 2026).
+   - **26g2** słowniki `ispell` (pliki `.dict` i `.affix`).
 8. **26h** Audyt (w nim: `DROP CONSTRAINT` klucza głównego a widok z `GROUP BY` po tym kluczu), próby z aplikacjami, próba przejścia z 0.13.0, dokumenty do wydania.
 
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)
@@ -344,6 +346,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/tsmatch.rs` | `@@` (logika trójwartościowa, frazy na listach pozycji – z dziwactwami szerokości z PostgreSQL), `ts_rank`, `ts_rank_cd` (te same wzory i to samo f32/f64 co PostgreSQL) |
 | `src/sql/tsfn.rs` | Wiązanie i wykonanie funkcji i operatorów pełnego tekstu (`Bound::Ts(Box<TsCall>)`): `@@`, `\|\|`, `&&`, `!!`, `<->`, `setweight`, `strip`, `length`, `numnode`, `querytree`, `ts_delete`, `ts_filter`, `array_to_tsvector`, ranking, `ts_headline` |
 | `src/sql/tsheadline.rs` | `ts_headline`: opcje, wybór fragmentów (pokrycia jak w PostgreSQL), zaznaczanie |
+| `src/sql/tsdict.rs`, `tsobject.rs`, `tsset.rs`, `parser/tsearch.rs` | Własne konfiguracje i słowniki (0.14.0, 26g1): `tsdict` = co słownik robi ze słowem (`Template`, `Engine`, `Lexer`; tezaurus prosi o następne słowa), `tsobject` = `CREATE`/`ALTER`/`DROP TEXT SEARCH ...`, zapis, wyszukiwanie po nazwie (`find`, ścieżka w `in_path`), `tsset` = `ts_debug`, `ts_parse`, `ts_token_type`, `ts_stat`, `unnest(tsvector)`, `ts_rewrite`; testy `tests/text_search_config.rs` (`JADEITE_TEXT_ROUNDS`/`SEED`), obiekty także w `schema_changes.rs` i `corruption.rs`, Java `CatalogTest`, `FlywayTest`, zgodność CI w `data/postgres/text_search_config.sql` |
 | `src/sql/gin.rs` | Indeks GIN (8c2, 0.3.0): klasy operatorów (`Ops`: `tsvector_ops`, `jsonb_ops`, `jsonb_path_ops`, `array_ops`), termy z wartości (`terms`, `entries` → wpisy `[term][klucz wiersza]`), plany zapytań (`Plan`: `Term`/`Prefix`/`And`/`Or`/`Empty`/`All` z `@@`, `@>`, `<@`, `?`, `?\|`, `?&`, `&&`, `=`), szacowanie i zbieranie kluczy wierszy (`estimate`, `fetch`) |
 | `src/sql/vector.rs` | `Vector` (f32), `HalfVec` (f16), `SparseVec` (8d1): tekst jak w pgvector (parser jak `strtof`, błędy jak w pgvector), postać w wierszu i klucz indeksu (format 15), porównanie jak w pgvector, jądra odległości (`dense`, `sparse`: suma w f32 po kolei, jak pgvector bez SIMD), `f16` ↔ `f32` |
 | `src/sql/bits.rs` | `BitString` – `bit(n)` i `bit varying(n)` jak w PostgreSQL (tekst `B'..'`/`X'..'`, `&`, `\|`, `#`, przesunięcia, rzutowania z liczb i na liczby), odległości Hamminga i Jaccarda z pgvector |
@@ -679,6 +682,8 @@ Także w wersji 30 (26f2) własne zakresy: pod kluczem `[10]` wpis zakresu `[1][
 Kody typu `44` (zakres) i `45` (wielozakres) + id. Wartość i klucz jak we wbudowanych zakresach, ale bez wymogu postaci kanonicznej; w `gist` położenie końca innego typu niż liczby i czas = pierwsze 8 bajtów jego klucza. Wpisy, które do siebie nie pasują → `Corruption`.
 Także w wersji 30 (26f3) operatory: klucz `[18] schemat 00 znak 00` + typy argumentów (jeden = przedrostkowy) → `[1][flagi u8: strona lewa, HASHES, MERGES, jest komutator, zaprzeczenie, RESTRICT, JOIN][typy argumentów i wyniku][schemat i nazwa funkcji][schemat i znak komutatora][schemat i znak zaprzeczenia][nazwa RESTRICT][nazwa JOIN]` (cztery ostatnie według flag)
 `[komentarz][numer u32 LE]`. Połączenie, które nie pasuje do drugiej strony, albo brak funkcji → błąd w `check_database`. W zapisanych tekstach operator użytkownika to zawsze `OPERATOR(schemat.znak)`.
+Także w wersji 30 (26g1) pełny tekst: klucz `[19] schemat 00 nazwa` = konfiguracja `[1][na każdy z 23 rodzajów tokenów: liczba varint, numery słowników u32 LE][komentarz][oid u32 LE]`, `[20] schemat 00 nazwa` = słownik `[1][rodzaj u8: 1 simple, 2 synonym, 3 thesaurus, 5 snowball][numer słownika tezaurusa u32 LE, 0 = brak][liczba opcji varint, na każdą nazwa i wartość]
+[SHA-256 treści][komentarz][oid u32 LE]`, `[21] oid u32 BE` = treść list z plików `[liczba varint]` × `[numer u8][tekst]`. Rodzaj `38` ma dwa nowe kody, które wolno zapisać w kolumnie: `8` = `regconfig`, `9` = `regdictionary` (w wierszu i w kluczu numer jak `oid`). Nieznany słownik, zły skrót treści albo osierocona treść → błąd w `check_database`.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -1085,8 +1090,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   stop-słowa w środku frazy zwiększają odległość, na brzegach znikają. `@@`: logika trójwartościowa, fraza bez pozycji (po `strip`)
   = „może” → false; świadomie powtórzone dziwactwa PostgreSQL (szerokość nieudanego węzła = 0, nieudana gałąź OR bierze szerokość
   drugiej) – pilnuje ich test modelowy na 20 tys. losowych przypadków. `text @@ ...` i jednoargumentowe `to_tsvector` używają konfiguracji
-  domyślnej, więc są STABLE (indeks → 42P17). Typ `regconfig` tylko w wyrażeniach (wartość = `Value::Text` z nazwą, sprawdzana przy
-  rzutowaniu; kolumna → `0A000`, `ddl::storable`). Przy okazji operatory bitowe na liczbach całkowitych (`&`, `|`, `#`, `<<`, `>>`; przesunięcie
+  domyślnej, więc są STABLE (indeks → 42P17). Typ `regconfig` to od 0.14.0 `DataType::Reg(RegKind::Config)`, wartość to numer konfiguracji
+  i można ją trzymać w kolumnie (`RegKind::is_storable`). Przy okazji operatory bitowe na liczbach całkowitych (`&`, `|`, `#`, `<<`, `>>`; przesunięcie
   ma typ lewego argumentu i zawija się jak w PostgreSQL); `&&`, `<->`, `@@` mają tę samą moc co inne operatory (`'a' && 'b' <-> 'c'` =
   `('a' && 'b') <-> 'c'`). Zwykła funkcja w FROM (`FROM doc, to_tsquery('cat') q`) daje jeden wiersz; agregat → 42803.
   **Licencje w JAR-ze**: `LICENSE`, `NOTICE` (stop-słowa i stemmery Snowball, BSD – warunek 2 wymaga informacji przy dystrybucji
@@ -1195,6 +1200,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   musi to włączyć** (`Session::with_stored_path`, `in_schema`, `with_plain_operators` albo osłona `Plain`). Pierwszeństwo ma dokładnie pasujący operator wbudowany, potem dokładnie pasujący użytkownika, potem zwykły wybór wariantu. Wyrażenie, które porównuje bez zapisanego operatora (`IN`, `CASE x WHEN`, `BETWEEN`, `USING`...), zna tylko wbudowane:
   **nowe takie miejsce woła `Binder::comparable`**, nie samo `comparable`, inaczej po cichu użyłoby innego operatora niż PostgreSQL. Baza bez operatorów użytkownika płaci jedno porównanie wersji (`no_operators_version`). Znaki operatorów stoją na listach wywołań (`calls`) obok nazw funkcji. Nowy operator wbudowany dopisz też do `pg/operators.rs`
   (pilnuje tego `builtin_table_matches_the_engine`). Zależności funkcji i operatorów szuka jedna funkcja `routine::dependents(.., Target)`.
+- **Własny pełny tekst (0.14.0, 26g1, `tsobject.rs`)**: definicje leżą w mapie typów wątku (`DomainMap::texts`), bo liczenie wyrażeń nie ma dostępu do bazy. Nazwa bez schematu zależy od ścieżki w zmiennej wątku (`tsobject::in_path`): **nowe wejście wykonujące SQL musi ją ustawić**, tak jak strefę.
+  W zapisanych tekstach nazwa użytkownika ma zawsze schemat; literał rozpoznaje `names::text_object_at`, więc **nową funkcję z argumentem `regconfig` albo `regdictionary` dopisz tam**, a samo `DEFAULT 'nazwa'` zamienia `names::anchored_default`. Rzutowanie tekstu na `regconfig` w trakcie wykonania jest STABLE. Zmiana słownika albo konfiguracji buduje od nowa indeksy, które z niej korzystają, ale zapisanych `tsvector` nie rusza.
+  Nowa opcja słownika: `Template::check`, a gdy jest listą słów, także czytanie jej z pliku i z SQL. Skrót treści (SHA-256) mówi, czy gotowy słownik (`Engine`) z pamięci jest jeszcze aktualny.
 - **Adresy i `timetz` (0.12.0, 24f)**: `time` i `timetz` mogą być równe, więc `run::bucket` haszuje `time` jak `timetz` ze strefą sesji; nowe miejsce haszujące wartości różnych typów musi robić to samo. Tekst adresu do wyświetlenia daje `Display`, a rzutowanie na `text` `Inet::full_text` (zawsze z maską).
 - **GIN na kilku częściach (24g)**: `Index.gin` to lista klas, po jednej na część (pusta = nie GIN). Term jest nadzbiorem (tekst obcięty do 200 B), a plan `And` może pominąć częsty warunek, więc wiersz zawsze sprawdza cały WHERE.
   Krótkie listy termów (`SHORT_LIST`) AND czyta bez szacowania, bo szacunek kosztuje tyle co ich odczyt (bez tego dwa rzadkie słowa były o 15% wolniejsze).
@@ -1450,8 +1458,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   wpis na parę (term, wiersz) – indeks większy niż w PostgreSQL (tam skompresowane listy wierszy); klucze wierszy z indeksu zbierane
   w pamięci przed odczytem pierwszego wiersza (`LIMIT` nie przerywa zbierania). JDBC `getIndexInfo` nie odróżnia GIN (kolumna `TYPE` =
   `tableIndexOther` jak w pgjdbc; protokół bez zmian), API Rusta tak (`IndexInfo::method`).
-- Pełny tekst (8c1): brak `tsvector_update_trigger_column` (nie ma kolumn typu `regconfig`), `CREATE TEXT SEARCH CONFIGURATION`/słowników,
-  `ts_stat`, `ts_rewrite`, `ts_debug`, `ts_lexize`, `ts_parse`; domyślna konfiguracja (`default_text_search_config`) to zawsze `english`.
+- Pełny tekst (8c1, 26g1): brak słowników `ispell` (26g2), `CREATE TEXT SEARCH PARSER | TEMPLATE`; wbudowanych konfiguracji i słowników nie da się zmienić ani skomentować (0A000), a nazwa wbudowana bez schematu zawsze wygrywa; `ts_rewrite` zostawia kolejność słów z zapytania (PostgreSQL sortuje je po CRC);
+  `DROP` konfiguracji, której używa indeks dla wierszy z kolumną `regconfig` → 2BP01 (PostgreSQL pozwala, a indeks potem daje błędy), bez indeksu w kolumnie zostaje sam numer.
   Litery spoza ASCII rozpoznajemy wg Unicode (Rust), PostgreSQL – wg locale bazy, więc w rzadkich znakach podział może się różnić.
 - **Wersja stemmerów = część formatu danych**: nowa wersja `snowball_stemmers_rs` może dać inne leksemy, a wtedy zapisane `tsvector`
   i indeksy na `to_tsvector(...)` przestają pasować do nowych zapytań (w PostgreSQL to samo dzieje się przy wersji głównej – zalecany REINDEX).

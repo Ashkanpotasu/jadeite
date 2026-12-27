@@ -386,6 +386,19 @@ impl RoleSource<'_> {
     pub fn roles(&mut self) -> Result<Arc<Roles>> {
         self.objects.roles(&mut *self.pager, false)
     }
+
+    /// Ustawia typy i konfiguracje użytkownika na czas życia wyniku.
+    pub fn types(&mut self) -> Result<impl Drop + use<>> {
+        let (enums, domains) = self.objects.type_maps(&mut *self.pager, false)?;
+        Ok(Types(super::domain::enter(domains), super::enum_type::enter(enums)))
+    }
+}
+
+/// Mapy typów na czas zmiany ustawień.
+struct Types<A, B>(#[allow(dead_code)] A, #[allow(dead_code)] B);
+
+impl<A, B> Drop for Types<A, B> {
+    fn drop(&mut self) {}
 }
 
 /// `SET ROLE nazwa` albo `SET SESSION AUTHORIZATION nazwa` (`session`); `None` = powrót do roli sprzed zmiany.

@@ -7,6 +7,7 @@
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
+use super::tsobject;
 use super::ast::{Discard, Execute, LockTable, Name, ObjectName, Prepare, Statement};
 use super::catalog::{Table, View};
 use super::exec::{Env, Relation};
@@ -187,6 +188,7 @@ impl Shared {
         let _seen = seqmem::enter(settings);
         let (enums, domains) = self.objects.type_maps(p, private)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
+        let _texts = tsobject::in_path(settings.search_path());
         composite::check_params(params)?;
         let clock = OnceCell::new();
         op(p, Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: true, in_use: None })

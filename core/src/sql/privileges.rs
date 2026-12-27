@@ -13,6 +13,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
+use super::tsobject::{self, What};
 use super::catalog::{self, put_str};
 use super::catalog::Table;
 use super::codec::{Reader, put_varint};
@@ -86,6 +87,8 @@ pub enum Kind {
     Domain,
     Collation,
     Operator,
+    TextConfig,
+    TextDictionary,
     Schema,
     Database,
 }
@@ -105,6 +108,8 @@ impl Kind {
             Kind::Domain => "domain",
             Kind::Collation => "collation",
             Kind::Operator => "operator",
+            Kind::TextConfig => "text search configuration",
+            Kind::TextDictionary => "text search dictionary",
             Kind::Schema => "schema",
             Kind::Database => "database",
         }
@@ -123,7 +128,7 @@ impl Kind {
             Kind::Type | Kind::Domain => USAGE,
             Kind::Schema => USAGE | CREATE,
             Kind::Database => CREATE | CONNECT | TEMP,
-            Kind::Collation | Kind::Operator => 0,
+            Kind::Collation | Kind::Operator | Kind::TextConfig | Kind::TextDictionary => 0,
         }
     }
 }
@@ -194,6 +199,11 @@ impl Object {
 
     pub fn operator(o: &super::operator::Operator) -> Object {
         Object { kind: Kind::Operator, key: o.key(), name: o.name.clone() }
+    }
+
+    pub fn text(what: What, schema: &str, name: &str) -> Object {
+        let kind = if what == What::Configuration { Kind::TextConfig } else { Kind::TextDictionary };
+        Object { kind, key: what.key(schema, name), name: name.into() }
     }
 
     pub fn schema(name: &str) -> Object {

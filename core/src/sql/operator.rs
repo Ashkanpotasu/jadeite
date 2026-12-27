@@ -342,6 +342,15 @@ pub fn traced<T>(f: impl FnOnce() -> T) -> (T, HashSet<Vec<u8>>) {
     (out, TRACE.replace(before).unwrap_or_default())
 }
 
+/// Zgłasza użycie obiektu o tym kluczu, gdy ktoś o to pyta ([`traced`]). Korzystają z tego też konfiguracje i słowniki pełnego tekstu.
+pub fn trace(key: impl FnOnce() -> Vec<u8>) {
+    TRACE.with_borrow_mut(|t| {
+        if let Some(t) = t {
+            t.insert(key());
+        }
+    });
+}
+
 /// Wykonuje `f` bez zbierania: warunek domeny to nie jest część wyrażenia, które na nią rzutuje.
 pub fn untraced<T>(f: impl FnOnce() -> T) -> T {
     let before = TRACE.replace(None);
@@ -591,11 +600,7 @@ impl Binder<'_> {
 
     /// Wywołanie funkcji operatora `o`.
     fn apply(&self, o: &Operator, args: Vec<Typed>) -> Result<Typed> {
-        TRACE.with_borrow_mut(|t| {
-            if let Some(t) = t {
-                t.insert(o.key());
-            }
-        });
+        trace(|| o.key());
         if self.only_builtin {
             return Err(sql_err("0A000", "generation expression uses user-defined function")
                 .with_detail("Virtual generated columns that make use of user-defined functions are not yet supported."));
@@ -1038,7 +1043,7 @@ pub fn set_schema(w: &mut WriteView, env: Env, o: &Operator, to: &str) -> Result
     }
     let from = [o.schema.as_str(), o.name.as_str()];
     super::names::moved(w, &super::names::Moves::one(super::names::Kind::Operator, from, [to, &o.name]))?;
-    super::view::operator_moved(w, &o.schema, Some(&o.name), to)?;
+    super::view::operator_moved(w, &o.schema, &o.name, to)?;
     let k = o.key();
     relocate(w, &|x| x.key() == k, to)?;
     privileges::moved(w, &k, &key(to, &o.name, &o.types()))

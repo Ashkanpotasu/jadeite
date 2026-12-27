@@ -2,6 +2,7 @@
 //! tabeli i `DROP` nie potrzebują osobnego kodu: nowy opis powstaje z kopii starego. Sterownik JDBC czyta wszystkie komentarze z ukrytej
 //! tabeli `information_schema.comments` ([`rows`]).
 
+use super::tsobject;
 use super::ast::{CommentOn, ObjectName};
 use super::catalog::{self, Comment, Sequence, Table, UserType, View};
 use super::collation;
@@ -182,6 +183,10 @@ pub fn set(w: &mut WriteView, env: Env, on: &CommentOn, text: Option<&str>) -> R
             f.comment = text;
             catalog::save_function(w, &f)
         }
+        CommentOn::Text(what, n) => {
+            tsobject::required(w, env, *what, n)?.with_comment(text).save(w)?;
+            ddl::refresh_types(w, env)
+        }
         CommentOn::Operator(target) => {
             let mut o = operator::required(w, env, target)?;
             o.comment = text;
@@ -218,6 +223,7 @@ fn found(w: &mut WriteView, env: Env, on: &CommentOn) -> Result<()> {
         }
         CommentOn::Routine(target, kind) => routine::resolve_target(w, env, target, *kind)?.map(drop).ok_or_else(|| routine::missing(target, *kind)),
         CommentOn::Operator(target) => operator::required(w, env, target).map(drop),
+        CommentOn::Text(what, n) => tsobject::required(w, env, *what, n).map(drop),
         // te miejsca mają tylko komentarze
         CommentOn::Column(..) | CommentOn::Constraint(..) | CommentOn::Trigger(..) | CommentOn::DomainConstraint(..) | CommentOn::Role(_) | CommentOn::Policy(..) => Ok(()),
     }
@@ -334,7 +340,13 @@ pub fn rows(p: &mut dyn PageRead, search_path: &[String]) -> Result<Vec<Vec<Valu
     for s in catalog::load_sequences(p)? {
         add("RELATION", &s.schema, &s.name, None, &s.comment);
     }
-    let catalog::Types { enums, domains, composites, ranges } = catalog::load_all_types(p)?;
+    let catalog::Types { enums, domains, composites, ranges, texts } = catalog::load_all_types(p)?;
+    for c in &texts.configs {
+        add("TEXT SEARCH CONFIGURATION", &c.schema, &c.name, None, &c.comment);
+    }
+    for d in &texts.dictionaries {
+        add("TEXT SEARCH DICTIONARY", &d.schema, &d.name, None, &d.comment);
+    }
     for c in &composites {
         add("TYPE", &c.schema, &c.name, None, &c.comment);
         c.attributes.iter().for_each(|a| add("ATTRIBUTE", &c.schema, &c.name, Some(&a.name), &a.comment));

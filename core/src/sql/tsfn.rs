@@ -4,11 +4,17 @@
 use super::array::Array;
 use super::expr::{Bound, Subqueries, Ty, Typed, coerce, eval, no_operator, typed};
 use super::ast::BinOp;
-use super::tsconfig::{self, Config};
+use super::oid::RegKind;
+use super::tsconfig::Config;
+use super::json::{self, Json, Jsonb, PNode, Spanned};
+use super::tsobject;
+use super::tsset;
 use super::tsearch::{Lexeme, MAX_DISTANCE, Node, Op, Position, TsQuery, TsVector};
 use super::tsmatch::{self, WEIGHTS};
-use super::types::{DataType, Value};
+use super::types::{DataType, Value, cast};
+use super::zone;
 use crate::error::{Error, Result, sql_err, no_match};
+use crate::sync::Arc;
 
 /// Wywołanie funkcji pełnotekstowej (w `Bound` w `Box`).
 #[derive(Debug, Clone, PartialEq)]
@@ -52,10 +58,26 @@ pub enum TsFn {
     Rank { cd: bool, has_weights: bool },
     /// `[konfiguracja, tekst, tsquery]` albo z opcjami na końcu
     Headline,
+    /// `get_current_ts_config()`
+    CurrentConfig,
+    /// `[konfiguracja, json(b)]` albo z filtrem `jsonb` na końcu
+    JsonToTsvector,
+    /// `[konfiguracja, json(b), tsquery]` albo z opcjami na końcu
+    JsonHeadline,
+    /// `[regdictionary, tekst]`
+    Lexize,
+    /// `[tsquery, co, na co]`
+    Rewrite,
+    /// `[tsquery, zapytanie SQL]`
+    RewriteBy,
+    /// Tekst liczony w trakcie wykonania zamieniany na `regconfig` albo `regdictionary` (także tablice). Nazwy bez schematu są szukane na ścieżce z chwili
+    /// wiązania; w zapisanym wyrażeniu jest pusta, czyli znajdą się tylko nazwy wbudowane.
+    ToReg { to: DataType, path: Arc<[String]> },
 }
 
 const TSVECTOR: Ty = Ty::Is(DataType::TsVector);
 const TSQUERY: Ty = Ty::Is(DataType::TsQuery);
+const CONFIG: DataType = DataType::Reg(RegKind::Config);
 
 /// Czy `name(args)` to funkcja z tego modułu (`length` – tylko dla `tsvector`).
 pub fn handles(name: &str, args: &[Typed]) -> bool {
@@ -81,6 +103,11 @@ pub fn handles(name: &str, args: &[Typed]) -> bool {
                 | "ts_headline"
                 | "tsquery_phrase"
                 | "tsquery_not"
+                | "ts_lexize"
+                | "ts_rewrite"
+                | "get_current_ts_config"
+                | "json_to_tsvector"
+                | "jsonb_to_tsvector"
         ),
     }
 }
@@ -100,6 +127,11 @@ fn of(a: Typed, t: DataType) -> Result<Option<Bound>> {
         (e, Ty::Is(x), _) if x == t => Some(e),
         _ => None,
     })
+}
+
+/// Argument `regconfig`.
+pub fn config_argument(a: Typed) -> Result<Option<Bound>> {
+    of(a, CONFIG)
 }
 
 /// Argument tekstowy (`text`, `varchar`, `char` albo literał).
@@ -189,10 +221,14 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
                 "phraseto_tsquery" => (TsFn::PhrasetoTsquery, DataType::TsQuery),
                 _ => (TsFn::WebsearchToTsquery, DataType::TsQuery),
             };
-            let body = text(args.pop().ok_or_else(missing)?)?.ok_or_else(missing)?;
+            let doc = args.pop().ok_or_else(missing)?;
+            let (f, body) = match is_json(doc.1) {
+                true if name == "to_tsvector" => (TsFn::JsonToTsvector, doc.0),
+                _ => (f, text(doc)?.ok_or_else(missing)?),
+            };
             let (config, stable) = match args.pop() {
-                Some(c) => (of(c, DataType::RegConfig)?.ok_or_else(missing)?, false),
-                None => (Bound::Const(Value::Text(tsconfig::DEFAULT.into())), true),
+                Some(c) => (of(c, CONFIG)?.ok_or_else(missing)?, false),
+                None => (default_config(), true),
             };
             let (mut e, t, d) = call(f, vec![config, body], t);
             if let Bound::Ts(c) = &mut e {
@@ -272,26 +308,68 @@ pub fn bind_call(name: &str, mut args: Vec<Typed>) -> Result<Typed> {
         }
         "ts_headline" if (2..=4).contains(&n) => {
             // ([konfiguracja,] dokument, zapytanie [, opcje])
-            let with_config = n == 4 || (n == 3 && args[1].1 != TSQUERY);
+            // z samych literałów PostgreSQL wybiera wariant z konfiguracją, chyba że pierwszy argument jest już dokumentem
+            let document = is_json(args[0].1) || matches!(args[0].1, Ty::Is(t) if t.is_string());
+            let with_config = n == 4 || (n == 3 && args[1].1 != TSQUERY && !document);
             let (config, stable) = if with_config {
-                (of(args.remove(0), DataType::RegConfig)?.ok_or_else(missing)?, false)
+                (of(args.remove(0), CONFIG)?.ok_or_else(missing)?, false)
             } else {
-                (Bound::Const(Value::Text(tsconfig::DEFAULT.into())), true)
+                (default_config(), true)
             };
             let options = match args.len() {
                 3 => Some(text(args.pop().ok_or_else(missing)?)?.ok_or_else(missing)?),
                 _ => None,
             };
             let q = of(args.pop().ok_or_else(missing)?, DataType::TsQuery)?.ok_or_else(missing)?;
-            let body = text(args.pop().ok_or_else(missing)?)?.ok_or_else(missing)?;
-            let (mut e, t, d) = call(TsFn::Headline, [config, body, q].into_iter().chain(options).collect(), DataType::Text);
+            let doc = args.pop().ok_or_else(missing)?;
+            let (f, body, t) = match doc.1 {
+                Ty::Is(t) if is_json(doc.1) => (TsFn::JsonHeadline, doc.0, t.storage_type()),
+                _ => (TsFn::Headline, text(doc)?.ok_or_else(missing)?, DataType::Text),
+            };
+            let (mut e, t, d) = call(f, [config, body, q].into_iter().chain(options).collect(), t);
             if let Bound::Ts(c) = &mut e {
                 c.stable = stable;
             }
             Ok((e, t, d))
         }
+        "json_to_tsvector" | "jsonb_to_tsvector" if n == 2 || n == 3 => {
+            let ty = if name == "json_to_tsvector" { DataType::Json } else { DataType::Jsonb };
+            let filter = of(args.pop().ok_or_else(missing)?, DataType::Jsonb)?.ok_or_else(missing)?;
+            let body = of(args.pop().ok_or_else(missing)?, ty)?.ok_or_else(missing)?;
+            let config = args.pop().map(|c| of(c, CONFIG)?.ok_or_else(missing)).transpose()?;
+            let by_default = config.is_none();
+            let mut b = call(TsFn::JsonToTsvector, vec![config.unwrap_or_else(default_config), body, filter], DataType::TsVector);
+            if by_default {
+                b.0 = stable(b.0);
+            }
+            Ok(b)
+        }
+        "ts_lexize" if n == 2 => {
+            let word = text(args.pop().ok_or_else(missing)?)?.ok_or_else(missing)?;
+            let dictionary = of(args.pop().ok_or_else(missing)?, DataType::Reg(RegKind::Dictionary))?.ok_or_else(missing)?;
+            Ok(call(TsFn::Lexize, vec![dictionary, word], DataType::Text.array_of()))
+        }
+        "ts_rewrite" if n == 3 => {
+            let mut out = Vec::with_capacity(3);
+            for a in args {
+                out.push(of(a, DataType::TsQuery)?.ok_or_else(missing)?);
+            }
+            Ok(call(TsFn::Rewrite, out, DataType::TsQuery))
+        }
+        "ts_rewrite" if n == 2 => {
+            let sql = text(args.pop().ok_or_else(missing)?)?.ok_or_else(missing)?;
+            let q = of(args.pop().ok_or_else(missing)?, DataType::TsQuery)?.ok_or_else(missing)?;
+            let mut b = call(TsFn::RewriteBy, vec![q, sql], DataType::TsQuery);
+            b.0 = stable(b.0);
+            Ok(b)
+        }
+        "get_current_ts_config" if n == 0 => Ok(typed(default_config(), Ty::Is(CONFIG))),
         _ => Err(missing()),
     }
+}
+
+fn is_json(t: Ty) -> bool {
+    matches!(t, Ty::Is(t) if matches!(t.storage_type(), DataType::Json | DataType::Jsonb))
 }
 
 /// Operatory `@@`, `&&`, `<->` i `||` na typach pełnotekstowych.
@@ -345,8 +423,9 @@ pub fn bind_op(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     }
 }
 
-fn default_config() -> Bound {
-    Bound::Const(Value::Text(tsconfig::DEFAULT.into()))
+/// Konfiguracja domyślna sesji, liczona przy każdym wykonaniu, bo plan zapytania jest wspólny dla sesji.
+pub fn default_config() -> Bound {
+    Bound::Ts(Box::new(TsCall { f: TsFn::CurrentConfig, args: Vec::new(), stable: true }))
 }
 
 fn stable(mut e: Bound) -> Bound {
@@ -378,6 +457,21 @@ fn int(v: &Value) -> Result<i64> {
     v.as_i64().ok_or_else(|| Error::Corruption("integer argument expected".into()))
 }
 
+/// Rzutowanie tekstu, który nie jest literałem, na `regconfig` albo `regdictionary`.
+pub fn to_reg(e: Typed, to: DataType) -> Result<Typed> {
+    let path = if zone::is_stored() { None } else { tsobject::current_path() };
+    let mut b = call(TsFn::ToReg { to, path: path.unwrap_or_else(|| [].into()) }, vec![e.0], to);
+    b.0 = stable(b.0);
+    Ok(b)
+}
+
+pub(crate) fn configuration(v: &Value) -> Result<Config> {
+    match v {
+        Value::Reg(r) if r.kind == RegKind::Config => Config::by_oid(r.oid),
+        _ => Err(Error::Corruption("regconfig argument expected".into())),
+    }
+}
+
 pub fn eval_ts(c: &TsCall, row: &[Value], cx: Subqueries) -> Result<Value> {
     let mut a = Vec::with_capacity(c.args.len());
     for e in &c.args {
@@ -386,9 +480,30 @@ pub fn eval_ts(c: &TsCall, row: &[Value], cx: Subqueries) -> Result<Value> {
     if a.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
-    let config = || Config::lookup(string(&a[0])?);
+    let config = || configuration(&a[0]);
+    if let TsFn::ToReg { to, path } = &c.f {
+        let _path = tsobject::in_path(path);
+        return cast(a.swap_remove(0), *to, true);
+    }
     Ok(match &c.f {
+        TsFn::ToReg { .. } => unreachable!("handled above"),
+        TsFn::CurrentConfig => tsobject::current_config()?,
         TsFn::ToTsvector => Value::TsVector(config()?.to_tsvector(string(&a[1])?)?),
+        TsFn::JsonToTsvector => json_to_tsvector(&config()?, &a[1], a.get(2))?,
+        TsFn::JsonHeadline => {
+            let (config, q) = (config()?, query(&a[2])?);
+            let options = a.get(3).map(string).transpose()?.unwrap_or_default();
+            json_headline(&a[1], &|text| super::tsheadline::headline(&config, text, q, options))?
+        }
+        TsFn::Lexize => {
+            let Value::Reg(r) = &a[0] else { return Err(Error::Corruption("regdictionary argument expected".into())) };
+            match tsobject::engine(r.oid)?.answer(string(&a[1])?) {
+                Some(l) => Array::new(DataType::Text, l.into_iter().map(|l| Value::Text(l.word)).collect()).into(),
+                None => Value::Null,
+            }
+        }
+        TsFn::Rewrite => Value::TsQuery(tsset::rewrite(query(&a[0])?, [(query(&a[1])?, query(&a[2])?)].into_iter())?),
+        TsFn::RewriteBy => Value::TsQuery(tsset::rewrite_by_query(query(&a[0])?, string(&a[1])?, cx)?),
         TsFn::ToTsquery => Value::TsQuery(config()?.to_tsquery(string(&a[1])?)?),
         TsFn::PlaintoTsquery => Value::TsQuery(config()?.plainto_tsquery(string(&a[1])?)?),
         TsFn::PhrasetoTsquery => Value::TsQuery(config()?.phraseto_tsquery(string(&a[1])?)?),
@@ -515,6 +630,134 @@ pub fn eval_ts(c: &TsCall, row: &[Value], cx: Subqueries) -> Result<Value> {
             };
             Value::Text(super::tsheadline::headline(&config()?, string(&a[1])?, query(&a[2])?, options)?)
         }
+    })
+}
+
+/// Kawałek dokumentu JSON, w kolejności zapisu.
+enum Piece<'a> {
+    Key(&'a str),
+    Text(&'a str),
+    Number(&'a str),
+    Boolean(bool),
+    /// `null` i znaki budowy: nawiasy, przecinki.
+    Other(&'static str),
+}
+
+/// Oddaje kawałki dokumentu po kolei, bez rekurencji (dokument ma do 1000 poziomów).
+fn walk(text: &str, root: &Spanned, each: &mut dyn FnMut(Piece<'_>) -> Result<()>) -> Result<()> {
+    enum Step<'a> {
+        Node(&'a Spanned),
+        Piece(Piece<'a>),
+    }
+    let mut stack = vec![Step::Node(root)];
+    while let Some(step) = stack.pop() {
+        let node = match step {
+            Step::Piece(p) => {
+                each(p)?;
+                continue;
+            }
+            Step::Node(n) => n,
+        };
+        let sign = |s| Step::Piece(Piece::Other(s));
+        match &node.node {
+            PNode::Null => each(Piece::Other("null"))?,
+            PNode::Bool(b) => each(Piece::Boolean(*b))?,
+            PNode::Number => each(Piece::Number(&text[node.start..node.end]))?,
+            PNode::String(s) => each(Piece::Text(s))?,
+            PNode::Array(items) => {
+                stack.push(sign("]"));
+                for (i, item) in items.iter().enumerate().rev() {
+                    stack.push(Step::Node(item));
+                    stack.extend((i > 0).then(|| sign(",")));
+                }
+                stack.push(sign("["));
+            }
+            PNode::Object(pairs) => {
+                stack.push(sign("}"));
+                for (i, (key, value)) in pairs.iter().enumerate().rev() {
+                    stack.push(Step::Node(value));
+                    stack.push(sign(":"));
+                    stack.push(Step::Piece(Piece::Key(key)));
+                    stack.extend((i > 0).then(|| sign(",")));
+                }
+                stack.push(sign("{"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn json_text(v: &Value) -> Result<String> {
+    match v {
+        Value::Json(j) => Ok(j.as_str().to_string()),
+        Value::Jsonb(j) => Ok(j.to_string()),
+        _ => Err(Error::Corruption("json argument expected".into())),
+    }
+}
+
+/// Które kawałki dokumentu brać: klucze, napisy, liczby, wartości logiczne.
+type Wanted = [bool; 4];
+
+/// Filtr `jsonb` z `jsonb_to_tsvector`: napis albo tablica napisów.
+fn wanted(filter: &Value) -> Result<Wanted> {
+    const HINT: &str = "Possible values are: \"string\", \"numeric\", \"boolean\", \"key\", and \"all\".";
+    let Value::Jsonb(filter) = filter else { return Err(Error::Corruption("jsonb argument expected".into())) };
+    let mut out = [false; 4];
+    let mut add = |flag: json::Node| -> Result<()> {
+        let json::Kind::String(s) = flag.kind() else {
+            return Err(sql_err("22023", "flag array element is not a string").with_hint(HINT));
+        };
+        match s.to_ascii_lowercase().as_str() {
+            "all" => out = [true; 4],
+            "key" => out[0] = true,
+            "string" => out[1] = true,
+            "numeric" => out[2] = true,
+            "boolean" => out[3] = true,
+            _ => return Err(sql_err("22023", format!("wrong flag in flag array: \"{s}\"")).with_hint(HINT)),
+        }
+        Ok(())
+    };
+    match filter.root().kind() {
+        json::Kind::Object(_) => return Err(sql_err("22023", "wrong flag type, only arrays and scalars are allowed")),
+        json::Kind::Array(a) => a.iter().try_for_each(&mut add)?,
+        _ => add(filter.root())?,
+    }
+    Ok(out)
+}
+
+fn json_to_tsvector(config: &Config, doc: &Value, filter: Option<&Value>) -> Result<Value> {
+    let want = filter.map_or(Ok([false, true, false, false]), wanted)?;
+    let text = json_text(doc)?;
+    let mut parts: Vec<String> = Vec::new();
+    walk(&text, &json::parse(&text)?, &mut |p| {
+        parts.extend(match p {
+            Piece::Key(s) if want[0] => Some(s.to_string()),
+            Piece::Text(s) if want[1] => Some(s.to_string()),
+            Piece::Number(s) if want[2] => Some(s.to_string()),
+            Piece::Boolean(b) if want[3] => Some(b.to_string()),
+            _ => None,
+        });
+        Ok(())
+    })?;
+    Ok(Value::TsVector(config.separate(parts.iter().map(String::as_str))?))
+}
+
+/// Ten sam dokument z zaznaczonymi słowami w napisach (nie w kluczach).
+fn json_headline(doc: &Value, mark: &dyn Fn(&str) -> Result<String>) -> Result<Value> {
+    let text = json_text(doc)?;
+    let mut out = String::with_capacity(text.len());
+    walk(&text, &json::parse(&text)?, &mut |p| {
+        match p {
+            Piece::Key(s) => json::escape(s, &mut out),
+            Piece::Text(s) => json::escape(&mark(s)?, &mut out),
+            Piece::Number(s) | Piece::Other(s) => out += s,
+            Piece::Boolean(b) => out += if b { "true" } else { "false" },
+        }
+        Ok(())
+    })?;
+    Ok(match doc {
+        Value::Jsonb(_) => Value::Jsonb(Jsonb::parse(&out)?),
+        _ => Value::Json(Json::from_stored(out)),
     })
 }
 

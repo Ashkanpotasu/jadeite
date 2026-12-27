@@ -36,6 +36,47 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    /// Wszystkie rodzaje według numerów z PostgreSQL (od 1).
+    pub(crate) const ALL: [Kind; 23] = [
+        Kind::AsciiWord, Kind::Word, Kind::NumWord, Kind::Email, Kind::Url, Kind::Host, Kind::SFloat, Kind::Version, Kind::HwordNumPart, Kind::HwordPart,
+        Kind::HwordAsciiPart, Kind::Blank, Kind::Tag, Kind::Protocol, Kind::NumHword, Kind::AsciiHword, Kind::Hword, Kind::UrlPath, Kind::File, Kind::Float,
+        Kind::Int, Kind::UInt, Kind::Entity,
+    ];
+
+    /// Miejsce w [`Kind::ALL`]; numer w PostgreSQL jest o jeden większy.
+    pub(crate) fn index(self) -> usize {
+        Kind::ALL.iter().position(|k| *k == self).unwrap_or_default()
+    }
+
+    /// Nazwa i opis z `ts_token_type`.
+    pub(crate) fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Kind::AsciiWord => ("asciiword", "Word, all ASCII"),
+            Kind::Word => ("word", "Word, all letters"),
+            Kind::NumWord => ("numword", "Word, letters and digits"),
+            Kind::Email => ("email", "Email address"),
+            Kind::Url => ("url", "URL"),
+            Kind::Host => ("host", "Host"),
+            Kind::SFloat => ("sfloat", "Scientific notation"),
+            Kind::Version => ("version", "Version number"),
+            Kind::HwordNumPart => ("hword_numpart", "Hyphenated word part, letters and digits"),
+            Kind::HwordPart => ("hword_part", "Hyphenated word part, all letters"),
+            Kind::HwordAsciiPart => ("hword_asciipart", "Hyphenated word part, all ASCII"),
+            Kind::Blank => ("blank", "Space symbols"),
+            Kind::Tag => ("tag", "XML tag"),
+            Kind::Protocol => ("protocol", "Protocol head"),
+            Kind::NumHword => ("numhword", "Hyphenated word, letters and digits"),
+            Kind::AsciiHword => ("asciihword", "Hyphenated word, all ASCII"),
+            Kind::Hword => ("hword", "Hyphenated word, all letters"),
+            Kind::UrlPath => ("url_path", "URL path"),
+            Kind::File => ("file", "File or path name"),
+            Kind::Float => ("float", "Decimal notation"),
+            Kind::Int => ("int", "Signed integer"),
+            Kind::UInt => ("uint", "Unsigned integer"),
+            Kind::Entity => ("entity", "XML entity"),
+        }
+    }
+
     /// Token złożony: po nim idą jego części (słowo z łącznikiem, URL). W `ts_headline` pomijany – tekst tworzą części.
     pub(crate) fn is_compound(self) -> bool {
         matches!(self, Kind::AsciiHword | Kind::Hword | Kind::NumHword | Kind::Url)

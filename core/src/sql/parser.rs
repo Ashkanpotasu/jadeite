@@ -874,6 +874,7 @@ mod copy;
 mod cursor;
 mod json;
 mod operator;
+mod tsearch;
 mod roles;
 mod xml;
 pub mod plpgsql;
@@ -1282,7 +1283,6 @@ impl<'a> Parser<'a> {
             "record" => DataType::Record,
             "tsvector" => DataType::TsVector,
             "tsquery" => DataType::TsQuery,
-            "regconfig" => DataType::RegConfig,
             "refcursor" => DataType::RefCursor,
             "vector" | "halfvec" | "sparsevec" => {
                 let n = self.type_length()?;
@@ -1565,6 +1565,9 @@ impl<'a> Parser<'a> {
             "create" if self.is_kw_at(1, "operator") => self.create_operator(),
             "alter" if self.is_kw_at(1, "operator") => self.alter_operator(),
             "drop" if self.is_kw_at(1, "operator") => self.drop_operator(),
+            "create" if self.is_kw_at(1, "text") => self.create_text_object(),
+            "alter" if self.is_kw_at(1, "text") => self.alter_text_object(),
+            "drop" if self.is_kw_at(1, "text") => self.drop_text_object(),
             "do" => self.do_block(),
             "call" => self.call_stmt(),
             "create"
@@ -2271,6 +2274,10 @@ impl<'a> Parser<'a> {
             }
             "aggregate" => CommentOn::Routine(self.aggregate_ref()?, RoutineKind::Aggregate),
             "operator" if !self.is_kw("class") && !self.is_kw("family") => CommentOn::Operator(self.operator_ref()?),
+            "text" => {
+                let what = self.text_object("COMMENT ON")?;
+                CommentOn::Text(what, self.object_name()?)
+            }
             "role" => CommentOn::Role(self.role_spec()?),
             "policy" => {
                 let name = self.name()?;
@@ -2278,7 +2285,7 @@ impl<'a> Parser<'a> {
                 CommentOn::Policy(name, self.object_name()?)
             }
             "access" | "cast" | "conversion" | "database" | "event" | "foreign" | "language" | "large" | "operator"
-            | "procedural" | "property" | "publication" | "rule" | "server" | "statistics" | "subscription" | "tablespace" | "text" | "transform" => {
+            | "procedural" | "property" | "publication" | "rule" | "server" | "statistics" | "subscription" | "tablespace" | "transform" => {
                 return Err(sql_err_at("0A000", format!("COMMENT ON {} is not supported", kind.to_uppercase()), pos));
             }
             _ => {

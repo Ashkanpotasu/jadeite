@@ -1219,6 +1219,7 @@ impl<'a> InUse<'a> {
 struct Definer {
     settings: Settings,
     _role: roles::Entered,
+    _texts: Option<super::tsobject::InPath>,
 }
 
 /// To, czego treść funkcji potrzebuje od instrukcji, w której ją wywołano.
@@ -1286,7 +1287,8 @@ impl<'a> Host<'a> {
         let owner = objects.owner(&mut *source, self.private, || privileges::Object::function(f))?;
         let roles = objects.roles(&mut *source, self.private)?;
         let settings = settings.for_definer(owner, roles.name_of(owner)?);
-        Ok(Some(Box::new(Definer { settings, _role: roles::enter(roles::Identity { current: owner, ..roles::acting() }) })))
+        let _texts = super::tsobject::in_path(settings.search_path());
+        Ok(Some(Box::new(Definer { settings, _texts, _role: roles::enter(roles::Identity { current: owner, ..roles::acting() }) })))
     }
 
     /// Wykonuje procedurę (`CALL`).
@@ -2259,6 +2261,8 @@ fn calls_function(e: &Bound, signature: &str) -> bool {
 pub(super) enum Target<'a> {
     Function(&'a Function),
     Operator(&'a Operator),
+    /// Konfiguracja albo słownik pełnego tekstu: klucz w katalogu.
+    Text(&'a [u8]),
 }
 
 impl Target<'_> {
@@ -2276,6 +2280,7 @@ impl Target<'_> {
                 bound.iter().any(|e| calls_function(e, &signature))
             }
             Target::Operator(o) => operators.contains(&o.key()),
+            Target::Text(key) => operators.contains(*key),
         })
     }
 }
@@ -2296,6 +2301,7 @@ pub(super) fn dependents(w: &mut WriteView, env: Env, target: Target) -> Result<
         let used = match target {
             Target::Function(f) => functions.contains(&f.qualified_signature()),
             Target::Operator(o) => operators.contains(&o.key()),
+            Target::Text(key) => operators.contains(key),
         };
         if used {
             out.push(Dependent::View { schema: v.schema, name: v.name, materialized: v.materialized });
@@ -2604,6 +2610,11 @@ pub fn rebuild_domain_indexes(w: &mut WriteView, env: Env) -> Result<()> {
 /// Po zmianie etykiet `ENUM`: ich zapis jako tekst i z tekstu jest inny niż w chwili budowy indeksu. Zwykłe kolumny trzymają numer etykiety.
 pub fn rebuild_label_indexes(w: &mut WriteView, env: Env) -> Result<()> {
     rebuild_indexes_with(w, env, &|e| !matches!(e, Bound::Column(_)))
+}
+
+/// Po zmianie konfiguracji albo słownika pełnego tekstu.
+pub fn rebuild_text_indexes(w: &mut WriteView, env: Env) -> Result<()> {
+    rebuild_indexes_with(w, env, &super::tsobject::reads_text)
 }
 
 /// Buduje od nowa indeksy, w których któreś wyrażenie spełnia `uses`.

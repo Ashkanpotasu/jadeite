@@ -13,6 +13,7 @@ use super::exec::{ColumnInfo, Rows};
 use super::roles::{self, Acting, Identity, RoleSource, Seat};
 use super::routine;
 use super::temp::{Temp, TempPath};
+use super::tsobject;
 use super::types::{DataType, Value};
 use super::money::{self, Currency};
 use super::zone::SessionZone;
@@ -85,7 +86,7 @@ impl Default for Hnsw {
 }
 
 /// Parametry, które znamy (jak w PostgreSQL wielkość liter nie ma znaczenia).
-const NAMES: [&str; 10] = ["TimeZone", "lc_monetary", "row_security", "check_function_bodies", "synchronous_commit", "search_path", "hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier"];
+const NAMES: [&str; 11] = ["TimeZone", "lc_monetary", "default_text_search_config", "row_security", "check_function_bodies", "synchronous_commit", "search_path", "hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier"];
 
 /// Co zrobić z inną wartością parametru, który istnieje tylko w PostgreSQL.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -353,6 +354,7 @@ impl Settings {
             "synchronous_commit" => self.sync_commit.unwrap_or(if sync == SyncMode::Full { "on" } else { "off" }).into(),
             "TimeZone" => self.zone.as_ref().map_or("UTC", |z| &z.name).into(),
             "lc_monetary" => self.zone.as_ref().and_then(|z| z.money()).map_or(money::DOLLAR, |m| m.name).into(),
+            "default_text_search_config" => self.zone.as_ref().and_then(|z| z.text()).map_or(tsobject::DEFAULT_CONFIG.into(), |t| t.to_string()),
             "search_path" => format_search_path(self.listed()),
             "hnsw.ef_search" => self.hnsw.ef_search.to_string(),
             "hnsw.iterative_scan" => match self.hnsw.iterative_scan {
@@ -431,14 +433,18 @@ impl Settings {
             }
             "TimeZone" => {
                 let zone = value.map_or(Ok(None), SessionZone::find)?;
-                self.zone = match self.zone.as_ref().and_then(|z| z.money()) {
+                self.zone = match &self.zone {
                     None => zone,
-                    money => SessionZone::with_money(zone.as_deref(), money),
+                    Some(old) => SessionZone::of(zone.as_deref(), old.money(), old.text()),
                 };
             }
             "lc_monetary" => {
                 let money = value.map_or(Ok(None), Currency::find)?;
-                self.zone = SessionZone::with_money(self.zone.as_deref(), money);
+                self.zone = SessionZone::of(self.zone.as_deref(), money, self.zone.as_ref().and_then(|z| z.text()));
+            }
+            "default_text_search_config" => {
+                let text = value.map_or(Ok(None), |v| tsobject::default_setting(v, self.path()))?;
+                self.zone = SessionZone::of(self.zone.as_deref(), self.zone.as_ref().and_then(|z| z.money()), text);
             }
             "synchronous_commit" => self.sync_commit = value.map(|v| sync_commit(key, v)).transpose()?,
             "hnsw.ef_search" => self.hnsw.ef_search = value.map_or(Ok(default.ef_search), |v| int(key, v, 1, 1000))?,
@@ -901,6 +907,11 @@ pub(crate) fn command(
     mut known: Option<RoleSource>,
 ) -> Result<Option<Rows<'static>>> {
     let base = session.as_deref().cloned().unwrap_or_default();
+    // wartość `default_text_search_config` może wskazywać konfigurację użytkownika
+    let _types = match (&mut known, stmt) {
+        (Some(k), Statement::Set { .. } | Statement::Reset { .. }) => Some(k.types()?),
+        _ => None,
+    };
     match stmt {
         Statement::Show { name } if let Some(what) = ["session_authorization", "is_superuser"].into_iter().find(|n| name.text.eq_ignore_ascii_case(n)) => {
             let who = local.and_then(|l| l.clone()).unwrap_or(base).identity();

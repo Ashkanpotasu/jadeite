@@ -39,7 +39,7 @@ use super::oid::RegKind;
 use super::pg::{self, Dump, PgCall};
 use super::interval::{self, Interval, IntervalFields};
 use super::jsonfn::{self, JsonCall};
-use super::tsfn::{self, TsCall};
+use super::tsfn::{self, TsCall, TsFn};
 use super::range::RangeKind;
 use super::rangefn;
 use super::vecfn::{self, VecCall};
@@ -633,6 +633,7 @@ impl Bound {
             Bound::NextVal(_) | Bound::SetVal(..) | Bound::CurrVal(_) | Bound::RandomUuid(_) | Bound::RestorePoint(_) | Bound::Advisory(_) => true,
             Bound::Call(c) => func::is_volatile(c),
             Bound::Array(c) => arrayfn::is_volatile(c),
+            Bound::Ts(c) => c.f == TsFn::RewriteBy,
             Bound::User(c) => c.func.volatility == Volatility::Volatile,
             Bound::DomainCheck(d) => d.checks.any(&Bound::is_volatile),
             e => e.any_check(&Bound::is_volatile),
@@ -641,7 +642,7 @@ impl Bound {
 
     /// Czy policzenie czyta bazę: podzapytanie albo funkcja użytkownika? Takie wyrażenie wymaga [`Subqueries`].
     pub fn has_subquery(&self) -> bool {
-        self.any(&|e| matches!(e, Bound::Subquery(_) | Bound::User(_)) || matches!(e, Bound::DomainCheck(d) if d.calls) || matches!(e, Bound::Pg(c) if c.reads_pages()) || e.asks_transaction() || e.any_check(&Bound::has_subquery))
+        self.any(&|e| matches!(e, Bound::Subquery(_) | Bound::User(_)) || matches!(e, Bound::DomainCheck(d) if d.calls) || matches!(e, Bound::Pg(c) if c.reads_pages()) || matches!(e, Bound::Ts(c) if c.f == TsFn::RewriteBy) || e.asks_transaction() || e.any_check(&Bound::has_subquery))
     }
 
     /// Czy to samo wywołanie `txid_current()` albo podobnej funkcji?
@@ -2895,7 +2896,16 @@ impl<'a> Binder<'a> {
     }
 
     pub(super) fn explicit_cast(&self, e: Typed, to: DataType) -> Result<Typed> {
-        if let DataType::Reg(_) = to.element().unwrap_or(to) {
+        let text_object = |t: DataType| matches!(t.element().unwrap_or(t), DataType::Reg(k) if k.is_storable());
+        if text_object(to) && matches!(e.1, Ty::Is(t) if t.element().unwrap_or(t).is_string()) {
+            return super::tsfn::to_reg(e, to);
+        }
+        if matches!(e.1, Ty::Is(t) if text_object(t)) {
+            zone::depends(zone::Dependence::Session); // nazwa ze schematem albo bez, zależnie od ścieżki
+        }
+        if let DataType::Reg(k) = to.element().unwrap_or(to)
+            && !k.is_storable()
+        {
             let session = self.session.ok_or_else(|| sql_err("0A000", format!("cannot cast to {} here", to.shown())))?;
             return pg::bind_reg(session, e, to);
         }

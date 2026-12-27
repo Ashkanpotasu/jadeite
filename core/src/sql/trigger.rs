@@ -17,6 +17,7 @@ use super::privileges;
 use super::routine::{self, Function, Host, InUse};
 use super::sets::{Ctes, derived_with};
 use super::tsconfig::Config;
+use super::oid::RegKind;
 use super::types::{DataType, Value};
 use super::zone;
 use crate::btree::Source;
@@ -270,22 +271,18 @@ const UPDATE_TSVECTOR: &str = "tsvector_update_trigger";
 /// Co uruchamia wyzwalacz.
 enum Handler {
     Function(Arc<Function>),
-    UpdateTsVector,
+    /// `by_column` = konfiguracja jest w kolumnie typu `regconfig`.
+    UpdateTsVector { by_column: bool },
 }
 
 fn is_builtin(tr: &Trigger) -> bool {
-    tr.function_schema == "pg_catalog" && tr.function == UPDATE_TSVECTOR
+    tr.function_schema == "pg_catalog" && matches!(tr.function.strip_prefix(UPDATE_TSVECTOR), Some("" | "_column"))
 }
 
 /// Schemat i nazwa funkcji dla nowego wyzwalacza. Wbudowana ma pierwszeństwo, bo `pg_catalog` jest zawsze pierwszy na ścieżce.
 fn named_function(w: &mut dyn PageRead, env: Env, name: &ObjectName) -> Result<(String, String)> {
-    if matches!(name.schema_str(), None | Some("pg_catalog")) {
-        match name.name.text.strip_prefix(UPDATE_TSVECTOR) {
-            Some("") => return Ok(("pg_catalog".into(), UPDATE_TSVECTOR.into())),
-            // nazwę konfiguracji bierze z kolumny typu regconfig, a takiej kolumny u nas nie ma
-            Some("_column") => return Err(sql_err_at("0A000", format!("function {}() is not supported yet", name.name.text), name.pos())),
-            _ => {}
-        }
+    if matches!(name.schema_str(), None | Some("pg_catalog")) && matches!(name.name.text.strip_prefix(UPDATE_TSVECTOR), Some("" | "_column")) {
+        return Ok(("pg_catalog".into(), name.name.text.clone()));
     }
     let f = resolve_function(w, env, name)?;
     Ok((f.schema.clone(), f.name().to_string()))
@@ -306,7 +303,7 @@ fn resolve_function(w: &mut dyn PageRead, env: Env, name: &ObjectName) -> Result
 /// Znajduje funkcję wyzwalacza w zapamiętanym schemacie (niezależnie od `search_path`).
 fn load_trigger_function(w: &mut dyn PageRead, env: Env, tr: &Trigger) -> Result<Handler> {
     if is_builtin(tr) {
-        return Ok(Handler::UpdateTsVector);
+        return Ok(Handler::UpdateTsVector { by_column: tr.function != UPDATE_TSVECTOR });
     }
     let list = env.shared.objects.functions_in(w, env.private, &tr.function_schema, &tr.function)?;
     let f = list.iter().find(|f| f.vars.list.is_empty()).cloned().ok_or_else(|| {
@@ -319,8 +316,9 @@ fn load_trigger_function(w: &mut dyn PageRead, env: Env, tr: &Trigger) -> Result
 }
 
 /// `tsvector_update_trigger(kolumna tsvector, konfiguracja, kolumny z tekstem...)`: wpisuje do nowego wiersza wektor z tych tekstów. Przy `UPDATE` tylko
-/// wtedy, gdy instrukcja ustawia którąś z kolumn z tekstem (`updated`). Błędy i ich kolejność jak w PostgreSQL.
-fn update_tsvector(w: &mut dyn PageRead, env: Env, t: &Table, meta: &TriggerMeta, updated: &[usize], new: Option<&[Value]>) -> Result<Option<Vec<Value>>> {
+/// wtedy, gdy instrukcja ustawia którąś z kolumn z tekstem (`updated`). `tsvector_update_trigger_column` (`by_column`) bierze konfigurację z kolumny.
+/// Błędy i ich kolejność jak w PostgreSQL.
+fn update_tsvector(w: &mut dyn PageRead, env: Env, t: &Table, meta: &TriggerMeta, by_column: bool, updated: &[usize], new: Option<&[Value]>) -> Result<Option<Vec<Value>>> {
     let wrong = |what: &str| Err(sql_err("XX000", format!("{UPDATE_TSVECTOR}: {what}")));
     if meta.level != "ROW" {
         return wrong("must be fired for row");
@@ -344,14 +342,7 @@ fn update_tsvector(w: &mut dyn PageRead, env: Env, t: &Table, meta: &TriggerMeta
     if t.columns[target_at].ty.storage_type() != DataType::TsVector {
         return Err(sql_err("42804", format!("column \"{target}\" is not of tsvector type")));
     }
-    let parsed = parser::parse_name(config)?;
-    let missing = || sql_err("42704", format!("text search configuration \"{config}\" does not exist"));
-    let config = match parsed.schema_str() {
-        None => return Err(sql_err("22023", format!("text search configuration name \"{config}\" must be schema-qualified"))),
-        Some("pg_catalog") => Config::lookup(&parsed.name.text).map_err(|_| missing())?,
-        Some(s) if !env.shared.objects.schema_exists(w, env.private, s)? => return Err(sql_err("3F000", format!("schema \"{s}\" does not exist"))),
-        Some(_) => return Err(missing()),
-    };
+    let config = if by_column { configuration_in(t, config, row)? } else { configuration_named(w, env, config)? };
     let mut changed = meta.op == "INSERT";
     let mut texts = Vec::with_capacity(sources.len());
     for name in sources {
@@ -367,6 +358,31 @@ fn update_tsvector(w: &mut dyn PageRead, env: Env, t: &Table, meta: &TriggerMeta
         row[target_at] = Value::TsVector(config.join(texts.into_iter())?);
     }
     Ok(Some(row))
+}
+
+/// Konfiguracja z argumentu wyzwalacza.
+fn configuration_named(w: &mut dyn PageRead, env: Env, config: &str) -> Result<Config> {
+    let parsed = parser::parse_name(config)?;
+    let missing = || sql_err("42704", format!("text search configuration \"{config}\" does not exist"));
+    match parsed.schema_str() {
+        None => Err(sql_err("22023", format!("text search configuration name \"{config}\" must be schema-qualified"))),
+        Some(s) if s != "pg_catalog" && !env.shared.objects.schema_exists(w, env.private, s)? => {
+            Err(sql_err("3F000", format!("schema \"{s}\" does not exist")))
+        }
+        Some(s) => Config::named(s, &parsed.name.text)?.ok_or_else(missing),
+    }
+}
+
+/// Konfiguracja z kolumny typu `regconfig`.
+fn configuration_in(t: &Table, name: &str, row: &[Value]) -> Result<Config> {
+    let i = t.column(name).ok_or_else(|| sql_err("42703", format!("configuration column \"{name}\" does not exist")))?;
+    if t.columns[i].ty.storage_type() != DataType::Reg(RegKind::Config) {
+        return Err(sql_err("42804", format!("column \"{name}\" is not of regconfig type")));
+    }
+    match &row[i] {
+        Value::Null => Err(sql_err("22004", format!("configuration column \"{name}\" must not be null"))),
+        v => super::tsfn::configuration(v),
+    }
 }
 
 /// Tabela albo widok, który ma wyzwalacze.
@@ -725,7 +741,7 @@ impl RowRunner {
             };
             let ret = match &entry.func {
                 Handler::Function(f) => host.call_trigger(w, env.settings, f, &self.shape, meta, old, new.as_deref())?,
-                Handler::UpdateTsVector => update_tsvector(w, env, t, &meta, &self.updated, new.as_deref())?,
+                Handler::UpdateTsVector { by_column } => update_tsvector(w, env, t, &meta, *by_column, &self.updated, new.as_deref())?,
             };
             let Some(ret) = ret else {
                 return Ok(None);
@@ -827,7 +843,7 @@ fn fire_matching_statement(
         };
         match func {
             Handler::Function(f) => host.call_trigger(w, env.settings, &f, &shape, meta, None, None)?,
-            Handler::UpdateTsVector => update_tsvector(w, env, t, &meta, &[], None)?,
+            Handler::UpdateTsVector { by_column } => update_tsvector(w, env, t, &meta, by_column, &[], None)?,
         };
     }
     Ok(())
@@ -902,7 +918,7 @@ fn call_after_row(
     };
     match func {
         Handler::Function(f) => host.call_trigger(w, env.settings, &f, &shape, meta, old, new).map(drop),
-        Handler::UpdateTsVector => update_tsvector(w, env, t, &meta, &[], new).map(drop),
+        Handler::UpdateTsVector { by_column } => update_tsvector(w, env, t, &meta, by_column, &[], new).map(drop),
     }
 }
 

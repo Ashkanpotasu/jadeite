@@ -41,7 +41,7 @@ pub fn create(w: &mut WriteView, env: Env, name: &ObjectName, if_not_exists: boo
         return Err(sql_err("0A000", "materialized views must not use temporary objects"));
     }
     let columns = view::view_columns(columns, names, "too many column names were specified")?;
-    let text = view::normalize(text, &rec)?;
+    let text = view::settled_text(w, env, text, &rec)?;
     let (again, derivs, rec) = view::plan_recorded(w, env, &view::parse_query(&text)?, true)?;
     if again.len() != columns.len() || again.iter().zip(&columns).any(|(a, c)| a.data_type != c.data_type) {
         return Err(sql_err("XX000", format!("materialized view \"{rel}\" changed its columns when its text was normalized")));

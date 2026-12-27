@@ -53,6 +53,7 @@ pub const BUILTIN: &[Builtin] = &[
     (3614, 3643, "tsvector", -1, false, 'b', 'U', false, 'i', 'x', "", "tsvectorin"),
     (3615, 3645, "tsquery", -1, false, 'b', 'U', false, 'i', 'p', "", "tsqueryin"),
     (3734, 3735, "regconfig", 4, true, 'b', 'N', false, 'i', 'p', "", "regconfigin"),
+    (3769, 3770, "regdictionary", 4, true, 'b', 'N', false, 'i', 'p', "", "regdictionaryin"),
     (3802, 3807, "jsonb", -1, false, 'b', 'U', false, 'i', 'x', "", "jsonb_in"),
     (4072, 4073, "jsonpath", -1, false, 'b', 'U', false, 'i', 'x', "", "jsonpath_in"),
     (3904, 3905, "int4range", -1, false, 'r', 'R', false, 'i', 'x', "", "range_in"),

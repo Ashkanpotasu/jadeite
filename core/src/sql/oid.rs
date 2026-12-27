@@ -16,10 +16,16 @@ pub enum RegKind {
     Namespace,
     Role,
     Collation,
+    /// `regconfig`: konfiguracja pełnego tekstu. Numery tych dwóch rodzajów zna [`super::tsobject`], nie spis [`super::pg`], i wolno je trzymać w tabelach.
+    Config,
+    /// `regdictionary`: słownik pełnego tekstu.
+    Dictionary,
 }
 
 impl RegKind {
-    pub const ALL: [RegKind; 7] = [RegKind::Class, RegKind::Type, RegKind::Proc, RegKind::Procedure, RegKind::Namespace, RegKind::Role, RegKind::Collation];
+    pub const ALL: [RegKind; 9] = [
+        RegKind::Class, RegKind::Type, RegKind::Proc, RegKind::Procedure, RegKind::Namespace, RegKind::Role, RegKind::Collation, RegKind::Config, RegKind::Dictionary,
+    ];
 
     /// Nazwa typu, typu tablicy i wewnętrzna nazwa typu tablicy.
     const fn names(self) -> [&'static str; 3] {
@@ -31,6 +37,8 @@ impl RegKind {
             RegKind::Namespace => ["regnamespace", "regnamespace[]", "_regnamespace"],
             RegKind::Role => ["regrole", "regrole[]", "_regrole"],
             RegKind::Collation => ["regcollation", "regcollation[]", "_regcollation"],
+            RegKind::Config => ["regconfig", "regconfig[]", "_regconfig"],
+            RegKind::Dictionary => ["regdictionary", "regdictionary[]", "_regdictionary"],
         }
     }
 
@@ -50,7 +58,12 @@ impl RegKind {
         RegKind::ALL.into_iter().find(|k| k.name() == name)
     }
 
-    /// Numer w zapisie typu kolumny widoku.
+    /// Czy kolumna tabeli może mieć ten typ? Pozostałe zapisują obiekty, których numer nie przeżywa usunięcia i odtworzenia z zrzutu.
+    pub fn is_storable(self) -> bool {
+        matches!(self, RegKind::Config | RegKind::Dictionary)
+    }
+
+    /// Numer w zapisie typu kolumny.
     pub fn code(self) -> u32 {
         RegKind::ALL.iter().position(|k| *k == self).unwrap_or_default() as u32 + 1
     }
@@ -61,12 +74,18 @@ impl RegKind {
 }
 
 /// Wartość typu `reg*`. Równość i kolejność zależą tylko od numeru.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Reg {
     pub kind: RegKind,
     pub oid: u32,
     /// Nazwa jak w PostgreSQL: ze schematem, gdy bez niego ścieżka znalazłaby co innego; sam numer, gdy takiego obiektu nie ma.
     pub text: Box<str>,
+}
+
+impl PartialEq for Reg {
+    fn eq(&self, other: &Reg) -> bool {
+        (self.kind, self.oid) == (other.kind, other.oid)
+    }
 }
 
 impl fmt::Display for Reg {

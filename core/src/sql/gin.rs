@@ -65,7 +65,7 @@ fn scalar_class(ty: DataType) -> Option<&'static str> {
         SmallInt => "int2_ops",
         Integer => "int4_ops",
         BigInt => "int8_ops",
-        Oid => "oid_ops",
+        Oid | Reg(_) => "oid_ops",
         Numeric(_) => "numeric_ops",
         Real => "float4_ops",
         Double => "float8_ops",

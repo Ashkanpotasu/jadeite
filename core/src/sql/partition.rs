@@ -570,6 +570,7 @@ fn value_hash(v: &Value, coll: &Collation, seed: u64) -> u64 {
         Value::SmallInt(n) => hash_u32(i32::from(*n) as u32, seed),
         Value::Integer(n) => hash_u32(*n as u32, seed),
         Value::Oid(n) => hash_u32(*n, seed),
+        Value::Reg(r) => hash_u32(r.oid, seed),
         // nieskończoność to w obu bazach skrajna liczba
         Value::Date(n) if !super::datetime::is_finite_date(*n) => hash_u32(*n as u32, seed),
         Value::Timestamp(n) | Value::Timestamptz(n) if !super::datetime::is_finite(*n) => long(*n),

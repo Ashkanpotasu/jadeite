@@ -16,6 +16,7 @@ use super::numeric::Numeric;
 use super::record::Shape;
 use super::routine::{self, Function, UserCall};
 use super::sqljson::{self, Source};
+use super::tsset::{self, TextSet};
 use super::types::{DataType, Value};
 use super::zone::{self, Zone};
 use crate::error::{Result, sql_err, sql_err_at, no_match};
@@ -43,7 +44,8 @@ pub fn is_srf(name: &str) -> bool {
             | "jsonb_path_query"
             | "jsonb_path_query_tz"
             | "pg_listening_channels"
-    ) || sqljson::is_set(name)
+    ) || tsset::named(name).is_some()
+        || sqljson::is_set(name)
         || super::pg::is_set(name)
 }
 
@@ -64,6 +66,8 @@ pub enum Func {
     RegexpSplitTable,
     /// `jsonb_path_query(_tz)(jsonb, jsonpath [, vars [, silent]])` – wiersz na element wyniku; `tz` = wolno użyć strefy sesji.
     JsonpathQuery { tz: bool },
+    /// `ts_debug`, `ts_stat`, `unnest(tsvector)` i podobne.
+    Text(TextSet),
     /// Zwykła funkcja skalarna w FROM (np. `to_tsquery(...) q`): jeden wiersz z jej wynikiem (`args[0]`).
     Scalar,
     /// Funkcja użytkownika, która zwraca wiersze; `args[0]` to jej wywołanie ([`Bound::User`]).
@@ -178,6 +182,10 @@ pub fn bind_with(session: Option<&dyn Lookup>, name: &str, bound: Vec<Typed>, or
         "generate_subscripts" => {
             let args = subscripts(bound)?;
             (Func::Subscripts, args, vec![column(name, DataType::Integer)])
+        }
+        _ if let Some(set) = tsset::named(name).or((name == "unnest" && tsset::vector_type(&bound)).then_some(TextSet::Unnest)) => {
+            let (args, columns) = tsset::bind(set, name, bound)?;
+            (Func::Text(set), args, columns.into_iter().map(|(n, t)| column(n, t)).collect())
         }
         "unnest" => {
             let (args, types, d) = unnest(bound)?;
@@ -483,6 +491,7 @@ impl Scan {
             // jeden wiersz, także z NULL-em (jak w PostgreSQL)
             Func::Scalar | Func::User | Func::Several => Rows::One(args.pop()),
             _ if args.iter().any(Value::is_null) => Rows::Done,
+            Func::Text(set) => Rows::Buffered { rows: tsset::rows(set, &args, cx)?, i: 0 },
             Func::RegexpMatches | Func::RegexpSplitTable => {
                 let source = args[0].as_str().unwrap_or_default();
                 let pattern = args[1].as_str().unwrap_or_default();

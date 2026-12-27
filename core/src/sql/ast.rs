@@ -2,6 +2,7 @@
 //! nazwy rozwiązuje `bind`.
 
 use super::catalog::PolicyCommand;
+use super::tsobject::What;
 use super::types::DataType;
 
 /// Nazwa z pozycją w tekście SQL (do komunikatów o błędach).
@@ -157,6 +158,19 @@ pub enum SchemaObjKind {
     Domain,
     /// Typy argumentów jak w [`CommentOn::Operator`].
     Operator,
+    /// Konfiguracja albo słownik pełnego tekstu.
+    Text(What),
+}
+
+/// Zmiana przypisań w `ALTER TEXT SEARCH CONFIGURATION`: które słowniki dostaje rodzaj tokenu.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigChange {
+    /// `ADD | ALTER MAPPING FOR rodzaje WITH słowniki`.
+    Set { tokens: Vec<Name>, dictionaries: Vec<ObjectName>, add: bool },
+    /// `ALTER MAPPING [FOR rodzaje] REPLACE stary WITH nowy`.
+    Replace { tokens: Option<Vec<Name>>, old: ObjectName, new: ObjectName },
+    /// `DROP MAPPING [IF EXISTS] FOR rodzaje`.
+    Drop { tokens: Vec<Name>, if_exists: bool },
 }
 
 /// Obiekt w `COMMENT ON`.
@@ -178,6 +192,7 @@ pub enum CommentOn {
     Routine(FunctionRef, RoutineKind),
     /// Zawsze z typami: jeden = operator przedrostkowy.
     Operator(FunctionRef),
+    Text(What, ObjectName),
     Role(RoleSpec),
     Policy(Name, ObjectName),
 }
@@ -703,6 +718,14 @@ pub enum Statement {
     CreateOperator(Box<CreateOperator>),
     AlterOperator { target: FunctionRef, options: OperatorOptions },
     DropOperator { list: Vec<FunctionRef>, if_exists: bool, cascade: bool },
+    /// `copy` = `None`: bez żadnych przypisań (`PARSER = default`).
+    CreateTextConfig { name: ObjectName, copy: Option<ObjectName> },
+    AlterTextConfig { name: ObjectName, change: ConfigChange },
+    CreateTextDictionary { name: ObjectName, template: ObjectName, options: Vec<(String, Option<String>)> },
+    /// Opcja bez wartości wraca do domyślnej.
+    AlterTextDictionary { name: ObjectName, options: Vec<(String, Option<String>)> },
+    RenameTextObject { what: What, name: ObjectName, to: Name },
+    DropTextObject { what: What, list: Vec<ObjectName>, if_exists: bool, cascade: bool },
     /// `DROP FUNCTION|PROCEDURE|ROUTINE [IF EXISTS] nazwa [(typy)], ... [CASCADE | RESTRICT]`.
     DropFunction { list: Vec<FunctionRef>, if_exists: bool, cascade: bool, kind: RoutineKind },
     /// `DO [LANGUAGE lang] 'treść' [LANGUAGE lang]`.

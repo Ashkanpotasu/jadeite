@@ -1954,3 +1954,15 @@ Zrzut bazy Pagila wczytywał się w 25f bez dwóch instrukcji z 482. Obie dotycz
 - **Format 30**: w katalogu osobny wpis zakresu (rodzaj 4) i krótki wpis wielozakresu (rodzaj 5), kody typów 44 i 45.
 - Znalezione po drodze: zmiana etykiety `ENUM` psuła CHECK z zakresem etykiet w tekście, indeks gubił wiersze przy zakresie zakresów, a sterownik pokazywał `range` zamiast nazwy typu parametru.
 - Testy: `tests/user_ranges.rs` (11 rodzajów końców wobec modelu zbiorów punktów), własne zakresy w `schema_changes.rs`, `write_paths.rs`, `differential.rs`, `corruption.rs`, plik wzorcowy `format30_user_ranges.jdt`, Java `RangeTest`, `FlywayTest`, `JooqGeneratorTest`, sonda `user_ranges.sql`.
+
+## 26g1: własne konfiguracje pełnego tekstu (27 grudnia 2026)
+
+- **Po co**: `to_tsvector('english', ...)` ma z góry ustalone słowa pomijane i stemmer. Teraz można dodać swoje: `CREATE TEXT SEARCH DICTIONARY` mówi, co zrobić ze słowem (pominąć, zamienić na synonim, zamienić całe wyrażenie, uciąć końcówkę), a `CREATE TEXT SEARCH CONFIGURATION`, przez które słowniki i w jakiej kolejności idą słowa.
+- **Skąd lista słów** (decyzja właściciela): z pliku w `tsearch_data/` obok bazy, jak w PostgreSQL, albo wprost w SQL (`StopWordList = 'i, oraz'`), bo baza wbudowana nie zawsze ma swój katalog. Treść jest czytana raz i leży w pliku bazy, więc kopia zapasowa jest kompletna, a zniknięcie pliku niczego nie psuje.
+- **`regconfig` w kolumnie**: każdy wiersz może mieć własny język. Wartość to numer konfiguracji, więc zmiana nazwy nic nie psuje. Jest też `tsvector_update_trigger_column` i ustawienie `default_text_search_config`.
+- **Funkcje do zaglądania do środka**: `ts_debug`, `ts_parse`, `ts_token_type`, `ts_lexize`, `ts_stat`, a także `ts_rewrite`, `json(b)_to_tsvector` i `ts_headline` dla JSON-a (iteracyjnie, więc głęboki dokument nie wyczerpie stosu).
+- **Zapisane teksty**: nazwa konfiguracji to zwykły napis w wywołaniu funkcji, więc trzeba go rozpoznać, dopisać schemat i poprawiać przy `RENAME`, także w samym `DEFAULT 'nazwa'`.
+- **Indeks a usunięta konfiguracja**: PostgreSQL pozwala usunąć konfigurację, której numer leży w wierszach, a potem indeks `to_tsvector(lang, body)` daje błędy. U nas `DROP` odmawia (2BP01).
+- **Znalezione przez losowy test schematu**: brak `regdictionary` w `pg_type` i brak klasy operatorów dla indeksu na `regconfig` w `pg_index`.
+- **Format 30**: znaczniki katalogu 19, 20 i 21. Protokół bez zmian (do Javy tekst, jak `regclass`).
+- Testy: `tests/text_search_config.rs` (losowe listy słów wobec modelu), `schema_changes.rs`, `corruption.rs`, plik wzorcowy `format30_text_search.jdt`, Java `CatalogTest` i `FlywayTest`, sonda `text_search_config.sql`.

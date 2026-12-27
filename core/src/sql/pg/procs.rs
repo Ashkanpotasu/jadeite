@@ -307,6 +307,7 @@ pub const PROCS: &str = "\
 723 get_bit int4 bytea,int8 fitf
 3032 get_bit int4 bit,int4 fitf
 721 get_byte int4 bytea,int4 fitf
+3759 get_current_ts_config regconfig - fstf
 333 ginhandler internal internal fvtf
 332 gisthandler internal internal fvtf
 3024 has_any_column_privilege bool name,text,text fstf
@@ -506,6 +507,8 @@ pub const PROCS: &str = "\
 3261 json_strip_nulls json json,bool fitf
 3204 json_to_record record json fstf
 3205 json_to_recordset record json fsft
+4215 json_to_tsvector tsvector json,jsonb fstf
+4216 json_to_tsvector tsvector regconfig,json,jsonb fitf
 3968 json_typeof text json fitf
 3267 jsonb_agg jsonb anyelement asff
 6284 jsonb_agg_strict jsonb anyelement asff
@@ -552,6 +555,8 @@ pub const PROCS: &str = "\
 3262 jsonb_strip_nulls jsonb jsonb,bool fitf
 3490 jsonb_to_record record jsonb fstf
 3491 jsonb_to_recordset record jsonb fsft
+4213 jsonb_to_tsvector tsvector jsonb,jsonb fstf
+4214 jsonb_to_tsvector tsvector regconfig,jsonb,jsonb fitf
 3210 jsonb_typeof text jsonb fitf
 4001 jsonpath_in jsonpath cstring fitf
 4003 jsonpath_out cstring jsonpath fitf
@@ -928,6 +933,10 @@ pub const PROCS: &str = "\
 3737 regconfigout cstring regconfig fstf
 3738 regconfigrecv regconfig internal fitf
 3739 regconfigsend bytea regconfig fitf
+3771 regdictionaryin regdictionary cstring fstf
+3772 regdictionaryout cstring regdictionary fstf
+3773 regdictionaryrecv regdictionary internal fitf
+3774 regdictionarysend bytea regdictionary fitf
 6254 regexp_count int4 text,text fitf
 6255 regexp_count int4 text,text,int4 fitf
 6256 regexp_count int4 text,text,int4,text fitf
@@ -1190,6 +1199,8 @@ pub const PROCS: &str = "\
 1709 trunc numeric numeric,int4 fitf
 1710 trunc numeric numeric fitf
 4112 trunc macaddr8 macaddr8 fitf
+6183 ts_debug record regconfig,text fstt
+6184 ts_debug record text fstt
 3321 ts_delete tsvector tsvector,text fitf
 3323 ts_delete tsvector tsvector,_text fitf
 3319 ts_filter tsvector tsvector,_char fitf
@@ -1205,6 +1216,9 @@ pub const PROCS: &str = "\
 4206 ts_headline json regconfig,json,tsquery fitf
 4207 ts_headline json json,tsquery,text fstf
 4208 ts_headline json json,tsquery fstf
+3723 ts_lexize _text regdictionary,text fitf
+3715 ts_parse record oid,text fitt
+3716 ts_parse record text,text fstt
 3703 ts_rank float4 _float4,tsvector,tsquery,int4 fitf
 3704 ts_rank float4 _float4,tsvector,tsquery fitf
 3705 ts_rank float4 tsvector,tsquery,int4 fitf
@@ -1213,6 +1227,12 @@ pub const PROCS: &str = "\
 3708 ts_rank_cd float4 _float4,tsvector,tsquery fitf
 3709 ts_rank_cd float4 tsvector,tsquery,int4 fitf
 3710 ts_rank_cd float4 tsvector,tsquery fitf
+3684 ts_rewrite tsquery tsquery,tsquery,tsquery fitf
+3685 ts_rewrite tsquery tsquery,text fvtf
+3689 ts_stat record text fvtt
+3690 ts_stat record text,text fvtt
+3713 ts_token_type record oid fitt
+3714 ts_token_type record text fstt
 4286 tsmultirange tsmultirange - fitf
 4287 tsmultirange tsmultirange tsrange fitf
 4288 tsmultirange tsmultirange _tsrange fitf
@@ -1233,6 +1253,7 @@ pub const PROCS: &str = "\
 3625 tsvector_concat tsvector tsvector,tsvector fitf
 3326 tsvector_to_array _text tsvector fitf
 3752 tsvector_update_trigger trigger - fvff
+3753 tsvector_update_trigger_column trigger - fvff
 3610 tsvectorin tsvector cstring fitf
 3611 tsvectorout cstring tsvector fitf
 3639 tsvectorrecv tsvector internal fitf

@@ -105,7 +105,7 @@ fn store(w: &mut WriteView, env: Env, t: &Table, name: &str, mut policy: Policy,
     validate(w, env, t, &text)?;
     let (_, _, rec) = view::plan_recorded(w, env, &view::parse_query(&text)?, false)?;
     // zapisany tekst planujemy jeszcze raz, jak w widokach: z niego biorą się zależności
-    let text = view::normalize(&text, &rec)?;
+    let text = view::settled_text(w, env, &text, &rec)?;
     let (_, _, rec) = view::plan_recorded(w, env, &view::parse_query(&text)?, true)?;
     let made = View::new(String::new(), full_name(t, name), text, catalog::policy_columns(), rec.deps(), Default::default(), false);
     let mut made = made.ok_or_else(|| sql_err("XX000", "policy text cannot be parsed"))?;

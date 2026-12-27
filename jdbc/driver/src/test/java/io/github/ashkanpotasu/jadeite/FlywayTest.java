@@ -83,6 +83,11 @@ class FlywayTest {
                 CREATE FUNCTION near(a int, b int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT abs(a - b) <= 1; $$;
                 CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = near, COMMUTATOR = ===);
                 CREATE OPERATOR public.<~?> (LEFTARG = int, RIGHTARG = int, FUNCTION = int4eq);
+                CREATE TEXT SEARCH DICTIONARY own_words (TEMPLATE = simple, StopWordList = 'i; oraz');
+                CREATE TEXT SEARCH CONFIGURATION own (COPY = english);
+                ALTER TEXT SEARCH CONFIGURATION own ALTER MAPPING FOR asciiword WITH own_words;
+                CREATE TABLE notes (id INT PRIMARY KEY, lang regconfig DEFAULT 'own', body TEXT);
+                CREATE INDEX notes_body ON notes USING gin (to_tsvector(lang, body));
                 CREATE VIEW near_parents AS SELECT id FROM parent WHERE id::int === 1;
                 CREATE FUNCTION all_parents() RETURNS SETOF parent LANGUAGE sql AS $$ SELECT * FROM parent; $$;
                 CREATE PROCEDURE add_parent(p_name text) LANGUAGE plpgsql AS $$
@@ -135,6 +140,8 @@ class FlywayTest {
         assertEquals(0, count(url, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'"));
         assertEquals(0, count(url, "SELECT count(*) FROM information_schema.sequences"));
         assertEquals(0, count(url, "SELECT count(*) FROM information_schema.routines"));
+        assertEquals(0, count(url, "SELECT count(*) FROM pg_ts_config WHERE cfgname = 'own'"));
+        assertEquals(0, count(url, "SELECT count(*) FROM pg_ts_dict WHERE dictname = 'own_words'"));
         assertEquals(0, count(url, "SELECT count(*) FROM pg_operator WHERE oprnamespace = 'public'::regnamespace"));
         assertEquals(2, flyway(url, migrations).migrate().migrationsExecuted);
         assertEquals(2, count(url, "SELECT n FROM parent_count")); // bez clean widoku zmaterializowanego – 42P07

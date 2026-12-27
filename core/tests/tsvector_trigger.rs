@@ -128,7 +128,9 @@ fn own_function_with_the_same_name() {
     exec(&db, "DROP FUNCTION tsvector_update_trigger() CASCADE");
     assert_eq!(rows(&db, "SELECT tgname FROM pg_trigger"), ["b"]);
     assert_eq!(rows(&db, "INSERT INTO t VALUES (3, 'dogs') RETURNING words"), ["'dog':1"]);
-    assert_eq!(code(&db, "CREATE TRIGGER c BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger_column(words, id, title)"), "0A000");
+    // `id` nie jest kolumną `regconfig`; widać to dopiero przy zapisie, jak w PostgreSQL
+    exec(&db, "CREATE TRIGGER c BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger_column(words, id, title)");
+    assert_eq!(code(&db, "INSERT INTO t VALUES (4, 'dogs')"), "42804");
     db.check_integrity().unwrap();
 }
 

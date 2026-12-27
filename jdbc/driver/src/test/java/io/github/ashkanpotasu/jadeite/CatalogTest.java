@@ -20,6 +20,7 @@ class CatalogTest {
     void local() throws Exception {
         try (Connection c = DriverManager.getConnection("jdbc:jadeite:mem:")) {
             catalog(c);
+            textSearch(c);
         }
     }
 
@@ -29,6 +30,44 @@ class CatalogTest {
             server.start();
             try (Connection c = DriverManager.getConnection("jdbc:jadeite:tcp://127.0.0.1:" + server.port() + "/n.jdt")) {
                 catalog(c);
+                textSearch(c);
+            }
+        }
+    }
+
+    /** Kolumna z nazwą konfiguracji pełnego tekstu (0.14.0, 26g): w Javie tekst, jak {@code regclass}. */
+    private static void textSearch(Connection c) throws Exception {
+        try (Statement s = c.createStatement()) {
+            s.execute("CREATE TEXT SEARCH CONFIGURATION mine (COPY = simple)");
+            s.execute("CREATE TABLE note (id int PRIMARY KEY, lang regconfig, langs regconfig[], body text)");
+            try (var p = c.prepareStatement("INSERT INTO note VALUES (?, ?::regconfig, ?, ?)")) {
+                p.setInt(1, 1);
+                p.setString(2, "mine");
+                p.setArray(3, c.createArrayOf("regconfig", new Object[] {"english", null, "mine"}));
+                p.setString(4, "the cats");
+                p.executeUpdate();
+            }
+            try (var p = c.prepareStatement("INSERT INTO note (id, lang, body) VALUES (?, ?, ?)")) {
+                p.setInt(1, 2);
+                p.setObject(2, "english", Types.OTHER);
+                p.setString(3, "the cats");
+                p.executeUpdate();
+            }
+            try (ResultSet r = s.executeQuery("SELECT lang, langs, to_tsvector(lang, body) FROM note ORDER BY id")) {
+                assertEquals("regconfig", r.getMetaData().getColumnTypeName(1));
+                assertTrue(r.next());
+                assertEquals("mine", r.getObject(1));
+                assertArrayEquals(new Object[] {"english", null, "mine"}, (Object[]) r.getArray(2).getArray());
+                assertEquals("'cats':2 'the':1", r.getString(3));
+                assertTrue(r.next());
+                assertEquals("english", r.getString(1));
+                assertEquals("'cat':2", r.getString(3));
+            }
+            try (ResultSet r = c.getMetaData().getColumns(null, null, "note", "lang%")) {
+                assertTrue(r.next());
+                assertEquals("regconfig", r.getString("TYPE_NAME"));
+                assertTrue(r.next());
+                assertEquals("_regconfig", r.getString("TYPE_NAME"));
             }
         }
     }

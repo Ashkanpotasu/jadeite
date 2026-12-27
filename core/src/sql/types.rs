@@ -69,9 +69,6 @@ pub enum DataType {
     TsVector,
     /// Zapytanie pełnotekstowe (`'fat' & 'rat'`).
     TsQuery,
-    /// Konfiguracja wyszukiwania pełnotekstowego (`'english'::regconfig`); wartość to `Value::Text` z nazwą.
-    /// Tylko w wyrażeniach – nie może być typem kolumny.
-    RegConfig,
     /// Nazwa kursora (`refcursor`); wartość to `Value::Text`. Tylko w wyrażeniach i funkcjach.
     RefCursor,
     /// Wektor pgvector (`f32`); liczba = wymagany wymiar (`vector(3)`), `None` = dowolny.
@@ -145,7 +142,6 @@ enum ScalarType {
     Interval(IntervalFields, Option<u8>),
     TsVector,
     TsQuery,
-    RegConfig,
     RefCursor,
     Vector(Option<u32>),
     HalfVec(Option<u32>),
@@ -208,7 +204,6 @@ impl ArrayType {
             ScalarType::Interval(f, p) => DataType::Interval(f, p),
             ScalarType::TsVector => DataType::TsVector,
             ScalarType::TsQuery => DataType::TsQuery,
-            ScalarType::RegConfig => DataType::RegConfig,
             ScalarType::RefCursor => DataType::RefCursor,
             ScalarType::Vector(n) => DataType::Vector(n),
             ScalarType::HalfVec(n) => DataType::HalfVec(n),
@@ -257,7 +252,6 @@ impl ArrayType {
             ScalarType::Interval(..) => "interval[]",
             ScalarType::TsVector => "tsvector[]",
             ScalarType::TsQuery => "tsquery[]",
-            ScalarType::RegConfig => "regconfig[]",
             ScalarType::RefCursor => "refcursor[]",
             ScalarType::Vector(_) => "vector[]",
             ScalarType::HalfVec(_) => "halfvec[]",
@@ -306,7 +300,6 @@ impl ArrayType {
             ScalarType::Interval(..) => "_interval",
             ScalarType::TsVector => "_tsvector",
             ScalarType::TsQuery => "_tsquery",
-            ScalarType::RegConfig => "_regconfig",
             ScalarType::RefCursor => "_refcursor",
             ScalarType::Vector(_) => "_vector",
             ScalarType::HalfVec(_) => "_halfvec",
@@ -387,7 +380,6 @@ impl DataType {
             DataType::Interval(f, p) => ScalarType::Interval(f, p),
             DataType::TsVector => ScalarType::TsVector,
             DataType::TsQuery => ScalarType::TsQuery,
-            DataType::RegConfig => ScalarType::RegConfig,
             DataType::RefCursor => ScalarType::RefCursor,
             DataType::Vector(n) => ScalarType::Vector(n),
             DataType::HalfVec(n) => ScalarType::HalfVec(n),
@@ -535,7 +527,6 @@ impl DataType {
             DataType::Interval(..) => "interval",
             DataType::TsVector => "tsvector",
             DataType::TsQuery => "tsquery",
-            DataType::RegConfig => "regconfig",
             DataType::RefCursor => "refcursor",
             DataType::Vector(_) => "vector",
             DataType::HalfVec(_) => "halfvec",
@@ -594,7 +585,6 @@ impl DataType {
             DataType::Interval(..) => "interval",
             DataType::TsVector => "tsvector",
             DataType::TsQuery => "tsquery",
-            DataType::RegConfig => "regconfig",
             DataType::RefCursor => "refcursor",
             DataType::Vector(_) => "vector",
             DataType::HalfVec(_) => "halfvec",
@@ -1002,9 +992,6 @@ impl Value {
                 if elem == DataType::Record {
                     return Err(sql_err("0A000", "a row value cannot be used as a parameter"));
                 }
-                if elem == DataType::RegConfig {
-                    return Err(sql_err("0A000", "type regconfig is supported only in expressions, not as a stored value"));
-                }
                 array::check_dims(a.dims(), a.elements().len())?;
                 let matches = |t: DataType| {
                     t.element().is_none()
@@ -1268,7 +1255,6 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         DataType::Interval(fields, p) => Ok(Value::Interval(interval::parse(s, fields)?.fit(fields, p)?)),
         DataType::TsVector => TsVector::parse(s).map(Value::TsVector),
         DataType::TsQuery => TsQuery::parse(s).map(Value::TsQuery),
-        DataType::RegConfig => super::tsconfig::Config::lookup(s).map(|c| Value::Text(c.name().into())),
         DataType::RefCursor => Ok(Value::Text(s.to_string())),
         DataType::Vector(n) => Vector::parse(s, n).map(Value::Vector),
         DataType::HalfVec(n) => HalfVec::parse(s, n).map(Value::HalfVec),

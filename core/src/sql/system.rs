@@ -230,7 +230,7 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
     }
     let catalog_scope = CATALOG_SCOPE.get();
     let types = catalog::load_all_types(p)?;
-    let Types { enums, domains, composites, ranges } = &types;
+    let Types { enums, domains, composites, ranges, .. } = &types;
     let mut tables = catalog::load_all(p)?;
     let mut views = catalog::load_all_views(p)?;
     // obiekty tymczasowe widzi tylko ich sesja
@@ -738,7 +738,7 @@ fn system_columns(types: &Types, rows: &mut Vec<Vec<Value>>) {
 /// `data_type`, `udt_schema` i `udt_name`. Typy pgvector są w PostgreSQL typami rozszerzenia (w schemacie `public`).
 /// Same domeny są `USER-DEFINED`; widoki `domains`/`columns` rozpakowują je o jeden poziom (`d.base_type`).
 fn type_names(ty: DataType, types: &Types) -> (String, String, String) {
-    let Types { enums, domains, composites, ranges } = types;
+    let Types { enums, domains, composites, ranges, .. } = types;
     if let DataType::Composite(id) = ty.element().unwrap_or(ty)
         && let Some(c) = composites.iter().find(|c| c.id == id)
     {

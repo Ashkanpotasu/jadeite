@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::tsobject;
 use super::ast::*;
 use super::catalog::{self, CatalogCollations, Check, Column, ForeignKey, Index, IndexExpr, Part, Table, UserType, View};
 use super::collation::{self, Collation, CollationDef, Provider};
@@ -61,7 +62,7 @@ fn check_user_schema(name: &Name) -> Result<()> {
 }
 
 /// Sprawdza, czy schemat docelowy istnieje, nie jest zastrzeżony i czy rola może w nim tworzyć.
-fn require_existing_schema(w: &mut WriteView, env: Env, name: &Name) -> Result<String> {
+pub(super) fn require_existing_schema(w: &mut WriteView, env: Env, name: &Name) -> Result<String> {
     if name.text == temp::ALIAS || temp::is_temp_schema(&name.text) {
         return Err(sql_err_at("0A000", "cannot move objects into or out of temporary schemas", name.pos));
     }
@@ -140,6 +141,7 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
         let functions = catalog::load_functions_in(&mut *w, s)?;
         let collations = catalog::load_collations_in(&mut *w, s)?;
         let operators: Vec<_> = operator::load(&mut *w)?.into_iter().filter(|o| o.schema == *s).collect();
+        let texts = tsobject::load(&mut *w)?.in_schema(s);
         let mut types = catalog::load_types_in(&mut *w, s)?;
         // wielozakres może leżeć w innym schemacie niż jego zakres
         let apart = |r: &RangeDef| r.schema != *s && r.multi_schema == *s;
@@ -150,6 +152,7 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
             && functions.is_empty()
             && collations.is_empty()
             && operators.is_empty()
+            && texts.is_empty()
             && types.len() == 0;
         if !empty && !cascade {
             let mut details = Vec::new();
@@ -172,6 +175,7 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
             for o in &operators {
                 details.push(format!("operator {} depends on schema {s}", o.signature()));
             }
+            details.extend(texts.iter().map(|o| format!("{} depends on schema {s}", o.shown())));
             for name in types.enums.iter().map(|e| &e.name).chain(types.composites.iter().map(|c| &c.name)) {
                 details.push(format!("type {} depends on schema {s}", catalog::display_object(s, name)));
             }
@@ -200,7 +204,7 @@ pub(super) fn drop_schema_contents(w: &mut WriteView, env: Env, s: &str, pos: us
     let sequences = catalog::load_sequences_in(&mut *w, s)?;
     let functions = catalog::load_functions_in(&mut *w, s)?;
     let collations = catalog::load_collations_in(&mut *w, s)?;
-    let catalog::Types { enums, domains, composites, mut ranges } = catalog::load_types_in(&mut *w, s)?;
+    let catalog::Types { enums, domains, composites, mut ranges, .. } = catalog::load_types_in(&mut *w, s)?;
     ranges.extend(catalog::load_all_types(&mut *w)?.ranges.into_iter().filter(|r| r.schema != s && r.multi_schema == s));
     // Najpierw widoki (także zmaterializowane)
     for v in views {
@@ -223,6 +227,11 @@ pub(super) fn drop_schema_contents(w: &mut WriteView, env: Env, s: &str, pos: us
         // poprzedni mógł pociągnąć ten za sobą
         if let Some(o) = operator::load(&mut *w)?.into_iter().find(|o| o.key() == k) {
             operator::drop_with_dependents(w, env, &o, true)?;
+        }
+    }
+    for o in tsobject::load(&mut *w)?.in_schema(s) {
+        if catalog::has_key(&mut *w, &o.key())? {
+            tsobject::drop_with_dependents(w, env, &o, true)?;
         }
     }
     // Funkcje i procedury
@@ -327,11 +336,11 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
     }
     // Najpierw przepisz teksty i zależności widoków (gdy obiekty wciąż leżą pod starą nazwą schematu)
     view::before_schema_rename(w, env, old_s, new_s)?;
-    view::operator_moved(w, old_s, None, new_s)?;
+    view::references_renamed(w, old_s, new_s)?;
     names::moved(w, &Moves { schema: Some((old_s.clone(), new_s.clone())), objects: Vec::new() })?;
     catalog::copy_schema(w, old_s, new_s)?;
     // Opisy wskazują na siebie nawzajem (sortowania, typy, wiersze tabel), więc wszystkie trzeba przeczytać, zanim ruszy się pierwszy
-    let catalog::Types { enums, domains, composites, ranges } = catalog::load_all_types(&mut *w)?;
+    let catalog::Types { enums, domains, composites, ranges, .. } = catalog::load_all_types(&mut *w)?;
     let functions = catalog::load_all_functions(&mut *w)?;
     let views = catalog::load_all_views(&mut *w)?;
     let tables = catalog::load_all_unbound(&mut *w)?;
@@ -397,6 +406,7 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
         catalog::save_function(w, &f)?;
     }
     operator::schema_renamed(w, old_s, new_s)?;
+    tsobject::schema_renamed(w, old_s, new_s)?;
     // Przenieś widoki i zaktualizuj schematy funkcji wyzwalaczy
     for mut v in views {
         let in_old = v.schema == *old_s;
@@ -745,6 +755,7 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
             let o = operator::required(w, env, &FunctionRef { name: name.clone(), args: args.map(|a| a.to_vec()) })?;
             operator::set_schema(w, env, &o, &target)
         }
+        SchemaObjKind::Text(what) => tsobject::set_schema(w, env, what, name, &target),
         SchemaObjKind::Function | SchemaObjKind::Procedure | SchemaObjKind::Aggregate | SchemaObjKind::Routine => {
             let rk = match kind {
                 SchemaObjKind::Function => RoutineKind::Function,
@@ -895,15 +906,14 @@ fn pick_name(w: &mut WriteView, schema: &str, table: &str, base: &str, label: &s
     numbered(base, label, |n| Ok(n == table || catalog::name_taken(&mut *w, schema, n)?))
 }
 
-/// Typ, którego nie zapisujemy w tabeli ani indeksie (`regconfig` – tylko w wyrażeniach).
+/// Typ, którego nie zapisujemy w tabeli ani indeksie.
 fn storable(ty: DataType, pos: usize) -> Result<()> {
-    if ty == DataType::RegConfig || ty.element() == Some(DataType::RegConfig) {
-        return Err(sql_err_at("0A000", "type regconfig is supported only in expressions, not as a stored value", pos));
-    }
     if ty.element().unwrap_or(ty) == DataType::RefCursor {
         return Err(sql_err_at("0A000", "type refcursor is supported only in expressions and functions, not as a stored value", pos).with_hint("Use a column of type text."));
     }
-    if let DataType::Reg(k) = ty.element().unwrap_or(ty) {
+    if let DataType::Reg(k) = ty.element().unwrap_or(ty)
+        && !k.is_storable()
+    {
         // PostgreSQL trzyma sam numer, a nasz nie przeżywa zmiany nazwy obiektu
         return Err(sql_err_at("0A000", format!("type {} is supported only in expressions, not as a stored value", k.name()), pos).with_hint("Use a column of type oid or text."));
     }
@@ -1047,7 +1057,7 @@ fn new_column(w: &mut WriteView, env: Env, schema: &str, table: &str, col: &Colu
     let name = &col.name.text;
     let (ty, enum_def) = resolve_type_name(w, env, &col.ty)?;
     storable(ty, col.name.pos)?;
-    let default = col.default.as_ref().map(|e| names::anchored(w, env, schema, e)).transpose()?;
+    let default = col.default.as_ref().map(|e| names::anchored_default(w, env, schema, e, ty)).transpose()?;
     if let Some((e, _)) = default.as_ref().filter(|_| !col.generated) {
         check_default(w, env, e, name, ty, true, schema)?;
     }
@@ -2068,7 +2078,8 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 return Err(sql_err_at("42601", format!("column \"{}\" of relation \"{}\" is a generated column", name.text, t.name), name.pos)
                     .with_hint(format!("Use ALTER TABLE ... ALTER COLUMN ... {what} EXPRESSION instead.")));
             }
-            let default = default.as_ref().map(|e| names::anchored(w, env, &t.schema, e)).transpose()?;
+            let ty = t.columns[c].ty;
+            let default = default.as_ref().map(|e| names::anchored_default(w, env, &t.schema, e, ty)).transpose()?;
             if let Some((e, _)) = &default {
                 check_default(w, env, e, &name.text, t.columns[c].ty, true, &t.schema)?;
             }
@@ -3032,7 +3043,7 @@ fn gist_class(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<()> {
         SmallInt => "gist_int2_ops",
         Integer => "gist_int4_ops",
         BigInt => "gist_int8_ops",
-        Oid => "gist_oid_ops",
+        Oid | Reg(_) => "gist_oid_ops",
         Numeric(_) => "gist_numeric_ops",
         Real => "gist_float4_ops",
         Double => "gist_float8_ops",
@@ -4082,6 +4093,7 @@ pub(super) fn refresh_types(w: &mut WriteView, env: Env) -> Result<()> {
     let dmap = env.shared.objects.domain_map(&mut *w, true)?;
     enum_type::replace(emap);
     domain::replace(dmap);
+    tsobject::set_path(env.search_path());
     Ok(())
 }
 
@@ -4467,7 +4479,7 @@ pub fn create_domain(
     storable(base_type, name.name.pos)?;
     let root_type = base_type.unwrap_domain();
     let (collation_schema, collation_name, coll) = resolve_column_collation(w, env.search_path(), base_type, collation)?;
-    let default = default.map(|e| names::anchored(w, env, &schema, e)).transpose()?;
+    let default = default.map(|e| names::anchored_default(w, env, &schema, e, root_type)).transpose()?;
     if let Some((e, _)) = &default {
         check_default(w, env, e, &name.name.text, root_type, true, &schema)?;
     }

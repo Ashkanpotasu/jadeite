@@ -71,6 +71,15 @@ const SETUP: &[&str] = &[
     "CREATE TABLE nears (a int PRIMARY KEY, b int CHECK (b === 1 OR b !=== 7))",
     "CREATE INDEX nears_b ON nears ((b === 5))",
     "INSERT INTO nears SELECT g, g + 10 FROM generate_series(1, 30) g",
+    "CREATE TEXT SEARCH DICTIONARY few (TEMPLATE = simple, StopWordList = 'raz, dwa')",
+    "CREATE TEXT SEARCH DICTIONARY same (TEMPLATE = synonym, SynonymList = 'pg pgsql, indices index*')",
+    "CREATE TEXT SEARCH DICTIONARY phrases (TEMPLATE = thesaurus, ThesaurusList = 'one two : *12', Dictionary = simple)",
+    "CREATE TEXT SEARCH CONFIGURATION mine (COPY = english)",
+    "ALTER TEXT SEARCH CONFIGURATION mine ALTER MAPPING FOR asciiword, word WITH same, phrases, few",
+    "COMMENT ON TEXT SEARCH CONFIGURATION mine IS 'own words'",
+    "CREATE TABLE notes (id int PRIMARY KEY, lang regconfig DEFAULT 'mine', d regdictionary, l regconfig[], body text CHECK (to_tsvector('mine', body) IS NOT NULL))",
+    "CREATE INDEX notes_b ON notes USING gin (to_tsvector(lang, body))",
+    "INSERT INTO notes SELECT g, 'mine', 'few', '{mine,english}', 'raz one two indices w' || g FROM generate_series(1, 30) g",
     "CREATE TABLE price (item int, valid int4range, PRIMARY KEY (item, valid WITHOUT OVERLAPS))",
     "CREATE TABLE sale (id int PRIMARY KEY, item int, during int4range, UNIQUE (item, during WITHOUT OVERLAPS), FOREIGN KEY (item, PERIOD during) REFERENCES price)",
     "INSERT INTO price SELECT g % 3, int4range(g, g + 3) FROM generate_series(1, 30) g",
@@ -171,6 +180,10 @@ const SETUP: &[&str] = &[
 ];
 
 const QUERIES: &[&str] = &[
+    "SELECT *, to_tsvector(lang, body), ts_lexize(d, 'raz') FROM notes",
+    "SELECT id FROM notes WHERE to_tsvector(lang, body) @@ 'pgsql | w7'",
+    "SELECT * FROM ts_debug('mine', 'one two raz')",
+    "SELECT * FROM pg_ts_config_map, pg_ts_dict WHERE mapdict = oid",
     "SELECT * FROM person",
     "SELECT * FROM person WHERE id = 7",
     "SELECT * FROM person WHERE id BETWEEN 10 AND 40 ORDER BY id DESC",
@@ -243,6 +256,11 @@ const QUERIES: &[&str] = &[
 ];
 
 const WRITES: &[&str] = &[
+    "INSERT INTO notes (id, body) VALUES (99, 'indices pg')",
+    "ALTER TEXT SEARCH DICTIONARY few (Accept = false)",
+    "DROP TEXT SEARCH CONFIGURATION mine CASCADE",
+    "ALTER TEXT SEARCH CONFIGURATION mine RENAME TO own",
+    "DELETE FROM notes WHERE id < 9",
     "INSERT INTO person (name, email, born, score) VALUES ('new', 'new@x.pl', '2015-05-05', 1)",
     "UPDATE person SET score = score + 1, photo = NULL WHERE id % 3 = 0",
     "UPDATE person SET email = 'moved' || id WHERE id < 10",

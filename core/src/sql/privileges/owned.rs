@@ -165,6 +165,13 @@ fn remove_objects(w: &mut WriteView, env: Env, owned: &[Vec<u8>]) -> Result<()> 
             operator::drop_with_dependents(w, env, &o, true)?;
         }
     }
+    for what in [What::Configuration, What::Dictionary] {
+        for k in owned.iter().filter(|k| tsobject::what_of_key(k) == Some(what)) {
+            if let Some(o) = tsobject::at_key(w, k)? {
+                tsobject::drop_with_dependents(w, env, &o, true)?;
+            }
+        }
+    }
     for k in owned.iter().filter(|k| catalog::kind_of_key(k) == Some(Kind::Function)) {
         let (schema, rest) = catalog::parts_of_key(k)?;
         let name = rest.split(|b| *b == 0).next().and_then(|n| std::str::from_utf8(n).ok()).ok_or_else(malformed)?;

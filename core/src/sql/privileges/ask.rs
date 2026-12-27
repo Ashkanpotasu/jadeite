@@ -108,7 +108,7 @@ impl Directory {
                 }
             }
             Ask::Function | Ask::Type => {
-                let catalog::Types { enums, domains, composites, ranges } = catalog::load_all_types(&mut *p)?;
+                let catalog::Types { enums, domains, composites, ranges, .. } = catalog::load_all_types(&mut *p)?;
                 let all = enums.iter().map(|e| (&e.schema, &e.name, DataType::Enum(e.id), Kind::Type));
                 let all = all.chain(domains.iter().map(|e| (&e.schema, &e.name, DataType::Domain(e.id), Kind::Domain)));
                 let all = all.chain(composites.iter().map(|e| (&e.schema, &e.name, DataType::Composite(e.id), Kind::Type)));

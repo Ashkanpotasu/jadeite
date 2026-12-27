@@ -49,6 +49,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
+use super::tsobject::{self, TextObjects};
 use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::sync::{Arc, Mutex, RwLock};
 
@@ -158,6 +159,8 @@ pub struct Types {
     pub composites: Vec<CompositeDef>,
     /// Zakresy użytkownika, każdy razem ze swoim wielozakresem.
     pub ranges: Vec<RangeDef>,
+    /// Konfiguracje i słowniki pełnego tekstu (tylko z [`load_all_types`]).
+    pub texts: TextObjects,
 }
 
 impl UserType {
@@ -1470,6 +1473,8 @@ pub(super) fn kind_of_key(key: &[u8]) -> Option<Kind> {
         TYPE_TAG => Kind::Type,
         COLLATION_TAG => Kind::Collation,
         OPERATOR_TAG => Kind::Operator,
+        tsobject::CONFIG_TAG => Kind::TextConfig,
+        tsobject::DICTIONARY_TAG => Kind::TextDictionary,
         9 => Kind::Schema,
         _ => return None,
     })
@@ -1748,7 +1753,7 @@ pub(super) fn put_type(out: &mut Vec<u8>, ty: DataType) {
         // format 30; `ddl::storable` nie wpuszcza go do tabeli, ale może być parametrem i wynikiem funkcji
         DataType::RefCursor => (41, 0),
         // `ddl::storable` nie wpuszcza go do tabeli
-        DataType::RegConfig | DataType::Record => (6, 0),
+        DataType::Record => (6, 0),
         DataType::Real => (17, 0),
         DataType::Char(n) => (18, n.unwrap_or(0)),
         // pola << 8 | dokładność + 1 (0 = bez dokładności)
@@ -2169,6 +2174,7 @@ pub fn check_oids(pager: &mut dyn PageRead, tables: &mut [Table], types: Types) 
     all.extend(operator::load(&mut *pager)?.iter().map(|o| o.oid));
     all.extend(types.enums.iter().map(|e| e.oid));
     all.extend(types.composites.iter().map(|c| c.oid));
+    all.extend(types.texts.oids());
     for mut r in types.ranges {
         all.extend(r.oids().into_iter().map(|o| *o));
     }
@@ -4797,7 +4803,7 @@ pub fn load_types_in(pager: &mut dyn PageRead, schema: &str) -> Result<Types> {
         resolved.push(resolve_single_domain(&mut *pager, d)?);
     }
     composites.iter_mut().try_for_each(|c| load_attribute_collations(&mut *pager, c))?;
-    Ok(Types { enums, domains: resolved, composites, ranges })
+    Ok(Types { enums, domains: resolved, composites, ranges, texts: TextObjects::default() })
 }
 
 pub fn load_all_types(pager: &mut dyn PageRead) -> Result<Types> {
@@ -4825,7 +4831,8 @@ pub fn load_all_types(pager: &mut dyn PageRead) -> Result<Types> {
     }
     resolve_domains_in_list(&mut *pager, &mut domains)?;
     composites.iter_mut().try_for_each(|c| load_attribute_collations(&mut *pager, c))?;
-    Ok(Types { enums, domains, composites, ranges })
+    let texts = tsobject::load(pager)?;
+    Ok(Types { enums, domains, composites, ranges, texts })
 }
 
 /// Każdy zakres ma wpis swojego wielozakresu, a każdy wielozakres swój zakres.

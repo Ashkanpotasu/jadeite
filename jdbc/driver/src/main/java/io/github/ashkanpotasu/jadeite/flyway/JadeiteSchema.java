@@ -122,6 +122,13 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
                 "SELECT sequence_name FROM information_schema.sequences WHERE sequence_schema = ?", name)) {
             jdbcTemplate.execute("DROP SEQUENCE " + database.quote(name, s));
         }
+        // najpierw konfiguracje, bo korzystają ze słowników
+        for (String[] k : new String[][] {{"CONFIGURATION", "cfg", "config"}, {"DICTIONARY", "dict", "dict"}}) {
+            for (String o : jdbcTemplate.queryForStringList("SELECT " + k[1] + "name FROM pg_catalog.pg_ts_" + k[2]
+                    + " JOIN pg_catalog.pg_namespace n ON n.oid = " + k[1] + "namespace WHERE nspname = ?", name)) {
+                jdbcTemplate.execute("DROP TEXT SEARCH " + k[0] + " IF EXISTS " + database.quote(name, o) + " CASCADE");
+            }
+        }
         for (String d : domains()) {
             jdbcTemplate.execute("DROP DOMAIN IF EXISTS " + database.quote(name, d) + " CASCADE");
         }

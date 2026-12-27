@@ -228,7 +228,9 @@ impl Db {
         }
         let db = FileStorage::open(path, true)?; // najpierw blokada, potem WAL
         let wal = FileStorage::open(&wal_path(path), false)?;
-        Self::open_storage(Box::new(db), Box::new(wal), options)
+        let mut db = Self::open_storage(Box::new(db), Box::new(wal), options)?;
+        db.sql.lies_at(path);
+        Ok(db)
     }
 
     /// Tworzy pustą bazę w pamięci: wszystko (SQL, transakcje, MVCC) działa jak w pliku, ale dane

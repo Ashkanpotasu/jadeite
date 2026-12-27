@@ -3793,7 +3793,6 @@ fn full_text_search() {
     for (sql, want) in [
         ("SELECT to_tsvector('klingon', 'x')", "42704"),
         ("SELECT to_tsvector(title, body) FROM doc", "42883"),
-        ("CREATE TABLE r (c regconfig)", "0A000"),
         ("SELECT 1.5 & 1", "42883"),
         ("SELECT tsquery_phrase('a', 'b', 20000)", "22023"),
         ("SELECT ts_headline('x', 'x'::tsquery, 'MaxWords=1, MinWords=2')", "22023"),
@@ -5189,7 +5188,6 @@ fn view_definitions_like_postgres() {
     assert_eq!(code("CREATE VIEW c AS SELECT DISTINCT a FROM t WITH CHECK OPTION"), "0A000");
     assert_eq!(code("CREATE TEMP VIEW c AS SELECT 1"), "0A000"); // bez sesji; w sesji działa (`temp_tables.rs`)
     assert_eq!(code("CREATE OR REPLACE FUNCTION f() RETURNS int AS 'x'"), "42P13");
-    assert_eq!(code("CREATE VIEW c AS SELECT 'english'::regconfig"), "0A000");
     // literał bez typu to tekst; nazwy kolumn z cudzysłowem; WITH, UNION, GROUP BY, okna, podzapytania
     run(r#"CREATE VIEW "Big View" AS SELECT 'lit' AS "Col A", t.id AS "select" FROM t"#);
     assert_eq!(show(&db, r#"SELECT "Col A", "select" FROM "Big View" ORDER BY 2"#), "lit|1; lit|2");
@@ -5996,6 +5994,10 @@ fn deepest_inputs_fit_on_a_small_stack() {
         format!("SELECT * FROM jsonb_to_record('{{\"a\": {}}}') AS x(a text)", &deep[2..deep.len() - 2]),
         format!("SELECT q, 'a'::tsvector @@ q FROM (SELECT '{}'::tsquery AS q) s", nest(199, "a & (", "a", ")")),
     ];
+    // pełny tekst: wędrówka po dokumencie i przepisywanie najgłębszego zapytania
+    queries.insert(8, "SELECT json_to_tsvector(w, '\"all\"'), to_tsvector(v), ts_headline(w, 'a'), ts_headline(v, 'a') FROM j".into());
+    queries.push(format!("SELECT ts_rewrite('{0}', 'b', 'c'), ts_rewrite('{0}', 'a & a', '{0}')", nest(199, "a & (", "b", ")")));
+    queries.push(format!("SELECT ts_rewrite('{}', 'b', '')", nest(99, "!(a | ", "b", ")")));
     // XML: najgłębszy dokument, najgłębsza ścieżka i najwięcej zagnieżdżonych wywołań
     let xml = nest(256, "<a>", "1", "</a>");
     queries.push("CREATE TABLE jx (x xml)".into());
@@ -6193,7 +6195,6 @@ fn arrays_like_postgres() {
         ("INSERT INTO t (id, a) VALUES (9, ARRAY['x'])", "42804"),
         ("INSERT INTO t (id, a) VALUES (9, ARRAY[true])", "42804"),
         ("SELECT ARRAY(SELECT a FROM t)", "2202E"),
-        ("CREATE TABLE r (x regconfig[])", "0A000"),
     ] {
         assert_eq!(code(&db, sql), expected, "{sql}");
     }

@@ -1,6 +1,7 @@
 //! Wiersze tabel `pg_catalog`. Każda tabela podaje tylko kolumny, które mają u nas treść; resztę wypełnia [`Out`]: NOT NULL dostaje zero albo pusty tekst,
 //! a pozostałe NULL. Tabele, których nie wymienia [`rows`], są puste, bo nie mamy tego, co opisują.
 
+use super::super::{tsdict::Template, tsobject::What, tsparse::Kind as TokenKind};
 use super::super::array::Array;
 use super::super::ast::{Action, ArgMode, Deferral, Identity, Language, Strategy};
 use super::super::catalog::{Column, KeyOpt, Part, PolicyCommand, Trigger};
@@ -252,6 +253,12 @@ pub fn comments(d: &Dump) -> Vec<Comment> {
     for (oid, k) in &d.operators {
         add(2617, *oid, 0, &k.comment);
     }
+    for c in &d.types.texts.configs {
+        add(3602, c.oid, 0, &c.comment);
+    }
+    for x in &d.types.texts.dictionaries {
+        add(3600, x.oid, 0, &x.comment);
+    }
     for k in &d.collations {
         add(3456, d.collation_oid(Some(&k.schema), &k.name), 0, &k.comment);
     }
@@ -461,6 +468,7 @@ impl Dump {
             DataType::Composite(_) | DataType::Record => "record",
             DataType::Varchar(_) => "text",
             DataType::Cidr => "inet",
+            DataType::Reg(_) => "oid",
             _ => ty.udt_name(),
         };
         classes().find(|c| c.0 == am && c.3 == name && c.4).map_or(0, |c| class_oid(am, c.1))
@@ -1410,23 +1418,49 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
         }
         "pg_ts_config" => {
             out = start("oid cfgname cfgnamespace cfgowner cfgparser");
-            for name in tsconfig::names() {
-                let oid = if name == "simple" { 3748 } else { hashed(&["tsconfig", name]) };
+            for (name, oid) in tsconfig::configurations() {
                 out.push([o(oid), t(name), o(PG_CATALOG_OID), o(ADMIN_OID), o(PARSER)]);
+            }
+            for c in &d.types.texts.configs {
+                out.push([o(c.oid), t(&c.name), schema(&c.schema), o(d.owner_oid(&Object::text(What::Configuration, &c.schema, &c.name))), o(PARSER)]);
+            }
+        }
+        "pg_ts_config_map" => {
+            out = start("mapcfg maptokentype mapseqno mapdict");
+            let mut add = |config: u32, kind: usize, list: &[u32]| {
+                for (n, dictionary) in (1..).zip(list) {
+                    out.push([o(config), i4(kind as i64 + 1), i4(n), o(*dictionary)]);
+                }
+            };
+            for (_, oid) in tsconfig::configurations() {
+                let Some(b) = tsconfig::Builtin::by_oid(oid) else { continue };
+                TokenKind::ALL.iter().for_each(|k| add(oid, k.index(), b.dictionary_for(*k).as_slice()));
+            }
+            for c in &d.types.texts.configs {
+                c.map.iter().enumerate().for_each(|(k, list)| add(c.oid, k, list));
             }
         }
         "pg_ts_dict" => {
             out = start("oid dictname dictnamespace dictowner dicttemplate dictinitoption");
-            for name in tsconfig::names() {
-                let (name, option) = if name == "simple" { (name.to_string(), None) } else { (format!("{name}_stem"), Some(format!("language = '{name}'"))) };
-                let template = hashed(&["tstemplate", if option.is_some() { "snowball" } else { "simple" }]);
-                out.push([o(hashed(&["tsdict", &name])), t(name), o(PG_CATALOG_OID), o(ADMIN_OID), o(template), opt(option)]);
+            for (name, oid, language) in tsconfig::dictionaries() {
+                let (template, option) = match language.map(tsconfig::language_name) {
+                    None => (Template::Simple, None),
+                    Some((l, true)) => (Template::Snowball, Some(format!("language = '{l}', stopwords = '{l}'"))),
+                    Some((l, false)) => (Template::Snowball, Some(format!("language = '{l}'"))),
+                };
+                out.push([o(oid), t(name), o(PG_CATALOG_OID), o(ADMIN_OID), o(template.oid()), opt(option)]);
+            }
+            for x in &d.types.texts.dictionaries {
+                let options: Vec<_> = x.options.iter().map(|(n, v)| format!("{} = '{}'", quote_ident(n), v.replace('\'', "''"))).collect();
+                let option = (!options.is_empty()).then(|| options.join(", "));
+                let owner = d.owner_oid(&Object::text(What::Dictionary, &x.schema, &x.name));
+                out.push([o(x.oid), t(&x.name), schema(&x.schema), o(owner), o(x.template.oid()), opt(option)]);
             }
         }
         "pg_ts_template" => {
             out = start("oid tmplname tmplnamespace tmplinit tmpllexize");
-            for name in ["simple", "snowball"] {
-                out.push([o(hashed(&["tstemplate", name])), t(name), o(PG_CATALOG_OID), proc(""), proc("")]);
+            for x in Template::ALL {
+                out.push([o(x.oid()), t(x.name()), o(PG_CATALOG_OID), proc(""), proc("")]);
             }
         }
         "pg_ts_parser" => {

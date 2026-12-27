@@ -51,7 +51,7 @@ impl Parser<'_> {
     }
 
     /// Nazwa cechy; `function` i `join` są też słowami kluczowymi.
-    fn attribute_name(&mut self) -> Result<Name> {
+    pub(super) fn attribute_name(&mut self) -> Result<Name> {
         let pos = self.pos();
         match self.peek().clone() {
             Tok::Word(text) => {

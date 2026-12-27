@@ -11,6 +11,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::tsobject::TextObjects;
 use super::catalog::{self, Column, Table};
 use super::collation::{Collation, Derivation};
 use super::composite::Composite;
@@ -77,6 +78,8 @@ pub struct DomainMap {
     pub(super) domains: HashMap<u32, Arc<DomainDef>>,
     pub(super) composites: HashMap<u32, Arc<Composite>>,
     pub(super) ranges: HashMap<u32, Arc<UserRange>>,
+    /// Konfiguracje i słowniki pełnego tekstu; `None` = baza nie ma żadnych.
+    pub(super) texts: Option<Arc<TextObjects>>,
 }
 
 impl std::ops::Deref for DomainMap {
@@ -115,6 +118,11 @@ pub fn enter(map: Option<Arc<DomainMap>>) -> Guard {
         return Guard { previous: None };
     }
     Guard { previous: ACTIVE.with(|slot| slot.replace(map)) }
+}
+
+/// Czy wątek ma jakąś mapę? Tańsze niż [`active`], dopóki nie widział typów użytkownika.
+pub fn has_map() -> bool {
+    USED.get() && ACTIVE.with(|slot| slot.borrow().is_some())
 }
 
 /// Zwraca aktualnie aktywną mapę domen (np. do przechowania w `Rows` / `Description`).

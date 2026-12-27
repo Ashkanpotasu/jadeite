@@ -12,6 +12,7 @@ use super::*;
 use crate::sql::array::{Array, Dimension};
 use crate::sql::datetime::{DAY, TimeTz};
 use crate::sql::domain::{self, DomainMap};
+use crate::sql::oid::RegKind;
 use crate::sql::range::RangeKind;
 use crate::sql::range_type;
 use crate::sql::expr::Typed;
@@ -192,6 +193,8 @@ impl Open {
                     _ if type_name == "money" => DataType::Money,
                     _ if type_name == "xml" => DataType::Xml,
                     _ if type_name == "refcursor" => DataType::RefCursor,
+                    _ if type_name == "regconfig" => DataType::Reg(RegKind::Config),
+                    _ if type_name == "regdictionary" => DataType::Reg(RegKind::Dictionary),
                     _ => {
                         let emap = enum_type::current();
                         let found_enum = emap.as_deref().and_then(|m| {

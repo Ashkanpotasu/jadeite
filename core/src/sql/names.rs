@@ -10,6 +10,7 @@
 //! PostgreSQL zapamiętuje w tych miejscach numery obiektów (OID), więc zmiana nazwy ich nie psuje; tekst musi dawać ten sam skutek.
 //! Nazwy są rozpoznawane po słowach tekstu: w wyrażeniu miejsce nazwy wyznacza jej rodzaj (`::typ`, `COLLATE x`, `f(`, `nextval('x')`).
 
+use super::types::DataType;
 use crate::error::Result;
 use crate::pager::{PageRead, WriteView};
 use crate::sync::Arc;
@@ -23,6 +24,7 @@ use super::operator;
 use super::parser::{parse_expr, quote_ident};
 use super::routine::Dependent;
 use super::temp;
+use super::tsobject::What;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -33,6 +35,8 @@ pub enum Kind {
     Sequence,
     /// Operator użytkownika, także zapisany jako `OPERATOR(schemat.znak)`.
     Operator,
+    /// Konfiguracja albo słownik pełnego tekstu, zapisane jako napis (`'app.moja'::regconfig`).
+    Text(What),
     /// Tabela albo widok: nie występuje w wyrażeniach, ale jej teksty zależą od jej schematu.
     Relation,
 }
@@ -106,11 +110,68 @@ fn operator_at(tokens: &[Token], i: usize) -> Option<(Option<Found>, usize)> {
     }
 }
 
-/// Tekst, w którym operatory `OPERATOR(from.znak)` mają schemat `to` (`symbol` = `None`: każdy znak). `None` = bez zmian.
-pub fn move_operators(text: &str, from: &str, symbol: Option<&str>, to: &str) -> Result<Option<String>> {
-    let hit = |f: &Found| f.kind == Kind::Operator && f.schema.as_deref() == Some(from) && symbol.is_none_or(|s| s == f.name);
-    let edits = find(text)?.into_iter().filter(hit).map(|f| (f.start, f.end, shown(Kind::Operator, Some(to), &f.name)));
-    Ok(replace(text, edits.collect()))
+/// Nowe miejsce obiektu: rodzaj, schemat, nazwa → schemat i nazwa.
+pub type NewPlace<'a> = dyn Fn(Kind, &str, &str) -> Option<[String; 2]> + 'a;
+
+/// Tekst, w którym operatory i obiekty pełnego tekstu podane ze schematem mają miejsce, które odda `to`.
+/// `None` = bez zmian.
+pub fn move_references(text: &str, to: &NewPlace) -> Result<Option<String>> {
+    let mut edits = Vec::new();
+    for f in find(text)?.into_iter().filter(|f| matches!(f.kind, Kind::Operator | Kind::Text(_))) {
+        if let Some([schema, name]) = f.schema.as_deref().and_then(|s| to(f.kind, s, &f.name)) {
+            edits.push((f.start, f.end, shown(f.kind, Some(&schema), &name)));
+        }
+    }
+    Ok(replace(text, edits))
+}
+
+/// Rodzaj obiektu pełnego tekstu, którego nazwą jest napis `tokens[i]`. W wątpliwych miejscach wolno odpowiedzieć „tak”: liczą się tylko nazwy obiektów,
+/// które istnieją.
+fn text_object_at(tokens: &[Token], i: usize) -> Option<What> {
+    let named = |t: Option<&Token>| match ident(t)? {
+        "regconfig" => Some(What::Configuration),
+        "regdictionary" => Some(What::Dictionary),
+        _ => None,
+    };
+    let word = |t: Option<&Token>, w: &str| matches!(t, Some(Token { tok: Tok::Word(x), .. }) if x == w);
+    if is_op(tokens.get(i + 1), "::") || word(tokens.get(i + 1), "as") {
+        // typ może być podany ze schematem
+        return named(tokens.get(i + 2)).or_else(|| if is_op(tokens.get(i + 3), ".") { named(tokens.get(i + 4)) } else { None });
+    }
+    let before = i.checked_sub(1)?;
+    if !is_op(tokens.get(before), "(") || !is_op(tokens.get(i + 1), ",") {
+        return named(tokens.get(before));
+    }
+    // pierwszy z kilku argumentów
+    let configuration = Some(What::Configuration);
+    match ident(tokens.get(before.checked_sub(1)?))? {
+        "to_tsvector" | "to_tsquery" | "plainto_tsquery" | "phraseto_tsquery" | "websearch_to_tsquery" | "ts_debug" => configuration,
+        "json_to_tsvector" | "jsonb_to_tsvector" if count_args(tokens, before) == 3 => configuration,
+        "ts_headline" => match count_args(tokens, before) {
+            4 => configuration,
+            // (konfiguracja, dokument, zapytanie) albo (dokument, zapytanie, opcje), a opcje są prawie zawsze napisem
+            3 => configuration.filter(|_| !matches!(tokens.get(closing(tokens, before) - 1), Some(Token { tok: Tok::String(_), .. }))),
+            _ => None,
+        },
+        "ts_lexize" => Some(What::Dictionary),
+        _ => None,
+    }
+}
+
+/// Miejsce nawiasu, który zamyka `tokens[open]`.
+fn closing(tokens: &[Token], open: usize) -> usize {
+    let mut depth = 0;
+    for (i, t) in tokens.iter().enumerate().skip(open) {
+        match t.tok {
+            Tok::Op("(" | "[") => depth += 1,
+            Tok::Op(")" | "]") => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return i;
+        }
+    }
+    tokens.len()
 }
 
 fn find(text: &str) -> Result<Vec<Found>> {
@@ -124,6 +185,13 @@ fn find(text: &str) -> Result<Vec<Found>> {
         if let Some((found, next)) = operator_at(&tokens, first) {
             out.extend(found);
             i = next;
+            continue;
+        }
+        if let Tok::String(s) = &tokens[first].tok
+            && let Some(what) = text_object_at(&tokens, first)
+            && let Ok((schema, name)) = parse_regclass(s)
+        {
+            out.push(Found { kind: Kind::Text(what), start: tokens[first].pos, end: tokens[first].end, schema, name, args: 0 });
             continue;
         }
         let Some(name) = ident(tokens.get(first)) else { continue };
@@ -172,6 +240,7 @@ fn exists(p: &mut dyn PageRead, schema: &str, f: &Found) -> Result<bool> {
         Kind::Collation => catalog::load_collation(p, schema, &f.name)?.is_some(),
         Kind::Sequence => catalog::load_sequence(p, schema, &f.name)?.is_some(),
         Kind::Operator => operator::load(p)?.iter().any(|o| o.schema == schema && o.name == f.name),
+        Kind::Text(what) => catalog::has_key(p, &what.key(schema, &f.name))?,
         Kind::Relation => false,
     })
 }
@@ -187,6 +256,9 @@ fn kind_in(p: &mut dyn PageRead, schema: &str, f: &Found) -> Result<Option<Kind>
 
 /// Pierwszy schemat ze ścieżki, w którym jest ten obiekt, i jego rodzaj (`None` = nazwa wbudowana albo nieznana).
 fn resolve(p: &mut dyn PageRead, path: &[String], f: &Found) -> Result<Option<(Kind, String)>> {
+    if matches!(f.kind, Kind::Text(what) if what.builtin(&f.name).is_some()) {
+        return Ok(None); // wbudowane mają pierwszeństwo
+    }
     for s in path.iter().filter(|s| !temp::skipped(s)) {
         if let Some(kind) = kind_in(p, s, f)? {
             return Ok(Some((kind, s.clone())));
@@ -212,7 +284,7 @@ fn shown(kind: Kind, schema: Option<&str>, name: &str) -> String {
         Some(s) => format!("{}.{}", quote_ident(s), quote_ident(name)),
         None => quote_ident(name),
     };
-    if kind == Kind::Sequence { format!("'{}'", full.replace('\'', "''")) } else { full }
+    if matches!(kind, Kind::Sequence | Kind::Text(_)) { format!("'{}'", full.replace('\'', "''")) } else { full }
 }
 
 fn replace(text: &str, edits: Vec<(usize, usize, String)>) -> Option<String> {
@@ -402,6 +474,10 @@ fn anchor_from(w: &mut WriteView, path: &[String], schema: &str, text: &str) -> 
             edits.push((f.start, f.end, operator::reference(&here, &f.name)));
             continue;
         }
+        if let Kind::Text(_) = f.kind {
+            edits.push((f.start, f.end, shown(f.kind, Some(&here), &f.name))); // tak samo
+            continue;
+        }
         // obiekt tymczasowy zniknie z sesją, więc trwały nie może od niego zależeć
         if here != schema && !temp::is_temp_schema(&here) {
             edits.push((f.start, f.end, shown(f.kind, Some(&here), &f.name)));
@@ -410,12 +486,34 @@ fn anchor_from(w: &mut WriteView, path: &[String], schema: &str, text: &str) -> 
     Ok(replace(text, edits))
 }
 
+/// Zapytanie widoku ze schematami przy konfiguracjach i słownikach podanych napisem. Inne nazwy poprawia `view::normalize` według pozycji z planera.
+pub fn anchor_text_objects(w: &mut WriteView, path: &[String], text: String) -> Result<String> {
+    let mut edits = Vec::new();
+    for f in find(&text)?.into_iter().filter(|f| f.schema.is_none() && matches!(f.kind, Kind::Text(_))) {
+        if let Some((kind, here)) = resolve(w, path, &f)? {
+            edits.push((f.start, f.end, shown(kind, Some(&here), &f.name)));
+        }
+    }
+    Ok(replace(&text, edits).unwrap_or(text))
+}
+
 /// [`anchor`] dla wyrażenia razem z jego tekstem.
 pub fn anchored(w: &mut WriteView, env: Env, schema: &str, e: &(Expr, String)) -> Result<(Expr, String)> {
     Ok(match anchor(w, env, schema, &e.1)? {
         Some(text) => (parse_expr(&text)?, text),
         None => e.clone(),
     })
+}
+
+/// To samo dla wartości domyślnej kolumny typu `ty`. Goły napis przy `regconfig` jest nazwą konfiguracji, więc dostaje rzutowanie, po którym widać to w tekście.
+pub fn anchored_default(w: &mut WriteView, env: Env, schema: &str, e: &(Expr, String), ty: DataType) -> Result<(Expr, String)> {
+    match (&e.0, ty.unwrap_domain()) {
+        (Expr::String(_), DataType::Reg(kind)) => {
+            let text = format!("{}::{}", e.1, kind.name());
+            anchored(w, env, schema, &(parse_expr(&text)?, text))
+        }
+        _ => anchored(w, env, schema, e),
+    }
 }
 
 /// Obiekty, które za chwilę zmienią schemat albo nazwę.
@@ -447,7 +545,7 @@ impl Moves {
         let path = stored_path(home);
         let mut edits = Vec::new();
         for f in find(text)? {
-            if f.kind == Kind::Operator && f.schema.is_none() {
+            if matches!(f.kind, Kind::Operator | Kind::Text(_)) && f.schema.is_none() {
                 continue;
             }
             let Some((kind, schema)) = identify(p, &path, &f)? else { continue };

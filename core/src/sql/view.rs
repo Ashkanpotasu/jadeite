@@ -14,6 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use super::tsobject;
 use super::ast::{Alter, CheckOption, Expr, From, Name, ObjectName, Select, Statement, TRIG_DELETE, TRIG_INSERT, TRIG_UPDATE, TriggerTiming, ViewChange, ViewOptions};
 use super::routine::{self, Notice};
 use super::catalog::{self, Column, Dependency, PolicyName, Table, View, display_object};
@@ -363,7 +364,7 @@ fn qualified_ident(schema: &str, name: &str) -> String {
 }
 
 /// Tekst do zapisania: `*` rozwinięte, kolumny tabel z nazwą tabeli, relacje/funkcje/sortowania z utrwalonym schematem.
-pub(super) fn normalize(text: &str, rec: &Recorder) -> Result<String> {
+fn normalize(text: &str, rec: &Recorder) -> Result<String> {
     let tokens = tokenize(text)?;
     let mut edits = Vec::new();
     let tok = |i: usize| tokens.get(i).map(|t| &t.tok);
@@ -453,10 +454,16 @@ pub(super) fn normalize(text: &str, rec: &Recorder) -> Result<String> {
     Ok(new)
 }
 
+/// Tekst zapytania do zapisania w katalogu.
+pub(super) fn settled_text(w: &mut WriteView, env: Env, text: &str, rec: &Recorder) -> Result<String> {
+    names::anchor_text_objects(w, env.search_path(), normalize(text, rec)?)
+}
+
 /// Planuje zapytanie widoku i zbiera, z czego korzysta. `stored` = tekst jest już znormalizowany.
 pub(super) fn plan_recorded(w: &mut WriteView, env: Env, query: &Select, stored: bool) -> Result<(Vec<ColumnInfo>, Vec<Derivation>, Recorder)> {
     let _guard = privileges::names();
     let mut session = Session::new(w, &env.shared.objects, env.private, false).with_search_path(env.search_path()).with_recorder();
+    let _fresh = (!stored).then(tsobject::first_reading);
     if stored {
         session = session.with_plain_operators();
     }
@@ -484,9 +491,6 @@ pub(super) fn view_columns(columns: Vec<ColumnInfo>, names: &[Name], too_many: &
         let name = names.get(i).map_or(c.name, |n| n.text.clone());
         if out.iter().any(|o| o.name == name) {
             return Err(sql_err("42701", format!("column \"{name}\" specified more than once")));
-        }
-        if c.data_type == DataType::RegConfig {
-            return Err(sql_err("0A000", "type regconfig is supported only in expressions, not as a stored value"));
         }
         if c.data_type == DataType::Record || c.data_type.element() == Some(DataType::Record) {
             return Err(sql_err("42P16", format!("column \"{name}\" has pseudo-type {}", c.data_type.shown())));
@@ -531,7 +535,7 @@ pub fn create_view(
     }
     let columns = view_columns(columns, names, "CREATE VIEW specifies more column names than columns")?;
     // zapisany tekst planujemy jeszcze raz: tak samo będzie wiązany przy każdym użyciu
-    let text = normalize(text, &rec)?;
+    let text = settled_text(w, env, text, &rec)?;
     let (again, _, rec) = plan_recorded(w, env, &parse_query(&text)?, true)?;
     if again.len() != columns.len() || again.iter().zip(&columns).any(|(a, c)| a.data_type != c.data_type) {
         return Err(sql_err("XX000", format!("view \"{rel}\" changed its columns when its text was normalized")));
@@ -600,7 +604,8 @@ pub fn alter_default(w: &mut WriteView, env: Env, name: &ObjectName, if_exists: 
     let Some(i) = view.columns.iter().position(|c| c.name == column.text) else {
         return Err(sql_err_at("42703", format!("column \"{}\" of relation \"{}\" does not exist", column.text, view.name), column.pos));
     };
-    let default = default.map(|e| names::anchored(w, env, &view.schema, e)).transpose()?;
+    let ty = view.columns[i].data_type;
+    let default = default.map(|e| names::anchored_default(w, env, &view.schema, e, ty)).transpose()?;
     if let Some((e, _)) = &default {
         super::ddl::check_default(w, env, e, &column.text, view.columns[i].data_type, true, &view.schema)?;
     }
@@ -1092,10 +1097,24 @@ pub fn before_schema_rename(w: &mut WriteView, env: Env, old_schema: &str, new_s
     Ok(())
 }
 
-/// Poprawia w widokach i politykach operatory `OPERATOR(from.znak)` (`None` = każdy znak), które zaraz znajdą się w schemacie `to`.
-pub fn operator_moved(w: &mut WriteView, from: &str, symbol: Option<&str>, to: &str) -> Result<()> {
+/// Poprawia w widokach i politykach operatory `OPERATOR(from.znak)`, które zaraz znajdą się w schemacie `to`.
+pub fn operator_moved(w: &mut WriteView, from: &str, symbol: &str, to: &str) -> Result<()> {
+    references_moved(w, &|k, s, n| (k == names::Kind::Operator && s == from && n == symbol).then(|| [to.into(), n.into()]))
+}
+
+/// To samo dla konfiguracji albo słownika (`[schemat, nazwa]`).
+pub fn reference_moved(w: &mut WriteView, kind: names::Kind, from: [&str; 2], to: [&str; 2]) -> Result<()> {
+    references_moved(w, &|k, s, n| (k == kind && [s, n] == from).then(|| to.map(String::from)))
+}
+
+/// To samo dla wszystkiego ze schematu, który zmienia nazwę.
+pub fn references_renamed(w: &mut WriteView, from: &str, to: &str) -> Result<()> {
+    references_moved(w, &|_, s, n| (s == from).then(|| [to.into(), n.into()]))
+}
+
+fn references_moved(w: &mut WriteView, to: &names::NewPlace) -> Result<()> {
     for v in catalog::load_queries(&mut *w)? {
-        let Some(text) = super::names::move_operators(&v.text, from, symbol, to)? else { continue };
+        let Some(text) = names::move_references(&v.text, to)? else { continue };
         let view = View::new(v.schema.clone(), v.name.clone(), text, v.columns.clone(), v.deps.clone(), v.options, v.materialized)
             .ok_or_else(|| sql_err("XX000", "view text cannot be parsed"))?;
         catalog::save_view(w, &view.replacing(&v))?;

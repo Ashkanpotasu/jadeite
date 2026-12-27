@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::tsobject::TextObjects;
 use super::catalog::{self, Types};
 use super::codec::{Reader, put_value, put_varint};
 use super::collation::{Collation, Derivation};
@@ -97,11 +98,11 @@ enum Waiting {
 
 impl DomainMap {
     /// Mapa wszystkich domen, typów złożonych i zakresów użytkownika; `None`, gdy baza nie ma żadnych.
-    pub fn build(domains: Vec<super::domain::DomainDef>, composites: Vec<CompositeDef>, ranges: Vec<RangeDef>) -> Result<Option<Arc<DomainMap>>> {
-        if domains.is_empty() && composites.is_empty() && ranges.is_empty() {
+    pub fn build(domains: Vec<super::domain::DomainDef>, composites: Vec<CompositeDef>, ranges: Vec<RangeDef>, texts: TextObjects) -> Result<Option<Arc<DomainMap>>> {
+        if domains.is_empty() && composites.is_empty() && ranges.is_empty() && texts.is_empty() {
             return Ok(None);
         }
-        let mut map = DomainMap { domains: domains.into_iter().map(|d| (d.id, Arc::new(d))).collect(), ..DomainMap::default() };
+        let mut map = DomainMap { domains: domains.into_iter().map(|d| (d.id, Arc::new(d))).collect(), texts: (!texts.is_empty()).then(|| Arc::new(texts)), ..DomainMap::default() };
         let mut waiting: HashMap<u32, Waiting> = composites.into_iter().map(|d| (d.id, Waiting::Composite(d))).collect();
         waiting.extend(ranges.into_iter().map(|d| (d.id, Waiting::Range(d))));
         let too_deep = |name: &str| sql_err("54001", format!("type \"{name}\" is nested too deeply (maximum {} levels)", super::record::MAX_DEPTH));
@@ -224,7 +225,7 @@ impl Types {
 
     /// Mapa domen, typów złożonych i zakresów z tej listy.
     pub fn domain_map(self) -> Result<Option<Arc<DomainMap>>> {
-        DomainMap::build(self.domains, self.composites, self.ranges)
+        DomainMap::build(self.domains, self.composites, self.ranges, self.texts)
     }
 }
 

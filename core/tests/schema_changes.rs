@@ -135,10 +135,21 @@ const SETUP: &[&str] = &[
     "CREATE INDEX oe ON s2.own ((moods('sad', upper(m))), (upper(k[1]))) WHERE k[1] <> s2.names('x', 'y')",
     "CREATE VIEW s1.ov AS SELECT id, moods('sad', 'ok', '[]') * m AS m, a, s1.posrange(lower(a), 7) AS b, unnest(b) AS c, (lower(c)).s FROM s2.own WHERE m <> '[ok,ok]' OR id > 0",
     "CREATE FUNCTION span(x int) RETURNS s1.posrange LANGUAGE sql IMMUTABLE AS 'SELECT s1.posrange(x, x + 1)'",
+    "CREATE TEXT SEARCH DICTIONARY s1.swap (TEMPLATE = synonym, SynonymList = 'ok fine, sad blue')",
+    "CREATE TEXT SEARCH DICTIONARY few (TEMPLATE = simple, StopWordList = 'the, x')",
+    "CREATE TEXT SEARCH DICTIONARY s2.phrases (TEMPLATE = thesaurus, ThesaurusList = 'big cat : lion', Dictionary = few)",
+    "CREATE TEXT SEARCH CONFIGURATION s1.tc (COPY = english)",
+    "ALTER TEXT SEARCH CONFIGURATION s1.tc ALTER MAPPING FOR asciiword WITH s2.phrases, s1.swap, few",
+    "CREATE TEXT SEARCH CONFIGURATION tc (COPY = s1.tc)",
+    "CREATE TABLE s2.txt (id int PRIMARY KEY, a regconfig DEFAULT 's1.tc', b text CHECK (NOT to_tsvector('tc', b) @@ 'never'), c tsvector GENERATED ALWAYS AS (to_tsvector('s1.tc', b)) STORED, k regdictionary)",
+    "INSERT INTO s2.txt VALUES (1, 's1.tc', 'the big cat'), (2, 'simple', 'ok sad'), (3, 'tc', NULL)",
+    "CREATE INDEX tx ON s2.txt USING gin (to_tsvector(a, b), c)",
+    "CREATE INDEX ty ON t (length(to_tsvector('tc', b))) WHERE ts_lexize('few', b) IS NOT NULL",
+    "CREATE VIEW s1.tw AS SELECT id, to_tsvector('s1.tc', b) @@ to_tsquery('public.tc', 'lion') AS a, ts_headline('tc', b, to_tsquery('cat')) AS b, ts_lexize('s1.swap', 'ok') AS c FROM s2.txt",
 ];
 
 /// `{t}` tabela, `{v}` widok, `{r}` dowolna relacja, `{c}` kolumna, `{n}` nowa nazwa, `{s}` schemat, `{f}` funkcja, `{e}` typ, `{d}` domena,
-/// `{q}` sekwencja, `{y}` typ kolumny, `{x}` wyrażenie z kolumnami, `{b}` warunek, `{k}` CASCADE albo nic.
+/// `{q}` sekwencja, `{y}` typ kolumny, `{x}` wyrażenie z kolumnami, `{j}` konfiguracja i `{p}` słownik pełnego tekstu, `{b}` warunek, `{k}` CASCADE albo nic.
 const CHANGES: &[&str] = &[
     "ALTER TABLE {t} RENAME TO {n}",
     "ALTER TABLE {t} RENAME COLUMN {c} TO {c}",
@@ -267,6 +278,29 @@ const CHANGES: &[&str] = &[
     "CREATE VIEW {s}.{n} AS SELECT x FROM {f}(1) x, ROWS FROM ({f}(1), s1.g(2)) z",
     "COMMENT ON AGGREGATE {g}(int) IS 'agg'",
     "DROP AGGREGATE {g}(int){k}",
+    "CREATE TEXT SEARCH CONFIGURATION {s}.{n} (COPY = {j})",
+    "CREATE TEXT SEARCH CONFIGURATION {s}.{n} (PARSER = default)",
+    "ALTER TEXT SEARCH CONFIGURATION {j} ALTER MAPPING FOR asciiword, word WITH {p}, simple",
+    "ALTER TEXT SEARCH CONFIGURATION {j} ADD MAPPING FOR asciiword WITH {p}",
+    "ALTER TEXT SEARCH CONFIGURATION {j} ALTER MAPPING REPLACE {p} WITH {p}",
+    "ALTER TEXT SEARCH CONFIGURATION {j} DROP MAPPING IF EXISTS FOR asciiword",
+    "ALTER TEXT SEARCH CONFIGURATION {j} RENAME TO {n}",
+    "ALTER TEXT SEARCH CONFIGURATION {j} SET SCHEMA {s}",
+    "COMMENT ON TEXT SEARCH CONFIGURATION {j} IS 'words'",
+    "DROP TEXT SEARCH CONFIGURATION {j}{k}",
+    "CREATE TEXT SEARCH DICTIONARY {s}.{n} (TEMPLATE = simple, StopWordList = '{l}')",
+    "CREATE TEXT SEARCH DICTIONARY {s}.{n} (TEMPLATE = thesaurus, ThesaurusList = '{l} : big', Dictionary = {p})",
+    "ALTER TEXT SEARCH DICTIONARY {p} (StopWordList = '{l}, cat')",
+    "ALTER TEXT SEARCH DICTIONARY {p} (SynonymList = 'cat {l}')",
+    "ALTER TEXT SEARCH DICTIONARY {p} RENAME TO {n}",
+    "ALTER TEXT SEARCH DICTIONARY {p} SET SCHEMA {s}",
+    "COMMENT ON TEXT SEARCH DICTIONARY {p} IS 'a list'",
+    "DROP TEXT SEARCH DICTIONARY {p}{k}",
+    "ALTER TABLE {t} ADD COLUMN {c} regconfig DEFAULT '{j}'",
+    "ALTER TABLE {t} ADD CHECK (NOT to_tsvector('{j}', {c}::text) @@ to_tsquery('{j}', 'never'))",
+    "ALTER TABLE {t} ADD COLUMN {c} tsvector GENERATED ALWAYS AS (to_tsvector('{j}', id::text)) STORED",
+    "CREATE INDEX ON {t} (to_tsvector('{j}', {c}::text)) WHERE ts_lexize('{p}', 'ok') <> ARRAY['ok']",
+    "CREATE VIEW {s}.{n} AS SELECT id, to_tsvector('{j}', b) AS a, d.alias FROM t, ts_debug('{j}', b) d WHERE ts_lexize('{p}', 'x') IS NOT NULL",
     "CREATE OPERATOR {s}.{z} (LEFTARG = int, RIGHTARG = int, FUNCTION = add2, COMMUTATOR = ===)",
     "CREATE OPERATOR {s}.{z} (LEFTARG = int, RIGHTARG = int, FUNCTION = {f}, COMMUTATOR = OPERATOR({s}.{z}))",
     "CREATE OPERATOR {s}.{z} (RIGHTARG = int, FUNCTION = {f})",
@@ -423,7 +457,7 @@ fn column(s: &Session, sql: &str) -> Vec<String> {
     s.query(sql, &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect()
 }
 
-struct Names { tables: Vec<String>, views: Vec<String>, functions: Vec<String>, aggregates: Vec<String>, composites: Vec<String>, enums: Vec<String>, domains: Vec<String>, sequences: Vec<String>, ranges: Vec<String>, operators: Vec<String> }
+struct Names { tables: Vec<String>, views: Vec<String>, functions: Vec<String>, aggregates: Vec<String>, composites: Vec<String>, enums: Vec<String>, domains: Vec<String>, sequences: Vec<String>, ranges: Vec<String>, operators: Vec<String>, configs: Vec<String>, dictionaries: Vec<String> }
 
 fn names(s: &Session) -> Names {
     let list = |sql: &str| column(s, sql);
@@ -437,6 +471,8 @@ fn names(s: &Session) -> Names {
         enums: list(&format!("SELECT DISTINCT udt_schema || '.' || udt_name FROM information_schema.columns WHERE data_type = 'USER-DEFINED' AND table_schema {user} ORDER BY 1")),
         domains: list(&format!("SELECT domain_schema || '.' || domain_name FROM information_schema.domains WHERE domain_schema {user} ORDER BY 1")),
         ranges: list("SELECT nspname || '.' || typname FROM pg_type JOIN pg_namespace n ON n.oid = typnamespace WHERE typtype IN ('r', 'm') AND nspname <> 'pg_catalog' ORDER BY 1"),
+        configs: list("SELECT nspname || '.' || quote_ident(cfgname) FROM pg_ts_config JOIN pg_namespace n ON n.oid = cfgnamespace WHERE nspname <> 'pg_catalog' ORDER BY 1"),
+        dictionaries: list("SELECT nspname || '.' || quote_ident(dictname) FROM pg_ts_dict JOIN pg_namespace n ON n.oid = dictnamespace WHERE nspname <> 'pg_catalog' ORDER BY 1"),
         operators: list("SELECT nspname || '.' || oprname || ' (' || CASE oprleft WHEN 0 THEN 'NONE' ELSE format_type(oprleft, NULL) END || ', ' || format_type(oprright, NULL) || ')' \
             FROM pg_operator JOIN pg_namespace n ON n.oid = oprnamespace WHERE nspname <> 'pg_catalog' ORDER BY 1"),
         sequences: list(&format!("SELECT sequence_schema || '.' || sequence_name FROM information_schema.sequences WHERE sequence_schema {user} ORDER BY 1")),
@@ -486,6 +522,8 @@ fn fill(rng: &mut Rng, template: &str, n: &Names) -> String {
             "f" => of(rng, &n.functions),
             "g" => of(rng, &n.aggregates),
             "h" => if n.operators.is_empty() { "<+> (int, int)".into() } else { of(rng, &n.operators) },
+            "j" => if n.configs.is_empty() { "simple".into() } else { of(rng, &n.configs) },
+            "p" => if n.dictionaries.is_empty() { "simple".into() } else { of(rng, &n.dictionaries) },
             "z" => rng.pick(&["<+>", "@+", "===", "+", "-"]).to_string(),
             "e" => of(rng, &n.enums),
             "o" => of(rng, &n.composites),
@@ -624,6 +662,9 @@ fn check_catalog(s: &Session) -> Result<(), String> {
         "SELECT oprname FROM pg_operator o WHERE oprresult NOT IN (SELECT oid FROM pg_type) OR oprright NOT IN (SELECT oid FROM pg_type) OR oprleft <> 0 AND oprleft NOT IN (SELECT oid FROM pg_type) \
          OR oid > 16383 AND oprcode NOT IN (SELECT oid FROM pg_proc) OR oprcom <> 0 AND NOT EXISTS (SELECT 1 FROM pg_operator c WHERE c.oid = o.oprcom AND c.oprcom = o.oid) \
          OR oprnegate <> 0 AND NOT EXISTS (SELECT 1 FROM pg_operator c WHERE c.oid = o.oprnegate AND c.oprnegate = o.oid)",
+        "SELECT mapcfg FROM pg_ts_config_map WHERE mapcfg NOT IN (SELECT oid FROM pg_ts_config) OR mapdict NOT IN (SELECT oid FROM pg_ts_dict)",
+        "SELECT dictname FROM pg_ts_dict WHERE dicttemplate NOT IN (SELECT oid FROM pg_ts_template) OR dictnamespace NOT IN (SELECT oid FROM pg_namespace)",
+        "SELECT cfgname FROM pg_ts_config WHERE oid > 16383 AND oid::regconfig::text::regconfig <> oid::regconfig",
         "SELECT tgname FROM pg_trigger WHERE tgrelid NOT IN (SELECT oid FROM pg_class) OR tgfoid NOT IN (SELECT oid FROM pg_proc)",
         "SELECT polname FROM pg_policy WHERE polrelid NOT IN (SELECT oid FROM pg_class)",
         "SELECT adrelid FROM pg_attrdef d WHERE NOT EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = d.adrelid AND a.attnum = d.adnum AND a.atthasdef)",
@@ -646,7 +687,8 @@ fn check_catalog(s: &Session) -> Result<(), String> {
 fn numbers(s: &Session) -> Result<std::collections::BTreeSet<String>, String> {
     let list = "SELECT 'c', oid, relkind::text FROM pg_class UNION ALL SELECT 't', oid, typtype::text FROM pg_type UNION ALL SELECT 'p', oid, prokind::text FROM pg_proc \
                 UNION ALL SELECT 'r', oid, contype::text FROM pg_constraint WHERE contype <> 'n' UNION ALL SELECT 'g', oid, '' FROM pg_trigger \
-                UNION ALL SELECT 'n', oid, '' FROM pg_namespace UNION ALL SELECT 'l', oid, '' FROM pg_collation UNION ALL SELECT 'y', oid, '' FROM pg_policy UNION ALL SELECT 'o', oid, '' FROM pg_operator";
+                UNION ALL SELECT 'n', oid, '' FROM pg_namespace UNION ALL SELECT 'l', oid, '' FROM pg_collation UNION ALL SELECT 'y', oid, '' FROM pg_policy UNION ALL SELECT 'o', oid, '' FROM pg_operator \
+                UNION ALL SELECT 'f', oid, '' FROM pg_ts_config UNION ALL SELECT 'd', oid, '' FROM pg_ts_dict";
     Ok(read(s, list)?.into_iter().collect())
 }
 
@@ -676,6 +718,10 @@ fn definitions(s: &Session) -> Result<String, String> {
         "SELECT attacl::text AS x_privileges, attrelid::regclass::text, attname FROM pg_attribute WHERE attrelid > 16383",
         "SELECT oprname, oprnamespace::regnamespace::text, oprleft, oprright, oprcode::text, oprcom, oprrest::text, obj_description(oid, 'pg_operator') FROM pg_operator WHERE oid > 16383",
         "SELECT oprowner AS x_privileges, oid FROM pg_operator WHERE oid > 16383",
+        "SELECT cfgname, cfgnamespace::regnamespace::text, obj_description(oid, 'pg_ts_config') FROM pg_ts_config WHERE oid > 16383",
+        "SELECT mapcfg, maptokentype, mapseqno, mapdict FROM pg_ts_config_map WHERE mapcfg > 16383",
+        "SELECT dictname, dictnamespace::regnamespace::text, dicttemplate, dictinitoption, obj_description(oid, 'pg_ts_dict') FROM pg_ts_dict WHERE oid > 16383",
+        "SELECT cfgowner AS x_privileges, oid FROM pg_ts_config WHERE oid > 16383 UNION ALL SELECT dictowner, oid FROM pg_ts_dict WHERE oid > 16383",
         "SELECT * FROM pg_policies",
         "SELECT schemaname, viewname, definition FROM pg_views WHERE schemaname NOT IN ('pg_catalog', 'information_schema')",
     ] {
@@ -712,7 +758,7 @@ fn check_writes(s: &Session) -> Result<(), String> {
                 // tsvector_update_trigger zna kolumny z tekstu argumentów, którego po zmianie kolumn też nikt nie poprawia
                 let words = ["42703", "42804"].contains(&e.sqlstate())
                     && ["column ", "tsvector column "].iter().any(|p| e.to_string().contains(p))
-                    && column(s, WORDS).contains(&name);
+                    && column(s, WORDS).iter().any(|t| !is_table || *t == name); // przez widok pisze się do tabeli pod nim
                 // widok, przez który nie da się pisać, albo wartość domyślna kolumny liczonej
                 let view = !is_table && (["55000", "42809"].contains(&e.sqlstate()) || e.to_string().contains("cannot insert into column"));
                 if !view && !inside && !moved && !words && !["22", "23", "428C9", "42P17"].iter().any(|c| e.sqlstate().starts_with(c)) && !limited(&e) {

@@ -337,7 +337,9 @@ PostgreSQL full-text search, checked against a real PostgreSQL 19 server:
 - **Configurations:** `simple` and 31 languages, as in PostgreSQL 19, using the latest Snowball stemmers. Polish
   has its own stop-word list, which PostgreSQL lacks.
 - **Indexes:** GIN on a `tsvector` column or on an expression such as `to_tsvector('polish', body)`.
-- **Keeping the column up to date:** a generated column (`GENERATED ALWAYS AS (to_tsvector('english', body)) STORED`) or the trigger function `tsvector_update_trigger` (0.14.0).
+- **Keeping the column up to date:** a generated column (`GENERATED ALWAYS AS (to_tsvector('english', body)) STORED`) or the trigger functions `tsvector_update_trigger` and `tsvector_update_trigger_column` (0.14.0).
+- **Your own word lists and languages (0.14.0):** `CREATE TEXT SEARCH DICTIONARY` with stop words, synonyms, phrases or a stemmer, and `CREATE TEXT SEARCH CONFIGURATION`, which says which dictionaries each kind of word goes through. A column of type `regconfig` gives every row its own language.
+- **Looking inside (0.14.0):** `ts_debug` shows how a text is split and which dictionary recognised each word, `ts_stat` counts words in a table, `ts_rewrite` replaces parts of a query.
 
 ```sql
 CREATE TABLE doc (id INT PRIMARY KEY, title TEXT, body TEXT, v TSVECTOR);
@@ -350,6 +352,21 @@ WHERE v @@ q
 ORDER BY ts_rank(v, q) DESC
 LIMIT 10;
 ```
+
+A search that skips your own common words and knows that `pg` means `postgresql`:
+
+```sql
+CREATE TEXT SEARCH DICTIONARY my_stop (TEMPLATE = snowball, Language = english, StopWordList = 'the, and, please');
+CREATE TEXT SEARCH DICTIONARY my_syn (TEMPLATE = synonym, SynonymList = 'pg postgresql, postgres postgresql');
+CREATE TEXT SEARCH CONFIGURATION my_english (COPY = english);
+ALTER TEXT SEARCH CONFIGURATION my_english ALTER MAPPING FOR asciiword WITH my_syn, my_stop;
+
+SELECT to_tsvector('my_english', 'please update pg');   -- 'postgresql':3 'updat':2
+```
+
+A longer list can be a file, as in PostgreSQL: `StopWords = my_words` reads `tsearch_data/my_words.stop` next to the database file
+(`Synonyms` reads `.syn`, `DictFile` of a thesaurus reads `.ths`). The file is read once, by `CREATE` or `ALTER`, and its content is kept in the database, so backups are complete.
+After changing a dictionary, stored `tsvector` values stay as they were, as in PostgreSQL; indexes are rebuilt automatically.
 
 ## Vectors
 

@@ -108,8 +108,8 @@ impl Zone {
 
 // ---------------------------------------------------------------- strefa sesji
 
-/// Ustawienia sesji, od których zależy tekst wartości: strefa (`SET TIME ZONE`) i zapis kwot (`SET lc_monetary`), gdy choć jedno
-/// jest inne niż domyślne (UTC, dolar). Idą razem, bo potrzebne są w tych samych miejscach: w pamięci planów, w wyniku i w wątku.
+/// Ustawienia sesji, od których zależy tekst wartości: strefa (`SET TIME ZONE`), zapis kwot (`SET lc_monetary`) i domyślna
+/// konfiguracja pełnego tekstu, gdy choć jedno jest inne niż domyślne (UTC, dolar, `english`). Idą razem, bo potrzebne są w tych samych miejscach: w pamięci planów, w wyniku i w wątku.
 #[derive(Debug)]
 pub struct SessionZone {
     /// Nazwa pokazywana przez `SHOW TIME ZONE`.
@@ -117,6 +117,8 @@ pub struct SessionZone {
     rules: Arc<Rules>,
     /// `None` = dolar.
     money: Option<&'static Currency>,
+    /// `default_text_search_config` ze schematem; `None` = `pg_catalog.english`.
+    text: Option<Arc<str>>,
 }
 
 /// Nazwa strefy domyślnej.
@@ -124,7 +126,7 @@ const UTC: &str = "UTC";
 
 impl PartialEq for SessionZone {
     fn eq(&self, other: &SessionZone) -> bool {
-        self.name == other.name && self.money == other.money
+        self.name == other.name && self.money == other.money && self.text == other.text
     }
 }
 
@@ -170,17 +172,21 @@ impl SessionZone {
         if rules.kinds.iter().any(|k| k.offset.abs() > 18 * 3600) {
             return Err(out_of_range());
         }
-        Ok((name != UTC).then(|| Arc::new(SessionZone { name, rules, money: None })))
+        Ok((name != UTC).then(|| Arc::new(SessionZone { name, rules, money: None, text: None })))
     }
 
-    /// Strefa `zone` (`None` = UTC) z kwotami zapisywanymi jak `money`; `None` = wszystko domyślne.
-    pub fn with_money(zone: Option<&SessionZone>, money: Option<&'static Currency>) -> Option<Arc<SessionZone>> {
+    /// Strefa `zone` (`None` = UTC) z kwotami zapisywanymi jak `money` i konfiguracją `text`; `None` = wszystko domyślne.
+    pub fn of(zone: Option<&SessionZone>, money: Option<&'static Currency>, text: Option<Arc<str>>) -> Option<Arc<SessionZone>> {
         let (name, rules) = match zone {
             Some(z) if !z.is_utc() => (z.name.clone(), z.rules.clone()),
-            _ if money.is_none() => return None,
+            _ if money.is_none() && text.is_none() => return None,
             _ => (UTC.to_string(), Arc::new(posix("UTC0")?)),
         };
-        Some(Arc::new(SessionZone { name, rules, money }))
+        Some(Arc::new(SessionZone { name, rules, money, text }))
+    }
+
+    pub fn text(&self) -> Option<Arc<str>> {
+        self.text.clone()
     }
 
     pub fn money(&self) -> Option<&'static Currency> {
@@ -283,6 +289,11 @@ pub fn is_storing() -> bool {
     LITERALS.get() == Literals::Stored
 }
 
+/// Czy wiązane wyrażenie jest zapisane w katalogu albo właśnie tam trafia?
+pub fn is_stored() -> bool {
+    LITERALS.get() != Literals::Session
+}
+
 /// Zamienia literał na wartość zgodnie z [`Literals`].
 pub fn literal(text: &str, read: impl Fn() -> Result<Value>) -> Result<Value> {
     let mode = LITERALS.get();
@@ -295,7 +306,7 @@ pub fn literal(text: &str, read: impl Fn() -> Result<Value>) -> Result<Value> {
     };
     if mode == Literals::Stored && let Ok(v) = read() && in_utc.as_ref().ok() != Some(&v) {
         let zoned = {
-            let _dollars = enter(&CURRENT.with_borrow(|z| SessionZone::with_money(z.as_deref(), None)));
+            let _dollars = enter(&CURRENT.with_borrow(|z| SessionZone::of(z.as_deref(), None, None)));
             read().ok() == Some(v)
         };
         return Err(if zoned && !is_utc() {
@@ -378,6 +389,11 @@ pub fn is_default() -> bool {
 /// Zapis kwot w tej sesji; `None` = dolar.
 pub fn currency() -> Option<&'static Currency> {
     CURRENT.with_borrow(|z| z.as_ref().and_then(|z| z.money))
+}
+
+/// `default_text_search_config` tej sesji; `None` = `pg_catalog.english`.
+pub fn text_config() -> Option<Arc<str>> {
+    CURRENT.with_borrow(|z| z.as_ref().and_then(|z| z.text()))
 }
 
 /// Strefa sesji; `None` = UTC.
