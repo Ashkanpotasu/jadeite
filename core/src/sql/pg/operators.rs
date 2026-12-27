@@ -649,7 +649,12 @@ const OPERATORS: &str = "\
 3149 | macaddr macaddr macaddr 0 0 macaddr_or - - -
 3370 | macaddr8 macaddr8 macaddr8 0 0 macaddr8_or - - -
 596 |/ - float8 float8 0 0 dsqrt - - -
+349 || anycompatiblearray anycompatible anycompatiblearray 0 0 array_append - - -
+374 || anycompatible anycompatiblearray anycompatiblearray 0 0 array_prepend - - -
+375 || anycompatiblearray anycompatiblearray anycompatiblearray 0 0 array_cat - - -
 654 || text text text 0 0 textcat - - -
+2779 || text anynonarray text 0 0 textanycat - - -
+2780 || anynonarray text text 0 0 anytextcat - - -
 1797 || varbit varbit varbit 0 0 bitcat - - -
 2018 || bytea bytea bytea 0 0 byteacat - - -
 3284 || jsonb jsonb jsonb 0 0 jsonb_concat - - -

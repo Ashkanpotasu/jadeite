@@ -1936,7 +1936,7 @@ Zrzut bazy Pagila wczytywał się w 25f bez dwóch instrukcji z 482. Obie dotycz
 ## 26f3: własne operatory (27 grudnia 2026)
 
 - **`CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = near)`** daje funkcji znak. `a === b` to potem zwykłe wywołanie `near(a, b)`, więc prawa zapisu, blokady i błędy działają jak przy funkcji. Znak może już istnieć: `+` dla własnego typu złożonego. Są też operatory przedrostkowe, `ALTER`/`DROP OPERATOR`, komentarze, właściciele i `SET SCHEMA`.
-- **Wybór operatora** jak w PostgreSQL potrzebuje listy operatorów wbudowanych, a u nas żyły one tylko w kodzie. Powstała tabela 624 operatorów z numerami PostgreSQL (`pg/operators.rs`); przy okazji wypełnia widok `pg_operator`, dotąd pusty. Test sprawdza każdy jej wiersz z tym, co naprawdę liczy silnik.
+- **Wybór operatora** jak w PostgreSQL potrzebuje listy operatorów wbudowanych, a u nas żyły one tylko w kodzie. Powstała tabela 629 operatorów z numerami PostgreSQL (`pg/operators.rs`); przy okazji wypełnia widok `pg_operator`, dotąd pusty. Test sprawdza każdy jej wiersz z tym, co naprawdę liczy silnik.
 - **Zapisane teksty**: w CHECK-ach, widokach i indeksach operator użytkownika jest zawsze zapisany ze schematem, a bez schematu znaczy wbudowany. Dzięki temu nowy operator nie zmieni działania starych widoków, a stare bazy nie wymagają żadnej konwersji. Zapis `OPERATOR(...)` ma inną siłę wiązania niż `*`, więc widok z `a * 2 + 1` i własnym `*` prosi o nawiasy,
   zamiast po cichu policzyć co innego.
 - **Miejsca bez zapisanego operatora** (`IN`, `CASE x WHEN`, `BETWEEN`...) znają tylko operatory wbudowane; gdyby miał tam zadziałać własny, jest błąd 0A000.
