@@ -963,7 +963,8 @@ fn difference(a: &str, b: &str) -> String {
 
 #[test]
 fn random_schema_changes_keep_everything_readable() {
-    let rounds = env("JADEITE_DDL_ROUNDS").unwrap_or(if cfg!(debug_assertions) { 20 } else { 200 });
+    // mało, żeby CI nie trwało godziny; długi przebieg z nowymi ziarnami robi się u siebie (zasady pracy w CLAUDE.md)
+    let rounds = env("JADEITE_DDL_ROUNDS").unwrap_or(if cfg!(debug_assertions) { 8 } else { 50 });
     let first = env("JADEITE_DDL_SEED").unwrap_or(1);
     let next = std::sync::atomic::AtomicU64::new(first);
     let failures = std::sync::Mutex::new(Vec::new());

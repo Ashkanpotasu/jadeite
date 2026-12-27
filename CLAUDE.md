@@ -1585,6 +1585,8 @@ Pełna historia pomiarów: [`docs/benchmarks.md`](docs/benchmarks.md), aktualne 
 - **Nowa, szybsza droga obok starej** (decyzja właściciela, grudzień 2026): najpierw wypisz wszystko, co robi stara (wyniki, błędy i ich kody, anulowanie, limity rozmiaru,
   zamykanie zasobów), a potem dodaj testy, że nowa zachowuje się tak samo. W 20h zielone testy nie wykryły czterech takich różnic w `executeBatch`.
 - Generator losowy w testach jest deterministyczny (xorshift) – testy muszą być powtarzalne.
+- **`schema_changes.rs` ma domyślnie mało rund** (50 w release, 8 w debug; decyzja właściciela, 27 grudnia 2026), bo zajmował większość czasu CI. Po każdym kroku, który zmienia schemat albo dodaje rodzaj obiektu, i przed wydaniem uruchom u siebie długi przebieg z **nowymi** ziarnami:
+  `JADEITE_DDL_ROUNDS=200 JADEITE_DDL_SEED=<nowa liczba> cargo test -p jadeite --release --test schema_changes` (ok. 7 minut) i zapisz użyte ziarno w opisie kroku w `docs/history.md`.
 - Po każdej zmianie struktury uruchamiaj `check_integrity()` w testach.
 - Aktualizuj ten plik po zakończeniu fazy lub zmianie decyzji.
 - **`README.md` jest po angielsku i ma zostać krótki** (decyzja właściciela, 22 grudnia 2026): wizytówka na GitHubie, ok. 150 linii. Szczegóły funkcji, ograniczenia i przykłady
