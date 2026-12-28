@@ -141,7 +141,7 @@ fn index_matches_full_scan() {
         "INSERT INTO b SELECT * FROM a",
     ]);
     let letters = ["a", "b", "A", "ko", "kot", "Kot", "t", "ż", "Ż", "ſ", "s", "S", "ς", "Σ", "İ", "1", "_", " ", " ", "-", "i\u{307}", "\u{212a}", "k"];
-    let patterns = ["a", "b", "ko", "kot", "Kot", "t", "ż", "ſ", "s", "S", "σ", "İ", "1", "%", "%", "_", "\\\\_", " ", "-", "K"];
+    let patterns = ["a", "b", "ko", "kot", "Kot", "t", "ż", "ſ", "s", "S", "σ", "İ", "i\u{307}", "1", "%", "%", "_", "\\\\_", " ", "-", "K"];
     let atoms = [
         "a", "b", "kot", "Kot", "ż", "s", "S", "ſ", "K", ".", "[ab]", "[a-c]", "[^a]", "\\s", "\\w", "\\W", "\\m", "\\M", "\\y", "\\Y", "^", "$", " ", "-", "(kot|t)", "(a|)", "(?:ko)t",
         "[[:punct:]]", "[^[:alnum:]]", "(?=k)", "[ksS]", "1",
@@ -328,5 +328,27 @@ fn dependents_and_schemas() {
     all(s, &["CREATE FUNCTION same(text, text) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT $1 = $2'", "CREATE OPERATOR % (LEFTARG = text, RIGHTARG = text, FUNCTION = same)"]);
     fails(s, "CREATE EXTENSION pg_trgm", "42723", "operator % already exists");
     assert_eq!(one(s, "SELECT 'kot' % 'kotek', 'a' % 'a'"), "false|true");
+    db.check_integrity().unwrap();
+}
+
+/// Błędy `ESCAPE` i składanie `İ` w `LIKE` przez indeks `gin_trgm_ops`.
+#[test]
+fn like_escape_and_citext_fold_with_index() {
+    let db = Db::memory().unwrap();
+    let s = &mut db.session();
+    all(s, &[
+        "CREATE EXTENSION pg_trgm",
+        "CREATE EXTENSION citext",
+        "CREATE TABLE t (id int PRIMARY KEY, w text, c citext)",
+        "INSERT INTO t SELECT g, 'filler ' || md5(g::text), md5((g * 3)::text) FROM generate_series(1, 2000) g",
+        "INSERT INTO t VALUES (3000, 'abc', 'aİb'), (3001, 'xyz', 'ai\u{307}b')",
+        "CREATE INDEX t_w ON t USING gin (w gin_trgm_ops)",
+        "CREATE INDEX t_c ON t USING gin (c gin_trgm_ops)",
+    ]);
+    fails(s, "SELECT id FROM t WHERE w LIKE 'zzzz' ESCAPE 'ab'", "22019", "invalid escape string");
+    assert_eq!(rows(s, "SELECT id FROM t WHERE c = 'aİb' ORDER BY id"), ["3000", "3001"]);
+    assert_eq!(rows(s, "SELECT id FROM t WHERE c = 'ai\u{307}b' ORDER BY id"), ["3000", "3001"]);
+    assert_eq!(rows(s, "SELECT id FROM t WHERE c LIKE 'aİb' ORDER BY id"), rows(s, "SELECT id FROM t WHERE c || '' LIKE 'aİb' ORDER BY id"));
+    assert_eq!(rows(s, "SELECT id FROM t WHERE c LIKE 'ai\u{307}b' ORDER BY id"), rows(s, "SELECT id FROM t WHERE c || '' LIKE 'ai\u{307}b' ORDER BY id"));
     db.check_integrity().unwrap();
 }

@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (27 grudnia 2026): tag `v0.14.0` wypchnięty, właściciel publikuje 0.14.0 (limit Maven Central: `RELEASING.md`, wysłał prośbę o 700 MB miesięcznie; gdyby data była inna niż 27 grudnia, popraw ją w `CHANGELOG.md`, `RELEASING.md` i tabeli wersji).
-Wersje w repozytorium podbite do `0.15.0-SNAPSHOT` (Java) i `0.15.0` (crate-y), format 31 (niewydany, więc kolejne kroki 0.15.0 go nie podbijają), protokół 27 (wydany, następna zmiana to 28). Następny krok: 27g (audyt, próby z aplikacjami, próba przejścia z 0.14.0, dokumenty do wydania).
+Wersje w repozytorium podbite do `0.15.0-SNAPSHOT` (Java) i `0.15.0` (crate-y), format 31 (niewydany, więc kolejne kroki 0.15.0 go nie podbijają), protokół 27 (wydany, następna zmiana to 28). Wszystkie kroki planu 0.15.0 (`27a`–`27g`) są zakończone; decyzja o wydaniu należy do właściciela.
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
 (domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
@@ -269,7 +269,7 @@ Format pliku rośnie do 31 (zgoda właściciela). Rozszerzenia piszemy sami i wb
    - ✅ **27e3** `hstore` (format 31; 28 grudnia 2026; `hstore.expected` zweryfikowane — 12 248 / 12 248, 0 różnic z PG 19).
    - ✅ **27e4** `ltree` (format 31; 28 grudnia 2026; `ltree.expected` zweryfikowane — 12 355 / 12 355, 1 różnica w `ltree.differences`).
 6. ✅ **27f** Generator jOOQ sam dopisuje rzutowanie typów, które jOOQ wysyła jako tekst (`CastBinding`: `bit`/`varbit`, `vector`/`halfvec`/`sparsevec`, `tsvector`/`tsquery`, geometryczne, sieciowe, `money`, `jsonpath`, zakresy/wielozakresy oraz `Untyped` dla typów rozszerzeń i zakresów użytkownika; 28 grudnia 2026). Świadomie zostają: `DROP TABLE` przy otwartym kursorze i `EXECUTE` po `ADD COLUMN` działają, choć PostgreSQL zgłasza błąd.
-7. **27g** Audyt, próby z aplikacjami, próba przejścia z 0.14.0, dokumenty do wydania.
+7. ✅ **27g** Audyt, próby z aplikacjami, próba przejścia z 0.14.0, dokumenty do wydania (28 grudnia 2026).
 
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)
 

@@ -96,24 +96,45 @@ impl<'a> Spots<'a> {
 
     fn put(&self, i: usize, whole: &[Value], mut seen: Vec<Value>) -> Vec<Value> {
         seen.truncate(self.top.width());
-        match self.kin.and_then(|kin| kin.map(i)) {
+        let mut row = match self.kin.and_then(|kin| kin.map(i)) {
             None => seen,
             Some(map) => {
                 let mut row = whole.to_vec();
                 inherit::put(map, &mut row, seen);
                 row
             }
+        };
+        if let Some(t) = self.tables().get(i) {
+            for (c, col) in t.columns.iter().enumerate() {
+                if col.is_virtual && c < row.len() {
+                    row[c] = Value::Null;
+                }
+            }
         }
+        row
     }
 
     /// Wiersz miejsca `i` w układzie tabeli rodzinnej.
     fn seen(&self, i: usize, row: &[Value]) -> Result<Vec<Value>> {
-        let mut out = match self.kin.and_then(|kin| kin.map(i)) {
+        let map = self.kin.and_then(|kin| kin.map(i));
+        let mut out = match map {
             None => row.to_vec(),
             Some(map) => inherit::seen(map, row),
         };
+        let t = self.table(i)?;
+        if !t.virtuals.is_empty() {
+            for (c, e) in t.virtuals.iter() {
+                let target = match map {
+                    None => (*c < out.len()).then_some(*c),
+                    Some(m) => m.iter().position(|&col| col == *c),
+                };
+                if let Some(pos) = target {
+                    out[pos] = eval(e, row, None)?.into_owned();
+                }
+            }
+        }
         if self.top.oid_column {
-            out.push(Value::Oid(self.table(i)?.oid));
+            out.push(Value::Oid(t.oid));
         }
         Ok(out)
     }
@@ -131,7 +152,7 @@ impl<'a> Spots<'a> {
 
     /// Czy UPDATE musi iść wiersz po wierszu, bo między wierszami działają wyzwalacze?
     pub fn row_by_row(&self) -> bool {
-        let computed = |t: &Arc<Table>| t.columns.iter().any(|c| c.generated && !c.is_virtual); // potomek może mieć własne wyrażenie
+        let computed = |t: &Arc<Table>| t.has_generated(); // potomek może mieć własne wyrażenie
         self.leaves.is_some() && (fires_before(self.tables()) || self.kin.is_some() && self.tables().iter().any(computed))
     }
 

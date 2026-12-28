@@ -2265,6 +2265,7 @@ impl Returning {
                     None => (c, 0),
                 };
                 if shift > 0
+                    && !target.table.computes
                     && let Some((p, e)) = target.virtual_column(c)
                 {
                     // miejsca `old` i `new` liczą się od końca wiersza podanego do `add`

@@ -378,3 +378,37 @@ fn stored_expressions() {
     assert_eq!(one(&mut s, "SELECT count(*) FROM account"), "1");
     db.check_integrity().unwrap();
 }
+
+/// Klucze OpenPGP z zerowym albo jednobitowym modułem MPI nie mogą wywołać paniki.
+#[test]
+fn degenerate_mpi_modulus_errors_cleanly() {
+    let db = Db::memory().unwrap();
+    let mut s = db.session();
+    s.execute("CREATE EXTENSION pgcrypto", &[]).unwrap();
+    let packet = |tag: u8, body: &[u8]| {
+        let mut out = vec![0xC0 | tag, body.len() as u8];
+        out.extend_from_slice(body);
+        out
+    };
+    for mpi in [&[0x00, 0x00][..], &[0x00, 0x01, 0x01][..]] {
+        let mut pub_body = vec![4, 0, 0, 0, 0, 1]; // v4, time=0, RSA
+        pub_body.extend_from_slice(mpi); // n = 0 albo 1
+        pub_body.extend_from_slice(&[0x00, 0x02, 0x03]); // e = 3
+        let mut key = packet(6, &[4, 0, 0, 0, 0, 1, 0, 1, 1, 0, 2, 3]);
+        key.extend_from_slice(&packet(14, &pub_body));
+        let err = query(&mut s, "SELECT pgp_pub_encrypt('hello', $1)", &[Value::Bytea(key)]).unwrap_err();
+        assert_eq!(err.sqlstate(), "39000", "{err}");
+        let mut sec_body = pub_body.clone();
+        sec_body.push(0); // plaintext
+        sec_body.extend_from_slice(&[0x00, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01, 0x01]);
+        let sum = [0x00u8, 0x01, 0x01].repeat(4).iter().fold(0u16, |n, b| n.wrapping_add(u16::from(*b))).to_be_bytes();
+        sec_body.extend_from_slice(&sum);
+        let mut sec_key = packet(5, &[4, 0, 0, 0, 0, 1, 0, 1, 1, 0, 2, 3, 0, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 8]);
+        sec_key.extend_from_slice(&packet(7, &sec_body));
+        let mut msg = vec![3, 0, 0, 0, 0, 0, 0, 0, 0, 1]; // v3, anykey, RSA
+        msg.extend_from_slice(&[0x00, 0x02, 0x03]);
+        let msg = packet(1, &msg);
+        let err = query(&mut s, "SELECT pgp_pub_decrypt_bytea($1, $2)", &[Value::Bytea(msg), Value::Bytea(sec_key)]).unwrap_err();
+        assert_eq!(err.sqlstate(), "39000", "{err}");
+    }
+}

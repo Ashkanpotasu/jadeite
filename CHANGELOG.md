@@ -46,6 +46,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - Renaming a type, or moving it to another schema, broke `CHECK`, `DEFAULT` and other stored expressions that use it in front of a literal (`mood 'ok'` instead of `'ok'::mood`): inserting into the table failed with `42704`. `DROP TYPE` did not notice such expressions either.
 - String literals separated by a line break are one literal, as in standard SQL and PostgreSQL: `'abc'`, a new line and `'def'` mean `'abcdef'`. It was a syntax error.
 - `x::regconfig` in a view failed with `42704` when `x` contained the name of your own text search configuration without its schema. It now uses the `search_path` of the session that reads the view.
+- Inherited `VIRTUAL` generated columns evaluated through the parent table now use each child's own generation expression (and child-only virtual columns are not evaluated when reading through the parent).
+- `LIKE` with a multi-character `ESCAPE` string on a `gin_trgm_ops`-indexed column now reports `22019` (`invalid escape string`) instead of returning zero rows.
 
 ## [0.14.0] – 2026-12-27
 

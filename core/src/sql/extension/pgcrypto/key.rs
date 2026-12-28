@@ -39,7 +39,7 @@ impl Mpi {
     }
 
     fn number(&self) -> BoxedUint {
-        BoxedUint::from_be_slice_vartime(&self.bytes)
+        if self.bytes.is_empty() { BoxedUint::zero() } else { BoxedUint::from_be_slice_vartime(&self.bytes) }
     }
 
     fn of(n: &BoxedUint) -> Mpi {
@@ -63,6 +63,9 @@ struct Modulus(BoxedMontyParams);
 impl Modulus {
     fn new(m: &Mpi) -> Result<Modulus> {
         let n = m.number();
+        if n.bit_width_vartime() < 2 {
+            return Err(Failure::Math.into());
+        }
         if n.bit_width_vartime() > MAX_BITS {
             return Err(sql_err("0A000", format!("keys longer than {MAX_BITS} bits are not supported")));
         }

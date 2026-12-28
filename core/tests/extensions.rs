@@ -797,3 +797,11 @@ fn format31_file_opens() {
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn normal_rand_row_limit() {
+    let db = Db::memory().unwrap();
+    let s = &mut db.session();
+    run(s, "CREATE EXTENSION tablefunc");
+    fails(s, "SELECT count(*) FROM normal_rand(2147483647, 0, 1)", "54000", "normal_rand row count exceeds limit");
+}

@@ -83,6 +83,9 @@ fn normal_rand(_: &mut Call, v: &[Value]) -> Result<Rows> {
     if count < 0 {
         return Err(sql_err("22023", "number of rows cannot be negative"));
     }
+    if count > 1_000_000 {
+        return Err(sql_err("54000", "normal_rand row count exceeds limit"));
+    }
     let one = |i: i32| {
         if i % 1024 == 0 {
             interrupt::check()?;

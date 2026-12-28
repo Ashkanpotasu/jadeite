@@ -797,7 +797,12 @@ fn trigram_plan(part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<Plan>> 
                     None => return Ok(None),
                     Some(v) => match v.as_str() {
                         None => return Ok(Some(Plan::Empty)),
-                        Some(e) => e.chars().next(),
+                        Some(e) => {
+                            if e.chars().count() > 1 {
+                                return Ok(None);
+                            }
+                            e.chars().next()
+                        }
                     },
                 },
             };

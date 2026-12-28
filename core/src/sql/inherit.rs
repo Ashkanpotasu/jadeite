@@ -81,11 +81,17 @@ pub fn family(pager: &mut dyn PageRead, t: &Table) -> Result<Table> {
         };
         let straight = map.iter().enumerate().all(|(i, &c)| i == c);
         let child = Arc::new(child);
-        list.push(if straight && !t.has_virtual() {
-            child.clone()
+        list.push(if straight {
+            if child.virtuals.iter().any(|(c, _)| *c >= t.columns.len()) {
+                let mut trimmed = (*child).clone();
+                trimmed.virtuals = trimmed.virtuals.iter().filter(|(c, _)| *c < t.columns.len()).cloned().collect();
+                Arc::new(trimmed)
+            } else {
+                child.clone()
+            }
         } else {
             let lookup = CatalogCollations::with_schema(&mut *pager, &child.schema);
-            Arc::new(arranged(&child, t, &map, &lookup)?)
+            Arc::new(arranged(&child, t.columns.len(), &map, &lookup)?)
         });
         maps.push(if straight && child.columns.len() == map.len() { None } else { Some(map.into()) });
         own.push(child);
@@ -94,11 +100,14 @@ pub fn family(pager: &mut dyn PageRead, t: &Table) -> Result<Table> {
     let mut all = Table { leaves: Some(Arc::new(Leaves::kin(list, kin))), indexes: Vec::new(), ..t.clone() };
     all.clear_primary_key();
     all.layout();
+    if all.has_virtual() {
+        all = all.computing();
+    }
     Ok(all)
 }
 
-/// Opis potomka do odczytu: najpierw kolumny rodzica w jego kolejności, potem pozostałe. Kolumny wirtualne liczy się tak jak u rodzica.
-fn arranged(child: &Table, top: &Table, map: &[usize], lookup: &dyn Lookup) -> Result<Table> {
+/// Opis potomka do odczytu: najpierw kolumny rodzica w jego kolejności, potem pozostałe. Kolumny wirtualne liczy się z wyrażeń potomka.
+fn arranged(child: &Table, top_width: usize, map: &[usize], lookup: &dyn Lookup) -> Result<Table> {
     let order: Vec<usize> = map.iter().copied().chain((0..child.columns.len()).filter(|c| !map.contains(c))).collect();
     let mut at = vec![0; order.len()];
     order.iter().enumerate().for_each(|(new, &old)| at[old] = new);
@@ -111,8 +120,12 @@ fn arranged(child: &Table, top: &Table, map: &[usize], lookup: &dyn Lookup) -> R
     (t.checks, t.foreign, t.triggers) = Default::default();
     if t.indexes.iter().any(|ix| ix.parts.iter().any(|p| matches!(p, Part::Expr(_))) || ix.predicate.is_some()) {
         t.bind_indexes(Some(lookup))?;
+    } else if t.has_virtual() {
+        t.bind_virtuals(Some(lookup))?;
     }
-    t.virtuals = top.virtuals.clone();
+    if !t.virtuals.is_empty() {
+        t.virtuals = t.virtuals.iter().filter(|(c, _)| *c < top_width).cloned().collect();
+    }
     Ok(t)
 }
 

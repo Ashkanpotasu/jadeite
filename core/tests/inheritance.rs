@@ -546,3 +546,26 @@ fn expression_cannot_change_only_in_the_parent() {
     let sql = "ALTER TABLE ONLY p ALTER COLUMN g SET EXPRESSION AS (id * 3)";
     assert_eq!(error(&db, sql), "0A000 ALTER TABLE / SET EXPRESSION must be applied to child tables too");
 }
+
+/// Kolumny `VIRTUAL` u dziecka liczą się z wyrażenia dziecka (także po `INHERIT` z inną kolejnością kolumn),
+/// a własne kolumny wirtualne dziecka nie są wyliczane przy odczycie przez rodzica.
+#[test]
+fn virtual_columns_use_child_expressions() {
+    let db = Db::memory().unwrap();
+    run(&db, &[
+        "CREATE TABLE p (a int, v int GENERATED ALWAYS AS (a * 2) VIRTUAL NOT NULL)",
+        "CREATE TABLE c (b int, v int GENERATED ALWAYS AS (a * 3 + b) VIRTUAL, bad int GENERATED ALWAYS AS (1 / 0) VIRTUAL) INHERITS (p)",
+        "CREATE TABLE d (b int, v int GENERATED ALWAYS AS (a * 5 + b) VIRTUAL NOT NULL, a int)",
+        "ALTER TABLE d INHERIT p",
+        "INSERT INTO p (a) VALUES (2)",
+        "INSERT INTO c (a, b) VALUES (2, 1)",
+        "INSERT INTO d (a, b) VALUES (2, 3)",
+    ]);
+    assert_eq!(rows(&db, "SELECT a, v FROM p ORDER BY v"), ["2|4", "2|7", "2|13"]);
+    assert_eq!(rows(&db, "SELECT a, v FROM p WHERE v = 7"), ["2|7"]);
+    assert_eq!(rows(&db, "SELECT x.k, p.a, p.v FROM (VALUES (1), (2)) x(k) LEFT JOIN p ON x.k = 2 ORDER BY x.k, p.v"), ["1|NULL|NULL", "2|2|4", "2|2|7", "2|2|13"]);
+    assert_eq!(rows(&db, "UPDATE p SET a = a + 1 RETURNING a, v, old.v, new.v"), ["3|6|4|6", "3|10|7|10", "3|18|13|18"]);
+    assert_eq!(error(&db, "UPDATE p SET a = NULL").split(' ').next().unwrap(), "23502");
+    assert_eq!(rows(&db, "DELETE FROM p WHERE v = 10 RETURNING a, v, old.v"), ["3|10|10"]);
+    db.check_integrity().unwrap();
+}
