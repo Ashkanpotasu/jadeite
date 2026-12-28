@@ -34,6 +34,16 @@ pub struct SortKey {
     pub collation: Collation,
 }
 
+impl SortKey {
+    /// `ORDER BY` powtarza argument agregatu, który przyjmuje `text`: jak w PostgreSQL układa go wtedy jako tekst, więc `citext` z wielkością
+    /// liter.
+    pub fn as_text_argument(&mut self) {
+        if self.collation.is_fold() {
+            self.collation = Collation::default();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GroupPlan {
     pub keys: Vec<Bound>,

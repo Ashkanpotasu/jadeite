@@ -717,7 +717,10 @@ fn citext_of_the_user() {
     fails(s, "COMMENT ON TYPE ext.nope IS 'x'", "42704", "nope");
     run(s, "COMMENT ON TYPE ext.citext IS 'mine'");
     assert_eq!(one(s, "SELECT obj_description('ext.citext'::regtype, 'pg_type')"), "mine");
-    fails(s, "CREATE TABLE x (c ext.citext COLLATE \"C\")", "0A000", "citext");
+    fails(s, "CREATE TABLE x (c ext.citext COLLATE \"und-x-icu\")", "0A000", "citext");
+    // sortowanie po bajtach nic nie zmienia: porównuje małe litery
+    all(s, &["CREATE TABLE x (c ext.citext COLLATE \"C\" UNIQUE)", "CREATE INDEX ON x (c COLLATE \"C\")", "INSERT INTO x VALUES ('a')"]);
+    assert_eq!(one(s, "SELECT count(*) FROM x WHERE c COLLATE \"C\" = 'A'"), "1");
     db.check_integrity().unwrap();
 }
 

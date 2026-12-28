@@ -115,40 +115,77 @@ enum SetKind {
 }
 
 impl SetKind {
-    fn contains(self, c: char) -> bool {
+    /// Klasy znaków jak w PostgreSQL z `C.UTF-8`: litery i odstępy całego Unicode, cyfry tylko ASCII.
+    fn contains(self, c: char, icase: bool) -> bool {
         match self {
-            SetKind::Alpha => c.is_ascii_alphabetic(),
+            // bez rozróżniania wielkości liter `[[:upper:]]` i `[[:lower:]]` to wszystkie litery
+            SetKind::Upper | SetKind::Lower if icase => c.is_alphabetic(),
+            SetKind::Alpha => c.is_alphabetic(),
             SetKind::Digit | SetKind::D => c.is_ascii_digit(),
-            SetKind::Alnum => c.is_ascii_alphanumeric(),
-            SetKind::Space => matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}'),
-            SetKind::Upper => c.is_ascii_uppercase(),
-            SetKind::Lower => c.is_ascii_lowercase(),
-            SetKind::Punct => c.is_ascii_punctuation(),
-            SetKind::Print => c.is_ascii_graphic() || c == ' ',
-            SetKind::Graph => c.is_ascii_graphic(),
-            SetKind::Cntrl => c.is_ascii_control(),
+            SetKind::Alnum => is_alnum(c),
+            SetKind::Space | SetKind::S => is_space(c),
+            SetKind::Upper => c.is_uppercase(),
+            SetKind::Lower => c.is_lowercase(),
+            SetKind::Punct => is_graph(c) && !is_alnum(c),
+            SetKind::Print => is_graph(c) || (is_space(c) && !c.is_control()),
+            SetKind::Graph => is_graph(c),
+            SetKind::Cntrl => c.is_control(),
             SetKind::Xdigit => c.is_ascii_hexdigit(),
-            SetKind::Blank => matches!(c, ' ' | '\t'),
-            SetKind::Word | SetKind::W => c.is_ascii_alphanumeric() || c == '_',
-            SetKind::S => matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}'),
+            SetKind::Blank => c == '\t' || (is_space(c) && !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')),
+            SetKind::Word | SetKind::W => is_word(c),
         }
     }
 }
 
-fn fold(c: char, icase: bool) -> char {
-    if icase { c.to_ascii_lowercase() } else { c }
+fn is_alnum(c: char) -> bool {
+    c.is_alphabetic() || c.is_ascii_digit()
+}
+
+fn is_word(c: char) -> bool {
+    is_alnum(c) || c == '_'
+}
+
+/// Odstęp; twarde spacje nim nie są (`iswspace` z glibc).
+fn is_space(c: char) -> bool {
+    c.is_whitespace() && !matches!(c, '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}')
+}
+
+fn is_graph(c: char) -> bool {
+    if c.is_ascii() { c.is_ascii_graphic() } else { !c.is_control() && !is_space(c) }
+}
+
+/// Zamiana jeden znak na jeden znak, jak `towlower`; litera, której odpowiednik ma kilka znaków, zostaje bez zmian.
+fn single(c: char, mut mapped: impl Iterator<Item = char>) -> char {
+    match (mapped.next(), mapped.next()) {
+        (Some(x), None) => x,
+        _ => c,
+    }
+}
+
+fn lower(c: char) -> char {
+    if c.is_ascii() { c.to_ascii_lowercase() } else { single(c, c.to_lowercase()) }
+}
+
+fn upper(c: char) -> char {
+    if c.is_ascii() { c.to_ascii_uppercase() } else { single(c, c.to_uppercase()) }
+}
+
+/// Czy znak `c` pasuje do znaku `x` ze wzorca: do niego samego, a przy `icase` także do jego małej i wielkiej litery.
+#[inline]
+fn same(x: char, c: char, icase: bool) -> bool {
+    x == c || (icase && (c == lower(x) || c == upper(x)))
+}
+
+/// To samo dla dwóch znaków z tekstu (odwołania wsteczne).
+fn same_text(a: char, b: char, icase: bool) -> bool {
+    a == b || (icase && lower(a) == lower(b))
 }
 
 fn class_contains(items: &[ClassItem], neg: bool, c: char, flags: Flags) -> bool {
     let hit = items.iter().any(|it| match it {
-        ClassItem::Ch(x) => fold(*x, flags.icase) == fold(c, flags.icase),
-        ClassItem::Range(a, b) => {
-            (*a..=*b).contains(&c)
-                || (flags.icase
-                    && ((*a..=*b).contains(&c.to_ascii_lowercase())
-                        || (*a..=*b).contains(&c.to_ascii_uppercase())))
-        }
-        ClassItem::Set { kind, neg: n } => kind.contains(c) != *n,
+        ClassItem::Ch(x) => same(*x, c, flags.icase),
+        ClassItem::Range(a, b) => (*a..=*b).contains(&c) || (flags.icase && ((*a..=*b).contains(&lower(c)) || (*a..=*b).contains(&upper(c)))),
+        ClassItem::Set { kind, neg: n } => kind.contains(c, flags.icase) != *n,
     });
     hit != neg
 }
@@ -870,7 +907,7 @@ impl Regex {
     #[inline]
     fn match_char_atom(&self, node: &Node, c: char) -> Option<bool> {
         match node {
-            Node::Char(ch) => Some(fold(c, self.flags.icase) == fold(*ch, self.flags.icase)),
+            Node::Char(ch) => Some(same(*ch, c, self.flags.icase)),
             Node::Any => Some(c != '\n' || self.flags.dot_matches_newline()),
             Node::Class { neg, items } => {
                 Some(class_contains(items, *neg, c, self.flags) && (c != '\n' || self.flags.dot_matches_newline() || !*neg))
@@ -905,9 +942,8 @@ impl Regex {
                     }
                 }
                 Node::Word { kind, neg } => {
-                    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-                    let before = pos > 0 && word(s[pos - 1]);
-                    let after = pos < s.len() && word(s[pos]);
+                    let before = pos > 0 && is_word(s[pos - 1]);
+                    let after = pos < s.len() && is_word(s[pos]);
                     let boundary = match kind {
                         WordKind::Start => !before && after,
                         WordKind::End => before && !after,
@@ -924,7 +960,7 @@ impl Regex {
                         return false;
                     }
                     for i in 0..len {
-                        if fold(s[a + i], self.flags.icase) != fold(s[pos + i], self.flags.icase) {
+                        if !same_text(s[a + i], s[pos + i], self.flags.icase) {
                             return false;
                         }
                     }
@@ -996,7 +1032,7 @@ impl Regex {
                     return false;
                 }
                 for i in 0..len {
-                    if fold(s[a + i], self.flags.icase) != fold(s[pos + i], self.flags.icase) {
+                    if !same_text(s[a + i], s[pos + i], self.flags.icase) {
                         return false;
                     }
                 }
@@ -1050,9 +1086,8 @@ impl Regex {
                 if ok { k.run(pos, caps, state) } else { false }
             }
             Node::Word { kind, neg } => {
-                let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-                let before = pos > 0 && word(s[pos - 1]);
-                let after = pos < s.len() && word(s[pos]);
+                let before = pos > 0 && is_word(s[pos - 1]);
+                let after = pos < s.len() && is_word(s[pos]);
                 let boundary = match kind {
                     WordKind::Start => !before && after,
                     WordKind::End => before && !after,
@@ -1487,5 +1522,18 @@ mod tests {
         assert!(!m(r"(?<!a)b", "ab"));
         assert!(m("a(?#komentarz)b", "ab"));
         assert!(m("(?i)abc", "ABC"));
+    }
+
+    #[test]
+    fn letters_outside_ascii() {
+        let is = |text: &str, pattern: &str, flags: &str| compile_with(pattern, parse_flags(flags).unwrap().0).unwrap().is_match(text).unwrap();
+        for (text, pattern) in [("ŻÓŁW", "żółw"), ("żółw", "ŻÓŁW"), ("żŻ", r"^(.)\1$"), ("Ą", "[ą-ć]"), ("żółw", "^[[:upper:]]+$"), ("Σ", "ς")] {
+            assert!(is(text, pattern, "i"), "{text} ~* {pattern}");
+            assert!(!is(text, pattern, ""), "{text} ~ {pattern}");
+        }
+        for (text, pattern) in [("zażółć", r"^\w+$"), ("a ż b", r"\mż\M"), ("ŻÓŁW", "^[[:upper:]]+$"), ("„", "[[:punct:]]"), ("a\u{2003}b", r"\s")] {
+            assert!(is(text, pattern, ""), "{text} ~ {pattern}");
+        }
+        assert!(!is("a\u{a0}b", r"\s", "") && !is("٣", r"\d", "") && !is("ż", r"\W", ""));
     }
 }

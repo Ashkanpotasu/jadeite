@@ -8,7 +8,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [0.15.0] – unreleased
 
-**Upgrading from 0.14.0:** open the database with 0.15.0; no conversion is needed. Creating or altering schema objects upgrades the file to format 31, which 0.14.0 cannot open, so make a backup first.
+**Upgrading from 0.14.0:** open the database with 0.15.0; no conversion is needed. Creating or altering schema objects upgrades the file to format 31, which 0.14.0 cannot open, so make a backup first. If an index, a `CHECK` or a generated column uses a regular expression on text with letters outside ASCII, run `REINDEX` and see the first point under Fixed.
 
 ### Added
 
@@ -36,6 +36,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Fixed
 
+- Regular expressions knew only the letters of ASCII. `'Żółw' ~* 'żółw'` was false, and `\w`, `\m`, `[[:alpha:]]`, `[[:upper:]]` and the other classes did not match letters such as `ż` or `ß`. Now they work as in PostgreSQL with the locale `C.UTF-8`, in `~`, `SIMILAR TO`, all `regexp_*` functions and `like_regex` in `jsonpath`. With `~*`, `[[:upper:]]` and `[[:lower:]]` match every letter.
 - `ALTER TABLE ONLY ... DROP EXPRESSION` on a partitioned table now reports `0A000`, as PostgreSQL does (it was `42P16`).
 - Renaming a type, or moving it to another schema, broke `CHECK`, `DEFAULT` and other stored expressions that use it in front of a literal (`mood 'ok'` instead of `'ok'::mood`): inserting into the table failed with `42704`. `DROP TYPE` did not notice such expressions either.
 - String literals separated by a line break are one literal, as in standard SQL and PostgreSQL: `'abc'`, a new line and `'def'` mean `'abcdef'`. It was a syntax error.

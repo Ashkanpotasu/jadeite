@@ -207,6 +207,11 @@ impl Binder<'_> {
             Some(s) => self.aggregate_order(s)?,
             None => Vec::new(),
         };
+        for (a, ty) in bound.iter().zip(func.types()) {
+            if ty.is_string() && !ty.folds_case() {
+                order.iter_mut().filter(|o| *a == o.expr || matches!(a, Bound::Cast { expr, .. } if **expr == o.expr)).for_each(SortKey::as_text_argument);
+            }
+        }
         self.check_level(bound.iter().chain(&filter).chain(order.iter().map(|s| &s.expr)))?;
         let is_arg = |e: &Bound| bound.iter().any(|a| a == e || matches!(a, Bound::Cast { expr, .. } if **expr == *e));
         if distinct {

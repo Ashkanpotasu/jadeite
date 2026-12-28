@@ -2400,7 +2400,12 @@ impl<'a> Binder<'a> {
             _ => return Err(no_match(format!("function {name} with these arguments does not exist"))),
         };
         let filter = self.aggregate_filter(spec)?;
-        let order = spec.map_or_else(|| Ok(Vec::new()), |s| self.aggregate_order(s))?;
+        let mut order = spec.map_or_else(|| Ok(Vec::new()), |s| self.aggregate_order(s))?;
+        if name == "string_agg" {
+            for o in order.iter_mut().filter(|o| arg.as_ref() == Some(&o.expr) || arg2.as_ref() == Some(&o.expr)) {
+                o.as_text_argument();
+            }
+        }
         self.check_level(arg.iter().chain(arg2.iter()).chain(filter.iter()).chain(order.iter().map(|s| &s.expr)))?;
         let mut collation = Collation::default();
         if distinct {
@@ -2880,17 +2885,18 @@ impl<'a> Binder<'a> {
     /// `wyrażenie COLLATE nazwa`.
     #[inline(never)]
     fn collate(&self, expr: &Expr, collation: &ObjectName, pos: usize) -> Result<Typed> {
-        let (b, ty, _) = self.bind(expr)?;
+        let (b, ty, own) = self.bind(expr)?;
         let (b, t) = match ty {
             Ty::Unknown => (coerce(typed(b, ty), DataType::Text)?.0, DataType::Text),
             Ty::Is(t) => (b, t),
         };
-        if !t.is_collatable() {
-            return Err(super::collation::unsupported(t, pos));
-        }
         let named = self.collation(collation)?;
         if let Some(r) = self.session.and_then(|s| s.recorder()) {
             r.collation(&named, collation);
+        }
+        if !t.is_collatable() {
+            super::collation::without_collation(t, &named.collation, pos)?;
+            return Ok((b, ty, own));
         }
         Ok((b, Ty::Is(t), Derivation::Explicit(Arc::new(named))))
     }

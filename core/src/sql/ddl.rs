@@ -1135,11 +1135,12 @@ fn resolve_column_collation(w: &mut WriteView, search: &[String], ty: DataType, 
     let Some(n) = coll else {
         return Ok((None, None, Collation::of_type(ty)));
     };
-    if !ty.is_collatable() {
-        return Err(collation::unsupported(ty, n.pos()));
-    }
     let resolved = catalog::resolve_collation_in(&mut *w, search, n.schema_str(), &n.name.text)?
         .ok_or_else(|| collation::unknown(&n.name))?;
+    if !ty.is_collatable() {
+        collation::without_collation(ty, &resolved.collation, n.pos())?;
+        return Ok((None, None, Collation::of_type(ty)));
+    }
     if resolved.name == "default" && resolved.schema == "pg_catalog" {
         Ok((None, None, resolved.collation))
     } else {
@@ -3110,11 +3111,12 @@ fn resolve_index_collation(w: &mut WriteView, search: &[String], non_btree: bool
     if non_btree {
         return Err(sql_err_at("0A000", "collations are not supported by non-btree index methods", n.pos()));
     }
-    if !ty.is_collatable() {
-        return Err(collation::unsupported(ty, n.pos()));
-    }
     let resolved = catalog::resolve_collation_in(w, search, n.schema_str(), &n.name.text)?
         .ok_or_else(|| collation::unknown(&n.name))?;
+    if !ty.is_collatable() {
+        collation::without_collation(ty, &resolved.collation, n.pos())?;
+        return Ok(None);
+    }
     Ok(Some((resolved.schema, resolved.name)))
 }
 

@@ -453,10 +453,16 @@ fn build_icu(raw_locale: &str) -> Result<CollatorBorrowed<'static>> {
     Collator::try_new(prefs, options).map_err(|_| invalid_locale(raw_locale))
 }
 
-/// `COLLATE` przy typie bez sortowania. W PostgreSQL `citext` je przyjmuje, ale zmienia ono tylko kolejność małych liter.
-pub fn unsupported(ty: DataType, pos: usize) -> Error {
-    let code = if ty.folds_case() { "0A000" } else { "42804" };
-    sql_err_at(code, format!("collations are not supported by type {}", ty.shown()), pos)
+/// `COLLATE` przy typie bez sortowania. `citext` je przyjmuje, ale zmienia ono tylko kolejność małych liter, więc sortowanie po bajtach
+/// (`C`, `default`) nie zmienia niczego, a innych nie obsługujemy.
+pub fn without_collation(ty: DataType, named: &Collation, pos: usize) -> Result<()> {
+    if !ty.folds_case() {
+        return Err(sql_err_at("42804", format!("collations are not supported by type {}", ty.shown()), pos));
+    }
+    if named.is_default() {
+        return Ok(());
+    }
+    Err(sql_err_at("0A000", format!("type {} supports only collations that compare bytes, such as \"C\"", ty.shown()), pos))
 }
 
 /// 42704 jak w PostgreSQL (nasze bazy są zawsze w UTF-8).

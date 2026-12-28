@@ -1248,10 +1248,12 @@ impl Binder<'_> {
             }
             let mut derivation = deriv(ty);
             if let Some(c) = &d.collation {
-                if !ty.is_collatable() {
-                    return Err(super::collation::unsupported(ty, c.pos()));
-                }
                 let named = self.collation(c)?;
+                if !ty.is_collatable() {
+                    super::collation::without_collation(ty, &named.collation, c.pos())?;
+                    fields.push(Field { name: d.name.text.clone(), ty, deriv: derivation });
+                    continue;
+                }
                 if let Some(r) = self.session.and_then(|s| s.recorder()) {
                     r.collation(&named, c);
                 }

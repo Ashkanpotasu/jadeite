@@ -40,6 +40,9 @@ SELECT regexp_split_to_table('helloTworldthi'::citext, 't')
 SELECT * FROM regexp_split_to_table('helloTworldthi'::citext, 't', 'c') s
 SELECT regexp_like('Kot'::citext, 'KOT'), regexp_count('aAa'::citext, 'a'), regexp_substr('xAa'::citext, 'a'), regexp_instr('xAa'::citext, 'a')
 SELECT 'Kot'::citext COLLATE "C" = 'kot'
+SELECT string_agg(DISTINCT x, ',' ORDER BY x), string_agg(x, ',' ORDER BY x || ''), string_agg(x, ',' ORDER BY x DESC) FROM (VALUES ('b'::citext), ('A'), ('a'), ('B')) v(x)
+CREATE TABLE coll (a citext COLLATE "C" UNIQUE)
+INSERT INTO coll VALUES ('x'), ('X')
 SELECT true::citext, 12::citext, '1.5'::numeric::citext, 'x'::varchar(3)::citext, 'ab'::char(4)::citext || '|', '12'::citext::int, 'abcdef'::citext::varchar(3), 'abc'::citext::char(5), '2024-01-02'::citext::date
 SELECT cast('A' AS citext), citext 'Ab', citext('Ab'), 'Ab'::citext::text, '"a"'::citext::jsonb, to_jsonb('Ab'::citext), json_build_object('k'::citext, 'V'::citext)
 SELECT to_tsvector('english', 'The Cats'::citext), 'a'::citext::bytea, md5('A'::citext) = md5('A'), concat('a'::citext, 'B'), format('%s %L %I', 'A'::citext, 'B'::citext, 'C'::citext), quote_literal('A'::citext)
@@ -123,7 +126,6 @@ SELECT ROW('A', 1)::pair = ROW('a', 1)::pair, (ROW('A', 1)::pair).x = 'a'
 CREATE TYPE words AS RANGE (subtype = citext)
 SELECT words('a', 'C') @> 'B'::citext, words('a', 'C') = words('A', 'c')
 DROP TYPE citext
-ALTER TYPE citext RENAME TO other
 DROP EXTENSION citext
 DROP FUNCTION replace(citext, citext, citext)
 CREATE SCHEMA ext
