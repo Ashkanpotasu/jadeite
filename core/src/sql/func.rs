@@ -1000,6 +1000,7 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
                 None => Ok(Value::Null),
             };
         }
+        Scalar::Native { def, .. } if !def.strict => return def.value(&v),
         Scalar::Table(f) => return super::builtin::eval(f, &v),
         Scalar::Range(f) => return super::rangefn::eval(f, v),
         // `format(wzorzec, VARIADIC tablica)`: elementy tablicy to kolejne argumenty

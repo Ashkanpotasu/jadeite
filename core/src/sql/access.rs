@@ -11,7 +11,7 @@ use super::ast::{BinOp, Strategy};
 use super::catalog::{Index, KeyOpt, Part, Table};
 use super::codec::{ALL_COLUMNS, Columns, VALUES, decode_columns, decode_row, index_target, push_key_collated, push_part};
 use super::collation::Collation;
-use super::extension::trigram_search;
+use super::extension::{hstore::Search as HstoreSearch, hstore_search, trigram_search};
 use super::expr::{Bound, LikeExpr, Subqueries, cmp_with, eval};
 use super::gin::{self, Ops, Plan};
 use super::gist::{self, Relation, Shape};
@@ -819,6 +819,44 @@ fn trigram_plan(part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<Plan>> 
     }
 }
 
+/// Plan indeksu `gin_hstore_ops` dla jednego członu WHERE.
+fn hstore_plan(part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<Plan>> {
+    let constant = |e: &Bound| -> Result<Option<Value>> {
+        if e.is_const() { Ok(Some(eval(e, &[], cx)?.into_owned())) } else { Ok(None) }
+    };
+    let contains = |e: &Bound| -> Result<Option<Plan>> {
+        Ok(match constant(e)? {
+            Some(Value::Hstore(h)) => Some(gin::hstore_contains(&h)),
+            Some(Value::Null) => Some(Plan::Empty),
+            _ => None,
+        })
+    };
+    match p {
+        Bound::Compare(BinOp::Eq, _, l, r) if is_part(part, l) => contains(r),
+        Bound::Compare(BinOp::Eq, _, l, r) if is_part(part, r) => contains(l),
+        Bound::Call(c) => match (c.f, &c.args[..]) {
+            (Scalar::Native { def, .. }, [a, b]) => match hstore_search(def) {
+                Some(HstoreSearch::Exist) if is_part(part, a) => Ok(constant(b)?.map(|v| v.as_str().map_or(Plan::Empty, gin::hstore_key))),
+                Some(HstoreSearch::ExistsAny) if is_part(part, a) => Ok(match constant(b)? {
+                    Some(Value::Array(arr)) => Some(gin::hstore_exists_any(&arr)),
+                    Some(Value::Null) => Some(Plan::Empty),
+                    _ => None,
+                }),
+                Some(HstoreSearch::ExistsAll) if is_part(part, a) => Ok(match constant(b)? {
+                    Some(Value::Array(arr)) => Some(gin::hstore_exists_all(&arr)),
+                    Some(Value::Null) => Some(Plan::Empty),
+                    _ => None,
+                }),
+                Some(HstoreSearch::Contains) if is_part(part, a) => contains(b),
+                Some(HstoreSearch::Contained) if is_part(part, b) => contains(a),
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
 /// Plan GIN dla jednego członu WHERE (`None` = człon nie dotyczy indeksu).
 fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<Plan>> {
     let constant = |e: &Bound| -> Result<Option<Value>> {
@@ -833,6 +871,7 @@ fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<P
             _ => None,
         },
         p if ops == Ops::Trigram => trigram_plan(part, p, cx)?,
+        p if ops == Ops::Hstore => hstore_plan(part, p, cx)?,
         Bound::Json(c) if matches!(ops, Ops::Jsonb | Ops::JsonbPath) => {
             let (doc, other) = match c.op {
                 JsonOp::Contains | JsonOp::Exists | JsonOp::ExistsAny | JsonOp::ExistsAll => (c.args.first(), c.args.get(1)),

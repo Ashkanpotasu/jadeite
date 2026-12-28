@@ -271,7 +271,12 @@ fn kind_in(p: &mut dyn PageRead, schema: &str, f: &Found) -> Result<Option<Kind>
     if exists(p, schema, f)? {
         return Ok(Some(f.kind));
     }
-    let constructor = f.kind == Kind::Function && matches!(catalog::load_type(p, schema, &f.name)?, Some(UserType::Range(_) | UserType::Multirange(_) | UserType::Base(_)));
+    let constructor = f.kind == Kind::Function
+        && match catalog::load_type(p, schema, &f.name)? {
+            Some(UserType::Range(_) | UserType::Multirange(_)) => true,
+            Some(UserType::Base(b)) => b.kind == super::base_type::BaseKind::Citext,
+            _ => false,
+        };
     Ok(constructor.then_some(Kind::Type))
 }
 

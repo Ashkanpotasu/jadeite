@@ -1242,7 +1242,7 @@ impl Run<'_> {
         let b = Binder { vars: Some(names), ctes: self.tables, ..Binder::plain(&[], &self.now, Some(session)) };
         if let Some((place, subs)) = s.element.as_deref() {
             let ty = self.type_of(place)?;
-            if subs.iter().any(|s| matches!(s, Subscript::Field(_))) {
+            if subs.iter().any(|s| matches!(s, Subscript::Field(_))) || ty.storage_type() == DataType::Base(super::base_type::BaseKind::Hstore) {
                 let name = place.field.as_ref().unwrap_or(&self.code.vars[place.var].name);
                 return Ok(Some((super::exec::assign_part(&b, names.bind(place)?.0, ty, subs, e, name)?, ty)));
             }

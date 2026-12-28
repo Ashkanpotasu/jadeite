@@ -1844,8 +1844,8 @@ pub(super) fn put_type(out: &mut Vec<u8>, ty: DataType) {
         DataType::TsQuery => (21, 0),
         // format 30; `ddl::storable` nie wpuszcza go do tabeli, ale może być parametrem i wynikiem funkcji
         DataType::RefCursor => (41, 0),
-        // `ddl::storable` nie wpuszcza go do tabeli
-        DataType::Record => (6, 0),
+        // format 31: `ddl::storable` nie wpuszcza go do tabeli, ale mogą go używać funkcje rozszerzeń (`hstore(record)`)
+        DataType::Record => (48, 0),
         DataType::Real => (17, 0),
         DataType::Char(n) => (18, n.unwrap_or(0)),
         // pola << 8 | dokładność + 1 (0 = bez dokładności)
@@ -2639,6 +2639,7 @@ pub(super) fn read_type(r: &mut Reader) -> Option<DataType> {
         44 => DataType::Range(RangeKind::User(len)),
         45 => DataType::Multirange(RangeKind::User(len)),
         47 => DataType::Base(BaseKind::from_code(len)?),
+        48 if len == 0 => DataType::Record,
         // uszkodzony łańcuch `27 0 27 0 ...` nie może zejść w głęboką rekurencję
         27 if len == 0 && r.0.first() != Some(&27) => match read_type(r)? {
             DataType::Array(_) => return None,

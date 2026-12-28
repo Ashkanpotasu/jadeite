@@ -972,6 +972,7 @@ pub fn own_reg(t: DataType) -> Value {
         DataType::Composite(id) => super::composite::get(id).map(|c| c.def.oid),
         DataType::Range(RangeKind::User(id)) => super::range_type::with(id, |r| r.def.oid),
         DataType::Multirange(RangeKind::User(id)) => super::range_type::with(id, |r| r.def.multi_oid),
+        DataType::Base(k) => super::domain::active(|m| m.bases.iter().find(|b| b.kind == k).map(|b| b.oid)),
         _ => None,
     };
     let oid = oid.map_or(0, |o| o + u32::from(t.is_array()));

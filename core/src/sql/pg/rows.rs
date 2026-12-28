@@ -80,12 +80,21 @@ fn classes() -> impl Iterator<Item = (&'static str, &'static str, &'static str, 
     CLASSES.iter().copied().chain(plain_classes())
 }
 
-/// Klasa z rozszerzenia `pg_trgm`, gdy jest włączone, i schemat, w którym leży.
-fn trigram_class(d: &Dump) -> Option<&str> {
-    d.extensions.iter().find(|e| e.1.name == "pg_trgm").map(|e| &*e.1.schema)
-}
+type OpClass = (&'static str, &'static str, &'static str, &'static str, bool);
 
-const TRIGRAM_CLASS: (&str, &str, &str, &str, bool) = ("gin", TRIGRAM_OPS, TRIGRAM_OPS, "text", false);
+/// Klasy operatorów z rozszerzeń `pg_trgm` i `hstore` razem ze schematem rozszerzenia.
+fn extension_classes(d: &Dump) -> Vec<(&str, OpClass)> {
+    let mut out = Vec::new();
+    if let Some(s) = d.extensions.iter().find(|e| e.1.name == "pg_trgm").map(|e| &*e.1.schema) {
+        out.push((s, ("gin", TRIGRAM_OPS, TRIGRAM_OPS, "text", false)));
+    }
+    if let Some(s) = d.extensions.iter().find(|e| e.1.name == "hstore").map(|e| &*e.1.schema) {
+        out.push((s, ("btree", "btree_hstore_ops", "btree_hstore_ops", "hstore", true)));
+        out.push((s, ("gin", super::super::gin::HSTORE_OPS, super::super::gin::HSTORE_OPS, "hstore", true)));
+        out.push((s, ("gist", "gist_hstore_ops", "gist_hstore_ops", "hstore", true)));
+    }
+    out
+}
 
 /// Numer rzeczy, o którą nikt nie pyta przez nazwę: skrót bez pilnowania kolizji w obrębie wszystkich katalogów.
 fn hashed(parts: &[&str]) -> u32 {
@@ -1435,11 +1444,11 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
         }
         "pg_opclass" => {
             out = start("oid opcmethod opcname opcnamespace opcowner opcfamily opcintype opcdefault");
-            let own = trigram_class(d);
-            for (am, name, family, ty, default) in classes().chain(own.map(|_| TRIGRAM_CLASS)) {
+            let own = extension_classes(d);
+            for (am, name, family, ty, default, own_schema) in classes().map(|c| (c.0, c.1, c.2, c.3, c.4, None)).chain(own.iter().map(|&(s, c)| (c.0, c.1, c.2, c.3, c.4, Some(s)))) {
                 let input = d.type_rows.iter().find(|x| x.name == ty).map_or(0, |x| x.oid);
                 let method = METHODS.iter().find(|m| m.1 == am).map_or(0, |m| m.0);
-                let space = if let (TRIGRAM_OPS, Some(s)) = (name, own) { schema(s) } else if am == "hnsw" || ty.ends_with("vec") || ty == "vector" { schema(d.vector_schema()) } else { o(PG_CATALOG_OID) };
+                let space = if let Some(s) = own_schema { schema(s) } else if am == "hnsw" || ty.ends_with("vec") || ty == "vector" { schema(d.vector_schema()) } else { o(PG_CATALOG_OID) };
                 out.push([o(class_oid(am, name)), o(method), t(name), space, o(ADMIN_OID), o(hashed(&["opfamily", am, family])), o(input), b(default)]);
             }
         }
@@ -1492,10 +1501,10 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
         "pg_opfamily" => {
             out = start("oid opfmethod opfname opfnamespace opfowner");
             let mut seen = HashSet::new();
-            let own = trigram_class(d);
-            for (am, _, family, ..) in classes().chain(own.map(|_| TRIGRAM_CLASS)).filter(|x| seen.insert((x.0, x.2))) {
+            let own = extension_classes(d);
+            for (am, _, family, .., own_schema) in classes().map(|c| (c.0, c.1, c.2, c.3, c.4, None)).chain(own.iter().map(|&(s, c)| (c.0, c.1, c.2, c.3, c.4, Some(s)))).filter(|x| seen.insert((x.0, x.2))) {
                 let method = METHODS.iter().find(|m| m.1 == am).map_or(0, |m| m.0);
-                out.push([o(hashed(&["opfamily", am, family])), o(method), t(family), if let (TRIGRAM_OPS, Some(s)) = (family, own) { schema(s) } else { o(PG_CATALOG_OID) }, o(ADMIN_OID)]);
+                out.push([o(hashed(&["opfamily", am, family])), o(method), t(family), own_schema.map_or_else(|| o(PG_CATALOG_OID), schema), o(ADMIN_OID)]);
             }
         }
         "pg_ts_config" => {

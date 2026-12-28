@@ -12,6 +12,7 @@
 mod citext;
 mod dmetaphone;
 mod fuzzy;
+pub mod hstore;
 mod pg_trgm;
 mod pgcrypto;
 mod sound;
@@ -103,12 +104,13 @@ pub struct Def {
     pub volatility: Volatility,
     /// Nazwa funkcji w C, którą PostgreSQL pokazuje w `pg_proc.prosrc`.
     pub symbol: &'static str,
+    pub strict: bool,
     pub eval: Eval,
 }
 
 impl Def {
     const fn new(id: &'static str, name: &'static str, args: &'static [(&'static str, DataType)], result: DataType, eval: fn(&[Value]) -> Result<Value>) -> Def {
-        Def { id, name, args, result: Output::Value(result), volatility: Volatility::Immutable, symbol: id, eval: Eval::Pure(eval) }
+        Def { id, name, args, result: Output::Value(result), volatility: Volatility::Immutable, symbol: id, strict: true, eval: Eval::Pure(eval) }
     }
 
     /// Czy opis z katalogu zgadza się z tą funkcją? `eval` polega na liczbie i typach argumentów.
@@ -124,9 +126,8 @@ impl Def {
         f.strict == self.is_strict() && returned && f.params.len() == self.args.len() + self.columns().len() && f.types().eq(self.args.iter().map(|a| a.1))
     }
 
-    /// Bez argumentów to bez znaczenia, ale PostgreSQL pokazuje `gen_random_uuid` jako jedyną, która nie jest `STRICT`.
     fn is_strict(&self) -> bool {
-        self.symbol != "pg_random_uuid"
+        self.strict
     }
 
     /// Parametry `OUT`.
@@ -160,12 +161,17 @@ impl Def {
     }
 }
 
-/// Operator rozszerzenia na dwóch tekstach.
+/// Operator rozszerzenia.
 pub struct Sign {
     pub name: &'static str,
-    /// [`Def::name`].
+    pub left: Option<DataType>,
+    pub right: DataType,
+    /// [`Def::id`] w tym samym rozszerzeniu.
     pub function: &'static str,
-    pub commutator: &'static str,
+    pub commutator: Option<&'static str>,
+    pub negator: Option<&'static str>,
+    pub restrict: Option<&'static str>,
+    pub join: Option<&'static str>,
 }
 
 /// Każda funkcja jest tylko raz, w [`AVAILABLE`].
@@ -195,9 +201,13 @@ pub struct Available {
 }
 
 /// W kolejności nazw.
-pub static AVAILABLE: [Available; 7] = [
+pub static AVAILABLE: [Available; 8] = [
     Available { name: "citext", version: "1.8", comment: "data type for case-insensitive character strings", functions: citext::FUNCTIONS, types: &[], bases: &[BaseKind::Citext], operators: &[] },
     Available { name: "fuzzystrmatch", version: "1.2", comment: "determine similarities and distance between strings", functions: fuzzy::FUNCTIONS, types: &[], bases: &[], operators: &[] },
+    Available {
+        name: hstore::NAME, version: "1.8", comment: "data type for storing sets of (key, value) pairs",
+        functions: hstore::FUNCTIONS, types: &[], bases: &[BaseKind::Hstore], operators: hstore::OPERATORS,
+    },
     Available {
         name: pg_trgm::NAME, version: "1.6", comment: "text similarity measurement and index searching based on trigrams",
         functions: pg_trgm::FUNCTIONS, types: &[], bases: &[], operators: pg_trgm::OPERATORS,
@@ -233,16 +243,21 @@ pub fn trigram_search(def: &Def) -> Option<(&'static [(usize, usize)], f64)> {
     pg_trgm::search(def)
 }
 
+/// Warunek `hstore`, w którym może pomóc indeks `gin_hstore_ops` (patrz [`hstore::search`]).
+pub fn hstore_search(def: &Def) -> Option<hstore::Search> {
+    hstore::search(def)
+}
+
 /// Czy baza ma `pg_trgm`, a więc i klasę indeksu `gin_trgm_ops`?
 pub fn has_trigrams(p: &mut dyn PageRead) -> Result<bool> {
     Ok(find(p, pg_trgm::NAME)?.is_some())
 }
 
-/// Indeksy z klasą `gin_trgm_ops`: schemat, tabela i nazwa.
-fn trigram_indexes(p: &mut dyn PageRead) -> Result<Vec<Dependent>> {
+/// Indeksy z podaną klasą GIN rozszerzenia: schemat, tabela i nazwa.
+fn extension_indexes(p: &mut dyn PageRead, ops: Ops) -> Result<Vec<Dependent>> {
     let mut out = Vec::new();
     for t in catalog::load_all_unbound(p)? {
-        let list = t.indexes.iter().filter(|ix| ix.gin.contains(&Ops::Trigram));
+        let list = t.indexes.iter().filter(|ix| ix.gin.contains(&ops));
         out.extend(list.map(|ix| Dependent::Index { schema: t.schema.clone(), table: t.name.clone(), name: ix.name.clone() }));
     }
     Ok(out)
@@ -389,7 +404,12 @@ pub fn check(p: &mut dyn PageRead) -> Result<()> {
     let signs = operator::load(&mut *p)?;
     let list = load(&mut *p)?;
     if list.iter().all(|e| e.name != pg_trgm::NAME)
-        && let Some(ix) = trigram_indexes(&mut *p)?.first()
+        && let Some(ix) = extension_indexes(&mut *p, Ops::Trigram)?.first()
+    {
+        return Err(Error::Corruption(format!("{ix} uses an operator class of a missing extension")));
+    }
+    if list.iter().all(|e| e.name != hstore::NAME)
+        && let Some(ix) = extension_indexes(&mut *p, Ops::Hstore)?.first()
     {
         return Err(Error::Corruption(format!("{ix} uses an operator class of a missing extension")));
     }
@@ -571,14 +591,17 @@ fn install_operators(w: &mut WriteView, name: &Name, found: &Available, schema: 
     let there = if found.operators.is_empty() { Vec::new() } else { operator::load(&mut *w)? };
     let mut members = BTreeSet::new();
     for s in found.operators {
-        let link = |sign: &str| Some((schema.to_string(), sign.to_string()));
-        let returns = found.functions.iter().find(|d| d.name == s.function).map(|d| d.result);
-        let Some(Output::Value(returns)) = returns else { return Err(sql_err("XX000", format!("operator {} has no function", s.name))) };
-        let estimated = returns == DataType::Boolean;
+        let link = |sign: Option<&str>| sign.map(|x| (schema.to_string(), x.to_string()));
+        let Some(def) = found.functions.iter().find(|d| d.id == s.function) else {
+            return Err(sql_err("XX000", format!("operator {} has no function", s.name)));
+        };
+        let Output::Value(returns) = def.result else {
+            return Err(sql_err("XX000", format!("operator {} has no scalar function", s.name)));
+        };
         let o = Operator {
-            schema: schema.into(), name: s.name.into(), left: Some(DataType::Text), right: DataType::Text, returns,
-            function: (schema.into(), s.function.into()), commutator: link(s.commutator), negator: None,
-            restrict: estimated.then(|| "matchingsel".into()), join: estimated.then(|| "matchingjoinsel".into()),
+            schema: schema.into(), name: s.name.into(), left: s.left, right: s.right, returns,
+            function: (schema.into(), def.name.into()), commutator: link(s.commutator), negator: link(s.negator),
+            restrict: s.restrict.map(Into::into), join: s.join.map(Into::into),
             hashes: false, merges: false, comment: None, oid: catalog::assigned(w, 0)?,
         };
         if there.iter().any(|x| x.key() == o.key()) {
@@ -621,10 +644,17 @@ fn remove(w: &mut WriteView, env: Env, e: &Extension, cascade: bool) -> Result<(
     let signs = operators(w, e)?;
     let mut lines = Vec::new();
     if e.name == pg_trgm::NAME {
-        let list = trigram_indexes(w)?;
+        let list = extension_indexes(w, Ops::Trigram)?;
         match cascade {
             true => routine::drop_list(w, env, &list)?,
             false => lines.extend(list.iter().map(|d| format!("{d} depends on operator class {}", gin::TRIGRAM_OPS))),
+        }
+    }
+    if e.name == hstore::NAME {
+        let list = extension_indexes(w, Ops::Hstore)?;
+        match cascade {
+            true => routine::drop_list(w, env, &list)?,
+            false => lines.extend(list.iter().map(|d| format!("{d} depends on operator class {}", gin::HSTORE_OPS))),
         }
     }
     for f in &own {
@@ -784,9 +814,7 @@ fn set_schema(w: &mut WriteView, env: Env, mut e: Extension, schema: &Name) -> R
     for d in &texts {
         tsobject::relocate(w, env, d, &to, d.name())?;
     }
-    for o in &signs {
-        operator::set_schema(w, env, o, &to)?;
-    }
+    operator::set_schema_batch(w, env, &signs, &to)?;
     // jeszcze raz, bo zmienił się typ ich wierszy
     let functions = functions(w, &e)?;
     let mut moves = Moves::default();

@@ -35,6 +35,7 @@ mod geofn;
 mod gin;
 mod gist;
 mod hnsw;
+mod hstore;
 mod inherit;
 mod bits;
 mod builtin;

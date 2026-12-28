@@ -152,6 +152,7 @@ pub fn push_key_collated(out: &mut Vec<u8>, v: &Value, coll: &Collation) {
         Value::Array(a) => a.push_key(out),
         Value::Range(r) => r.push_key(out),
         Value::Multirange(m) => m.push_key(out),
+        Value::Hstore(h) => h.push_key(out),
         // osłonięty jak `bytea`, więc da się go przeskoczyć bez definicji typu (także po zmianie atrybutów)
         Value::Record(r) => {
             let mut key = Vec::new();
@@ -748,7 +749,7 @@ pub(crate) fn put_value(out: &mut Vec<u8>, v: &Value) {
             }
         }
         Value::TsVector(_) | Value::TsQuery(_) | Value::Vector(_) | Value::HalfVec(_) | Value::SparseVec(_) | Value::Bit(_)
-        | Value::Array(_) | Value::Range(_) | Value::Multirange(_) => {
+        | Value::Array(_) | Value::Range(_) | Value::Multirange(_) | Value::Hstore(_) => {
             let mut b = Vec::new();
             match v {
                 Value::TsVector(x) => x.encode(&mut b),
@@ -760,6 +761,7 @@ pub(crate) fn put_value(out: &mut Vec<u8>, v: &Value) {
                 Value::Array(x) => super::array::encode(x, &mut b),
                 Value::Range(x) => x.encode(&mut b),
                 Value::Multirange(x) => x.encode(&mut b),
+                Value::Hstore(x) => x.encode(&mut b),
                 _ => unreachable!("value with a length prefix"),
             }
             put_varint(out, b.len() as u64);
@@ -941,6 +943,10 @@ impl<'a> Reader<'a> {
                 Ok(Value::Null)
             }
             DataType::Composite(_) => self.key_value(DataType::Bytea).map(|_| Value::Null),
+            DataType::Base(BaseKind::Hstore) => {
+                super::hstore::skip_key(self).ok_or_else(corrupt)?;
+                Ok(Value::Null)
+            }
             // pełna wartość jest w wierszu
             DataType::Range(k) | DataType::Multirange(k) => {
                 let (element, coll) = (k.element(), k.collation());
@@ -1051,7 +1057,7 @@ impl<'a> Reader<'a> {
     /// Przeskakuje wartość typu `t` w postaci wiersza. Typy z długością na początku nie są przy tym kopiowane.
     fn skip(&mut self, t: DataType) -> Result<()> {
         let t = t.storage_type();
-        if t.is_string() || matches!(t, DataType::Bytea | DataType::Json | DataType::Jsonb | DataType::Xml | DataType::Array(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_)) {
+        if t.is_string() || matches!(t, DataType::Bytea | DataType::Json | DataType::Jsonb | DataType::Xml | DataType::Array(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_) | DataType::Base(BaseKind::Hstore)) {
             let n = self.len()?;
             return self.bytes(n).map(drop);
         }
@@ -1154,6 +1160,10 @@ impl<'a> Reader<'a> {
             DataType::Composite(id) => {
                 let n = self.len()?;
                 super::composite::decode(self.bytes(n)?, id).ok_or_else(corrupt)
+            }
+            DataType::Base(BaseKind::Hstore) => {
+                let n = self.len()?;
+                super::hstore::Hstore::decode(self.bytes(n)?).map(Value::from).ok_or_else(corrupt)
             }
             DataType::Interval(..) => {
                 let months = i32::try_from(self.zigzag()?).map_err(|_| corrupt())?;

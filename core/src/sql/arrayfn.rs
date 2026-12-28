@@ -26,6 +26,10 @@ pub enum ArrayFn {
     Build { elem: DataType, nested: bool },
     /// `a[...]`: `args[0]` tablica, potem podane granice po kolei.
     Subscript(Vec<Part>),
+    /// `h['k']`: `args` = [hstore, klucz].
+    HstoreGet,
+    /// `SET h['k'] = v`: `args` = [stare hstore, klucz, wartość].
+    HstoreSet,
     /// `x op ANY/ALL (a)`: `args` = [x, a].
     Quantified { op: BinOp, all: bool },
     /// To samo dla operatora innego niż porównanie (`x LIKE ANY (a)`).
@@ -485,6 +489,16 @@ fn not_array(t: Ty) -> Error {
     sql_err("42804", format!("cannot subscript type {} because it does not support subscripting", t.name()))
 }
 
+/// `h['k']`.
+pub fn hstore_get(h: Bound, key: Bound) -> Typed {
+    call_with(ArrayFn::HstoreGet, vec![h, key], DataType::Text, Collation::default(), Derivation::None)
+}
+
+/// `SET h['k'] = v`.
+pub fn hstore_set(old: Bound, key: Bound, value: Bound, ty: DataType) -> Typed {
+    call_with(ArrayFn::HstoreSet, vec![old, key, value], ty, Collation::default(), Derivation::None)
+}
+
 /// `a[...]`; `bounds` = podane granice (już jako liczby całkowite) w kolejności `parts`.
 pub fn subscript(array: Typed, parts: Vec<Part>, bounds: Vec<Bound>) -> Result<Typed> {
     let Ty::Is(t) = array.1 else { return Err(not_array(array.1)) };
@@ -612,6 +626,25 @@ pub fn eval_array(c: &ArrayCall, row: &[Value], cx: Subqueries) -> Result<Value>
             let mut a = a.into_iter();
             let (left, right) = (a.next().unwrap_or(Value::Null), as_array(a.next().unwrap_or(Value::Null))?);
             right.map_or(Ok(Value::Null), |r| q.eval(left, r.elements().iter(), cx))
+        }
+        ArrayFn::HstoreGet => {
+            let mut a = a.into_iter();
+            let (h, key) = (a.next().unwrap_or(Value::Null), a.next().unwrap_or(Value::Null));
+            let (Value::Hstore(h), Some(key)) = (h, key.as_str()) else { return Ok(Value::Null) };
+            Ok(h.get(key).flatten().map_or(Value::Null, |s| Value::Text(s.to_string())))
+        }
+        ArrayFn::HstoreSet => {
+            let mut a = a.into_iter();
+            let (old, key, val) = (a.next().unwrap_or(Value::Null), a.next().unwrap_or(Value::Null), a.next().unwrap_or(Value::Null));
+            let Some(key) = key.as_str().map(str::to_string) else {
+                return Err(sql_err("22004", "hstore subscript in assignment must not be null"));
+            };
+            let val = if val.is_null() { None } else { Some(val.as_str().unwrap_or_default().to_string()) };
+            let h = match old {
+                Value::Hstore(h) => h.set_key(key, val)?,
+                _ => super::hstore::Hstore::from_single(key, val)?,
+            };
+            Ok(Value::from(h))
         }
         ArrayFn::Subscript(parts) => {
             let mut a = a.into_iter();

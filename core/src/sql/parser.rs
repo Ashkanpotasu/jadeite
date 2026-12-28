@@ -2731,7 +2731,7 @@ impl<'a> Parser<'a> {
             };
             keys.opclasses.push(if named { Some(p.operator_class()?) } else { None });
             match keys.opclasses.last() {
-                Some(Some(n)) if n.text == "gist_trgm_ops" && p.is_op("(") => p.signature_length()?,
+                Some(Some(n)) if matches!(n.text.as_str(), "gist_trgm_ops" | "gist_hstore_ops") && p.is_op("(") => p.signature_length()?,
                 _ if p.is_op("(") => return Err(p.unsupported("operator class parameters")),
                 _ => {}
             }
@@ -2883,8 +2883,8 @@ impl<'a> Parser<'a> {
         let class = self.name()?;
         match n.text.as_str() {
             "public" | "pg_catalog" => Ok(class),
-            // leży tam, gdzie rozszerzenie `pg_trgm`
-            _ if matches!(class.text.as_str(), "gin_trgm_ops" | "gist_trgm_ops") => Ok(class),
+            // leży tam, gdzie rozszerzenie `pg_trgm` albo `hstore`
+            _ if matches!(class.text.as_str(), "gin_trgm_ops" | "gist_trgm_ops" | "gin_hstore_ops" | "gist_hstore_ops" | "btree_hstore_ops") => Ok(class),
             _ => Err(sql_err_at("42704", format!("operator class \"{}.{}\" does not exist", n.text, class.text), n.pos)),
         }
     }

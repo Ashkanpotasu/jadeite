@@ -349,6 +349,7 @@ SELECT name FROM person WHERE levenshtein_less_equal(name, 'Jonson', 2) <= 2;
 | `tablefunc` | `crosstab`, `crosstab2`, `crosstab3`, `crosstab4`, `connectby`, `normal_rand` |
 | `citext` | the type `citext` and its variants of `replace`, `split_part`, `strpos`, `translate`, `regexp_match`, `regexp_matches`, `regexp_replace`, `regexp_split_to_array`, `regexp_split_to_table` |
 | `pg_trgm` | `similarity`, `word_similarity`, `strict_word_similarity`, `show_trgm`, `set_limit`, `show_limit`, the operators `%`, `<%`, `%>`, `<<%`, `%>>`, `<->`, `<<->`, `<->>`, `<<<->`, `<->>>` and the index class `gin_trgm_ops` |
+| `hstore` | the type `hstore`, `tconvert`, `akeys`, `avals`, `skeys`, `svals`, `each`, `slice`, `defined`, `exist`, `delete`, `populate_record`, `hstore_to_array`, `hstore_to_matrix`, `hstore_to_json*`, the operators `->`, `\|\|`, `?`, `?\|`, `?&`, `@>`, `<@`, `-`, `%%`, `%#`, `#=`, `h['key']` subscripting, and the index classes `btree_hstore_ops`, `gin_hstore_ops`, `gist_hstore_ops` |
 | `unaccent` | `unaccent`, and the text search dictionary and template with the same name |
 
 `tablefunc` makes pivot tables and reads trees. As in PostgreSQL, you name the columns of the result:
@@ -397,6 +398,18 @@ SET pg_trgm.similarity_threshold = 0.5;                           -- how similar
 - In a table with 100,000 rows of 80 characters, `LIKE '%abc12%'` took 0.2 ms with the index and 24 ms without it.
 - The index needs at least three letters or digits in a row (`'%ab%'` reads the whole table), or fewer at the start or end of a word.
 - It has an entry for every three letters, so it is larger than the text, and writing to the table takes longer.
+
+`hstore` stores sets of text key/value pairs in a single column:
+
+```sql
+CREATE EXTENSION hstore;
+CREATE TABLE item (id int PRIMARY KEY, attrs hstore);
+CREATE INDEX item_attrs ON item USING gin (attrs);
+
+INSERT INTO item VALUES (1, 'color=>red, size=>L, note=>NULL');
+SELECT id, attrs -> 'color', attrs['size'] FROM item WHERE attrs ? 'note' AND attrs @> 'color=>red';
+UPDATE item SET attrs['size'] = 'XL' WHERE id = 1;
+```
 
 `unaccent` removes accents, in a function and in full-text search:
 

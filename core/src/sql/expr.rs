@@ -2230,7 +2230,14 @@ impl<'a> Binder<'a> {
             let mut call = call;
             return self.explicit_cast(call.args.remove(0), ty);
         }
+        let base_saved = (name == "populate_record" && call.args.len() == 2 && call.names.is_empty()).then(|| call.args[0].clone());
         let (func, args) = self.choose(schema, name, call, pos)?;
+        if func.body == super::extension::hstore::POPULATE_ID
+            && let Some(base) = base_saved
+        {
+            let h = (args[1].clone(), Ty::Is(DataType::Base(super::base_type::BaseKind::Hstore)), Derivation::None);
+            return self.populate_hstore(vec![base, h], "populate_record");
+        }
         if !func.set {
             return Ok(routine::value(func, args));
         }
@@ -2238,12 +2245,16 @@ impl<'a> Binder<'a> {
     }
 
     /// `citext('Ab')`: nazwa typu z rozszerzenia użyta jak funkcja to rzutowanie, jak przy typach wbudowanych.
+    /// `hstore(...)` ma własne funkcje w katalogu, więc nie przechwytujemy go tutaj.
     fn base_type(&self, schema: Option<&Name>, name: &str, pos: usize) -> Result<Option<DataType>> {
-        let Some(session) = self.session.filter(|_| !self.only_builtin && domain::active(|m| m.bases.iter().find(|b| b.kind.name() == name).map(drop)).is_some()) else {
+        let Some(session) = self.session.filter(|_| !self.only_builtin && domain::active(|m| m.bases.iter().find(|b| b.kind == super::base_type::BaseKind::Citext && b.kind.name() == name).map(drop)).is_some()) else {
             return Ok(None);
         };
         let full = ObjectName { schema: schema.cloned(), name: Name { text: name.to_string(), pos } };
-        let Some(found @ UserType::Base(_)) = session.resolve_type(&full)? else { return Ok(None) };
+        let Some(found) = session.resolve_type(&full)? else { return Ok(None) };
+        if !matches!(&found, UserType::Base(b) if b.kind == super::base_type::BaseKind::Citext) {
+            return Ok(None);
+        }
         if let Some(rec) = session.recorder() {
             rec.user_type(found.schema(), found.name(), &full);
         }
@@ -3079,6 +3090,16 @@ impl<'a> Binder<'a> {
         Ok(match e {
             Expr::Subscript { expr, subs, pos } => {
                 let array = self.bind(expr)?;
+                if matches!(array.1, Ty::Is(t) if t.storage_type() == DataType::Base(super::base_type::BaseKind::Hstore)) {
+                    if subs.len() != 1 {
+                        return Err(sql_err_at("0A000", "hstore subscript must have only one key", *pos));
+                    }
+                    let Subscript::Index(key) = &subs[0] else {
+                        return Err(sql_err_at("0A000", "hstore subscript does not support slices", *pos));
+                    };
+                    let (key, _, _) = coerce(self.bind(key)?, DataType::Text)?;
+                    return Ok(arrayfn::hstore_get(array.0, key));
+                }
                 let (parts, bounds) = at(self.subscripts(subs, false), *pos)?;
                 at(arrayfn::subscript(array, parts, bounds), *pos)?
             }

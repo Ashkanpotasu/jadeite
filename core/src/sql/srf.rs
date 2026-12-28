@@ -302,7 +302,15 @@ fn user(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Deriv
         }
         None => call,
     };
+    let base_saved = (name == "populate_record" && f.args.len() == 2 && call.args.len() == 2 && call.names.is_empty()).then(|| call.args[0].clone());
     let (mut func, args) = b.choose(f.name.schema.as_ref(), name, call, f.name.pos())?;
+    if func.body == super::extension::hstore::POPULATE_ID
+        && let Some(base) = base_saved
+    {
+        let h = (args[1].clone(), Ty::Is(DataType::Base(super::base_type::BaseKind::Hstore)), Derivation::None);
+        let (bound, source, columns, derivs) = b.hstore_record_source(f, vec![base, h])?;
+        return Ok((FuncScan::json(name, bound, f.ordinality, source), columns, derivs));
+    }
     match func.native().filter(|d| d.needs_columns()) {
         Some(_) if f.fields.is_empty() => return Err(missing_list()),
         Some(def) => func = Arc::new(func.with_columns(def, b.defined_columns(&f.fields)?)),

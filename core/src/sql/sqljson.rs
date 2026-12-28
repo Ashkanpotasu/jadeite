@@ -112,6 +112,23 @@ impl RowType {
         }
         Ok(out)
     }
+
+    /// Wartości pól z `hstore`. Brakujące bierze z `base`.
+    fn fill_hstore(&self, base: Option<&[Value]>, h: &super::hstore::Hstore, cx: Subqueries) -> Result<Vec<Value>> {
+        let mut out = Vec::with_capacity(self.targets.len());
+        for (i, (f, t)) in self.shape.fields.iter().zip(&self.targets).enumerate() {
+            let v = match h.get(&f.name) {
+                None => {
+                    out.push(base.and_then(|b| b.get(i)).cloned().unwrap_or(Value::Null));
+                    continue;
+                }
+                Some(None) => t.finish(Value::Null, cx)?,
+                Some(Some(s)) => t.read(s.into(), cx)?,
+            };
+            out.push(v);
+        }
+        Ok(out)
+    }
 }
 
 /// Wiersz zapisany tekstem, jak `record_in`: `(1,"a b",)`. Puste miejsce to NULL.
@@ -296,6 +313,8 @@ enum Op {
     Convert,
     /// `json(b)_populate_record(wiersz, dokument)`; `valid` = tylko pytanie, czy się uda.
     Record { row: Arc<RowType>, valid: bool },
+    /// `populate_record(wiersz, hstore)` i `wiersz #= hstore`.
+    PopulateHstore { row: Arc<RowType> },
 }
 
 /// Co wstawić zamiast wyniku.
@@ -331,7 +350,10 @@ impl SqlJson {
 
     /// Sprawdzenia domen, które nie są częścią planu zapytania.
     pub fn checks(&self) -> impl Iterator<Item = &Bound> {
-        let row = if let Op::Record { row, .. } = &self.op { Some(row.checks()) } else { None };
+        let row = match &self.op {
+            Op::Record { row, .. } | Op::PopulateHstore { row } => Some(row.checks()),
+            _ => None,
+        };
         self.target.check.iter().chain(row.into_iter().flatten())
     }
 
@@ -590,6 +612,7 @@ pub fn eval_sqljson<'a>(c: &'a SqlJson, row: &'a [Value], cx: Subqueries<'a>) ->
                 Ok(v) => Ok(v),
             };
         }
+        Op::PopulateHstore { row } => return populate_hstore(row, args, cx),
         Op::Exists | Op::Value | Op::Query { .. } => unreachable!("handled above"),
     };
     let out = match (c.target.ty, out) {
@@ -683,6 +706,16 @@ fn populate_record(row: &RowType, args: Vec<Value>, cx: Subqueries) -> Result<Va
     Ok(Value::Record(Box::new(Record::new(row.shape.clone(), values)?)))
 }
 
+/// `args` = [wiersz bazowy, hstore].
+fn populate_hstore(row: &RowType, args: Vec<Value>, cx: Subqueries) -> Result<Value> {
+    let Value::Hstore(h) = &args[1] else {
+        return Ok(args.into_iter().next().unwrap_or(Value::Null));
+    };
+    let base = if let Value::Record(r) = &args[0] { Some(r.values()) } else { None };
+    let values = row.fill_hstore(base, h, cx)?;
+    Ok(Value::Record(Box::new(Record::new(row.shape.clone(), values)?)))
+}
+
 /// Funkcje poza FROM, które dają jeden wiersz.
 pub fn is_function(name: &str) -> bool {
     matches!(name, "json_populate_record" | "jsonb_populate_record" | "jsonb_populate_record_valid" | "json_to_record" | "jsonb_to_record")
@@ -698,6 +731,8 @@ pub fn is_set(name: &str) -> bool {
 pub enum Source {
     /// Argumenty: [wiersz bazowy, dokument]; `set` = dokument jest tablicą obiektów.
     Records { row: Arc<RowType>, set: bool, name: String },
+    /// Argumenty: [wiersz bazowy, hstore].
+    HstoreRecord { row: Arc<RowType> },
     /// Argumenty: [dokument, wartości `PASSING`, wartości `DEFAULT` kolumn].
     Table { names: Vec<String>, root: Level, strict: bool, width: usize },
     /// `XMLTABLE`.
@@ -747,6 +782,13 @@ impl Source {
                     }
                     Ok(out)
                 })
+            }
+            Source::HstoreRecord { row } => {
+                let nulls = || vec![Value::Null; row.targets.len()];
+                Ok(vec![match populate_hstore(row, args, cx)? {
+                    Value::Record(r) => r.into_values(),
+                    _ => nulls(),
+                }])
             }
             Source::Xml(_) => unreachable!("handled above"),
             Source::Table { names, root, strict, width } => {
@@ -1229,6 +1271,47 @@ impl Binder<'_> {
         let derivs = shape.fields.iter().map(|x| x.deriv.clone()).collect();
         let source = Source::Records { row: RowType::new(self, shape)?, set: is_set(name), name: name.into() };
         Ok((args.into(), source, columns, derivs))
+    }
+
+    /// `populate_record(wiersz, hstore)` i `wiersz #= hstore` poza FROM.
+    #[inline(never)]
+    pub fn populate_hstore(&self, mut args: Vec<Typed>, name: &str) -> Result<Typed> {
+        let h_arg = args.remove(1);
+        let (h, _, _) = coerce(h_arg, DataType::Base(super::base_type::BaseKind::Hstore))?;
+        let (base, ty, d) = args.remove(0);
+        let shape = match (ty, d) {
+            (Ty::Is(t), Derivation::Fields(s)) if t.is_row() && s.known => s,
+            (Ty::Is(t), _) if t.is_row() => return Err(self.no_shape(name)),
+            (Ty::Unknown, _) => return Err(sql_err("42804", "could not determine polymorphic type because input has type unknown")),
+            _ => return Err(sql_err("42804", format!("first argument of {name} must be a row type"))),
+        };
+        let ty = shape.data_type();
+        let op = Op::PopulateHstore { row: RowType::new(self, shape.clone())? };
+        let e = Bound::SqlJson(Box::new(SqlJson::new(op, vec![base, h], Target::plain(ty))));
+        Ok((e, Ty::Is(ty), Derivation::Fields(shape)))
+    }
+
+    /// `populate_record(wiersz, hstore)` w FROM.
+    #[inline(never)]
+    pub fn hstore_record_source(&self, f: &FuncRef, mut args: Vec<Typed>) -> Result<Rows> {
+        let h_arg = args.remove(1);
+        let (h, _, _) = coerce(h_arg, DataType::Base(super::base_type::BaseKind::Hstore))?;
+        let (base, ty, d) = args.remove(0);
+        let shape = match (ty, d) {
+            (Ty::Is(t), Derivation::Fields(s)) if t.is_row() => s.known.then_some(s),
+            (Ty::Unknown, _) => return Err(sql_err("42804", "could not determine polymorphic type because input has type unknown")),
+            _ => return Err(sql_err("42804", "first argument of populate_record must be a row type")),
+        };
+        let shape = match (f.fields.is_empty(), shape) {
+            (true, Some(s)) => s,
+            (true, None) => return Err(sql_err_at("42601", "a column definition list is required for functions returning \"record\"", f.name.pos())),
+            (false, Some(_)) => return Err(sql_err_at("42601", "a column definition list is redundant for a function returning a named composite type", f.fields[0].name.pos)),
+            (false, None) => self.defined_shape(&f.fields)?,
+        };
+        let columns = shape.fields.iter().map(|x| ColumnInfo { name: x.name.clone(), data_type: x.ty }).collect();
+        let derivs = shape.fields.iter().map(|x| x.deriv.clone()).collect();
+        let source = Source::HstoreRecord { row: RowType::new(self, shape)? };
+        Ok((vec![base, h], source, columns, derivs))
     }
 
     /// Nazwy i typy z listy kolumn.

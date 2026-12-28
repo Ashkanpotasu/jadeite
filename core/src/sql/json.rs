@@ -1422,6 +1422,7 @@ pub(crate) fn from_value(v: &Value) -> Result<Tree> {
         Value::Date(_) | Value::Time(_) | Value::Timestamp(_) | Value::Timestamptz(_) => Tree::String(moment_text(v)),
         Value::Array(a) => array_to_tree(a.dims(), a.elements())?,
         Value::Record(r) => Tree::object(r.fields().map(|(n, v)| Ok((n.to_string(), from_value(v)?))).collect::<Result<_>>()?),
+        Value::Hstore(h) => h.to_json_tree(false),
         v => match v.as_i64() {
             Some(n) => Tree::Number(n.into()),
             None => Tree::String(v.to_string()), // bytea, uuid, NaN/nieskończoność
@@ -1504,6 +1505,7 @@ pub(crate) fn write_value(v: &Value, out: &mut String) -> Result<()> {
         Value::Text(s) => escape(s, out),
         Value::Array(a) => write_array(a.dims(), a.elements(), ",", out)?,
         Value::Record(r) => write_record(r, ",", out)?,
+        Value::Hstore(h) => h.write_json(out, false),
         _ => from_value(v)?.encode().root().write(out),
     }
     Ok(())

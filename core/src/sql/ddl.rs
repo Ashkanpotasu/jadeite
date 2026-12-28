@@ -3055,6 +3055,7 @@ fn btree_class(ty: DataType, n: &Name) -> Result<()> {
         "bit_ops" => matches!(ty, Bit(_)),
         "varbit_ops" => matches!(ty, VarBit(_)),
         "citext_ops" | "citext_pattern_ops" if base_type::is_enabled(BaseKind::Citext) => ty == Base(BaseKind::Citext),
+        "btree_hstore_ops" if base_type::is_enabled(BaseKind::Hstore) => ty == Base(BaseKind::Hstore),
         _ => return Err(sql_err_at("42704", format!("operator class \"{}\" does not exist for access method \"btree\"", n.text), n.pos)),
     };
     match accepts {
@@ -3161,6 +3162,7 @@ fn gist_class(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<()> {
         Geo(GeoKind::Box) => "box_ops",
         Geo(GeoKind::Polygon) => "poly_ops",
         Geo(GeoKind::Circle) => "circle_ops",
+        Base(BaseKind::Hstore) if base_type::is_enabled(BaseKind::Hstore) => GIST_HSTORE,
         TsQuery => return Err(sql_err_at("0A000", "GiST indexes on type tsquery are not supported yet", pos)),
         _ => {
             let msg = format!("data type {} has no default operator class for access method \"gist\"", ty.shown());
@@ -3178,29 +3180,45 @@ fn gist_class(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<()> {
     }
 }
 
-/// Klasy z rozszerzenia `pg_trgm` istnieją dopiero po jego włączeniu.
+/// Klasy z rozszerzeń `pg_trgm` i `hstore` istnieją dopiero po ich włączeniu.
 fn check_trigram_classes(w: &mut WriteView, method: AccessMethod, opclasses: &[Option<Name>]) -> Result<()> {
-    let (own, shown) = match method {
-        AccessMethod::Gin => (gin::TRIGRAM_OPS, "gin"),
-        AccessMethod::Gist => (GIST_TRIGRAMS, "gist"),
+    let (trgm, hstore, shown) = match method {
+        AccessMethod::Gin => (gin::TRIGRAM_OPS, gin::HSTORE_OPS, "gin"),
+        AccessMethod::Gist => (GIST_TRIGRAMS, GIST_HSTORE, "gist"),
         _ => return Ok(()),
     };
-    match opclasses.iter().flatten().find(|n| n.text == own) {
-        Some(n) if !extension::has_trigrams(w)? => {
-            let e = sql_err_at("42704", format!("operator class \"{own}\" does not exist for access method \"{shown}\""), n.pos);
-            Err(e.with_hint("Use CREATE EXTENSION pg_trgm to enable it."))
-        }
-        _ => Ok(()),
+    if let Some(n) = opclasses.iter().flatten().find(|n| n.text == trgm)
+        && !extension::has_trigrams(w)?
+    {
+        let e = sql_err_at("42704", format!("operator class \"{trgm}\" does not exist for access method \"{shown}\""), n.pos);
+        return Err(e.with_hint("Use CREATE EXTENSION pg_trgm to enable it."));
     }
+    if let Some(n) = opclasses.iter().flatten().find(|n| n.text == hstore)
+        && !base_type::is_enabled(BaseKind::Hstore)
+    {
+        let e = sql_err_at("42704", format!("operator class \"{hstore}\" does not exist for access method \"{shown}\""), n.pos);
+        return Err(e.with_hint("Use CREATE EXTENSION hstore to enable it."));
+    }
+    Ok(())
 }
 
 const GIST_TRIGRAMS: &str = "gist_trgm_ops";
+const GIST_HSTORE: &str = "gist_hstore_ops";
 
 /// Klasa GIN, której szuka część indeksu `gist`, gdy cały indeks powstanie jako GIN ([`described_index`]).
 fn gist_ops(ty: DataType, opclass: Option<&Name>, pos: usize, exclude: bool) -> Result<Option<Ops>> {
+    if let Some(n) = opclass.filter(|n| n.text == GIST_HSTORE) {
+        if !Ops::Hstore.accepts(ty) {
+            return Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {}", n.text, ty.shown()), n.pos));
+        }
+        return Ok(if exclude { None } else { Some(Ops::Hstore) });
+    }
+    if opclass.is_none() && !exclude && ty.storage_type() == DataType::Base(BaseKind::Hstore) && base_type::is_enabled(BaseKind::Hstore) {
+        return Ok(Some(Ops::Hstore));
+    }
     let Some(n) = opclass.filter(|n| n.text == GIST_TRIGRAMS) else {
         gist_class(ty, opclass, pos)?;
-        return Ok(Ops::default_for(ty));
+        return Ok(if exclude { None } else { Ops::default_for(ty) });
     };
     if !Ops::Trigram.accepts(ty) {
         return Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {}", n.text, ty.shown()), n.pos));
@@ -3333,7 +3351,7 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
                     AccessMethod::Hnsw => vector_ops = Some(hnsw_ops(t.columns[c].ty, opclass.as_ref(), n.pos)?),
                     AccessMethod::Gist => {
                         ops = gist_ops(t.columns[c].ty, opclass.as_ref(), n.pos, !exclude.is_empty())?;
-                        as_gin = as_gin.or(ops.filter(|o| matches!(o, Ops::TsVector | Ops::Trigram)).map(|o| (o, n.pos)));
+                        as_gin = as_gin.or(ops.filter(|o| matches!(o, Ops::TsVector | Ops::Trigram | Ops::Hstore)).map(|o| (o, n.pos)));
                     }
                     _ => ops = index_ops(gin, t.columns[c].ty, opclass.as_ref(), n.pos)?,
                 }
@@ -3362,7 +3380,7 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
                     AccessMethod::Hnsw => vector_ops = Some(hnsw_ops(ty, opclass.as_ref(), *pos)?),
                     AccessMethod::Gist => {
                         ops = gist_ops(ty, opclass.as_ref(), *pos, !exclude.is_empty())?;
-                        as_gin = as_gin.or(ops.filter(|o| matches!(o, Ops::TsVector | Ops::Trigram)).map(|o| (o, *pos)));
+                        as_gin = as_gin.or(ops.filter(|o| matches!(o, Ops::TsVector | Ops::Trigram | Ops::Hstore)).map(|o| (o, *pos)));
                     }
                     _ => ops = index_ops(gin, ty, opclass.as_ref(), *pos)?,
                 }
@@ -3397,12 +3415,15 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
     let mut ix = Index::new(String::new(), unique, false, list, predicate).with_options(opts).with_collations(colls).with_nulls_equal(nulls_equal);
     ix.include = include_cols;
     if let Some((ops, pos)) = as_gin {
-        // pełny tekst szuka po słowach, a podobieństwo po trójkach znaków; do tego służy GIN: znajduje te same wiersze i nie musi ich potem odsiewać jak GiST
+        // pełny tekst szuka po słowach, podobieństwo po trójkach znaków, a hstore po kluczach i parach; do tego służy GIN
+        let what = match ops {
+            Ops::Trigram => "with gist_trgm_ops",
+            Ops::Hstore => "on hstore",
+            _ => "on tsvector",
+        };
         if gin_ops.len() != ix.parts.len() {
-            let what = if ops == Ops::Trigram { "with gist_trgm_ops" } else { "on tsvector" };
             return Err(sql_err_at("0A000", format!("GiST indexes {what} together with ranges are not supported yet"), pos));
         }
-        let what = if ops == Ops::Trigram { "with gist_trgm_ops" } else { "on tsvector" };
         routine::warn(format!("USING gist is ignored: an index {what} is built as GIN, which finds the same rows"));
     }
     if gin || as_gin.is_some() {

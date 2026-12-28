@@ -14,10 +14,12 @@ use super::types::DataType;
 pub enum BaseKind {
     /// Tekst porównywany bez wielkości liter.
     Citext = 1,
+    /// Mapa par klucz–wartość z rozszerzenia `hstore`.
+    Hstore = 2,
 }
 
 impl BaseKind {
-    pub const LIST: [BaseKind; 1] = [BaseKind::Citext];
+    pub const LIST: [BaseKind; 2] = [BaseKind::Citext, BaseKind::Hstore];
 
     pub fn code(self) -> u8 {
         self as u8
@@ -30,6 +32,7 @@ impl BaseKind {
     pub const fn name(self) -> &'static str {
         match self {
             BaseKind::Citext => "citext",
+            BaseKind::Hstore => "hstore",
         }
     }
 
@@ -37,6 +40,7 @@ impl BaseKind {
     pub fn category(self) -> char {
         match self {
             BaseKind::Citext => 'S',
+            BaseKind::Hstore => 'U',
         }
     }
 
@@ -44,6 +48,7 @@ impl BaseKind {
     pub fn input(self) -> &'static str {
         match self {
             BaseKind::Citext => "citextin",
+            BaseKind::Hstore => "hstore_in",
         }
     }
 
@@ -85,7 +90,7 @@ pub fn with_casts(sql: &str, ty: impl Fn(usize) -> Option<DataType>) -> Result<O
     let (mut text, mut from) = (String::new(), 0);
     for t in tokenize(sql)? {
         let Tok::Param(n) = t.tok else { continue };
-        let Some(DataType::Base(kind)) = ty(n - 1).map(DataType::storage_type) else { continue };
+        let Some(DataType::Base(kind @ BaseKind::Citext)) = ty(n - 1).map(DataType::storage_type) else { continue };
         let Some(b) = map.bases.iter().find(|b| b.kind == kind) else { continue };
         text.push_str(&sql[from..t.end]);
         text.push_str(&format!("::{}.{}", quote_ident(&b.schema), quote_ident(kind.name())));

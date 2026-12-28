@@ -630,6 +630,10 @@ impl Binder<'_> {
         };
         let f = list.iter().find(|f| o.calls(f)).ok_or_else(missing)?;
         privileges::check_execute(session, f)?;
+        if f.body == super::extension::hstore::POPULATE_ID {
+            self.uses(f, 0);
+            return self.populate_hstore(args, "#=");
+        }
         let variadic = f.params.iter().any(|p| p.mode == super::ast::ArgMode::Variadic);
         let call = routine::CallArgs { args, names: Vec::new(), variadic };
         let chosen = routine::choose(f.name(), std::slice::from_ref(f), &call)?;
@@ -1043,26 +1047,49 @@ fn relocate(w: &mut WriteView, moved: &dyn Fn(&Operator) -> bool, to: &str) -> R
 
 /// `ALTER OPERATOR ... SET SCHEMA` po sprawdzeniu schematu docelowego.
 pub fn set_schema(w: &mut WriteView, env: Env, o: &Operator, to: &str) -> Result<()> {
-    if o.schema == to {
+    set_schema_batch(w, env, std::slice::from_ref(o), to)
+}
+
+/// Przenosi grupę operatorów (np. całego rozszerzenia) naraz, żeby przeciążone znaki w tym samym schemacie nie blokowały siebie nawzajem.
+pub fn set_schema_batch(w: &mut WriteView, env: Env, ops: &[Operator], to: &str) -> Result<()> {
+    if ops.is_empty() {
         return Ok(());
     }
     let list = load(&mut *w)?;
-    if list.iter().any(|x| x.schema == to && x.name == o.name && x.types() == o.types()) {
-        return Err(sql_err("42723", format!("operator {} already exists in schema \"{to}\"", o.signature())));
+    let moving: std::collections::HashSet<_> = ops.iter().filter(|o| o.schema != to).map(Operator::key).collect();
+    if moving.is_empty() {
+        return Ok(());
     }
-    // w zapisanym tekście jest sam schemat i znak, bez typów
-    if list.iter().any(|x| x.schema == o.schema && x.name == o.name && x.key() != o.key())
-        && let Some(d) = routine::dependents(w, env, routine::Target::Operator(o))?.first()
-    {
-        let e = sql_err("0A000", format!("cannot move operator {} because {d} uses it", o.signature()));
-        return Err(e.with_detail(format!("There is another operator {} with different argument types in the same schema.", o.name)));
+    for o in ops.iter().filter(|o| o.schema != to) {
+        if list.iter().any(|x| x.schema == to && x.name == o.name && x.types() == o.types()) {
+            return Err(sql_err("42723", format!("operator {} already exists in schema \"{to}\"", o.signature())));
+        }
+        // w zapisanym tekście jest sam schemat i znak, bez typów
+        if list.iter().any(|x| x.schema == o.schema && x.name == o.name && !moving.contains(&x.key()))
+            && let Some(d) = routine::dependents(w, env, routine::Target::Operator(o))?.first()
+        {
+            let e = sql_err("0A000", format!("cannot move operator {} because {d} uses it", o.signature()));
+            return Err(e.with_detail(format!("There is another operator {} with different argument types in the same schema.", o.name)));
+        }
     }
-    let from = [o.schema.as_str(), o.name.as_str()];
-    super::names::moved(w, &super::names::Moves::one(super::names::Kind::Operator, from, [to, &o.name]))?;
-    super::view::operator_moved(w, &o.schema, &o.name, to)?;
-    let k = o.key();
-    relocate(w, &|x| x.key() == k, to)?;
-    privileges::moved(w, &k, &key(to, &o.name, &o.types()))
+    let mut moved_names: Vec<(String, String)> = Vec::new();
+    let mut moves = super::names::Moves::default();
+    for o in ops.iter().filter(|o| o.schema != to) {
+        if moved_names.iter().any(|(s, n)| s == &o.schema && n == &o.name) {
+            continue;
+        }
+        moved_names.push((o.schema.clone(), o.name.clone()));
+        moves.objects.push((super::names::Kind::Operator, [o.schema.clone(), o.name.clone()], [to.to_string(), o.name.clone()]));
+    }
+    super::names::moved(w, &moves)?;
+    for (schema, name) in &moved_names {
+        super::view::operator_moved(w, schema, name, to)?;
+    }
+    relocate(w, &|x| moving.contains(&x.key()), to)?;
+    for o in ops.iter().filter(|o| o.schema != to) {
+        privileges::moved(w, &o.key(), &key(to, &o.name, &o.types()))?;
+    }
+    Ok(())
 }
 
 /// Nowa nazwa schematu: operatory z niego i te, których funkcja w nim leży. Teksty poprawiają `names` i `view`, a uprawnienia `privileges`.

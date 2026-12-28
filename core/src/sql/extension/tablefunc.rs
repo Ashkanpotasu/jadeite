@@ -47,7 +47,7 @@ pub const FUNCTIONS: &[Def] = &[
 ];
 
 const fn function(id: &'static str, name: &'static str, symbol: &'static str, args: &'static [(&'static str, DataType)], result: Output, eval: RowsFn) -> Def {
-    Def { id, name, args, result, volatility: Volatility::Stable, symbol, eval: Eval::Rows(eval) }
+    Def { id, name, args, result, volatility: Volatility::Stable, symbol, strict: true, eval: Eval::Rows(eval) }
 }
 
 const fn connect(id: &'static str, symbol: &'static str, args: &'static [(&'static str, DataType)], eval: RowsFn) -> Def {

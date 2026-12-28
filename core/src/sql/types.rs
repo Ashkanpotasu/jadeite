@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::array::{self, Array};
 use super::base_type::BaseKind;
+use super::hstore::Hstore;
 use super::datetime::{self, DAY, TimeTz};
 use super::money::Money;
 use super::geo::{GeoKind, Geometry};
@@ -277,6 +278,7 @@ impl ArrayType {
             ScalarType::Range(k) => k.array_name(false),
             ScalarType::Multirange(k) => k.array_name(true),
             ScalarType::Base(BaseKind::Citext) => "citext[]",
+            ScalarType::Base(BaseKind::Hstore) => "hstore[]",
         }
     }
 
@@ -327,6 +329,7 @@ impl ArrayType {
             ScalarType::Range(k) => k.array_udt(false),
             ScalarType::Multirange(k) => k.array_udt(true),
             ScalarType::Base(BaseKind::Citext) => "_citext",
+            ScalarType::Base(BaseKind::Hstore) => "_hstore",
         }
     }
 }
@@ -498,9 +501,13 @@ impl DataType {
         }
     }
 
-    /// Typ tego, co daje `x[i]`: element tablicy albo część figury (`point[0]`).
+    /// Typ tego, co daje `x[i]`: element tablicy, część figury (`point[0]`) albo wartość `hstore['k']`.
     pub(crate) fn subscript_type(self) -> Option<DataType> {
-        if let DataType::Geo(k) = self.storage_type() { k.part() } else { self.element() }
+        match self.storage_type() {
+            DataType::Geo(k) => k.part(),
+            DataType::Base(BaseKind::Hstore) => Some(DataType::Text),
+            _ => self.element(),
+        }
     }
 
     pub fn is_array(self) -> bool {
@@ -848,6 +855,8 @@ pub enum Value {
     Oid(u32),
     /// `regclass`, `regtype`...: numer i nazwa obiektu.
     Reg(Box<Reg>),
+    /// `hstore`: mapa par klucz–wartość.
+    Hstore(Box<Hstore>),
 }
 
 // `Value` jest w każdym wierszu i wyniku: nowe warianty nie mogą go powiększać (rzadkie i duże – w `Box`).
@@ -876,6 +885,12 @@ impl From<Geometry> for Value {
 impl From<Array> for Value {
     fn from(a: Array) -> Value {
         Value::Array(Box::new(a))
+    }
+}
+
+impl From<Hstore> for Value {
+    fn from(h: Hstore) -> Value {
+        Value::Hstore(Box::new(h))
     }
 }
 
@@ -935,6 +950,7 @@ impl fmt::Display for Value {
             Value::Record(r) => write!(f, "{r}"),
             Value::Range(r) => write!(f, "{r}"),
             Value::Multirange(m) => write!(f, "{m}"),
+            Value::Hstore(h) => write!(f, "{h}"),
             Value::TimeTz(t) => write!(f, "{t}"),
             Value::Inet(a) => write!(f, "{a}"),
             Value::Mac(a) => write!(f, "{a}"),
@@ -1036,6 +1052,14 @@ impl Value {
             Value::Record(ref r) if matches!(r.data_type(), DataType::Composite(_)) => r.values().iter().try_for_each(Value::validate),
             Value::Range(ref r) => r.validate(),
             Value::Multirange(ref m) => m.validate(),
+            Value::Hstore(ref h) => {
+                for (k, v) in h.pairs() {
+                    if k.contains('\0') || v.as_ref().is_some_and(|s| s.contains('\0')) {
+                        return Err(sql_err("22021", "invalid byte sequence for encoding \"UTF8\": 0x00"));
+                    }
+                }
+                Ok(())
+            }
             Value::Record(_) => Err(sql_err("0A000", "a row value cannot be used as a parameter")),
             Value::Array(ref a) => {
                 let elem = a.element_type();
@@ -1107,6 +1131,7 @@ impl Value {
             Value::Record(r) => r.data_type(),
             Value::Range(r) => DataType::Range(r.kind()),
             Value::Multirange(m) => DataType::Multirange(m.kind()),
+            Value::Hstore(_) => DataType::Base(BaseKind::Hstore),
         })
     }
 }
@@ -1169,6 +1194,7 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
         (Value::Array(a), Value::Array(b)) => array::compare_arrays(a, b),
         (Value::Record(a), Value::Record(b)) => a.compare(b),
         (Value::Range(_) | Value::Multirange(_), Value::Range(_) | Value::Multirange(_)) => range::compare_lists(range::list(a), range::list(b)),
+        (Value::Hstore(a), Value::Hstore(b)) => a.cmp(b),
         (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_), _) => {
             let (a, b) = zone::aligned(a, b);
             a.cmp(&b)
@@ -1314,6 +1340,7 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         DataType::TsVector => TsVector::parse(s).map(Value::TsVector),
         DataType::TsQuery => TsQuery::parse(s).map(Value::TsQuery),
         DataType::RefCursor | DataType::Base(BaseKind::Citext) => Ok(Value::Text(s.to_string())),
+        DataType::Base(BaseKind::Hstore) => Hstore::parse(s).map(Value::from),
         DataType::Vector(n) => Vector::parse(s, n).map(Value::Vector),
         DataType::HalfVec(n) => HalfVec::parse(s, n).map(Value::HalfVec),
         DataType::SparseVec(n) => SparseVec::parse(s, n).map(Value::SparseVec),
@@ -1604,6 +1631,7 @@ pub(crate) fn can_cast(from: DataType, to: DataType, explicit: bool) -> bool {
         || to.is_string()
         || (from.is_number() && to.is_number())
         || (json(from) && json(to))
+        || (from == DataType::Base(BaseKind::Hstore) && json(to))
         || from_jsonb
         || interval
         || vectors
@@ -1654,6 +1682,12 @@ pub(crate) fn cast(v: Value, to: DataType, explicit: bool) -> Result<Value> {
         (Value::Array(a), t) if t.is_vector() => super::vecfn::array_to_vector(*a, t),
         (Value::Json(j), DataType::Jsonb) => Jsonb::parse(j.as_str()).map(Value::Jsonb),
         (Value::Jsonb(j), DataType::Json) => Ok(Value::Json(Json::from_stored(j.to_string()))),
+        (Value::Hstore(h), DataType::Jsonb) => Ok(Value::Jsonb(h.to_json_tree(false).encode())),
+        (Value::Hstore(h), DataType::Json) => {
+            let mut out = String::new();
+            h.write_json(&mut out, false);
+            Ok(Value::Json(Json::from_stored(out)))
+        }
         (Value::Jsonb(j), t) if t != DataType::Jsonb => {
             let root = j.root();
             match root.kind() {

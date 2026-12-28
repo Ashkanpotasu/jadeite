@@ -63,7 +63,7 @@ pub const FUNCTIONS: &[Def] = &[
 ];
 
 const fn rows(id: &'static str, name: &'static str, args: &'static [(&'static str, DataType)], result: DataType, eval: super::RowsFn) -> Def {
-    Def { id, name, args, result: Output::Set(result), volatility: Volatility::Immutable, symbol: id, eval: Eval::Rows(eval) }
+    Def { id, name, args, result: Output::Set(result), volatility: Volatility::Immutable, symbol: id, strict: true, eval: Eval::Rows(eval) }
 }
 
 /// Znak po znaku, jak `lower` w PostgreSQL.

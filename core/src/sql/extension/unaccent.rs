@@ -28,7 +28,7 @@ pub const FUNCTIONS: &[Def] = &[
 ];
 
 const fn function(id: &'static str, args: &'static [(&'static str, DataType)], eval: RowsFn) -> Def {
-    Def { id, name: NAME, args, result: Output::Value(TEXT), volatility: Volatility::Stable, symbol: "unaccent_dict", eval: Eval::Rows(eval) }
+    Def { id, name: NAME, args, result: Output::Value(TEXT), volatility: Volatility::Stable, symbol: "unaccent_dict", strict: true, eval: Eval::Rows(eval) }
 }
 
 /// Pierwszy leksem z odpowiedzi słownika, a gdy słowa nie zna, sam tekst.

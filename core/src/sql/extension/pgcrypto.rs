@@ -55,7 +55,7 @@ pub const FUNCTIONS: &[Def] = &[
         shown("decrypt_iv", Spec::parse(text(v, 3))?.decrypt(bytes(v, 0), bytes(v, 1), bytes(v, 2))?)
     }),
     volatile(function("gen_random_bytes", "gen_random_bytes", "pg_random_bytes", &[("", DataType::Integer)], BYTES, random_bytes)),
-    volatile(function("gen_random_uuid", "gen_random_uuid", "pg_random_uuid", &[], DataType::Uuid, |_| expr::random_uuid().map(Value::Uuid))),
+    Def { strict: false, ..volatile(function("gen_random_uuid", "gen_random_uuid", "pg_random_uuid", &[], DataType::Uuid, |_| expr::random_uuid().map(Value::Uuid))) },
     volatile(function("pgp_sym_encrypt", "pgp_sym_encrypt", "pgp_sym_encrypt_text", &[("", TEXT), ("", TEXT)], BYTES, |v| sym_encrypt(v, true))),
     volatile(function("pgp_sym_encrypt_options", "pgp_sym_encrypt", "pgp_sym_encrypt_text", &[("", TEXT), ("", TEXT), ("", TEXT)], BYTES, |v| sym_encrypt(v, true))),
     volatile(function("pgp_sym_encrypt_bytea", "pgp_sym_encrypt_bytea", "pgp_sym_encrypt_bytea", &[("", BYTES), ("", TEXT)], BYTES, |v| sym_encrypt(v, false))),
@@ -129,6 +129,7 @@ pub const FUNCTIONS: &[Def] = &[
         result: Output::Columns(&[("key", TEXT), ("value", TEXT)]),
         volatility: Volatility::Immutable,
         symbol: "pgp_armor_headers",
+        strict: true,
         eval: Eval::Rows(armor_headers),
     },
     // PostgreSQL pyta o to bibliotekę OpenSSL, a tej tu nie ma

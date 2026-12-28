@@ -4274,6 +4274,19 @@ fn assign_path(at: &mut PathTarget, old: Bound, ty: DataType, path: &[Subscript]
         let msg = format!("cannot subscript type {} because it does not support subscripting", enum_type::display_type_name(ty));
         return Err(sql_err_at("42804", msg, at.column.pos));
     };
+    if ty.storage_type() == DataType::Base(super::base_type::BaseKind::Hstore) {
+        if path.len() != 1 {
+            return Err(sql_err_at("0A000", "hstore subscript must have only one key", at.column.pos));
+        }
+        let Subscript::Index(key) = &path[0] else {
+            return Err(sql_err_at("0A000", "hstore subscript does not support slices", at.column.pos));
+        };
+        let (mut key, _, _) = super::expr::coerce(at.b.bind(key)?, DataType::Text)?;
+        (at.remap)(&mut key);
+        let value = (at.leaf)(name, DataType::Text)?;
+        let set = arrayfn::hstore_set(old, key, value, ty).0;
+        return if ty.has_domain() { at.b.wrap_domain(set, ty, false) } else { Ok(set) };
+    }
     let (subs, rest) = path.split_at(path.iter().position(|s| matches!(s, Subscript::Field(_))).unwrap_or(path.len()));
     let (parts, mut bounds) = at.b.subscripts(subs, true)?;
     bounds.iter_mut().for_each(at.remap);

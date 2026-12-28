@@ -183,6 +183,12 @@ const COLS: &[Col] = &[
         values: &["NULL", "'{}'", "'{a}'", "'{A}'", "'{a,B}'", "'{A,b}'", "'{NULL,a}'", "'{b}'"],
         consts: &["'{}'::text[]", "'{a}'::text[]", "'{A}'::text[]", "'{A,B}'::text[]", "'{a}'::text[] COLLATE \"C\"", "NULL::text[]"],
     },
+    Col {
+        name: "hs",
+        ty: "hstore",
+        values: &["NULL", "''", "'a=>1'", "'a=>1, b=>NULL'", "'a=>2, c=>x'", "'b=>NULL'"],
+        consts: &["''::hstore", "'a=>1'::hstore", "'b=>NULL'::hstore", "'a=>1, b=>NULL'::hstore", "NULL::hstore"],
+    },
 ];
 
 /// Teksty równe dopiero po pominięciu wielkości liter albo akcentów.
@@ -250,6 +256,8 @@ const INDEXES: &[&str] = &[
     "CREATE INDEX ON {T} USING gin (sp, iv, tz, ip)",
     "CREATE INDEX ON {T} USING gin (s gin_trgm_ops, a)",
     "CREATE INDEX ON {T} USING gin (sp gin_trgm_ops, sc gin_trgm_ops)",
+    "CREATE INDEX ON {T} USING gin (hs gin_hstore_ops)",
+    "CREATE INDEX ON {T} (hs)",
 ];
 
 
@@ -314,6 +322,9 @@ fn atom(rng: &mut Rng, q: &str) -> String {
         8 => format!("{name} BETWEEN {}{} AND {}", rng.pick(&["", "SYMMETRIC "]), k(rng), k(rng)),
         9 => format!("{name} IS {}NULL", rng.pick(&["", "NOT "])),
         10 => format!("{name} IS {}DISTINCT FROM {}", rng.pick(&["", "NOT "]), k(rng)),
+        _ if c.name == "hs" && rng.below(3) == 0 => format!("{name} {} {}", rng.pick(&["@>", "<@"]), k(rng)),
+        _ if c.name == "hs" && rng.below(2) == 0 => format!("{name} ? {}", rng.pick(&["'a'", "'b'", "'c'", "'z'", "NULL"])),
+        _ if c.name == "hs" => format!("{name} {} {}", rng.pick(&["?|", "?&"]), rng.pick(&["ARRAY['a','b']", "ARRAY['b','c']", "ARRAY[]::text[]", "ARRAY['a',NULL]"])),
         _ if matches!(c.name, "s" | "sc" | "sp") && rng.below(4) == 0 => format!("({name} LIKE 'a%' AND {name} {} {})", rng.pick(&["<", ">", ">="]), k(rng)),
         _ if matches!(c.name, "s" | "sc" | "sp") => format!("{name} LIKE {}", rng.pick(&["'a%'", "'ab%'", "'a\\_%'", "'%'", "'ż%'", "'a'", "'_'", "'A_%'", "'a|%%' ESCAPE '|'", "'ó' || '%'", "NULL::text"])),
         _ => format!("{name} = {}", k(rng)),
@@ -528,6 +539,7 @@ fn random_queries_match_tables_without_indexes() {
             db.execute(&sql, &[]).unwrap();
         }
         db.execute("CREATE EXTENSION pg_trgm", &[]).unwrap();
+        db.execute("CREATE EXTENSION hstore", &[]).unwrap();
         db.execute("CREATE TYPE words AS RANGE (subtype = text, collation = ci)", &[]).unwrap();
         let cols: Vec<String> = COLS.iter().map(|c| format!("{} {}", c.name, c.ty)).collect();
         // co druga runda: tabela z indeksami jest też podzielona na partycje

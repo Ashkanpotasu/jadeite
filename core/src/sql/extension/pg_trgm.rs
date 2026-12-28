@@ -43,18 +43,31 @@ pub const FUNCTIONS: &[Def] = &[
     Def::new("strict_word_similarity_dist_commutator_op", "strict_word_similarity_dist_commutator_op", TT, R, |v| distance(v, (1, 0), true)),
 ];
 
+const fn op(name: &'static str, function: &'static str, commutator: &'static str, estimated: bool) -> Sign {
+    Sign {
+        name,
+        left: Some(T),
+        right: T,
+        function,
+        commutator: Some(commutator),
+        negator: None,
+        restrict: if estimated { Some("matchingsel") } else { None },
+        join: if estimated { Some("matchingjoinsel") } else { None },
+    }
+}
+
 /// Operatory na dwóch tekstach. Tylko te, które dają tak albo nie, mają funkcje szacujące.
 pub const OPERATORS: &[Sign] = &[
-    Sign { name: "%", function: "similarity_op", commutator: "%" },
-    Sign { name: "<->", function: "similarity_dist", commutator: "<->" },
-    Sign { name: "<%", function: "word_similarity_op", commutator: "%>" },
-    Sign { name: "%>", function: "word_similarity_commutator_op", commutator: "<%" },
-    Sign { name: "<<->", function: "word_similarity_dist_op", commutator: "<->>" },
-    Sign { name: "<->>", function: "word_similarity_dist_commutator_op", commutator: "<<->" },
-    Sign { name: "<<%", function: "strict_word_similarity_op", commutator: "%>>" },
-    Sign { name: "%>>", function: "strict_word_similarity_commutator_op", commutator: "<<%" },
-    Sign { name: "<<<->", function: "strict_word_similarity_dist_op", commutator: "<->>>" },
-    Sign { name: "<->>>", function: "strict_word_similarity_dist_commutator_op", commutator: "<<<->" },
+    op("%", "similarity_op", "%", true),
+    op("<->", "similarity_dist", "<->", false),
+    op("<%", "word_similarity_op", "%>", true),
+    op("%>", "word_similarity_commutator_op", "<%", true),
+    op("<<->", "word_similarity_dist_op", "<->>", false),
+    op("<->>", "word_similarity_dist_commutator_op", "<<->", false),
+    op("<<%", "strict_word_similarity_op", "%>>", true),
+    op("%>>", "strict_word_similarity_commutator_op", "<<%", true),
+    op("<<<->", "strict_word_similarity_dist_op", "<->>>", false),
+    op("<->>>", "strict_word_similarity_dist_commutator_op", "<<<->", false),
 ];
 
 /// Progi sesji.

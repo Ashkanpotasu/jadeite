@@ -60,9 +60,11 @@ pub enum Ops {
     Scalar,
     /// `gin_trgm_ops` z rozszerzenia `pg_trgm`: trójki znaków; podobieństwo, `LIKE '%abc%'`, wyrażenia regularne, `=`.
     Trigram,
+    /// `gin_hstore_ops` z rozszerzenia `hstore`: klucze i pary klucz–wartość; `@>`, `<@`, `?`, `?|`, `?&`, `=`.
+    Hstore,
 }
 
-const ALL: [Ops; 6] = [Ops::TsVector, Ops::Jsonb, Ops::JsonbPath, Ops::Array, Ops::Scalar, Ops::Trigram];
+const ALL: [Ops; 7] = [Ops::TsVector, Ops::Jsonb, Ops::JsonbPath, Ops::Array, Ops::Scalar, Ops::Trigram, Ops::Hstore];
 
 /// Nazwa klasy operatorów zwykłego typu (`None` = GIN go nie zna).
 fn scalar_class(ty: DataType) -> Option<&'static str> {
@@ -109,6 +111,7 @@ impl Ops {
             Ops::Array => 4,
             Ops::Scalar => 5,
             Ops::Trigram => 6,
+            Ops::Hstore => 7,
         }
     }
 
@@ -125,6 +128,7 @@ impl Ops {
             Ops::Array => "array_ops",
             Ops::Scalar => scalar_class(ty).unwrap_or("scalar"),
             Ops::Trigram => TRIGRAM_OPS,
+            Ops::Hstore => HSTORE_OPS,
         }
     }
 
@@ -137,6 +141,7 @@ impl Ops {
             Ops::Array => ty.element().is_some_and(|e| e.require(false).is_ok()),
             Ops::Scalar => scalar_class(ty).is_some(),
             Ops::Trigram => matches!(ty, DataType::Text | DataType::Varchar(_) | DataType::Base(BaseKind::Citext)),
+            Ops::Hstore => ty == DataType::Base(BaseKind::Hstore),
         }
     }
 
@@ -161,6 +166,7 @@ impl Ops {
         match t {
             DataType::TsVector => Some(Ops::TsVector),
             DataType::Jsonb => Some(Ops::Jsonb),
+            DataType::Base(BaseKind::Hstore) => Some(Ops::Hstore),
             t if Ops::Array.accepts(t) => Some(Ops::Array),
             t if Ops::Scalar.accepts(t) => Some(Ops::Scalar),
             _ => None,
@@ -183,9 +189,13 @@ const ELEM: u8 = 9;
 const EMPTY: u8 = 10;
 const SCALAR: u8 = 11;
 const TRIGRAM: u8 = 12;
+const HSTORE_KEY: u8 = 13;
+const HSTORE_PAIR: u8 = 14;
 
 /// Nazwa klasy [`Ops::Trigram`].
 pub const TRIGRAM_OPS: &str = "gin_trgm_ops";
+/// Nazwa klasy [`Ops::Hstore`].
+pub const HSTORE_OPS: &str = "gin_hstore_ops";
 
 /// Napis w termie: bajty (`0` jako `0 FF`), bez zakończenia – początek zakresu dla prefiksu.
 fn push_text_body(out: &mut Vec<u8>, s: &[u8]) {
@@ -207,7 +217,7 @@ fn text_term(kind: u8, s: &str) -> Vec<u8> {
 /// Długość termu na początku wpisu (wpis = term + klucz wiersza). `None` = uszkodzony wpis.
 fn term_len(entry: &[u8]) -> Option<usize> {
     match *entry.first()? {
-        LEXEME | KEY | STRING | SCALAR | TRIGRAM => {
+        LEXEME | KEY | STRING | SCALAR | TRIGRAM | HSTORE_KEY => {
             let mut i = 1;
             loop {
                 match (*entry.get(i)?, entry.get(i + 1)) {
@@ -228,7 +238,7 @@ fn term_len(entry: &[u8]) -> Option<usize> {
             }
             _ => None,
         },
-        PATH | ELEM => (entry.len() >= 9).then_some(9),
+        PATH | ELEM | HSTORE_PAIR => (entry.len() >= 9).then_some(9),
         _ => None,
     }
 }
@@ -242,6 +252,7 @@ pub fn terms(ops: Ops, v: &Value, coll: &Collation) -> Vec<Vec<u8>> {
         (Ops::JsonbPath, Value::Jsonb(j)) => path_terms(j.root(), FNV_START, &mut out),
         (Ops::Array, Value::Array(a)) => array_terms(a, coll, &mut out),
         (Ops::Trigram, v) => out.extend(v.as_str().map(trigram::set).unwrap_or_default().into_iter().map(trigram_term)),
+        (Ops::Hstore, Value::Hstore(h)) => hstore_terms(h, &mut out),
         (Ops::Scalar, v) if !v.is_null() => out.push(scalar_value_term(v, coll)),
         _ => {}
     }
@@ -252,6 +263,53 @@ pub fn terms(ops: Ops, v: &Value, coll: &Collation) -> Vec<Vec<u8>> {
 
 fn trigram_term(t: Trigram) -> Vec<u8> {
     text_term(TRIGRAM, &t.iter().collect::<String>())
+}
+
+fn hstore_pair_term(k: &str, v: Option<&str>) -> Vec<u8> {
+    let mut h = fnv(FNV_START, k.as_bytes());
+    match v {
+        None => h = fnv(h, &[0]),
+        Some(s) => {
+            h = fnv(h, &[1]);
+            h = fnv(h, s.as_bytes());
+        }
+    }
+    let mut t = Vec::with_capacity(9);
+    t.push(HSTORE_PAIR);
+    t.extend_from_slice(&h.to_be_bytes());
+    t
+}
+
+fn hstore_terms(h: &super::hstore::Hstore, out: &mut Vec<Vec<u8>>) {
+    for (k, v) in h.pairs() {
+        out.push(text_term(HSTORE_KEY, k));
+        out.push(hstore_pair_term(k, v.as_deref()));
+    }
+}
+
+pub fn hstore_key(k: &str) -> Plan {
+    Plan::Term(text_term(HSTORE_KEY, k))
+}
+
+pub fn hstore_exists_any(a: &Array) -> Plan {
+    let list: Vec<Plan> = a.elements().iter().filter_map(|v| v.as_str().map(hstore_key)).collect();
+    if list.is_empty() { Plan::Empty } else { or(list) }
+}
+
+pub fn hstore_exists_all(a: &Array) -> Plan {
+    if a.elements().iter().any(Value::is_null) {
+        return Plan::Empty;
+    }
+    let list: Vec<Plan> = a.elements().iter().filter_map(|v| v.as_str().map(hstore_key)).collect();
+    if list.is_empty() { Plan::All } else { and(list) }
+}
+
+pub fn hstore_contains(h: &super::hstore::Hstore) -> Plan {
+    if h.is_empty() {
+        return Plan::All;
+    }
+    let list: Vec<Plan> = h.pairs().iter().map(|(k, v)| Plan::Term(hstore_pair_term(k, v.as_deref()))).collect();
+    and(list)
 }
 
 /// Wartość zwykłego typu jako bajty, których kolejność to kolejność wartości (jak część klucza w B+drzewie; liczby całkowite krótko).
@@ -564,7 +622,7 @@ pub fn trigram_regex(pattern: &str, icase: bool) -> Option<Plan> {
 /// `kolumna @> dokument`: wiersz musi mieć wszystkie termy dokumentu.
 pub fn contains(ops: Ops, doc: &Jsonb) -> Plan {
     let list = match ops {
-        Ops::TsVector | Ops::Array | Ops::Scalar | Ops::Trigram => return Plan::All,
+        Ops::TsVector | Ops::Array | Ops::Scalar | Ops::Trigram | Ops::Hstore => return Plan::All,
         ops => terms(ops, &Value::Jsonb(doc.clone()), &Collation::default()),
     };
     and(list.into_iter().map(Plan::Term).collect())
