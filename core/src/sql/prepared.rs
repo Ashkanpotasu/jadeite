@@ -15,7 +15,7 @@ use super::expr::{Session, Ty, eval};
 use super::privileges::{self, Object};
 use super::settings::{SessionHandle, Settings};
 use super::types::{DataType, Value};
-use super::{Prepared, RoleSource, Shared, composite, ddl, domain, enum_type, roles, routine, seqmem, zone};
+use super::{Prepared, RoleSource, Shared, composite, ddl, domain, enum_type, inherit, roles, routine, seqmem, zone};
 use crate::SyncMode;
 use crate::btree::Source;
 use crate::cache::lock;
@@ -271,8 +271,9 @@ pub(super) fn lock_table(w: &mut WriteView, env: Env, l: &LockTable) -> Result<(
         }
     }
     for i in 0..tables.len() {
-        if tables[i].is_partitioned() {
-            let parts = ddl::partitions::descendants(w, &tables[i])?;
+        if tables[i].has_family() {
+            let mut parts = ddl::partitions::descendants(w, &tables[i])?;
+            parts.extend(inherit::descendants(w, &tables[i])?);
             tables.extend(parts.into_iter().map(Arc::new));
         }
     }

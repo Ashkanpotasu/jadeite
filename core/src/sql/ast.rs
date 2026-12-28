@@ -995,14 +995,24 @@ pub struct CreateTable {
     pub primary_key: Option<PrimaryKey>,
     pub unique: Vec<Unique>,
     pub exclude: Vec<Exclusion>,
-    /// Nazwa (jeśli podano), warunek i jego tekst.
-    pub checks: Vec<(Option<Name>, Expr, String)>,
+    pub checks: Vec<CheckSpec>,
     pub foreign: Vec<(Option<Name>, References)>,
     pub partition_by: Option<PartitionBy>,
     /// `ADD CONSTRAINT ... USING INDEX`.
     pub from_index: Option<FromIndex>,
     /// Typy w [`CreateTable::columns`] nic wtedy nie znaczą: są takie jak w tabeli nadrzędnej.
     pub partition_of: Option<PartitionOf>,
+    /// `INHERITS (rodzic, ...)`
+    pub inherits: Vec<ObjectName>,
+}
+
+/// `[CONSTRAINT nazwa] CHECK (warunek) [NO INHERIT]`
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckSpec {
+    pub name: Option<Name>,
+    pub expr: Expr,
+    pub text: String,
+    pub no_inherit: bool,
 }
 
 impl CreateTable {
@@ -1023,6 +1033,7 @@ impl CreateTable {
             partition_by: None,
             from_index: None,
             partition_of: None,
+            inherits: Vec::new(),
         }
     }
 }
@@ -1189,6 +1200,10 @@ pub enum Alter {
     Attach { name: ObjectName, bounds: BoundSpec, pos: usize },
     /// `DETACH PARTITION nazwa [CONCURRENTLY | FINALIZE]`.
     Detach(ObjectName),
+    /// `INHERIT rodzic`
+    Inherit(ObjectName),
+    /// `NO INHERIT rodzic`
+    NoInherit(ObjectName),
 }
 
 /// `OWNED BY tabela.kolumna`; `None` = `NONE`.
@@ -1253,8 +1268,10 @@ pub struct TableRef {
     pub alias: Option<String>,
     /// Nazwy początkowych kolumn za aliasem: `t AS x(a, b)`.
     pub columns: Vec<Name>,
-    /// `ONLY`: bez wierszy z partycji.
+    /// `ONLY`: bez wierszy z partycji i z tabel dziedziczących.
     pub only: bool,
+    /// W tekście instrukcji jest słowo `tableoid`, więc tabela z dziećmi musi podać je w każdym wierszu ([`super::inherit`]).
+    pub oid: bool,
     /// `TABLESAMPLE metoda (argumenty) [REPEATABLE (ziarno)]`.
     pub sample: Option<Box<TableSample>>,
 }

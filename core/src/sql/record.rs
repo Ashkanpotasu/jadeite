@@ -514,7 +514,7 @@ impl<'a> Binder<'a> {
         }
         // jak w PostgreSQL: wiersz tabeli ma nazwy z tabeli, nie zza aliasu
         let fields = t.table.real().columns.iter().map(|c| Field { name: c.name.clone(), ty: c.ty, deriv: c.derivation() }).collect();
-        Ok(Some(build((0..t.table.columns.len()).map(column).collect::<Result<_>>()?, fields, t.row == TableRow::Nullable)))
+        Ok(Some(build((0..t.table.width()).map(column).collect::<Result<_>>()?, fields, t.row == TableRow::Nullable)))
     }
 
     /// `t.*` użyte jako jedna wartość: tabela z FROM albo zmienna wierszowa PL/pgSQL.

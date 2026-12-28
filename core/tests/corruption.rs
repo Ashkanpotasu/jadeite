@@ -90,6 +90,15 @@ const SETUP: &[&str] = &[
     "CREATE TABLE sale (id int PRIMARY KEY, item int, during int4range, UNIQUE (item, during WITHOUT OVERLAPS), FOREIGN KEY (item, PERIOD during) REFERENCES price)",
     "INSERT INTO price SELECT g % 3, int4range(g, g + 3) FROM generate_series(1, 30) g",
     "INSERT INTO sale SELECT g, g % 3, int4range(g, g + 2) FROM generate_series(1, 30) g",
+    "CREATE TABLE town (id int PRIMARY KEY, name text DEFAULT 'n', size int NOT NULL, CONSTRAINT big CHECK (size > 0), CHECK (id > 0) NO INHERIT)",
+    "CREATE TABLE harbour (ships int, name text) INHERITS (town)",
+    "CREATE TABLE capital (land text, size int NOT NULL, id int NOT NULL, name text, CONSTRAINT big CHECK (size > 0))",
+    "ALTER TABLE capital INHERIT town",
+    "CREATE TABLE port_capital () INHERITS (harbour, capital)",
+    "CREATE INDEX harbour_ships ON harbour (ships, size)",
+    "INSERT INTO town SELECT g, 't' || g, g FROM generate_series(1, 30) g",
+    "INSERT INTO harbour SELECT g, 'h' || g, g, g % 5 FROM generate_series(1, 30) g",
+    "INSERT INTO port_capital (id, size, land) SELECT g, g, 'l' FROM generate_series(1, 30) g",
     "CREATE TABLE mood_log (id INT PRIMARY KEY, m mood NOT NULL, tags mood[], score posint, note non_empty DEFAULT 'ok')",
     "CREATE INDEX mood_log_m ON mood_log (m)",
     "CREATE INDEX mood_log_tags ON mood_log USING gin (tags, m, note)",
@@ -186,6 +195,9 @@ const SETUP: &[&str] = &[
 ];
 
 const QUERIES: &[&str] = &[
+    "SELECT tableoid::regclass, * FROM town WHERE size < 9 ORDER BY id",
+    "SELECT t.name, h.ships FROM town t JOIN harbour h ON h.size = t.size WHERE h.ships = 2",
+    "SELECT inhrelid::regclass, inhparent::regclass FROM pg_inherits",
     "SELECT *, to_tsvector(lang, body), ts_lexize(d, 'raz') FROM notes",
     "SELECT id FROM notes WHERE to_tsvector(lang, body) @@ 'pgsql | w7'",
     "SELECT * FROM ts_debug('mine', 'one two raz')",
@@ -265,6 +277,14 @@ const QUERIES: &[&str] = &[
 ];
 
 const WRITES: &[&str] = &[
+    "UPDATE town SET size = size + 1 WHERE id % 3 = 0",
+    "DELETE FROM town WHERE name = 'h7'",
+    "ALTER TABLE town ADD COLUMN more int DEFAULT 5",
+    "ALTER TABLE town DROP COLUMN name",
+    "ALTER TABLE harbour NO INHERIT town",
+    "ALTER TABLE harbour RENAME TO docks",
+    "DROP TABLE harbour CASCADE",
+    "TRUNCATE town",
     "INSERT INTO notes (id, body) VALUES (99, 'indices pg')",
     "ALTER TEXT SEARCH DICTIONARY few (Accept = false)",
     "DROP TEXT SEARCH CONFIGURATION mine CASCADE",

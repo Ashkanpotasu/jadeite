@@ -239,6 +239,7 @@ impl Rules<'_, '_> {
         } else {
             self.columns(&c.columns)?;
         }
+        c.inherits.iter().try_for_each(|p| self.alter(p))?;
         for l in &c.like {
             if let Some(f) = self.relation(&l.source)? {
                 self.need(&f.object, SELECT)?;
@@ -275,7 +276,8 @@ impl Rules<'_, '_> {
                 | Alter::RowSecurity { .. }
                 | Alter::Trigger { .. }
                 | Alter::Detach(_) => {}
-                Alter::Attach { name, .. } => self.alter(name)?,
+                Alter::Attach { name, .. } | Alter::Inherit(name) => self.alter(name)?,
+                Alter::NoInherit(_) => {}
             }
         }
         Ok(())

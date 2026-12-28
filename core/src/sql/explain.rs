@@ -379,7 +379,7 @@ pub fn found_by(scan: u32, t: &Arc<Table>, key: Option<&str>, filter: Option<&Bo
         let lines = &mut r.sections[current].1;
         if let Some(i) = lines.iter().position(|l| l.id == Some(scan)) {
             (lines[i].text, lines[i].rows) = (text, rows);
-            if t.is_partitioned() {
+            if t.has_leaves() {
                 let depth = lines[i].depth + 1;
                 let old = lines[i + 1..].iter().take_while(|l| l.id.is_none() && l.depth == depth && l.text.contains(" Scan")).count();
                 lines.splice(i + 1..i + 1 + old, leaves.into_iter().map(|(text, rows)| Line { depth, text, rows, id: None, details: Vec::new() }));

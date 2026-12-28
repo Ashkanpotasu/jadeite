@@ -2,6 +2,7 @@ package io.github.ashkanpotasu.jadeite.liquibase;
 
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -89,10 +90,10 @@ final class Support {
     }
 
     /**
-     * Usuwa tabele partycjonowane razem z ich partycjami. {@code dropAll} usuwa każdą tabelę osobną instrukcją, więc gdyby najpierw
-     * zniknęła główna, następna próbowałaby usunąć partycję, której już nie ma.
+     * Usuwa tabele partycjonowane razem z ich partycjami i tabele, z których dziedziczą inne, razem z nimi. {@code dropAll} usuwa każdą tabelę
+     * osobną instrukcją, więc gdyby najpierw zniknęła główna, następna próbowałaby usunąć partycję albo dziecko, których już nie ma.
      */
-    static void dropPartitioned(Database database, CatalogAndSchema where, Predicate<Table> wanted) throws DatabaseException {
+    static void dropFamilies(Database database, CatalogAndSchema where, Predicate<Table> wanted) throws DatabaseException {
         if (!(database.getConnection() instanceof JdbcConnection jdbc)) {
             return;
         }
@@ -101,12 +102,15 @@ final class Support {
         Connection connection = jdbc.getUnderlyingConnection();
         try (Statement s = connection.createStatement()) {
             List<String> names = new ArrayList<>();
-            try (ResultSet rs = connection.getMetaData().getTables(null, schema, "%", new String[] {"PARTITIONED TABLE"})) {
-                while (rs.next()) {
-                    String name = rs.getString("TABLE_NAME");
-                    // w nazwie schematu może być znak wzorca
-                    if (rs.getString("TABLE_SCHEM").equals(schema) && wanted.test(new Table(null, schema, name))) {
-                        names.add(name);
+            try (PreparedStatement parents = connection.prepareStatement("SELECT relname FROM pg_catalog.pg_class c"
+                    + " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE nspname = ? AND (relkind = 'p' OR relkind = 'r' AND relhassubclass)")) {
+                parents.setString(1, schema);
+                try (ResultSet rs = parents.executeQuery()) {
+                    while (rs.next()) {
+                        String name = rs.getString(1);
+                        if (wanted.test(new Table(null, schema, name))) {
+                            names.add(name);
+                        }
                     }
                 }
             }

@@ -275,6 +275,7 @@ impl Effects {
     /// Koniec zmian `event` w tabeli `table`: kolej na wyzwalacze `AFTER ... FOR EACH STATEMENT`. Gdy ta sama tabela zmienia się
     /// w jednej instrukcji kilka razy (WITH, kaskada), uruchamiają się raz, po ostatniej zmianie, jak w PostgreSQL.
     pub fn end_statement(&mut self, table: &Arc<Table>, event: Event, updated_cols: &[usize]) {
+        let table = table.base();
         if !table.triggers.iter().any(|tr| !tr.disabled) {
             return;
         }
@@ -493,7 +494,7 @@ impl Effects {
             let (mut changes, mut skipped) = (Vec::with_capacity(rows.len()), Vec::new());
             for (key, row) in rows {
                 match spots.delete(w, env, &key, &row)? {
-                    Some(at) => changes.push(Change::at(at, Some(row), None)),
+                    Some(change) => changes.push(Change { old: Some(row), ..change }),
                     None => skipped.extend(key_of(&row, &f.columns)),
                 }
             }

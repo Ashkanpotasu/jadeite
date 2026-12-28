@@ -2017,3 +2017,16 @@ Decyzje właściciela: generator jOOQ ma w 0.15.0 sam dopisywać rzutowanie (`bi
 - Testy: `tests/geometry_index.rs` (losowo wobec pełnego skanu, ponad 600 tys. zapytań w długim przebiegu), figury w `write_paths.rs`, `schema_changes.rs`, `corruption.rs` i `concurrent_writes.rs`, Java `GeometryTest`, plik `format31_geometry_index.jdt`, sonda `geometry_index.sql`.
 - **Wyniki PostgreSQL z CI** (11 241): pięć różnic, wszystkie w tabeli z figurami, które mają NaN albo nieskończoność. Indeks w PostgreSQL gubi wtedy wiersze (`DELETE` zostawił punkty leżące w prostokącie) albo daje XX000; u nas wynik jest taki jak bez indeksu (`geometry_index.differences`).
 - **Krótsze CI** (decyzja właściciela): `schema_changes.rs` zajmował 30 z 52 minut na `ubuntu-latest`, więc ma domyślnie 50 rund (debug 8), a długi przebieg z nowymi ziarnami robi się u siebie po każdym kroku zmieniającym schemat.
+
+## 27c: dziedziczenie tabel, `INHERITS` i `ONLY` (28 grudnia 2026)
+
+- **Co to jest**: jak `extends` w Javie. `car INHERITS (vehicle)` ma kolumny rodzica i własne, a `SELECT * FROM vehicle` pokazuje też wiersze z `car`. Inaczej niż przy partycjach rodzic ma własne wiersze, a dziecko może mieć dodatkowe kolumny, inną ich kolejność i kilku rodziców.
+- **Pomysł**: opis tabeli w katalogu dotyczy tylko jej samej, więc klucze obce, indeksy i DDL nie wymagały zmian. Gdy instrukcja wymienia tabelę bez `ONLY`, dostaje „tabelę rodzinną”, której liśćmi są ona i wszyscy potomkowie. Odczyt i zapis idą więc drogami partycji, a po drodze wiersz dziecka jest przycinany do kolumn rodzica i z powrotem składany.
+- **Skąd kolumna pochodzi**: dziecko zapamiętuje tylko, czy ma ją wyłącznie po rodzicach. Ilu ich jest (`attinhcount`), wynika z opisów rodziców, więc nie ma licznika, który mógłby się rozjechać.
+- **Zmiany schematu** schodzą na dzieci według reguł PostgreSQL (`ONLY` przy tym, co musi objąć dzieci, → 42P16). `DROP COLUMN` zabiera kolumnę dziecku tylko, gdy nie ma jej ono po nikim innym ani własnej.
+- **Błędy znalezione przez testy**: warunek na `tableoid` trafiał w indeks na pierwszej własnej kolumnie dziecka (ta sama liczba porządkowa) i gubił wiersze; `ADD COLUMN ... NOT NULL` nie dochodził do wnuka, który miał już taką kolumnę bez NOT NULL; ten sam `CHECK` zapisany w dwóch schematach (`f(id)` i `public.f(id)`) był uznawany za inny, także przy `ATTACH PARTITION`.
+- Pierwsza wersja testu losowego nie wykrywała błędu z `tableoid`, gdy wprowadzić go celowo, więc dostała warunki na samym `tableoid` i indeksy na własnych kolumnach dzieci.
+- Test `schema_changes.rs` nie dopuszczał udokumentowanej odmowy przy `DROP OWNED ... CASCADE` (konfiguracja pełnego tekstu używana przez indeks); poprawiony test, nie baza.
+- Testy: `tests/inheritance.rs` (losowo: zmiana całej rodziny wobec `ONLY` na każdej tabeli osobno w drugiej bazie), rodziny w `differential.rs`, `schema_changes.rs` i `corruption.rs`, Java `InheritanceTest`, plik `format31_inherits.jdt`, sonda `inheritance.sql`.
+- Długi przebieg `schema_changes.rs`: 4 × 50 rund, ziarna 271000, 271100, 271200 i 271300, bez błędów.
+- Szybkość wobec wersji sprzed kroku (`jdbc/benchmark` i `bench.rs`, 5 przebiegów na zmianę, mediany): bez zmian, wszystko w granicach ±4%.

@@ -6,7 +6,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 ## SQL
 
 - **Not yet supported:**
-    - Tables: `INHERITS`. `CREATE TABLE ... AS` (0.10.0) does not take a query with a data change in `WITH`.
+    - `CREATE TABLE ... AS` (0.10.0) does not take a query with a data change in `WITH`.
+    - [Table inheritance](features.md#table-inheritance) (0.15.0): a temporary table cannot inherit from a permanent one, `NOT NULL NO INHERIT` is not supported in the definition of a column (use `ALTER TABLE ONLY ... SET NOT NULL`), and there can be at most 32 levels. On a table with children, `SELECT ... FOR UPDATE` locks the whole database, `WHERE CURRENT OF` returns `0A000` (both work with `ONLY`), `GROUP BY` the primary key does not allow the other columns, and `ORDER BY ... LIMIT` avoids sorting only when every table of the family has a matching index. `LOCK TABLE ONLY` also locks the children.
     - [Partitioned tables](features.md#partitioned-tables) (0.13.0): `ATTACH PARTITION` needs the columns in the same order as in the partitioned table. A change of a function or type that would move rows to other partitions is refused (`55000`; `0A000` for the attributes of a composite type in the key), while PostgreSQL accepts it and then cannot find the rows. Partitions are skipped by conditions with constants and parameters; in a join only when the rows are looked up through a key or an index.
     - `CREATE DOMAIN` (0.10.0): arrays of domains over arrays return `0A000`, and `NOT VALID` is not supported for domain `NOT NULL` constraints.
     - `CREATE OPERATOR CLASS` and `CREATE OPERATOR FAMILY`.

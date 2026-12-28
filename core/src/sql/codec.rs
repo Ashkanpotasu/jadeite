@@ -1207,7 +1207,7 @@ fn decode_computed(table: &Table, key: &[u8], value: &[u8], columns: Columns) ->
 pub fn decode_columns_into(row: &mut Vec<Value>, table: &Table, key: &[u8], value: &[u8], columns: Columns) -> Result<()> {
     let needed = |c: usize| columns == ALL_COLUMNS || (c < 64 && columns >> c & 1 == 1);
     // `stored` rośnie, więc za ostatnią potrzebną kolumną można przerwać
-    let end = if columns == ALL_COLUMNS { usize::MAX } else { 64 - columns.leading_zeros() as usize };
+    let end = if columns == ALL_COLUMNS || table.shuffled { usize::MAX } else { 64 - columns.leading_zeros() as usize };
     row.clear();
     row.resize_with(table.columns.len(), || Value::Null);
     let mut k = Reader(key);
@@ -1276,6 +1276,9 @@ mod tests {
                 enum_def: None,
                 comment: None,
                 shape: None,
+                inherited: false,
+                null_inherited: false,
+                null_no_inherit: false,
             })
             .collect();
         Table::new(1, 1, "t".into(), columns, primary_key, "t_pkey".into(), vec![], vec![])

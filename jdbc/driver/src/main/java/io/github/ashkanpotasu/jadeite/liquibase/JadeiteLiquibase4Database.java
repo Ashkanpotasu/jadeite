@@ -38,17 +38,17 @@ public final class JadeiteLiquibase4Database extends PostgresDatabase {
         super.setConnection(jdbc ? new JdbcConnection(CatalogQueries.translate(((JdbcConnection) conn).getUnderlyingConnection())) : conn);
     }
 
-    /** {@link Support#dropPartitioned} */
+    /** {@link Support#dropFamilies} */
     @Override
     public void dropDatabaseObjects(CatalogAndSchema schema) throws LiquibaseException {
-        Support.dropPartitioned(this, schema, table -> true);
+        Support.dropFamilies(this, schema, table -> true);
         super.dropDatabaseObjects(schema);
     }
 
     /** To samo z filtrem obiektów ({@code excludeObjects}). W 4.9 tej metody jeszcze nie ma. */
     @Override
     public void dropDatabaseObjects(CatalogAndSchema schema, SnapshotControl control) throws LiquibaseException {
-        Support.dropPartitioned(this, schema, table -> control == null || control.shouldInclude(table));
+        Support.dropFamilies(this, schema, table -> control == null || control.shouldInclude(table));
         super.dropDatabaseObjects(schema, control);
     }
 

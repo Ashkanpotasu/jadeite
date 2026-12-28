@@ -13,7 +13,7 @@ use super::ast::{BinOp, JoinKind, SetKind};
 use super::catalog::{Index, Part, Table};
 use super::interval::Interval;
 use super::sample::Sample;
-use super::codec::{ALL_COLUMNS, Columns, decode_columns, decode_row, push_nullable, push_nullable_collated, row_key};
+use super::codec::{ALL_COLUMNS, Columns, push_nullable, push_nullable_collated, row_key};
 use super::collation::Collation;
 use super::plan::LockPlan;
 use super::routine::{Function, Host};
@@ -335,7 +335,7 @@ impl<'a> Cx<'a> {
         let mut cursor = Cursor::new(t, self.choose(t, filter, Wanted::default())?.access, false);
         let mut out = Vec::new();
         while let Some(((key, raw), row)) =
-            self.next_entry(&mut cursor, t, filter, |p, k, v| Ok(((p.key(k), v.to_vec()), decode_columns(p.table, k, v, columns)?)))?
+            self.next_entry(&mut cursor, t, filter, |p, k, v| Ok(((p.key(k), v.to_vec()), p.row(k, v, columns)?)))?
         {
             out.push((key, raw, row));
         }
@@ -350,11 +350,11 @@ impl<'a> Cx<'a> {
 
     /// Następny wiersz spełniający warunek, z wypełnionymi kolumnami `columns` (muszą obejmować kolumny warunku).
     fn next_row(&self, cursor: &mut Cursor, t: &Table, filter: Option<&Bound>, columns: Columns) -> Result<Option<Vec<Value>>> {
-        Ok(self.next_entry(cursor, t, filter, |p, k, v| Ok(((), decode_columns(p.table, k, v, columns)?)))?.map(|(_, row)| row))
+        Ok(self.next_entry(cursor, t, filter, |p, k, v| Ok(((), p.row(k, v, columns)?)))?.map(|(_, row)| row))
     }
 
     fn next_keyed_row(&self, cursor: &mut Cursor, t: &Table, filter: Option<&Bound>) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
-        self.next_entry(cursor, t, filter, |p, k, v| Ok((p.key(k), decode_row(p.table, k, v)?)))
+        self.next_entry(cursor, t, filter, |p, k, v| Ok((p.key(k), p.row(k, v, ALL_COLUMNS)?)))
     }
 
     #[inline]
@@ -1209,7 +1209,7 @@ fn lookup(j: &Join, t: &Table, key: Vec<Value>, columns: Columns, cx: &Cx) -> Re
     let Some(access) = equality_access(t, &Bound::And(parts), Some(cx))? else { return Ok(None) };
     let mut cursor = Cursor::new(t, access, false);
     let (mut out, mut size) = (Vec::new(), 0);
-    let decode = |p: Place, k: &[u8], v: &[u8]| Ok((k.len() + v.len(), decode_columns(p.table, k, v, columns)?));
+    let decode = |p: Place, k: &[u8], v: &[u8]| Ok((k.len() + v.len(), p.row(k, v, columns)?));
     while let Some((n, row)) = cx.next_entry(&mut cursor, t, j.right.filter.as_ref(), decode)? {
         size += n;
         out.push(row);

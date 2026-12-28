@@ -572,7 +572,7 @@ fn check_options(w: &mut WriteView, env: Env, view: &View) -> Result<()> {
     let _guard = privileges::names();
     let session = Session::new(w, &env.shared.objects, true, false).with_search_path(env.search_path()).with_plain_operators();
     let b = Binder::plain(&[], env.now, Some(&session));
-    match bind_level(&b, &view.query, true)? {
+    match bind_level(&b, &view.query, true, false)? {
         Err(reason) => Err(sql_err("0A000", "WITH CHECK OPTION is supported only on automatically updatable views").with_hint(reason)),
         Ok(_) => Ok(()),
     }
@@ -1512,7 +1512,7 @@ struct Level {
 
 /// Wiąże zapytanie widoku, jeśli da się przez nie zmieniać dane; `Ok(Err(powód))` = nie da się (powód jak w PostgreSQL).
 /// `columns`: zmiana wymaga choć jednej kolumny, którą można zmienić (INSERT, UPDATE).
-fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Result<Level, &'static str>> {
+fn bind_level(b: &Binder, q: &Select, columns: bool, insert: bool) -> Result<std::result::Result<Level, &'static str>> {
     let session = b.session.ok_or_else(|| sql_err("XX000", "view binding without a session"))?;
     let reason = if !q.with.is_empty() {
         Some("Views containing WITH are not automatically updatable.")
@@ -1550,6 +1550,8 @@ fn bind_level(b: &Binder, q: &Select, columns: bool) -> Result<std::result::Resu
         }
         None => {
             let t = session.table(&r.name)?;
+            // INSERT trafia zawsze do samej tabeli, a pozostałe zmiany także do jej dzieci
+            let t = if insert { t } else { Table::named(t, r) };
             // kolumna wirtualna ma tu zostać kolumną (przez widok też wolno jej dać DEFAULT); na wyrażenie zamienia ją dopiero `expand`
             let shape = if t.has_virtual() { Arc::new(t.computing()) } else { t.clone() };
             (Base::Table(t), shape)
@@ -1631,7 +1633,7 @@ fn resolve(b: &Binder, v: &View, op: Op, instead: Instead, above: bool, depth: u
         let _literals = zone::literals(zone::Literals::View);
         let _guard = b.session.map(|s| privileges::as_owner(s, v)).transpose()?;
         let _plain = b.session.map(Plain::new);
-        bind_level(b, &v.query, op != Op::Delete)?
+        bind_level(b, &v.query, op != Op::Delete, op == Op::Insert)?
     };
     let level = level.map_err(|reason| {
         let mut e = sql_err("55000", format!("cannot {} view \"{}\"", op.on_view(), v.name));
@@ -1708,7 +1710,7 @@ pub fn writable(b: &Binder, v: &View, op: Op, merge: Option<u8>) -> Result<Writa
 pub fn updatability(b: &Binder, v: &View) -> Result<Option<Vec<bool>>> {
     let _guard = privileges::trusted();
     match resolve(b, v, Op::Delete, Instead::Ignore, false, 0) {
-        Ok(w) => Ok(Some(w.map.iter().map(|&p| p < w.table.columns.len()).collect())),
+        Ok(w) => Ok(Some(w.map.iter().map(|&p| p < w.table.width()).collect())),
         Err(e) if e.sqlstate() == "55000" => Ok(None),
         Err(e) => Err(e),
     }
@@ -1726,15 +1728,17 @@ impl Writable {
     /// Kolumna tabeli dla kolumny widoku `i`; kolumna liczona → 0A000 jak w PostgreSQL.
     pub fn base_column(&self, i: usize, op: Op) -> Result<usize> {
         let p = self.map[i];
-        let width = self.table.columns.len();
-        if p < width {
+        if p < self.table.width() {
             return Ok(p);
         }
         Err(self.computed_column(p, op))
     }
 
     fn computed_column(&self, p: usize, op: Op) -> Error {
-        let (view, column) = &self.origin[p - self.table.columns.len()];
+        let (view, column) = match p.checked_sub(self.table.columns.len()) {
+            Some(i) => (&self.origin[i].0, self.origin[i].1.as_str()),
+            None => (&self.shape.name, "tableoid"),
+        };
         let mut e = sql_err("0A000", format!("cannot {} column \"{column}\" of view \"{view}\"", op.on_column()));
         set_detail(&mut e, "View columns that are not columns of their base relation are not updatable.".into());
         e

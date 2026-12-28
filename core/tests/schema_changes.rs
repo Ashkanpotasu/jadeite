@@ -99,6 +99,15 @@ const SETUP: &[&str] = &[
     "INSERT INTO s1.m (b, m, k) VALUES ('x', 'ok', 1), ('y', 'sad', 12), ('z', NULL, 13)",
     "CREATE TABLE mr (id int PRIMARY KEY, a int, k int, FOREIGN KEY (a, k) REFERENCES s1.m ON DELETE CASCADE)",
     "INSERT INTO mr VALUES (1, 1, 1)",
+    "CREATE TABLE s1.h (id int NOT NULL, a pos DEFAULT 3, b text, c int GENERATED ALWAYS AS (f(a)) STORED, m mood DEFAULT 'sad', k int, CONSTRAINT hc CHECK (f(id) < 2000), CHECK (k < 90) NO INHERIT)",
+    "CREATE TABLE s2.h1 (k int, extra text COLLATE s1.ci, id int DEFAULT 5, UNIQUE (id, k)) INHERITS (s1.h)",
+    "CREATE TABLE h2 (b text, a pos NOT NULL, w mood, CONSTRAINT hc CHECK (f(id) < 2000), id int NOT NULL)",
+    "CREATE TABLE h3 (CHECK (extra <> 'no')) INHERITS (s2.h1, h2)",
+    "CREATE INDEX hi ON s2.h1 (f(a), b) WHERE m = 'ok'",
+    "INSERT INTO s1.h VALUES (1, 2, 'x', DEFAULT, 'ok', 3)",
+    "INSERT INTO s2.h1 (id, k, b, extra) VALUES (2, 7, 'y', 'e')",
+    "INSERT INTO h3 (id, b, w, a) VALUES (3, 'z', 'ok', 9)",
+    "CREATE VIEW hv AS SELECT id, b, m FROM s1.h WHERE m IS NOT NULL",
     "CREATE TABLE me (id int, k int, a text) PARTITION BY RANGE ((k % 2), upper(a))",
     "CREATE TABLE me1 PARTITION OF me FOR VALUES FROM (0, 'A') TO (1, 'M') PARTITION BY HASH (a)",
     "CREATE TABLE me11 PARTITION OF me1 FOR VALUES WITH (MODULUS 1, REMAINDER 0)",
@@ -447,6 +456,35 @@ const CHANGES: &[&str] = &[
     "ALTER TABLE s1.m DETACH PARTITION m2",
     "ALTER TABLE s1.m ATTACH PARTITION m2 FOR VALUES FROM (10) TO (20)",
     "ALTER TABLE {t} ATTACH PARTITION {t} DEFAULT",
+    "CREATE TABLE {s}.{n} () INHERITS ({t})",
+    "CREATE TABLE {s}.{n} ({c} {y}, more int DEFAULT f(2)) INHERITS ({t}, {t})",
+    "CREATE TABLE {s}.{n} (z int, CHECK (z > 0)) INHERITS (s1.h)",
+    "ALTER TABLE {t} INHERIT {t}",
+    "ALTER TABLE {t} NO INHERIT {t}",
+    "ALTER TABLE h2 INHERIT s1.h",
+    "ALTER TABLE h3 NO INHERIT h2",
+    "ALTER TABLE h3 INHERIT h2",
+    "ALTER TABLE s2.h1 NO INHERIT s1.h",
+    "ALTER TABLE s2.h1 INHERIT s1.h",
+    "ALTER TABLE s1.h ADD COLUMN {c} {y}",
+    "ALTER TABLE s1.h ADD COLUMN {n} int DEFAULT 4 NOT NULL CHECK ({n} > 3)",
+    "ALTER TABLE s1.h ADD CONSTRAINT {n} CHECK ({b})",
+    "ALTER TABLE ONLY s1.h ADD CHECK ({b}) NO INHERIT",
+    "ALTER TABLE s1.h DROP COLUMN {c}{k}",
+    "ALTER TABLE ONLY s1.h DROP COLUMN {c}{k}",
+    "ALTER TABLE h2 DROP COLUMN {c}{k}",
+    "ALTER TABLE s1.h RENAME COLUMN {c} TO {c}",
+    "ALTER TABLE s1.h ALTER COLUMN {c} TYPE {y}",
+    "ALTER TABLE s1.h ALTER COLUMN {c} SET NOT NULL",
+    "ALTER TABLE s1.h ALTER COLUMN {c} DROP NOT NULL",
+    "ALTER TABLE s1.h ALTER COLUMN {c} SET DEFAULT {x}",
+    "ALTER TABLE s1.h ALTER COLUMN c DROP EXPRESSION",
+    "ALTER TABLE s1.h DROP CONSTRAINT hc",
+    "ALTER TABLE ONLY s1.h DROP CONSTRAINT hc",
+    "ALTER TABLE s1.h RENAME CONSTRAINT hc TO {n}",
+    "ALTER TABLE s1.h SET SCHEMA {s}",
+    "ALTER TABLE s1.h RENAME TO {n}",
+    "UPDATE s1.h SET b = 'u', a = 4",
     "ALTER TABLE ONLY {t} ADD UNIQUE ({c}, k)",
     "CREATE INDEX {n} ON ONLY {t} ({c})",
     "ALTER INDEX {n} ATTACH PARTITION {n}",
@@ -945,7 +983,9 @@ fn farewell(db: &Db, rng: &mut Rng) -> Result<(), String> {
     let whole = dump(db, &s)?;
     if let Err(e) = s.execute("DROP OWNED BY dev, other CASCADE", &[]) {
         // typ złożony administratora nie zawsze może stracić atrybut, tak samo jak przy DROP TYPE ... CASCADE
-        let refused = e.sqlstate() == "2BP01" && e.to_string().contains("cannot alter type") || e.sqlstate().starts_with("22");
+        // (a konfiguracji, której indeks używa dla wierszy z jej numerem w kolumnie, nie da się usunąć nigdy)
+        let kept = ["cannot alter type", "because an index uses it for rows"];
+        let refused = e.sqlstate() == "2BP01" && kept.iter().any(|k| e.to_string().contains(k)) || e.sqlstate().starts_with("22");
         return if refused && whole == dump(db, &s)? { Ok(()) } else { Err(format!("DROP OWNED CASCADE: {} {e}", e.sqlstate())) };
     }
     step("DROP ROLE dev, other")?;

@@ -9,7 +9,7 @@ use std::ops::Bound as Range;
 use super::arrayfn::ArrayFn;
 use super::ast::{BinOp, Strategy};
 use super::catalog::{Index, KeyOpt, Part, Table};
-use super::codec::{VALUES, decode_row, index_target, push_key_collated, push_part};
+use super::codec::{ALL_COLUMNS, Columns, VALUES, decode_columns, decode_row, index_target, push_key_collated, push_part};
 use super::collation::Collation;
 use super::expr::{Bound, LikeExpr, Subqueries, cmp_with, eval};
 use super::gin::{self, Ops, Plan};
@@ -78,7 +78,8 @@ fn chosen_leaves(leaves: &Leaves, parts: &[&Bound], cx: Subqueries) -> Result<Ve
         Ok(())
     }
     let mut out = Vec::new();
-    walk(leaves.top(), parts, cx, &mut out)?;
+    let Some(top) = leaves.top() else { return Ok((0..leaves.list.len()).collect()) };
+    walk(top, parts, cx, &mut out)?;
     // OR: partycja zostaje, gdy pasuje do którejś części; błąd stałej zgłosi dopiero wiersz, który do niej dojdzie
     for list in parts.iter().filter_map(|p| if let Bound::Or(list) = p { Some(list) } else { None }).filter(|l| l.len() <= MAX_ARMS) {
         if out.len() <= 1 {
@@ -168,16 +169,46 @@ fn listed(parts: &[&Bound], key: &Key, cx: Subqueries) -> Result<Option<Vec<Valu
 }
 
 /// Odczyt tabeli partycjonowanej: każda partycja, która może mieć pasujące wiersze, ma własny sposób dostępu.
+/// Warunki dla tabeli `i` z rodziny: `tableoid` to dla niej stała, a kolumna o tym numerze jest u dziecka jego własna. Zewnętrzne `None` =
+/// żaden warunek o `tableoid` nie pyta, wewnętrzne = w tej tabeli nie ma pasujących wierszy.
+fn for_member(leaves: &Leaves, i: usize, parts: &[&Bound], cx: Subqueries) -> Result<Option<Option<Bound>>> {
+    let Some(kin) = leaves.family() else { return Ok(None) };
+    let width = kin.own[0].columns.len();
+    if !parts.iter().any(|p| p.any(&|e| matches!(e, Bound::Column(c) if *c >= width))) {
+        return Ok(None);
+    }
+    let oid = kin.own[i].oid;
+    let mut out = Vec::with_capacity(parts.len());
+    for p in parts {
+        let mut p = (*p).clone();
+        p.map_columns(0, &mut |c| if c < width { Bound::Column(c) } else { Bound::Const(Value::Oid(oid)) });
+        // błąd stałej zgłosi dopiero wiersz
+        if p.is_const() && matches!(eval(&p, &[], cx).as_deref(), Ok(Value::Null | Value::Boolean(false))) {
+            return Ok(Some(None));
+        }
+        out.push(p);
+    }
+    Ok(Some(Some(Bound::And(out))))
+}
+
 fn choose_parts(leaves: &Leaves, filter: Option<&Bound>, wanted: Wanted, cx: Subqueries, memo: &Estimates, source: &mut impl PageRead) -> Result<Choice> {
     let mut parts = Vec::new();
     filter.iter().for_each(|f| conjuncts(f, &mut parts));
-    let chosen = chosen_leaves(leaves, &parts, cx)?;
+    let mut chosen = Vec::new();
+    for i in chosen_leaves(leaves, &parts, cx)? {
+        match for_member(leaves, i, &parts, cx)? {
+            None => chosen.push((i, None)),
+            Some(Some(own)) => chosen.push((i, Some(own))),
+            Some(None) => {}
+        }
+    }
     let mut choose = |wanted: Wanted| {
-        let one = |&i: &usize| choose_plain(leaves.leaf(i)?, filter, wanted, cx, memo, source).map(|c| (i, c));
+        let one = |(i, own): &(usize, Option<Bound>)| choose_plain(leaves.leaf(*i)?, own.as_ref().or(filter), wanted, cx, memo, source).map(|c| (*i, c));
         chosen.iter().map(one).collect::<Result<Vec<_>>>()
     };
     // wyrażenie z funkcją użytkownika wymaga bazy, a tej przy łączeniu wierszy nie ma
-    let simple = !wanted.order.iter().any(|k| k.expr.has_subquery());
+    let width = leaves.family().map_or(usize::MAX, |k| k.own[0].columns.len());
+    let simple = !wanted.order.iter().any(|k| k.expr.has_subquery() || k.expr.any(&|e| matches!(e, Bound::Column(c) if *c >= width)));
     let wanted = if simple { wanted } else { Wanted { order: &[], ..wanted } };
     let mut list = choose(wanted)?;
     let sorted = !wanted.order.is_empty() && list.iter().all(|(_, c)| c.sorted);
@@ -1033,11 +1064,19 @@ pub fn equality_access(table: &Table, filter: &Bound, cx: Subqueries) -> Result<
 }
 
 fn equality_of(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Option<Access>> {
-    if table.scheme.is_some() {
+    if table.has_leaves() {
         let leaves = table.loaded_leaves()?;
-        let one = |i| Ok(equality_of(leaves.leaf(i)?, parts, cx)?.map(|a| (i, a, false)));
-        let list = chosen_leaves(leaves, parts, cx)?.into_iter().map(one).collect::<Result<Option<Vec<_>>>>()?;
-        return Ok(list.map(|list| Access::Parts { list, order: Vec::new() }));
+        let mut list = Vec::new();
+        for i in chosen_leaves(leaves, parts, cx)? {
+            let found = match for_member(leaves, i, parts, cx)? {
+                None => equality_of(leaves.leaf(i)?, parts, cx)?,
+                Some(Some(own)) => equality_access(leaves.leaf(i)?, &own, cx)?,
+                Some(None) => continue,
+            };
+            let Some(a) = found else { return Ok(None) };
+            list.push((i, a, false));
+        }
+        return Ok(Some(Access::Parts { list, order: Vec::new() }));
     }
     let primary = choose_primary(table, parts, cx)?;
     if !primary.is_scan() {
@@ -1050,7 +1089,7 @@ fn equality_of(table: &Table, parts: &[&Bound], cx: Subqueries) -> Result<Option
 /// Którędy szukać wierszy po równości: klucz główny (`Some(None)`) albo indeks o podanym numerze. `parts` to warunki
 /// dla jednej, przykładowej wartości; wygrywa droga z najmniejszą liczbą wierszy. `None` = zostaje cała tabela.
 pub fn best_lookup(table: &Table, parts: &[&Bound], cx: Subqueries, memo: &Estimates, source: &mut impl PageRead) -> Result<Option<Option<usize>>> {
-    if table.scheme.is_some() {
+    if table.has_leaves() {
         return Ok(equality_of(table, parts, cx)?.map(|_| None));
     }
     let mut best = None;
@@ -1066,7 +1105,7 @@ pub fn best_lookup(table: &Table, parts: &[&Bound], cx: Subqueries, memo: &Estim
 
 /// Dostęp przez równość wskazaną drogą (patrz [`best_lookup`]).
 pub fn lookup(table: &Table, parts: &[&Bound], via: Option<usize>, cx: Subqueries) -> Result<Option<Access>> {
-    if table.scheme.is_some() {
+    if table.has_leaves() {
         return equality_of(table, parts, cx); // każda partycja wybiera swoją drogę
     }
     Ok(match via {
@@ -1085,7 +1124,7 @@ pub const SORT_COST: f64 = 3.0;
 /// Najtańszy dostęp dla warunku. Liczby wierszy są szacowane na żywo z drzew ([`estimate`]),
 /// więc zawsze odpowiadają bieżącym danym i wartościom parametrów.
 pub fn choose_access(table: &Table, filter: Option<&Bound>, wanted: Wanted, cx: Subqueries, memo: &Estimates, source: &mut impl PageRead) -> Result<Choice> {
-    if table.scheme.is_some() {
+    if table.has_leaves() {
         return choose_parts(table.loaded_leaves()?, filter, wanted, cx, memo, source);
     }
     choose_plain(table, filter, wanted, cx, memo, source)
@@ -1290,7 +1329,7 @@ pub fn estimate(table: &Table, access: &Access, memo: &Estimates, source: &mut i
             Range::Unbounded => None,
         }
     }
-    if let (Some(_), Access::Range(..)) = (&table.scheme, access) {
+    if let (true, Access::Range(..)) = (table.has_leaves(), access) {
         // cała tabela partycjonowana
         let leaves = table.loaded_leaves()?;
         return leaves.list.iter().map(|t| memo.get(t.tree(), &[], None, source)).sum();
@@ -1450,6 +1489,8 @@ pub enum Cursor {
 pub struct Place<'t> {
     pub table: &'t Table,
     pub leaf: Option<usize>,
+    /// Tabela rodzinna, gdy liście mogą mieć inne kolumny niż ona ([`super::inherit`]).
+    top: Option<&'t Table>,
 }
 
 impl Place<'_> {
@@ -1459,6 +1500,27 @@ impl Place<'_> {
             None => key.to_vec(),
             Some(i) => joined_key(i as u32, key),
         }
+    }
+
+    /// Wiersz w układzie tabeli, którą czyta kursor.
+    #[inline]
+    pub fn row(&self, key: &[u8], value: &[u8], columns: Columns) -> Result<Vec<Value>> {
+        match self.top {
+            None => decode_columns(self.table, key, value, columns),
+            Some(top) => self.row_of(top, key, value, columns),
+        }
+    }
+
+    #[inline(never)]
+    fn row_of(&self, top: &Table, key: &[u8], value: &[u8], columns: Columns) -> Result<Vec<Value>> {
+        let width = top.width();
+        let own = if width < 64 { (1 << width) - 1 } else { ALL_COLUMNS };
+        let mut row = decode_columns(self.table, key, value, columns & own)?;
+        row.truncate(width);
+        if top.oid_column {
+            row.push(Value::Oid(self.table.oid));
+        }
+        Ok(row)
     }
 }
 
@@ -1548,18 +1610,19 @@ impl Cursor {
         source: &mut impl PageRead,
         f: impl Fn(Place, &[u8], &[u8]) -> Result<R>,
     ) -> Result<Option<R>> {
-        if table.scheme.is_none() {
-            return self.next_plain(table, source, |k, v| f(Place { table, leaf: None }, k, v));
+        if !table.has_leaves() {
+            return self.next_plain(table, source, |k, v| f(Place { table, leaf: None, top: None }, k, v));
         }
         self.next_part(table, source, f)
     }
 
     fn next_part<R>(&mut self, table: &Table, source: &mut impl PageRead, f: impl Fn(Place, &[u8], &[u8]) -> Result<R>) -> Result<Option<R>> {
         let leaves = table.loaded_leaves()?;
+        let top = leaves.family().map(|_| table);
         match self {
             Cursor::Parts { list, current } => loop {
                 if let Some((i, cursor)) = current {
-                    let place = Place { table: leaves.leaf(*i)?, leaf: Some(*i) };
+                    let place = Place { table: leaves.leaf(*i)?, leaf: Some(*i), top };
                     if let Some(r) = cursor.next_plain(place.table, source, |k, v| f(place, k, v))? {
                         return Ok(Some(r));
                     }
@@ -1568,7 +1631,7 @@ impl Cursor {
                 *current = Some((i, Box::new(Cursor::new(leaves.leaf(i)?, access, reverse))));
             },
             Cursor::Merge(m) => match m.next(leaves, source)? {
-                Some((i, k, v)) => f(Place { table: leaves.leaf(i)?, leaf: Some(i) }, &k, &v).map(Some),
+                Some((i, k, v)) => f(Place { table: leaves.leaf(i)?, leaf: Some(i), top }, &k, &v).map(Some),
                 None => Ok(None),
             },
             _ => Err(Error::Corruption(format!("table \"{}\" is read without its partitions", table.name))),

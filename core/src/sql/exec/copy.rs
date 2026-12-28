@@ -937,7 +937,9 @@ fn source<P: PageRead>(p: &mut P, env: Env, c: &Copy) -> Result<Statement> {
     let plain: Vec<&str> = list.iter().map(|&c| t.columns[c].name.as_str()).collect();
     forced(c.options.force_quote.as_ref(), "FORCE_QUOTE", &plain, Some(&t))?;
     let names: Vec<String> = list.iter().map(|&c| parser::quote_ident(&t.columns[c].name)).collect();
-    let sql = format!("SELECT {} FROM {}.{}", names.join(", "), parser::quote_ident(&t.schema), parser::quote_ident(&t.name));
+    // jak w PostgreSQL: bez wierszy tabel, które z tej dziedziczą
+    let only = if t.children.is_empty() { "" } else { "ONLY " };
+    let sql = format!("SELECT {} FROM {only}{}.{}", names.join(", "), parser::quote_ident(&t.schema), parser::quote_ident(&t.name));
     Ok(parser::parse(&sql)?.stmt)
 }
 

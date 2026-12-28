@@ -395,7 +395,7 @@ pub(super) fn columns(w: &mut WriteView, env: Env, p: &Table, (schema, table): (
 }
 
 /// `IDENTITY` i `serial` tabeli nadrzędnej: partycja bierze numery z tej samej sekwencji (przy zapisie wprost do niej).
-fn shared_numbers(p: &Table, c: &Column) -> Result<Option<(Expr, String)>> {
+pub(super) fn shared_numbers(p: &Table, c: &Column) -> Result<Option<(Expr, String)>> {
     let Some(seq) = c.sequence.as_ref().filter(|_| c.default.is_none()) else { return Ok(None) };
     let full = format!("{}.{}", quote_ident(&p.schema), quote_ident(seq)).replace('\'', "''");
     let text = format!("nextval('{full}'::regclass)");
@@ -433,9 +433,20 @@ pub enum How {
     Add,
 }
 
-/// Te same wyrażenia bez względu na odstępy i zewnętrzne nawiasy?
-fn same_text(a: &str, b: &str) -> bool {
-    let words = |s: &str| -> Option<Vec<Tok>> { Some(tokenize(s).ok()?.into_iter().map(|t| t.tok).filter(|t| *t != Tok::Eof).collect()) };
+/// Te same wyrażenia bez względu na odstępy, zewnętrzne nawiasy i dopisany schemat `schema`, w którym oba są zapisane?
+pub(super) fn same_text(schema: &str, a: &str, b: &str) -> bool {
+    let words = |s: &str| -> Option<Vec<Tok>> {
+        let all: Vec<Tok> = tokenize(s).ok()?.into_iter().map(|t| t.tok).filter(|t| *t != Tok::Eof).collect();
+        let named = |t: &Tok| matches!(t, Tok::Word(w) | Tok::Quoted(w) if w == schema);
+        let mut out = Vec::with_capacity(all.len());
+        for (i, t) in all.iter().enumerate() {
+            let own = |i: usize| named(&all[i]) && all.get(i + 1) == Some(&Tok::Op(".")) && (i == 0 || all[i - 1] != Tok::Op("."));
+            if !own(i) && !(i > 0 && own(i - 1)) {
+                out.push(t.clone());
+            }
+        }
+        Some(out)
+    };
     let bare = |mut t: Vec<Tok>| {
         while t.len() > 2 && t[0] == Tok::Op("(") && t[t.len() - 1] == Tok::Op(")") {
             let mut depth = 0i32;
@@ -457,8 +468,8 @@ fn same_text(a: &str, b: &str) -> bool {
 }
 
 /// Czy indeks `b` partycji może być częścią indeksu `a` tabeli nadrzędnej?
-fn same_index(a: &Index, b: &Index) -> bool {
-    let expr = |a: &IndexExpr, b: &IndexExpr| same_text(&a.text, &b.text);
+fn same_index(schema: &str, a: &Index, b: &Index) -> bool {
+    let expr = |a: &IndexExpr, b: &IndexExpr| same_text(schema, &a.text, &b.text);
     let part = |(a, b): (&Part, &Part)| match (a, b) {
         (Part::Column(a), Part::Column(b)) => a == b,
         (Part::Expr(a), Part::Expr(b)) => expr(a, b),
@@ -516,7 +527,7 @@ fn checks(w: &mut WriteView, env: Env, old: Option<&Table>, p: &Table, c: &mut T
     for k in p.checks.iter().filter(|k| old.is_none_or(|o| !o.checks.iter().any(|x| x.name == k.name))) {
         let (expr, text) = Move { from: p, schema: &c.schema.clone(), table: &c.name.clone() }.expr(w, &k.text)?;
         if let Some(own) = c.checks.iter_mut().find(|x| x.name == k.name) {
-            if !same_text(&own.text, &text) {
+            if !same_text(&c.schema, &own.text, &text) {
                 return Err(sql_err("42804", format!("child table \"{}\" has different definition for check constraint \"{}\"", c.name, k.name)));
             }
             if own.not_valid && !k.not_valid {
@@ -528,7 +539,7 @@ fn checks(w: &mut WriteView, env: Env, old: Option<&Table>, p: &Table, c: &mut T
         if how == How::Attach {
             return Err(sql_err("42804", format!("child table is missing constraint \"{}\"", k.name)));
         }
-        add_check(w, env, c, Some(&at_start(&k.name)), &[], (expr, text), zone::Literals::Utc, !k.not_valid)?;
+        add_check(w, env, c, Some(&at_start(&k.name)), &[], (expr, text), zone::Literals::Utc, !k.not_valid, false)?;
         c.checks.iter_mut().filter(|x| x.name == k.name).for_each(|x| x.origin = Origin::Parent);
     }
     Ok(())
@@ -562,12 +573,13 @@ fn only_key(c: &Table) -> Result<()> {
     }
 }
 
-fn unmarked(c: &Table, i: usize) -> Error {
+pub(super) fn unmarked(c: &Table, i: usize) -> Error {
     sql_err("42804", format!("column \"{}\" in child table \"{}\" must be marked NOT NULL", c.columns[i].name, c.name))
 }
 
 fn index(w: &mut WriteView, env: Env, p: &Table, ix: &Index, c: &mut Table, how: How) -> Result<()> {
-    if how != How::Create && let Some(own) = c.indexes.iter_mut().find(|x| x.parent.is_none() && same_index(ix, x)) {
+    let schema = c.schema.clone();
+    if how != How::Create && let Some(own) = c.indexes.iter_mut().find(|x| x.parent.is_none() && same_index(&schema, ix, x)) {
         own.parent = Some(ix.name.clone());
         return Ok(());
     }
@@ -634,6 +646,9 @@ pub fn clone_trigger(w: &mut WriteView, p: &Table, c: &Table, tr: &Trigger) -> R
 
 /// Jedna zmiana z `ALTER TABLE` razem z partycjami.
 pub(super) fn alter_family(w: &mut WriteView, env: Env, t: &mut Table, a: &Alter, only: bool) -> Result<()> {
+    if inheritance::alter_family(w, env, t, a, only)?.is_some() {
+        return Ok(());
+    }
     match a {
         Alter::Attach { name, bounds, pos } => return attach(w, env, t, name, bounds, *pos),
         Alter::Detach(name) => return detach(w, env, t, name),
@@ -660,6 +675,9 @@ pub(super) fn alter_family(w: &mut WriteView, env: Env, t: &mut Table, a: &Alter
 
 /// Kolumna, która znika z powodu `CASCADE` innego obiektu, znika naraz z całej rodziny. Dla partycji nic nie robi: robi to tabela nadrzędna.
 pub fn cascade_column(w: &mut WriteView, env: Env, t: &mut Table, name: &str) -> Result<()> {
+    if t.inherits() {
+        return inheritance::cascade_column(w, env, t, name);
+    }
     if t.parent.is_some() {
         return Ok(());
     }
@@ -751,6 +769,8 @@ fn follow(w: &mut WriteView, env: Env, (old, p): (&Table, &Table), c: &mut Table
         | Alter::RenameTable(_)
         | Alter::RowSecurity { .. }
         | Alter::Attach { .. }
+        | Alter::Inherit(_)
+        | Alter::NoInherit(_)
         | Alter::Detach(_) => Ok(()),
     }
 }
@@ -923,6 +943,10 @@ fn attach(w: &mut WriteView, env: Env, p: &mut Table, name: &ObjectName, spec: &
     if c.id == p.id || p.above.iter().any(|a| a.id == c.id) {
         return Err(sql_err_at("42P07", "circular inheritance not allowed", name.pos()).with_detail(format!("\"{}\" is already a child of \"{}\".", p.name, c.name)));
     }
+    if c.inherits() {
+        let what = if c.parents.is_empty() { "parent" } else { "child" };
+        return Err(sql_err_at("42809", format!("cannot attach inheritance {what} as partition"), name.pos()));
+    }
     let words = match (temp::is_temp_schema(&c.schema), temp::is_temp_schema(&p.schema)) {
         (false, true) => "a permanent relation as partition of temporary",
         (true, false) => "a temporary relation as partition of permanent",
@@ -994,7 +1018,7 @@ fn same_columns(w: &mut WriteView, p: &Table, c: &Table) -> Result<()> {
             (true, true) => {
                 let text = |c: &Column| c.default.as_ref().map(|d| d.1.clone()).unwrap_or_default();
                 let (_, wanted) = Move { from: p, schema: &c.schema, table: &c.name }.expr(w, &text(a))?;
-                if !same_text(&wanted, &text(b)) {
+                if !same_text(&c.schema, &wanted, &text(b)) {
                     return bad("0A000", format!("column \"{}\" of a partition must have the same generation expression as its parent table", a.name));
                 }
             }
@@ -1217,7 +1241,7 @@ pub fn attach_index(w: &mut WriteView, env: Env, name: &ObjectName, partition: &
         return refused("55000", format!("Index \"{own}\" is not an index on any partition of table \"{}\".", p.name));
     }
     let matches = match (index_of(&p, top), index_of(&c, own)) {
-        (Some(a), Some(b)) => same_index(&p.indexes[a], &c.indexes[b]),
+        (Some(a), Some(b)) => same_index(&c.schema, &p.indexes[a], &c.indexes[b]),
         (None, None) => p.primary_key == c.primary_key,
         _ => false,
     };

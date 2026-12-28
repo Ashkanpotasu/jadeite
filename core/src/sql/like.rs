@@ -81,7 +81,7 @@ pub fn copy(w: &mut WriteView, env: Env, like: &Like, schema: &str, table: &str,
     let keep = |c: &Comment| if like.comments { c.clone() } else { None };
     let mut columns = Vec::with_capacity(from.columns.len());
     for old in &from.columns {
-        let mut c = Column { default: None, generated: false, is_virtual: false, identity: None, sequence: None, comment: keep(&old.comment), ..old.clone() };
+        let mut c = Column { default: None, generated: false, is_virtual: false, identity: None, sequence: None, comment: keep(&old.comment), inherited: false, null_inherited: false, null_no_inherit: false, ..old.clone() };
         if let Some((_, text)) = old.default.as_ref().filter(|_| if old.generated { like.generated } else { like.defaults }) {
             c.default = Some(to.expr(w, text)?);
             (c.generated, c.is_virtual) = (old.generated, old.is_virtual);
@@ -104,7 +104,7 @@ pub fn copy(w: &mut WriteView, env: Env, like: &Like, schema: &str, table: &str,
     let mut checks = Vec::new();
     for c in from.checks.iter().filter(|_| like.constraints) {
         let (expr, text) = to.expr(w, &c.text)?;
-        checks.push(Check { name: c.name.clone(), expr, text, not_valid: false, comment: keep(&c.comment), oid: 0, origin: super::catalog::Origin::Own });
+        checks.push(Check { name: c.name.clone(), expr, text, not_valid: false, comment: keep(&c.comment), oid: 0, origin: super::catalog::Origin::Own, no_inherit: c.no_inherit });
     }
     let (mut key, mut indexes) = (None, Vec::new());
     if like.indexes {

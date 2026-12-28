@@ -17,6 +17,7 @@ use super::codec::push_key_collated;
 use super::collation::Collation;
 use super::exec::{failing_row, set_detail, shown};
 use super::expr::{Subqueries, eval};
+use super::inherit::Kin;
 use super::types::{DataType, Value};
 use crate::error::{Error, Result, sql_err};
 use crate::sync::Arc;
@@ -93,7 +94,9 @@ pub struct Above {
 #[derive(Debug, Clone)]
 pub struct Leaves {
     pub list: Vec<Arc<Table>>,
-    top: Level,
+    /// `None` = liśćmi są tabele rodziny ([`Leaves::family`]), a nie partycje.
+    top: Option<Level>,
+    kin: Option<Arc<Kin>>,
     /// [`Scheme::calls`] na którymś poziomie.
     calls: bool,
 }
@@ -400,22 +403,31 @@ impl Leaves {
             l.scheme.calls || l.steps.iter().any(|s| matches!(s, Step::Down(next) if any(next)))
         }
         let calls = any(&top);
-        Leaves { list, top, calls }
+        Leaves { list, top: Some(top), kin: None, calls }
+    }
+
+    /// Tabela i jej potomkowie (dziedziczenie).
+    pub fn kin(list: Vec<Arc<Table>>, kin: Kin) -> Leaves {
+        Leaves { list, top: None, kin: Some(Arc::new(kin)), calls: false }
+    }
+
+    pub fn family(&self) -> Option<&Kin> {
+        self.kin.as_deref()
     }
 
     /// Żadnych partycji (`ONLY`).
     pub fn none(name: &str, scheme: &Arc<Scheme>) -> Leaves {
         let scheme = Scheme::new(scheme.strategy, scheme.keys.clone(), Vec::new());
-        Leaves { list: Vec::new(), top: Level { name: name.to_string(), scheme: Arc::new(scheme), steps: Vec::new() }, calls: false }
+        Leaves { list: Vec::new(), top: Some(Level { name: name.to_string(), scheme: Arc::new(scheme), steps: Vec::new() }), kin: None, calls: false }
     }
 
     /// Patrz [`Table::computing`].
     pub fn computing(&self) -> Leaves {
-        Leaves { list: self.list.iter().map(|t| Arc::new(t.computing())).collect(), top: self.top.clone(), calls: self.calls }
+        Leaves { list: self.list.iter().map(|t| Arc::new(t.computing())).collect(), top: self.top.clone(), kin: self.kin.clone(), calls: self.calls }
     }
 
-    pub fn top(&self) -> &Level {
-        &self.top
+    pub fn top(&self) -> Option<&Level> {
+        self.top.as_ref()
     }
 
     /// Partycja z danymi, do której należy wiersz.
@@ -435,7 +447,8 @@ impl Leaves {
 
     /// Numer partycji albo poziom, na którym zabrakło pasującej.
     fn descend(&self, row: &[Value], cx: Subqueries) -> Result<std::result::Result<usize, &Level>> {
-        let mut level = &self.top;
+        // nowy wiersz tabeli z potomkami trafia zawsze do niej samej
+        let Some(mut level) = self.top.as_ref() else { return Ok(Ok(0)) };
         loop {
             match level.scheme.route(row, cx)?.map(|i| &level.steps[i]) {
                 Some(Step::Leaf(i)) => return Ok(Ok(*i)),

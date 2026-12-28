@@ -55,7 +55,7 @@ use crate::sync::{Arc, Mutex, RwLock};
 
 use super::aggregate::{Definition, Step};
 use super::routine::{self, Function, Header, Param};
-use super::ast::{ArgMode, Language, ObjectName, OnCommit, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, Strategy, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions, ViewOptions};
+use super::ast::{ArgMode, Language, ObjectName, OnCommit, ReturnType, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming, Volatility, Action, Strategy, TableRef, CheckOption, Deferral, Expr, Identity, Name, Select, SequenceOptions, ViewOptions};
 use super::privileges::{self, AccessMap, Kind, Object};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
 use super::composite::{self, Attribute, CompositeDef};
@@ -66,6 +66,7 @@ use super::enum_type::{EnumDef, EnumLabel, EnumMap};
 use super::exec::ColumnInfo;
 use super::codec::{Reader, key_is_lossless, put_value, put_varint};
 use super::expr::{Binder, Bound as BoundExpr, Lookup, ScopeTable, TableRow, Subqueries, eval_bool};
+use super::inherit;
 use super::gin::Ops;
 use super::gist;
 use super::hnsw;
@@ -306,6 +307,12 @@ pub struct Column {
     /// Pola kolumny typu `record` (tylko w wyniku podzapytania, nigdy w zapisanej tabeli).
     pub shape: Option<Arc<Shape>>,
     pub comment: Comment,
+    /// Kolumna tylko odziedziczona (0.15.0, 27c): dziecko samo jej nie wymieniło, więc znika razem z kolumną ostatniego rodzica.
+    pub inherited: bool,
+    /// To samo o NOT NULL.
+    pub null_inherited: bool,
+    /// NOT NULL dotyczy tylko tej tabeli (`ALTER TABLE ONLY ... SET NOT NULL`), nie jej dzieci.
+    pub null_no_inherit: bool,
 }
 
 impl Column {
@@ -334,6 +341,9 @@ impl Column {
             enum_def: None,
             shape: None,
             comment: None,
+            inherited: false,
+            null_inherited: false,
+            null_no_inherit: false,
         }
     }
 }
@@ -925,6 +935,8 @@ pub struct Check {
     pub comment: Comment,
     pub oid: u32,
     pub origin: Origin,
+    /// `NO INHERIT`: warunek dotyczy tylko tej tabeli, nie jej dzieci.
+    pub no_inherit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1030,6 +1042,15 @@ pub struct Table {
     pub above: Arc<[Above]>,
     /// Partycja: nazwa klucza głównego tabeli nadrzędnej, którego częścią jest jej klucz.
     pub pk_parent: Option<String>,
+    /// Dziedziczenie ([`super::inherit`]): `(schemat, nazwa)` rodziców i dzieci, w kolejności dołączania.
+    pub parents: Vec<(String, String)>,
+    pub children: Vec<(String, String)>,
+    /// Ta tabela razem z potomkami, dla instrukcji bez `ONLY`; jest, gdy tabela ma dzieci (tylko z [`load`]).
+    pub family: Option<Arc<Table>>,
+    /// Ostatnia kolumna tabeli rodzinnej to `tableoid` (numer tabeli, z której jest wiersz); nie widać jej w `*`.
+    pub oid_column: bool,
+    /// [`Table::stored`] nie rośnie: opis potomka z kolumnami w kolejności rodzica.
+    pub shuffled: bool,
     /// `FROM t AS x(a, b)`: tabela pod własnymi nazwami kolumn i liczba nazw za aliasem. Tylko w opisie zrobionym na czas wiązania.
     pub renamed: Option<(Arc<Table>, usize)>,
 }
@@ -1040,7 +1061,7 @@ impl Table {
         if names.is_empty() {
             return Ok(table);
         }
-        let columns = table.columns.len();
+        let columns = table.width();
         if names.len() > columns {
             let msg = format!("table \"{visible}\" has {columns} columns available but {} columns specified", names.len());
             return Err(sql_err_at("42P10", msg, pos));
@@ -1204,7 +1225,7 @@ impl Table {
     ) -> Table {
         checks.sort_by(|a, b| a.name.cmp(&b.name));
         let (stored, foreign, triggers) = (vec![], vec![], vec![]);
-        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows, comment: None, pk_comments: [None, None], oid: 0, pk_oids: [0, 0], virtuals: Arc::default(), computes: false, denied: None, sample: None, row_security: false, force_security: false, scheme: None, leaves: None, parent: None, above: Arc::default(), pk_parent: None, renamed: None };
+        let mut t = Table { id, root, schema, name, columns, primary_key, pk_name, stored, indexes, checks, foreign, triggers, materialized: None, on_commit: OnCommit::PreserveRows, comment: None, pk_comments: [None, None], oid: 0, pk_oids: [0, 0], virtuals: Arc::default(), computes: false, denied: None, sample: None, row_security: false, force_security: false, scheme: None, leaves: None, parent: None, above: Arc::default(), pk_parent: None, parents: vec![], children: vec![], family: None, oid_column: false, shuffled: false, renamed: None };
         t.layout();
         t
     }
@@ -1255,9 +1276,54 @@ impl Table {
         self.scheme.is_some()
     }
 
+    /// Czy tabela ma rodziców albo dzieci (dziedziczenie, nie partycje)?
+    pub fn inherits(&self) -> bool {
+        !self.parents.is_empty() || !self.children.is_empty()
+    }
+
+    /// Czy zmiana kolumn tej tabeli dotyczy też innych tabel?
+    pub fn has_family(&self) -> bool {
+        self.is_partitioned() || self.parent.is_some() || self.inherits()
+    }
+
+    /// Czy wiersze leżą w liściach (partycjach albo tabelach rodziny), a nie w drzewie tej tabeli?
+    #[inline]
+    pub fn has_leaves(&self) -> bool {
+        self.scheme.is_some() || self.leaves.is_some()
+    }
+
+    /// Opis dla instrukcji SQL: z potomkami, a po `ONLY` – bez nich.
+    pub fn named(t: Arc<Table>, r: &TableRef) -> Arc<Table> {
+        match &t.family {
+            Some(f) if !r.only && !r.oid => f.clone(),
+            Some(f) if !r.only => {
+                let mut f = Table::clone(f);
+                f.columns.push(Column::plain("tableoid".into(), DataType::Oid));
+                f.oid_column = true;
+                Arc::new(f)
+            }
+            None if r.only && t.is_partitioned() => Arc::new(t.alone()),
+            _ => t,
+        }
+    }
+
+    /// Tabela z katalogu, której opisem rodzinnym jest ten opis (albo on sam).
+    pub fn base(self: &Arc<Table>) -> &Arc<Table> {
+        self.leaves.as_ref().and_then(|l| l.family()).map_or(self, |kin| &kin.own[0])
+    }
+
+    /// Liczba kolumn bez ukrytej `tableoid`.
+    pub fn width(&self) -> usize {
+        self.columns.len() - usize::from(self.oid_column)
+    }
+
     /// Partycje z danymi; opis bez nich ([`load_all`]) nie nadaje się do odczytu ani zapisu wierszy.
     pub fn loaded_leaves(&self) -> Result<&Leaves> {
-        self.leaves.as_deref().ok_or_else(|| Error::Corruption(format!("partitions of table \"{}\" are not loaded", self.name)))
+        let leaves = self.leaves.as_deref().ok_or_else(|| Error::Corruption(format!("partitions of table \"{}\" are not loaded", self.name)))?;
+        if leaves.family().is_some_and(|k| k.torn) {
+            return Err(sql_err("55006", format!("cannot read table \"{}\" while the columns of its child tables are being changed", self.name)));
+        }
+        Ok(leaves)
     }
 
     /// Opis dla `ONLY`: tabela partycjonowana bez partycji nie ma żadnego wiersza.
@@ -1312,6 +1378,9 @@ impl Table {
 
     /// Kolumny klucza głównego, które wyznaczają resztę wiersza (`GROUP BY` po nich pozwala czytać pozostałe); puste przy kluczu odkładanym.
     pub fn determining_key(&self) -> Vec<usize> {
+        if let Some(kin) = self.leaves.as_ref().and_then(|l| l.family()) {
+            return kin.own[0].determining_key(); // jak w PostgreSQL klucz rodzica, choć nie pilnuje wierszy dzieci
+        }
         let period = || self.indexes.iter().find(|ix| ix.primary && ix.period && ix.defer == Deferral::Never);
         if self.primary_key.is_empty() { period().map(Index::key_columns).unwrap_or_default() } else { self.primary_key.clone() }
     }
@@ -1423,7 +1492,7 @@ impl Table {
     }
 
     pub fn column(&self, name: &str) -> Option<usize> {
-        self.columns.iter().position(|c| c.name == name)
+        self.columns[..self.width()].iter().position(|c| c.name == name)
     }
 
     pub fn tree(&self) -> Root {
@@ -1971,6 +2040,7 @@ fn encode_table(t: &mut Table) -> Vec<u8> {
     }
     out.push(if t.row_security { ROW_SECURITY } else { 0 } | if t.force_security { FORCE_ROW_SECURITY } else { 0 });
     put_partitions(&mut out, t);
+    put_inheritance(&mut out, t);
     let periods: Vec<_> = t.foreign.iter().enumerate().filter(|(_, f)| f.period).map(|(i, _)| i as u64).collect();
     put_varint(&mut out, periods.len() as u64);
     periods.into_iter().for_each(|i| put_varint(&mut out, i));
@@ -1980,6 +2050,8 @@ fn encode_table(t: &mut Table) -> Vec<u8> {
 
 const PARTITIONED: u8 = 1;
 const PARTITION: u8 = 2;
+/// Format 31: za partycjami leży dziedziczenie ([`put_inheritance`]).
+const INHERITANCE: u8 = 4;
 const STRATEGIES: [Strategy; 3] = [Strategy::Range, Strategy::List, Strategy::Hash];
 
 /// `[flagi u8: 1 = partycjonowana, 2 = partycja]`, a za nimi:
@@ -1989,7 +2061,8 @@ const STRATEGIES: [Strategy; 3] = [Strategy::Range, Strategy::List, Strategy::Ha
 /// - partycja: `[schemat][nazwa]` tabeli nadrzędnej, `[nazwa jej klucza głównego albo pusty tekst]`, `[liczba]` × `[rodzaj u8 jak w komentarzach][numer]`
 ///   tego, co pochodzi z niej; przy indeksie jeszcze `[nazwa jej indeksu]`, a przy CHECK `[1 = warunek jest też własny]`.
 fn put_partitions(out: &mut Vec<u8>, t: &Table) {
-    out.push(if t.scheme.is_some() { PARTITIONED } else { 0 } | if t.parent.is_some() { PARTITION } else { 0 });
+    let kin = if has_inheritance(t) { INHERITANCE } else { 0 };
+    out.push(if t.scheme.is_some() { PARTITIONED } else { 0 } | if t.parent.is_some() { PARTITION } else { 0 } | kin);
     if let Some(s) = &t.scheme {
         out.push(STRATEGIES.iter().position(|x| *x == s.strategy).unwrap_or(0) as u8 + 1);
         put_varint(out, s.keys.len() as u64);
@@ -2034,6 +2107,68 @@ fn put_partitions(out: &mut Vec<u8>, t: &Table) {
             _ => {}
         }
     }
+}
+
+fn has_inheritance(t: &Table) -> bool {
+    !t.parents.is_empty() || !t.children.is_empty() || t.checks.iter().any(|c| c.no_inherit) || t.columns.iter().any(|c| c.null_no_inherit)
+}
+
+/// `[liczba varint]` × `[schemat][nazwa]` rodziców, tak samo dzieci, na każdą kolumnę bajt (`1` = tylko odziedziczona, `2` = jej NOT NULL
+/// też, `4` = NOT NULL nie przechodzi na dzieci), na każdy CHECK bajt (`1` = odziedziczony, `2` = odziedziczony i własny, `4` = `NO INHERIT`). Nie ma tego, gdy w fladze brak bitu `4`.
+fn put_inheritance(out: &mut Vec<u8>, t: &Table) {
+    if !has_inheritance(t) {
+        return;
+    }
+    for list in [&t.parents, &t.children] {
+        put_varint(out, list.len() as u64);
+        for (schema, name) in list {
+            put_str(out, schema);
+            put_str(out, name);
+        }
+    }
+    out.extend(t.columns.iter().map(|c| u8::from(c.inherited) | u8::from(c.null_inherited) << 1 | u8::from(c.null_no_inherit) << 2));
+    // przy partycji pochodzenie warunków zapisuje [`put_partitions`]
+    let origin = |c: &Check| match c.origin {
+        _ if t.parent.is_some() => 0,
+        Origin::Own => 0,
+        Origin::Parent => 1,
+        Origin::Both => 2,
+    };
+    out.extend(t.checks.iter().map(|c| origin(c) | u8::from(c.no_inherit) << 2));
+}
+
+fn read_inheritance(r: &mut Reader, t: (&mut [Column], &mut [Check]), alone: bool, corrupt: &dyn Fn() -> Error) -> Result<[Vec<(String, String)>; 2]> {
+    let mut links = [Vec::new(), Vec::new()];
+    for list in &mut links {
+        for _ in 0..r.len()? {
+            let link = (r.string()?, r.string()?);
+            if link.1.is_empty() || list.contains(&link) || !alone {
+                return Err(corrupt());
+            }
+            list.push(link);
+        }
+    }
+    let inherits = !links[0].is_empty();
+    for c in t.0 {
+        let flags = r.u8()?;
+        if flags > 7 || flags & 3 != 0 && !inherits || flags & 6 != 0 && !c.not_null || flags & 6 == 6 {
+            return Err(corrupt());
+        }
+        (c.inherited, c.null_inherited, c.null_no_inherit) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+    }
+    for c in t.1 {
+        let flags = r.u8()?;
+        c.no_inherit = flags & 4 != 0;
+        match flags & 3 {
+            0 => {}
+            origin @ (1 | 2) if inherits && !c.no_inherit => c.origin = if origin == 1 { Origin::Parent } else { Origin::Both },
+            _ => return Err(corrupt()),
+        }
+        if flags > 7 {
+            return Err(corrupt());
+        }
+    }
+    Ok(links)
 }
 
 fn put_bounds(out: &mut Vec<u8>, b: &Bounds) {
@@ -2568,6 +2703,9 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             enum_def: None,
             shape: None,
             comment: None,
+            inherited: false,
+            null_inherited: false,
+            null_no_inherit: false,
         });
     }
     let pk_name = r.string()?;
@@ -2659,7 +2797,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
         }
         for _ in 0..r.len()? {
             let (name, text) = (r.string()?, r.string()?);
-            checks.push(Check { name, expr: parse_expr(&text).map_err(|_| corrupt())?, text, not_valid: false, comment: None, oid: 0, origin: Origin::Own });
+            checks.push(Check { name, expr: parse_expr(&text).map_err(|_| corrupt())?, text, not_valid: false, comment: None, oid: 0, origin: Origin::Own, no_inherit: false });
         }
     }
     if version >= 3 {
@@ -2823,7 +2961,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
         return Err(corrupt());
     }
     let family = if version >= 15 { r.u8()? } else { 0 };
-    if family & !(PARTITIONED | PARTITION) != 0 || materialized.is_some() && family != 0 {
+    if family & !(PARTITIONED | PARTITION | INHERITANCE) != 0 || materialized.is_some() && family != 0 {
         return Err(corrupt());
     }
     let scheme = if family & PARTITIONED != 0 { Some(Arc::new(read_scheme(&mut r, &columns, lookup, &corrupt)?)) } else { None };
@@ -2858,6 +2996,10 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             }
         }
     }
+    let [parents, children] = match family & INHERITANCE {
+        0 => Default::default(),
+        _ => read_inheritance(&mut r, (&mut columns, &mut checks), scheme.is_none() && parent.is_none(), &corrupt)?,
+    };
     if version >= 17 {
         for _ in 0..r.len()? {
             let i = r.len()?;
@@ -2907,6 +3049,7 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
     t.row_security = security & ROW_SECURITY != 0;
     t.force_security = security & FORCE_ROW_SECURITY != 0;
     (t.scheme, t.parent, t.pk_parent) = (scheme, parent, pk_parent);
+    (t.parents, t.children) = (parents, children);
     if version >= 16 {
         for slot in t.oids() {
             *slot = read_oid(&mut numbers, &corrupt)?;
@@ -2934,6 +3077,9 @@ pub fn load<P: PageRead>(mut pager: P, schema: &str, name: &str) -> Result<Optio
     let Some(mut t) = load_one(&mut pager, schema, name)? else { return Ok(None) };
     if t.parent.is_some() || t.scheme.is_some() {
         join_family(&mut pager, &mut t)?;
+    }
+    if !t.children.is_empty() {
+        t.family = Some(Arc::new(inherit::family(&mut pager, &t)?));
     }
     Ok(Some(t))
 }

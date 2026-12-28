@@ -50,17 +50,17 @@ public final class JadeiteDatabase extends AbstractPostgresDatabase {
         super.setConnection(jdbc ? new JdbcConnection(CatalogQueries.withPartitioned(((JdbcConnection) conn).getUnderlyingConnection())) : conn);
     }
 
-    /** {@link Support#dropPartitioned} */
+    /** {@link Support#dropFamilies} */
     @Override
     public void dropDatabaseObjects(CatalogAndSchema schema) throws LiquibaseException {
-        Support.dropPartitioned(this, schema, table -> true);
+        Support.dropFamilies(this, schema, table -> true);
         super.dropDatabaseObjects(schema);
     }
 
     /** To samo z filtrem obiektów ({@code excludeObjects}). */
     @Override
     public void dropDatabaseObjects(CatalogAndSchema schema, SnapshotControl control) throws LiquibaseException {
-        Support.dropPartitioned(this, schema, table -> control == null || control.shouldInclude(table));
+        Support.dropFamilies(this, schema, table -> control == null || control.shouldInclude(table));
         super.dropDatabaseObjects(schema, control);
     }
 

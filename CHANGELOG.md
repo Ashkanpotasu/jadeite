@@ -17,6 +17,10 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - Conditions with `<@`, `@>`, `&&`, `~=`, `<<`, `>>`, `&<`, `&>`, `<<|`, `|>>`, `&<|`, `|&>`, `<^` and `>^` read only the area they ask about.
   - `ORDER BY place <-> point '(2,3)' LIMIT 10` finds the nearest rows without reading the whole table, also for each row of another table with `LATERAL`.
   - `EXCLUDE USING gist (place WITH &&)` rejects overlapping shapes, `WITH ~=` rejects equal ones, also together with ordinary columns and ranges.
+- **Table inheritance**: `CREATE TABLE car (doors int) INHERITS (vehicle)` creates a table with the columns, defaults, `NOT NULL` and `CHECK` constraints of its parent.
+  - Queries, `UPDATE`, `DELETE`, `MERGE` and `TRUNCATE` on the parent include the rows of its children; `ONLY vehicle` leaves them out, and `tableoid::regclass` shows where a row lives.
+  - A table can have several parents and its own children. `ALTER TABLE` on the parent changes the children too, `ALTER TABLE ... INHERIT` and `NO INHERIT` connect and disconnect existing tables, and `CHECK (...) NO INHERIT` stays on one table.
+  - `pg_dump` files with `INHERITS` load, Flyway `clean` and Liquibase `dropAll` drop such tables.
 
 ### Changed
 

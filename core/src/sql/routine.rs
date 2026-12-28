@@ -2526,7 +2526,7 @@ pub(super) fn drop_list(w: &mut WriteView, env: Env, list: &[Dependent]) -> Resu
         if parts.is_empty() {
             continue;
         }
-        let family = t.is_partitioned() || t.parent.is_some();
+        let family = t.has_family();
         if family {
             // poprzednia tabela z listy mogła zmienić całą rodzinę
             match catalog::load(&mut *w, &t.schema, &t.name)? {

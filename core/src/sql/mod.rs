@@ -34,6 +34,7 @@ mod geofn;
 mod gin;
 mod gist;
 mod hnsw;
+mod inherit;
 mod bits;
 mod builtin;
 mod vecfn;
@@ -1061,6 +1062,8 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
         catalog::join_family(&mut pager, t)?;
         partition::check_family(t).map_err(Error::Corruption)?;
     }
+    let by_name: HashMap<_, _> = tables.iter().map(|t| ((t.schema.as_str(), t.name.as_str()), t)).collect();
+    tables.iter().filter(|t| t.inherits()).try_for_each(|t| inherit::check(t, &|s, n| by_name.get(&(s, n)).copied())).map_err(Error::Corruption)?;
     for t in &tables {
         if !schema_set.contains(t.schema.as_str()) {
             return Err(Error::Corruption(format!("table \"{}\" belongs to missing schema \"{}\"", t.name, t.schema)));

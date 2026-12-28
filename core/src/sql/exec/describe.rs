@@ -373,7 +373,7 @@ fn values(b: &Binder, shape: &Table, targets: &[usize], paths: &[Vec<Subscript>]
 }
 
 fn insert<P: PageRead>(p: &mut P, env: Env, ins: &Insert) -> Result<Vec<ColumnInfo>> {
-    let relation = env.named(p, &ins.table)?;
+    let relation = env.relation(p, &ins.table.name)?;
     let session = Session::new(p, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let b = env.binder(&session);
     let target = Target::new(relation, &b, view::Op::Insert)?;

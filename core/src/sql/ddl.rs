@@ -32,6 +32,7 @@ use super::codec::{decode_row, encode_row, index_prefix};
 use super::gin::Ops;
 use super::gist;
 use super::hnsw;
+use super::inherit;
 use super::like;
 use super::operator;
 use super::temp;
@@ -43,6 +44,7 @@ use crate::page::{PageId, put_u64};
 use crate::pager::{PageRead, PageWrite, WriteView, freelist_pages};
 use crate::rowlock;
 
+mod inheritance;
 pub mod partitions;
 pub mod ranges;
 
@@ -443,6 +445,7 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
         let in_old = t.schema == *old_s;
         let mut changed = move_collations(&mut t, &to_new);
         changed |= partitions::schema_renamed(&mut t, old_s, new_s);
+        changed |= inheritance::schema_renamed(&mut t, old_s, new_s);
         for f in &mut t.foreign {
             if f.schema == *old_s {
                 f.schema = new_s.clone();
@@ -588,6 +591,7 @@ fn move_table_schema(w: &mut WriteView, env: Env, t: &mut Table, new_schema: &Na
     t.schema = target.clone();
     catalog::save_table(w, t)?;
     partitions::relinked(w, (&old_schema, &rel), t)?;
+    inheritance::relinked(w, (&old_schema, &rel), t)?;
     if t.materialized.is_some()
         && let Some(mut v) = catalog::load_view(&mut *w, &old_schema, &rel)?
     {
@@ -1105,6 +1109,9 @@ fn new_column(w: &mut WriteView, env: Env, schema: &str, table: &str, col: &Colu
         enum_def,
         shape: None,
         comment: None,
+        inherited: false,
+        null_inherited: false,
+        null_no_inherit: false,
     })
 }
 
@@ -1259,6 +1266,10 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
             columns.push(new_column(w, env, &schema, table, col)?);
         }
     }
+    let parents = inheritance::parents(w, env, &schema, c)?;
+    if !parents.is_empty() {
+        columns = inheritance::columns(w, &parents, (&schema, table), columns)?;
+    }
     if columns.len() > MAX_COLUMNS {
         return Err(sql_err("54011", format!("tables can have at most {MAX_COLUMNS} columns")));
     }
@@ -1266,6 +1277,7 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
         Some(pk) => new_primary_key(w, &schema, table, &mut columns, pk)?,
         None => Default::default(),
     };
+    key.0.iter().for_each(|&c| columns[c].null_inherited = false);
     let separate = primary_key.as_ref().filter(|pk| separate_key(pk));
     let (key, late_key) = match separate {
         None => (key, None),
@@ -1287,9 +1299,14 @@ pub fn create_table(w: &mut WriteView, env: Env, c: &CreateTable) -> Result<()> 
     if let Some(by) = &c.partition_by {
         partitions::split(w, env, &mut t, by)?;
     }
+    if !parents.is_empty() {
+        inheritance::link(w, env, &mut t, &parents)?;
+    }
     for (check, pos) in checks {
         let name = Name { text: check.name.clone(), pos };
-        add_check(w, env, &mut t, Some(&name), &[], (check.expr, check.text), zone::Literals::Utc, true)?;
+        if !inheritance::merged_check(&mut t, &name, &check.text, check.no_inherit)? {
+            add_check(w, env, &mut t, Some(&name), &[], (check.expr, check.text), zone::Literals::Utc, true, check.no_inherit)?;
+        }
         t.checks.iter_mut().filter(|c| c.name == check.name).for_each(|c| c.comment = check.comment.clone());
     }
     add_constraints(w, env, &mut t, c, true)?;
@@ -1326,7 +1343,11 @@ fn add_check(
     (expr, text): (Expr, String),
     literals: zone::Literals,
     validate: bool,
+    no_inherit: bool,
 ) -> Result<()> {
+    if no_inherit && t.is_partitioned() {
+        return Err(sql_err("42P16", format!("cannot add NO INHERIT constraint to partitioned table \"{}\"", t.name)));
+    }
     let bound = bind_check(w, env, t, &expr, literals)?;
     let mut used = Vec::new();
     expr.visit_columns(&mut |_, n| used.extend(t.column(&n.text)));
@@ -1337,7 +1358,7 @@ fn add_check(
         _ => t.name.clone(),
     };
     let name = constraint_name(t, name, reserved, &base, "check")?;
-    let check = Check { name, expr, text, not_valid: !validate, comment: None, oid: 0, origin: catalog::Origin::Own };
+    let check = Check { name, expr, text, not_valid: !validate, comment: None, oid: 0, origin: catalog::Origin::Own, no_inherit };
     if validate {
         check_rows(w, env, t, &check, bound)?;
     }
@@ -1482,11 +1503,16 @@ fn add_constraints(w: &mut WriteView, env: Env, t: &mut Table, c: &CreateTable, 
         ix.constraint = true;
         build_index(w, env, t, ix.with_deferral(x.defer))?;
     }
-    let names = c.checks.iter().map(|c| &c.0).chain(c.foreign.iter().map(|f| &f.0));
+    let names = c.checks.iter().map(|c| &c.name).chain(c.foreign.iter().map(|f| &f.0));
     let reserved: Vec<&str> = names.flatten().map(|n| n.text.as_str()).collect();
-    for (name, expr, text) in &c.checks {
+    for CheckSpec { name, expr, text, no_inherit } in &c.checks {
         let e = names::anchored(w, env, &t.schema, &(expr.clone(), text.clone()))?;
-        add_check(w, env, t, name.as_ref(), &reserved, e, zone::Literals::Stored, validate)?;
+        if let Some(n) = name.as_ref().filter(|_| !c.inherits.is_empty())
+            && inheritance::merged_check(t, n, &e.1, *no_inherit)?
+        {
+            continue;
+        }
+        add_check(w, env, t, name.as_ref(), &reserved, e, zone::Literals::Stored, validate, *no_inherit)?;
     }
     for (name, r) in &c.foreign {
         add_foreign_key(w, env, t, name.as_ref(), &reserved, r, validate)?;
@@ -1764,6 +1790,7 @@ pub fn drop_tables(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists:
         }
     }
     targets.sort_by_key(|t| std::cmp::Reverse(t.above.len()));
+    inheritance::heirs(w, &mut targets, cascade)?;
     let going: Vec<(String, String)> = targets.iter().map(|t| (t.schema.clone(), t.name.clone())).collect();
     for t in &targets {
         env.check_unused(w, &t.schema, &t.name, "DROP TABLE")?;
@@ -1812,6 +1839,7 @@ pub fn drop_tables(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists:
         }
         let Some(t) = &catalog::load(&mut *w, schema, name)? else { continue };
         partitions::forget(w, t)?;
+        inheritance::forget(w, t)?;
         catalog::drop_table(w, t)?;
     }
     Ok(())
@@ -1838,7 +1866,8 @@ pub fn truncate(w: &mut WriteView, env: Env, names: &[ObjectName], only: &[usize
                 .with_hint("Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly."));
         }
         named.insert(t.id);
-        for t in std::iter::once((*t).clone()).chain(partitions::descendants(w, &t)?) {
+        let heirs = if only.contains(&i) { vec![] } else { inherit::descendants(w, &t)? };
+        for t in std::iter::once((*t).clone()).chain(partitions::descendants(w, &t)?).chain(heirs) {
             if !tables.iter().any(|x| x.same_as(&t.schema, &t.name)) {
                 tables.push(t);
             }
@@ -2019,7 +2048,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
         }
         // opcje ma tylko zwykły widok, a ten nie ma opisu tabeli
         // partycje dołącza i odłącza `partitions::alter_family`
-        Alter::Attach { .. } | Alter::Detach(_) => return Err(sql_err("XX000", "unexpected change of partitions")),
+        Alter::Attach { .. } | Alter::Detach(_) | Alter::Inherit(_) | Alter::NoInherit(_) => return Err(sql_err("XX000", "unexpected change of partitions")),
         Alter::ViewOptions(_) => return Err(sql_err("42809", format!("\"{}\" is not a view", t.name))),
         Alter::Validate(name) => return validate_constraint(w, env, t, name),
         Alter::Add { if_not_exists, element, not_valid } => {
@@ -2156,6 +2185,9 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
                 return Err(sql_err_at("42601", format!("column \"{}\" of relation \"{}\" is an identity column", name.text, t.name), name.pos));
             }
             t.columns[c].not_null = *set;
+            if !set {
+                (t.columns[c].null_inherited, t.columns[c].null_no_inherit) = (false, false);
+            }
         }
         Alter::Identity { column: name, generated, increment, restart } => {
             let c = column(t, name)?;
@@ -2228,6 +2260,7 @@ fn alter(w: &mut WriteView, env: Env, t: &mut Table, action: &Alter) -> Result<(
             }
             catalog::rename_table(w, t, &new.text)?;
             partitions::relinked(w, (&schema, &old), t)?;
+            inheritance::relinked(w, (&schema, &old), t)?;
             if let Some(d) = env.deferred {
                 crate::cache::lock(d).rename_table(&schema, &old, &new.text);
             }
@@ -3578,7 +3611,7 @@ pub fn vacuum(w: &mut WriteView, env: Env, what: &Vacuum) -> Result<()> {
         for n in &what.tables {
             match env.shared.objects.resolve_table(&mut *w, env.private, env.search_path(), n)? {
                 Some(t) => {
-                    let family = std::iter::once((*t).clone()).chain(partitions::descendants(w, &t)?);
+                    let family = std::iter::once((*t).clone()).chain(partitions::descendants(w, &t)?).chain(inherit::descendants(w, &t)?);
                     tables.extend(family.filter(|t| seen.insert(t.id)));
                 }
                 None => {
@@ -4020,7 +4053,7 @@ fn drop_columns(
             // mogła zniknąć razem z kolumną, z której była liczona
             if t.columns.get(c).is_some_and(column) {
                 let name = t.columns[c].name.clone();
-                if t.is_partitioned() || t.parent.is_some() {
+                if t.has_family() {
                     partitions::cascade_column(w, env, &mut t, &name)?;
                     continue;
                 }

@@ -478,6 +478,9 @@ impl Owner {
             if t.parent.is_some() {
                 return no("ROW triggers with transition tables are not supported on partitions");
             }
+            if !t.parents.is_empty() {
+                return no("ROW triggers with transition tables are not supported on inheritance children");
+            }
         }
         if c.level == TriggerLevel::Row && c.events & TRIG_TRUNCATE != 0 {
             return no("TRUNCATE FOR EACH ROW triggers are not supported");
@@ -852,8 +855,8 @@ fn fire_matching_statement(
 /// Uruchamia pasujące wyzwalacze `AFTER ... FOR EACH ROW` dla jednego zapisanego wiersza; odkładane trafiają do `env.deferred`.
 pub fn fire_after_row(w: &mut WriteView, env: Env, item: &AfterRow, transitions: &Transitions) -> Result<()> {
     let t = &item.table;
-    if t.is_partitioned() {
-        return Ok(()); // wyzwalacze wierszowe mają partycje; ten wpis niesie wiersze dla tabel przejściowych
+    if t.has_leaves() {
+        return Ok(()); // wyzwalacze wierszowe mają partycje i tabele rodziny; ten wpis niesie wiersze dla tabel przejściowych
     }
     let mut buf = Vec::new();
     for tr in t.triggers.iter().filter(|tr| matches_event(tr, TriggerTiming::After, TriggerLevel::Row, item.event, &item.updated_cols)) {

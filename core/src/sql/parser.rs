@@ -881,6 +881,8 @@ mod xml;
 pub mod plpgsql;
 
 struct Parser<'a> {
+    /// Patrz [`TableRef::oid`].
+    oid: bool,
     sql: &'a str,
     toks: Vec<Token>,
     i: usize,
@@ -943,7 +945,9 @@ fn function(name: &str, args: Vec<Expr>, pos: usize) -> Expr {
 
 impl<'a> Parser<'a> {
     fn new(sql: &'a str) -> Result<Parser<'a>> {
-        Ok(Parser { sql, toks: tokenize(sql)?, i: 0, depth: 0, outer: 0, params: 0, sequences: false, notifies: false, srfs: 0, lock: None, tallest: 0, no_subquery: None, tables: Vec::new(), ignored: Vec::new(), sequence_name: None, neutral: false })
+        let toks = tokenize(sql)?;
+        let oid = toks.iter().any(|t| matches!(&t.tok, Tok::Word(s) | Tok::Quoted(s) if s == "tableoid"));
+        Ok(Parser { sql, toks, oid, i: 0, depth: 0, outer: 0, params: 0, sequences: false, notifies: false, srfs: 0, lock: None, tallest: 0, no_subquery: None, tables: Vec::new(), ignored: Vec::new(), sequence_name: None, neutral: false })
     }
 
     // ------------------------------------------------------------ tokeny
@@ -1173,7 +1177,7 @@ impl<'a> Parser<'a> {
             true => Some(self.name()?.text),
             false => self.alias(&["set", "values", "overriding", "default"])?,
         };
-        Ok(TableRef { name, alias, columns: Vec::new(), only, sample: None })
+        Ok(TableRef { name, alias, columns: Vec::new(), only, oid: self.oid, sample: None })
     }
 
     /// Typ kolumny albo rzutowania; `typ[]`, `typ[n][]`, `typ ARRAY`, `typ ARRAY[n]` to tablica (rozmiary
@@ -2984,7 +2988,11 @@ impl<'a> Parser<'a> {
             })?;
         }
         self.expect_op(")")?;
-        self.reject(&["inherits"])?;
+        if self.eat_kw("inherits") {
+            self.expect_op("(")?;
+            t.inherits = self.comma_list(Self::object_name)?;
+            self.expect_op(")")?;
+        }
         t.partition_by = self.partition_by()?;
         self.table_storage()?;
         t.on_commit = self.on_commit()?;
@@ -3238,6 +3246,9 @@ impl<'a> Parser<'a> {
             if self.eat_kws(&["not", "null"]) {
                 if nullable {
                     return Err(conflict());
+                }
+                if self.is_kw("no") {
+                    return Err(self.unsupported("NOT NULL NO INHERIT"));
                 }
                 col.not_null = true;
             } else if self.eat_kw("null") {
@@ -4821,6 +4832,12 @@ impl<'a> Parser<'a> {
             let _ = self.eat_kw("concurrently") || self.eat_kw("finalize");
             return Ok(Alter::Detach(name));
         }
+        if self.eat_kw("inherit") {
+            return Ok(Alter::Inherit(self.object_name()?));
+        }
+        if self.eat_kws(&["no", "inherit"]) {
+            return Ok(Alter::NoInherit(self.object_name()?));
+        }
         if self.eat_kws(&["validate", "constraint"]) {
             return Ok(Alter::Validate(self.name()?));
         }
@@ -5047,10 +5064,8 @@ impl<'a> Parser<'a> {
         let e = self.without_subqueries("check constraint", Self::expr)?;
         let text = self.sql[start..self.toks[self.i - 1].end].to_string();
         self.expect_op(")")?;
-        if self.is_kw("no") {
-            return Err(self.unsupported("NO INHERIT"));
-        }
-        t.checks.push((name, e, text));
+        let no_inherit = self.eat_kws(&["no", "inherit"]);
+        t.checks.push(CheckSpec { name, expr: e, text, no_inherit });
         Ok(())
     }
 
@@ -5357,7 +5372,7 @@ impl<'a> Parser<'a> {
             true => Some(self.name()?.text),
             false => self.alias(&["using"])?,
         };
-        let table = TableRef { name, alias, columns: Vec::new(), only, sample: None };
+        let table = TableRef { name, alias, columns: Vec::new(), only, oid: self.oid, sample: None };
         self.expect_kw("using")?;
         let (source, _) = self.table_item()?;
         self.expect_kw("on")?;
@@ -5429,7 +5444,7 @@ impl<'a> Parser<'a> {
         Ok(Merge { table, source, on, clauses, returning: self.returning()? })
     }
 
-    /// `ONLY` i `*` dotyczą dziedziczenia tabel, którego nie ma – oba warianty znaczą to samo.
+    /// `ONLY` przy każdej tabeli osobno; `*` nic nie zmienia.
     fn truncate(&mut self) -> Result<Statement> {
         self.advance();
         self.eat_kw("table");
@@ -5646,7 +5661,7 @@ impl<'a> Parser<'a> {
         let pos = self.pos();
         self.advance();
         let (name, only) = self.only_table()?;
-        let table = TableRef { name, alias: None, columns: Vec::new(), only, sample: None };
+        let table = TableRef { name, alias: None, columns: Vec::new(), only, oid: self.oid, sample: None };
         if !table.system() {
             self.tables.push(table.name.name.text.clone());
         }

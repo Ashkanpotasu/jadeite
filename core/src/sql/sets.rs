@@ -146,6 +146,9 @@ fn derived(visible: &str, names: &[Name], columns: Vec<ColumnInfo>, derivs: &[De
             enum_def: None,
             shape: derivs.get(i).and_then(|d| if let Derivation::Fields(s) = d { Some(s.clone()) } else { None }),
             comment: None,
+            inherited: false,
+            null_inherited: false,
+            null_no_inherit: false,
         }
     };
     let columns = columns.into_iter().enumerate().map(column).collect();

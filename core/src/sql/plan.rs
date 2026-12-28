@@ -622,10 +622,7 @@ impl<'a> Context<'a> {
             let (table, rows) = self.session.system(&t.name)?;
             (t.alias.is_none().then(|| table.schema.clone()), names(Arc::new(table))?, NodeKind::Rows(Arc::new(rows)))
         } else {
-            let found = match self.session.table(&t.name) {
-                Ok(table) if t.only && table.is_partitioned() => Ok(Arc::new(table.alone())),
-                found => found,
-            };
+            let found = self.session.table(&t.name).map(|table| Table::named(table, t));
             let (rel_schema, rel_name, table, kind) = match found {
                 // jak w PostgreSQL: widok bez danych można wymienić w innym widoku, ale nie czytać
                 Ok(table) if table.materialized == Some(false) && self.session.recorder().is_none() => {
@@ -891,7 +888,7 @@ fn star<'a>(tables: &'a [ScopeTable<'a>], merged: &'a [Merged]) -> impl Iterator
     tables.iter().flat_map(move |t| {
         let first = merged.iter().filter(|m| m.before == t.offset).map(|m| (Shown::Merged(m), m.name.as_str()));
         let hidden = |i: usize| merged.iter().any(|m| m.hides.contains(&(t.offset + i)));
-        let own = t.table.columns.iter().enumerate().filter(move |(i, _)| !hidden(*i));
+        let own = t.table.columns[..t.table.width()].iter().enumerate().filter(move |(i, _)| !hidden(*i));
         first.chain(own.map(move |(i, c)| (Shown::Column(t, i), c.name.as_str())))
     })
 }

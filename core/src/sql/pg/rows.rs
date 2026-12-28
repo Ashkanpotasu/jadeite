@@ -282,6 +282,11 @@ pub fn rules(d: &Dump) -> Vec<(u32, usize)> {
     d.views.iter().enumerate().map(|(i, v)| (hashed(&["rule", &v.schema, &v.name]), i)).collect()
 }
 
+/// Ilu rodziców tabeli `t` spełnia warunek (np. ma tę samą kolumnę)?
+fn parents_with(d: &Dump, t: &Table, has: impl Fn(&Table) -> bool) -> i16 {
+    t.parents.iter().filter(|(s, n)| d.tables.iter().any(|p| p.same_as(s, n) && has(p))).count() as i16
+}
+
 /// Jedna kolumna tabeli, widoku albo indeksu.
 /// Czy część indeksu `n` to kolumna tablicowa?
 fn array_part(d: &Dump, r: Rel, n: usize) -> bool {
@@ -637,7 +642,7 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                     i2(table.map_or(0, |t| t.checks.len())),
                     b(matches!(kind, 'v' | 'm')),
                     b(triggers || table.is_some_and(|t| !t.foreign.is_empty() || targets.contains(&(&t.schema, &t.name)))),
-                    b(table.and_then(|t| t.scheme.as_ref()).is_some_and(|s| !s.children.is_empty())),
+                    b(table.is_some_and(|t| !t.children.is_empty() || t.scheme.as_ref().is_some_and(|s| !s.children.is_empty()))),
                     b(table.is_some_and(|t| t.row_security)),
                     b(table.is_some_and(|t| t.force_security)),
                     b(table.is_none_or(|t| t.materialized != Some(false))),
@@ -659,6 +664,7 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                     let ty = d.type_row(a.ty);
                     let of = a.of.map(|(i, n)| (&d.tables[i], &d.tables[i].columns[n]));
                     let part = of.is_some_and(|(t, _)| t.parent.is_some());
+                    let parents = of.map_or(0, |(t, c)| parents_with(d, t, |p| p.column(&c.name).is_some()));
                     let identity = match of.and_then(|(_, c)| c.identity.as_ref()) {
                         Some(Identity::Always) => t("a"),
                         Some(Identity::ByDefault) => t("d"),
@@ -685,8 +691,8 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                         b(of.is_some_and(|(t, c)| column_default(t, c).is_some()) || view_default(d, r.is, n).is_some()),
                         identity,
                         t(generated),
-                        b(!part),
-                        i2(i16::from(part)),
+                        b(!part && !of.is_some_and(|(_, c)| c.inherited)),
+                        i2(parents.max(i16::from(part))),
                         o(a.collation),
                         acl.unwrap_or(Value::Null),
                     ]);
@@ -958,6 +964,7 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                 let (mut index, mut target, mut target_columns, mut operators, mut text) = (0, 0, Value::Null, Value::Null, Value::Null);
                 let mut keys: Vec<usize> = Vec::new();
                 let mut actions = [c(' '), c(' '), c(' ')];
+                let (mut parents, mut local, mut passed) = (0, true, true);
                 match (k.is, table) {
                     (Rule::Key(_), Some(t)) => {
                         (kind, keys, inherited) = ('p', t.primary_key.clone(), t.pk_parent.is_some());
@@ -1007,8 +1014,21 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                         keys.sort_unstable();
                         keys.dedup();
                         (valid, inherited, text) = (!x.not_valid, x.origin != catalog::Origin::Own, t(&x.text));
+                        if !table.parents.is_empty() {
+                            (parents, local) = (parents_with(d, table, |p| p.checks.iter().any(|y| y.name == x.name && !y.no_inherit)), x.origin != catalog::Origin::Parent);
+                            inherited = false;
+                        }
+                        passed = !x.no_inherit;
                     }
-                    (Rule::NotNull(_, j), Some(t)) => (kind, keys, inherited) = ('n', vec![j], t.parent.is_some()),
+                    (Rule::NotNull(_, j), Some(t)) => {
+                        (kind, keys, inherited) = ('n', vec![j], t.parent.is_some());
+                        let c = &t.columns[j];
+                        if !t.parents.is_empty() {
+                            let passes = |p: &Table| p.column(&c.name).is_some_and(|i| p.columns[i].not_null && !p.columns[i].null_no_inherit);
+                            (parents, local) = (parents_with(d, t, passes), !c.null_inherited);
+                        }
+                        passed = !c.null_no_inherit;
+                    }
                     (Rule::Domain(i, j), _) => {
                         let x = &d.types.domains[i].checks[j];
                         (valid, text) = (x.validated, t(&x.expr));
@@ -1034,9 +1054,9 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                     update,
                     delete,
                     matching,
-                    b(!inherited),
-                    i2(i16::from(inherited)),
-                    b(!matches!(kind, 'c' | 'n')),
+                    b(local && !inherited),
+                    i2(parents.max(i16::from(inherited))),
+                    b(!matches!(kind, 'c' | 'n') || !passed),
                     b(period),
                     self::numbers(&keys),
                     target_columns,
@@ -1247,6 +1267,11 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                 let parent = Some(d.parent_of(r)).filter(|n| *n != 0);
                 if let Some(n) = parent {
                     out.push([o(r.oid), o(n), i4(1), b(false)]);
+                }
+                if let Rel::Table(i) = r.is {
+                    for (n, (schema, name)) in d.tables[i].parents.iter().enumerate() {
+                        out.push([o(r.oid), o(d.relation_oid(schema, name)), i4(n as i32 + 1), b(false)]);
+                    }
                 }
             }
         }

@@ -540,12 +540,28 @@ fn random_queries_match_tables_without_indexes() {
         } else {
             db.execute(&format!("CREATE TABLE ti (id INT PRIMARY KEY, {})", cols.join(", ")), &[]).unwrap();
         }
+        // a co trzecia z pozostałych ma dzieci: jedno z własnymi kolumnami, drugie z kolumnami w odwrotnej kolejności
+        let heirs: &[&str] = if !split && rng.below(3) == 0 {
+            let back: Vec<String> = cols.iter().rev().cloned().collect();
+            for sql in [
+                "CREATE TABLE ti_1 (own INT DEFAULT 1, PRIMARY KEY (id)) INHERITS (ti)".to_string(),
+                format!("CREATE TABLE ti_2 ({}, own TEXT, id INT PRIMARY KEY)", back.join(", ")),
+                "ALTER TABLE ti_2 INHERIT ti".to_string(),
+            ] {
+                db.execute(&sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+            &["ti", "ti_1", "ti_2"]
+        } else {
+            &["ti"]
+        };
         // Przy ponad 64 kolumnach zapytanie czyta zawsze wszystkie, więc porównanie sprawdza też pomijanie niepotrzebnych.
         let filler: String = (0..65).map(|i| format!(", f{i} INT")).collect();
         db.execute(&format!("CREATE TABLE tn (id INT, {}{filler})", cols.join(", ")), &[]).unwrap();
         for ix in INDEXES {
             if rng.below(4) != 0 {
-                db.execute(&ix.replace("{T}", "ti"), &[]).unwrap();
+                for t in heirs {
+                    db.execute(&ix.replace("{T}", t), &[]).unwrap();
+                }
             }
         }
         // losowe kierunki i kolejność części; `id` (klucz główny) może stać w każdym miejscu
@@ -558,14 +574,18 @@ fn random_queries_match_tables_without_indexes() {
             }
             let key: Vec<String> = parts.iter().map(|c| format!("{c}{}{}{}", if matches!(*c, "s" | "sc" | "sp" | "c") { rng.pick(&["", " COLLATE ci", " COLLATE \"C\"", " COLLATE \"pl-x-icu\""]) } else { "" }, rng.pick(&["", " DESC"]), rng.pick(&["", "", " NULLS FIRST", " NULLS LAST"]))).collect();
             let unique = if !split && parts.contains(&"id") { rng.pick(&["", "UNIQUE "]) } else { "" };
-            let sql = format!("CREATE {unique}INDEX ON ti ({}){}", key.join(", "), rng.pick(&["", "", " INCLUDE (s, n)"]));
-            db.execute(&sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let include = rng.pick(&["", "", " INCLUDE (s, n)"]);
+            for t in heirs {
+                let sql = format!("CREATE {unique}INDEX ON {t} ({}){}", key.join(", "), include);
+                db.execute(&sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
         }
         let n = 20 + rng.below(150);
         for id in 0..n {
             let v = row_values(&mut rng, id * 3);
-            for t in ["ti", "tn"] {
-                db.execute(&format!("INSERT INTO {t} VALUES ({v})"), &[]).unwrap();
+            let names = COLS.iter().map(|c| c.name).collect::<Vec<_>>().join(", ");
+            for t in [heirs[rng.below(heirs.len())], "tn"] {
+                db.execute(&format!("INSERT INTO {t} (id, {names}) VALUES ({v})"), &[]).unwrap();
             }
         }
         for (t, v) in [("ti", "vi"), ("tn", "vn")] {

@@ -2581,6 +2581,12 @@ impl<'a> Binder<'a> {
     #[inline(never)]
     fn table_oid(&self, t: &ScopeTable, name: &Name) -> Result<Option<(Bound, DataType, Derivation)>> {
         let (Some(s), "tableoid", false) = (self.session, name.text.as_str(), t.table.schema.is_empty()) else { return Ok(None) };
+        if t.table.oid_column {
+            return Ok(Some((Bound::Column(t.offset + t.table.width()), DataType::Oid, Derivation::None)));
+        }
+        if t.table.leaves.as_ref().is_some_and(|l| l.family().is_some()) {
+            return Err(sql_err_at("0A000", "tableoid is not supported here for a table with inheritance children", name.pos));
+        }
         // opis z FROM bywa złożony z kolumn podzapytania albo widoku; prawdziwa tabela ma korzeń albo definicję partycji
         if t.table.root == 0 && t.table.scheme.is_none() && t.table.schema != "pg_catalog" {
             return Ok(None);

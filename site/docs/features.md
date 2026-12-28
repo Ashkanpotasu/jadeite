@@ -36,6 +36,7 @@ does not support gives an error, usually `0A000` (feature not supported). See th
 | Roles (0.13.0) | `CREATE` / `ALTER` / `DROP ROLE`, `GRANT role TO role`, `SET ROLE`, `SET SESSION AUTHORIZATION`, `current_user`, `session_user`, `pg_has_role` |
 | Privileges (0.13.0) | `GRANT` / `REVOKE` on tables, columns, sequences, functions, types, schemas and the database, `WITH GRANT OPTION`, `PUBLIC`, `OWNER TO`, `ALTER DEFAULT PRIVILEGES`, `SECURITY DEFINER`, `security_invoker` views, `REASSIGN OWNED`, `DROP OWNED`, `has_table_privilege(...)` and similar functions, `information_schema.table_privileges`; see [Roles and privileges](#roles-and-privileges) |
 | Partitioned tables (0.13.0) | `PARTITION BY RANGE` / `LIST` / `HASH`, `PARTITION OF`, `DEFAULT` partitions, several levels, `ATTACH` / `DETACH PARTITION`; see [Partitioned tables](#partitioned-tables) |
+| Table inheritance (0.15.0) | `INHERITS (a, b)`, `ONLY`, `ALTER TABLE ... INHERIT` / `NO INHERIT`, `CHECK (...) NO INHERIT`; see [Table inheritance](#table-inheritance) |
 | Row-level security (0.13.0) | `CREATE` / `ALTER` / `DROP POLICY` (`FOR`, `TO`, `AS RESTRICTIVE`, `USING`, `WITH CHECK`), `ENABLE` / `FORCE ROW LEVEL SECURITY`, `BYPASSRLS`, `row_security`, `row_security_active(...)`; see [Row-level security](#row-level-security) |
 | Scrollable results | JDBC `TYPE_SCROLL_INSENSITIVE` (0.10.0) |
 | Metadata | `information_schema` across all schemas (tables, columns, constraints, sequences, views, routines, triggers, collations...); JDBC `DatabaseMetaData` includes `getFunctions`, `getFunctionColumns`, `getProcedures`, `getProcedureColumns` (0.9.0) and schema-aware `getIndexInfo` / key metadata (0.10.0) |
@@ -154,6 +155,28 @@ DROP TABLE event_2026_01;                                           -- removes a
 - A primary key or unique constraint must contain the partition key, as in PostgreSQL.
 - The key can also be an expression with your own `IMMUTABLE` function: `PARTITION BY LIST (region(code))`.
 - `ALTER TABLE event DETACH PARTITION event_2026_01` turns a partition into an ordinary table without copying rows, and `ATTACH PARTITION` does the opposite after checking them.
+
+### Table inheritance
+
+Since 0.15.0. A table can take the columns of another table and add its own:
+
+```sql
+CREATE TABLE vehicle (id int PRIMARY KEY, name text NOT NULL);
+CREATE TABLE car (doors int, PRIMARY KEY (id)) INHERITS (vehicle);
+
+INSERT INTO vehicle VALUES (1, 'bicycle');
+INSERT INTO car VALUES (2, 'Fiat', 5);
+
+SELECT id, name FROM vehicle;                     -- both rows
+SELECT id, name FROM ONLY vehicle;                -- the bicycle
+SELECT tableoid::regclass, name FROM vehicle;     -- vehicle, car
+UPDATE vehicle SET name = upper(name);            -- changes both tables
+```
+
+- Columns, defaults, `NOT NULL` and `CHECK` constraints are inherited. Indexes, primary keys, unique constraints, foreign keys, triggers and policies are not, as in PostgreSQL: create them on every table that needs them. This also means that the same `id` can appear in `vehicle` and `car`, and a foreign key that references `vehicle` does not see the rows of `car`.
+- `INSERT` and `COPY` always use the named table.
+- `ALTER TABLE vehicle ADD COLUMN ...` and other changes of columns and `CHECK` constraints also change the children. `DROP TABLE vehicle` needs `CASCADE` when it has children.
+- To split one large table into parts, use [partitioned tables](#partitioned-tables). `SINGLE_TABLE` and `JOINED` of Hibernate do not need table inheritance.
 
 ### System catalog
 

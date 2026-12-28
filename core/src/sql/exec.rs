@@ -388,7 +388,7 @@ impl<'a> Env<'a> {
     /// Cel z instrukcji, z uwzględnieniem `ONLY`.
     fn named<P: PageRead>(&self, p: &mut P, t: &TableRef) -> Result<Relation> {
         Ok(match self.relation(p, &t.name)? {
-            Relation::Table(found) if t.only && found.is_partitioned() => Relation::Table(Arc::new(found.alone())),
+            Relation::Table(found) => Relation::Table(Table::named(found, t)),
             r => r,
         })
     }
@@ -2060,7 +2060,7 @@ fn target_column(t: &Table, n: &Name) -> Result<usize> {
 
 /// Kolumny, do których wstawia INSERT (bez listy – wszystkie).
 fn insert_targets(shape: &Table, names: Option<&[Name]>, paths: &[Vec<Subscript>]) -> Result<Vec<usize>> {
-    let Some(names) = names else { return Ok((0..shape.columns.len()).collect()) };
+    let Some(names) = names else { return Ok((0..shape.width()).collect()) };
     let mut out = Vec::with_capacity(names.len());
     for (i, n) in names.iter().enumerate() {
         let c = target_column(shape, n)?;
@@ -2606,17 +2606,25 @@ fn check_unmodified(w: &mut WriteView, env: Env, t: &Table, key: &[u8], old: &[V
     if !env.private && !w.has_private_schema() && !env.shared.objects.has_writing_objects(w, false)? {
         return Ok(());
     }
-    let (t, key) = partition::place(t, key)?;
-    let now = BTree::new(&mut *w, t.tree()).get(key)?;
+    let (leaf, key) = partition::place(t, key)?;
+    let now = BTree::new(&mut *w, leaf.tree()).get(key)?;
+    if t.leaves.as_ref().is_some_and(|l| l.family().is_some()) {
+        // potomek może mieć dodatkowe kolumny: ich zmianę zachowa zapis, bo bierze resztę wiersza prosto z tabeli
+        let now = now.map(|bytes| decode_row(leaf, key, &bytes)).transpose()?;
+        let same = now.is_some_and(|now| now.iter().zip(&old[..t.width()]).all(|(a, b)| a == b || a.to_string() == b.to_string())); // NaN
+        return if same { Ok(()) } else { Err(already_modified(op)) };
+    }
+    let t = leaf;
     let same = match now {
         Some(bytes) => encode_row(t, &decode_row(t, key, &bytes)?) == encode_row(t, old),
         None => false,
     };
-    if same {
-        return Ok(());
-    }
-    Err(sql_err("27000", format!("tuple to be {op} was already modified by an operation triggered by the current command"))
-        .with_hint("Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows."))
+    if same { Ok(()) } else { Err(already_modified(op)) }
+}
+
+fn already_modified(op: &str) -> Error {
+    sql_err("27000", format!("tuple to be {op} was already modified by an operation triggered by the current command"))
+        .with_hint("Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.")
 }
 
 /// Aktualizuje pojedynczy kolidujący wiersz w `ON CONFLICT DO UPDATE` (wraz z indeksami). Zwraca nowy klucz wiersza.
@@ -2656,7 +2664,7 @@ pub(super) fn update_one_row(
 }
 
 fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
-    let relation = env.named(w, &ins.table)?;
+    let relation = env.relation(w, &ins.table.name)?;
     let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let b = env.binder(&session);
     let target = Target::new(relation, &b, view::Op::Insert)?;
@@ -3270,9 +3278,9 @@ pub struct InsertPlan {
 }
 
 fn shared_insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Option<InsertPlan>> {
-    let Relation::Table(t) = env.named(w, &ins.table)? else { return Ok(None) };
+    let Relation::Table(t) = env.relation(w, &ins.table.name)? else { return Ok(None) };
     // plan z pamięci nie pyta o uprawnienia do kolumn ani nie ukrywa szczegółów błędów; nie zna też partycji
-    if t.is_partitioned() || t.parent.is_some() || t.triggers.iter().any(|tr| !tr.disabled) || env.limited(w, &t)? || !env.shared.objects.allows(w, false, || Object::table(&t), privileges::SELECT | privileges::INSERT)? {
+    if t.has_leaves() || t.parent.is_some() || t.triggers.iter().any(|tr| !tr.disabled) || env.limited(w, &t)? || !env.shared.objects.allows(w, false, || Object::table(&t), privileges::SELECT | privileges::INSERT)? {
         return Ok(None);
     }
     if ins.rows.is_empty() || !ins.paths.is_empty() {
@@ -3344,7 +3352,7 @@ fn shared_insert(w: &mut WriteView, env: Env, ins: &Insert) -> Result<Option<Ins
 fn shared_modify(w: &mut WriteView, env: Env, table: &TableRef, update: Option<&Update>, filter: Option<&Expr>) -> Result<Option<ChangeKind>> {
     let Relation::Table(t) = env.named(w, table)? else { return Ok(None) };
     let right = if update.is_some() { privileges::UPDATE } else { privileges::DELETE };
-    if t.is_partitioned() || t.parent.is_some() || t.triggers.iter().any(|tr| !tr.disabled) || env.limited(w, &t)? || !env.shared.objects.allows(w, false, || Object::table(&t), privileges::SELECT | right)? {
+    if t.has_leaves() || t.parent.is_some() || t.triggers.iter().any(|tr| !tr.disabled) || env.limited(w, &t)? || !env.shared.objects.allows(w, false, || Object::table(&t), privileges::SELECT | right)? {
         return Ok(None);
     }
     let target = Target::plain(t.clone());
@@ -3752,7 +3760,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
         None => None,
     };
     let mut spots = Spots::new(&t, &columns, instead)?;
-    if spots.row_by_row() || !t.is_partitioned() && target.runner(w, env, Event::Update, &columns)?.is_some() {
+    if spots.row_by_row() || !t.has_leaves() && target.runner(w, env, Event::Update, &columns)?.is_some() {
         let mut candidates = Vec::new();
         {
             let read_eval = &mut read_from(&mut own_eval, read);
@@ -3907,7 +3915,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
     if eval_volatile {
         rows.iter().try_for_each(|(key, old, _)| check_unmodified(w, env, &t, key, old, "updated"))?;
     }
-    if t.is_partitioned() {
+    if t.has_leaves() {
         let changes = spots.update(w, env, rows)?;
         spots.settle(w, env, changes, &mut effects)?;
     } else {
@@ -3937,7 +3945,7 @@ fn clears<'r, P: PageRead>(p: &mut P, env: Env, relation: &'r Relation) -> Resul
         && env.changes.is_none()
         && !t.triggers.iter().any(|tr| !tr.disabled)
         && !env.limited(p, t)?
-        && !t.is_partitioned()
+        && !t.has_leaves()
         && !rowlock::drafting() // wyczyszczenia całego drzewa nie da się odtworzyć z brudnopisu
         && !foreign::is_referenced(p, env, t)?
     {
@@ -4010,7 +4018,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
     let after_row = trigger::has_after_row(&t, Event::Delete, &[]);
     let no_columns = Arc::default();
     let instead = target.instead().is_some();
-    if t.is_partitioned() || target.runner(w, env, Event::Delete, &[])?.is_some() {
+    if t.has_leaves() || target.runner(w, env, Event::Delete, &[])?.is_some() {
         let mut spots = Spots::new(&t, &[], instead)?;
         let eval_volatile = calls_writer(w, env, filter.iter().chain(&rest), from.is_some() || instead || target.has_subquery())?;
         let mut own_eval = late_snapshot(w, read, eval_volatile)?;
@@ -4066,13 +4074,13 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
         let mut deleted = Vec::new();
         let mut count = 0u64;
         for (key, row, ret) in candidates {
-            let Some(at) = spots.delete(w, env, &key, &row)? else { continue };
+            let Some(change) = spots.delete(w, env, &key, &row)? else { continue };
             if !returning.items.is_empty() {
                 returning.add(&ret, Some(&ret), None)?;
             }
             count += 1;
             if !instead {
-                deleted.push(Change::at(at, Some(row), None));
+                deleted.push(Change { old: Some(row), ..change });
             }
         }
         let mut effects = Effects::default();
@@ -4745,7 +4753,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         return Err(merge_twice());
                     }
                     let (ref key, ref old) = target_rows[ti];
-                    let Some(at) = spots.delete(w, env, key, old)? else { continue };
+                    let Some(change) = spots.delete(w, env, key, old)? else { continue };
                     affected[ti] = !instead;
                     if !returning.items.is_empty() {
                         let mut ret = Vec::with_capacity(ext + source_width + 1);
@@ -4755,7 +4763,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         returning.add(&ret, Some(&target_exts[ti]), None)?;
                     }
                     if !instead {
-                        written.push(Change::at(at, Some(old.clone()), None));
+                        written.push(Change { old: Some(old.clone()), ..change });
                     }
                     count += 1;
                     merged[2] += 1;
@@ -4901,7 +4909,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                 _ if env.is_touched(&t, key) => return Err(merge_twice()),
                 BoundMergeAction::Delete => {
                     enforce(w, read, env, &t, &limits.old_delete, Subject::Target, old)?;
-                    let Some(at) = spots.delete(w, env, key, old)? else { continue };
+                    let Some(change) = spots.delete(w, env, key, old)? else { continue };
                     if !returning.items.is_empty() {
                         let mut ret = Vec::with_capacity(ext + source_width + 1);
                         ret.extend_from_slice(&target_exts[ti]);
@@ -4910,7 +4918,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
                         returning.add(&ret, Some(&target_exts[ti]), None)?;
                     }
                     if !instead {
-                        written.push(Change::at(at, Some(old.clone()), None));
+                        written.push(Change { old: Some(old.clone()), ..change });
                     }
                     count += 1;
                     merged[2] += 1;
