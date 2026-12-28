@@ -148,6 +148,8 @@ fn passwords() {
     fails(s, "SELECT gen_salt('foo')", "22023", "gen_salt: Unknown salt algorithm");
     fails(s, "SELECT gen_salt('bf', 3)", "22023", "gen_salt: Incorrect number of rounds");
     fails(s, "SELECT gen_salt('xdes', 100)", "22023", "gen_salt: Incorrect number of rounds");
+    fails(s, "SELECT gen_salt('md5', 5)", "22023", "gen_salt: Incorrect number of rounds");
+    assert_eq!(one(s, "SELECT length(gen_salt('des', 25)), length(gen_salt('md5', 1000))"), "2|11");
     fails(s, "SELECT crypt('x', '$2a$05$short')", "22023", "invalid salt");
     fails(s, "SELECT crypt('x', '')", "22023", "invalid salt");
 }
@@ -357,6 +359,12 @@ fn stored_expressions() {
         s.execute(sql, &[]).unwrap();
     }
     assert_eq!(one(&mut s, "SELECT length(public.gen_random_uuid()::text), pgp_sym_decrypt(pgp_sym_encrypt('a', 'b'), 'b')"), "36|a");
+    // opis funkcji musi zgadzać się z rozszerzeniem, inaczej pliku nie dałoby się otworzyć
+    for sql in ["ALTER FUNCTION public.gen_random_uuid() STRICT", "ALTER FUNCTION digest(text, text) CALLED ON NULL INPUT"] {
+        assert_eq!(s.execute(sql, &[]).unwrap_err().sqlstate(), "0A000", "{sql}");
+    }
+    s.execute("ALTER FUNCTION public.gen_random_uuid() CALLED ON NULL INPUT", &[]).unwrap();
+    db.check_integrity().unwrap();
     s.execute("DROP EXTENSION pgcrypto", &[]).unwrap();
     s.execute("INSERT INTO after (n) VALUES (2)", &[]).unwrap();
     // reszta funkcji tworzy zależności jak każda inna

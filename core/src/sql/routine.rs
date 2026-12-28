@@ -2028,8 +2028,9 @@ pub fn alter(w: &mut WriteView, env: Env, target: &FunctionRef, kind: RoutineKin
     if options.rows && !f.set {
         return Err(sql_err("22023", "ROWS is not applicable when function does not return a set"));
     }
-    if f.native().is_some() && options.strict == Some(false) {
-        return Err(sql_err_at("0A000", format!("function {} of an extension must be strict", f.display_signature()), target.name.pos()));
+    if f.native().is_some() && options.strict == Some(!f.strict) {
+        let must = if f.strict { "must be" } else { "cannot be" };
+        return Err(sql_err_at("0A000", format!("function {} of an extension {must} strict", f.display_signature()), target.name.pos()));
     }
     let before = (f.volatility, f.strict);
     f.volatility = options.volatility.unwrap_or(f.volatility);

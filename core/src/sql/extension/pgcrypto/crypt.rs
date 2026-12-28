@@ -55,11 +55,17 @@ pub fn gen_salt(name: &str, rounds: i32) -> Result<String> {
         n if allowed.contains(&n) => Ok(n as u32),
         _ => Err(bad(Failure::SaltRounds)),
     };
+    // te dwa formaty mają stałą liczbę powtórzeń, więc wolno podać tylko ją
+    let fixed = |n: i32| if rounds == 0 || rounds == n { Ok(()) } else { Err(bad(Failure::SaltRounds)) };
     let r: [u8; 16] = random()?;
     let mut out = Vec::new();
     match name.to_ascii_lowercase().as_str() {
-        "des" => out.extend(r[..2].iter().map(|b| ALPHABET[usize::from(b & 0x3F)])),
+        "des" => {
+            fixed(25)?;
+            out.extend(r[..2].iter().map(|b| ALPHABET[usize::from(b & 0x3F)]));
+        }
         "md5" => {
+            fixed(1000)?;
             out.extend_from_slice(b"$1$");
             for t in r[..6].chunks(3) {
                 put(&mut out, u32::from_le_bytes([t[0], t[1], t[2], 0]), 4);

@@ -82,7 +82,7 @@ pub struct Call<'a> {
     pub query: &'a mut dyn FnMut(&str) -> Result<(Shape, Rows)>,
 }
 
-/// Funkcja rozszerzenia. Zawsze `STRICT`: `eval` nie dostaje NULL-i.
+/// Funkcja rozszerzenia. `eval` nie dostaje NULL-i, bo każda funkcja z argumentami jest `STRICT`.
 pub struct Def {
     /// Nazwa jednoznaczna w rozszerzeniu; `rozszerzenie/id` jest treścią funkcji w katalogu, więc nie wolno jej zmienić.
     pub id: &'static str,
@@ -111,7 +111,12 @@ impl Def {
             Output::Rows(_) => f.set && f.return_type == ReturnType::Record && f.row_of.is_some(),
             Output::Columns(list) => f.set && f.return_type == ReturnType::Record && f.row_of.is_none() && f.outs.iter().map(|c| c.1).eq(list.iter().map(|c| c.1)),
         };
-        f.strict && returned && f.params.len() == self.args.len() + self.columns().len() && f.types().eq(self.args.iter().map(|a| a.1))
+        f.strict == self.is_strict() && returned && f.params.len() == self.args.len() + self.columns().len() && f.types().eq(self.args.iter().map(|a| a.1))
+    }
+
+    /// Bez argumentów to bez znaczenia, ale PostgreSQL pokazuje `gen_random_uuid` jako jedyną, która nie jest `STRICT`.
+    fn is_strict(&self) -> bool {
+        self.symbol != "pg_random_uuid"
     }
 
     /// Parametry `OUT`.
@@ -461,7 +466,7 @@ fn install(w: &mut WriteView, env: Env, name: &Name, found: &Available, schema: 
             Output::Rows(of) => (ReturnType::Record, true, Some((schema.to_string(), of.to_string()))),
         };
         let head = Header { schema: schema.into(), name: d.name.into(), params, returns, set, row_of };
-        let mut f = Function::new(head, d.volatility, true, Language::Native, format!("{}/{}", found.name, d.id))?;
+        let mut f = Function::new(head, d.volatility, d.is_strict(), Language::Native, format!("{}/{}", found.name, d.id))?;
         f.oid = catalog::assigned(w, 0)?;
         catalog::save_function(w, &f)?;
         // jak w PostgreSQL należą do administratora, więc rola, która włączyła rozszerzenie, nie może ich zmieniać

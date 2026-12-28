@@ -2070,3 +2070,4 @@ Decyzje właściciela: generator jOOQ ma w 0.15.0 sam dopisywać rzutowanie (`bi
 - Testy: `tests/pgcrypto.rs` (także losowe psucie wiadomości, kluczy i pancerza oraz przerywanie długiego liczenia), rozszerzenie w `schema_changes.rs`, `corruption.rs` i `extreme_arguments.rs`, Java `FlywayTest`, plik `format31_extensions.jdt` (od nowa), sonda `pgcrypto.sql`.
 - Długi przebieg `schema_changes.rs`: 4 × 50 rund, ziarna 276100, 276200, 276300 i 276400, bez uwag.
 - Rozmiar: biblioteka dla macOS arm64 13,5 → 13,9 MB, po spakowaniu +170 KB, więc cały JAR z ośmioma bibliotekami urośnie o ok. 1,4 MB.
+- **Wyniki PostgreSQL z CI**: ze 128 instrukcji sondy różniły się trzy, poprawione: `gen_salt('des' | 'md5', n)` przyjmuje tylko własną stałą liczbę powtórzeń (25 i 1000), a `gen_random_uuid` jako jedyna funkcja rozszerzenia nie jest `STRICT`.
