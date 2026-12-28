@@ -51,7 +51,7 @@ class LtreeTest {
             assertEquals("ltxtquery", p.getParameterMetaData().getParameterTypeName(5));
             p.setInt(1, 1);
             p.setObject(2, "Top.Science.Astronomy", Types.OTHER);
-            p.setArray(3, c.createArrayOf("ltree", new Object[] {"Top.Science", null}));
+            p.setArray(3, c.createArrayOf("ltree", new Object[] {"Top.Science", "Lib.Physics"}));
             p.setObject(4, "Top.*{1,2}.Astro*", Types.OTHER);
             p.setObject(5, "Science & !Sport", Types.OTHER);
             p.addBatch();
@@ -65,7 +65,8 @@ class LtreeTest {
         }
         assertEquals(1, count(c, "path <@ ?", p -> p.setObject(1, "Top.Science", Types.OTHER)));
         assertEquals(1, count(c, "path ~ ?", p -> p.setObject(1, "Top.*.Astro*", Types.OTHER)));
-        assertEquals(1, count(c, "path ?? ?", p -> p.setArray(1, c.createArrayOf("lquery", new Object[] {"Top.Sport.*", null}))));
+        assertEquals(1, count(c, "path ?? ?", p -> p.setArray(1, c.createArrayOf("lquery", new Object[] {"Top.Sport.*", "Top.Music.*"}))));
+        assertThrows(SQLException.class, () -> count(c, "path ?? ?", p -> p.setArray(1, c.createArrayOf("lquery", new Object[] {"Top.Sport.*", null}))));
         assertEquals(1, count(c, "path @ ?", p -> p.setObject(1, "Astronomy & !Sport", Types.OTHER)));
         assertEquals(1, count(c, "tags @> ?", p -> p.setObject(1, "Top.Science.Physics", Types.OTHER)));
 
@@ -88,7 +89,7 @@ class LtreeTest {
             assertTrue(r.next());
             assertEquals("Top.Science.Astronomy", r.getString(1));
             assertEquals("Top.Science.Astronomy", r.getObject(1));
-            assertArrayEquals(new Object[] {"Top.Science", null}, (Object[]) r.getArray(2).getArray());
+            assertArrayEquals(new Object[] {"Top.Science", "Lib.Physics"}, (Object[]) r.getArray(2).getArray());
             assertEquals("Top.*{1,2}.Astro*", r.getString(3));
             assertEquals("Science & !Sport", r.getString(4));
             assertEquals(3, r.getInt(5));

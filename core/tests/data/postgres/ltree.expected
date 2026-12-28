@@ -1,0 +1,107 @@
+CREATE EXTENSION ltree;	
+SELECT ''::ltree;	
+SELECT 'Top.Science.Astronomy'::ltree;	Top.Science.Astronomy
+SELECT 'foo-bar.baz_1.alpha'::ltree;	foo-bar.baz_1.alpha
+SELECT 'Top.*{1,2}.sport*@'::lquery;	Top.*{1,2}.sport@*
+SELECT '!a|b%.c*{,3}'::lquery;	!a|b%.c*{,3}
+SELECT '*{0,}'::lquery;	*
+SELECT '*{,}'::lquery;	*
+SELECT 'a{1,1}'::lquery;	a{1}
+SELECT 'Europe & Russia* & !Transportation'::ltxtquery;	Europe & Russia* & !Transportation
+SELECT 'a & (b | c)'::ltxtquery;	a & ( b | c )
+SELECT '!(a | b)'::ltxtquery;	!( a | b )
+SELECT 'foo_bar@%*'::ltxtquery;	foo_bar%@*
+SELECT nlevel(repeat('a', 1000)::ltree);	1
+SELECT repeat('a', 1001)::ltree;	ERROR 42622
+SELECT '.a'::ltree;	ERROR 42601
+SELECT 'a.'::ltree;	ERROR 42601
+SELECT 'a..b'::ltree;	ERROR 42601
+SELECT 'a b'::ltree;	ERROR 42601
+SELECT 'a/b'::ltree;	ERROR 42601
+SELECT 'a..b'::lquery;	ERROR 42601
+SELECT 'a{2,1}'::lquery;	ERROR 42601
+SELECT 'a{}'::lquery;	ERROR 42601
+SELECT 'a{99999}'::lquery;	ERROR 54000
+SELECT '!'::lquery;	ERROR 42601
+SELECT ''::ltxtquery;	ERROR 42601
+SELECT '   '::ltxtquery;	ERROR 42601
+SELECT 'a &'::ltxtquery;	ERROR 42601
+SELECT '(a'::ltxtquery;	ERROR 42601
+SELECT 'a b'::ltxtquery;	ERROR 42601
+SELECT 'a.b'::ltree = 'a.b'::ltree;	t
+SELECT 'a.b'::ltree <> 'a.c'::ltree;	t
+SELECT 'a.b'::ltree < 'a.b.c'::ltree;	t
+SELECT 'a.c'::ltree < 'ab'::ltree;	t
+SELECT ''::ltree < 'a'::ltree;	t
+SELECT 'a'::lquery = 'a'::lquery;	ERROR 42883
+SELECT 'a'::ltxtquery = 'a'::ltxtquery;	ERROR 42883
+SELECT p FROM (VALUES ('b'::ltree), ('a.c'::ltree), ('ab'::ltree), ('a.b'::ltree), (''::ltree), ('a'::ltree), ('a.b.c'::ltree)) t(p) ORDER BY p;	\na\na.b\na.b.c\na.c\nab\nb
+SELECT nlevel(''::ltree);	0
+SELECT nlevel('Top.Child1.Child2'::ltree);	3
+SELECT subltree('Top.Child1.Child2'::ltree, 1, 2);	Child1
+SELECT subltree('Top.Child1.Child2'::ltree, 0, 0);	
+SELECT subltree('Top.Child1.Child2'::ltree, 2, 2);	
+SELECT subpath('Top.Child1.Child2'::ltree, 0, 2);	Top.Child1
+SELECT subpath('Top.Child1.Child2'::ltree, 1);	Child1.Child2
+SELECT subpath('Top.Child1.Child2'::ltree, -2, 1);	Child1
+SELECT subpath('Top.Child1.Child2'::ltree, 0, -1);	Top.Child1
+SELECT subpath('Top.Child1.Child2'::ltree, 3);	ERROR 22023
+SELECT subpath('Top.Child1.Child2'::ltree, 3, 0);	ERROR 22023
+SELECT subpath('Top.Child1.Child2'::ltree, -5, 1);	ERROR 22023
+SELECT index('0.1.2.3.5.4.5.6.8.5.6.8'::ltree, '5.6'::ltree);	6
+SELECT index('0.1.2.3.5.4.5.6.8.5.6.8'::ltree, '5.6'::ltree, 7);	9
+SELECT index('a.b.c.b.c'::ltree, 'b.c'::ltree, -2);	3
+SELECT index('a.b'::ltree, ''::ltree);	-1
+SELECT index('a.b'::ltree, 'z'::ltree);	-1
+SELECT text2ltree('Top.Science');	Top.Science
+SELECT ltree2text('Top.Science'::ltree);	Top.Science
+SELECT lca('1.2.3'::ltree, '1.2.3.4'::ltree);	1.2
+SELECT lca('1.2.3'::ltree, '1.2.5'::ltree, '1.2.8'::ltree);	1.2
+SELECT lca('a.b.1'::ltree, 'a.b.2'::ltree, 'a.b.3'::ltree, 'a.b.4'::ltree, 'a.b.5'::ltree, 'a.b.6'::ltree, 'a.b.7'::ltree, 'a.b.8'::ltree);	a.b
+SELECT lca(ARRAY['1.2.3'::ltree, '1.2.4'::ltree]);	1.2
+SELECT lca(ARRAY[]::ltree[]);	<NULL>
+SELECT lca(ARRAY['1.2'::ltree, NULL]);	ERROR 22004
+SELECT lca('1'::ltree, '1.2'::ltree);	
+SELECT 'Top.Science'::ltree @> 'Top.Science.Astronomy'::ltree;	t
+SELECT 'Top.Science.Astronomy'::ltree <@ 'Top.Science'::ltree;	t
+SELECT 'Top'::ltree @> 'Top'::ltree;	t
+SELECT 'Top.A'::ltree @> 'Top.B'::ltree;	f
+SELECT ''::ltree @> 'Top'::ltree;	t
+SELECT 'Top.Science.Astronomy'::ltree ~ 'Top.*{1,2}.Astro*'::lquery;	t
+SELECT 'Top.*{1,2}.Astro*'::lquery ~ 'Top.Science.Astronomy'::ltree;	t
+SELECT 'Top.Science.foo_bar_baz'::ltree ~ 'Top.*.foo_bar%'::lquery;	t
+SELECT 'Top.Science.foo_barbaz'::ltree ~ 'Top.*.foo_bar%'::lquery;	f
+SELECT 'foo1_bar2_baz'::ltree ~ '*.foo_bar%*'::lquery;	t
+SELECT 'foo1_br2_baz'::ltree ~ '*.foo_bar%*'::lquery;	f
+SELECT 'Top.Sport'::ltree ~ 'Top.!music.sport@'::lquery;	f
+SELECT 'Top.Science.Music'::ltree ? ARRAY['Top.Sport'::lquery, 'Top.*.music@'::lquery, NULL];	ERROR 22004
+SELECT ARRAY['Top.No'::lquery] ? 'Top.Science'::ltree;	f
+SELECT 'Top.Europe.Russia_East'::ltree @ 'Europe & Russia*% & !Transport'::ltxtquery;	t
+SELECT 'Europe & !Russia*'::ltxtquery @ 'Top.Europe.Russia'::ltree;	f
+SELECT 'a.b'::ltree || 'c.d'::ltree;	a.b.c.d
+SELECT 'a.b'::ltree || 'c.d'::text;	a.b.c.d
+SELECT 'a'::text || 'b.c'::ltree;	a.b.c
+SELECT ''::ltree || 'a'::ltree;	a
+SELECT ARRAY['Top.Science.Bio'::ltree, NULL, 'Top.Sport.Tennis'::ltree] @> 'Top.Science.Bio.Cell'::ltree;	ERROR 22004
+SELECT 'Top.Science.Bio.Cell'::ltree <@ ARRAY['Top.Science.Bio'::ltree, NULL, 'Top.Sport.Tennis'::ltree];	ERROR 22004
+SELECT ARRAY['Top.Science.Bio'::ltree, NULL, 'Top.Sport.Tennis'::ltree] <@ 'Top.Sport'::ltree;	ERROR 22004
+SELECT 'Top.Sport'::ltree @> ARRAY['Top.Science.Bio'::ltree, NULL, 'Top.Sport.Tennis'::ltree];	ERROR 22004
+SELECT ARRAY['Top.Science.Bio'::ltree, 'Top.Sport.Tennis'::ltree] ~ '*.tenn*@'::lquery;	t
+SELECT '*.tenn*@'::lquery ~ ARRAY['Top.Science.Bio'::ltree, 'Top.Sport.Tennis'::ltree];	t
+SELECT ARRAY['Top.Science.Bio'::ltree, 'Top.Sport.Tennis'::ltree] ? ARRAY['*.golf'::lquery, '*.Bio'::lquery];	t
+SELECT ARRAY['*.golf'::lquery, '*.Bio'::lquery] ? ARRAY['Top.Science.Bio'::ltree, 'Top.Sport.Tennis'::ltree];	t
+SELECT ARRAY['Top.Science.Bio'::ltree, 'Top.Sport.Tennis'::ltree] @ 'tennis@ & !golf'::ltxtquery;	t
+SELECT 'tennis@ & !golf'::ltxtquery @ ARRAY['Top.Science.Bio'::ltree, 'Top.Sport.Tennis'::ltree];	t
+SELECT ARRAY['Top.Science.Bio'::ltree, 'Top.Sport.Tennis'::ltree] ?@> 'Top.Science.Bio.Cell'::ltree;	Top.Science.Bio
+SELECT ARRAY['Top.Science.Bio'::ltree, 'Top.Sport.Tennis'::ltree] ?<@ 'Top.Sport'::ltree;	Top.Sport.Tennis
+SELECT ARRAY['Top.Science.Bio'::ltree, 'Top.Sport.Tennis'::ltree] ?~ '*.tenn*@'::lquery;	Top.Sport.Tennis
+SELECT ARRAY['Top.Science.Bio'::ltree, 'Top.Sport.Tennis'::ltree] ?@ 'tennis@'::ltxtquery;	Top.Sport.Tennis
+SELECT ARRAY['Top.Science.Bio'::ltree] ?@> 'Missing'::ltree;	<NULL>
+SELECT opcname FROM pg_opclass WHERE opcname IN ('ltree_ops', 'gist_ltree_ops', 'gist__ltree_ops') ORDER BY opcname;	gist__ltree_ops\ngist_ltree_ops\nltree_ops
+CREATE TABLE lt_t (id int PRIMARY KEY, p ltree, arr ltree[]);	
+CREATE INDEX lt_bt ON lt_t USING btree (p ltree_ops);	
+CREATE INDEX lt_gist ON lt_t USING gist (p gist_ltree_ops(siglen = 32));	
+CREATE INDEX lt_arr_gist ON lt_t USING gist (arr gist__ltree_ops(siglen = 32));	
+CREATE SCHEMA lt_ext;	
+ALTER EXTENSION ltree SET SCHEMA lt_ext;	
+DROP EXTENSION ltree CASCADE;	ERROR 22023

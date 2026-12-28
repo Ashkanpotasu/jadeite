@@ -29,7 +29,7 @@ fn validate_label(label: &str, what: &str) -> Result<()> {
         return Err(sql_err("42601", format!("{what} syntax error")));
     }
     if label.chars().count() > MAX_LABEL_CHARS {
-        return Err(sql_err("54000", "label is too long"));
+        return Err(sql_err("42622", "label is too long"));
     }
     if !label.chars().all(is_label_char) {
         return Err(sql_err("42601", format!("{what} syntax error")));
@@ -115,7 +115,7 @@ impl Ltree {
             Some(l) if l < 0 => n.saturating_add(l),
             Some(l) => start.saturating_add(l).min(n),
         };
-        if start < 0 || start > n || end < 0 || end > n || start > end {
+        if start < 0 || start >= n || end < 0 || end > n || start > end {
             return Err(sql_err("22023", "invalid positions"));
         }
         Ok(Ltree { labels: self.labels[start as usize..end as usize].to_vec() })
@@ -278,14 +278,14 @@ impl Variant {
 impl fmt::Display for Variant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.word)?;
-        if self.anyend {
-            f.write_str("*")?;
+        if self.sublexeme {
+            f.write_str("%")?;
         }
         if self.incase {
             f.write_str("@")?;
         }
-        if self.sublexeme {
-            f.write_str("%")?;
+        if self.anyend {
+            f.write_str("*")?;
         }
         Ok(())
     }
@@ -326,7 +326,7 @@ fn parse_quantifier(s: &str) -> Result<(u16, u16)> {
         if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
             return Err(sql_err("42601", "syntax error in quantifier"));
         }
-        p.parse::<u16>().map_err(|_| sql_err("42601", "quantifier value out of range"))
+        p.parse::<u16>().map_err(|_| sql_err("54000", "quantifier value out of range"))
     };
     let (low, high) = match inner.split_once(',') {
         None => {
@@ -359,6 +359,7 @@ pub struct LqueryItem {
     pub kind: LqueryKind,
     pub low: u16,
     pub high: u16,
+    pub explicit_quant: bool,
 }
 
 impl LqueryItem {
@@ -408,6 +409,7 @@ impl Lquery {
                     (seg, None)
                 }
             };
+            let explicit_quant = quant.is_some();
             let (kind, (low, high)) = if body == "*" {
                 (LqueryKind::Star, quant.unwrap_or((0, u16::MAX)))
             } else {
@@ -424,7 +426,7 @@ impl Lquery {
                 }
                 (LqueryKind::Labels { not, variants }, quant.unwrap_or((1, 1)))
             };
-            items.push(LqueryItem { kind, low, high });
+            items.push(LqueryItem { kind, low, high, explicit_quant });
         }
         Ok(Lquery { items })
     }
@@ -516,7 +518,7 @@ impl fmt::Display for Lquery {
                         }
                         write!(f, "{v}")?;
                     }
-                    if (it.low, it.high) != (1, 1) {
+                    if it.explicit_quant || (it.low, it.high) != (1, 1) {
                         write_quantifier(it.low, it.high, f)?;
                     }
                 }
@@ -711,9 +713,9 @@ fn write_ltxt(node: &LtxtNode, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         LtxtNode::Word(v) => write!(f, "{v}"),
         LtxtNode::Not(x) => match x.as_ref() {
             LtxtNode::And(..) | LtxtNode::Or(..) => {
-                f.write_str("!(")?;
+                f.write_str("!( ")?;
                 write_ltxt(x, f)?;
-                f.write_str(")")
+                f.write_str(" )")
             }
             _ => {
                 f.write_str("!")?;
@@ -722,17 +724,17 @@ fn write_ltxt(node: &LtxtNode, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         },
         LtxtNode::And(a, b) => {
             if matches!(a.as_ref(), LtxtNode::Or(..)) {
-                f.write_str("(")?;
+                f.write_str("( ")?;
                 write_ltxt(a, f)?;
-                f.write_str(")")?;
+                f.write_str(" )")?;
             } else {
                 write_ltxt(a, f)?;
             }
             f.write_str(" & ")?;
             if matches!(b.as_ref(), LtxtNode::Or(..)) {
-                f.write_str("(")?;
+                f.write_str("( ")?;
                 write_ltxt(b, f)?;
-                f.write_str(")")
+                f.write_str(" )")
             } else {
                 write_ltxt(b, f)
             }

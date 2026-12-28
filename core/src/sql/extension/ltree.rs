@@ -8,7 +8,7 @@ use super::super::base_type::BaseKind;
 use super::super::ltree::{Lquery, Ltree, Ltxtquery};
 use super::super::types::{ArrayType, DataType, Value};
 use super::{Def, Sign};
-use crate::error::Result;
+use crate::error::{Result, sql_err};
 
 pub const NAME: &str = "ltree";
 
@@ -61,40 +61,40 @@ fn text_arg(v: &[Value], i: usize) -> &str {
     v[i].as_str().unwrap_or_default()
 }
 
+fn no_nulls(elems: &[Value]) -> Result<&[Value]> {
+    if elems.iter().any(Value::is_null) {
+        return Err(sql_err("22004", "array must not contain nulls"));
+    }
+    Ok(elems)
+}
+
 fn lca_slice(v: &[Value]) -> Result<Value> {
     let refs: Vec<&Ltree> = v.iter().map(|x| if let Value::Ltree(l) = x { &**l } else { unreachable!("bound as ltree") }).collect();
     Ok(Ltree::lca(&refs).map_or(Value::Null, Value::from))
 }
 
 fn lca_array(v: &[Value]) -> Result<Value> {
-    let elems = array_elems(v, 0);
+    let elems = no_nulls(array_elems(v, 0))?;
     if elems.is_empty() {
         return Ok(Value::Null);
     }
-    let mut refs = Vec::with_capacity(elems.len());
-    for e in elems {
-        match e {
-            Value::Null => return Ok(Value::Null),
-            Value::Ltree(l) => refs.push(&**l),
-            _ => unreachable!("bound as ltree[]"),
-        }
-    }
+    let refs: Vec<&Ltree> = elems.iter().map(|e| if let Value::Ltree(l) = e { &**l } else { unreachable!("bound as ltree[]") }).collect();
     Ok(Ltree::lca(&refs).map_or(Value::Null, Value::from))
 }
 
-fn any_lquery(path: &Ltree, queries: &[Value]) -> bool {
-    queries.iter().any(|q| matches!(q, Value::Lquery(lq) if lq.matches(path)))
+fn any_lquery(path: &Ltree, queries: &[Value]) -> Result<bool> {
+    Ok(no_nulls(queries)?.iter().any(|q| matches!(q, Value::Lquery(lq) if lq.matches(path))))
 }
 
-fn extract_first(arr: &[Value], pred: impl Fn(&Ltree) -> bool) -> Value {
-    for e in arr {
+fn extract_first(arr: &[Value], pred: impl Fn(&Ltree) -> bool) -> Result<Value> {
+    for e in no_nulls(arr)? {
         if let Value::Ltree(l) = e
             && pred(l)
         {
-            return Value::Ltree(l.clone());
+            return Ok(Value::Ltree(l.clone()));
         }
     }
-    Value::Null
+    Ok(Value::Null)
 }
 
 pub const FUNCTIONS: &[Def] = &[
@@ -118,8 +118,8 @@ pub const FUNCTIONS: &[Def] = &[
     Def::new("ltree_risparent", "ltree_risparent", LL, B, |v| Ok(Value::Boolean(ltree_arg(v, 0).is_descendant_of(ltree_arg(v, 1))))),
     Def::new("ltq_regex", "ltq_regex", &[("", L), ("", LQ)], B, |v| Ok(Value::Boolean(lquery_arg(v, 1).matches(ltree_arg(v, 0))))),
     Def::new("ltq_rregex", "ltq_rregex", &[("", LQ), ("", L)], B, |v| Ok(Value::Boolean(lquery_arg(v, 0).matches(ltree_arg(v, 1))))),
-    Def::new("lt_q_regex", "lt_q_regex", &[("", L), ("", LQA)], B, |v| Ok(Value::Boolean(any_lquery(ltree_arg(v, 0), array_elems(v, 1))))),
-    Def::new("lt_q_rregex", "lt_q_rregex", &[("", LQA), ("", L)], B, |v| Ok(Value::Boolean(any_lquery(ltree_arg(v, 1), array_elems(v, 0))))),
+    Def::new("lt_q_regex", "lt_q_regex", &[("", L), ("", LQA)], B, |v| any_lquery(ltree_arg(v, 0), array_elems(v, 1)).map(Value::Boolean)),
+    Def::new("lt_q_rregex", "lt_q_rregex", &[("", LQA), ("", L)], B, |v| any_lquery(ltree_arg(v, 1), array_elems(v, 0)).map(Value::Boolean)),
     Def::new("ltxtq_exec", "ltxtq_exec", &[("", L), ("", LTQ)], B, |v| Ok(Value::Boolean(ltxtquery_arg(v, 1).matches(ltree_arg(v, 0))))),
     Def::new("ltxtq_rexec", "ltxtq_rexec", &[("", LTQ), ("", L)], B, |v| Ok(Value::Boolean(ltxtquery_arg(v, 0).matches(ltree_arg(v, 1))))),
     Def::new("ltree_addltree", "ltree_addltree", LL, L, |v| ltree_arg(v, 0).concat(ltree_arg(v, 1)).map(Value::from)),
@@ -127,59 +127,77 @@ pub const FUNCTIONS: &[Def] = &[
     Def::new("ltree_textadd", "ltree_textadd", &[("", T), ("", L)], L, |v| Ltree::parse(text_arg(v, 0))?.concat(ltree_arg(v, 1)).map(Value::from)),
     Def::new("_ltree_isparent", "_ltree_isparent", &[("", LA), ("", L)], B, |v| {
         let target = ltree_arg(v, 1);
-        Ok(Value::Boolean(array_elems(v, 0).iter().any(|e| matches!(e, Value::Ltree(l) if l.is_ancestor_of(target)))))
+        Ok(Value::Boolean(no_nulls(array_elems(v, 0))?.iter().any(|e| matches!(e, Value::Ltree(l) if l.is_ancestor_of(target)))))
     }),
     Def::new("_ltree_r_isparent", "_ltree_r_isparent", &[("", L), ("", LA)], B, |v| {
         let target = ltree_arg(v, 0);
-        Ok(Value::Boolean(array_elems(v, 1).iter().any(|e| matches!(e, Value::Ltree(l) if l.is_ancestor_of(target)))))
+        Ok(Value::Boolean(no_nulls(array_elems(v, 1))?.iter().any(|e| matches!(e, Value::Ltree(l) if l.is_ancestor_of(target)))))
     }),
     Def::new("_ltree_risparent", "_ltree_risparent", &[("", LA), ("", L)], B, |v| {
         let target = ltree_arg(v, 1);
-        Ok(Value::Boolean(array_elems(v, 0).iter().any(|e| matches!(e, Value::Ltree(l) if l.is_descendant_of(target)))))
+        Ok(Value::Boolean(no_nulls(array_elems(v, 0))?.iter().any(|e| matches!(e, Value::Ltree(l) if l.is_descendant_of(target)))))
     }),
     Def::new("_ltree_r_risparent", "_ltree_r_risparent", &[("", L), ("", LA)], B, |v| {
         let target = ltree_arg(v, 0);
-        Ok(Value::Boolean(array_elems(v, 1).iter().any(|e| matches!(e, Value::Ltree(l) if l.is_descendant_of(target)))))
+        Ok(Value::Boolean(no_nulls(array_elems(v, 1))?.iter().any(|e| matches!(e, Value::Ltree(l) if l.is_descendant_of(target)))))
     }),
     Def::new("_ltq_regex", "_ltq_regex", &[("", LA), ("", LQ)], B, |v| {
         let q = lquery_arg(v, 1);
-        Ok(Value::Boolean(array_elems(v, 0).iter().any(|e| matches!(e, Value::Ltree(l) if q.matches(l)))))
+        Ok(Value::Boolean(no_nulls(array_elems(v, 0))?.iter().any(|e| matches!(e, Value::Ltree(l) if q.matches(l)))))
     }),
     Def::new("_ltq_rregex", "_ltq_rregex", &[("", LQ), ("", LA)], B, |v| {
         let q = lquery_arg(v, 0);
-        Ok(Value::Boolean(array_elems(v, 1).iter().any(|e| matches!(e, Value::Ltree(l) if q.matches(l)))))
+        Ok(Value::Boolean(no_nulls(array_elems(v, 1))?.iter().any(|e| matches!(e, Value::Ltree(l) if q.matches(l)))))
     }),
     Def::new("_lt_q_regex", "_lt_q_regex", &[("", LA), ("", LQA)], B, |v| {
-        let qs = array_elems(v, 1);
-        Ok(Value::Boolean(array_elems(v, 0).iter().any(|e| matches!(e, Value::Ltree(l) if any_lquery(l, qs)))))
+        let qs = no_nulls(array_elems(v, 1))?;
+        let mut found = false;
+        for e in no_nulls(array_elems(v, 0))? {
+            if let Value::Ltree(l) = e
+                && any_lquery(l, qs)?
+            {
+                found = true;
+                break;
+            }
+        }
+        Ok(Value::Boolean(found))
     }),
     Def::new("_lt_q_rregex", "_lt_q_rregex", &[("", LQA), ("", LA)], B, |v| {
-        let qs = array_elems(v, 0);
-        Ok(Value::Boolean(array_elems(v, 1).iter().any(|e| matches!(e, Value::Ltree(l) if any_lquery(l, qs)))))
+        let qs = no_nulls(array_elems(v, 0))?;
+        let mut found = false;
+        for e in no_nulls(array_elems(v, 1))? {
+            if let Value::Ltree(l) = e
+                && any_lquery(l, qs)?
+            {
+                found = true;
+                break;
+            }
+        }
+        Ok(Value::Boolean(found))
     }),
     Def::new("_ltxtq_exec", "_ltxtq_exec", &[("", LA), ("", LTQ)], B, |v| {
         let q = ltxtquery_arg(v, 1);
-        Ok(Value::Boolean(array_elems(v, 0).iter().any(|e| matches!(e, Value::Ltree(l) if q.matches(l)))))
+        Ok(Value::Boolean(no_nulls(array_elems(v, 0))?.iter().any(|e| matches!(e, Value::Ltree(l) if q.matches(l)))))
     }),
     Def::new("_ltxtq_rexec", "_ltxtq_rexec", &[("", LTQ), ("", LA)], B, |v| {
         let q = ltxtquery_arg(v, 0);
-        Ok(Value::Boolean(array_elems(v, 1).iter().any(|e| matches!(e, Value::Ltree(l) if q.matches(l)))))
+        Ok(Value::Boolean(no_nulls(array_elems(v, 1))?.iter().any(|e| matches!(e, Value::Ltree(l) if q.matches(l)))))
     }),
     Def::new("_ltree_extract_isparent", "_ltree_extract_isparent", &[("", LA), ("", L)], L, |v| {
         let target = ltree_arg(v, 1);
-        Ok(extract_first(array_elems(v, 0), |l| l.is_ancestor_of(target)))
+        extract_first(array_elems(v, 0), |l| l.is_ancestor_of(target))
     }),
     Def::new("_ltree_extract_risparent", "_ltree_extract_risparent", &[("", LA), ("", L)], L, |v| {
         let target = ltree_arg(v, 1);
-        Ok(extract_first(array_elems(v, 0), |l| l.is_descendant_of(target)))
+        extract_first(array_elems(v, 0), |l| l.is_descendant_of(target))
     }),
     Def::new("_ltq_extract_regex", "_ltq_extract_regex", &[("", LA), ("", LQ)], L, |v| {
         let q = lquery_arg(v, 1);
-        Ok(extract_first(array_elems(v, 0), |l| q.matches(l)))
+        extract_first(array_elems(v, 0), |l| q.matches(l))
     }),
     Def::new("_ltxtq_extract_exec", "_ltxtq_extract_exec", &[("", LA), ("", LTQ)], L, |v| {
         let q = ltxtquery_arg(v, 1);
-        Ok(extract_first(array_elems(v, 0), |l| q.matches(l)))
+        extract_first(array_elems(v, 0), |l| q.matches(l))
     }),
 ];
 

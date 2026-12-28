@@ -430,7 +430,7 @@ pub fn ltree_lquery_any(arr: &Array) -> Option<Plan> {
     let mut branches = Vec::new();
     for e in arr.elements() {
         match e {
-            Value::Null => {}
+            Value::Null => return None,
             Value::Lquery(q) => branches.push(ltree_lquery(q)?),
             _ => return None,
         }

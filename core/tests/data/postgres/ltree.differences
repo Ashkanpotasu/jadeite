@@ -1,0 +1,2 @@
+# błąd w PostgreSQL 19 przy DROP EXTENSION ... CASCADE, gdy tabela ma indeks z opcją klasy operatorów `(siglen = 32)` (w Jadeite usunięcie kaskadowe działa)
+DROP EXTENSION ltree CASCADE;	

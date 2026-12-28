@@ -61,15 +61,16 @@ fn ltree_parsing_formatting_and_ordering() {
 
     // Puste ścieżki, Unicode, myślniki, podkreślniki
     assert_eq!(rows(&db, "SELECT ''::ltree, 'Top.Science.Astronomy'::ltree, 'foo-bar.baz_1.ąęć'::ltree"), ["|Top.Science.Astronomy|foo-bar.baz_1.ąęć"]);
-    assert_eq!(rows(&db, "SELECT ''::lquery, 'Top.*{1,2}.sport*@'::lquery, '!a|b%.c*{,3}'::lquery"), ["|Top.*{1,2}.sport*@|!a|b%.c*{,3}"]);
+    assert_eq!(rows(&db, "SELECT ''::lquery, 'Top.*{1,2}.sport*@'::lquery, '!a|b%.c*{,3}'::lquery, 'a{1,1}'::lquery"), ["|Top.*{1,2}.sport@*|!a|b%.c*{,3}|a{1}"]);
     assert_eq!(rows(&db, "SELECT 'Europe & Russia* & !Transportation'::ltxtquery"), ["Europe & Russia* & !Transportation"]);
-    assert_eq!(rows(&db, "SELECT 'a & (b | c)'::ltxtquery"), ["a & (b | c)"]);
+    assert_eq!(rows(&db, "SELECT 'a & (b | c)'::ltxtquery, 'foo_bar@%*'::ltxtquery"), ["a & ( b | c )|foo_bar%@*"]);
 
-    // Limit długości etykiety (1000 znaków OK, 1001 → 54000)
+    // Limit długości etykiety (1000 znaków OK, 1001 → 42622) i przepełnienie kwantyfikatora (54000)
     let ok_label = "a".repeat(1000);
     let too_long = "a".repeat(1001);
     assert_eq!(rows(&db, &format!("SELECT nlevel('{ok_label}'::ltree)")), ["1"]);
-    assert_eq!(err_code(&db, &format!("SELECT '{too_long}'::ltree")), "54000");
+    assert_eq!(err_code(&db, &format!("SELECT '{too_long}'::ltree")), "42622");
+    assert_eq!(err_code(&db, "SELECT 'a{99999}'::lquery"), "54000");
 
     // Błędy składni
     for bad in [
@@ -115,14 +116,17 @@ fn ltree_functions_and_operators() {
     // Funkcje drzewiaste
     assert_eq!(rows(&db, "SELECT nlevel(''::ltree), nlevel('Top.Child1.Child2'::ltree)"), ["0|3"]);
     assert_eq!(rows(&db, "SELECT subltree('Top.Child1.Child2'::ltree, 1, 2), subpath('Top.Child1.Child2'::ltree, 0, 2), subpath('Top.Child1.Child2'::ltree, 1)"), ["Child1|Top.Child1|Child1.Child2"]);
-    assert_eq!(rows(&db, "SELECT subpath('Top.Child1.Child2'::ltree, -2, 1), subpath('Top.Child1.Child2'::ltree, 0, -1), subpath('Top.Child1.Child2'::ltree, 3)"), ["Child1|Top.Child1|"]);
+    assert_eq!(rows(&db, "SELECT subpath('Top.Child1.Child2'::ltree, -2, 1), subpath('Top.Child1.Child2'::ltree, 0, -1)"), ["Child1|Top.Child1"]);
+    assert_eq!(err_code(&db, "SELECT subpath('Top.Child1.Child2'::ltree, 3)"), "22023");
+    assert_eq!(err_code(&db, "SELECT subpath('Top.Child1.Child2'::ltree, 3, 0)"), "22023");
     assert_eq!(err_code(&db, "SELECT subltree('a.b'::ltree, 2, 2)"), "22023");
     assert_eq!(err_code(&db, "SELECT subpath('a.b'::ltree, -5, 1)"), "22023");
     assert_eq!(rows(&db, "SELECT index('0.1.2.3.5.4.5.6.8.5.6.8'::ltree, '5.6'::ltree), index('0.1.2.3.5.4.5.6.8.5.6.8'::ltree, '5.6'::ltree, 7), index('a.b'::ltree, ''::ltree)"), ["6|9|-1"]);
     assert_eq!(rows(&db, "SELECT index('a.b.c.b.c'::ltree, 'b.c'::ltree, -2), text2ltree('a.b'), ltree2text('a.b'::ltree)"), ["3|a.b|a.b"]);
     assert_eq!(rows(&db, "SELECT lca('1.2.3'::ltree, '1.2.3.4'::ltree), lca('1.2.3'::ltree, '1.2.5'::ltree, '1.2.8'::ltree)"), ["1.2|1.2"]);
     assert_eq!(rows(&db, "SELECT lca('a.b.1'::ltree, 'a.b.2'::ltree, 'a.b.3'::ltree, 'a.b.4'::ltree, 'a.b.5'::ltree, 'a.b.6'::ltree, 'a.b.7'::ltree, 'a.b.8'::ltree)"), ["a.b"]);
-    assert_eq!(rows(&db, "SELECT lca(ARRAY['1.2.3'::ltree, '1.2.4'::ltree]), lca(ARRAY[]::ltree[]), lca(ARRAY['1.2'::ltree, NULL])"), ["1.2|NULL|NULL"]);
+    assert_eq!(rows(&db, "SELECT lca(ARRAY['1.2.3'::ltree, '1.2.4'::ltree]), lca(ARRAY[]::ltree[])"), ["1.2|NULL"]);
+    assert_eq!(err_code(&db, "SELECT lca(ARRAY['1.2'::ltree, NULL])"), "22004");
     assert_eq!(rows(&db, "SELECT lca('1'::ltree, '1.2'::ltree)"), [""]);
 
     // Operatory na `ltree`
@@ -130,12 +134,17 @@ fn ltree_functions_and_operators() {
     assert_eq!(rows(&db, "SELECT 'Top.Science.Astronomy'::ltree ~ 'Top.*{1,2}.Astro*'::lquery, 'Top.*{1,2}.Astro*'::lquery ~ 'Top.Science.Astronomy'::ltree"), ["t|t"]);
     assert_eq!(rows(&db, "SELECT 'Top.Science.foo_bar_baz'::ltree ~ 'Top.*.foo_bar%'::lquery, 'Top.Science.foo_barbaz'::ltree ~ 'Top.*.foo_bar%'::lquery"), ["t|f"]);
     assert_eq!(rows(&db, "SELECT 'foo1_bar2_baz'::ltree ~ '*.foo_bar%*'::lquery, 'foo1_br2_baz'::ltree ~ '*.foo_bar%*'::lquery, 'Top.Sport'::ltree ~ 'Top.!music.sport@'::lquery"), ["t|f|f"]);
-    assert_eq!(rows(&db, "SELECT 'Top.Science.Music'::ltree ? ARRAY['Top.Sport'::lquery, 'Top.*.music@'::lquery, NULL], ARRAY['Top.No'::lquery] ? 'Top.Science'::ltree"), ["t|f"]);
+    assert_eq!(rows(&db, "SELECT 'Top.Science.Music'::ltree ? ARRAY['Top.Sport'::lquery, 'Top.*.music@'::lquery], ARRAY['Top.No'::lquery] ? 'Top.Science'::ltree"), ["t|f"]);
+    assert_eq!(err_code(&db, "SELECT 'Top.Science.Music'::ltree ? ARRAY['Top.Sport'::lquery, NULL]"), "22004");
     assert_eq!(rows(&db, "SELECT 'Top.Europe.Russia_East'::ltree @ 'Europe & Russia*% & !Transport'::ltxtquery, 'Europe & !Russia*'::ltxtquery @ 'Top.Europe.Russia'::ltree"), ["t|f"]);
     assert_eq!(rows(&db, "SELECT 'a.b'::ltree || 'c.d'::ltree, 'a.b'::ltree || 'c.d'::text, 'a'::text || 'b.c'::ltree"), ["a.b.c.d|a.b.c.d|a.b.c"]);
 
-    // Operatory na `ltree[]` i wyodrębnianie (`?@>`, `?<@`, `?~`, `?@`)
-    let arr = "ARRAY['Top.Science.Bio'::ltree, NULL, 'Top.Sport.Tennis'::ltree, 'Top.Science'::ltree]";
+    // Operatory na `ltree[]` (elementy NULL → 22004 jak w PG 19) i wyodrębnianie (`?@>`, `?<@`, `?~`, `?@`)
+    let arr = "ARRAY['Top.Science.Bio'::ltree, 'Top.Sport.Tennis'::ltree, 'Top.Science'::ltree]";
+    assert_eq!(err_code(&db, "SELECT ARRAY['Top.Science.Bio'::ltree, NULL] @> 'Top.Science.Bio.Cell'::ltree"), "22004");
+    assert_eq!(err_code(&db, "SELECT 'Top.Science.Bio.Cell'::ltree <@ ARRAY['Top.Science.Bio'::ltree, NULL]"), "22004");
+    assert_eq!(err_code(&db, "SELECT ARRAY['Top.Science.Bio'::ltree, NULL] <@ 'Top.Sport'::ltree"), "22004");
+    assert_eq!(err_code(&db, "SELECT 'Top.Sport'::ltree @> ARRAY['Top.Science.Bio'::ltree, NULL]"), "22004");
     assert_eq!(rows(&db, &format!("SELECT {arr} @> 'Top.Science.Bio.Cell'::ltree, 'Top.Science.Bio.Cell'::ltree <@ {arr}")), ["t|t"]);
     assert_eq!(rows(&db, &format!("SELECT {arr} <@ 'Top.Sport'::ltree, 'Top.Sport'::ltree @> {arr}")), ["t|t"]);
     assert_eq!(rows(&db, &format!("SELECT {arr} ~ '*.tenn*@'::lquery, '*.tenn*@'::lquery ~ {arr}")), ["t|t"]);
