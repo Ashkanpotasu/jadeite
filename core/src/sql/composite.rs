@@ -41,6 +41,11 @@ pub struct Attribute {
 }
 
 impl Attribute {
+    /// Atrybut bez własnego sortowania i komentarza.
+    pub fn plain(number: u32, name: &str, ty: DataType) -> Attribute {
+        Attribute { number, name: name.into(), ty, collation_schema: None, collation_name: None, collation: Collation::default(), comment: None }
+    }
+
     fn derivation(&self) -> Derivation {
         if self.ty.is_collatable() {
             Derivation::from_column(self.collation_schema.as_deref(), self.collation_name.as_deref(), &self.collation)

@@ -155,6 +155,7 @@ fn text_object_at(tokens: &[Token], i: usize) -> Option<What> {
             _ => None,
         },
         "ts_lexize" => Some(What::Dictionary),
+        "unaccent" if count_args(tokens, before) == 2 => Some(What::Dictionary),
         _ => None,
     }
 }

@@ -2044,3 +2044,15 @@ Decyzje właściciela: generator jOOQ ma w 0.15.0 sam dopisywać rzutowanie (`bi
 - Testy: `tests/extensions.rs`, rozszerzenia w `schema_changes.rs`, `corruption.rs` i `extreme_arguments.rs`, Java `FlywayTest`, plik `format31_extensions.jdt`, sonda `extensions.sql`.
 - **Wyniki PostgreSQL z CI** (11 541): wszystkie kody słów i odległości zgodne; dwie różnice poprawione (brak `uuid_send`, kolejność sprawdzania przy `SET SCHEMA`: najpierw 42723).
 - Długi przebieg `schema_changes.rs`: 4 × 50 rund, ziarna 274100, 274200, 274300 i 274400, bez błędów.
+
+## 27d2: rozszerzenia `unaccent` i `tablefunc` (28 grudnia 2026)
+
+- **`tablefunc`**: `crosstab` zamienia wiersze na kolumny (tabela przestawna, jak w Excelu), `connectby` czyta drzewo, `normal_rand` losuje liczby o rozkładzie normalnym. Pierwsze dwie dostają zapytanie jako tekst, a kolumny wyniku podaje wołający: `FROM crosstab('...') AS c(kto text, styczen int)`.
+- **`unaccent`**: usuwa znaki diakrytyczne, jako funkcja i jako słownik pełnego tekstu, który nie kończy szukania, tylko podaje zmienione słowo następnemu (jak filtr w łańcuchu serwletów).
+- **Skąd reguły**: pliku `unaccent.rules` nie skopiowaliśmy, bo to dane PostgreSQL. Większość reguł liczymy z rozkładu Unicode (`icu_normalizer`, już używany), a resztę (`ß` na `ss`, `ł` na `l`) bierzemy z tabeli Latin-ASCII projektu Unicode CLDR (`scripts/latin-ascii.py`, 726 linii, licencja Unicode-3.0, wpis w `NOTICE`). Wynik ma te same 2662 reguły co PostgreSQL 19 (kilka nowych liter może dojść z nowszym Unicode).
+- **Do rozszerzenia należą teraz nie tylko funkcje**: także typy złożone (`tablefunc_crosstab_2`) i słowniki. Nie da się ich usunąć osobno, a `SET SCHEMA` i `DROP EXTENSION` obejmują wszystko.
+- **Funkcja rozszerzenia może czytać bazę**: dostaje do ręki tylko „wykonaj zapytanie do odczytu”, w roli wołającego. `connectby` ma własny stos zamiast rekurencji, więc głębokie drzewo nie przepełni stosu wątku.
+- **Błąd znaleziony przez sondę**: `connectby` z zapytaniem, które daje jedną kolumnę, kończyło się paniką; teraz 22023, jak w PostgreSQL.
+- Szybkość: `unaccent` ok. 1 µs na krótki tekst, `crosstab` z miliona wierszy 0,25 s.
+- Testy: `tests/extensions.rs`, rozszerzenia w `schema_changes.rs`, `corruption.rs` i `extreme_arguments.rs`, Java `FlywayTest`, plik `format31_extensions.jdt` (od nowa, format 31 nie był wydany), sondy `tablefunc.sql` i `unaccent.sql`.
+- Długi przebieg `schema_changes.rs`: 4 × 50 rund, ziarna 275100, 275200, 275300 i 275400; trzy zgłoszenia dotyczyły testu, nie bazy (typy i słownik rozszerzenia należą do administratora, więc zwykły właściciel słusznie dostaje 42501).

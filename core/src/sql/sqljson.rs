@@ -1231,6 +1231,11 @@ impl Binder<'_> {
         Ok((args.into(), source, columns, derivs))
     }
 
+    /// Nazwy i typy z listy kolumn.
+    pub fn defined_columns(&self, defs: &[FieldDef]) -> Result<Vec<(String, DataType)>> {
+        Ok(self.defined_shape(defs)?.fields.iter().map(|f| (f.name.clone(), f.ty)).collect())
+    }
+
     fn defined_shape(&self, defs: &[FieldDef]) -> Result<Arc<Shape>> {
         let mut fields: Vec<Field> = Vec::with_capacity(defs.len());
         for d in defs {

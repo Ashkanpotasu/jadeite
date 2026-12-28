@@ -84,9 +84,15 @@ class FlywayTest {
                 CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = near, COMMUTATOR = ===);
                 CREATE OPERATOR public.<~?> (LEFTARG = int, RIGHTARG = int, FUNCTION = int4eq);
                 CREATE EXTENSION fuzzystrmatch;
+                CREATE EXTENSION tablefunc;
+                CREATE EXTENSION unaccent;
+                CREATE VIEW pivot AS SELECT * FROM crosstab('SELECT 1, 2, 3; ') AS c(id int, a int);
+                CREATE TABLE cross_row (id INT PRIMARY KEY, r tablefunc_crosstab_2);
                 CREATE VIEW sounds AS SELECT soundex('a') AS s;
                 CREATE TEXT SEARCH DICTIONARY own_words (TEMPLATE = simple, StopWordList = 'i; oraz');
+                CREATE TEXT SEARCH DICTIONARY own_letters (TEMPLATE = unaccent, RuleList = 'ż z, ó o');
                 CREATE TEXT SEARCH CONFIGURATION own (COPY = english);
+                ALTER TEXT SEARCH CONFIGURATION own ALTER MAPPING FOR word WITH own_letters, english_stem;
                 ALTER TEXT SEARCH CONFIGURATION own ALTER MAPPING FOR asciiword WITH own_words;
                 CREATE TABLE notes (id INT PRIMARY KEY, lang regconfig DEFAULT 'own', body TEXT);
                 CREATE INDEX notes_body ON notes USING gin (to_tsvector(lang, body));
@@ -143,7 +149,7 @@ class FlywayTest {
         assertEquals(0, count(url, "SELECT count(*) FROM information_schema.sequences"));
         assertEquals(0, count(url, "SELECT count(*) FROM information_schema.routines"));
         assertEquals(0, count(url, "SELECT count(*) FROM pg_ts_config WHERE cfgname = 'own'"));
-        assertEquals(0, count(url, "SELECT count(*) FROM pg_ts_dict WHERE dictname = 'own_words'"));
+        assertEquals(0, count(url, "SELECT count(*) FROM pg_ts_dict WHERE dictname IN ('own_words', 'own_letters', 'unaccent')"));
         assertEquals(0, count(url, "SELECT count(*) FROM pg_operator WHERE oprnamespace = 'public'::regnamespace"));
         assertEquals(2, flyway(url, migrations).migrate().migrationsExecuted);
         assertEquals(2, count(url, "SELECT n FROM parent_count")); // bez clean widoku zmaterializowanego – 42P07

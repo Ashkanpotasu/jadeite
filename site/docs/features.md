@@ -345,6 +345,38 @@ SELECT name FROM person WHERE levenshtein_less_equal(name, 'Jonson', 2) <= 2;
 |---|---|
 | `uuid-ossp` | `uuid_generate_v1`, `uuid_generate_v1mc`, `uuid_generate_v3`, `uuid_generate_v4`, `uuid_generate_v5`, `uuid_nil`, `uuid_ns_dns`, `uuid_ns_url`, `uuid_ns_oid`, `uuid_ns_x500` |
 | `fuzzystrmatch` | `levenshtein`, `levenshtein_less_equal`, `soundex`, `difference`, `metaphone`, `dmetaphone`, `dmetaphone_alt`, `daitch_mokotoff` |
+| `tablefunc` | `crosstab`, `crosstab2`, `crosstab3`, `crosstab4`, `connectby`, `normal_rand` |
+| `unaccent` | `unaccent`, and the text search dictionary and template with the same name |
+
+`tablefunc` makes pivot tables and reads trees. As in PostgreSQL, you name the columns of the result:
+
+```sql
+SELECT * FROM crosstab(
+  'SELECT product, month, amount FROM sales ORDER BY 1, 2',      -- row name, category, value
+  $$VALUES ('jan'), ('feb'), ('mar')$$                            -- one column for each category
+) AS report(product text, jan int, feb int, mar int);
+
+SELECT * FROM connectby('department', 'id', 'parent_id', '1', 0, ' > ')
+  AS tree(id int, parent_id int, level int, path text);
+```
+
+`unaccent` removes accents, in a function and in full-text search:
+
+```sql
+SELECT unaccent('Zażółć gęślą jaźń');                             -- Zazolc gesla jazn
+
+CREATE TEXT SEARCH CONFIGURATION fr (COPY = french);
+ALTER TEXT SEARCH CONFIGURATION fr ALTER MAPPING FOR hword, hword_part, word WITH unaccent, french_stem;
+SELECT to_tsvector('fr', 'Hôtel de la Mer') @@ to_tsquery('fr', 'hotel');   -- true
+
+-- an index needs an IMMUTABLE function, as in PostgreSQL
+CREATE FUNCTION f_unaccent(text) RETURNS text LANGUAGE sql IMMUTABLE STRICT
+  AS $$ SELECT public.unaccent('public.unaccent', $1) $$;
+CREATE INDEX ON person (f_unaccent(lower(name)));
+
+-- your own rules: from the file tsearch_data/german.rules next to the database, or here
+CREATE TEXT SEARCH DICTIONARY german (TEMPLATE = unaccent, RuleList = 'ä ae, ö oe, ü ue, ß ss');
+```
 
 - `WITH SCHEMA name` puts the functions into another schema, and `ALTER EXTENSION ... SET SCHEMA` moves them.
 - `DROP EXTENSION` refuses to remove functions that a view, column or index uses; `CASCADE` removes those too.

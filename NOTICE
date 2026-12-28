@@ -39,5 +39,15 @@ THIRD-PARTY-NOTICES), distributed under the following license:
   OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
   OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+This product includes data derived from the Latin-ASCII transform of the
+Unicode CLDR project (https://cldr.unicode.org/), in
+core/src/sql/extension/latin-ascii.rules, and data of the Unicode Character
+Database (through the ICU4X crates):
+
+  Copyright © 1991-2026 Unicode, Inc.
+
+They are distributed under the Unicode License v3 (Unicode-3.0). Its full
+text is in THIRD-PARTY-NOTICES.
+
 The native library bundled in the JAR also includes the Rust crates listed,
 with their licenses, in THIRD-PARTY-NOTICES.

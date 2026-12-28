@@ -309,11 +309,196 @@ fn operators_and_functions_over_an_extension() {
     db.check_integrity().unwrap();
 }
 
+const LONG: &str = "'SELECT who, what, n FROM sale ORDER BY 1, 2'";
+
+fn sales(s: &mut Session) {
+    all(s, &[
+        "CREATE EXTENSION tablefunc",
+        "CREATE TABLE sale (id int PRIMARY KEY, who text, what text, n int)",
+        "INSERT INTO sale VALUES (1, 'Anna', 'jan', 10), (2, 'Anna', 'feb', 20), (3, 'Ewa', 'feb', 5), (4, NULL, 'jan', 7)",
+    ]);
+}
+
+#[test]
+fn crosstab() {
+    let db = Db::memory().unwrap();
+    let s = &mut db.session();
+    sales(s);
+    let by_name = format!("crosstab({LONG}, 'VALUES (''jan''), (''feb'')') AS c(who text, jan int, feb numeric(5,1))");
+    assert_eq!(rows(s, &format!("SELECT * FROM {by_name}")), ["Anna|10|20.0", "Ewa|NULL|5.0", "NULL|7|NULL"]);
+    assert_eq!(rows(s, &format!("SELECT * FROM crosstab({LONG}) AS c(who text, a int, b int)")), ["Anna|20|10", "Ewa|5|NULL", "NULL|7|NULL"]);
+    // lista kolumn jest potrzebna dokładnie tam, gdzie funkcja sama ich nie zna
+    fails(s, &format!("SELECT * FROM crosstab({LONG})"), "42601", "column definition list is required");
+    fails(s, &format!("SELECT * FROM crosstab2({LONG}) AS c(a text, b text, c text)"), "42601", "column definition list");
+    fails(s, &format!("SELECT crosstab({LONG})"), "0A000", "");
+    fails(s, &format!("SELECT * FROM crosstab2({LONG})"), "42804", "integer");
+    let texts = "'SELECT who, what, n::text FROM sale ORDER BY 1, 2'";
+    assert_eq!(rows(s, &format!("SELECT crosstab2({texts})")), ["(Anna,20,10)", "(Ewa,5,)", "(,7,)"]);
+    assert_eq!(
+        rows(s, &format!("SELECT * FROM ROWS FROM (crosstab({LONG}) AS (who text, a int), generate_series(1, 4))")),
+        ["Anna|20|1", "Ewa|5|2", "NULL|7|3", "NULL|NULL|4"]
+    );
+    // tekst zapytania jako parametr i z innego wiersza
+    let sql = "SELECT count(*), sum(a) FROM crosstab($1) AS c(who text, a int)";
+    for (n, want) in [(2, "1|10"), (100, "3|32")] {
+        let query = format!("SELECT who, what, n FROM sale WHERE id < {n} ORDER BY 1, 2");
+        let r = s.query(sql, &[Value::Text(query)]).unwrap().next().unwrap().unwrap();
+        assert_eq!(format!("{}|{}", r[0], r[1]), want);
+    }
+    assert_eq!(
+        rows(s, "SELECT x, a FROM generate_series(1, 2) x, crosstab('SELECT who, what, n FROM sale WHERE id = ' || x) AS c(who text, a int)"),
+        ["1|10", "2|20"]
+    );
+    // zapytanie nie może zmieniać danych, a błąd w nim jest błędem całości
+    fails(s, "SELECT * FROM crosstab('DELETE FROM sale RETURNING who, what, n') AS c(who text, a int)", "0A000", "");
+    fails(s, "SELECT * FROM crosstab('SELECT 1, 2, 1 / 0') AS c(who int, a int)", "22012", "zero");
+    assert_eq!(one(s, "SELECT count(*) FROM sale"), "4");
+    // widzi zmiany własnej transakcji
+    {
+        let mut tx = s.begin().unwrap();
+        tx.execute("INSERT INTO sale VALUES (5, 'Zofia', 'jan', 1)", &[]).unwrap();
+        assert_eq!(tx.query(&format!("SELECT * FROM {by_name}"), &[]).unwrap().count(), 4);
+        tx.rollback();
+    }
+    // widok, tabela z wyniku i funkcja nad `crosstab`
+    all(s, &[
+        &format!("CREATE VIEW months AS SELECT * FROM {by_name}"),
+        &format!("CREATE TABLE copied AS SELECT * FROM {by_name}"),
+        &format!("CREATE FUNCTION two() RETURNS SETOF tablefunc_crosstab_2 LANGUAGE sql AS $$ SELECT * FROM crosstab2({texts}) $$"),
+    ]);
+    assert_eq!(one(s, "SELECT jan, feb FROM months WHERE who = 'Anna'"), "10|20.0");
+    assert_eq!(one(s, "SELECT count(*), sum(jan) FROM copied"), "3|17");
+    assert_eq!(rows(s, "SELECT category_1 FROM two()"), ["20", "5", "7"]);
+    fails(s, "DROP EXTENSION tablefunc", "2BP01", "other objects depend on it");
+    db.check_integrity().unwrap();
+    run(s, "DROP EXTENSION tablefunc CASCADE");
+    fails(s, "SELECT * FROM months", "42P01", "months");
+    fails(s, "SELECT * FROM two()", "42883", "two");
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn trees_and_random_numbers() {
+    let db = Db::memory().unwrap();
+    let s = &mut db.session();
+    all(s, &[
+        "CREATE EXTENSION tablefunc",
+        "CREATE TABLE \"Unit\" (id int PRIMARY KEY, up int, pos int)",
+        "INSERT INTO \"Unit\" SELECT g, nullif(g / 2, 0), -g FROM generate_series(1, 7) g",
+    ]);
+    let tree = "SELECT * FROM connectby('\"Unit\"', 'id', 'up'";
+    assert_eq!(
+        rows(s, &format!("{tree}, 'pos', '1', 0, '/') AS t(id int, up int, level int, path text, n int)")),
+        ["1|NULL|0|1|1", "3|1|1|1/3|2", "7|3|2|1/3/7|3", "6|3|2|1/3/6|4", "2|1|1|1/2|5", "5|2|2|1/2/5|6", "4|2|2|1/2/4|7"]
+    );
+    assert_eq!(rows(s, &format!("{tree}, '2', 1) AS t(id int, up int, level int) ORDER BY 1")), ["2|NULL|0", "4|2|1", "5|2|1"]);
+    fails(s, &format!("{tree}, '2', 1) AS t(id bigint, up int, level int)"), "42804", "integer");
+    run(s, "UPDATE \"Unit\" SET up = 7 WHERE id = 1");
+    fails(s, &format!("{tree}, '1', 0) AS t(id int, up int, level int)"), "42P19", "infinite recursion");
+    // bardzo głębokie drzewo nie zużywa stosu
+    run(s, "CREATE TABLE deep AS SELECT g AS id, g - 1 AS up FROM generate_series(1, 3000) g");
+    run(s, "CREATE INDEX ON deep (up)");
+    assert_eq!(one(s, "SELECT count(*), max(level) FROM connectby('deep', 'id', 'up', '1', 0) AS t(id int, up int, level int)"), "3000|2999");
+    assert_eq!(one(s, "SELECT count(*), abs(avg(x) - 5) < 0.5, stddev(x) BETWEEN 1.7 AND 2.3 FROM normal_rand(5000, 5, 2) x"), "5000|true|true");
+    fails(s, "SELECT * FROM normal_rand(-1, 5, 2)", "22023", "cannot be negative");
+}
+
+/// Typy i słowniki rozszerzenia należą do niego tak samo jak funkcje.
+#[test]
+fn members_are_protected() {
+    let db = Db::memory().unwrap();
+    let s = &mut db.session();
+    all(s, &["CREATE EXTENSION tablefunc", "CREATE EXTENSION unaccent", "CREATE SCHEMA ext"]);
+    for sql in [
+        "DROP TYPE tablefunc_crosstab_3",
+        "DROP TYPE tablefunc_crosstab_3 CASCADE",
+        "DROP TEXT SEARCH DICTIONARY unaccent",
+        "DROP TEXT SEARCH DICTIONARY unaccent CASCADE",
+        "DROP FUNCTION unaccent(text)",
+    ] {
+        fails(s, sql, "2BP01", "extension");
+    }
+    assert_eq!(rows(s, "SELECT extname, d.classid::regclass, count(*) FROM pg_depend d JOIN pg_extension e ON e.oid = refobjid WHERE deptype = 'e' GROUP BY 1, 2 ORDER BY 1, 2::text"), [
+        "tablefunc|pg_proc|11",
+        "tablefunc|pg_type|3",
+        "unaccent|pg_proc|2",
+        "unaccent|pg_ts_dict|1",
+        "unaccent|pg_ts_template|1",
+    ]);
+    all(s, &[
+        "CREATE TABLE held (id int PRIMARY KEY, v tablefunc_crosstab_2)",
+        "INSERT INTO held VALUES (1, ROW('a', 'b', 'c'))",
+        "CREATE TEXT SEARCH DICTIONARY own (TEMPLATE = unaccent, RuleList = 'ż zh\nł w\nø')",
+        "CREATE TEXT SEARCH CONFIGURATION plain (COPY = simple)",
+        "ALTER TEXT SEARCH CONFIGURATION plain ALTER MAPPING FOR word, asciiword WITH own, simple",
+        "ALTER EXTENSION tablefunc SET SCHEMA ext",
+        "ALTER EXTENSION unaccent SET SCHEMA ext",
+    ]);
+    assert_eq!(one(s, "SELECT (v).category_1, ext.unaccent('Żółw') FROM held"), "b|Zolw");
+    assert_eq!(one(s, "SELECT ext.unaccent('own', 'żłøó'), to_tsvector('plain', 'Żal łąki')"), "zhwó|'wąki':2 'żal':1");
+    db.check_integrity().unwrap();
+    run(s, "ALTER SCHEMA ext RENAME TO more");
+    assert_eq!(one(s, "SELECT more.unaccent('Żółw'), more.unaccent('own', 'ż')"), "Zolw|zh");
+    db.check_integrity().unwrap();
+    fails(s, "DROP SCHEMA more", "2BP01", "depend");
+    fails(s, "DROP EXTENSION unaccent", "2BP01", "own");
+    fails(s, "DROP EXTENSION tablefunc", "2BP01", "tablefunc_crosstab_2");
+    run(s, "DROP SCHEMA more CASCADE");
+    assert_eq!(one(s, "SELECT * FROM held"), "1");
+    assert_eq!(one(s, "SELECT count(*) FROM pg_ts_dict WHERE dictname IN ('own', 'unaccent')"), "0");
+    db.check_integrity().unwrap();
+    // własny typ o tej samej nazwie blokuje rozszerzenie, a nie znika
+    run(s, "CREATE TYPE tablefunc_crosstab_4 AS (a int)");
+    fails(s, "CREATE EXTENSION tablefunc", "42710", "tablefunc_crosstab_4");
+    fails(s, "SELECT normal_rand(1, 1, 1)", "42883", "normal_rand");
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn accents() {
+    let db = Db::memory().unwrap();
+    let s = &mut db.session();
+    fails(s, "CREATE TEXT SEARCH DICTIONARY d (TEMPLATE = unaccent, RULES = 'unaccent')", "42704", "unaccent");
+    run(s, "CREATE EXTENSION unaccent");
+    assert_eq!(one(s, "SELECT unaccent('Zażółć GĘŚLĄ jaźń, Ærøskøbing, Straße ½'), unaccent(NULL)"), "Zazolc GESLA jazn, AEroskobing, Strasse 1/2|NULL".replace("e 1/2", "e  1/2"));
+    assert_eq!(one(s, "SELECT ts_lexize('unaccent', 'Hotel'), ts_lexize('unaccent', 'Hôtel')"), "NULL|{Hotel}");
+    // słownik pełnego tekstu, który podaje zmienione słowo dalej
+    all(s, &[
+        "CREATE TEXT SEARCH CONFIGURATION pl (COPY = polish)",
+        "ALTER TEXT SEARCH CONFIGURATION pl ALTER MAPPING FOR hword, hword_part, word, asciiword WITH unaccent, simple",
+        "CREATE TABLE doc (id int PRIMARY KEY, body text)",
+        "CREATE INDEX doc_body ON doc USING gin (to_tsvector('pl', body))",
+        "INSERT INTO doc VALUES (1, 'Żółta łódź'), (2, 'zolta trawa'), (3, 'nic')",
+    ]);
+    assert_eq!(rows(s, "SELECT id FROM doc WHERE to_tsvector('pl', body) @@ to_tsquery('pl', 'żółta') ORDER BY 1"), ["1", "2"]);
+    // w indeksie potrzebna jest funkcja IMMUTABLE, jak w PostgreSQL
+    fails(s, "CREATE INDEX ON doc (unaccent(body))", "42P17", "IMMUTABLE");
+    all(s, &[
+        "CREATE FUNCTION f_unaccent(text) RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT public.unaccent('public.unaccent', $1) $$",
+        "CREATE INDEX doc_plain ON doc (f_unaccent(lower(body)))",
+    ]);
+    assert_eq!(one(s, "SELECT id FROM doc WHERE f_unaccent(lower(body)) = 'zolta lodz'"), "1");
+    db.check_integrity().unwrap();
+    // zmiana reguł buduje indeksy od nowa
+    run(s, "ALTER TEXT SEARCH DICTIONARY unaccent (Rules, RuleList = 'ż z\nŻ Z\nó o\nł w')");
+    assert_eq!(one(s, "SELECT unaccent('żółtą')"), "zowtą");
+    assert_eq!(rows(s, "SELECT id FROM doc WHERE to_tsvector('pl', body) @@ to_tsquery('pl', 'żółta')"), ["1"]);
+    assert_eq!(rows(s, "SELECT id FROM doc WHERE f_unaccent(lower(body)) = 'zowta wodź'"), ["1"]);
+    assert!(rows(s, "EXPLAIN SELECT id FROM doc WHERE f_unaccent(lower(body)) = 'zowta wodź'").join(" ").contains("doc_plain"));
+    run(s, "CREATE TEXT SEARCH DICTIONARY german (TEMPLATE = unaccent, RuleList = 'ä ae, ö oe, ü ue, ß ss')");
+    assert_eq!(one(s, "SELECT unaccent('german', 'Müßig')"), "Muessig");
+    db.check_integrity().unwrap();
+    fails(s, "ALTER TEXT SEARCH DICTIONARY unaccent (nope = 'x')", "22023", "unrecognized Unaccent parameter");
+    fails(s, "CREATE TEXT SEARCH DICTIONARY d (TEMPLATE = unaccent)", "22023", "missing Rules parameter");
+}
+
 #[test]
 fn dumps() {
     let db = Db::memory().unwrap();
     let dump = "CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\" WITH SCHEMA public;\n\
         COMMENT ON EXTENSION \"uuid-ossp\" IS 'generate universally unique identifiers (UUIDs)';\n\
+        CREATE EXTENSION IF NOT EXISTS unaccent WITH SCHEMA public;\n\
+        CREATE EXTENSION IF NOT EXISTS tablefunc WITH SCHEMA public;\n\
         CREATE TABLE public.t (id uuid DEFAULT public.uuid_generate_v4() NOT NULL, a integer);\n\
         INSERT INTO public.t (a) VALUES (1);\n";
     let s = &mut db.session();
@@ -337,6 +522,11 @@ fn write_format31_extensions() {
         "CREATE EXTENSION \"uuid-ossp\" SCHEMA ext",
         "CREATE EXTENSION fuzzystrmatch",
         "COMMENT ON EXTENSION fuzzystrmatch IS 'words'",
+        "CREATE EXTENSION tablefunc SCHEMA ext",
+        "CREATE EXTENSION unaccent SCHEMA ext",
+        "CREATE TEXT SEARCH DICTIONARY few (TEMPLATE = ext.unaccent, RuleList = 'ł l')",
+        "CREATE TABLE held (id int PRIMARY KEY, v ext.tablefunc_crosstab_2)",
+        "INSERT INTO held VALUES (1, ROW('a', 'b', 'c'))",
         "CREATE TABLE t (id int PRIMARY KEY, w text CHECK (levenshtein(w, 'never') > 0), u uuid DEFAULT ext.uuid_generate_v5(ext.uuid_ns_dns(), 'x'))",
         "CREATE INDEX t_m ON t (metaphone(w, 4))",
         "INSERT INTO t (id, w) VALUES (1, 'Smith'), (2, 'Jones')",
@@ -359,6 +549,8 @@ fn format31_file_opens() {
             "fuzzystrmatch|public|words",
             "uuid-ossp|ext|generate universally unique identifiers (UUIDs)",
         ]);
+        assert_eq!(one(s, "SELECT (v).category_2, ext.unaccent('Łoś'), ext.unaccent('few', 'łoś') FROM held"), "c|Los|loś");
+        assert_eq!(one(s, "SELECT * FROM ext.crosstab('SELECT 1, 2, 3') AS c(a int, b int)"), "1|3");
         fails(s, "INSERT INTO t (id, w) VALUES (3, 'never')", "23514", "check");
         run(s, "DROP EXTENSION fuzzystrmatch CASCADE");
         db.check_integrity().unwrap();

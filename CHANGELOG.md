@@ -24,6 +24,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **Extensions**: `CREATE EXTENSION`, `ALTER EXTENSION ... UPDATE | SET SCHEMA`, `DROP EXTENSION` and `COMMENT ON EXTENSION`, with `pg_extension` and `pg_available_extensions`. The extensions are part of Jadeite, so there is nothing to install, but as in PostgreSQL their functions exist only after `CREATE EXTENSION`.
   - `uuid-ossp`: `uuid_generate_v1`, `v1mc`, `v3`, `v4`, `v5` and the namespace constants; also the built-in `uuid_send`. Version 1 uses a random node instead of the MAC address of the computer.
   - `fuzzystrmatch`: `levenshtein`, `levenshtein_less_equal`, `soundex`, `difference`, `metaphone`, `dmetaphone`, `dmetaphone_alt` and `daitch_mokotoff`.
+  - `unaccent`: the function `unaccent('Zażółć')`, which gives `Zazolc`, and the dictionary `unaccent` for full-text search, so that searching for `Hotel` finds `Hôtel`. The rules are the same as in PostgreSQL 19. Your own rules can come from a file in `tsearch_data/` next to the database or be written in SQL with `RuleList`.
+  - `tablefunc`: `crosstab`, `crosstab2`, `crosstab3` and `crosstab4` turn rows into columns, `connectby` reads a tree, `normal_rand` gives normally distributed random numbers.
   - `pg_dump` files with these extensions load, and Flyway `clean` drops them.
 
 ### Changed

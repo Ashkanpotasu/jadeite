@@ -1024,7 +1024,7 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
     let int = |i: usize| v[i].as_i64().unwrap_or_default();
     let f = |i: usize| v[i].as_f64().unwrap_or_default();
     Ok(match c.f {
-        Scalar::Native { def, .. } => (def.eval)(&v)?,
+        Scalar::Native { def, .. } => def.value(&v)?,
         Scalar::Substring => Value::Text(substring(s(0), int(1), v.get(2).map(|_| int(2)))?),
         Scalar::Md5 => Value::Text(super::md5::hex(match &v[0] {
             Value::Bytea(b) => b,

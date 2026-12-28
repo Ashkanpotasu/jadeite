@@ -25,6 +25,7 @@ use super::ast::{ConfigChange, Name, ObjectName};
 use super::catalog::{self, Comment, put_str};
 use super::codec::{Reader, put_varint};
 use super::exec::{Env, set_detail};
+use super::extension::unaccent::{self, Unaccent};
 use super::expr::{Bound, parse_regclass};
 use super::oid::{Reg, RegKind};
 use super::privileges::{self, Object};
@@ -33,7 +34,7 @@ use super::tsconfig::{self, Builtin, Config};
 use super::tsdict::{Engine, Ready, Template, is_option};
 use super::tsparse::Kind;
 use super::types::Value;
-use super::{ddl, domain, names, operator, pg, temp, view, zone};
+use super::{ddl, domain, extension, names, operator, pg, temp, view, zone};
 use crate::btree::{BTree, Iter, Root, Source, prefix_end};
 use crate::cache::lock;
 use crate::error::{Error, Result, SqlError, sql_err, sql_err_at};
@@ -159,7 +160,7 @@ impl TextObject {
         }
     }
 
-    fn oid(&self) -> u32 {
+    pub fn oid(&self) -> u32 {
         match self {
             TextObject::Configuration(c) => c.oid,
             TextObject::Dictionary(d) => d.oid,
@@ -836,7 +837,10 @@ fn read_lists(env: Env, template: Template, options: &[(String, String)], kept: 
         let file = format!("{name}.{}", s.extension);
         let inline = s.inline;
         let own = env.shared.text_directory().map(|d| read_file(&d.join(&file), s.what)).transpose()?.flatten();
-        let builtin = || (s.slot == 1).then(|| tsconfig::stop_file(name)).flatten().map(String::from);
+        let builtin = || match template {
+            Template::Unaccent => (name == unaccent::NAME).then(unaccent::rules),
+            _ => (s.slot == 1).then(|| tsconfig::stop_file(name)).flatten().map(String::from),
+        };
         let text = own.or_else(|| kept(s.slot, name)).or_else(builtin).ok_or_else(|| {
             let e = sql_err("F0000", format!("could not open {} \"{DIRECTORY}/{file}\": No such file or directory", s.what));
             e.with_hint(match env.shared.text_directory() {
@@ -877,14 +881,12 @@ fn subdictionary(w: &mut WriteView, env: Env, template: Template, options: &[(St
 
 pub fn create_dictionary(w: &mut WriteView, env: Env, name: &ObjectName, template: &ObjectName, options: &[(String, Option<String>)]) -> Result<()> {
     let schema = vacant(w, env, What::Dictionary, name)?;
-    let known = matches!(template.schema_str(), None | Some(pg::PG_CATALOG));
-    let template = Template::ALL.into_iter().find(|t| known && t.name() == template.name.text).ok_or_else(|| {
-        sql_err_at("42704", format!("text search template \"{}\" does not exist", template.name.text), template.pos())
-    })?;
+    let template = find_template(w, env, template)?;
     let options: Vec<_> = options.iter().map(|(n, v)| (n.clone(), v.clone().unwrap_or_else(|| "true".into()))).collect();
     template.check(&options)?;
     let sub = subdictionary(w, env, template, &options, 0)?;
     let lists = read_lists(env, template, &options, &|_, _| None)?;
+    warn(template, &options, &lists);
     let d = TextDictionary { schema, name: name.name.text.clone(), template, options, sub, digest: [0; 32], engine: Err(not_ready()), comment: None, oid: 0 };
     save_dictionary(w, &d, Some(&lists))?;
     privileges::created(w, &What::Dictionary.key(&d.schema, &d.name))?;
@@ -904,8 +906,59 @@ pub fn alter_dictionary(w: &mut WriteView, env: Env, name: &ObjectName, changes:
     let old = content(&mut *w, &d)?;
     let same = |slot: u8, file: &str| d.template.sources().iter().any(|s| s.slot == slot && before.iter().any(|o| is_option(&o.0, s.file) && o.1 == file));
     let lists = read_lists(env, d.template, &d.options, &|slot, file| old.iter().find(|l| l.0 == slot && same(slot, file)).map(|l| l.1.clone()))?;
+    warn(d.template, &d.options, &lists);
     save_dictionary(w, &d, Some(&lists))?;
     refresh(w, env, true)
+}
+
+/// Wzorzec o tej nazwie; ten z rozszerzenia jest w jego schemacie.
+fn find_template(w: &mut WriteView, env: Env, name: &ObjectName) -> Result<Template> {
+    if let Some(t) = Template::ALL.into_iter().find(|t| t.name() == name.name.text) {
+        let there = match (extension::template_schema(&mut *w, t)?, name.schema_str()) {
+            (None, given) => t.extension().is_none() && matches!(given, None | Some(pg::PG_CATALOG)),
+            (Some(schema), Some(given)) => schema == given,
+            (Some(schema), None) => env.search_path().contains(&schema),
+        };
+        if there {
+            return Ok(t);
+        }
+    }
+    let shown = name.schema_str().map_or_else(|| name.name.text.clone(), |s| format!("{s}.{}", name.name.text));
+    Err(sql_err_at("42704", format!("text search template \"{shown}\" does not exist"), name.pos()))
+}
+
+/// Ostrzeżenia o pominiętych liniach listy.
+fn warn(template: Template, options: &[(String, String)], lists: &[(u8, String)]) {
+    if template != Template::Unaccent {
+        return;
+    }
+    let inline = options.iter().find(|o| is_option(&o.0, template.sources()[0].inline)).map(|o| o.1.as_str());
+    let text = inline.or_else(|| lists.first().map(|l| l.1.as_str())).unwrap_or_default();
+    for message in Unaccent::problems(super::tsdict::entries(text, inline.is_some())) {
+        routine::emit_notice(routine::Notice { code: "F0000", message: message.into(), detail: None, hint: None });
+    }
+}
+
+/// Słownik rozszerzenia `unaccent`; wynik to jego numer. Reguły zapisuje się w bazie, więc nowsza wersja silnika nie zmieni po cichu wyników.
+pub fn create_unaccent(w: &mut WriteView, env: Env, schema: &str, pos: usize) -> Result<u32> {
+    let part = |text: &str| Name { text: text.into(), pos };
+    let name = ObjectName::qualified(part(schema), part(unaccent::NAME));
+    let schema = vacant(w, env, What::Dictionary, &name)?;
+    let options = vec![("rules".to_string(), unaccent::NAME.to_string())];
+    let lists = read_lists(env, Template::Unaccent, &options, &|_, _| None)?;
+    warn(Template::Unaccent, &options, &lists);
+    let oid = catalog::assigned(w, 0)?;
+    let d = TextDictionary { schema, name: unaccent::NAME.into(), template: Template::Unaccent, options, sub: 0, digest: [0; 32], engine: Err(not_ready()), comment: None, oid };
+    save_dictionary(w, &d, Some(&lists))?;
+    privileges::created_for(w, &What::Dictionary.key(&d.schema, &d.name), super::roles::ADMIN)?;
+    refresh(w, env, false)?;
+    Ok(oid)
+}
+
+/// Słownik rozszerzenia `unaccent` w tym schemacie, którego używa `unaccent(text)`.
+pub fn unaccent_dictionary(schema: &str) -> Result<u32> {
+    let own = active().and_then(|a| a.list(What::Dictionary).into_iter().find(|d| d.0 == schema && d.1 == unaccent::NAME).map(|d| d.2));
+    own.ok_or_else(|| What::Dictionary.missing(&format!("{schema}.{}", unaccent::NAME)))
 }
 
 /// Usuwa obiekt razem z tym, co z niego korzysta (`CASCADE`), albo odmawia.
@@ -952,7 +1005,10 @@ pub fn drop_with_dependents(w: &mut WriteView, env: Env, o: &TextObject, cascade
 pub fn drop_objects(w: &mut WriteView, env: Env, what: What, list: &[ObjectName], if_exists: bool, cascade: bool) -> Result<()> {
     for name in list {
         match required(w, env, what, name) {
-            Ok(o) => drop_with_dependents(w, env, &o, cascade)?,
+            Ok(o) => {
+                extension::check_drop_member(&mut *w, extension::Member::Dictionary, o.oid(), || o.shown())?;
+                drop_with_dependents(w, env, &o, cascade)?;
+            }
             Err(Error::Sql(e)) if if_exists && matches!(e.code, "42704" | "3F000") => {}
             Err(e) => return Err(e),
         }
@@ -961,7 +1017,7 @@ pub fn drop_objects(w: &mut WriteView, env: Env, what: What, list: &[ObjectName]
 }
 
 /// Nowe miejsce obiektu: poprawia zapisane teksty, uprawnienia i sam wpis.
-fn relocate(w: &mut WriteView, env: Env, o: &TextObject, schema: &str, name: &str) -> Result<()> {
+pub fn relocate(w: &mut WriteView, env: Env, o: &TextObject, schema: &str, name: &str) -> Result<()> {
     let (what, key) = (o.what(), o.key());
     if catalog::has_key(&mut *w, &what.key(schema, name))? {
         return Err(sql_err("42710", format!("{} \"{name}\" already exists in schema \"{schema}\"", what.shown())));

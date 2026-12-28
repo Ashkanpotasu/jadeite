@@ -54,6 +54,10 @@ impl Binder<'_> {
     #[inline(never)]
     pub fn user_rows(&self, func: Arc<Function>, args: Vec<Bound>) -> Result<Typed> {
         let list = self.srfs.map_err(refused)?;
+        if func.native().is_some_and(|d| d.needs_columns()) {
+            return Err(sql_err("0A000", "function returning record called in context that cannot accept type record")
+                .with_hint("Call the function in the FROM clause using a column definition list."));
+        }
         let mut scan = srf::user_scan(func.clone(), args, false);
         if func.return_type != ReturnType::Record {
             return Ok(add(list, self.same_srf, scan, func.returns, None));

@@ -410,6 +410,24 @@ impl Function {
         if let Code::Native(d) = self.code { Some(d) } else { None }
     }
 
+    /// Ta sama funkcja z kolumnami wyniku podanymi przez zapytanie ([`extension::Def::needs_columns`]).
+    pub fn with_columns(&self, def: &'static extension::Def, columns: Vec<(String, DataType)>) -> Function {
+        Function {
+            schema: self.schema.clone(),
+            vars: self.vars.clone(),
+            // wartości domyślnych takie funkcje nie mają
+            params: self.params.iter().map(|p| Param { name: p.name.clone(), default: None, ..*p }).collect(),
+            row_of: None,
+            outs: Arc::new(columns),
+            body: self.body.clone(),
+            comment: None,
+            calls: Vec::new(),
+            tables: Vec::new(),
+            code: Code::Native(def),
+            ..*self
+        }
+    }
+
     /// Rozszerzenie, do którego funkcja należy.
     pub fn extension(&self) -> Option<&str> {
         self.native().and_then(|_| self.body.split('/').next())
@@ -969,7 +987,7 @@ pub fn bind_procedure(b: &Binder, name: &ObjectName, args: &[Expr], variadic: bo
 
 /// Wywołanie `func`, która zwraca jedną wartość.
 pub fn value(func: Arc<Function>, args: Vec<Bound>) -> Typed {
-    if let Some(def) = func.native() {
+    if let Some(def) = func.native().filter(|d| d.is_pure()) {
         // nie potrzebuje bazy ani osobnego kontekstu, więc działa jak funkcja wbudowana
         let f = Scalar::Native { def, volatile: func.volatility == Volatility::Volatile };
         let call = func::Call { f, args, collation: Collation::default(), stable: func.volatility != Volatility::Immutable };
@@ -1387,7 +1405,10 @@ impl<'a> Host<'a> {
                 rows.map(|r| r.into_iter().next().and_then(|row| row.into_iter().next()).unwrap_or(Value::Null))
             }
             Code::PlPgSql(code) => plpgsql::call(&host, source, settings, f, code, args, now, base),
-            Code::Native(def) => (def.eval)(&args),
+            Code::Native(def) => {
+                let rows = host.run_native(source, settings, f, def, &args, now, base)?;
+                Ok(rows.into_iter().next().and_then(|row| row.into_iter().next()).unwrap_or(Value::Null))
+            }
             Code::Aggregate(_) => Err(not_a_call(f)),
         }
         .map_err(without_position)
@@ -1412,10 +1433,17 @@ impl<'a> Host<'a> {
             Code::Sql(parsed) => host.run_rows(source, settings, f, parsed, args, now, base, ro),
             Code::SqlMany(stmts) => host.run_many(source, settings, f, stmts, args, now, base, ro),
             Code::PlPgSql(code) => plpgsql::call_rows(&host, source, settings, f, code, args, now, base),
-            Code::Native(def) => (def.eval)(&args).map(|v| vec![vec![v]]),
+            Code::Native(def) => host.run_native(source, settings, f, def, &args, now, base),
             Code::Aggregate(_) => Err(not_a_call(f)),
         }
         .map_err(without_position)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn run_native(&self, source: &mut dyn PageRead, settings: &Settings, f: &Function, def: &extension::Def, args: &[Value], now: i64, base: usize) -> Result<Vec<Vec<Value>>> {
+        let mut query = |sql: &str| self.read_text(source, settings, sql, true, now, base);
+        def.call(&mut extension::Call { function: f, query: &mut query }, args)
     }
 
     /// Zapytanie podane jako tekst (`query_to_xml`): tylko SELECT i tylko odczyt. `run` = `false` daje same kolumny.

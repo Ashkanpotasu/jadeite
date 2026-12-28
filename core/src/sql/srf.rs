@@ -161,13 +161,19 @@ fn bind_one(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<D
     if let Some((args, source, columns, derivs)) = from_json {
         return Ok((FuncScan::json(name, args, f.ordinality, source), columns, derivs));
     }
-    if let Some(d) = f.fields.first() {
-        return Err(sql_err_at("42601", "a column definition list is only allowed for functions returning \"record\"", d.name.pos));
-    }
     if !builtin || !is_srf(name) {
         return scalar(b, f);
     }
+    only_for_records(f)?;
     bind_with(b.session, name, b.bind_all(&f.args)?, f.ordinality)
+}
+
+/// Lista kolumn z typami ma sens tylko przy funkcji, która sama ich nie zna.
+fn only_for_records(f: &FuncRef) -> Result<()> {
+    match f.fields.first() {
+        Some(d) => Err(sql_err_at("42601", "a column definition list is only allowed for functions returning \"record\"", d.name.pos)),
+        None => Ok(()),
+    }
 }
 
 /// Funkcja zwracająca wiersze ze związanymi już argumentami (wiązanie w środku kładłoby dużą ramkę stosu na każdym poziomie zagnieżdżenia).
@@ -259,6 +265,7 @@ fn scalar(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Der
     if !routine::is_builtin(name) && f.name.schema.is_none() {
         return user(b, f);
     }
+    only_for_records(f)?;
     let call = Expr::Call {
         schema: f.name.schema.clone(),
         name: name.into(),
@@ -280,6 +287,7 @@ fn user(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Deriv
     let name = f.name.name.text.as_str();
     let call = b.call_args(&f.args, f.variadic)?;
     // konstruktor zakresu użytkownika
+    let missing_list = || sql_err_at("42601", "a column definition list is required for functions returning \"record\"", f.name.pos());
     let call = match b.range_constructor(f.name.schema.as_ref(), name, &call, f.name.pos())? {
         Some((kind, multi)) => {
             let (e, _, d) = b.new_range(kind, multi, name, call)?;
@@ -288,7 +296,12 @@ fn user(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<Deriv
         }
         None => call,
     };
-    let (func, args) = b.choose(f.name.schema.as_ref(), name, call, f.name.pos())?;
+    let (mut func, args) = b.choose(f.name.schema.as_ref(), name, call, f.name.pos())?;
+    match func.native().filter(|d| d.needs_columns()) {
+        Some(_) if f.fields.is_empty() => return Err(missing_list()),
+        Some(def) => func = Arc::new(func.with_columns(def, b.defined_columns(&f.fields)?)),
+        None => only_for_records(f)?,
+    }
     let scan = user_scan(func, args, f.ordinality);
     let Bound::User(c) = &scan.args[0] else { unreachable!("just built") };
     let columns = match c.func.outs.is_empty() {

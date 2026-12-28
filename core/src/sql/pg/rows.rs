@@ -1383,8 +1383,17 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
             }
             for (oid, e) in &d.extensions {
                 add(3079, *oid, 2615, d.schema_oid(&e.schema), 0, 'n');
-                let list = d.own_procs.iter().filter(|p| p.own.is_some_and(|i| e.functions.contains(&d.functions[i].oid)));
+                let list = d.own_procs.iter().filter(|p| p.own.is_some_and(|i| e.owns(extension::Member::Function, d.functions[i].oid)));
                 list.for_each(|p| add(1255, p.oid, 3079, *oid, 0, 'e'));
+                for t in d.types.composites.iter().filter(|t| e.owns(extension::Member::Type, t.oid)) {
+                    add(1247, t.oid, 3079, *oid, 0, 'e');
+                }
+                for x in d.types.texts.dictionaries.iter().filter(|x| e.owns(extension::Member::Dictionary, x.oid)) {
+                    add(3600, x.oid, 3079, *oid, 0, 'e');
+                }
+                for x in Template::ALL.iter().filter(|x| x.extension() == Some(&e.name)) {
+                    add(3764, x.oid(), 3079, *oid, 0, 'e');
+                }
             }
             for x in &d.triggers {
                 add(2620, x.oid, RELATION, trigger_relation(d, x), 0, 'a');
@@ -1518,7 +1527,14 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
         "pg_ts_template" => {
             out = start("oid tmplname tmplnamespace tmplinit tmpllexize");
             for x in Template::ALL {
-                out.push([o(x.oid()), t(x.name()), o(PG_CATALOG_OID), proc(""), proc("")]);
+                let place = match x.extension() {
+                    None => o(PG_CATALOG_OID),
+                    Some(name) => match d.extensions.iter().find(|e| e.1.name == name) {
+                        Some((_, e)) => schema(&e.schema),
+                        None => continue,
+                    },
+                };
+                out.push([o(x.oid()), t(x.name()), place, proc(""), proc("")]);
             }
         }
         "pg_ts_parser" => {

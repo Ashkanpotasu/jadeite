@@ -7,11 +7,13 @@
 //! Lista słów z pliku albo z opcji jest czytana raz, przy `CREATE` i `ALTER`, i leży w pliku bazy ([`super::tsobject`]). Gotowy słownik
 //! ([`Engine`]) jest wspólny dla wszystkich wersji schematu, dopóki jego opis się nie zmieni.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use snowball_stemmers_rs::Stemmer;
 
+use super::extension::unaccent::{self, Unaccent};
 use super::ispell::Ispell;
 use super::tsconfig::{self, lower};
 use super::tsparse::Token;
@@ -26,10 +28,17 @@ pub enum Template {
     Thesaurus,
     Ispell,
     Snowball,
+    /// Z rozszerzenia o tej nazwie ([`Template::extension`]).
+    Unaccent,
 }
 
 impl Template {
-    pub const ALL: [Template; 5] = [Template::Simple, Template::Synonym, Template::Thesaurus, Template::Ispell, Template::Snowball];
+    pub const ALL: [Template; 6] = [Template::Simple, Template::Synonym, Template::Thesaurus, Template::Ispell, Template::Snowball, Template::Unaccent];
+
+    /// Rozszerzenie, które trzeba włączyć, żeby wzorzec istniał.
+    pub fn extension(self) -> Option<&'static str> {
+        (self == Template::Unaccent).then_some(unaccent::NAME)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -38,6 +47,7 @@ impl Template {
             Template::Thesaurus => "thesaurus",
             Template::Ispell => "ispell",
             Template::Snowball => "snowball",
+            Template::Unaccent => unaccent::NAME,
         }
     }
 
@@ -49,6 +59,7 @@ impl Template {
             Template::Thesaurus => 3,
             Template::Ispell => 4,
             Template::Snowball => 5,
+            Template::Unaccent => 6,
         }
     }
 
@@ -60,6 +71,7 @@ impl Template {
             Template::Thesaurus => 3742,
             Template::Ispell => 3733,
             Template::Snowball => 13_100,
+            Template::Unaccent => 13_101, // w PostgreSQL zależy od bazy
         }
     }
 
@@ -78,6 +90,7 @@ impl Template {
                 const { needed(4, "DictFile", "DictList", "dict", "dictionary file") },
                 STOP,
             ],
+            Template::Unaccent => &[const { needed(6, "Rules", "RuleList", "rules", "unaccent file") }],
         }
     }
 
@@ -87,7 +100,7 @@ impl Template {
             Template::Simple => &["Accept"],
             Template::Synonym => &["CaseSensitive"],
             Template::Thesaurus => &["Dictionary"],
-            Template::Ispell => &[],
+            Template::Ispell | Template::Unaccent => &[],
             Template::Snowball => &["Language"],
         }
     }
@@ -109,6 +122,7 @@ impl Template {
                     Template::Thesaurus => format!("unrecognized Thesaurus parameter: \"{name}\""),
                     Template::Ispell => format!("unrecognized Ispell parameter: \"{name}\""),
                     Template::Snowball => format!("unrecognized Snowball parameter: \"{name}\""),
+                    Template::Unaccent => format!("unrecognized Unaccent parameter: \"{name}\""),
                 });
             };
             if options[..i].iter().any(|o| o.0 == *name) {
@@ -189,6 +203,7 @@ pub enum Engine {
     Thesaurus(Thesaurus),
     Ispell { stop: Option<Words>, rules: Box<Ispell> },
     Snowball { language: usize, stop: Option<Words> },
+    Unaccent(Unaccent),
     /// Wbudowany słownik języka: listy i stemmery są wspólne z wbudowanymi konfiguracjami.
     Language(usize),
 }
@@ -205,7 +220,7 @@ pub struct Pending {
 }
 
 /// Treść listy: linie pliku, a przy liście podanej wprost także przecinki.
-fn entries(text: &str, inline: bool) -> impl Iterator<Item = &str> {
+pub fn entries(text: &str, inline: bool) -> impl Iterator<Item = &str> {
     text.trim_start_matches('\u{feff}').split(move |c| c == '\n' || inline && c == ',')
 }
 
@@ -237,6 +252,10 @@ impl Engine {
                     sql_err("42704", format!("no Snowball stemmer available for language \"{name}\" and encoding \"UTF8\""))
                 })?;
                 Engine::Snowball { language, stop: stop() }
+            }
+            Template::Unaccent => {
+                let (text, inline) = words.unwrap_or_default();
+                Engine::Unaccent(Unaccent::parse(entries(&text, inline)))
             }
             Template::Synonym => {
                 let exact = switch(options, "casesensitive", false)?;
@@ -304,6 +323,7 @@ impl Engine {
                 }
                 Some(found)
             }
+            Engine::Unaccent(u) => one(u.replace(word)?),
             Engine::Thesaurus(_) => None,
         }
     }
@@ -488,10 +508,11 @@ where
         while let Some(token) = self.tokens.get(self.head) {
             let list = (self.dictionaries)(token);
             let mut again = None;
+            let mut text = Cow::Borrowed(token.text);
             for (i, (id, engine)) in list.iter().enumerate().skip(self.from) {
                 let engine = engine.as_ref().map_err(|e| Error::Sql(Box::new(e.clone())))?;
                 let mut state = Pending::default();
-                let answer = engine.lexize(token.text, &mut state, false);
+                let mut answer = engine.lexize(&text, &mut state, false);
                 if state.more {
                     if let Some((upto, lexemes)) = self.phrase(*id, engine, state, answer) {
                         self.head = upto;
@@ -500,6 +521,14 @@ where
                     // z wyrażenia nic nie wyszło: to samo słowo dostaje następny słownik
                     again = Some(i + 1);
                     break;
+                }
+                // `unaccent` tylko zmienia słowo, a właściwą odpowiedź daje następny słownik; gdy żaden go nie zna, słowa nie ma w wektorze
+                if let (Engine::Unaccent(_), Some(lexemes)) = (&**engine, &mut answer)
+                    && let Some(l) = lexemes.pop()
+                    && !l.word.is_empty()
+                {
+                    text = Cow::Owned(l.word);
+                    continue;
                 }
                 if answer.is_some() {
                     self.head += 1;

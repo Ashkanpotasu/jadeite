@@ -4303,6 +4303,8 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
     let oid = if version >= 4 { Some(read_oid(&mut r, &corrupt)?) } else { None };
     let outputs: Vec<&Param> = params.iter().filter(|p| p.mode.is_output()).collect();
     let fits = match returns {
+        // kolumny takiej funkcji rozszerzenia podaje dopiero zapytanie
+        ReturnType::Record if language == Language::Native => outputs.is_empty(),
         ReturnType::Record => (outputs.len() > 1) != row_of.is_some(),
         ReturnType::Value(ty) => outputs.is_empty() || (outputs.len() == 1 && outputs[0].ty == ty),
         ReturnType::Procedure => true,

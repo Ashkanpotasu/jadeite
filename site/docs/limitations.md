@@ -53,7 +53,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
     - Columns cannot have the type `regclass` or another `reg...` type (`0A000`); use `oid` or `text`. `name` is stored as `varchar(63)` and `"char"` as `varchar(1)`.
     - `information_schema.tables` and `columns` list the system tables too (0.14.0), as in PostgreSQL, but `information_schema.schemata` and `views` list only your own objects and `information_schema`.
     - There is no `server_version_num`, because Jadeite does not pretend to be a version of PostgreSQL.
-- **[Extensions](features.md#extensions)** (0.15.0): only those written for Jadeite, `uuid-ossp` and `fuzzystrmatch`. Others give `0A000`, because libraries of PostgreSQL cannot be loaded.
+- **[Extensions](features.md#extensions)** (0.15.0): only those written for Jadeite: `fuzzystrmatch`, `tablefunc`, `unaccent` and `uuid-ossp`. Functions in C (`LANGUAGE C`) do not exist, so your own variant of `crosstab` for other column types has to be a function in SQL or a query with a column definition list. Others give `0A000`, because libraries of PostgreSQL cannot be loaded.
     - Vectors, `btree_gist`, `btree_gin` and `plpgsql` are always enabled: `CREATE EXTENSION vector` does nothing, and `DROP EXTENSION vector` gives `0A000`.
     - Every extension has one version. `ALTER EXTENSION ... ADD` and `DROP` give `0A000`, and so does `CREATE OR REPLACE FUNCTION` for a function of an extension.
     - When your own function has the same name as one of the extension and is used in a view, constraint or index, `CREATE EXTENSION` and `ALTER EXTENSION ... SET SCHEMA` can give `0A000` instead of changing what the stored expression means.

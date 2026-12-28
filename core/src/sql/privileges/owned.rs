@@ -113,10 +113,12 @@ fn others(w: &mut WriteView, owned: &[Vec<u8>]) -> Result<Vec<Entry>> {
             entries.push((k, v));
         }
     }
-    // funkcje rozszerzenia znikają razem z nim
+    // to, co należy do rozszerzenia, znika razem z nim
     let gone: Vec<_> = extension::load(&mut *w)?.into_iter().filter(|e| owned.contains(&extension::key(&e.name))).collect();
-    let functions = if gone.is_empty() { Vec::new() } else { catalog::load_all_functions(&mut *w)? };
-    let members: Vec<_> = functions.iter().filter(|f| gone.iter().any(|e| e.functions.contains(&f.oid))).map(catalog::function_key).collect();
+    let mut members = Vec::new();
+    for e in &gone {
+        members.extend(extension::member_keys(w, e)?);
+    }
     entries.retain(|(k, _)| !members.contains(k));
     let mut out = Vec::new();
     for (k, v) in entries {

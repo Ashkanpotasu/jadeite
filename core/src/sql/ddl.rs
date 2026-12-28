@@ -182,8 +182,10 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
             for o in &operators {
                 details.push(format!("operator {} depends on schema {s}", o.signature()));
             }
-            details.extend(texts.iter().map(|o| format!("{} depends on schema {s}", o.shown())));
-            for name in types.enums.iter().map(|e| &e.name).chain(types.composites.iter().map(|c| &c.name)) {
+            let part = |kind, oid| extensions.iter().any(|e| e.owns(kind, oid));
+            details.extend(texts.iter().filter(|o| !part(extension::Member::Dictionary, o.oid())).map(|o| format!("{} depends on schema {s}", o.shown())));
+            let composites = types.composites.iter().filter(|c| !part(extension::Member::Type, c.oid)).map(|c| &c.name);
+            for name in types.enums.iter().map(|e| &e.name).chain(composites) {
                 details.push(format!("type {} depends on schema {s}", catalog::display_object(s, name)));
             }
             for r in types.ranges.iter() {
@@ -655,6 +657,22 @@ pub fn set_view_schema(w: &mut WriteView, env: Env, name: &ObjectName, if_exists
     catalog::save_view(w, &v)
 }
 
+/// Typ użytkownika (nie domena) do schematu `target`.
+pub(super) fn move_type_to(w: &mut WriteView, env: Env, ut: &UserType, target: &str, pos: usize) -> Result<()> {
+    if ut.schema() == target {
+        return Ok(());
+    }
+    if catalog::type_name_taken(&mut *w, target, ut.name())? {
+        return Err(sql_err_at("42710", format!("type \"{}\" already exists in schema \"{target}\"", ut.name()), pos));
+    }
+    if let UserType::Range(_) | UserType::Multirange(_) = ut {
+        return ranges::relocate(w, env, ut, target, &Name { text: ut.name().to_string(), pos });
+    }
+    view::before_type_set_schema(w, env, ut.schema(), ut.name(), target)?;
+    move_type(w, ut, target, ut.name())?;
+    refresh_types(w, env)
+}
+
 /// `ALTER SEQUENCE/FUNCTION/PROCEDURE/ROUTINE/COLLATION ... SET SCHEMA`.
 pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &ObjectName, args: Option<&[TypeName]>, if_exists: bool, new_schema: &Name) -> Result<()> {
     let target = require_existing_schema(w, env, new_schema)?;
@@ -665,19 +683,7 @@ pub fn set_schema(w: &mut WriteView, env: Env, kind: SchemaObjKind, name: &Objec
                 .objects
                 .resolve_type(&mut *w, env.private, env.search_path(), name)?
                 .ok_or_else(|| sql_err_at("42704", format!("type \"{}\" does not exist", name.name.text), name.pos()))?;
-            if ut.schema() == target {
-                return Ok(());
-            }
-            if catalog::type_name_taken(&mut *w, &target, ut.name())? {
-                return Err(sql_err_at("42710", format!("type \"{}\" already exists in schema \"{target}\"", ut.name()), new_schema.pos));
-            }
-            if let UserType::Range(_) | UserType::Multirange(_) = &ut {
-                let pos = new_schema.pos;
-                return ranges::relocate(w, env, &ut, &target, &Name { text: ut.name().to_string(), pos });
-            }
-            view::before_type_set_schema(w, env, ut.schema(), ut.name(), &target)?;
-            move_type(w, &ut, &target, ut.name())?;
-            refresh_types(w, env)
+            move_type_to(w, env, &ut, &target, new_schema.pos)
         }
         SchemaObjKind::Domain => {
             let ut = env
@@ -4392,12 +4398,17 @@ fn attribute(w: &mut WriteView, env: Env, spec: &AttributeSpec, number: u32) -> 
     Ok(Attribute { number, name: spec.name.text.clone(), ty, collation_schema, collation_name, collation, comment: None })
 }
 
+/// Sprawdza, że można utworzyć typ o tej nazwie.
+pub(super) fn free_type_name(w: &mut WriteView, schema: &str, name: &Name) -> Result<()> {
+    if catalog::type_name_taken(&mut *w, schema, &name.text)? {
+        return Err(sql_err_at("42710", format!("type \"{}\" already exists", name.text), name.pos));
+    }
+    may_name_type(&name.text, name.pos)
+}
+
 pub fn create_composite(w: &mut WriteView, env: Env, name: &ObjectName, specs: &[AttributeSpec]) -> Result<()> {
     let schema = target_schema(w, env, name)?;
-    if catalog::type_name_taken(&mut *w, &schema, &name.name.text)? {
-        return Err(sql_err_at("42710", format!("type \"{}\" already exists", name.name.text), name.name.pos));
-    }
-    may_name_type(&name.name.text, name.name.pos)?;
+    free_type_name(w, &schema, &name.name)?;
     if specs.len() > composite::MAX_ATTRIBUTES {
         return Err(sql_err("54011", format!("tables can have at most {} columns", composite::MAX_ATTRIBUTES)));
     }
@@ -4857,6 +4868,9 @@ pub fn drop_type(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists: b
             }
             return Err(sql_err_at("42704", format!("type \"{}\" does not exist", n.name.text), n.pos()));
         };
+        if let UserType::Composite(c) = &ut {
+            extension::check_drop_member(&mut *w, extension::Member::Type, c.oid, || format!("type {}", c.display_name()))?;
+        }
         drop_user_type(w, env, ut, n.pos(), cascade, "DROP TYPE")?;
     }
     Ok(())

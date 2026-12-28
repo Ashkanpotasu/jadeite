@@ -5,25 +5,32 @@
 //! treści mają nazwę funkcji w Ruście ([`Def::id`]). To, co należy do rozszerzenia, zapisujemy numerami, bo te przeżywają `RENAME`.
 //!
 //! ```text
-//! klucz [22] nazwa → [wersja u8 = 1][schemat][wersja rozszerzenia][liczba varint] × [rodzaj u8: 1 = funkcja][oid u32 LE] [komentarz][oid u32 LE]
+//! klucz [22] nazwa → [wersja u8 = 1][schemat][wersja rozszerzenia][liczba varint] × [rodzaj u8: 1 = funkcja, 2 = typ, 3 = słownik][oid u32 LE]
+//!                    [komentarz][oid u32 LE]
 //! ```
 
 mod dmetaphone;
 mod fuzzy;
 mod sound;
+mod tablefunc;
+pub mod unaccent;
 mod uuid_ossp;
 
 use std::collections::BTreeSet;
 use std::ops::Bound as Limit;
 
 use super::ast::{ArgMode, CreateExtension, ExtensionAction, Language, Name, ReturnType, Volatility};
-use super::catalog::{self, Comment, put_str};
+use super::catalog::{self, Comment, UserType, put_str};
 use super::codec::{Reader, put_varint};
+use super::composite::{Attribute, CompositeDef};
 use super::exec::{Env, set_detail};
 use super::names::{self, Moves};
 use super::privileges::{self, Object};
 use super::roles::ADMIN;
+use super::plpgsql::Shape;
 use super::routine::{self, Function, Header, Notice, Param, Target};
+use super::tsdict::Template;
+use super::tsobject::{self, TextObject};
 use super::types::{DataType, Value};
 use super::{ddl, operator, view};
 use crate::btree::{BTree, Iter, Root, Source, prefix_end};
@@ -32,7 +39,45 @@ use crate::pager::{PageRead, PageWrite, WriteView};
 
 pub const EXTENSION_TAG: u8 = 22;
 const VERSION: u8 = 1;
-const FUNCTION: u8 = 1;
+
+/// Rodzaj obiektu należącego do rozszerzenia; liczba to jego zapis w katalogu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Member {
+    Function = 1,
+    Type = 2,
+    Dictionary = 3,
+}
+
+/// Co funkcja rozszerzenia zwraca.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Output {
+    Value(DataType),
+    Set(DataType),
+    /// `SETOF record`: kolumny podaje zapytanie, które ją woła.
+    Records,
+    /// `SETOF` typ złożony tego rozszerzenia.
+    Rows(&'static str),
+}
+
+type Rows = Vec<Vec<Value>>;
+type RowsFn = fn(&mut Call, &[Value]) -> Result<Rows>;
+
+/// Wnętrze funkcji.
+#[derive(Clone, Copy)]
+pub enum Eval {
+    /// Wynik zależy tylko od argumentów.
+    Pure(fn(&[Value]) -> Result<Value>),
+    /// Funkcja czyta bazę, zna swój schemat albo zwraca wiersze.
+    Rows(RowsFn),
+}
+
+/// Wywołanie funkcji [`Eval::Rows`].
+pub struct Call<'a> {
+    /// Kolumny wyniku są w `outs`.
+    pub function: &'a Function,
+    /// Wykonuje SELECT podany tekstem, tylko do odczytu.
+    pub query: &'a mut dyn FnMut(&str) -> Result<(Shape, Rows)>,
+}
 
 /// Funkcja rozszerzenia. Zawsze `STRICT`: `eval` nie dostaje NULL-i.
 pub struct Def {
@@ -41,21 +86,53 @@ pub struct Def {
     pub name: &'static str,
     /// Nazwa (pusta = bez) i typ.
     pub args: &'static [(&'static str, DataType)],
-    pub result: DataType,
+    pub result: Output,
     pub volatility: Volatility,
     /// Nazwa funkcji w C, którą PostgreSQL pokazuje w `pg_proc.prosrc`.
     pub symbol: &'static str,
-    pub eval: fn(&[Value]) -> Result<Value>,
+    pub eval: Eval,
 }
 
 impl Def {
     const fn new(id: &'static str, name: &'static str, args: &'static [(&'static str, DataType)], result: DataType, eval: fn(&[Value]) -> Result<Value>) -> Def {
-        Def { id, name, args, result, volatility: Volatility::Immutable, symbol: id, eval }
+        Def { id, name, args, result: Output::Value(result), volatility: Volatility::Immutable, symbol: id, eval: Eval::Pure(eval) }
     }
 
     /// Czy opis z katalogu zgadza się z tą funkcją? `eval` polega na liczbie i typach argumentów.
     pub fn fits(&self, f: &Function) -> bool {
-        f.strict && !f.set && f.return_type == ReturnType::Value(self.result) && f.params.len() == self.args.len() && f.types().eq(self.args.iter().map(|a| a.1))
+        // nazwy typu wiersza nie sprawdzamy, bo `ALTER TYPE ... RENAME` ją zmienia
+        let returned = match self.result {
+            Output::Value(ty) => !f.set && f.return_type == ReturnType::Value(ty),
+            Output::Set(ty) => f.set && f.return_type == ReturnType::Value(ty),
+            Output::Records => f.set && f.return_type == ReturnType::Record && f.row_of.is_none(),
+            Output::Rows(_) => f.set && f.return_type == ReturnType::Record && f.row_of.is_some(),
+        };
+        f.strict && returned && f.params.len() == self.args.len() && f.types().eq(self.args.iter().map(|a| a.1))
+    }
+
+    /// Kolumny wyniku podaje dopiero zapytanie (`FROM crosstab(...) AS t(a text, b int)`).
+    pub fn needs_columns(&self) -> bool {
+        self.result == Output::Records
+    }
+
+    /// Czy funkcję można liczyć jak wbudowaną, bez dostępu do bazy?
+    pub fn is_pure(&self) -> bool {
+        matches!(self.eval, Eval::Pure(_))
+    }
+
+    /// Wynik funkcji [`Def::is_pure`].
+    pub fn value(&self, args: &[Value]) -> Result<Value> {
+        match self.eval {
+            Eval::Pure(f) => f(args),
+            Eval::Rows(_) => Err(sql_err("XX000", format!("function {} needs a database", self.name))),
+        }
+    }
+
+    pub fn call(&self, call: &mut Call, args: &[Value]) -> Result<Rows> {
+        match self.eval {
+            Eval::Pure(f) => Ok(vec![vec![f(args)?]]),
+            Eval::Rows(f) => f(call, args),
+        }
     }
 }
 
@@ -78,12 +155,16 @@ pub struct Available {
     pub version: &'static str,
     pub comment: &'static str,
     functions: &'static [Def],
+    /// Typy złożone: nazwa i atrybuty.
+    types: &'static [(&'static str, &'static [(&'static str, DataType)])],
 }
 
 /// W kolejności nazw.
-pub static AVAILABLE: [Available; 2] = [
-    Available { name: "fuzzystrmatch", version: "1.2", comment: "determine similarities and distance between strings", functions: fuzzy::FUNCTIONS },
-    Available { name: "uuid-ossp", version: "1.1", comment: "generate universally unique identifiers (UUIDs)", functions: uuid_ossp::FUNCTIONS },
+pub static AVAILABLE: [Available; 4] = [
+    Available { name: "fuzzystrmatch", version: "1.2", comment: "determine similarities and distance between strings", functions: fuzzy::FUNCTIONS, types: &[] },
+    Available { name: "tablefunc", version: "1.0", comment: "functions that manipulate whole tables, including crosstab", functions: tablefunc::FUNCTIONS, types: tablefunc::TYPES },
+    Available { name: unaccent::NAME, version: "1.1", comment: "text search dictionary that removes accents", functions: unaccent::FUNCTIONS, types: &[] },
+    Available { name: "uuid-ossp", version: "1.1", comment: "generate universally unique identifiers (UUIDs)", functions: uuid_ossp::FUNCTIONS, types: &[] },
 ];
 
 /// Wersja pgvector, z którą sprawdzamy zgodność.
@@ -123,14 +204,24 @@ pub struct Extension {
     pub name: String,
     pub schema: String,
     pub version: String,
-    /// Numery funkcji, rosnąco.
-    pub functions: BTreeSet<u32>,
+    /// Co do niego należy.
+    pub members: BTreeSet<(Member, u32)>,
     pub comment: Comment,
     pub oid: u32,
 }
 
 pub fn key(name: &str) -> Vec<u8> {
     [&[EXTENSION_TAG], name.as_bytes()].concat()
+}
+
+impl Extension {
+    pub fn owns(&self, kind: Member, oid: u32) -> bool {
+        self.members.contains(&(kind, oid))
+    }
+
+    fn oids(&self, kind: Member) -> BTreeSet<u32> {
+        self.members.iter().filter(|m| m.0 == kind).map(|m| m.1).collect()
+    }
 }
 
 fn decode(k: &[u8], data: &[u8]) -> Result<Extension> {
@@ -141,9 +232,11 @@ fn decode(k: &[u8], data: &[u8]) -> Result<Extension> {
         return Err(corrupt());
     }
     let (schema, version) = (r.string()?, r.string()?);
-    let mut functions = BTreeSet::new();
+    let mut members = BTreeSet::new();
     for _ in 0..r.len()? {
-        if r.u8()? != FUNCTION || !functions.insert(catalog::read_oid(&mut r, &corrupt)?) {
+        let code = r.u8()?;
+        let kind = [Member::Function, Member::Type, Member::Dictionary].into_iter().find(|m| *m as u8 == code).ok_or_else(corrupt)?;
+        if !members.insert((kind, catalog::read_oid(&mut r, &corrupt)?)) {
             return Err(corrupt());
         }
     }
@@ -152,7 +245,7 @@ fn decode(k: &[u8], data: &[u8]) -> Result<Extension> {
     if schema.is_empty() || !r.0.is_empty() {
         return Err(corrupt());
     }
-    Ok(Extension { name: name.into(), schema, version, functions, comment, oid })
+    Ok(Extension { name: name.into(), schema, version, members, comment, oid })
 }
 
 pub fn load(p: &mut dyn PageRead) -> Result<Vec<Extension>> {
@@ -172,10 +265,10 @@ fn save<P: PageWrite>(p: &mut P, e: &Extension) -> Result<()> {
     let mut out = vec![VERSION];
     put_str(&mut out, &e.schema);
     put_str(&mut out, &e.version);
-    put_varint(&mut out, e.functions.len() as u64);
-    for f in &e.functions {
-        out.push(FUNCTION);
-        out.extend_from_slice(&f.to_le_bytes());
+    put_varint(&mut out, e.members.len() as u64);
+    for (kind, oid) in &e.members {
+        out.push(*kind as u8);
+        out.extend_from_slice(&oid.to_le_bytes());
     }
     catalog::put_comment(&mut out, &e.comment);
     out.extend_from_slice(&oid.to_le_bytes());
@@ -184,14 +277,44 @@ fn save<P: PageWrite>(p: &mut P, e: &Extension) -> Result<()> {
     Ok(())
 }
 
-fn members(p: &mut dyn PageRead, e: &Extension) -> Result<Vec<Function>> {
-    Ok(catalog::load_all_functions(p)?.into_iter().filter(|f| e.functions.contains(&f.oid)).collect())
+fn functions(p: &mut dyn PageRead, e: &Extension) -> Result<Vec<Function>> {
+    Ok(catalog::load_all_functions(p)?.into_iter().filter(|f| e.owns(Member::Function, f.oid)).collect())
+}
+
+fn types(p: &mut dyn PageRead, e: &Extension) -> Result<Vec<CompositeDef>> {
+    Ok(catalog::load_all_types(p)?.composites.into_iter().filter(|c| e.owns(Member::Type, c.oid)).collect())
+}
+
+fn dictionaries(p: &mut dyn PageRead, e: &Extension) -> Result<Vec<TextObject>> {
+    let list = tsobject::load(p)?.dictionaries;
+    Ok(list.iter().filter(|d| e.owns(Member::Dictionary, d.oid)).map(|d| TextObject::Dictionary((**d).clone())).collect())
+}
+
+/// Schemat, w którym jest wzorzec słownika z rozszerzenia; `None` = rozszerzenie nie jest włączone.
+pub fn template_schema(p: &mut dyn PageRead, template: Template) -> Result<Option<String>> {
+    let Some(name) = template.extension() else { return Ok(None) };
+    Ok(find(p, name)?.map(|e| e.schema))
+}
+
+/// Klucze w katalogu wszystkiego, co należy do rozszerzenia.
+pub fn member_keys(p: &mut dyn PageRead, e: &Extension) -> Result<Vec<Vec<u8>>> {
+    let mut keys: Vec<_> = functions(&mut *p, e)?.iter().map(catalog::function_key).collect();
+    keys.extend(types(&mut *p, e)?.iter().map(|t| catalog::type_key(&t.schema, &t.name)));
+    keys.extend(dictionaries(p, e)?.iter().map(TextObject::key));
+    Ok(keys)
 }
 
 /// Zgodność rozszerzeń z funkcjami w pliku (dla `check_integrity`).
 pub fn check(p: &mut dyn PageRead) -> Result<()> {
     let functions = catalog::load_all_functions(p)?;
+    let types: BTreeSet<u32> = catalog::load_all_types(&mut *p)?.composites.iter().map(|c| c.oid).collect();
+    let texts = tsobject::load(&mut *p)?;
     let list = load(p)?;
+    for d in &texts.dictionaries {
+        if d.template.extension().is_some_and(|x| list.iter().all(|e| e.name != x)) {
+            return Err(Error::Corruption(format!("text search dictionary \"{}\" uses a template of a missing extension", d.name)));
+        }
+    }
     for e in &list {
         let bad = |what: &str| Err(Error::Corruption(format!("extension {:?} {what}", e.name)));
         if available(&e.name).is_none() {
@@ -201,8 +324,16 @@ pub fn check(p: &mut dyn PageRead) -> Result<()> {
             return bad("is in a missing schema");
         }
         let own: BTreeSet<u32> = functions.iter().filter(|f| f.extension() == Some(&e.name)).map(|f| f.oid).collect();
-        if own != e.functions {
+        if own != e.oids(Member::Function) {
             return bad("does not match its functions");
+        }
+        let there = e.members.iter().all(|(kind, oid)| match kind {
+            Member::Function => true,
+            Member::Type => types.contains(oid),
+            Member::Dictionary => texts.dictionaries.iter().any(|d| d.oid == *oid),
+        });
+        if !there || e.oids(Member::Type).len() != available(&e.name).map_or(0, |a| a.types.len()) || e.oids(Member::Dictionary).len() != usize::from(e.name == unaccent::NAME) {
+            return bad("does not match its types or dictionaries");
         }
     }
     match functions.iter().find(|f| f.extension().is_some_and(|x| list.iter().all(|e| e.name != x))) {
@@ -262,15 +393,38 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateExtension) -> Result<()> {
         Some(s) => return Err(sql_err_at("3F000", format!("schema \"{}\" does not exist", s.text), s.pos)),
         None => env.shared.objects.current_schema(&mut *w, env.private, env.search_path())?.ok_or_else(|| sql_err("3F000", "no schema has been selected to create in"))?,
     };
-    let functions = install(w, env, &c.name, found, &schema)?;
-    save(w, &Extension { name: name.into(), schema, version: found.version.into(), functions, comment: Some(found.comment.into()), oid: 0 })?;
+    let mut members = install_types(w, env, &c.name, found, &schema)?;
+    members.extend(install(w, env, &c.name, found, &schema)?);
+    if name == unaccent::NAME {
+        members.insert((Member::Dictionary, tsobject::create_unaccent(w, env, &schema, c.name.pos)?));
+    }
+    save(w, &Extension { name: name.into(), schema, version: found.version.into(), members, comment: Some(found.comment.into()), oid: 0 })?;
     privileges::created(w, &key(name))
 }
 
+/// Tworzy typy złożone rozszerzenia.
+fn install_types(w: &mut WriteView, env: Env, name: &Name, found: &Available, schema: &str) -> Result<BTreeSet<(Member, u32)>> {
+    let mut members = BTreeSet::new();
+    for (type_name, fields) in found.types {
+        let own = Name { text: (*type_name).into(), pos: name.pos };
+        ddl::free_type_name(w, schema, &own)?;
+        let attributes = (1u32..).zip(*fields).map(|(number, (n, ty))| Attribute::plain(number, n, *ty)).collect();
+        let (id, oid) = (catalog::alloc_type_id(w, &env.shared.objects)?, catalog::assigned(w, 0)?);
+        let def = CompositeDef { id, schema: schema.into(), name: own.text, attributes, next_number: fields.len() as u32 + 1, comment: None, oid };
+        catalog::save_composite(w, &def)?;
+        privileges::created_for(w, &catalog::type_key(schema, type_name), ADMIN)?;
+        members.insert((Member::Type, oid));
+    }
+    if !members.is_empty() {
+        ddl::refresh_types(w, env)?;
+    }
+    Ok(members)
+}
+
 /// Zapisuje funkcje rozszerzenia w katalogu i oddaje ich numery.
-fn install(w: &mut WriteView, env: Env, name: &Name, found: &Available, schema: &str) -> Result<BTreeSet<u32>> {
+fn install(w: &mut WriteView, env: Env, name: &Name, found: &Available, schema: &str) -> Result<BTreeSet<(Member, u32)>> {
     let _guard = privileges::trusted();
-    let mut oids = BTreeSet::new();
+    let mut members = BTreeSet::new();
     let mut overloads = Vec::new();
     // najpierw szukanie: własne warianty rozszerzenia nikomu nie przeszkadzają
     for d in found.functions {
@@ -289,13 +443,19 @@ fn install(w: &mut WriteView, env: Env, name: &Name, found: &Available, schema: 
     let mut suspects = Vec::new();
     for d in found.functions {
         let params = d.args.iter().map(|(n, ty)| Param::new((*n).into(), *ty, ArgMode::In, None)).collect::<Result<Vec<_>>>()?;
-        let head = Header { schema: schema.into(), name: d.name.into(), params, returns: ReturnType::Value(d.result), set: false, row_of: None };
+        let (returns, set, row_of) = match d.result {
+            Output::Value(ty) => (ReturnType::Value(ty), false, None),
+            Output::Set(ty) => (ReturnType::Value(ty), true, None),
+            Output::Records => (ReturnType::Record, true, None),
+            Output::Rows(of) => (ReturnType::Record, true, Some((schema.to_string(), of.to_string()))),
+        };
+        let head = Header { schema: schema.into(), name: d.name.into(), params, returns, set, row_of };
         let mut f = Function::new(head, d.volatility, true, Language::Native, format!("{}/{}", found.name, d.id))?;
         f.oid = catalog::assigned(w, 0)?;
         catalog::save_function(w, &f)?;
         // jak w PostgreSQL należą do administratora, więc rola, która włączyła rozszerzenie, nie może ich zmieniać
         privileges::created_for(w, &catalog::function_key(&f), ADMIN)?;
-        oids.insert(f.oid);
+        members.insert((Member::Function, f.oid));
         if overloads.contains(&d.id) {
             suspects.push(f);
         }
@@ -307,7 +467,7 @@ fn install(w: &mut WriteView, env: Env, name: &Name, found: &Available, schema: 
             return Err(sql_err_at("0A000", msg, name.pos));
         }
     }
-    Ok(oids)
+    Ok(members)
 }
 
 // ---------------------------------------------------------------- DROP
@@ -328,25 +488,53 @@ pub fn drop_extensions(w: &mut WriteView, env: Env, names: &[Name], if_exists: b
 
 fn remove(w: &mut WriteView, env: Env, e: &Extension, cascade: bool) -> Result<()> {
     let _guard = privileges::trusted();
-    let functions = members(w, e)?;
+    let refused = |detail: String| {
+        let mut err = sql_err("2BP01", format!("cannot drop extension {} because other objects depend on it", e.name));
+        set_detail(&mut err, detail);
+        Err(err.with_hint(ddl::CASCADE_HINT))
+    };
+    let own = functions(w, e)?;
     let mut lines = Vec::new();
-    for f in &functions {
+    for f in &own {
         let list = routine::dependents(w, env, Target::Function(f))?;
         match cascade {
             true => routine::drop_list(w, env, &list)?,
             false => lines.extend(list.iter().map(|d| format!("{d} depends on function {}", f.display_signature()))),
         }
     }
-    if !lines.is_empty() {
-        let mut err = sql_err("2BP01", format!("cannot drop extension {} because other objects depend on it", e.name));
-        set_detail(&mut err, lines.join("\n"));
-        return Err(err.with_hint(ddl::CASCADE_HINT));
+    let mut texts = dictionaries(w, e)?;
+    // słowniki użytkownika zbudowane na wzorcu z tego rozszerzenia
+    let users: Vec<_> = tsobject::load(&mut *w)?.dictionaries.iter().filter(|d| d.template.extension() == Some(&e.name) && !e.owns(Member::Dictionary, d.oid)).cloned().collect();
+    for d in &users {
+        let d = TextObject::Dictionary((**d).clone());
+        lines.push(format!("{} depends on text search template {}", d.shown(), e.name));
+        texts.push(d);
     }
-    for f in &functions {
+    if !cascade && !lines.is_empty() {
+        return refused(lines.join("\n"));
+    }
+    for f in &own {
         catalog::drop_function(w, f)?;
     }
     BTree::new(&mut *w, Root::Catalog).delete(&key(&e.name))?;
     w.header_mut().schema_version += 1;
+    // dopiero teraz, bo typów używają funkcje, a dopóki jest wpis rozszerzenia, nie wolno ich usunąć osobno
+    for d in texts {
+        if tsobject::at_key(w, &d.key())?.is_none() {
+            continue; // zabrał go poprzedni
+        }
+        match tsobject::drop_with_dependents(w, env, &d, cascade) {
+            Err(Error::Sql(x)) if x.code == "2BP01" && !cascade => return refused(x.detail.unwrap_or(x.message)),
+            r => r?,
+        }
+    }
+    for t in types(w, e)? {
+        let shown = catalog::display_object(&t.schema, &t.name);
+        match ddl::drop_user_type(w, env, UserType::Composite(t.into()), 0, cascade, "DROP EXTENSION") {
+            Err(Error::Sql(x)) if x.code == "2BP01" && !cascade => return refused(format!("other objects depend on type {shown}")),
+            r => r?,
+        }
+    }
     Ok(())
 }
 
@@ -358,14 +546,16 @@ pub fn remove_key(w: &mut WriteView, env: Env, k: &[u8]) -> Result<()> {
     }
 }
 
-/// Rozszerzenia, których nie można oddzielić od schematu: leżą w nim albo mają w nim funkcję.
+/// Rozszerzenia, których nie można oddzielić od schematu: leżą w nim albo mają w nim część.
 pub fn in_schema(p: &mut dyn PageRead, schema: &str) -> Result<Vec<Extension>> {
     let mut list = load(&mut *p)?;
     if list.is_empty() {
         return Ok(list);
     }
-    let inside: BTreeSet<u32> = catalog::load_functions_in(p, schema)?.iter().map(|f| f.oid).collect();
-    list.retain(|e| e.schema == schema || !e.functions.is_disjoint(&inside));
+    let mut inside: BTreeSet<_> = catalog::load_functions_in(&mut *p, schema)?.iter().map(|f| (Member::Function, f.oid)).collect();
+    inside.extend(catalog::load_types_in(&mut *p, schema)?.composites.iter().map(|c| (Member::Type, c.oid)));
+    inside.extend(tsobject::load(p)?.dictionaries.iter().filter(|d| d.schema == schema).map(|d| (Member::Dictionary, d.oid)));
+    list.retain(|e| e.schema == schema || !e.members.is_disjoint(&inside));
     Ok(list)
 }
 
@@ -373,11 +563,25 @@ pub fn drop_in_schema(w: &mut WriteView, env: Env, schema: &str) -> Result<()> {
     in_schema(w, schema)?.iter().try_for_each(|e| remove(w, env, e, true))
 }
 
+fn is_required(what: &str, by: &str) -> Error {
+    let e = sql_err("2BP01", format!("cannot drop {what} because extension {by} requires it"));
+    e.with_hint(format!("You can drop extension {by} instead."))
+}
+
 /// Funkcji rozszerzenia nie można usunąć ani podmienić osobno.
 pub fn check_drop(f: &Function) -> Result<()> {
-    let Some(name) = f.extension() else { return Ok(()) };
-    let e = sql_err("2BP01", format!("cannot drop function {} because extension {name} requires it", f.display_signature()));
-    Err(e.with_hint(format!("You can drop extension {name} instead.")))
+    match f.extension() {
+        Some(name) => Err(is_required(&format!("function {}", f.display_signature()), name)),
+        None => Ok(()),
+    }
+}
+
+/// To samo dla typu albo słownika.
+pub fn check_drop_member(p: &mut dyn PageRead, kind: Member, oid: u32, shown: impl Fn() -> String) -> Result<()> {
+    match load(p)?.iter().find(|e| e.owns(kind, oid)) {
+        Some(e) => Err(is_required(&shown(), &e.name)),
+        None => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------- ALTER i COMMENT
@@ -416,24 +620,35 @@ fn set_schema(w: &mut WriteView, env: Env, mut e: Extension, schema: &Name) -> R
         return Ok(());
     }
     let _guard = privileges::trusted();
-    let functions = members(w, &e)?;
+    let own = functions(w, &e)?;
     // przed resztą, jak w PostgreSQL
-    for f in functions.iter().filter(|f| f.schema != to) {
+    for f in own.iter().filter(|f| f.schema != to) {
         if catalog::load_functions(&mut *w, &to, f.name())?.iter().any(|x| x.types().eq(f.types())) {
             return Err(sql_err_at("42723", format!("function {} already exists in schema \"{to}\"", f.signature()), schema.pos));
         }
     }
-    if let Some(f) = functions.iter().find(|f| f.schema != e.schema) {
+    let (records, texts) = (types(w, &e)?, dictionaries(w, &e)?);
+    let elsewhere = own.iter().find(|f| f.schema != e.schema).map(|f| format!("function {}", f.display_signature()));
+    let elsewhere = elsewhere.or_else(|| records.iter().find(|t| t.schema != e.schema).map(|t| format!("type {}", catalog::display_object(&t.schema, &t.name))));
+    if let Some(what) = elsewhere.or_else(|| texts.iter().find(|d| d.schema() != e.schema).map(TextObject::shown)) {
         let err = sql_err("0A000", format!("extension \"{}\" does not support SET SCHEMA", e.name));
-        return Err(err.with_detail(format!("function {} is not in the extension's schema \"{}\".", f.display_signature(), e.schema)));
+        return Err(err.with_detail(format!("{what} is not in the extension's schema \"{}\".", e.schema)));
     }
+    for t in records {
+        ddl::move_type_to(w, env, &UserType::Composite(t.into()), &to, schema.pos)?;
+    }
+    for d in &texts {
+        tsobject::relocate(w, env, d, &to, d.name())?;
+    }
+    // jeszcze raz, bo zmienił się typ ich wierszy
+    let functions = functions(w, &e)?;
     let mut moves = Moves::default();
     for name in functions.iter().map(|f| f.name()).collect::<BTreeSet<_>>() {
         ddl::ranges::no_constructor(w, &to, &Name { text: name.into(), pos: schema.pos })?;
         let own: Vec<&Function> = functions.iter().filter(|f| f.name() == name).collect();
         let there = catalog::load_functions(&mut *w, &to, name)?;
         let mut others = catalog::load_functions(&mut *w, &e.schema, name)?;
-        others.retain(|f| !e.functions.contains(&f.oid));
+        others.retain(|f| !e.owns(Member::Function, f.oid));
         // w tekstach jest sama nazwa, więc obok cudzych wariantów nie wiadomo, które wywołania poprawić
         if !there.is_empty() || !others.is_empty() {
             for f in own.into_iter().chain(&there).chain(&others) {
