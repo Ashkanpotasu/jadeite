@@ -216,18 +216,21 @@ impl Binder<'_> {
             // jak w PostgreSQL: różne wartości przychodzą posortowane
             for (a, ty) in bound.iter().zip(func.types()) {
                 ty.require(true)?;
-                let collation = if ty.is_collatable() { deriv.resolve(name)? } else { Collation::default() };
+                let collation = if ty.is_collatable() { deriv.resolve(name)? } else { Collation::of_type(ty) };
                 if !order.iter().any(|o| *a == o.expr || matches!(a, Bound::Cast { expr, .. } if **expr == o.expr)) {
                     order.push(SortKey { expr: a.clone(), desc: false, nulls_first: false, collation });
                 }
             }
         }
-        let collation = if distinct && bound.len() == 1 && func.types().all(|t| t.is_collatable()) { deriv.resolve(name)? } else { Collation::default() };
+        let collation = match func.types().next() {
+            Some(t) if distinct && bound.len() == 1 => if t.is_collatable() { deriv.resolve(name)? } else { Collation::of_type(t) },
+            _ => Collation::default(),
+        };
         let user = bind(self, &func, &deriv)?;
         let arg = match <[Bound; 1]>::try_from(bound) {
             Ok([one]) => one,
             Err(parts) => {
-                let field = |(n, ty): &(String, DataType)| Field { name: n.clone(), ty: *ty, deriv: if ty.is_collatable() { deriv.clone() } else { Derivation::None } };
+                let field = |(n, ty): &(String, DataType)| Field { name: n.clone(), ty: *ty, deriv: if ty.is_collatable() { deriv.clone() } else { Derivation::for_ty(Ty::Is(*ty)) } };
                 let shape = Shape::new(func.vars.list.iter().map(field).collect());
                 Bound::Record(Box::new(RecordOp::Build { parts, shape, nullable: false, literals: Vec::new() }))
             }

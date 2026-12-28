@@ -254,6 +254,8 @@ fn find(text: &str) -> Result<Vec<Found>> {
 
 fn exists(p: &mut dyn PageRead, schema: &str, f: &Found) -> Result<bool> {
     Ok(match f.kind {
+        // wariant funkcji wbudowanej z rozszerzenia znajdują typy argumentów, więc bez schematu to nadal nazwa wbudowana
+        Kind::Function if f.schema.is_none() && super::extension::is_overload(&f.name) => false,
         Kind::Function => catalog::load_functions(p, schema, &f.name)?.iter().any(|x| x.accepts(f.args)),
         Kind::Type => catalog::load_type(p, schema, &f.name)?.is_some(),
         Kind::Collation => catalog::load_collation(p, schema, &f.name)?.is_some(),
@@ -269,7 +271,7 @@ fn kind_in(p: &mut dyn PageRead, schema: &str, f: &Found) -> Result<Option<Kind>
     if exists(p, schema, f)? {
         return Ok(Some(f.kind));
     }
-    let constructor = f.kind == Kind::Function && matches!(catalog::load_type(p, schema, &f.name)?, Some(UserType::Range(_) | UserType::Multirange(_)));
+    let constructor = f.kind == Kind::Function && matches!(catalog::load_type(p, schema, &f.name)?, Some(UserType::Range(_) | UserType::Multirange(_) | UserType::Base(_)));
     Ok(constructor.then_some(Kind::Type))
 }
 

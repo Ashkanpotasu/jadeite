@@ -328,7 +328,7 @@ pub fn search(relation: Relation, v: &Value, part: DataType) -> Option<(Option<S
     let kind = part.range_kind()?.0;
     let span = match v {
         // miejsca na osi mają sens tylko w obrębie jednego typu; element pierwszy, bo sam może być zakresem
-        v if v.data_type().map(DataType::general) == Some(kind.stored_element()) => {
+        v if v.data_type().map(DataType::general) == Some(kind.stored_element().value_type()) => {
             let at = place(v, &kind.collation());
             Some((Some(at), Some(at)))
         }

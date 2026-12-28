@@ -119,7 +119,7 @@ pub enum Scalar {
     RegexpSubstr,
     SubstringRegex,
     /// `x SIMILAR TO wzorzec` (SQL:2003 → ARE) i `substring(x FROM wzorzec FOR escape)`.
-    SimilarTo { neg: bool },
+    SimilarTo { neg: bool, ic: bool },
     SubstringEscape,
     /// Operatory `jsonb @? jsonpath` / `jsonb @@ jsonpath` i funkcje `jsonb_path_*` (0.5.0, 16f); `tz` = wariant `*_tz` (0.6.0, 18m).
     JsonpathExistsOp,
@@ -363,7 +363,7 @@ fn stable_call(f: Scalar, args: Vec<Bound>, t: DataType) -> Result<Typed> {
 /// Argument tekstowy z zachowaniem reguły sortowania; inny typ – brak takiej funkcji.
 pub(crate) fn text_with(a: Typed) -> Option<(Bound, Derivation)> {
     match output_with_derivation(a).ok()? {
-        (e, t, d) if t.is_string() => Some((e, d)),
+        (e, t, d) if t.is_string() => Some((e, d.into_text())),
         _ => None,
     }
 }
@@ -1230,7 +1230,7 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         .map(Value::Text)
         .unwrap_or(Value::Null),
         Scalar::SubstringRegex => super::regex::substring_regex(s(0), s(1))?.map(Value::Text).unwrap_or(Value::Null),
-        Scalar::SimilarTo { neg } => {
+        Scalar::SimilarTo { neg, ic } => {
             let esc = match v.get(2) {
                 None => Some('\\'),
                 Some(_) => {
@@ -1243,7 +1243,7 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
                 }
             };
             let are = super::regex::sql_regex(s(1), esc, false)?;
-            let re = super::regex::compile(&are, false)?;
+            let re = super::regex::compile(&are, ic)?;
             Value::Boolean(re.is_match(s(0))? != neg)
         }
         Scalar::SubstringEscape => {

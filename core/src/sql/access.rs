@@ -819,19 +819,19 @@ fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<P
             }
         }
         // termy to skróty bajtów elementów, więc sortowanie, w którym różne bajty bywają równe, nie może użyć indeksu
-        Bound::Array(c) if ops == Ops::Array && c.collation.is_deterministic() => match c.f {
+        Bound::Array(c) if ops == Ops::Array && (c.collation.is_deterministic() || c.collation.is_fold()) => match c.f {
             ArrayFn::Contains { flip } => {
                 // `left @> right` (flip = false) albo `left <@ right` (flip = true)
                 let (a, b) = (&c.args[0], &c.args[1]);
                 if is_part(part, a) {
                     match constant(b)? {
-                        Some(Value::Array(arr)) => Some(if flip { gin::array_contained_by(&arr) } else { gin::array_contains(&arr) }),
+                        Some(Value::Array(arr)) => Some(if flip { gin::array_contained_by(&arr, &c.collation) } else { gin::array_contains(&arr, &c.collation) }),
                         Some(Value::Null) => Some(Plan::Empty),
                         _ => None,
                     }
                 } else if is_part(part, b) {
                     match constant(a)? {
-                        Some(Value::Array(arr)) => Some(if flip { gin::array_contains(&arr) } else { gin::array_contained_by(&arr) }),
+                        Some(Value::Array(arr)) => Some(if flip { gin::array_contains(&arr, &c.collation) } else { gin::array_contained_by(&arr, &c.collation) }),
                         Some(Value::Null) => Some(Plan::Empty),
                         _ => None,
                     }
@@ -849,7 +849,7 @@ fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<P
                 };
                 match other {
                     Some(e) => match constant(e)? {
-                        Some(Value::Array(arr)) => Some(gin::array_overlaps(&arr)),
+                        Some(Value::Array(arr)) => Some(gin::array_overlaps(&arr, &c.collation)),
                         Some(Value::Null) => Some(Plan::Empty),
                         _ => None,
                     },
@@ -858,7 +858,7 @@ fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<P
             }
             _ => None,
         },
-        Bound::Compare(BinOp::Eq, c, l, r) if ops == Ops::Array && c.is_deterministic() => {
+        Bound::Compare(BinOp::Eq, c, l, r) if ops == Ops::Array && (c.is_deterministic() || c.is_fold()) => {
             let other = if is_part(part, l) {
                 Some(r.as_ref())
             } else if is_part(part, r) {
@@ -868,7 +868,7 @@ fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<P
             };
             match other {
                 Some(e) => match constant(e)? {
-                    Some(Value::Array(arr)) => Some(gin::array_eq(&arr)),
+                    Some(Value::Array(arr)) => Some(gin::array_eq(&arr, c)),
                     Some(Value::Null) => Some(Plan::Empty),
                     _ => None,
                 },

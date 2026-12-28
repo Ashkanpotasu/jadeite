@@ -2071,3 +2071,14 @@ Decyzje właściciela: generator jOOQ ma w 0.15.0 sam dopisywać rzutowanie (`bi
 - Długi przebieg `schema_changes.rs`: 4 × 50 rund, ziarna 276100, 276200, 276300 i 276400, bez uwag.
 - Rozmiar: biblioteka dla macOS arm64 13,5 → 13,9 MB, po spakowaniu +170 KB, więc cały JAR z ośmioma bibliotekami urośnie o ok. 1,4 MB.
 - **Wyniki PostgreSQL z CI**: ze 128 instrukcji sondy różniły się trzy, poprawione: `gen_salt('des' | 'md5', n)` przyjmuje tylko własną stałą liczbę powtórzeń (25 i 1000), a `gen_random_uuid` jako jedyna funkcja rozszerzenia nie jest `STRICT`.
+
+## 27e1: rozszerzenie `citext` (28 grudnia 2026)
+
+- **Co daje**: typ tekstowy, który przy każdym porównaniu pomija wielkość liter, a zapisany tekst oddaje bez zmian. Typowe użycie: `email citext UNIQUE`.
+- **Pierwszy typ, który istnieje dopiero po `CREATE EXTENSION`.** Zachowuje się jak wbudowany, ale nazwę i schemat ma w katalogu, więc baza bez rozszerzenia go nie zna, a typ użytkownika o tej nazwie działa dalej.
+- **Jak działa**: porównywanie to nowe sortowanie (`Collation::fold`), więc indeksy, klucze, `GROUP BY`, JOIN-y, partycje i `citext[]` w GIN dostały je bez osobnego kodu. W Javie odpowiednikiem byłby `String.CASE_INSENSITIVE_ORDER` podany do `TreeMap`.
+- **Funkcje o nazwach wbudowanych** (`replace`, `split_part`, `regexp_*`...): wybór wariantu zależy od typu argumentu, nie od ścieżki sesji.
+- **Pułapka jak w PostgreSQL**: `citext = varchar` rozróżnia wielkość liter, a `setString` wysyła `varchar`. Opisane na stronie.
+- **Znalezione testami**: parametr bez typu (`setObject(.., Types.OTHER)`) i `PREPARE p(citext)` gubiły typ, kolumna `VIRTUAL` po cichu przyjmowała `citext`, a widok używający dwóch funkcji rozszerzenia przestawał działać po `ALTER EXTENSION ... SET SCHEMA` (to ostatnie dotyczyło już 27d1).
+- Testy: `citext_*` w `tests/extensions.rs` (losowo wobec kolumny z `lower()`, z indeksami, GIN i kluczem obcym), rozszerzenie w `schema_changes.rs`, `corruption.rs` i `extreme_arguments.rs`, Java `CitextTest` (lokalnie i po TCP) i `FlywayTest`, plik `format31_extensions.jdt` (od nowa), sonda `citext.sql`.
+- Długi przebieg `schema_changes.rs`: 4 × 50 rund, ziarna 277100, 277200, 277300 i 277400, bez uwag.

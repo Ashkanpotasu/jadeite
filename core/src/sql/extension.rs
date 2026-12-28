@@ -9,6 +9,7 @@
 //!                    [komentarz][oid u32 LE]
 //! ```
 
+mod citext;
 mod dmetaphone;
 mod fuzzy;
 mod pgcrypto;
@@ -20,6 +21,7 @@ mod uuid_ossp;
 use std::collections::BTreeSet;
 use std::ops::Bound as Limit;
 
+use super::base_type::{BaseDef, BaseKind};
 use super::ast::{ArgMode, CreateExtension, ExtensionAction, Language, Name, ReturnType, Volatility};
 use super::catalog::{self, Comment, UserType, put_str};
 use super::codec::{Reader, put_varint};
@@ -171,15 +173,18 @@ pub struct Available {
     functions: &'static [Def],
     /// Typy złożone: nazwa i atrybuty.
     types: &'static [(&'static str, &'static [(&'static str, DataType)])],
+    /// Typy podstawowe.
+    bases: &'static [BaseKind],
 }
 
 /// W kolejności nazw.
-pub static AVAILABLE: [Available; 5] = [
-    Available { name: "fuzzystrmatch", version: "1.2", comment: "determine similarities and distance between strings", functions: fuzzy::FUNCTIONS, types: &[] },
-    Available { name: "pgcrypto", version: "1.4", comment: "cryptographic functions", functions: pgcrypto::FUNCTIONS, types: &[] },
-    Available { name: "tablefunc", version: "1.0", comment: "functions that manipulate whole tables, including crosstab", functions: tablefunc::FUNCTIONS, types: tablefunc::TYPES },
-    Available { name: unaccent::NAME, version: "1.1", comment: "text search dictionary that removes accents", functions: unaccent::FUNCTIONS, types: &[] },
-    Available { name: "uuid-ossp", version: "1.1", comment: "generate universally unique identifiers (UUIDs)", functions: uuid_ossp::FUNCTIONS, types: &[] },
+pub static AVAILABLE: [Available; 6] = [
+    Available { name: "citext", version: "1.8", comment: "data type for case-insensitive character strings", functions: citext::FUNCTIONS, types: &[], bases: &[BaseKind::Citext] },
+    Available { name: "fuzzystrmatch", version: "1.2", comment: "determine similarities and distance between strings", functions: fuzzy::FUNCTIONS, types: &[], bases: &[] },
+    Available { name: "pgcrypto", version: "1.4", comment: "cryptographic functions", functions: pgcrypto::FUNCTIONS, types: &[], bases: &[] },
+    Available { name: "tablefunc", version: "1.0", comment: "functions that manipulate whole tables, including crosstab", functions: tablefunc::FUNCTIONS, types: tablefunc::TYPES, bases: &[] },
+    Available { name: unaccent::NAME, version: "1.1", comment: "text search dictionary that removes accents", functions: unaccent::FUNCTIONS, types: &[], bases: &[] },
+    Available { name: "uuid-ossp", version: "1.1", comment: "generate universally unique identifiers (UUIDs)", functions: uuid_ossp::FUNCTIONS, types: &[], bases: &[] },
 ];
 
 /// Wersja pgvector, z którą sprawdzamy zgodność.
@@ -200,6 +205,11 @@ fn available(name: &str) -> Option<&'static Available> {
 pub fn function(body: &str) -> Option<&'static Def> {
     let (extension, id) = body.split_once('/')?;
     available(extension)?.functions.iter().find(|d| d.id == id)
+}
+
+/// Czy rozszerzenie dodaje własny wariant tej funkcji wbudowanej?
+pub fn is_overload(name: &str) -> bool {
+    citext::OVERLOADS.contains(&name)
 }
 
 /// Argument tekstowy.
@@ -296,8 +306,14 @@ fn functions(p: &mut dyn PageRead, e: &Extension) -> Result<Vec<Function>> {
     Ok(catalog::load_all_functions(p)?.into_iter().filter(|f| e.owns(Member::Function, f.oid)).collect())
 }
 
-fn types(p: &mut dyn PageRead, e: &Extension) -> Result<Vec<CompositeDef>> {
-    Ok(catalog::load_all_types(p)?.composites.into_iter().filter(|c| e.owns(Member::Type, c.oid)).collect())
+/// Typy złożone i podstawowe razem z numerami obiektów.
+fn all_types(types: catalog::Types) -> impl Iterator<Item = (u32, UserType)> {
+    let bases = types.bases.into_iter().map(|b| (b.oid, UserType::Base(b.into())));
+    types.composites.into_iter().map(|c| (c.oid, UserType::Composite(c.into()))).chain(bases)
+}
+
+fn types(p: &mut dyn PageRead, e: &Extension) -> Result<Vec<UserType>> {
+    Ok(all_types(catalog::load_all_types(p)?).filter(|(oid, _)| e.owns(Member::Type, *oid)).map(|(_, t)| t).collect())
 }
 
 fn dictionaries(p: &mut dyn PageRead, e: &Extension) -> Result<Vec<TextObject>> {
@@ -314,7 +330,7 @@ pub fn template_schema(p: &mut dyn PageRead, template: Template) -> Result<Optio
 /// Klucze w katalogu wszystkiego, co należy do rozszerzenia.
 pub fn member_keys(p: &mut dyn PageRead, e: &Extension) -> Result<Vec<Vec<u8>>> {
     let mut keys: Vec<_> = functions(&mut *p, e)?.iter().map(catalog::function_key).collect();
-    keys.extend(types(&mut *p, e)?.iter().map(|t| catalog::type_key(&t.schema, &t.name)));
+    keys.extend(types(&mut *p, e)?.iter().map(|t| catalog::type_key(t.schema(), t.name())));
     keys.extend(dictionaries(p, e)?.iter().map(TextObject::key));
     Ok(keys)
 }
@@ -322,7 +338,7 @@ pub fn member_keys(p: &mut dyn PageRead, e: &Extension) -> Result<Vec<Vec<u8>>> 
 /// Zgodność rozszerzeń z funkcjami w pliku (dla `check_integrity`).
 pub fn check(p: &mut dyn PageRead) -> Result<()> {
     let functions = catalog::load_all_functions(p)?;
-    let types: BTreeSet<u32> = catalog::load_all_types(&mut *p)?.composites.iter().map(|c| c.oid).collect();
+    let types: BTreeSet<u32> = all_types(catalog::load_all_types(&mut *p)?).map(|t| t.0).collect();
     let texts = tsobject::load(&mut *p)?;
     let list = load(p)?;
     for d in &texts.dictionaries {
@@ -347,7 +363,7 @@ pub fn check(p: &mut dyn PageRead) -> Result<()> {
             Member::Type => types.contains(oid),
             Member::Dictionary => texts.dictionaries.iter().any(|d| d.oid == *oid),
         });
-        if !there || e.oids(Member::Type).len() != available(&e.name).map_or(0, |a| a.types.len()) || e.oids(Member::Dictionary).len() != usize::from(e.name == unaccent::NAME) {
+        if !there || e.oids(Member::Type).len() != available(&e.name).map_or(0, |a| a.types.len() + a.bases.len()) || e.oids(Member::Dictionary).len() != usize::from(e.name == unaccent::NAME) {
             return bad("does not match its types or dictionaries");
         }
     }
@@ -417,7 +433,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateExtension) -> Result<()> {
     privileges::created(w, &key(name))
 }
 
-/// Tworzy typy złożone rozszerzenia.
+/// Tworzy typy rozszerzenia.
 fn install_types(w: &mut WriteView, env: Env, name: &Name, found: &Available, schema: &str) -> Result<BTreeSet<(Member, u32)>> {
     let mut members = BTreeSet::new();
     for (type_name, fields) in found.types {
@@ -428,6 +444,13 @@ fn install_types(w: &mut WriteView, env: Env, name: &Name, found: &Available, sc
         let def = CompositeDef { id, schema: schema.into(), name: own.text, attributes, next_number: fields.len() as u32 + 1, comment: None, oid };
         catalog::save_composite(w, &def)?;
         privileges::created_for(w, &catalog::type_key(schema, type_name), ADMIN)?;
+        members.insert((Member::Type, oid));
+    }
+    for &kind in found.bases {
+        ddl::free_type_name(w, schema, &Name { text: kind.name().into(), pos: name.pos })?;
+        let oid = catalog::assigned(w, 0)?;
+        catalog::save_base(w, &BaseDef { kind, schema: schema.into(), comment: None, oid })?;
+        privileges::created_for(w, &catalog::type_key(schema, kind.name()), ADMIN)?;
         members.insert((Member::Type, oid));
     }
     if !members.is_empty() {
@@ -545,8 +568,8 @@ fn remove(w: &mut WriteView, env: Env, e: &Extension, cascade: bool) -> Result<(
         }
     }
     for t in types(w, e)? {
-        let shown = catalog::display_object(&t.schema, &t.name);
-        match ddl::drop_user_type(w, env, UserType::Composite(t.into()), 0, cascade, "DROP EXTENSION") {
+        let shown = catalog::display_object(t.schema(), t.name());
+        match ddl::drop_user_type(w, env, t, 0, cascade, "DROP EXTENSION") {
             Err(Error::Sql(x)) if x.code == "2BP01" && !cascade => return refused(format!("other objects depend on type {shown}")),
             r => r?,
         }
@@ -569,7 +592,7 @@ pub fn in_schema(p: &mut dyn PageRead, schema: &str) -> Result<Vec<Extension>> {
         return Ok(list);
     }
     let mut inside: BTreeSet<_> = catalog::load_functions_in(&mut *p, schema)?.iter().map(|f| (Member::Function, f.oid)).collect();
-    inside.extend(catalog::load_types_in(&mut *p, schema)?.composites.iter().map(|c| (Member::Type, c.oid)));
+    inside.extend(all_types(catalog::load_types_in(&mut *p, schema)?).map(|t| (Member::Type, t.0)));
     inside.extend(tsobject::load(p)?.dictionaries.iter().filter(|d| d.schema == schema).map(|d| (Member::Dictionary, d.oid)));
     list.retain(|e| e.schema == schema || !e.members.is_disjoint(&inside));
     Ok(list)
@@ -645,13 +668,13 @@ fn set_schema(w: &mut WriteView, env: Env, mut e: Extension, schema: &Name) -> R
     }
     let (records, texts) = (types(w, &e)?, dictionaries(w, &e)?);
     let elsewhere = own.iter().find(|f| f.schema != e.schema).map(|f| format!("function {}", f.display_signature()));
-    let elsewhere = elsewhere.or_else(|| records.iter().find(|t| t.schema != e.schema).map(|t| format!("type {}", catalog::display_object(&t.schema, &t.name))));
+    let elsewhere = elsewhere.or_else(|| records.iter().find(|t| t.schema() != e.schema).map(|t| format!("type {}", catalog::display_object(t.schema(), t.name()))));
     if let Some(what) = elsewhere.or_else(|| texts.iter().find(|d| d.schema() != e.schema).map(TextObject::shown)) {
         let err = sql_err("0A000", format!("extension \"{}\" does not support SET SCHEMA", e.name));
         return Err(err.with_detail(format!("{what} is not in the extension's schema \"{}\".", e.schema)));
     }
     for t in records {
-        ddl::move_type_to(w, env, &UserType::Composite(t.into()), &to, schema.pos)?;
+        ddl::move_type_to(w, env, &t, &to, schema.pos)?;
     }
     for d in &texts {
         tsobject::relocate(w, env, d, &to, d.name())?;
@@ -659,6 +682,7 @@ fn set_schema(w: &mut WriteView, env: Env, mut e: Extension, schema: &Name) -> R
     // jeszcze raz, bo zmienił się typ ich wierszy
     let functions = functions(w, &e)?;
     let mut moves = Moves::default();
+    let mut in_views = Vec::new();
     for name in functions.iter().map(|f| f.name()).collect::<BTreeSet<_>>() {
         ddl::ranges::no_constructor(w, &to, &Name { text: name.into(), pos: schema.pos })?;
         let own: Vec<&Function> = functions.iter().filter(|f| f.name() == name).collect();
@@ -675,9 +699,11 @@ fn set_schema(w: &mut WriteView, env: Env, mut e: Extension, schema: &Name) -> R
             }
             continue;
         }
-        view::before_function_move(w, env, [&e.schema, name], [&to, name])?;
+        in_views.push(name);
         moves.objects.push((names::Kind::Function, [e.schema.clone(), name.into()], [to.clone(), name.into()]));
     }
+    // wszystkie naraz: widok z dwiema funkcjami, z których jedna już zmieniła schemat, nie dałby się związać
+    view::before_function_move(w, env, &in_views.iter().map(|n| ([&*e.schema, *n], [&*to, *n])).collect::<Vec<_>>())?;
     names::moved(w, &moves)?;
     for mut f in functions {
         catalog::drop_function(w, &f)?;

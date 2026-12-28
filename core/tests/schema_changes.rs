@@ -599,7 +599,7 @@ fn fill(rng: &mut Rng, template: &str, n: &Names) -> String {
             "h" => if n.operators.is_empty() { "<+> (int, int)".into() } else { of(rng, &n.operators) },
             "j" => if n.configs.is_empty() { "simple".into() } else { of(rng, &n.configs) },
             "p" => if n.dictionaries.is_empty() { "simple".into() } else { of(rng, &n.dictionaries) },
-            "a" => rng.pick(&["fuzzystrmatch", "\"uuid-ossp\"", "tablefunc", "unaccent", "pgcrypto"]).to_string(),
+            "a" => rng.pick(&["fuzzystrmatch", "\"uuid-ossp\"", "tablefunc", "unaccent", "pgcrypto", "citext", "citext"]).to_string(),
             "u" => if n.natives.is_empty() { "public.soundex".into() } else { of(rng, &n.natives) },
             "z" => rng.pick(&["<+>", "@+", "===", "+", "-"]).to_string(),
             "e" => of(rng, &n.enums),
@@ -612,7 +612,9 @@ fn fill(rng: &mut Rng, template: &str, n: &Names) -> String {
             "n" => rng.pick(&["t", "u", "v", "w", "x", "f", "g", "sq", "mood", "pos", "\"user\"", "ti", "\"A b\"", "tg", "u_b_key", "t_a_check"]).to_string(),
             "s" => rng.pick(SCHEMAS).to_string(),
             "l" => rng.pick(&["sad", "ok", "happy", "new", "it''s"]).to_string(),
-            "y" => match rng.next(10) {
+            "y" => match rng.next(11) {
+                // nazwa istnieje tylko, gdy rozszerzenie jest włączone
+                10 => rng.pick(&["citext", "public.citext", "s1.citext", "citext[]"]).to_string(),
                 9 => of(rng, &n.ranges),
                 8 => rng.pick(&["int4range", "tstzrange", "datemultirange", "inet", "macaddr", "macaddr8", "point", "box", "timetz", "money", "xml"]).to_string(),
                 7 => of(rng, &n.composites),

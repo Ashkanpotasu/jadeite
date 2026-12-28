@@ -698,7 +698,8 @@ pub fn implicit(from: DataType, to: DataType) -> bool {
         || up(&moment)
         || up(&vector)
         || ((from.is_int() || from.is_oid()) && to.is_oid())
-        || (from.is_string() && to.is_string())
+        // `citext` staje się tekstem sam, a tekst `citext` dopiero przy przypisaniu
+        || (from.is_string() && to.is_string() && if from.folds_case() { !matches!(to, DataType::Char(_)) } else { !to.folds_case() })
         || (from.is_bits() && to.is_bits())
         || matches!((from, to), (DataType::Time(_), DataType::Interval(..) | DataType::TimeTz(_)) | (DataType::Cidr, DataType::Inet) | (DataType::Record, DataType::Composite(_)))
         || (from.is_mac() && to.is_mac())

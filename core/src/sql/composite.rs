@@ -10,7 +10,6 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::tsobject::TextObjects;
 use super::catalog::{self, Types};
 use super::codec::{Reader, put_value, put_varint};
 use super::collation::{Collation, Derivation};
@@ -50,7 +49,7 @@ impl Attribute {
         if self.ty.is_collatable() {
             Derivation::from_column(self.collation_schema.as_deref(), self.collation_name.as_deref(), &self.collation)
         } else {
-            Derivation::None
+            Derivation::for_ty(Ty::Is(self.ty))
         }
     }
 }
@@ -103,11 +102,12 @@ enum Waiting {
 
 impl DomainMap {
     /// Mapa wszystkich domen, typów złożonych i zakresów użytkownika; `None`, gdy baza nie ma żadnych.
-    pub fn build(domains: Vec<super::domain::DomainDef>, composites: Vec<CompositeDef>, ranges: Vec<RangeDef>, texts: TextObjects) -> Result<Option<Arc<DomainMap>>> {
-        if domains.is_empty() && composites.is_empty() && ranges.is_empty() && texts.is_empty() {
+    pub fn build(types: Types) -> Result<Option<Arc<DomainMap>>> {
+        let Types { domains, composites, ranges, bases, texts, .. } = types;
+        if domains.is_empty() && composites.is_empty() && ranges.is_empty() && bases.is_empty() && texts.is_empty() {
             return Ok(None);
         }
-        let mut map = DomainMap { domains: domains.into_iter().map(|d| (d.id, Arc::new(d))).collect(), texts: (!texts.is_empty()).then(|| Arc::new(texts)), ..DomainMap::default() };
+        let mut map = DomainMap { domains: domains.into_iter().map(|d| (d.id, Arc::new(d))).collect(), bases, texts: (!texts.is_empty()).then(|| Arc::new(texts)), ..DomainMap::default() };
         let mut waiting: HashMap<u32, Waiting> = composites.into_iter().map(|d| (d.id, Waiting::Composite(d))).collect();
         waiting.extend(ranges.into_iter().map(|d| (d.id, Waiting::Range(d))));
         let too_deep = |name: &str| sql_err("54001", format!("type \"{name}\" is nested too deeply (maximum {} levels)", super::record::MAX_DEPTH));
@@ -212,7 +212,7 @@ impl DomainMap {
 
 impl Types {
     pub fn len(&self) -> usize {
-        self.enums.len() + self.domains.len() + self.composites.len() + self.ranges.len()
+        self.enums.len() + self.domains.len() + self.composites.len() + self.ranges.len() + self.bases.len()
     }
 
     /// Sprawdza, że typ `ty` z opisu innego obiektu istnieje; `message` dostaje opis brakującego typu.
@@ -223,6 +223,7 @@ impl Types {
             DataType::Domain(id) if !self.domains.iter().any(|d| d.id == id) => format!("missing domain id {id}"),
             DataType::Composite(id) if !self.composites.iter().any(|c| c.id == id) => format!("missing composite type id {id}"),
             DataType::Range(RangeKind::User(id)) | DataType::Multirange(RangeKind::User(id)) if !self.ranges.iter().any(|r| r.id == id) => format!("missing range type id {id}"),
+            DataType::Base(k) if !self.bases.iter().any(|b| b.kind == k) => format!("type {} of a missing extension", k.name()),
             _ => return Ok(()),
         };
         Err(Error::Corruption(message(missing)))
@@ -230,7 +231,7 @@ impl Types {
 
     /// Mapa domen, typów złożonych i zakresów z tej listy.
     pub fn domain_map(self) -> Result<Option<Arc<DomainMap>>> {
-        DomainMap::build(self.domains, self.composites, self.ranges, self.texts)
+        DomainMap::build(self)
     }
 }
 

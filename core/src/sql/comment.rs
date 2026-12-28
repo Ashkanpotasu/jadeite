@@ -4,6 +4,7 @@
 
 use super::tsobject;
 use super::ast::{CommentOn, ObjectName};
+use super::base_type::BaseDef;
 use super::catalog::{self, Comment, Sequence, Table, UserType, View};
 use super::collation;
 use super::ddl;
@@ -148,6 +149,7 @@ pub fn set(w: &mut WriteView, env: Env, on: &CommentOn, text: Option<&str>) -> R
                     def.multi_comment = text;
                     catalog::save_range(w, &def)?;
                 }
+                UserType::Base(def) => catalog::save_base(w, &BaseDef { comment: text, ..(*def).clone() })?,
             }
             ddl::refresh_types(w, env)
         }
@@ -342,7 +344,7 @@ pub fn rows(p: &mut dyn PageRead, search_path: &[String]) -> Result<Vec<Vec<Valu
     for s in catalog::load_sequences(p)? {
         add("RELATION", &s.schema, &s.name, None, &s.comment);
     }
-    let catalog::Types { enums, domains, composites, ranges, texts } = catalog::load_all_types(p)?;
+    let catalog::Types { enums, domains, composites, ranges, bases, texts } = catalog::load_all_types(p)?;
     for c in &texts.configs {
         add("TEXT SEARCH CONFIGURATION", &c.schema, &c.name, None, &c.comment);
     }
@@ -353,6 +355,7 @@ pub fn rows(p: &mut dyn PageRead, search_path: &[String]) -> Result<Vec<Vec<Valu
         add("TYPE", &c.schema, &c.name, None, &c.comment);
         c.attributes.iter().for_each(|a| add("ATTRIBUTE", &c.schema, &c.name, Some(&a.name), &a.comment));
     }
+    bases.iter().for_each(|b| add("TYPE", &b.schema, b.kind.name(), None, &b.comment));
     for r in &ranges {
         add("TYPE", &r.schema, &r.name, None, &r.comment);
         add("TYPE", &r.multi_schema, &r.multi_name, None, &r.multi_comment);

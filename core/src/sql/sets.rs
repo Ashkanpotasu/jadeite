@@ -129,7 +129,7 @@ fn derived(visible: &str, names: &[Name], columns: Vec<ColumnInfo>, derivs: &[De
     let column = |(i, c): (usize, ColumnInfo)| {
         let (collation_schema, collation_name, collation) = match derivs.get(i).map(|d| d.clone().into_implicit()) {
             Some(Derivation::Implicit(nc)) if c.data_type.is_collatable() => (Some(nc.schema.clone()), Some(nc.name.clone()), nc.collation.clone()),
-            _ => (None, None, Collation::default()),
+            _ => (None, None, Collation::of_type(c.data_type)),
         };
         Column {
             name: names.get(i).map_or(c.name, |n| n.text.clone()),
@@ -213,7 +213,7 @@ fn unify(what: &str, distinct: bool, mut plans: Vec<Planned>) -> Result<(Vec<Inp
             }
             if d == Derivation::None { Derivation::Default } else { d }
         } else {
-            Derivation::None
+            Derivation::for_ty(Ty::Is(c.data_type))
         };
         for p in plans.iter_mut().filter(|p| p.0.untyped.contains(&i)) {
             retype(&mut p.0, i, c.data_type, &deriv)?;

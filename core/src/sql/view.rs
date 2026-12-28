@@ -1124,7 +1124,10 @@ fn references_moved(w: &mut WriteView, to: &names::NewPlace) -> Result<()> {
 
 /// Poprawia w widokach wywołania funkcji, która zaraz zmieni schemat albo nazwę (`[schemat, nazwa]`). Wynik widoku ma się nie
 /// zmienić, więc gdy nazwa funkcji była nazwą kolumny albo tabeli w FROM, dopisujemy ją jako alias.
-pub fn before_function_move(w: &mut WriteView, env: Env, from: [&str; 2], to: [&str; 2]) -> Result<()> {
+pub fn before_function_move(w: &mut WriteView, env: Env, moves: &[([&str; 2], [&str; 2])]) -> Result<()> {
+    if moves.is_empty() {
+        return Ok(());
+    }
     let views = catalog::load_queries(&mut *w)?;
     for v in &views {
         let _guard = privileges::trusted();
@@ -1136,8 +1139,10 @@ pub fn before_function_move(w: &mut WriteView, env: Env, from: [&str; 2], to: [&
         let rec = session.into_recorder();
         let tokens = tokenize(&v.text)?;
         let mut edits = Vec::new();
-        for (pos, ..) in rec.func_calls.borrow().iter().filter(|(_, s, n)| [s, n] == from) {
-            rename_call(&rec, &tokens, *pos, from, to, &v.name, &mut edits)?;
+        for (pos, schema, name) in rec.func_calls.borrow().iter() {
+            if let Some(&(from, to)) = moves.iter().find(|m| [schema, name] == m.0) {
+                rename_call(&rec, &tokens, *pos, from, to, &v.name, &mut edits)?;
+            }
         }
         if edits.is_empty() {
             continue;

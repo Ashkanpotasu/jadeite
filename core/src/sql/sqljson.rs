@@ -1249,7 +1249,7 @@ impl Binder<'_> {
             let mut derivation = deriv(ty);
             if let Some(c) = &d.collation {
                 if !ty.is_collatable() {
-                    return Err(sql_err_at("42804", format!("collations are not supported by type {}", shown(ty)), c.pos()));
+                    return Err(super::collation::unsupported(ty, c.pos()));
                 }
                 let named = self.collation(c)?;
                 if let Some(r) = self.session.and_then(|s| s.recorder()) {

@@ -396,6 +396,10 @@ impl Dump {
                 out.extend(TypeRow { input: input.into(), align: base, ..row }.pair());
             }
         }
+        for b in &self.types.bases {
+            let row = TypeRow::new(n, &b.schema, b.kind.name(), ('b', b.kind.category()), Some(DataType::Base(b.kind)), b.oid);
+            out.extend(TypeRow { input: b.kind.input().into(), ..row }.pair());
+        }
         // domena bierze cechy typu, na którym stoi
         for d in &self.types.domains {
             let base = out.iter().find(|t| t.ty.is_some_and(|t| t == d.root_type.general())).cloned();
@@ -561,6 +565,7 @@ impl Dump {
                 let multi = matches!(ty.element().unwrap_or(ty), DataType::Multirange(_));
                 t.ranges.iter().find(|r| r.id == id).map_or(0, |r| own(r.schema_of(multi), r.name_of(multi)))
             }
+            DataType::Base(k) => t.bases.iter().find(|b| b.kind == k).map_or(0, |b| own(&b.schema, k.name())),
             e => own(if e.is_vector() { self.vector_schema() } else { PG_CATALOG }, e.udt_name()),
         }
     }

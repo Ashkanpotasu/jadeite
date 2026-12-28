@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::base_type::{self, BaseKind};
 use super::tsobject;
 use super::ast::*;
 use super::catalog::{self, CatalogCollations, Check, Column, ForeignKey, Index, IndexExpr, Part, Table, UserType, View};
@@ -331,7 +332,8 @@ fn move_type(w: &mut WriteView, ut: &UserType, schema: &str, name: &str) -> Resu
             }
             Ok(())
         }
-        Some(UserType::Range(_) | UserType::Multirange(_)) | None => Err(sql_err("XX000", "type disappeared")),
+        Some(UserType::Base(def)) if name == def.kind.name() => catalog::move_base(w, &def, schema),
+        Some(UserType::Range(_) | UserType::Multirange(_) | UserType::Base(_)) | None => Err(sql_err("XX000", "type disappeared")),
     }
 }
 
@@ -361,7 +363,7 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
     names::moved(w, &Moves { schema: Some((old_s.clone(), new_s.clone())), objects: Vec::new() })?;
     catalog::copy_schema(w, old_s, new_s)?;
     // Opisy wskazują na siebie nawzajem (sortowania, typy, wiersze tabel), więc wszystkie trzeba przeczytać, zanim ruszy się pierwszy
-    let catalog::Types { enums, domains, composites, ranges, .. } = catalog::load_all_types(&mut *w)?;
+    let catalog::Types { enums, domains, composites, ranges, bases, .. } = catalog::load_all_types(&mut *w)?;
     let functions = catalog::load_all_functions(&mut *w)?;
     let views = catalog::load_all_views(&mut *w)?;
     let tables = catalog::load_all_unbound(&mut *w)?;
@@ -408,6 +410,9 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
             catalog::drop_range(w, &r)?;
             catalog::save_range(w, &new)?;
         }
+    }
+    for b in bases.iter().filter(|b| b.schema == *old_s) {
+        catalog::move_base(w, b, new_s)?;
     }
     refresh_types(w, env)?;
     // Przenieś funkcje i popraw te, które zwracają wiersz przenoszonej tabeli
@@ -842,7 +847,7 @@ fn move_routine(w: &mut WriteView, env: Env, mut f: routine::Function, target: &
         users.push(routine::dependents(w, env, routine::Target::Function(g))?);
     }
     if catalog::load_functions(&mut *w, &old_schema, &fname)?.len() == 1 {
-        view::before_function_move(w, env, [&old_schema, &fname], [target, new_name])?;
+        view::before_function_move(w, env, &[([&old_schema, &fname], [target, new_name])])?;
         names::moved(w, &Moves::one(Kind::Function, [&old_schema, &fname], [target, new_name]))?;
         f = catalog::load_functions(&mut *w, &old_schema, &fname)?.remove(0);
     } else if let Some(d) = routine::first_dependent(w, env, &f)? {
@@ -1061,7 +1066,7 @@ fn resolve_type_name(w: &mut WriteView, env: Env, ty: &TypeName) -> Result<(Data
                     };
                     Ok((full, enum_def))
                 }
-                UserType::Composite(_) | UserType::Range(_) | UserType::Multirange(_) => {
+                UserType::Composite(_) | UserType::Range(_) | UserType::Multirange(_) | UserType::Base(_) => {
                     let d = ut.data_type();
                     Ok((if *array { d.array_of() } else { d }, None))
                 }
@@ -1128,10 +1133,10 @@ fn new_column(w: &mut WriteView, env: Env, schema: &str, table: &str, col: &Colu
 
 fn resolve_column_collation(w: &mut WriteView, search: &[String], ty: DataType, coll: Option<&ObjectName>) -> Result<(Option<String>, Option<String>, Collation)> {
     let Some(n) = coll else {
-        return Ok((None, None, Collation::default()));
+        return Ok((None, None, Collation::of_type(ty)));
     };
     if !ty.is_collatable() {
-        return Err(sql_err_at("42804", format!("collations are not supported by type {}", ty.shown()), n.pos()));
+        return Err(collation::unsupported(ty, n.pos()));
     }
     let resolved = catalog::resolve_collation_in(&mut *w, search, n.schema_str(), &n.name.text)?
         .ok_or_else(|| collation::unknown(&n.name))?;
@@ -1724,7 +1729,8 @@ fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Nam
         let (a, b) = (t.columns[c].ty, parent.columns[p].ty);
         // przy sortowaniu niedeterministycznym równość zależy od sortowania, więc obie strony muszą mieć to samo
         let (ca, cb) = (&t.columns[c], &parent.columns[p]);
-        if ca.collation != cb.collation && !(ca.collation.is_deterministic() && cb.collation.is_deterministic()) {
+        let folded = (a.folds_case(), b.folds_case());
+        if folded.0 == folded.1 && ca.collation != cb.collation && !(ca.collation.is_deterministic() && cb.collation.is_deterministic()) {
             let mut e = sql_err_at("42P21", format!("foreign key constraint \"{name}\" cannot be implemented"), r.table.pos());
             let shown = |c: &Column| c.collation_name.clone().unwrap_or_else(|| "default".into());
             let detail = format!(
@@ -1738,11 +1744,11 @@ fn add_foreign_key(w: &mut WriteView, env: Env, t: &mut Table, name: Option<&Nam
         let base = a.storage_type().general();
         // jak w PostgreSQL: domena nad ENUM-em nie łączy się z samym ENUM-em, choć przy zakresach i tablicach może
         let same = base == b.storage_type().general() && (a == b || !matches!(base, DataType::Enum(_)));
-        if (a.is_int() && b.is_int()) || (a.is_string() && b.is_string()) || same {
+        if (a.is_int() && b.is_int()) || (a.is_string() && b.is_string() && folded.0 == folded.1) || same {
             continue;
         }
         // różne rodzaje liczb i czasu PostgreSQL porównuje; u nas mają inny zapis w indeksie
-        let code = if a.comparable(b) && !matches!(base, DataType::Enum(_)) { "0A000" } else { "42804" };
+        let code = if a.comparable(b) && !folded.1 && !matches!(base, DataType::Enum(_)) { "0A000" } else { "42804" };
         let mut e = sql_err_at(code, format!("foreign key constraint \"{name}\" cannot be implemented"), r.table.pos());
         let (ca, cb) = (&t.columns[c].name, &parent.columns[p].name);
         set_detail(&mut e, format!("Key columns \"{ca}\" of the referencing table and \"{cb}\" of the referenced table are of incompatible types: {} and {}.", a.shown(), b.shown()));
@@ -2591,7 +2597,7 @@ fn wider_text(from: DataType, to: DataType) -> bool {
     if char(from) || char(to) {
         return from == to;
     }
-    from.is_string() && to.is_string() && length(to) >= length(from)
+    from.is_string() && to.is_string() && from.folds_case() == to.folds_case() && length(to) >= length(from)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3047,6 +3053,7 @@ fn btree_class(ty: DataType, n: &Name) -> Result<()> {
         "sparsevec_ops" => matches!(ty, SparseVec(_)),
         "bit_ops" => matches!(ty, Bit(_)),
         "varbit_ops" => matches!(ty, VarBit(_)),
+        "citext_ops" | "citext_pattern_ops" if base_type::is_enabled(BaseKind::Citext) => ty == Base(BaseKind::Citext),
         _ => return Err(sql_err_at("42704", format!("operator class \"{}\" does not exist for access method \"btree\"", n.text), n.pos)),
     };
     match accepts {
@@ -3060,6 +3067,8 @@ fn btree_class(ty: DataType, n: &Name) -> Result<()> {
 fn index_collation(btree: bool, opclass: Option<&Name>, own: &Collation, given: Option<(String, String)>) -> Option<(String, String)> {
     let pattern = btree && opclass.is_some_and(|n| n.text.ends_with("_pattern_ops"));
     let bytes = given.is_none() && *own == Collation::default();
+    // `citext_pattern_ops` układa klucze tak jak `citext_ops`
+    let bytes = bytes || own.is_fold();
     if pattern && !bytes { Some(("pg_catalog".into(), "C".into())) } else { given }
 }
 
@@ -3102,7 +3111,7 @@ fn resolve_index_collation(w: &mut WriteView, search: &[String], non_btree: bool
         return Err(sql_err_at("0A000", "collations are not supported by non-btree index methods", n.pos()));
     }
     if !ty.is_collatable() {
-        return Err(sql_err_at("42804", format!("collations are not supported by type {}", ty.shown()), n.pos()));
+        return Err(collation::unsupported(ty, n.pos()));
     }
     let resolved = catalog::resolve_collation_in(w, search, n.schema_str(), &n.name.text)?
         .ok_or_else(|| collation::unknown(&n.name))?;
@@ -4202,6 +4211,7 @@ fn raw_user_type_id_of(ty: DataType) -> Option<u32> {
     match ty.element().unwrap_or(ty) {
         DataType::Enum(id) | DataType::Domain(id) | DataType::Composite(id) => Some(id),
         DataType::Range(RangeKind::User(id)) | DataType::Multirange(RangeKind::User(id)) => Some(id),
+        DataType::Base(k) => Some(k.id()),
         _ => None,
     }
 }
@@ -4252,6 +4262,11 @@ pub fn alter_type(w: &mut WriteView, env: Env, name: &ObjectName, action: &Alter
             return Err(sql_err_at("42710", format!("type \"{}\" already exists", to.text), to.pos));
         }
         return ranges::relocate(w, env, &ut, ut.schema(), to);
+    }
+    if let UserType::Base(_) = &ut
+        && let AlterTypeAction::RenameTo(to) = action
+    {
+        return Err(sql_err_at("0A000", format!("cannot rename type {} because it belongs to an extension", ut.display_name()), to.pos));
     }
     if let UserType::Composite(def) = &ut {
         return alter_composite(w, env, name, def, action);
@@ -4868,8 +4883,13 @@ pub fn drop_type(w: &mut WriteView, env: Env, names: &[ObjectName], if_exists: b
             }
             return Err(sql_err_at("42704", format!("type \"{}\" does not exist", n.name.text), n.pos()));
         };
-        if let UserType::Composite(c) = &ut {
-            extension::check_drop_member(&mut *w, extension::Member::Type, c.oid, || format!("type {}", c.display_name()))?;
+        let member = match &ut {
+            UserType::Composite(c) => Some(c.oid),
+            UserType::Base(b) => Some(b.oid),
+            _ => None,
+        };
+        if let Some(oid) = member {
+            extension::check_drop_member(&mut *w, extension::Member::Type, oid, || format!("type {}", ut.display_name()))?;
         }
         drop_user_type(w, env, ut, n.pos(), cascade, "DROP TYPE")?;
     }
@@ -4966,6 +4986,7 @@ pub(super) fn drop_user_type(w: &mut WriteView, env: Env, ut: UserType, pos: usi
         UserType::Domain(def) => catalog::drop_domain(w, &def)?,
         UserType::Composite(def) => catalog::drop_composite(w, &def)?,
         UserType::Range(def) | UserType::Multirange(def) => catalog::drop_range(w, &def)?,
+        UserType::Base(def) => catalog::drop_base(w, &def)?,
     }
     refresh_types(w, env)
 }

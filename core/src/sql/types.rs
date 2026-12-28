@@ -6,6 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::array::{self, Array};
+use super::base_type::BaseKind;
 use super::datetime::{self, DAY, TimeTz};
 use super::money::Money;
 use super::geo::{GeoKind, Geometry};
@@ -94,6 +95,8 @@ pub enum DataType {
     Range(RangeKind),
     /// Lista rozłącznych zakresów (`int4multirange`, `datemultirange`...).
     Multirange(RangeKind),
+    /// Typ z rozszerzenia (`citext`).
+    Base(BaseKind),
     /// `time with time zone` z liczbą cyfr po sekundach.
     TimeTz(u8),
     /// Adres IPv4/IPv6 z maską.
@@ -156,6 +159,7 @@ enum ScalarType {
     Composite(u32),
     Range(RangeKind),
     Multirange(RangeKind),
+    Base(BaseKind),
     TimeTz(u8),
     Inet,
     Cidr,
@@ -222,6 +226,7 @@ impl ArrayType {
             ScalarType::Composite(id) => DataType::Composite(id),
             ScalarType::Range(k) => DataType::Range(k),
             ScalarType::Multirange(k) => DataType::Multirange(k),
+            ScalarType::Base(k) => DataType::Base(k),
         }
     }
 
@@ -271,6 +276,7 @@ impl ArrayType {
             ScalarType::Composite(_) => "composite[]",
             ScalarType::Range(k) => k.array_name(false),
             ScalarType::Multirange(k) => k.array_name(true),
+            ScalarType::Base(BaseKind::Citext) => "citext[]",
         }
     }
 
@@ -320,6 +326,7 @@ impl ArrayType {
             ScalarType::Composite(_) => "_composite",
             ScalarType::Range(k) => k.array_udt(false),
             ScalarType::Multirange(k) => k.array_udt(true),
+            ScalarType::Base(BaseKind::Citext) => "_citext",
         }
     }
 }
@@ -400,6 +407,7 @@ impl DataType {
             DataType::Record => ScalarType::Record,
             DataType::Composite(id) => ScalarType::Composite(id),
             DataType::Range(k) => ScalarType::Range(k),
+            DataType::Base(k) => ScalarType::Base(k),
             DataType::Multirange(k) => ScalarType::Multirange(k),
         };
         DataType::Array(ArrayType(s))
@@ -502,7 +510,7 @@ impl DataType {
     /// Nazwa do komunikatów: jak `base_name`, a typ użytkownika pod własną nazwą.
     pub(crate) fn shown(self) -> Cow<'static, str> {
         match self.element().unwrap_or(self) {
-            DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_) | DataType::Range(RangeKind::User(_)) | DataType::Multirange(RangeKind::User(_)) => super::enum_type::display_type_name(self).into(),
+            DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_) | DataType::Range(RangeKind::User(_)) | DataType::Multirange(RangeKind::User(_)) | DataType::Base(_) => super::enum_type::display_type_name(self).into(),
             _ => self.base_name().into(),
         }
     }
@@ -552,6 +560,7 @@ impl DataType {
             DataType::Domain(_) => "domain",
             DataType::Record => "record",
             DataType::Composite(_) => "composite",
+            DataType::Base(k) => k.name(),
             DataType::Range(k) => k.base_name(false),
             DataType::Multirange(k) => k.base_name(true),
             DataType::Array(a) => a.base_name(),
@@ -611,6 +620,7 @@ impl DataType {
             DataType::Domain(_) => "domain",
             DataType::Record => "record",
             DataType::Composite(_) => "composite",
+            DataType::Base(k) => k.name(),
             DataType::Range(k) => k.base_name(false),
             DataType::Multirange(k) => k.base_name(true),
             // `'{1}'::int[]` ma w PostgreSQL kolumnę `int4` (nazwa z typu w rzutowaniu)
@@ -705,12 +715,23 @@ impl DataType {
     }
 
     pub(crate) fn is_string(self) -> bool {
-        matches!(self.unwrap_domain(), DataType::Text | DataType::Varchar(_) | DataType::Char(_))
+        matches!(self.unwrap_domain(), DataType::Text | DataType::Varchar(_) | DataType::Char(_) | DataType::Base(BaseKind::Citext))
     }
 
-    /// Typ podlegający regułom sortowania (`text`, `varchar`, `char` oraz ich tablice).
+    /// Typ, który podaje [`Value::data_type`] dla wartości tego typu: `citext` jest zwykłym tekstem.
+    pub(crate) fn value_type(self) -> DataType {
+        if let DataType::Base(BaseKind::Citext) = self { DataType::Text } else { self }
+    }
+
+    /// `citext` albo tablica takich: porównania zawsze pomijają wielkość liter.
+    pub(crate) fn folds_case(self) -> bool {
+        let t = self.storage_type();
+        t.element().unwrap_or(t) == DataType::Base(BaseKind::Citext)
+    }
+
+    /// Typ podlegający regułom sortowania (`text`, `varchar`, `char` oraz ich tablice). `citext` ma swoje na stałe ([`Self::folds_case`]).
     pub(crate) fn is_collatable(self) -> bool {
-        self.is_string() || self.element().is_some_and(DataType::is_string)
+        (self.is_string() || self.element().is_some_and(DataType::is_string)) && !self.folds_case()
     }
 
     /// Sprawdza, czy typ ma kolejność (`ordering`) albo choć równość – potrzebne w ORDER BY,
@@ -1025,7 +1046,7 @@ impl Value {
                 let matches = |t: DataType| {
                     t.element().is_none()
                         && (t.general() == elem
-                            || (t == DataType::Text && matches!(elem, DataType::Varchar(_)))
+                            || (t == DataType::Text && matches!(elem, DataType::Varchar(_) | DataType::Base(BaseKind::Citext)))
                             || (matches!(t, DataType::Bit(_)) && matches!(elem, DataType::VarBit(_))))
                 };
                 for v in a.elements() {
@@ -1292,7 +1313,7 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         DataType::Interval(fields, p) => Ok(Value::Interval(interval::parse(s, fields)?.fit(fields, p)?)),
         DataType::TsVector => TsVector::parse(s).map(Value::TsVector),
         DataType::TsQuery => TsQuery::parse(s).map(Value::TsQuery),
-        DataType::RefCursor => Ok(Value::Text(s.to_string())),
+        DataType::RefCursor | DataType::Base(BaseKind::Citext) => Ok(Value::Text(s.to_string())),
         DataType::Vector(n) => Vector::parse(s, n).map(Value::Vector),
         DataType::HalfVec(n) => HalfVec::parse(s, n).map(Value::HalfVec),
         DataType::SparseVec(n) => SparseVec::parse(s, n).map(Value::SparseVec),

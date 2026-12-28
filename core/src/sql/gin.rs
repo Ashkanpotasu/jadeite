@@ -227,7 +227,7 @@ pub fn terms(ops: Ops, v: &Value, coll: &Collation) -> Vec<Vec<u8>> {
         (Ops::TsVector, Value::TsVector(t)) => vector_terms(t, &mut out),
         (Ops::Jsonb, Value::Jsonb(j)) => json_terms(j.root(), true, &mut out),
         (Ops::JsonbPath, Value::Jsonb(j)) => path_terms(j.root(), FNV_START, &mut out),
-        (Ops::Array, Value::Array(a)) => array_terms(a, &mut out),
+        (Ops::Array, Value::Array(a)) => array_terms(a, coll, &mut out),
         (Ops::Scalar, v) if !v.is_null() => out.push(scalar_value_term(v, coll)),
         _ => {}
     }
@@ -261,10 +261,12 @@ fn vector_terms(t: &TsVector, out: &mut Vec<Vec<u8>>) {
 
 /// Term dla pojedynczego (nie-NULL) elementu tablicy: skrót FNV-1a 64 klucza z `codec::push_key`.
 /// Dla enuma haszujemy niezmienne `label_id`, dzięki czemu indeks GIN przetrwa przeliczenie `sort_order`.
-fn array_elem_term(v: &Value) -> Vec<u8> {
+fn array_elem_term(v: &Value, coll: &Collation) -> Vec<u8> {
     let mut key = Vec::new();
     match v {
         Value::Enum(e) => key.extend(e.label_id.to_le_bytes()),
+        // innych sortowań skrót nie zna, a zapytania z niedeterministycznymi nie używają indeksu
+        _ if coll.is_fold() => super::codec::push_key_collated(&mut key, v, coll),
         _ => super::codec::push_key(&mut key, v),
     }
     let mut t = Vec::with_capacity(9);
@@ -274,14 +276,14 @@ fn array_elem_term(v: &Value) -> Vec<u8> {
 }
 
 /// `array_ops`: term na każdy nie-NULL element, a dla pustej tablicy `{}` – znacznik `EMPTY`.
-fn array_terms(a: &Array, out: &mut Vec<Vec<u8>>) {
+fn array_terms(a: &Array, coll: &Collation, out: &mut Vec<Vec<u8>>) {
     if a.is_empty() {
         out.push(vec![EMPTY]);
         return;
     }
     for v in a.elements() {
         if !v.is_null() {
-            out.push(array_elem_term(v));
+            out.push(array_elem_term(v, coll));
         }
     }
 }
@@ -499,43 +501,43 @@ pub fn exists_list(ops: Ops, keys: &[Option<String>], all: bool) -> Plan {
     if all { and(list) } else { or(list) }
 }
 
-fn array_elem_terms(a: &Array) -> Vec<Vec<u8>> {
-    let mut out: Vec<Vec<u8>> = a.elements().iter().filter(|v| !v.is_null()).map(array_elem_term).collect();
+fn array_elem_terms(a: &Array, coll: &Collation) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = a.elements().iter().filter(|v| !v.is_null()).map(|v| array_elem_term(v, coll)).collect();
     out.sort_unstable();
     out.dedup();
     out
 }
 
 /// `kolumna @> stała` (`array_ops`): NULL w stałej = zawsze false; `{}` = pełny skan; inaczej AND wszystkich elementów.
-pub fn array_contains(a: &Array) -> Plan {
+pub fn array_contains(a: &Array, coll: &Collation) -> Plan {
     if a.elements().iter().any(Value::is_null) {
         return Plan::Empty;
     }
     if a.is_empty() {
         return Plan::All;
     }
-    and(array_elem_terms(a).into_iter().map(Plan::Term).collect())
+    and(array_elem_terms(a, coll).into_iter().map(Plan::Term).collect())
 }
 
 /// `kolumna && stała` (`array_ops`): brak nie-NULL elementów = zawsze false; inaczej OR wszystkich nie-NULL elementów.
-pub fn array_overlaps(a: &Array) -> Plan {
-    let list: Vec<Plan> = array_elem_terms(a).into_iter().map(Plan::Term).collect();
+pub fn array_overlaps(a: &Array, coll: &Collation) -> Plan {
+    let list: Vec<Plan> = array_elem_terms(a, coll).into_iter().map(Plan::Term).collect();
     if list.is_empty() { Plan::Empty } else { or(list) }
 }
 
 /// `kolumna <@ stała` (`array_ops`): pusta tablica też pasuje (`EMPTY`), albo którykolwiek nie-NULL element ze stałej.
-pub fn array_contained_by(a: &Array) -> Plan {
+pub fn array_contained_by(a: &Array, coll: &Collation) -> Plan {
     let mut list = vec![Plan::Term(vec![EMPTY])];
-    list.extend(array_elem_terms(a).into_iter().map(Plan::Term));
+    list.extend(array_elem_terms(a, coll).into_iter().map(Plan::Term));
     or(list)
 }
 
 /// `kolumna = stała` (`array_ops`): `{}` szuka `EMPTY`, niepusta z nie-NULL elementami – AND po nich, same NULL-e – pełny skan.
-pub fn array_eq(a: &Array) -> Plan {
+pub fn array_eq(a: &Array, coll: &Collation) -> Plan {
     if a.is_empty() {
         return Plan::Term(vec![EMPTY]);
     }
-    let list: Vec<Plan> = array_elem_terms(a).into_iter().map(Plan::Term).collect();
+    let list: Vec<Plan> = array_elem_terms(a, coll).into_iter().map(Plan::Term).collect();
     if list.is_empty() { Plan::All } else { and(list) }
 }
 
@@ -734,14 +736,14 @@ mod tests {
         let empty = Array::empty(DataType::Integer);
         let with_null = Array::new(DataType::Integer, vec![Value::Integer(1), Value::Null]);
         let pair = Array::new(DataType::Integer, vec![Value::Integer(1), Value::Integer(2)]);
-        assert_eq!(array_contains(&empty), Plan::All);
-        assert_eq!(array_contains(&with_null), Plan::Empty);
-        assert!(matches!(array_contains(&pair), Plan::And(l) if l.len() == 2));
-        assert_eq!(array_overlaps(&empty), Plan::Empty);
-        assert!(matches!(array_overlaps(&pair), Plan::Or(l) if l.len() == 2));
-        assert_eq!(array_contained_by(&empty), Plan::Term(vec![EMPTY]));
-        assert!(matches!(array_contained_by(&pair), Plan::Or(l) if l.len() == 3 && l.contains(&Plan::Term(vec![EMPTY]))));
-        assert_eq!(array_eq(&empty), Plan::Term(vec![EMPTY]));
-        assert_eq!(array_eq(&Array::new(DataType::Integer, vec![Value::Null])), Plan::All);
+        assert_eq!(array_contains(&empty, &Collation::default()), Plan::All);
+        assert_eq!(array_contains(&with_null, &Collation::default()), Plan::Empty);
+        assert!(matches!(array_contains(&pair, &Collation::default()), Plan::And(l) if l.len() == 2));
+        assert_eq!(array_overlaps(&empty, &Collation::default()), Plan::Empty);
+        assert!(matches!(array_overlaps(&pair, &Collation::default()), Plan::Or(l) if l.len() == 2));
+        assert_eq!(array_contained_by(&empty, &Collation::default()), Plan::Term(vec![EMPTY]));
+        assert!(matches!(array_contained_by(&pair, &Collation::default()), Plan::Or(l) if l.len() == 3 && l.contains(&Plan::Term(vec![EMPTY]))));
+        assert_eq!(array_eq(&empty, &Collation::default()), Plan::Term(vec![EMPTY]));
+        assert_eq!(array_eq(&Array::new(DataType::Integer, vec![Value::Null]), &Collation::default()), Plan::All);
     }
 }

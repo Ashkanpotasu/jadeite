@@ -47,6 +47,7 @@
 
 use std::borrow::Cow;
 
+use super::base_type::BaseKind;
 use super::catalog::{Index, KeyOpt, Part, Table};
 use super::collation::Collation;
 use super::expr::{Subqueries, eval};
@@ -72,7 +73,7 @@ const REAL_SIGN: u32 = 1 << 31;
 /// `char(n)` traci spacje na końcu).
 pub fn key_is_lossless(t: DataType) -> bool {
     let t = t.storage_type();
-    !matches!(t, DataType::Double | DataType::Real | DataType::Char(_) | DataType::Numeric(_) | DataType::Jsonb | DataType::Interval(..) | DataType::Enum(_))
+    !matches!(t, DataType::Double | DataType::Real | DataType::Char(_) | DataType::Numeric(_) | DataType::Jsonb | DataType::Interval(..) | DataType::Enum(_) | DataType::Base(_))
         // wektory (`-0` = `0`) i bity: klucz tylko pomijamy przy odczycie, wartość jest w wierszu
         && !t.is_vector()
         && !t.is_bits()
@@ -951,7 +952,7 @@ impl<'a> Reader<'a> {
             t if !t.is_string() && t != DataType::Bytea => {
                 from_integer((u64::from_be_bytes(self.array()?) ^ SIGN) as i64, t)
             }
-            DataType::Text | DataType::Varchar(_) => {
+            DataType::Text | DataType::Varchar(_) | DataType::Base(BaseKind::Citext) => {
                 String::from_utf8(self.until_zero()?.to_vec()).map(Value::Text).map_err(|_| corrupt())
             }
             // pełna wartość (ze spacjami) jest w wierszu – `key_is_lossless`
@@ -1013,7 +1014,7 @@ impl<'a> Reader<'a> {
     fn skip_key_collated(&mut self, t: DataType, coll: &Collation) -> Result<()> {
         let t = t.storage_type();
         match t {
-            DataType::Text | DataType::Varchar(_) | DataType::Char(_) => coll.skip_str_key(self),
+            DataType::Text | DataType::Varchar(_) | DataType::Char(_) | DataType::Base(BaseKind::Citext) => coll.skip_str_key(self),
             DataType::Array(a) if !coll.is_default() => {
                 loop {
                     match self.u8()? {
@@ -1098,7 +1099,7 @@ impl<'a> Reader<'a> {
                     .or_else(|| super::enum_type::get(type_id).and_then(|d| d.by_id(label_id).cloned()));
                 found.map(Value::Enum).ok_or_else(corrupt)
             }
-            DataType::Text | DataType::Varchar(_) => self.string().map(Value::Text),
+            DataType::Text | DataType::Varchar(_) | DataType::Base(BaseKind::Citext) => self.string().map(Value::Text),
             DataType::Char(_) => self.string().map(Value::Char),
             DataType::Bytea => {
                 let n = self.len()?;

@@ -7,6 +7,7 @@
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
+use super::base_type;
 use super::tsobject;
 use super::ast::{Discard, Execute, LockTable, Name, ObjectName, Prepare, Statement};
 use super::catalog::{Table, View};
@@ -172,12 +173,13 @@ impl Shared {
         let values = self.reading(p, private, settings, params, |p, env| {
             let args = arguments(p, env, x, &found.types)?;
             let cx = env.cx_read_only(Source::Borrowed(p));
-            args.iter().map(|e| Ok(eval(e, &[], Some(&cx))?.into_owned())).collect::<Result<Vec<_>>>()
+            let values = args.iter().map(|e| Ok(eval(e, &[], Some(&cx))?.into_owned())).collect::<Result<Vec<_>>>()?;
+            Ok((values, base_type::with_casts(&found.text, |i| found.types.get(i).copied())?))
         });
-        let mut values = values.map_err(|e| e.with_char_position(sql))?;
+        let (mut values, cast) = values.map_err(|e| e.with_char_position(sql))?;
         values.truncate(found.used);
         found.uses.fetch_add(1, Relaxed);
-        Ok((format!("{}{}{}", &sql[..x.start], found.text, &sql[x.end..]), values))
+        Ok((format!("{}{}{}", &sql[..x.start], cast.as_deref().unwrap_or(&found.text), &sql[x.end..]), values))
     }
 
     /// Wykonuje `op` poza instrukcją, z tym, co widziałaby instrukcja tej sesji.

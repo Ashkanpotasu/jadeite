@@ -35,7 +35,7 @@ fn refused(why: &str) -> Error {
 impl Binder<'_> {
     /// Wywołanie funkcji zwracającej wiersze poza FROM.
     #[inline(never)]
-    pub fn set_returning(&self, name: &str, args: &[Expr], variadic: bool) -> Result<Typed> {
+    pub fn set_returning(&self, name: &str, args: &[Expr], variadic: bool, pos: usize) -> Result<Typed> {
         let list = self.srfs.map_err(refused)?;
         if variadic {
             return Err(no_match(format!("function {name}(VARIADIC ...) does not exist")));
@@ -47,7 +47,12 @@ impl Binder<'_> {
             return Ok(add(list, self.same_srf, scan, DataType::Record, Some(Derivation::Fields(shape))));
         }
         // argumenty przed dużą ramką stosu `expansion`, jak w `Binder::call`
-        expansion(list, self.same_srf, self.session, name, self.bind_all(args)?)
+        let args = self.bind_all(args)?;
+        if let Some(own) = self.extension_schema(name, &args)? {
+            let (func, args) = self.choose(Some(&own), name, super::routine::CallArgs { args, names: Vec::new(), variadic }, pos)?;
+            return self.user_rows(func, args);
+        }
+        expansion(list, self.same_srf, self.session, name, args)
     }
 
     /// Funkcja użytkownika zwracająca wiele wartości (`RETURNS SETOF typ`).
@@ -98,7 +103,7 @@ fn expansion(list: &RefCell<Vec<FuncScan>>, same: bool, session: Option<&dyn Loo
 
 #[inline(never)]
 fn add(list: &RefCell<Vec<FuncScan>>, same: bool, scan: FuncScan, ty: DataType, deriv: Option<Derivation>) -> Typed {
-    let deriv = deriv.unwrap_or(if ty.is_collatable() { Derivation::Default } else { Derivation::None });
+    let deriv = deriv.unwrap_or_else(|| Derivation::None.fit(ty));
     let mut list = list.borrow_mut();
     // dwa wywołania z losowością w liście SELECT to dwie różne funkcje
     let known = match !same && scan.args.iter().any(Bound::is_volatile) {

@@ -322,7 +322,7 @@ impl Conn {
         if self.autocommit {
             self.writer = None; // został tylko po panice w trakcie wczytywania skryptu
         }
-        let result = self.settle(sql, params).and_then(|params| self.run(sql, &params));
+        let result = self.settle(sql, params).and_then(|(params, text)| self.run(text.as_deref().unwrap_or(sql), &params));
         if result.is_err() {
             self.on_error();
         }
@@ -397,10 +397,10 @@ impl Conn {
         }
     }
 
-    /// Nadaje wartości parametrom, których typ wyznacza dopiero instrukcja.
-    fn settle(&mut self, sql: &str, Params { mut values, open }: Params) -> Result<Vec<Value>, Error> {
+    /// Nadaje wartości parametrom, których typ wyznacza dopiero instrukcja; razem z nimi jej tekst, gdy musiał się zmienić.
+    fn settle(&mut self, sql: &str, Params { mut values, open }: Params) -> Result<(Vec<Value>, Option<String>), Error> {
         if open.is_empty() || self.failed {
-            return Ok(values); // po błędzie instrukcja i tak da 25P02
+            return Ok((values, None)); // po błędzie instrukcja i tak da 25P02
         }
         if let Some(w) = &mut self.writer {
             w.with_dependent_mut(|_, tx| tx.as_mut().ok_or(Error::TransactionAborted)?.settle(sql, &mut values, open, &mut self.settled))?;
@@ -409,7 +409,9 @@ impl Conn {
         } else {
             self.db.attach(&self.session).read().settle(sql, &mut values, open, &mut self.settled)?;
         }
-        Ok(values)
+        let text = self.settled.sql(sql);
+        let text = (text != sql).then(|| text.to_string());
+        Ok((values, text))
     }
 
     fn run(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, Error> {

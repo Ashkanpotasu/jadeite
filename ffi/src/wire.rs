@@ -340,7 +340,7 @@ impl Out {
                 self.u8(26);
                 self.data_type_with(a.element(), enums);
             }
-            DataType::Enum(_) | DataType::Range(_) | DataType::Multirange(_) | DataType::Inet | DataType::Cidr | DataType::MacAddr | DataType::MacAddr8 | DataType::Money | DataType::Xml | DataType::Geo(_) | DataType::RefCursor | DataType::Reg(_) => {
+            DataType::Enum(_) | DataType::Range(_) | DataType::Multirange(_) | DataType::Inet | DataType::Cidr | DataType::MacAddr | DataType::MacAddr8 | DataType::Money | DataType::Xml | DataType::Geo(_) | DataType::RefCursor | DataType::Reg(_) | DataType::Base(_) => {
                 self.u8(28);
                 let name = enums.wire_type_name(ty).unwrap_or_else(|| "enum".into());
                 self.str(&name);
@@ -668,7 +668,7 @@ fn elem_kind(t: DataType) -> u8 {
         DataType::VarBit(_) => 25,
         DataType::Jsonpath => 27,
         // elementy typu złożonego i zakresy też idą jako tekst razem z nazwą typu
-        DataType::Enum(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_) | DataType::Inet | DataType::Cidr | DataType::MacAddr | DataType::MacAddr8 | DataType::Money | DataType::Xml | DataType::Geo(_) | DataType::RefCursor | DataType::Reg(_) => 28,
+        DataType::Enum(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_) | DataType::Inet | DataType::Cidr | DataType::MacAddr | DataType::MacAddr8 | DataType::Money | DataType::Xml | DataType::Geo(_) | DataType::RefCursor | DataType::Reg(_) | DataType::Base(_) => 28,
         DataType::Record => 29,
         _ => 5,
     }

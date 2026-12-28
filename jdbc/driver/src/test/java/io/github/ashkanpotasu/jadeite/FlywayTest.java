@@ -87,6 +87,8 @@ class FlywayTest {
                 CREATE EXTENSION tablefunc;
                 CREATE EXTENSION unaccent;
                 CREATE EXTENSION pgcrypto;
+                CREATE EXTENSION citext;
+                CREATE TABLE person (email citext PRIMARY KEY, r text GENERATED ALWAYS AS (replace(email, 'a', 'b')) STORED);
                 CREATE TABLE account (id uuid DEFAULT gen_random_uuid() PRIMARY KEY, name TEXT, h bytea GENERATED ALWAYS AS (digest(name, 'sha256')) STORED);
                 CREATE INDEX account_name ON account (hmac(name, 'key', 'sha256'));
                 CREATE VIEW account_id AS SELECT public.gen_random_uuid() AS u;

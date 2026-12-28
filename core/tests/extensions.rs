@@ -507,6 +507,220 @@ fn dumps() {
     db.check_integrity().unwrap();
 }
 
+/// `citext` ma dawać to samo co mała kopia tekstu w zwykłej kolumnie, każdą drogą odczytu i po każdej zmianie.
+#[test]
+fn citext_matches_lowered_text() {
+    let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let rounds = env("JADEITE_CITEXT_ROUNDS").unwrap_or(if cfg!(debug_assertions) { 60 } else { 600 });
+    let mut state = env("JADEITE_CITEXT_SEED").unwrap_or(1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut next = move |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    let db = Db::memory().unwrap();
+    let s = &mut db.session();
+    all(s, &[
+        "CREATE EXTENSION citext",
+        "CREATE TABLE k (c citext PRIMARY KEY, l text)",
+        "CREATE TABLE t (id int PRIMARY KEY, c citext, l text, a citext[], al text[], f citext REFERENCES k ON UPDATE CASCADE ON DELETE SET NULL)",
+        "CREATE INDEX t_c ON t (c)",
+        "CREATE INDEX t_cd ON t (c DESC, id)",
+        "CREATE INDEX t_a ON t USING gin (a)",
+        "CREATE INDEX t_f ON t (f)",
+    ]);
+    let letters = ["a", "A", "b", "B", "ż", "Ż", "Σ", "σ", "ς", "z", " ", "_", "%"];
+    let mut word = move || (0..next(4)).map(|_| letters[next(letters.len())]).collect::<String>();
+    let mut other = 7u64;
+    let mut pick = move |n: usize| {
+        other = other.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+        (other >> 33) as usize % n
+    };
+    let low = |w: &str| w.chars().flat_map(char::to_lowercase).collect::<String>();
+    for round in 0..rounds {
+        let (x, y, id) = (word(), word(), pick(60));
+        let write = match pick(6) {
+            0 | 1 => format!("INSERT INTO t VALUES ({id}, '{x}', '{}', ARRAY['{x}', '{y}']::citext[], ARRAY['{}', '{}']) ON CONFLICT (id) DO UPDATE SET c = excluded.c, l = excluded.l", low(&x), low(&x), low(&y)),
+            2 => format!("UPDATE t SET c = '{x}', l = '{}' WHERE c = '{y}'", low(&x)),
+            3 => format!("DELETE FROM t WHERE c < '{x}' AND id > {id}"),
+            4 => format!("INSERT INTO k VALUES ('{x}', '{}') ON CONFLICT (c) DO UPDATE SET c = excluded.c", low(&x)),
+            _ => format!("UPDATE t SET f = (SELECT c FROM k WHERE c = '{x}') WHERE id = {id}"),
+        };
+        run(s, &write);
+        if pick(9) == 0 {
+            // zmiana samej wielkości liter i usunięcie wskazywanego wiersza
+            run(s, &format!("UPDATE k SET c = upper(c) WHERE c = '{y}' AND upper(c)::citext = c"));
+            run(s, &format!("DELETE FROM k WHERE c = '{x}'"));
+        }
+        let op = ["=", "<>", "<", "<=", ">", ">="][pick(6)];
+        let (lx, ly) = (low(&x), low(&y));
+        for (ours, plain) in [
+            (format!("c {op} '{x}'"), format!("l {op} '{lx}'")),
+            (format!("c IN ('{x}', '{y}')"), format!("l IN ('{lx}', '{ly}')")),
+            (format!("c BETWEEN '{x}' AND '{y}'"), format!("l BETWEEN '{lx}' AND '{ly}'")),
+            (format!("a @> ARRAY['{x}']::citext[]"), format!("al @> ARRAY['{lx}']")),
+            (format!("a && ARRAY['{x}', '{y}']::citext[]"), format!("al && ARRAY['{lx}', '{ly}']")),
+            (format!("a <@ ARRAY['{x}', '{y}']::citext[]"), format!("al <@ ARRAY['{lx}', '{ly}']")),
+            (format!("a = ARRAY['{x}', '{y}']::citext[]"), format!("al = ARRAY['{lx}', '{ly}']")),
+            (format!("'{x}' = ANY (a)"), format!("'{lx}' = ANY (al)")),
+        ] {
+            for tail in ["ORDER BY id", "ORDER BY {}, id", "ORDER BY {} DESC, id LIMIT 5"] {
+                let q = |cond: &str, col: &str| format!("SELECT id FROM t WHERE {cond} {}", tail.replace("{}", col));
+                assert_eq!(rows(s, &q(&ours, "c")), rows(s, &q(&plain, "l")), "round {round}: {ours}");
+            }
+        }
+        if round % 20 == 0 {
+            let same = |s: &mut Session, ours: &str, plain: &str| assert_eq!(rows(s, ours), rows(s, plain), "round {round}: {ours}");
+            same(s, "SELECT min(l), count(*) FROM t GROUP BY c ORDER BY c", "SELECT l, count(*) FROM t GROUP BY l ORDER BY l");
+            same(s, "SELECT count(DISTINCT c), lower(min(c)), lower(max(c)) FROM t", "SELECT count(DISTINCT l), min(l), max(l) FROM t");
+            same(s, "SELECT x.id, y.id FROM t x JOIN t y ON x.c = y.c ORDER BY 1, 2", "SELECT x.id, y.id FROM t x JOIN t y ON x.l = y.l ORDER BY 1, 2");
+            same(s, "SELECT id, rank() OVER (ORDER BY c) FROM t ORDER BY id", "SELECT id, rank() OVER (ORDER BY l) FROM t ORDER BY id");
+            assert_eq!(one(s, "SELECT count(*) FROM t WHERE f IS NOT NULL AND NOT EXISTS (SELECT 1 FROM k WHERE k.c = t.f)"), "0");
+            db.check_integrity().unwrap();
+        }
+    }
+}
+
+#[test]
+fn citext_uses_indexes() {
+    let db = Db::memory().unwrap();
+    let s = &mut db.session();
+    all(s, &[
+        "CREATE EXTENSION citext",
+        "CREATE TABLE t (id int PRIMARY KEY, c citext, a citext[])",
+        "INSERT INTO t SELECT g, 'Word' || g, ARRAY['Tag' || g]::citext[] FROM generate_series(1, 3000) g",
+        "CREATE UNIQUE INDEX t_c ON t (c)",
+        "CREATE INDEX t_a ON t USING gin (a)",
+    ]);
+    let plan = |s: &mut Session, sql: &str| rows(s, &format!("EXPLAIN {sql}")).join("\n");
+    for (sql, index) in [
+        ("SELECT id FROM t WHERE c = 'WORD77'", "t_c"),
+        ("SELECT id FROM t WHERE c IN ('WORD77', 'word78')", "t_c"),
+        ("SELECT id FROM t ORDER BY c LIMIT 3", "t_c"),
+        ("SELECT id FROM t WHERE a @> '{TAG77}'", "t_a"),
+    ] {
+        let p = plan(s, sql);
+        assert!(p.contains(index), "{sql}: {p}");
+    }
+    // tekst obok `citext` rozróżnia wielkość liter, więc ten indeks nic by nie dał
+    assert!(!plan(s, "SELECT id FROM t WHERE c = 'Word77'::text").contains("t_c"));
+    assert_eq!(rows(s, "SELECT id FROM t WHERE c = 'Word77'::text"), ["77"]);
+    // tak samo parametr z typem
+    let count = |s: &Session, v: &str| s.query("SELECT id FROM t WHERE c = $1", &[Value::Text(v.into())]).unwrap().count();
+    assert_eq!((count(s, "Word77"), count(s, "WORD77")), (1, 0));
+    run(s, "UPDATE t SET c = 'WORD5' WHERE id = 5");
+    assert_eq!(one(s, "SELECT c FROM t WHERE c = 'word5'"), "WORD5");
+}
+
+/// Zapisane wyrażenie znaczy to samo w każdej sesji, także gdy rozszerzenie leży poza jej ścieżką.
+#[test]
+fn citext_in_another_schema() {
+    let db = Db::memory().unwrap();
+    let s = &mut db.session();
+    all(s, &[
+        "CREATE SCHEMA ext",
+        "CREATE EXTENSION citext SCHEMA ext",
+        "SET search_path = public, ext",
+        "CREATE TABLE t (id int PRIMARY KEY, c citext CHECK (replace(c, 'B', 'x') <> 'axc'), plain text CHECK (replace(plain, 'B', 'x') <> 'axc'), r text GENERATED ALWAYS AS (replace(c, 'B', 'x')) STORED)",
+        "CREATE INDEX t_r ON t ((split_part(c, 'X', 1)), citext('q' || id))",
+        "CREATE VIEW v AS SELECT id, replace(c, 'B', '-') AS r, strpos(c, 'B') AS p, regexp_split_to_table(c, 'B') AS w FROM t",
+        "CREATE FUNCTION same(a citext, b citext) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT a = b'",
+        "RESET search_path",
+        "INSERT INTO t VALUES (1, 'abd', 'abc')",
+    ]);
+    fails(s, "INSERT INTO t VALUES (2, 'abc', '')", "23514", "t_c_check");
+    fails(s, "INSERT INTO t VALUES (2, '', 'aBc')", "23514", "t_plain_check");
+    fails(s, "SELECT 'a'::citext", "42704", "citext");
+    let expected = ["1|a-d|2|a", "1|a-d|2|d"];
+    assert_eq!(rows(s, "SELECT * FROM v ORDER BY w"), expected);
+    assert_eq!(one(s, "SELECT r, same('A', 'a') FROM t"), "axd|true");
+    for to in ["public", "ext"] {
+        run(s, &format!("ALTER EXTENSION citext SET SCHEMA {to}"));
+        assert_eq!(rows(s, "SELECT * FROM v ORDER BY w"), expected);
+        run(s, &format!("UPDATE t SET c = 'aBd' WHERE replace(c, 'B', 'x') = 'axd' AND c = 'ABD'::{to}.citext"));
+        fails(s, "UPDATE t SET c = 'aBc'", "23514", "t_c_check");
+        db.check_integrity().unwrap();
+    }
+    run(s, "ALTER SCHEMA ext RENAME TO other");
+    assert_eq!(rows(s, "SELECT * FROM v ORDER BY w"), expected);
+    fails(s, "DROP EXTENSION citext", "2BP01", "other objects depend");
+    fails(s, "DROP SCHEMA other", "2BP01", "depend");
+    run(s, "DROP SCHEMA other CASCADE");
+    assert_eq!(one(s, "SELECT * FROM t"), "1|abc");
+    db.check_integrity().unwrap();
+}
+
+/// Wszystko, co porównuje, układa albo haszuje wartości kolumny, ma pomijać wielkość liter.
+#[test]
+fn citext_everywhere() {
+    let db = Db::memory().unwrap();
+    let s = &mut db.session();
+    all(s, &[
+        "CREATE EXTENSION citext",
+        // partycje
+        "CREATE TABLE h (c citext, n int, PRIMARY KEY (c, n)) PARTITION BY HASH (c)",
+        "CREATE TABLE h0 PARTITION OF h FOR VALUES WITH (MODULUS 2, REMAINDER 0)",
+        "CREATE TABLE h1 PARTITION OF h FOR VALUES WITH (MODULUS 2, REMAINDER 1)",
+        "INSERT INTO h SELECT CASE n WHEN 1 THEN 'Word' || g ELSE 'wORD' || g END, n FROM generate_series(1, 20) g, generate_series(1, 2) n",
+        "CREATE TABLE l (c citext) PARTITION BY LIST (c)",
+        "CREATE TABLE l1 PARTITION OF l FOR VALUES IN ('Yes')",
+        "CREATE TABLE l2 PARTITION OF l FOR VALUES IN ('no')",
+        "INSERT INTO l VALUES ('YES'), ('No')",
+        "CREATE TABLE r (c citext) PARTITION BY RANGE (c)",
+        "CREATE TABLE r1 PARTITION OF r FOR VALUES FROM ('A') TO ('m')",
+        "CREATE TABLE r2 PARTITION OF r FOR VALUES FROM ('M') TO (MAXVALUE)",
+        "INSERT INTO r VALUES ('b'), ('B'), ('M'), ('z')",
+    ]);
+    assert_eq!(one(s, "SELECT count(*), count(DISTINCT tableoid) FROM h WHERE c = 'WORD7'"), "2|1");
+    assert_eq!(rows(s, "SELECT tableoid::regclass, c FROM l ORDER BY c"), ["l2|No", "l1|YES"]);
+    assert_eq!(rows(s, "SELECT tableoid::regclass, count(*) FROM r GROUP BY 1 ORDER BY 2, 1"), ["r1|2", "r2|2"]);
+    fails(s, "CREATE TABLE l3 PARTITION OF l FOR VALUES IN ('NO')", "42P17", "overlap");
+    // ograniczenia
+    all(s, &[
+        "CREATE TABLE u (id int, c citext UNIQUE DEFERRABLE, n citext, UNIQUE NULLS NOT DISTINCT (n))",
+        "INSERT INTO u VALUES (1, 'a', 'x'), (2, 'b', NULL)",
+        "UPDATE u SET c = CASE id WHEN 1 THEN 'B' ELSE 'A' END",
+    ]);
+    // PostgreSQL też nie ma klasy `gist` dla tego typu
+    fails(s, "CREATE TABLE e (c citext, d int4range, EXCLUDE USING gist (c WITH =, d WITH &&))", "42704", "gist");
+    fails(s, "INSERT INTO u VALUES (3, 'a', 'y')", "23505", "u_c_key");
+    fails(s, "INSERT INTO u VALUES (3, 'c', 'X')", "23505", "u_n_key");
+    // zapis
+    run(s, "MERGE INTO u USING (VALUES ('A'::citext, 7), ('q', 8)) v(c, id) ON u.c = v.c WHEN MATCHED THEN UPDATE SET id = v.id WHEN NOT MATCHED THEN INSERT VALUES (v.id, v.c, 'new')");
+    run(s, "UPDATE u SET id = u.id + 100 FROM (VALUES ('Q'::citext)) v(c) WHERE u.c = v.c");
+    assert_eq!(rows(s, "SELECT id, c FROM u ORDER BY c"), ["7|A", "1|B", "108|q"]);
+    // kolumna wirtualna nie liczy funkcji rozszerzenia (ani po cichu wersji dla tekstu)
+    for e in ["replace(c, 'A', 'x')", "lower(c)", "c = 'A'", "t || c", "t = 'A'::citext", "t::citext = t"] {
+        let sql = format!("CREATE TABLE w (c citext, t text, v text GENERATED ALWAYS AS (({e})::text) VIRTUAL)");
+        fails(s, &sql, "0A000", "generation expression uses user-defined type");
+    }
+    fails(s, "CREATE TABLE w (t text, v citext GENERATED ALWAYS AS (t) VIRTUAL)", "0A000", "cannot have a user-defined type");
+    // kursor, przygotowana instrukcja, PL/pgSQL
+    all(s, &["PREPARE p(citext) AS SELECT id FROM u WHERE c = $1", "CREATE FUNCTION f(a citext, b text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE v citext := b; BEGIN IF a = v THEN RETURN 'same'; END IF; RETURN 'other'; END $$"]);
+    assert_eq!(one(s, "EXECUTE p('Q')"), "108");
+    assert_eq!(one(s, "SELECT f('Abc', 'aBC'), f('Abc', 'aB')"), "same|other");
+    db.check_integrity().unwrap();
+}
+
+/// Typ użytkownika o tej nazwie działa jak dotąd i nie pozwala włączyć rozszerzenia obok.
+#[test]
+fn citext_of_the_user() {
+    let db = Db::memory().unwrap();
+    let s = &mut db.session();
+    all(s, &["CREATE DOMAIN citext AS text COLLATE \"und-x-icu\"", "CREATE TABLE t (c citext)", "INSERT INTO t VALUES ('a')"]);
+    fails(s, "CREATE EXTENSION citext", "42710", "already exists");
+    assert_eq!(one(s, "SELECT count(*) FROM t WHERE c = 'A'"), "0");
+    all(s, &["CREATE SCHEMA ext", "CREATE EXTENSION citext SCHEMA ext"]);
+    assert_eq!(one(s, "SELECT 'a'::citext = 'A', 'a'::ext.citext = 'A'"), "false|true");
+    fails(s, "ALTER EXTENSION citext SET SCHEMA public", "42710", "already exists");
+    fails(s, "COMMENT ON TYPE ext.nope IS 'x'", "42704", "nope");
+    run(s, "COMMENT ON TYPE ext.citext IS 'mine'");
+    assert_eq!(one(s, "SELECT obj_description('ext.citext'::regtype, 'pg_type')"), "mine");
+    fails(s, "CREATE TABLE x (c ext.citext COLLATE \"C\")", "0A000", "citext");
+    db.check_integrity().unwrap();
+}
+
 fn fixture() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/format31_extensions.jdt")
 }
@@ -532,6 +746,10 @@ fn write_format31_extensions() {
         "CREATE TEXT SEARCH DICTIONARY few (TEMPLATE = ext.unaccent, RuleList = 'ł l')",
         "CREATE TABLE held (id int PRIMARY KEY, v ext.tablefunc_crosstab_2)",
         "INSERT INTO held VALUES (1, ROW('a', 'b', 'c'))",
+        "CREATE EXTENSION citext SCHEMA ext",
+        "CREATE TABLE people (nick ext.citext PRIMARY KEY, tags ext.citext[], r text GENERATED ALWAYS AS (replace(nick, 'A', 'x')) STORED)",
+        "CREATE INDEX people_t ON people USING gin (tags)",
+        "INSERT INTO people VALUES ('Ala', '{Kot,Pies}'), ('ola', '{KOT}')",
         "CREATE TABLE t (id int PRIMARY KEY, w text CHECK (levenshtein(w, 'never') > 0), u uuid DEFAULT ext.uuid_generate_v5(ext.uuid_ns_dns(), 'x'))",
         "CREATE INDEX t_m ON t (metaphone(w, 4))",
         "INSERT INTO t (id, w) VALUES (1, 'Smith'), (2, 'Jones')",
@@ -558,6 +776,8 @@ fn format31_file_opens() {
         assert_eq!(one(s, "SELECT * FROM ext.crosstab('SELECT 1, 2, 3') AS c(a int, b int)"), "1|3");
         assert_eq!(one(s, "SELECT id, h = sha256('abc') FROM secret WHERE ext.hmac(w, 'key', 'sha1') = ext.hmac('abc', 'key', 'sha1')"), "1|true");
         assert_eq!(one(s, "SELECT * FROM headers"), "a|b");
+        assert_eq!(rows(s, "SELECT nick, r FROM people WHERE nick >= 'ALA' AND tags @> '{kOt}' ORDER BY nick"), ["Ala|xlx", "ola|olx"]);
+        fails(s, "INSERT INTO people VALUES ('OLA')", "23505", "people");
         fails(s, "INSERT INTO t (id, w) VALUES (3, 'never')", "23514", "check");
         run(s, "DROP EXTENSION fuzzystrmatch CASCADE");
         db.check_integrity().unwrap();

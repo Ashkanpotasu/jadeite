@@ -647,7 +647,7 @@ final class JadeiteDatabaseMetaData implements DatabaseMetaData {
         List<String> parts = new ArrayList<>();
         for (int t : types == null ? new int[] {java.sql.Types.OTHER, java.sql.Types.STRUCT, java.sql.Types.DISTINCT} : types) {
             String part = switch (t) {
-                case java.sql.Types.OTHER -> userTypes(t, "'ENUM', 'RANGE'");
+                case java.sql.Types.OTHER -> userTypes(t, "'ENUM', 'RANGE', 'BASE'");
                 case java.sql.Types.STRUCT -> userTypes(t, "'STRUCTURED'");
                 case java.sql.Types.DISTINCT -> "SELECT NULL::text AS \"TYPE_CAT\", domain_schema AS \"TYPE_SCHEM\","
                         + " domain_name AS \"TYPE_NAME\", ''::text AS \"CLASS_NAME\","

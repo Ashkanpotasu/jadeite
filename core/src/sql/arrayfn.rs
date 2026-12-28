@@ -158,7 +158,7 @@ pub fn bind_op(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
             };
             let (Ty::Is(a), Ty::Is(b)) = (l.1, r.1) else { return Err(missing()) };
             let (Some(ea), Some(eb)) = (a.element(), b.element()) else { return Err(missing()) };
-            if ea.general() != eb.general() && !(ea.is_string() && eb.is_string()) {
+            if ea.general() != eb.general() && !(ea.is_string() && eb.is_string() && ea.folds_case() == eb.folds_case()) {
                 return Err(missing());
             }
             ea.require(false)?;
@@ -225,7 +225,7 @@ fn int_arg(a: Typed) -> Result<Option<Bound>> {
 
 fn text_arg(a: Typed) -> Result<Option<(Bound, Derivation)>> {
     match output_with_derivation(a)? {
-        (e, t, d) if t.is_string() => Ok(Some((e, d))),
+        (e, t, d) if t.is_string() => Ok(Some((e, d.into_text()))),
         _ => Ok(None),
     }
 }

@@ -165,7 +165,13 @@ fn bind_one(b: &Binder, f: &FuncRef) -> Result<(FuncScan, Vec<ColumnInfo>, Vec<D
         return scalar(b, f);
     }
     only_for_records(f)?;
-    bind_with(b.session, name, b.bind_all(&f.args)?, f.ordinality)
+    let args = b.bind_all(&f.args)?;
+    if let Some(schema) = b.extension_schema(name, &args)? {
+        let mut own = f.clone();
+        own.name.schema = Some(schema);
+        return user(b, &own);
+    }
+    bind_with(b.session, name, args, f.ordinality)
 }
 
 /// Lista kolumn z typami ma sens tylko przy funkcji, która sama ich nie zna.

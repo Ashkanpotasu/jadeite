@@ -14,6 +14,7 @@ use std::sync::Arc;
 use super::catalog;
 use super::composite;
 use super::domain::{self, DomainMap};
+use super::base_type;
 use super::range::RangeKind;
 use super::range_type::{self, RangeDef};
 use super::types::{DataType, Value};
@@ -210,6 +211,11 @@ pub fn display_type_name_in(map: Option<&EnumMap>, ty: DataType) -> String {
     if let Some(name) = range_name(ty, |r, multi| r.display_name(multi)) {
         return if ty.is_array() { format!("{name}[]") } else { name };
     }
+    if let Some(k) = base_type::kind_of(ty)
+        && let Some(name) = domain::current().and_then(|m| m.bases.iter().find(|b| b.kind == k).map(|b| b.display_name()))
+    {
+        return if ty.is_array() { format!("{name}[]") } else { name };
+    }
     ty.base_name().to_string()
 }
 
@@ -220,7 +226,7 @@ pub fn display_type_name(ty: DataType) -> String {
 
 /// Nazwa bazowa typu w protokole JDBC / `information_schema` (`mood` lub `_mood`).
 fn wire_type_name_in(map: Option<&EnumMap>, ty: DataType) -> Option<String> {
-    if let t @ (DataType::Range(_) | DataType::Multirange(_) | DataType::Inet | DataType::Cidr | DataType::MacAddr | DataType::MacAddr8 | DataType::Money | DataType::Xml | DataType::Geo(_) | DataType::RefCursor | DataType::Reg(_)) = ty.element().unwrap_or(ty) {
+    if let t @ (DataType::Range(_) | DataType::Multirange(_) | DataType::Inet | DataType::Cidr | DataType::MacAddr | DataType::MacAddr8 | DataType::Money | DataType::Xml | DataType::Geo(_) | DataType::RefCursor | DataType::Reg(_) | DataType::Base(_)) = ty.element().unwrap_or(ty) {
         return Some(t.base_name().into());
     }
     let id = match ty {

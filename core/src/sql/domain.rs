@@ -78,6 +78,8 @@ pub struct DomainMap {
     pub(super) domains: HashMap<u32, Arc<DomainDef>>,
     pub(super) composites: HashMap<u32, Arc<Composite>>,
     pub(super) ranges: HashMap<u32, Arc<UserRange>>,
+    /// Typy z włączonych rozszerzeń.
+    pub(super) bases: Vec<super::base_type::BaseDef>,
     /// Konfiguracje i słowniki pełnego tekstu; `None` = baza nie ma żadnych.
     pub(super) texts: Option<Arc<TextObjects>>,
 }

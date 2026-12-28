@@ -230,6 +230,7 @@ pub fn comments(d: &Dump) -> Vec<Comment> {
     let types = d.types.enums.iter().map(|e| (&e.schema, &e.name, &e.comment));
     let types = types.chain(d.types.domains.iter().map(|e| (&e.schema, &e.name, &e.comment)));
     let ranges = d.types.ranges.iter().flat_map(|r| [(&r.schema, &r.name, &r.comment), (&r.multi_schema, &r.multi_name, &r.multi_comment)]);
+    d.types.bases.iter().for_each(|b| add(1247, d.row_type_oid(&b.schema, b.kind.name()), 0, &b.comment));
     for (schema, name, text) in types.chain(ranges).chain(d.types.composites.iter().map(|e| (&e.schema, &e.name, &e.comment))) {
         add(1247, d.row_type_oid(schema, name), 0, text);
     }
@@ -1385,8 +1386,9 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                 add(3079, *oid, 2615, d.schema_oid(&e.schema), 0, 'n');
                 let list = d.own_procs.iter().filter(|p| p.own.is_some_and(|i| e.owns(extension::Member::Function, d.functions[i].oid)));
                 list.for_each(|p| add(1255, p.oid, 3079, *oid, 0, 'e'));
-                for t in d.types.composites.iter().filter(|t| e.owns(extension::Member::Type, t.oid)) {
-                    add(1247, t.oid, 3079, *oid, 0, 'e');
+                let types = d.types.composites.iter().map(|t| t.oid).chain(d.types.bases.iter().map(|b| b.oid));
+                for t in types.filter(|t| e.owns(extension::Member::Type, *t)) {
+                    add(1247, t, 3079, *oid, 0, 'e');
                 }
                 for x in d.types.texts.dictionaries.iter().filter(|x| e.owns(extension::Member::Dictionary, x.oid)) {
                     add(3600, x.oid, 3079, *oid, 0, 'e');

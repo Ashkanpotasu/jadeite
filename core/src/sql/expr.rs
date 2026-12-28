@@ -971,7 +971,7 @@ pub fn comparable(op: &str, l: Typed, r: Typed) -> Result<(Typed, Typed)> {
         (Ty::Is(a), Ty::Is(b)) if a.is_array() || b.is_array() => {
             let (Some(ea), Some(eb)) = (a.element(), b.element()) else { return Err(no_operator(op, before.0, before.1)) };
             let (ea, eb) = (ea.storage_type(), eb.storage_type());
-            let same = ea.general() == eb.general() || (ea.is_string() && eb.is_string());
+            let same = ea.general() == eb.general() || (ea.is_string() && eb.is_string() && ea.folds_case() == eb.folds_case());
             if !same || !a.comparable(b) {
                 return Err(no_operator(op, before.0, before.1));
             }
@@ -1004,6 +1004,8 @@ pub fn common_type(args: Vec<Typed>, what: &str) -> Result<(Vec<Bound>, DataType
         // jak w PostgreSQL: real z numeric daje real, z double – double
         DataType::Real => 5,
         DataType::Double => 6,
+        // `citext` obok zwykłego tekstu staje się tekstem
+        DataType::Text | DataType::Varchar(_) | DataType::Char(_) => 1,
         _ => 0,
     };
     let mut common: Option<DataType> = None;
@@ -1777,7 +1779,7 @@ impl<'a> Binder<'a> {
             return Err(sql_err("42809", format!("ORDER BY specified, but {name} is not an aggregate function")));
         }
         if !user_only && super::srf::is_srf(name) {
-            return self.set_returning(name, args, variadic);
+            return self.set_returning(name, args, variadic, pos);
         }
         if matches!(args.last(), Some(Expr::Named(..))) {
             return self.named_call(schema, name, args, variadic, pos);
@@ -1851,6 +1853,9 @@ impl<'a> Binder<'a> {
                 return Err(missing());
             }
             return self.user_call(schema, name, CallArgs { args: bound, names: Vec::new(), variadic }, pos);
+        }
+        if let Some(own) = schema.is_none().then(|| self.extension_schema(name, &bound)).transpose()?.flatten() {
+            return self.user_call(Some(&own), name, CallArgs { args: bound, names: Vec::new(), variadic }, pos);
         }
         if builtin::handles_bytes(name, &bound) || name == "random" && bound.len() == 2 {
             return self.table_call(schema, name, decay_args(bound), pos);
@@ -2005,6 +2010,7 @@ impl<'a> Binder<'a> {
                 if !t.is_string() {
                     return Err(missing());
                 }
+                let d = d.into_text();
                 let (f, t, d) = match name {
                     "lower" => (Func::Lower, DataType::Text, d),
                     "upper" => (Func::Upper, DataType::Text, d),
@@ -2105,6 +2111,23 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// Schemat, w którym rozszerzenie ma własny wariant tej funkcji wbudowanej, pasujący do argumentów (`replace(citext, ...)`). Nie zależy od
+    /// `search_path`, żeby to samo wyrażenie w zapytaniu i w opisie tabeli znaczyło to samo.
+    pub fn extension_schema(&self, name: &str, args: &[Typed]) -> Result<Option<Name>> {
+        let special = |a: &Typed| matches!(a.1, Ty::Is(t) if super::base_type::kind_of(t.storage_type()).is_some());
+        if !args.iter().any(special) || !super::extension::is_overload(name) {
+            return Ok(None);
+        }
+        let (Some(session), Some(types)) = (self.session, domain::current()) else { return Ok(None) };
+        for def in &types.bases {
+            let list = session.functions(Some(&def.schema), name)?;
+            if list.iter().any(|f| f.native().is_some() && f.accepts(args.len()) && routine::fits(&f.types().collect::<Vec<_>>(), args)) {
+                return Ok(Some(Name { text: def.schema.clone(), pos: 0 }));
+            }
+        }
+        Ok(None)
+    }
+
     fn has_function(&self, name: &str) -> Result<bool> {
         Ok(match self.session {
             Some(s) if !self.only_builtin => !s.functions(None, name)?.is_empty(),
@@ -2201,11 +2224,30 @@ impl<'a> Binder<'a> {
         if let Some((kind, multi)) = self.range_constructor(schema, name, &call, pos)? {
             return self.new_range(kind, multi, name, call);
         }
+        if let ([_], [], false) = (&call.args[..], &call.names[..], call.variadic)
+            && let Some(ty) = self.base_type(schema, name, pos)?
+        {
+            let mut call = call;
+            return self.explicit_cast(call.args.remove(0), ty);
+        }
         let (func, args) = self.choose(schema, name, call, pos)?;
         if !func.set {
             return Ok(routine::value(func, args));
         }
         self.user_rows(func, args)
+    }
+
+    /// `citext('Ab')`: nazwa typu z rozszerzenia użyta jak funkcja to rzutowanie, jak przy typach wbudowanych.
+    fn base_type(&self, schema: Option<&Name>, name: &str, pos: usize) -> Result<Option<DataType>> {
+        let Some(session) = self.session.filter(|_| !self.only_builtin && domain::active(|m| m.bases.iter().find(|b| b.kind.name() == name).map(drop)).is_some()) else {
+            return Ok(None);
+        };
+        let full = ObjectName { schema: schema.cloned(), name: Name { text: name.to_string(), pos } };
+        let Some(found @ UserType::Base(_)) = session.resolve_type(&full)? else { return Ok(None) };
+        if let Some(rec) = session.recorder() {
+            rec.user_type(found.schema(), found.name(), &full);
+        }
+        Ok(Some(found.data_type()))
     }
 
     /// Zakres użytkownika, którego konstruktorem jest to wywołanie. W jednym schemacie funkcja i zakres nie mogą mieć tej samej nazwy, więc
@@ -2339,7 +2381,7 @@ impl<'a> Binder<'a> {
                     }
                     let (e1, _, d1) = output_with_derivation(c1)?;
                     let (e2, _, d2) = output_with_derivation(c2)?;
-                    (Some(e1), Some(e2), DataType::Text, Some(DataType::Text), d1.combine(&d2)?)
+                    (Some(e1), Some(e2), DataType::Text, Some(DataType::Text), d1.into_text().combine(&d2.into_text())?)
                 }
             }
             [a] => {
@@ -2366,7 +2408,7 @@ impl<'a> Binder<'a> {
             if let Some(t2) = ty2 {
                 t2.require(false)?;
             }
-            if ty.is_collatable() {
+            if ty.is_collatable() || ty.folds_case() {
                 collation = in_deriv.resolve(name)?;
             }
             if order.iter().any(|o| arg.as_ref() != Some(&o.expr) && arg2.as_ref() != Some(&o.expr)) {
@@ -2407,10 +2449,11 @@ impl<'a> Binder<'a> {
                 if !matches!(ty, DataType::Boolean | DataType::Uuid | DataType::MacAddr | DataType::MacAddr8 | DataType::Json | DataType::Jsonb | DataType::Xml | DataType::Range(_) | DataType::Multirange(_))
                     && ty.require(true).is_ok() =>
             {
-                if ty.is_collatable() {
+                if ty.is_collatable() || ty.folds_case() {
                     collation = in_deriv.resolve(name)?;
                 }
                 let t = match ty {
+                    t if t.folds_case() => t.general(),
                     DataType::Char(_) => DataType::Char(None),
                     t if t.is_string() => DataType::Text,
                     t => t,
@@ -2785,12 +2828,13 @@ impl<'a> Binder<'a> {
             }
             Expr::SimilarTo { expr, pattern, escape, not, pos } => {
                 let (l, r) = (self.bind(expr)?, self.bind(pattern)?);
+                let fold = folds_case(l.1, r.1);
                 let text = |e: Typed| match e.1 {
                     Ty::Unknown => {
                         let c = coerce(e, DataType::Text)?;
                         Ok((c.0, c.2))
                     }
-                    Ty::Is(t) if t.is_string() => Ok((e.0, e.2)),
+                    Ty::Is(t) if t.is_string() => Ok((e.0, e.2.into_text())),
                     _ => Err(no_operator("similar to", e.1, Ty::Is(DataType::Text)).or_at(*pos)),
                 };
                 let (lb, ld) = text(l)?;
@@ -2806,7 +2850,7 @@ impl<'a> Binder<'a> {
                 if !collation.is_deterministic() {
                     return Err(sql_err_at("0A000", "nondeterministic collations are not supported for regular expressions", *pos));
                 }
-                let call = func::Call { f: func::Scalar::SimilarTo { neg: *not }, args, collation: Collation::default(), stable: false };
+                let call = func::Call { f: func::Scalar::SimilarTo { neg: *not, ic: fold }, args, collation: Collation::default(), stable: false };
                 typed(Bound::Call(Box::new(call)), BOOL)
             }
             Expr::In { expr, list, not, pos } => {
@@ -2842,7 +2886,7 @@ impl<'a> Binder<'a> {
             Ty::Is(t) => (b, t),
         };
         if !t.is_collatable() {
-            return Err(sql_err_at("42804", format!("collations are not supported by type {}", t.shown()), pos));
+            return Err(super::collation::unsupported(t, pos));
         }
         let named = self.collation(collation)?;
         if let Some(r) = self.session.and_then(|s| s.recorder()) {
@@ -3171,6 +3215,12 @@ fn bitwise(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
     Ok(typed(Bound::Math(op, t, Box::new(l.0), Box::new(r.0)), Ty::Is(t)))
 }
 
+/// Czy dopasowanie do wzorca idzie operatorem typu `citext`, czyli bez wielkości liter? Zwykły tekst po lewej wybiera operator tekstowy.
+fn folds_case(l: Ty, r: Ty) -> bool {
+    let citext = |t: Ty| matches!(t, Ty::Is(t) if !t.is_array() && t.folds_case());
+    citext(l) || l == Ty::Unknown && citext(r)
+}
+
 /// `LIKE`, `ILIKE` i ich zaprzeczenia.
 #[inline(never)]
 fn bind_like(l: Typed, r: Typed, escape: Option<Typed>, not: bool, ci: bool) -> Result<Typed> {
@@ -3181,12 +3231,13 @@ fn bind_like(l: Typed, r: Typed, escape: Option<Typed>, not: bool, ci: bool) -> 
         (true, true) => BinOp::NotILike,
     };
     let types = (l.1, r.1);
+    let ci = ci || folds_case(l.1, r.1);
     let text = |e: Typed| match e.1 {
         Ty::Unknown => {
             let c = coerce(e, DataType::Text)?;
             Ok((c.0, c.2))
         }
-        Ty::Is(t) if t.is_string() => Ok((e.0, e.2)),
+        Ty::Is(t) if t.is_string() => Ok((e.0, e.2.into_text())),
         _ => Err(no_operator(op.symbol(), types.0, types.1)),
     };
     let (expr, ld) = text(l)?;
@@ -3278,7 +3329,7 @@ pub fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
                 return Err(missing());
             }
             let text = |e: Typed| match output_with_derivation(e)? {
-                (e, t, d) if t.is_string() => Ok::<_, Error>((e, d)),
+                (e, t, d) if t.is_string() => Ok::<_, Error>((e, d.into_text())),
                 (e, _, _) => Ok((Bound::Cast { expr: Box::new(e), to: DataType::Text, explicit: true }, Derivation::Default)),
             };
             let (lb, ld) = text(l)?;
@@ -3289,7 +3340,7 @@ pub fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
             }
             let call = func::Call {
                 f: func::Scalar::Regex {
-                    ic: matches!(op, BinOp::RegexIc | BinOp::NotRegexIc),
+                    ic: matches!(op, BinOp::RegexIc | BinOp::NotRegexIc) || folds_case(types.0, types.1),
                     neg: matches!(op, BinOp::NotRegex | BinOp::NotRegexIc),
                 },
                 args: vec![lb, rb],
@@ -3320,7 +3371,7 @@ pub fn binary(op: BinOp, l: Typed, r: Typed) -> Result<Typed> {
                 return Err(missing());
             }
             let text = |e: Typed| match output_with_derivation(e)? {
-                (e, t, d) if t.is_string() => Ok::<_, Error>((Box::new(e), d)),
+                (e, t, d) if t.is_string() => Ok::<_, Error>((Box::new(e), d.into_text())),
                 (e, t, _) => {
                     zone::depends_on_types(t, DataType::Text);
                     Ok((Box::new(Bound::Cast { expr: Box::new(e), to: DataType::Text, explicit: true }), Derivation::Default))

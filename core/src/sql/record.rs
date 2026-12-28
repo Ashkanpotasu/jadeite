@@ -33,6 +33,7 @@ impl Field {
     pub fn collation(&self) -> Option<Collation> {
         match &self.deriv {
             Derivation::Explicit(n) | Derivation::Implicit(n) if !n.collation.is_default() => Some(n.collation.clone()),
+            Derivation::Fold => Some(Collation::fold()),
             _ => None,
         }
     }

@@ -62,7 +62,7 @@ impl RangeKind {
     /// Sortowanie końców.
     pub(crate) fn collation(self) -> Collation {
         match self {
-            RangeKind::User(id) => range_type::with(id, |r| r.def.collation.clone()).unwrap_or_default(),
+            RangeKind::User(id) => range_type::with(id, |r| if r.def.subtype.folds_case() { Collation::fold() } else { r.def.collation.clone() }).unwrap_or_default(),
             _ => Collation::default(),
         }
     }
@@ -248,7 +248,7 @@ impl Range {
     pub fn new(kind: RangeKind, lower: Option<Value>, upper: Option<Value>, lower_inc: bool, upper_inc: bool) -> Result<Range> {
         let stored = kind.stored_element();
         for v in lower.iter().chain(&upper) {
-            if v.data_type().map(DataType::general) != Some(stored) {
+            if v.data_type().map(DataType::general) != Some(stored.value_type()) {
                 let given = v.data_type().map_or("null".into(), DataType::shown);
                 return Err(sql_err("22023", format!("range bound of type {given} does not match range type {}", kind.name())));
             }

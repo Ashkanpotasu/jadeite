@@ -27,6 +27,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `unaccent`: the function `unaccent('Zażółć')`, which gives `Zazolc`, and the dictionary `unaccent` for full-text search, so that searching for `Hotel` finds `Hôtel`. The rules are the same as in PostgreSQL 19. Your own rules can come from a file in `tsearch_data/` next to the database or be written in SQL with `RuleList`.
   - `tablefunc`: `crosstab`, `crosstab2`, `crosstab3` and `crosstab4` turn rows into columns, `connectby` reads a tree, `normal_rand` gives normally distributed random numbers.
   - `pgcrypto`: password hashes with `crypt` and `gen_salt` (`bf`, `sha256crypt`, `sha512crypt`, `md5`, `xdes`, `des`), `digest` and `hmac` (also SHA-3 and BLAKE2), `encrypt` and `decrypt` (AES, Triple DES, Blowfish, DES, CAST5), random bytes, and OpenPGP messages with a password or a public key (`pgp_sym_encrypt`, `pgp_pub_encrypt`...), which GnuPG can read and write.
+  - `citext`: a text type that compares without regard to case, so `email citext UNIQUE` accepts only one of `Ala@example.com` and `ala@EXAMPLE.com`, and `WHERE email = 'ALA@example.com'` finds it through the index. It works in keys, indexes, partitions, `LIKE`, regular expressions, `citext[]` with GIN, and in `replace`, `split_part`, `strpos`, `translate` and `regexp_*`. In JDBC the values are `String`.
   - `pg_dump` files with these extensions load, and Flyway `clean` drops them.
 
 ### Changed

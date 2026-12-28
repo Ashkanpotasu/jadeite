@@ -209,7 +209,7 @@ the same name and disappear when the connection closes. `ON COMMIT PRESERVE ROWS
 `smallint`, `integer`, `bigint`, `numeric(p,s)`, `real`, `double precision`, `boolean`, `text`, `varchar(n)`,
 `char(n)`, `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, `interval` (with fields and precision, e.g.
 `interval day to second(3)`), `json`, `jsonb`, `jsonpath`, `tsvector`, `tsquery`, `vector(n)`, `halfvec(n)`, `sparsevec(n)`,
-`bit(n)`, `bit varying(n)`, user-defined `ENUM` types and `DOMAIN`s (0.10.0), composite types `CREATE TYPE ... AS (...)` (0.12.0), range and multirange types such as `daterange` and `int4multirange` (0.12.0), your own range types `CREATE TYPE span AS RANGE (subtype = time)` (0.14.0), network addresses `inet` and `cidr` (0.12.0), `macaddr` and `macaddr8` (0.14.0), `time with time zone` (0.12.0), `money` and `xml` (0.13.0), [geometric types](#geometric-types) such as `point` and `polygon` (0.15.0), and arrays of any of them (0.3.0).
+`bit(n)`, `bit varying(n)`, user-defined `ENUM` types and `DOMAIN`s (0.10.0), composite types `CREATE TYPE ... AS (...)` (0.12.0), range and multirange types such as `daterange` and `int4multirange` (0.12.0), your own range types `CREATE TYPE span AS RANGE (subtype = time)` (0.14.0), network addresses `inet` and `cidr` (0.12.0), `macaddr` and `macaddr8` (0.14.0), `time with time zone` (0.12.0), `money` and `xml` (0.13.0), [geometric types](#geometric-types) such as `point` and `polygon` (0.15.0), `citext` from an [extension](#extensions) (0.15.0), and arrays of any of them (0.3.0).
 
 Bit strings support `B'1010'` and `X'A5'` literals, `&`, `|`, `#`, `~`, `<<`, `>>`, `||`, `length`, `bit_count`, `get_bit`, `set_bit` and casts
 to and from integers.
@@ -347,6 +347,7 @@ SELECT name FROM person WHERE levenshtein_less_equal(name, 'Jonson', 2) <= 2;
 | `fuzzystrmatch` | `levenshtein`, `levenshtein_less_equal`, `soundex`, `difference`, `metaphone`, `dmetaphone`, `dmetaphone_alt`, `daitch_mokotoff` |
 | `pgcrypto` | `crypt`, `gen_salt`, `digest`, `hmac`, `encrypt`, `decrypt`, `encrypt_iv`, `decrypt_iv`, `gen_random_bytes`, `gen_random_uuid`, `pgp_sym_encrypt`, `pgp_sym_decrypt`, `pgp_pub_encrypt`, `pgp_pub_decrypt` (each also with `_bytea`), `pgp_key_id`, `armor`, `dearmor`, `pgp_armor_headers`, `fips_mode` |
 | `tablefunc` | `crosstab`, `crosstab2`, `crosstab3`, `crosstab4`, `connectby`, `normal_rand` |
+| `citext` | the type `citext` and its variants of `replace`, `split_part`, `strpos`, `translate`, `regexp_match`, `regexp_matches`, `regexp_replace`, `regexp_split_to_array`, `regexp_split_to_table` |
 | `unaccent` | `unaccent`, and the text search dictionary and template with the same name |
 
 `tablefunc` makes pivot tables and reads trees. As in PostgreSQL, you name the columns of the result:
@@ -360,6 +361,21 @@ SELECT * FROM crosstab(
 SELECT * FROM connectby('department', 'id', 'parent_id', '1', 0, ' > ')
   AS tree(id int, parent_id int, level int, path text);
 ```
+
+`citext` is text that ignores case in every comparison, but keeps what you wrote:
+
+```sql
+CREATE EXTENSION citext;
+CREATE TABLE account (id int PRIMARY KEY, email citext UNIQUE);
+INSERT INTO account VALUES (1, 'Ala@Example.com');
+
+SELECT email FROM account WHERE email = 'ala@example.com';        -- Ala@Example.com, found through the index
+SELECT email FROM account WHERE email LIKE 'ALA@%';               -- the same row
+INSERT INTO account VALUES (2, 'ALA@EXAMPLE.COM');                -- 23505
+```
+
+!!! warning "Parameters in Java"
+    `citext` compared with `text` or `varchar` is an ordinary, case-sensitive comparison, and `setString` sends `varchar`. The PostgreSQL driver behaves the same way. Write `WHERE email = ?::citext`, or use `setObject(1, email, Types.OTHER)`.
 
 `unaccent` removes accents, in a function and in full-text search:
 

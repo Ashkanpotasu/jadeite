@@ -109,7 +109,8 @@ impl CollationDef {
 struct IcuCollation {
     locale: String,
     deterministic: bool,
-    collator: CollatorBorrowed<'static>,
+    /// `None` = porównanie małych liter ([`Collation::fold`]).
+    collator: Option<CollatorBorrowed<'static>>,
 }
 
 /// Reguły porównywania napisów. `None` = porównanie bajtowe (`default`, `C`, `POSIX`, `C.UTF-8`).
@@ -158,6 +159,8 @@ pub enum Derivation {
     Explicit(Arc<NamedCollation>),
     /// Pola wiersza (typ `record` albo tablica wierszy). Wędrują z wyrażeniem tą samą drogą co sortowanie.
     Fields(Arc<Shape>),
+    /// Typ `citext`: zawsze bez wielkości liter. Obok zwykłego tekstu przegrywa, bo wtedy PostgreSQL porównuje teksty.
+    Fold,
 }
 
 // wchodzi w wynik każdego poziomu rekurencyjnego wiązania wyrażeń, więc musi być małe (stos wątku Javy)
@@ -182,17 +185,25 @@ impl Derivation {
         }
     }
 
+    /// Reguły tekstu, którym staje się ta wartość: `citext` zamieniony na `text` rozróżnia wielkość liter.
+    pub fn into_text(self) -> Derivation {
+        if self == Derivation::Fold { Derivation::Default } else { self }
+    }
+
     /// To, co z reguł zostaje przy typie `t`: sortowanie przy tekstach, pola przy wierszach.
     pub fn fit(self, t: DataType) -> Derivation {
         let elem = t.element().unwrap_or(t);
         if let DataType::Composite(id) = elem.unwrap_domain() {
             return Derivation::Fields(super::composite::shape(id));
         }
+        if elem.folds_case() {
+            return Derivation::Fold;
+        }
         let row = elem == DataType::Record;
         match self {
             Derivation::Fields(_) if row => self,
             _ if row => Derivation::Fields(Shape::unknown()),
-            Derivation::None | Derivation::Fields(_) if t.is_collatable() => Derivation::Default,
+            Derivation::None | Derivation::Fields(_) | Derivation::Fold if t.is_collatable() => Derivation::Default,
             d if t.is_collatable() => d,
             _ => Derivation::None,
         }
@@ -232,6 +243,7 @@ impl Derivation {
             }
             (Derivation::Implicit(a), _) | (_, Derivation::Implicit(a)) => Derivation::Implicit(a.clone()),
             (Derivation::Default, _) | (_, Derivation::Default) => Derivation::Default,
+            (Derivation::Fold, _) | (_, Derivation::Fold) => Derivation::Fold,
             (Derivation::None, Derivation::None) => Derivation::None,
         })
     }
@@ -262,6 +274,7 @@ impl Derivation {
         match self {
             Derivation::Explicit(n) | Derivation::Implicit(n) => Ok(n.collation.clone()),
             Derivation::Default | Derivation::None => Ok(Collation::default()),
+            Derivation::Fold => Ok(Collation::fold()),
             Derivation::Fields(s) => {
                 s.check_comparable(matches!(what, "=" | "<>" | "IN" | "CASE" | "IS DISTINCT FROM" | "SELECT DISTINCT" | "GROUP BY"))?;
                 Ok(Collation::default())
@@ -294,7 +307,7 @@ pub fn compile_icu(raw_locale: &str, deterministic: bool) -> Result<Collation> {
         return Ok(Collation(Some(hit)));
     }
     let collator = build_icu(raw_locale)?;
-    let arc = Arc::new(IcuCollation { locale: raw_locale.to_string(), deterministic, collator });
+    let arc = Arc::new(IcuCollation { locale: raw_locale.to_string(), deterministic, collator: Some(collator) });
     let mut map = cache().write().unwrap_or_else(|e| e.into_inner());
     if map.len() >= MAX_CACHE {
         map.clear();
@@ -440,6 +453,12 @@ fn build_icu(raw_locale: &str) -> Result<CollatorBorrowed<'static>> {
     Collator::try_new(prefs, options).map_err(|_| invalid_locale(raw_locale))
 }
 
+/// `COLLATE` przy typie bez sortowania. W PostgreSQL `citext` je przyjmuje, ale zmienia ono tylko kolejność małych liter.
+pub fn unsupported(ty: DataType, pos: usize) -> Error {
+    let code = if ty.folds_case() { "0A000" } else { "42804" };
+    sql_err_at(code, format!("collations are not supported by type {}", ty.shown()), pos)
+}
+
 /// 42704 jak w PostgreSQL (nasze bazy są zawsze w UTF-8).
 pub fn unknown(name: &Name) -> Error {
     sql_err_at("42704", format!("collation \"{}\" for encoding \"UTF8\" does not exist", name.text), name.pos)
@@ -490,9 +509,35 @@ pub fn builtin(name: &str) -> Result<Option<NamedCollation>> {
     Ok(None)
 }
 
+/// Bajty tekstu małymi literami, znak po znaku jak `lower` w PostgreSQL (`Σ` na końcu słowa to też `σ`).
+fn folded(s: &str) -> impl Iterator<Item = u8> {
+    s.chars().flat_map(char::to_lowercase).flat_map(|c| {
+        let mut buffer = [0; 4];
+        let len = c.encode_utf8(&mut buffer).len();
+        buffer.into_iter().take(len)
+    })
+}
+
 impl Collation {
     /// Porównanie po bajtach, do miejsc, które potrzebują referencji.
     pub const DEFAULT: &'static Collation = &Collation(None);
+
+    /// Porównanie małych liter bajt po bajcie (typ `citext`).
+    pub fn fold() -> Collation {
+        static FOLD: OnceLock<Arc<IcuCollation>> = OnceLock::new();
+        let make = || Arc::new(IcuCollation { locale: "citext".into(), deterministic: false, collator: None });
+        Collation(Some(FOLD.get_or_init(make).clone()))
+    }
+
+    /// Czy to porównanie typu `citext`?
+    pub fn is_fold(&self) -> bool {
+        self.0.as_ref().is_some_and(|c| c.collator.is_none())
+    }
+
+    /// Porównanie, które `ty` ma na stałe.
+    pub fn of_type(ty: DataType) -> Collation {
+        if ty.folds_case() { Collation::fold() } else { Collation::default() }
+    }
 
     pub fn is_default(&self) -> bool {
         self.0.is_none()
@@ -504,11 +549,12 @@ impl Collation {
 
     #[inline]
     pub fn compare_str(&self, a: &str, b: &str) -> Ordering {
-        match &self.0 {
+        match self.0.as_deref() {
             None => a.cmp(b),
-            Some(c) => {
-                let o = c.collator.compare(a, b);
-                if o.is_eq() && c.deterministic { a.cmp(b) } else { o }
+            Some(IcuCollation { collator: None, .. }) => folded(a).cmp(folded(b)),
+            Some(IcuCollation { collator: Some(collator), deterministic, .. }) => {
+                let o = collator.compare(a, b);
+                if o.is_eq() && *deterministic { a.cmp(b) } else { o }
             }
         }
     }
@@ -535,8 +581,14 @@ impl Collation {
             out.push(0);
             return;
         };
+        let Some(collator) = &c.collator else {
+            // tekst nie zawiera zera, więc wystarczy jedno na końcu
+            out.extend(folded(s));
+            out.push(0);
+            return;
+        };
         let mut sk = Vec::new();
-        let _ = c.collator.write_sort_key_utf8_to(s.as_bytes(), &mut sk);
+        let _ = collator.write_sort_key_utf8_to(s.as_bytes(), &mut sk);
         for b in sk {
             out.push(b);
             if b == 0 {
@@ -552,7 +604,7 @@ impl Collation {
 
     /// Przeskakuje klucz napisu zapisany przez [`Collation::push_str_key`].
     pub fn skip_str_key(&self, r: &mut Reader<'_>) -> Result<()> {
-        let Some(c) = &self.0 else {
+        let Some(c) = self.0.as_ref().filter(|c| c.collator.is_some()) else {
             return skip_zero(r);
         };
         loop {

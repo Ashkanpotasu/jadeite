@@ -287,7 +287,7 @@ pub fn bind(name: &str, mut args: Vec<Typed>) -> Result<Option<Typed>> {
     for (a, &to) in args.into_iter().zip(sig.args) {
         let (e, t, d) = coerce(a, to)?;
         if to == TXT && sig.result == TXT {
-            deriv = deriv.combine(&d)?;
+            deriv = deriv.combine(&d.into_text())?;
         }
         out.push(match t {
             Ty::Is(from) if from.general() != to.general() && !(from.is_string() && to == TXT) => {

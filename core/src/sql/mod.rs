@@ -71,6 +71,7 @@ mod policy;
 mod privileges;
 mod range;
 mod range_type;
+mod base_type;
 mod rangefn;
 mod record;
 mod routine;
@@ -806,7 +807,7 @@ impl Shared {
         for (i, value) in open {
             params[i] = value.settle(types.get(i).copied().unwrap_or(DataType::Text), settings.search_path())?;
         }
-        Ok(())
+        settled.cast(sql)
     }
 
     /// Dowolna instrukcja w transakcji piszącej, rozpoczętej w chwili `started`
@@ -989,7 +990,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
     let schemas = catalog::load_schemas(&mut pager)?;
     let schema_set: std::collections::HashSet<&str> = schemas.iter().map(String::as_str).collect();
     let types = catalog::load_all_types(&mut pager)?;
-    let catalog::Types { enums, domains, composites, ranges, .. } = &types;
+    let catalog::Types { enums, domains, composites, ranges, bases, .. } = &types;
     let enum_map = (!enums.is_empty()).then(|| Arc::new(enums.iter().cloned().map(|d| (d.id, Arc::new(d))).collect::<enum_type::EnumMap>()));
     let domain_map = types.clone().domain_map()?;
     let _enums = enum_type::enter(enum_map);
@@ -1036,11 +1037,18 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
     }
     catalog::check_ranges(&mut pager, ranges)?;
     let type_ids = catalog::load_all_type_ids(&mut pager)?;
-    if type_ids.len() != types.len() {
+    for b in bases {
+        if !schema_set.contains(b.schema.as_str()) {
+            return Err(Error::Corruption(format!("type \"{}\" belongs to a missing schema", b.kind.name())));
+        }
+    }
+    // typy z rozszerzeń nie mają numerów
+    let numbered = types.len() - bases.len();
+    if type_ids.len() != numbered {
         return Err(Error::Corruption(format!(
             "user type index mismatch: {} id entries vs {} type entries",
             type_ids.len(),
-            types.len()
+            numbered
         )));
     }
     for (id, s, n) in &type_ids {

@@ -59,6 +59,7 @@ use super::ast::{ArgMode, Language, ObjectName, OnCommit, ReturnType, TRIG_DELET
 use super::privileges::{self, AccessMap, Kind, Object};
 use super::collation::{self, Collation, CollationDef, Derivation, NamedCollation};
 use super::composite::{self, Attribute, CompositeDef};
+use super::base_type::{BaseDef, BaseKind};
 use super::range::RangeKind;
 use super::range_type::{self, RangeDef};
 use super::domain::{self, DomainCheck, DomainDef, DomainMap, MAX_DOMAIN_DEPTH};
@@ -135,6 +136,9 @@ const COMPOSITE_VERSION: u8 = 2;
 const TYPE_KIND_RANGE: u8 = 4;
 const TYPE_KIND_MULTIRANGE: u8 = 5;
 const RANGE_VERSION: u8 = 1;
+/// Typ z rozszerzenia (0.15.0, 27e, format 31).
+const TYPE_KIND_BASE: u8 = 6;
+const BASE_VERSION: u8 = 1;
 /// Flagi domeny w katalogu (`TYPE_TAG`).
 const DOMAIN_NOT_NULL: u8 = 1;
 const DOMAIN_DEFAULT: u8 = 2;
@@ -151,6 +155,8 @@ pub enum UserType {
     Range(Arc<RangeDef>),
     /// Wielozakres zakresu z tą definicją.
     Multirange(Arc<RangeDef>),
+    /// Typ z rozszerzenia.
+    Base(Arc<BaseDef>),
 }
 
 /// Definicje typów użytkownika wczytane z katalogu.
@@ -161,6 +167,8 @@ pub struct Types {
     pub composites: Vec<CompositeDef>,
     /// Zakresy użytkownika, każdy razem ze swoim wielozakresem.
     pub ranges: Vec<RangeDef>,
+    /// Typy z rozszerzeń.
+    pub bases: Vec<BaseDef>,
     /// Konfiguracje i słowniki pełnego tekstu (tylko z [`load_all_types`]).
     pub texts: TextObjects,
 }
@@ -172,6 +180,7 @@ impl UserType {
             UserType::Domain(d) => d.id,
             UserType::Composite(d) => d.id,
             UserType::Range(d) | UserType::Multirange(d) => d.id,
+            UserType::Base(d) => d.kind.id(),
         }
     }
 
@@ -182,6 +191,7 @@ impl UserType {
             UserType::Composite(d) => &d.schema,
             UserType::Range(d) => &d.schema,
             UserType::Multirange(d) => &d.multi_schema,
+            UserType::Base(d) => &d.schema,
         }
     }
 
@@ -192,6 +202,7 @@ impl UserType {
             UserType::Composite(d) => &d.name,
             UserType::Range(d) => &d.name,
             UserType::Multirange(d) => &d.multi_name,
+            UserType::Base(d) => d.kind.name(),
         }
     }
 
@@ -202,6 +213,7 @@ impl UserType {
             UserType::Composite(d) => DataType::Composite(d.id),
             UserType::Range(d) => d.data_type(false),
             UserType::Multirange(d) => d.data_type(true),
+            UserType::Base(d) => DataType::Base(d.kind),
         }
     }
 
@@ -852,9 +864,9 @@ pub fn bind_index_expr(
     Ok((bound, ty, deriv, zone))
 }
 
-/// Typ użytkownika (`ENUM`, domena) albo tablica takich?
+/// Typ użytkownika albo rozszerzenia (`ENUM`, domena, `citext`) albo tablica takich?
 pub fn is_user_type(ty: DataType) -> bool {
-    let user = |t| matches!(t, DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_)) || range_type::is_user(t);
+    let user = |t| matches!(t, DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_) | DataType::Base(_)) || range_type::is_user(t);
     user(ty) || ty.element().is_some_and(user)
 }
 
@@ -1849,6 +1861,7 @@ pub(super) fn put_type(out: &mut Vec<u8>, ty: DataType) {
         DataType::Composite(id) => (31, id),
         // zakresy (format 28): parametr = rodzaj
         // zakresy użytkownika (format 30): parametr = numer typu
+        DataType::Base(k) => (47, k.code().into()),
         DataType::Range(RangeKind::User(id)) => (44, id),
         DataType::Multirange(RangeKind::User(id)) => (45, id),
         DataType::Range(k) => (32, k.code()),
@@ -2321,6 +2334,7 @@ pub fn check_oids(pager: &mut dyn PageRead, tables: &mut [Table], types: Types) 
     all.extend(extension::load(&mut *pager)?.iter().map(|e| e.oid));
     all.extend(types.enums.iter().map(|e| e.oid));
     all.extend(types.composites.iter().map(|c| c.oid));
+    all.extend(types.bases.iter().map(|b| b.oid));
     all.extend(types.texts.oids());
     for mut r in types.ranges {
         all.extend(r.oids().into_iter().map(|o| *o));
@@ -2624,6 +2638,7 @@ pub(super) fn read_type(r: &mut Reader) -> Option<DataType> {
         44 | 45 if len == 0 => return None,
         44 => DataType::Range(RangeKind::User(len)),
         45 => DataType::Multirange(RangeKind::User(len)),
+        47 => DataType::Base(BaseKind::from_code(len)?),
         // uszkodzony łańcuch `27 0 27 0 ...` nie może zejść w głęboką rekurencję
         27 if len == 0 && r.0.first() != Some(&27) => match read_type(r)? {
             DataType::Array(_) => return None,
@@ -3030,6 +3045,9 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
             None => c.ty.storage_type(),
             _ => c.ty,
         };
+        if storage_ty.folds_case() {
+            c.collation = Collation::fold();
+        }
         let enum_id = match storage_ty {
             DataType::Enum(id) => Some(id),
             _ => match storage_ty.element() {
@@ -4878,6 +4896,42 @@ pub fn move_range<P: PageWrite>(pager: &mut P, old: &RangeDef, multi: bool, sche
     privileges::moved(pager, &type_key(&old.schema, &old.name), &type_key(schema, name))
 }
 
+/// `[wersja][rodzaj 6][który typ u8][komentarz][oid u32]`.
+fn decode_base(schema: &str, name: &str, data: &[u8]) -> Result<BaseDef> {
+    let corrupt = || Error::Corruption(format!("malformed catalog entry of type \"{name}\""));
+    let mut r = Reader(data);
+    if r.u8()? != BASE_VERSION || r.u8()? != TYPE_KIND_BASE {
+        return Err(corrupt());
+    }
+    let kind = BaseKind::from_code(r.u8()?.into()).filter(|k| k.name() == name).ok_or_else(corrupt)?;
+    let comment = read_comment(&mut r)?;
+    let oid = read_oid(&mut r, &corrupt)?;
+    r.finish()?;
+    Ok(BaseDef { kind, schema: schema.into(), comment, oid })
+}
+
+pub fn save_base<P: PageWrite>(pager: &mut P, def: &BaseDef) -> Result<()> {
+    let mut out = vec![BASE_VERSION, TYPE_KIND_BASE, def.kind.code()];
+    put_comment(&mut out, &def.comment);
+    out.extend_from_slice(&assigned(pager, def.oid)?.to_le_bytes());
+    BTree::new(&mut *pager, Root::Catalog).insert(&obj_key(TYPE_TAG, &def.schema, def.kind.name()), &out)?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+pub fn drop_base<P: PageWrite>(pager: &mut P, def: &BaseDef) -> Result<()> {
+    BTree::new(&mut *pager, Root::Catalog).delete(&obj_key(TYPE_TAG, &def.schema, def.kind.name()))?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+/// Przenosi typ do innego schematu.
+pub fn move_base<P: PageWrite>(pager: &mut P, old: &BaseDef, schema: &str) -> Result<()> {
+    drop_base(pager, old)?;
+    save_base(pager, &BaseDef { schema: schema.into(), ..old.clone() })?;
+    privileges::moved(pager, &type_key(&old.schema, old.kind.name()), &type_key(schema, old.kind.name()))
+}
+
 pub fn load_type<P: PageRead>(mut pager: P, schema: &str, name: &str) -> Result<Option<UserType>> {
     let Some(data) = BTree::new(&mut pager, Root::Catalog).get(&obj_key(TYPE_TAG, schema, name))? else {
         return Ok(None);
@@ -4894,6 +4948,7 @@ pub fn load_type<P: PageRead>(mut pager: P, schema: &str, name: &str) -> Result<
             Ok(Some(UserType::Composite(Arc::new(def))))
         }
         Some(&TYPE_KIND_RANGE) => Ok(Some(UserType::Range(Arc::new(decode_range(&mut pager, schema, name, &data)?)))),
+        Some(&TYPE_KIND_BASE) => Ok(Some(UserType::Base(Arc::new(decode_base(schema, name, &data)?)))),
         Some(&TYPE_KIND_MULTIRANGE) => Ok(Some(UserType::Multirange(Arc::new(range_of_multi(&mut pager, schema, name, &data)?)))),
         _ => Err(Error::Corruption(format!("malformed catalog entry of type \"{name}\""))),
     }
@@ -4903,7 +4958,7 @@ pub fn load_enum<P: PageRead>(pager: P, schema: &str, name: &str) -> Result<Opti
     let data = BTree::new(pager, Root::Catalog).get(&obj_key(TYPE_TAG, schema, name))?;
     match data {
         Some(d) if d.get(1) == Some(&TYPE_KIND_ENUM) => decode_enum(schema, name, &d).map(Some),
-        Some(d) if matches!(d.get(1), Some(&TYPE_KIND_DOMAIN | &TYPE_KIND_COMPOSITE | &TYPE_KIND_RANGE | &TYPE_KIND_MULTIRANGE)) => Ok(None),
+        Some(d) if matches!(d.get(1), Some(&TYPE_KIND_DOMAIN | &TYPE_KIND_COMPOSITE | &TYPE_KIND_RANGE | &TYPE_KIND_MULTIRANGE | &TYPE_KIND_BASE)) => Ok(None),
         Some(_) => Err(Error::Corruption(format!("malformed catalog entry of type \"{name}\""))),
         None => Ok(None),
     }
@@ -4948,7 +5003,7 @@ pub fn load_types_in(pager: &mut dyn PageRead, schema: &str) -> Result<Types> {
     let mut enums = Vec::new();
     let mut domains = Vec::new();
     let mut composites = Vec::new();
-    let mut ranges = Vec::new();
+    let (mut ranges, mut bases) = (Vec::new(), Vec::new());
     for (k, v) in entries {
         let (_, name) = entry_pair(&k, TYPE_TAG)?;
         match v.get(1) {
@@ -4958,6 +5013,7 @@ pub fn load_types_in(pager: &mut dyn PageRead, schema: &str) -> Result<Types> {
             Some(&TYPE_KIND_RANGE) => ranges.push(decode_range(&mut *pager, schema, name, &v)?),
             // opis jest przy zakresie; zgodność obu wpisów sprawdza `check_ranges`
             Some(&TYPE_KIND_MULTIRANGE) => {}
+            Some(&TYPE_KIND_BASE) => bases.push(decode_base(schema, name, &v)?),
             _ => return Err(Error::Corruption(format!("malformed catalog entry of type \"{name}\""))),
         }
     }
@@ -4966,7 +5022,7 @@ pub fn load_types_in(pager: &mut dyn PageRead, schema: &str) -> Result<Types> {
         resolved.push(resolve_single_domain(&mut *pager, d)?);
     }
     composites.iter_mut().try_for_each(|c| load_attribute_collations(&mut *pager, c))?;
-    Ok(Types { enums, domains: resolved, composites, ranges, texts: TextObjects::default() })
+    Ok(Types { enums, domains: resolved, composites, ranges, bases, texts: TextObjects::default() })
 }
 
 pub fn load_all_types(pager: &mut dyn PageRead) -> Result<Types> {
@@ -4979,7 +5035,7 @@ pub fn load_all_types(pager: &mut dyn PageRead) -> Result<Types> {
     let mut enums = Vec::new();
     let mut domains = Vec::new();
     let mut composites = Vec::new();
-    let mut ranges = Vec::new();
+    let (mut ranges, mut bases) = (Vec::new(), Vec::new());
     for (k, v) in entries {
         let (schema, name) = entry_pair(&k, TYPE_TAG)?;
         match v.get(1) {
@@ -4989,13 +5045,14 @@ pub fn load_all_types(pager: &mut dyn PageRead) -> Result<Types> {
             Some(&TYPE_KIND_RANGE) => ranges.push(decode_range(&mut *pager, schema, name, &v)?),
             // opis jest przy zakresie; zgodność obu wpisów sprawdza `check_ranges`
             Some(&TYPE_KIND_MULTIRANGE) => {}
+            Some(&TYPE_KIND_BASE) => bases.push(decode_base(schema, name, &v)?),
             _ => return Err(Error::Corruption(format!("malformed catalog entry of type \"{name}\""))),
         }
     }
     resolve_domains_in_list(&mut *pager, &mut domains)?;
     composites.iter_mut().try_for_each(|c| load_attribute_collations(&mut *pager, c))?;
     let texts = tsobject::load(pager)?;
-    Ok(Types { enums, domains, composites, ranges, texts })
+    Ok(Types { enums, domains, composites, ranges, bases, texts })
 }
 
 /// Każdy zakres ma wpis swojego wielozakresu, a każdy wielozakres swój zakres.

@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (27 grudnia 2026): tag `v0.14.0` wypchnięty, właściciel publikuje 0.14.0 (limit Maven Central: `RELEASING.md`, wysłał prośbę o 700 MB miesięcznie; gdyby data była inna niż 27 grudnia, popraw ją w `CHANGELOG.md`, `RELEASING.md` i tabeli wersji).
-Wersje w repozytorium podbite do `0.15.0-SNAPSHOT` (Java) i `0.15.0` (crate-y), format 31 (niewydany, więc kolejne kroki 0.15.0 go nie podbijają), protokół 27 (wydany, następna zmiana to 28). Następny krok: 27e.
+Wersje w repozytorium podbite do `0.15.0-SNAPSHOT` (Java) i `0.15.0` (crate-y), format 31 (niewydany, więc kolejne kroki 0.15.0 go nie podbijają), protokół 27 (wydany, następna zmiana to 28). Następny krok: 27e2 (`pg_trgm`).
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
 (domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
@@ -263,7 +263,11 @@ Format pliku rośnie do 31 (zgoda właściciela). Rozszerzenia piszemy sami i wb
    - ✅ **27d1** `CREATE`/`ALTER`/`DROP EXTENSION`, `pg_extension`, `uuid-ossp`, `fuzzystrmatch` (format 31; 28 grudnia 2026).
    - ✅ **27d2** `unaccent` i `tablefunc` (format 31; 28 grudnia 2026). Reguł z pliku `unaccent.rules` nie kopiujemy (dane PostgreSQL): własny algorytm z rozkładu Unicode i mała tabela z CLDR (licencja Unicode-3.0, wpis w `NOTICE`).
    - ✅ **27d3** `pgcrypto` (format 31; 28 grudnia 2026): skróty i szyfry blokowe z crate-ów RustCrypto (zgoda właściciela), reszta (tryby szyfrowania, `crypt()`, OpenPGP) własna. Przy okazji napisy łączone przez nową linię.
-5. **27e** Rozszerzenia z typami albo indeksami: `citext`, `pg_trgm`, `hstore`, `ltree`.
+5. **27e** Rozszerzenia z typami albo indeksami (cztery osobne commity):
+   - ✅ **27e1** `citext` (format 31; 28 grudnia 2026).
+   - **27e2** `pg_trgm`.
+   - **27e3** `hstore`.
+   - **27e4** `ltree`.
 6. **27f** Generator jOOQ sam dopisuje rzutowanie typów, które jOOQ wysyła jako tekst (`bit`, `vector`, `tsvector`, geometryczne). Świadomie zostają: `DROP TABLE` przy otwartym kursorze i `EXECUTE` po `ADD COLUMN` działają, choć PostgreSQL zgłasza błąd.
 7. **27g** Audyt, próby z aplikacjami, próba przejścia z 0.14.0, dokumenty do wydania.
 
@@ -412,6 +416,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/spatial.rs` | Indeks `gist` na figurach (0.15.0, 27b): `Area` (prostokąt figury), krzywa Z, `Window` i `Rows` (szukanie w oknie, ze skokami), `Target` i `Nearest` (najbliższe, `Access::Nearest`), `conflicts`; wspólne z zakresami rzeczy zostają w `gist.rs`; testy `tests/geometry_index.rs` (`JADEITE_SPATIAL_ROUNDS`/`SEED`), Java `GeometryTest`, zgodność CI w `data/postgres/geometry_index.sql` |
 | `src/sql/extension.rs`, `extension/`, `parser/extension.rs` | Rozszerzenia (0.15.0, 27d): `AVAILABLE` (lista), `Def` (funkcja rozszerzenia), wpis w katalogu, `create`, `remove`, `alter`, `check`; `extension/` = same funkcje (`fuzzy`, `sound`, `dmetaphone`, `uuid_ossp`, `tablefunc`, `unaccent`, `pgcrypto`; tabelę `latin-ascii.rules` tworzy `scripts/latin-ascii.py` z CLDR); testy `tests/extensions.rs`, rozszerzenia także w `schema_changes.rs`, `corruption.rs` i `extreme_arguments.rs`, Java `FlywayTest`, zgodność CI w `data/postgres/{extensions,tablefunc,unaccent,pgcrypto}.sql` |
 | `src/sql/extension/pgcrypto.rs`, `pgcrypto/` | `pgcrypto` (0.15.0, 27d3): tabela funkcji i treść błędów (`Failure`), `hash` (skróty według nazwy, HMAC), `cipher` (tryby ECB, CBC, CFB), `crypt` (`crypt`, `gen_salt`), `pgp` (wiadomości OpenPGP), `key` (klucze RSA i ElGamal), `armor`; testy `tests/pgcrypto.rs` (`JADEITE_CRYPTO_ROUNDS`/`SEED`) z próbkami GnuPG w `tests/data/pgcrypto.txt` |
+| `src/sql/base_type.rs`, `extension/citext.rs` | Typy z rozszerzeń (0.15.0, 27e1): `BaseKind`, `BaseDef` (nazwa, schemat i numer w katalogu), `with_casts` (parametr `$1::citext`); `citext` = warianty funkcji wbudowanych (`OVERLOADS`); testy `citext_*` w `tests/extensions.rs` (`JADEITE_CITEXT_ROUNDS`/`SEED`), Java `CitextTest`, zgodność CI w `data/postgres/citext.sql` |
 | `src/sql/mac.rs` | Adresy `macaddr` i `macaddr8` (0.14.0, 26f1): tekst, działania na bitach, zamiana 6 ↔ 8 bajtów; testy `tests/net_types.rs`, Java `NetTest`, zgodność CI w `data/postgres/macaddr.sql` |
 | `tests/view_columns.rs` | Widoki a zmiany kolumn, wartości domyślne kolumn widoku, `USING INDEX`, nazwy sekwencji (0.14.0, 26f1); zgodność CI w `data/postgres/view_columns.sql` |
 | `tests/periods.rs` | Klucze z okresem ważności (0.14.0, 26e): `WITHOUT OVERLAPS` i `PERIOD`, losowo wobec modelu (`JADEITE_PERIOD_ROUNDS`/`SEED`); kod w `foreign.rs` (`find_period_rows`, `foreign_period`), `gist::covering`, `ddl::key_index`; Java `PeriodTest`, zgodność CI w `data/postgres/periods.sql` |
@@ -713,6 +718,8 @@ Także w wersji 31 (27c) dziedziczenie: bit `4` w bajcie flag partycji (przy par
 Także w wersji 31 (27d1) rozszerzenia: klucz `[22] nazwa` → `[wersja 1][schemat][wersja rozszerzenia][liczba varint]` × `[rodzaj u8: 1 = funkcja][oid u32 LE]`, `[komentarz][oid u32 LE]`. Funkcja rozszerzenia = opis funkcji z językiem `4`, zawsze STRICT (poza `gen_random_uuid` z `pgcrypto`), treść `rozszerzenie/id`; nieznane id, inne typy niż w `Def`
 albo lista niezgodna z funkcjami → `Corruption`. Id funkcji jest więc częścią formatu: nie wolno go zmienić ani usunąć.
 Także w wersji 31 (27d2) rodzaj `2` na tej liście = typ złożony, `3` = słownik pełnego tekstu, a rodzaj słownika `6` = `unaccent` (treść reguł pod kluczem `[21]` z numerem `6`); słownik tego rodzaju bez rozszerzenia `unaccent` → błąd w `check_database`.
+Także w wersji 31 (27e1) typy z rozszerzeń: kod typu `47` + rodzaj (`1` = `citext`), a pod kluczem `[10]` wpis `[1][6][rodzaj u8][komentarz][oid u32 LE]` (bez wpisu `[11]`, najwyżej jeden na rodzaj). W wierszu jak tekst, w kluczu tekst małymi literami + `\0`; klucz nie odtwarza wartości, więc kolumna w kluczu głównym jest też w wierszu.
+Zamiana na małe litery (znak po znaku, `char::to_lowercase`) jest więc częścią formatu: nowsza tabela Unicode w Ruście może wymagać `REINDEX`.
 Węzły to **strony slotowe**. Wspólny nagłówek węzła: `6` liczba komórek u16, `8..16` LSN
 (zarezerwowane), `16` początek obszaru komórek u16, `18` bajty w dziurach u16, `20..24` zarezerwowane.
 Za nagłówkiem tablica slotów (offsety komórek u16, posortowane wg kluczy); komórki leżą na końcu
@@ -1239,6 +1246,9 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Funkcji rozszerzenia nie wolno usunąć ani podmienić osobno: nowa droga `DROP` funkcji woła `extension::check_drop`. Rozszerzenia usuwaj przed resztą zawartości schematu albo roli. Nowe rozszerzenie: wpis w `AVAILABLE`, testy, tabela na stronie (`features.md`).
   Funkcja, która czyta bazę albo zwraca wiersze (`Eval::Rows`, 27d2), idzie zwykłą drogą funkcji użytkownika (`Host::run_native`), a zapytania dostaje tylko do odczytu. `Output::Records` = kolumny podaje wołający (`AS c(a int, ...)`), więc opis takiej funkcji z katalogu nie ma kolumn, a dostaje je przy wiązaniu (`Function::with_columns`).
   `Output::Columns` (27d3) = stałe kolumny wyniku jako parametry `OUT`.
+- **`citext` (0.15.0, 27e1)**: wartość to zwykły `Value::Text`, a pomijanie wielkości liter niesie sortowanie `Derivation::Fold`. **Miejsce, które bierze argument jako `text`, musi zawołać `Derivation::into_text`**, a to, które porównuje typ wartości z typem kolumny, `DataType::value_type()`. „Czy to tekst” mówi `is_string()`, „czy można dać `COLLATE`” `is_collatable()`.
+  Typ znika razem z wartością, więc parametr bez typu dostaje w instrukcji rzutowanie (`base_type::with_casts`, w `Settled` i przy `EXECUTE`); nowa droga przekazująca wartości bez typów musi zrobić to samo. `replace(citext, ...)` i podobne wybiera `Binder::extension_schema` po typie argumentu, nie po `search_path`, żeby zapisane wyrażenie znaczyło wszędzie to samo; nową funkcję o nazwie wbudowanej dopisz do `is_overload`.
+  Funkcje przenoszone razem zgłaszaj do `view::before_function_move` jedną listą, bo widok z dwiema funkcjami, z których jedna już zmieniła schemat, nie dałby się związać.
 - **`pgcrypto` (0.15.0, 27d3)**: treść błędu przy złym kluczu i zepsutej wiadomości musi być ta sama (`CorruptData`), dopóki skrót MDC się nie zgadza, bo dokładniejsza pomagałaby zgadywać klucz. Hasła i klucze trzymaj w `Zeroizing`, potęgowanie tajnym wykładnikiem w stałym czasie (`BoxedMontyForm`), a pętla, której długość podaje użytkownik, woła `interrupt::check()`.
   Szyfrów `bf`, `des` i `cast5` nie sprawdza CI (OpenSSL 3 je wyłącza), tylko nasze testy.
 - **Napis w kilku liniach (27d3)**: `'a'`, nowa linia, `'b'` to jeden napis (`Lexer::is_continued`); po `E'...'` dalszy ciąg też zna `\`, więc to samo wiedzą `script.rs` (`AfterEscaped`) i Java (`SqlText.continued`).
@@ -1542,6 +1552,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Dziedziczenie (27c): tabela tymczasowa nie może dziedziczyć po trwałej (0A000), brak `NOT NULL NO INHERIT` w opisie kolumny, najwyżej 32 poziomy; na tabeli z dziećmi `FOR UPDATE` blokuje całą bazę, `WHERE CURRENT OF` → 0A000, `GROUP BY` klucza nie wystarcza dla innych kolumn; `LOCK TABLE ONLY` blokuje też dzieci.
 - Partycje (25b): `DETACH ... CONCURRENTLY` działa jak zwykłe; partycje pomija się według warunków ze stałą albo parametrem (także OR), a w JOIN-ie tylko, gdy wiersze są szukane po kluczu lub indeksie.
 - `pgcrypto` (27d3): stała lista skrótów, klucze do 16384 bitów, bez podpisów, krzywych eliptycznych i `bzip2` (jak PostgreSQL), opcja `debug` bez skutku, `pgcrypto.builtin_crypto_enabled` zawsze włączone.
+- `citext` (27e1): bez `COLLATE`, `gist` i funkcji typu `citext_eq`; klucz obcy z `citext` do `text` → 0A000, z `text` do `citext` → 42804; `setString` porównuje z wielkością liter (jak PostgreSQL).
 - Rozszerzenia (27d1, 27d2): brak `LANGUAGE C`, więc własnego wariantu `crosstab` z innymi typami nie da się zadeklarować; każde ma jedną wersję, brak `ALTER EXTENSION ... ADD | DROP`; `CREATE EXTENSION` i `SET SCHEMA` → 0A000, gdy funkcja użytkownika o tej samej nazwie jest w zapisanym wyrażeniu.
 - SQL poza planem (sprawdzone 22 grudnia 2026): inne rozszerzenia. Pełna lista dla użytkownika: `site/docs/limitations.md`.
 - `EXPLAIN`: tylko opcje `ANALYZE`, `COSTS`, `TIMING`, `SUMMARY` i `FORMAT TEXT`; czas wyzwalaczy i kluczy obcych jest w węźle zmiany danych; złączenie celu ze źródłem (`UPDATE FROM`, `DELETE USING`, `MERGE`) nie ma własnej linii; sam `EXPLAIN MERGE` zgaduje klucz z szacunku (`ANALYZE` pokazuje prawdziwy).

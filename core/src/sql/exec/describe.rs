@@ -15,6 +15,7 @@ use crate::sql::datetime::{DAY, TimeTz};
 use crate::sql::domain::{self, DomainMap};
 use crate::sql::oid::RegKind;
 use crate::sql::range::RangeKind;
+use crate::sql::base_type;
 use crate::sql::range_type;
 use crate::sql::expr::Typed;
 
@@ -111,9 +112,27 @@ pub struct Settled {
     search_path: Vec<String>,
     given: Vec<Option<DataType>>,
     types: Vec<DataType>,
+    /// Instrukcja z rzutowaniem parametrów na typ rozszerzenia ([`base_type::with_casts`]); pusty tekst = nic do dopisania.
+    text: Option<String>,
 }
 
 impl Settled {
+    /// Tekst, który ma się wykonać.
+    pub fn sql<'s>(&'s self, sql: &'s str) -> &'s str {
+        self.text.as_deref().filter(|t| !t.is_empty()).unwrap_or(sql)
+    }
+
+    /// Przygotowuje tekst dla [`Settled::sql`]; mapy typów wątku są ustawione.
+    pub(in crate::sql) fn cast(&mut self, sql: &str) -> Result<()> {
+        if self.text.is_some() {
+            return Ok(());
+        }
+        let ty = |i: usize| self.types.get(i).copied().filter(|_| self.given.get(i) == Some(&None));
+        let text = base_type::with_casts(sql, ty)?.unwrap_or_default();
+        self.text = Some(text);
+        Ok(())
+    }
+
     /// `schema` to wersja schematu; `None` = transakcja sama go zmieniła, więc niczego nie pamiętamy.
     pub(in crate::sql) fn types(
         &mut self,
@@ -144,6 +163,7 @@ impl Settled {
             self.search_path.extend_from_slice(search_path);
             self.sql.clear();
             self.sql.push_str(sql);
+            self.text = None;
         }
         &self.types
     }
@@ -233,8 +253,12 @@ impl Open {
                                     None => search_path.iter().find_map(|s| named(s, &type_name)),
                                 }
                             });
+                            let found_base = dmap.as_deref().and_then(|m| match type_name.split_once('.') {
+                                Some((schema, name)) => base_type::named(m, schema, name),
+                                None => search_path.iter().find_map(|s| base_type::named(m, s, &type_name)),
+                            });
                             match found_domain {
-                                None if let Some(t) = found_range => t,
+                                None if let Some(t) = found_range.or(found_base) => t,
                                 None if let Some(c) = found_composite => DataType::Composite(c.def.id),
                                 Some(def) => DataType::Domain(def.id).storage_type(),
                                 None => return Err(sql_err("42704", format!("type \"{type_name}\" does not exist"))),

@@ -5,6 +5,7 @@
 use std::cell::OnceCell;
 use std::sync::Arc;
 
+use super::base_type::BaseKind;
 use super::ddl::partitions;
 use super::ast::{CreateTrigger, Deferral, Expr, Name, ObjectName, TRIG_DELETE, TRIG_INSERT, TRIG_TRUNCATE, TRIG_UPDATE, TriggerLevel, TriggerTiming};
 use super::catalog::{self, CatalogCollations, Table, Trigger, View};
@@ -347,7 +348,7 @@ fn update_tsvector(w: &mut dyn PageRead, env: Env, t: &Table, meta: &TriggerMeta
     let mut texts = Vec::with_capacity(sources.len());
     for name in sources {
         let i = column(name, "")?;
-        if !matches!(t.columns[i].ty.storage_type(), DataType::Text | DataType::Varchar(_)) {
+        if !matches!(t.columns[i].ty.storage_type(), DataType::Text | DataType::Varchar(_) | DataType::Base(BaseKind::Citext)) {
             return Err(sql_err("42804", format!("column \"{name}\" is not of a character type")));
         }
         changed |= updated.contains(&i);
