@@ -94,6 +94,9 @@ class DumpSyntaxTest {
     void atomicBodiesStayInOneStatement() throws Exception {
         String body = "CREATE FUNCTION f(x int) RETURNS text\nBEGIN ATOMIC SELECT 'a;'; SELECT CASE WHEN x > 1 THEN CASE x WHEN 2 THEN 'two' ELSE 'more' END ELSE 'one' END; END";
         assertEquals(List.of("SELECT 1", " " + body, " SELECT 2"), SqlText.split("SELECT 1; " + body + "; SELECT 2;"));
+        // napis w następnej linii jest dalszym ciągiem E'...', więc też zna \\
+        assertEquals(List.of("SELECT E'a' -- b\n 'c\\';d'", " x"), SqlText.split("SELECT E'a' -- b\n 'c\\';d'; x"));
+        assertEquals(List.of("SELECT E'a' 'c\\'", "d'; x"), SqlText.split("SELECT E'a' 'c\\';d'; x"));
         assertEquals(List.of("SELECT t.atomic", " BEGIN", " SELECT atomic", " END"), SqlText.split("SELECT t.atomic; BEGIN; SELECT atomic; END;"));
         assertEquals(List.of("begin /* x */ atomic select t.end; select \"end\"; end", "x"), SqlText.split("begin /* x */ atomic select t.end; select \"end\"; end;x"));
         both(c -> {

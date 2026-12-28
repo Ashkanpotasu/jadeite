@@ -374,3 +374,25 @@ fn deferrable_primary_key() {
     let _ = std::fs::remove_file(&dir);
     let _ = std::fs::remove_file(format!("{}-wal", dir.display()));
 }
+
+/// Napisy oddzielone nową linią są jednym napisem, jak w standardzie SQL.
+#[test]
+fn strings_over_several_lines() {
+    let db = Db::memory().unwrap();
+    let get = |sql: &str| db.query(sql, &[]).map(|mut r| r.next().unwrap().unwrap()[0].to_string()).map_err(|e| e.sqlstate().to_string());
+    assert_eq!(get("SELECT 'a'\n  'b''c'\r\n'd'"), Ok("ab'cd".into()));
+    assert_eq!(get("SELECT 'a' -- opis\n -- drugi 'x'\n 'b' || 'c'"), Ok("abc".into()));
+    assert_eq!(get("SELECT E'a\\t'\n'\\'b'"), Ok("a\t'b".into()));
+    assert_eq!(get("SELECT B'10'\n'01'"), Ok("1001".into()));
+    assert_eq!(get("SELECT 'a'\n AS b"), Ok("a".into()));
+    // w jednej linii i po komentarzu blokowym to dwa napisy, czyli błąd; nazwy się nie łączą
+    for sql in ["SELECT 'a' 'b'", "SELECT 'a' /*\n*/ 'b'", "SELECT 1 AS \"a\"\n\"b\"", "SELECT 'a'\n'b"] {
+        assert_eq!(get(sql), Err("42601".into()), "{sql}");
+    }
+    // skrypt dzieli tekst na instrukcje osobno
+    let mut tx = db.begin().unwrap();
+    tx.execute("CREATE TABLE t (a text)", &[]).unwrap();
+    let script = "INSERT INTO t VALUES (E'a' -- x\n'\\'; b');\nINSERT INTO t VALUES ('a'\n'\\');\n";
+    tx.import_dump(script.as_bytes(), Default::default()).unwrap();
+    assert_eq!(tx.query("SELECT string_agg(a, '|') FROM t", &[]).unwrap().next().unwrap().unwrap()[0].to_string(), "a'; b|a\\");
+}

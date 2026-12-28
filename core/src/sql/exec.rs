@@ -1,6 +1,6 @@
 //! Wykonywanie instrukcji SQL na widoku stron (snapshot czytelnika albo transakcja pisarza).
 
-mod copy;
+pub mod copy;
 mod describe;
 mod spots;
 

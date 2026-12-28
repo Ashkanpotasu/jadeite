@@ -345,6 +345,7 @@ SELECT name FROM person WHERE levenshtein_less_equal(name, 'Jonson', 2) <= 2;
 |---|---|
 | `uuid-ossp` | `uuid_generate_v1`, `uuid_generate_v1mc`, `uuid_generate_v3`, `uuid_generate_v4`, `uuid_generate_v5`, `uuid_nil`, `uuid_ns_dns`, `uuid_ns_url`, `uuid_ns_oid`, `uuid_ns_x500` |
 | `fuzzystrmatch` | `levenshtein`, `levenshtein_less_equal`, `soundex`, `difference`, `metaphone`, `dmetaphone`, `dmetaphone_alt`, `daitch_mokotoff` |
+| `pgcrypto` | `crypt`, `gen_salt`, `digest`, `hmac`, `encrypt`, `decrypt`, `encrypt_iv`, `decrypt_iv`, `gen_random_bytes`, `gen_random_uuid`, `pgp_sym_encrypt`, `pgp_sym_decrypt`, `pgp_pub_encrypt`, `pgp_pub_decrypt` (each also with `_bytea`), `pgp_key_id`, `armor`, `dearmor`, `pgp_armor_headers`, `fips_mode` |
 | `tablefunc` | `crosstab`, `crosstab2`, `crosstab3`, `crosstab4`, `connectby`, `normal_rand` |
 | `unaccent` | `unaccent`, and the text search dictionary and template with the same name |
 
@@ -377,6 +378,31 @@ CREATE INDEX ON person (f_unaccent(lower(name)));
 -- your own rules: from the file tsearch_data/german.rules next to the database, or here
 CREATE TEXT SEARCH DICTIONARY german (TEMPLATE = unaccent, RuleList = 'ä ae, ö oe, ü ue, ß ss');
 ```
+
+`pgcrypto` hashes passwords and encrypts single values:
+
+```sql
+CREATE EXTENSION pgcrypto;
+
+-- store only the hash of a password (bcrypt), then check it
+INSERT INTO account (login, password) VALUES ('anna', crypt('secret', gen_salt('bf', 10)));
+SELECT login FROM account WHERE login = 'anna' AND password = crypt('secret', password);
+
+SELECT digest('text', 'sha256'), hmac('text', 'key', 'sha256');
+
+-- one encrypted column; the key comes from the application
+INSERT INTO patient (name, notes) VALUES ('Ben', pgp_sym_encrypt('allergic to nuts', $1));
+SELECT pgp_sym_decrypt(notes, $1) FROM patient;
+
+-- with a public key everybody can write, and only the owner of the secret key can read
+SELECT pgp_pub_encrypt('text', dearmor('-----BEGIN PGP PUBLIC KEY BLOCK----- ...'));
+```
+
+- Pass keys and passwords as parameters, not in the text of the statement.
+- For new passwords use `bf` or `sha512crypt`. `md5`, `des` and `xdes` are there for data that already exists.
+- To protect the whole database, [encryption of the file](getting-started.md#connection-url) is simpler and also covers indexes.
+
+About all extensions:
 
 - `WITH SCHEMA name` puts the functions into another schema, and `ALTER EXTENSION ... SET SCHEMA` moves them.
 - `DROP EXTENSION` refuses to remove functions that a view, column or index uses; `CASCADE` removes those too.

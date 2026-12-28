@@ -290,12 +290,38 @@ final class SqlText {
                 if (j + 1 < len && s.charAt(j + 1) == quote) {
                     j += 2;
                 } else {
-                    return j + 1;
+                    // E'...' może mieć dalszy ciąg w następnej linii; w zwykłym napisie to po prostu drugi napis
+                    int more = backslash ? continued(s, j + 1) : -1;
+                    if (more < 0) {
+                        return j + 1;
+                    }
+                    j = more;
                 }
             } else {
                 j++;
             }
         }
         return len;
+    }
+
+    /** Miejsce za apostrofem, który w następnej linii zaczyna dalszy ciąg napisu; -1, gdy go nie ma. */
+    private static int continued(String s, int i) {
+        boolean newLine = false;
+        for (int len = s.length(); i < len; i++) {
+            char c = s.charAt(i);
+            if (c == '-' && s.startsWith("--", i)) {
+                while (i < len && s.charAt(i) != '\n' && s.charAt(i) != '\r') {
+                    i++;
+                }
+                newLine = i < len;
+            } else if (c == '\n' || c == '\r') {
+                newLine = true;
+            } else if (c == '\'' && newLine) {
+                return i + 1;
+            } else if (c != ' ' && c != '\t' && c != 0x0b && c != '\f') {
+                return -1;
+            }
+        }
+        return -1;
     }
 }

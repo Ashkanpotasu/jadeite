@@ -37,17 +37,55 @@ pub fn hex(data: &[u8]) -> String {
 }
 
 pub fn digest(data: &[u8]) -> [u8; 16] {
-    let mut state = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
-    let (blocks, rest) = data.as_chunks::<64>();
-    blocks.iter().for_each(|b| block(&mut state, b));
-    // dopełnienie: bajt 0x80, zera i długość w bitach
-    let mut tail = [0; 128];
-    tail[..rest.len()].copy_from_slice(rest);
-    tail[rest.len()] = 0x80;
-    let end = if rest.len() < 56 { 64 } else { 128 };
-    tail[end - 8..end].copy_from_slice(&(data.len() as u64).wrapping_mul(8).to_le_bytes());
-    tail[..end].as_chunks::<64>().0.iter().for_each(|b| block(&mut state, b));
-    std::array::from_fn(|i| state[i / 4].to_le_bytes()[i % 4])
+    let mut m = Md5::default();
+    m.update(data);
+    m.finish()
+}
+
+/// MD5 liczone porcjami.
+pub struct Md5 {
+    state: [u32; 4],
+    /// Bajty, które nie wypełniły jeszcze bloku: pierwsze `len % 64`.
+    rest: [u8; 64],
+    len: u64,
+}
+
+impl Default for Md5 {
+    fn default() -> Md5 {
+        Md5 { state: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476], rest: [0; 64], len: 0 }
+    }
+}
+
+impl Md5 {
+    pub fn update(&mut self, mut data: &[u8]) {
+        let used = (self.len % 64) as usize;
+        self.len = self.len.wrapping_add(data.len() as u64);
+        if used > 0 {
+            let n = data.len().min(64 - used);
+            self.rest[used..used + n].copy_from_slice(&data[..n]);
+            if used + n < 64 {
+                return;
+            }
+            block(&mut self.state, &self.rest);
+            data = &data[n..];
+        }
+        let (blocks, rest) = data.as_chunks::<64>();
+        blocks.iter().for_each(|b| block(&mut self.state, b));
+        self.rest[..rest.len()].copy_from_slice(rest);
+    }
+
+    /// Wynik; dalej można liczyć następny skrót od początku.
+    pub fn finish(&mut self) -> [u8; 16] {
+        // dopełnienie: bajt 0x80, zera i długość w bitach
+        let (bits, used) = (self.len.wrapping_mul(8), (self.len % 64) as usize);
+        let zeros = if used < 56 { 56 - used } else { 120 - used };
+        let mut tail = [0; 72];
+        tail[0] = 0x80;
+        tail[zeros..zeros + 8].copy_from_slice(&bits.to_le_bytes());
+        self.update(&tail[..zeros + 8]);
+        let state = std::mem::take(self).state;
+        std::array::from_fn(|i| state[i / 4].to_le_bytes()[i % 4])
+    }
 }
 
 #[cfg(test)]

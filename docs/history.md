@@ -2057,3 +2057,16 @@ Decyzje właściciela: generator jOOQ ma w 0.15.0 sam dopisywać rzutowanie (`bi
 - Testy: `tests/extensions.rs`, rozszerzenia w `schema_changes.rs`, `corruption.rs` i `extreme_arguments.rs`, Java `FlywayTest`, plik `format31_extensions.jdt` (od nowa, format 31 nie był wydany), sondy `tablefunc.sql` i `unaccent.sql`.
 - **Wyniki PostgreSQL z CI**: obie sondy (221 instrukcji) zgodne od razu, bez żadnej różnicy, także skróty MD5 z zamian `unaccent` w 22 zakresach znaków Unicode.
 - Długi przebieg `schema_changes.rs`: 4 × 50 rund, ziarna 275100, 275200, 275300 i 275400; trzy zgłoszenia dotyczyły testu, nie bazy (typy i słownik rozszerzenia należą do administratora, więc zwykły właściciel słusznie dostaje 42501).
+
+## 27d3: rozszerzenie `pgcrypto` (28 grudnia 2026)
+
+- **Co daje**: skróty haseł (`crypt`, `gen_salt`), skróty danych (`digest`, `hmac`), szyfrowanie pojedynczych wartości (`encrypt`, `decrypt`) i wiadomości OpenPGP szyfrowane hasłem albo kluczem publicznym (`pgp_sym_encrypt`, `pgp_pub_encrypt`).
+- **Podział pracy**: skróty, szyfry blokowe i arytmetyka na wielkich liczbach pochodzą z crate-ów RustCrypto (jak `MessageDigest` i `Cipher` w Javie), a formaty zbudowane na nich (tryby szyfrowania, zapis haseł, pakiety OpenPGP) są nasze. Nowe zależności: `aes` i `blake2` (były już pośrednio), `blowfish`, `cast5`, `des`, `ripemd`, `sha3`, `crypto-bigint`, `miniz_oxide`.
+- **Czego nie daje się sprawdzić w CI**: szyfrów `bf`, `des` i `cast5`, bo PostgreSQL z OpenSSL 3 zwykle ich nie ma. Sprawdzają je opublikowane wektory testowe i próbki z GnuPG.
+- **Sprawdzenie w obie strony z GnuPG 2.5**: 14 wiadomości utworzonych przez GnuPG (sześć szyfrów, trzy sposoby liczenia klucza z hasła, RSA, ElGamal, klucz z hasłem, ukryty odbiorca) czytamy my, a dziewięć naszych przeczytał GnuPG. Testy pgcrypto z PostgreSQL uruchomione poza repozytorium: różnice tylko w opcji `debug` i w ustawieniu `pgcrypto.builtin_crypto_enabled`.
+- **Znaleziona przy okazji luka**: napisów oddzielonych nową linią (`'abc'`, nowa linia, `'def'`) nie łączyliśmy w jeden, choć każe tak standard SQL. Poprawione w lekserze, przy wczytywaniu skryptów i w sterowniku Javy.
+- **Nowy rodzaj wyniku funkcji rozszerzenia**: `SETOF record` ze stałymi kolumnami (`pgp_armor_headers`).
+- Szybkość (1 MiB na wartość, M-seria): `digest` SHA-256 1900 MB/s, `encrypt` AES 1200 MB/s, `pgp_sym_encrypt` 560 MB/s, `pgp_sym_decrypt` 760 MB/s.
+- Testy: `tests/pgcrypto.rs` (także losowe psucie wiadomości, kluczy i pancerza oraz przerywanie długiego liczenia), rozszerzenie w `schema_changes.rs`, `corruption.rs` i `extreme_arguments.rs`, Java `FlywayTest`, plik `format31_extensions.jdt` (od nowa), sonda `pgcrypto.sql`.
+- Długi przebieg `schema_changes.rs`: 4 × 50 rund, ziarna 276100, 276200, 276300 i 276400, bez uwag.
+- Rozmiar: biblioteka dla macOS arm64 13,5 → 13,9 MB, po spakowaniu +170 KB, więc cały JAR z ośmioma bibliotekami urośnie o ok. 1,4 MB.

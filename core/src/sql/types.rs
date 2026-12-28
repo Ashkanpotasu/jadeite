@@ -173,6 +173,8 @@ enum ScalarType {
 pub struct ArrayType(ScalarType);
 
 impl ArrayType {
+    pub const TEXT: ArrayType = ArrayType(ScalarType::Text);
+
     /// Typ elementów (z parametrami, np. `varchar(10)`).
     pub fn element(self) -> DataType {
         match self.0 {

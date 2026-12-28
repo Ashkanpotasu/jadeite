@@ -524,6 +524,11 @@ fn write_format31_extensions() {
         "COMMENT ON EXTENSION fuzzystrmatch IS 'words'",
         "CREATE EXTENSION tablefunc SCHEMA ext",
         "CREATE EXTENSION unaccent SCHEMA ext",
+        "CREATE EXTENSION pgcrypto SCHEMA ext",
+        "CREATE TABLE secret (id int PRIMARY KEY, w text, h bytea GENERATED ALWAYS AS (ext.digest(w, 'sha256')) STORED)",
+        "CREATE INDEX secret_h ON secret (ext.hmac(w, 'key', 'sha1'))",
+        "CREATE VIEW headers AS SELECT key, value FROM ext.pgp_armor_headers(ext.armor('x', '{a}', '{b}'))",
+        "INSERT INTO secret VALUES (1, 'abc'), (2, 'def')",
         "CREATE TEXT SEARCH DICTIONARY few (TEMPLATE = ext.unaccent, RuleList = 'ł l')",
         "CREATE TABLE held (id int PRIMARY KEY, v ext.tablefunc_crosstab_2)",
         "INSERT INTO held VALUES (1, ROW('a', 'b', 'c'))",
@@ -551,6 +556,8 @@ fn format31_file_opens() {
         ]);
         assert_eq!(one(s, "SELECT (v).category_2, ext.unaccent('Łoś'), ext.unaccent('few', 'łoś') FROM held"), "c|Los|loś");
         assert_eq!(one(s, "SELECT * FROM ext.crosstab('SELECT 1, 2, 3') AS c(a int, b int)"), "1|3");
+        assert_eq!(one(s, "SELECT id, h = sha256('abc') FROM secret WHERE ext.hmac(w, 'key', 'sha1') = ext.hmac('abc', 'key', 'sha1')"), "1|true");
+        assert_eq!(one(s, "SELECT * FROM headers"), "a|b");
         fails(s, "INSERT INTO t (id, w) VALUES (3, 'never')", "23514", "check");
         run(s, "DROP EXTENSION fuzzystrmatch CASCADE");
         db.check_integrity().unwrap();

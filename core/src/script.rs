@@ -149,6 +149,22 @@ impl Transaction<'_> {
     }
 }
 
+/// Czy ostatnim elementem był `E'...'`? Napis w następnej linii jest wtedy jego dalszym ciągiem, więc też zna `\`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterEscaped {
+    No,
+    SameLine,
+    NextLine,
+}
+
+impl AfterEscaped {
+    fn new_line(&mut self) {
+        if *self == AfterEscaped::SameLine {
+            *self = AfterEscaped::NextLine;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum State {
     Normal,
@@ -195,6 +211,7 @@ pub struct Loader {
     line: u64,
     counted: usize,
     state: State,
+    after_escaped: AfterEscaped,
     /// Znacznik napisu `$...$`.
     tag: Vec<u8>,
     /// Pierwszy znak instrukcji i jego linia.
@@ -223,6 +240,7 @@ impl Loader {
             line: 1,
             counted: 0,
             state: State::Normal,
+            after_escaped: AfterEscaped::No,
             tag: Vec::new(),
             begun: None,
             parens: 0,
@@ -349,6 +367,7 @@ impl Loader {
     fn skip_to(&mut self, at: usize) -> bool {
         (self.head, self.pos) = (at, at);
         self.state = State::Normal;
+        self.after_escaped = AfterEscaped::No;
         self.begun = None;
         (self.parens, self.blocks) = (0, 0);
         self.words.clear();
@@ -379,7 +398,10 @@ impl Loader {
             let c = self.buf[i];
             match self.state {
                 State::LineComment => match find(&self.buf[i..], b'\n') {
-                    Some(n) => (i, self.state) = (i + n + 1, State::Normal),
+                    Some(n) => {
+                        (i, self.state) = (i + n + 1, State::Normal);
+                        self.after_escaped.new_line();
+                    }
                     None => i = len,
                 },
                 State::Block(depth) => match (c, self.buf.get(i + 1)) {
@@ -391,7 +413,10 @@ impl Loader {
                 State::Quote(escapes) => match c {
                     b'\'' | b'\\' if last => break None,
                     b'\'' if self.buf.get(i + 1) == Some(&b'\'') => i += 2,
-                    b'\'' => (i, self.state) = (i + 1, State::Normal),
+                    b'\'' => {
+                        (i, self.state) = (i + 1, State::Normal);
+                        self.after_escaped = if escapes { AfterEscaped::SameLine } else { AfterEscaped::No };
+                    }
                     b'\\' if escapes => i += 2,
                     _ => i += 1 + self.buf[i + 1..].iter().position(|b| matches!(b, b'\'' | b'\\')).unwrap_or(len - i - 1),
                 },
@@ -417,15 +442,23 @@ impl Loader {
                     match c {
                         b'-' | b'/' if last => break None,
                         b'-' if next == Some(b'-') => (i, self.state) = (i + 2, State::LineComment),
-                        b'/' if next == Some(b'*') => (i, self.state) = (i + 2, State::Block(1)),
+                        b'/' if next == Some(b'*') => {
+                            (i, self.state) = (i + 2, State::Block(1));
+                            self.after_escaped = AfterEscaped::No;
+                        }
                         b';' if self.parens == 0 && self.blocks == 0 => break Some(i),
                         b'\\' if self.begun.is_none() => break Some(i),
-                        b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c => i += 1,
+                        b'\r' | b'\n' => {
+                            self.after_escaped.new_line();
+                            i += 1;
+                        }
+                        b' ' | b'\t' | 0x0b | 0x0c => i += 1,
                         _ => {
                             let from = i;
                             if !self.token(&mut i, c, end) {
                                 break None;
                             }
+                            self.after_escaped = AfterEscaped::No;
                             if self.begun.is_none() {
                                 self.begun = Some((from, self.count_to(from)));
                             }
@@ -442,7 +475,7 @@ impl Loader {
     fn token(&mut self, i: &mut usize, c: u8, end: bool) -> bool {
         let is_word = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | 0x80..);
         match c {
-            b'\'' => self.state = State::Quote(false),
+            b'\'' => self.state = State::Quote(self.after_escaped == AfterEscaped::NextLine),
             b'"' => self.state = State::Ident,
             b'(' => self.parens += 1,
             b')' => self.parens = self.parens.saturating_sub(1),

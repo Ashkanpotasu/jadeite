@@ -11,6 +11,7 @@
 
 mod dmetaphone;
 mod fuzzy;
+mod pgcrypto;
 mod sound;
 mod tablefunc;
 pub mod unaccent;
@@ -57,6 +58,8 @@ pub enum Output {
     Records,
     /// `SETOF` typ złożony tego rozszerzenia.
     Rows(&'static str),
+    /// `SETOF record` z parametrami `OUT`: nazwa i typ każdej kolumny.
+    Columns(&'static [(&'static str, DataType)]),
 }
 
 type Rows = Vec<Vec<Value>>;
@@ -106,8 +109,14 @@ impl Def {
             Output::Set(ty) => f.set && f.return_type == ReturnType::Value(ty),
             Output::Records => f.set && f.return_type == ReturnType::Record && f.row_of.is_none(),
             Output::Rows(_) => f.set && f.return_type == ReturnType::Record && f.row_of.is_some(),
+            Output::Columns(list) => f.set && f.return_type == ReturnType::Record && f.row_of.is_none() && f.outs.iter().map(|c| c.1).eq(list.iter().map(|c| c.1)),
         };
-        f.strict && returned && f.params.len() == self.args.len() && f.types().eq(self.args.iter().map(|a| a.1))
+        f.strict && returned && f.params.len() == self.args.len() + self.columns().len() && f.types().eq(self.args.iter().map(|a| a.1))
+    }
+
+    /// Parametry `OUT`.
+    fn columns(&self) -> &'static [(&'static str, DataType)] {
+        if let Output::Columns(list) = self.result { list } else { &[] }
     }
 
     /// Kolumny wyniku podaje dopiero zapytanie (`FROM crosstab(...) AS t(a text, b int)`).
@@ -160,8 +169,9 @@ pub struct Available {
 }
 
 /// W kolejności nazw.
-pub static AVAILABLE: [Available; 4] = [
+pub static AVAILABLE: [Available; 5] = [
     Available { name: "fuzzystrmatch", version: "1.2", comment: "determine similarities and distance between strings", functions: fuzzy::FUNCTIONS, types: &[] },
+    Available { name: "pgcrypto", version: "1.4", comment: "cryptographic functions", functions: pgcrypto::FUNCTIONS, types: &[] },
     Available { name: "tablefunc", version: "1.0", comment: "functions that manipulate whole tables, including crosstab", functions: tablefunc::FUNCTIONS, types: tablefunc::TYPES },
     Available { name: unaccent::NAME, version: "1.1", comment: "text search dictionary that removes accents", functions: unaccent::FUNCTIONS, types: &[] },
     Available { name: "uuid-ossp", version: "1.1", comment: "generate universally unique identifiers (UUIDs)", functions: uuid_ossp::FUNCTIONS, types: &[] },
@@ -442,11 +452,12 @@ fn install(w: &mut WriteView, env: Env, name: &Name, found: &Available, schema: 
     }
     let mut suspects = Vec::new();
     for d in found.functions {
-        let params = d.args.iter().map(|(n, ty)| Param::new((*n).into(), *ty, ArgMode::In, None)).collect::<Result<Vec<_>>>()?;
+        let all = d.args.iter().map(|a| (a, ArgMode::In)).chain(d.columns().iter().map(|c| (c, ArgMode::Out)));
+        let params = all.map(|((n, ty), mode)| Param::new((*n).into(), *ty, mode, None)).collect::<Result<Vec<_>>>()?;
         let (returns, set, row_of) = match d.result {
             Output::Value(ty) => (ReturnType::Value(ty), false, None),
             Output::Set(ty) => (ReturnType::Value(ty), true, None),
-            Output::Records => (ReturnType::Record, true, None),
+            Output::Records | Output::Columns(_) => (ReturnType::Record, true, None),
             Output::Rows(of) => (ReturnType::Record, true, Some((schema.to_string(), of.to_string()))),
         };
         let head = Header { schema: schema.into(), name: d.name.into(), params, returns, set, row_of };

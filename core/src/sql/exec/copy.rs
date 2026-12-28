@@ -36,7 +36,7 @@ fn sequence(bytes: &[u8]) -> Error {
 }
 
 /// Bajty jako tekst; `\0` nie może wystąpić w żadnym tekście, jak w PostgreSQL.
-fn utf8(bytes: &[u8]) -> Result<&str> {
+pub fn utf8(bytes: &[u8]) -> Result<&str> {
     let s = std::str::from_utf8(bytes).map_err(|e| {
         let from = e.valid_up_to();
         let len = e.error_len().unwrap_or(bytes.len() - from).max(1);

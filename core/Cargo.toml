@@ -6,9 +6,15 @@ license = "Apache-2.0"
 description = "Wbudowana, plikowa baza danych SQL (dialekt PostgreSQL) z WAL, MVCC i szyfrowaniem"
 
 [dependencies]
+aes = { version = "0.9.4", default-features = false, features = ["zeroize"] }
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+blake2 = { version = "0.11.0", default-features = false }
+blowfish = { version = "0.10.0", features = ["bcrypt", "zeroize"] }
+cast5 = { version = "0.12.0", features = ["zeroize"] }
 crc32c = "0.6.9"
+crypto-bigint = { version = "0.7.12", default-features = false, features = ["alloc"] }
+des = { version = "0.9.0", features = ["zeroize"] }
 getrandom = "0.4.4"
 icu_collator = "=2.4.1"
 icu_locale_core = "=2.4.0"
@@ -16,7 +22,10 @@ icu_normalizer = "=2.4.0"
 jiff-tzdb = "1.0.0"
 libm = "0.2.16"
 lz4_flex = { version = "1.0.0", default-features = false, features = ["std"] }
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+ripemd = { version = "0.2.0", default-features = false }
 sha1 = { version = "0.11.0", default-features = false }
 sha2 = { version = "=0.11.3", default-features = false }
+sha3 = { version = "0.12.0", default-features = false }
 snowball_stemmers_rs = "=1.1.0"
 zeroize = "1.9.2"

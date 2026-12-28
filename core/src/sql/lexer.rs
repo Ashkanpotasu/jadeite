@@ -342,11 +342,33 @@ impl Lexer<'_> {
                 return Err(sql_err_at("42601", unterminated, start));
             }
             self.i += 1;
-            if self.peek(0) != q {
+            if self.peek(0) == q {
+                out.push(q as char);
+                self.i += 1;
+            } else if q != b'\'' || !self.is_continued() {
                 return Ok(out);
             }
-            out.push(q as char);
-            self.i += 1;
+        }
+    }
+
+    /// Czy napis ma dalszy ciąg w następnej linii (`'abc'`, nowa linia, `'def'`)? Tak każe standard SQL. Staje za apostrofem, który go zaczyna.
+    fn is_continued(&mut self) -> bool {
+        let (mut at, mut new_line) = (self.i, false);
+        loop {
+            match self.b.get(at) {
+                Some(b'\n' | b'\r') => new_line = true,
+                Some(b' ' | b'\t' | b'\x0B' | b'\x0C') => {}
+                Some(b'-') if self.b.get(at + 1) == Some(&b'-') => {
+                    at = self.b[at..].iter().position(|b| matches!(b, b'\n' | b'\r')).map_or(self.b.len(), |n| at + n);
+                    continue;
+                }
+                Some(b'\'') if new_line => {
+                    self.i = at + 1;
+                    return true;
+                }
+                _ => return false,
+            }
+            at += 1;
         }
     }
 
@@ -368,7 +390,9 @@ impl Lexer<'_> {
                 }
                 (b'\'', _) => {
                     self.i += 1;
-                    return Ok(Tok::String(out));
+                    if !self.is_continued() {
+                        return Ok(Tok::String(out));
+                    }
                 }
                 (b'\\', _) if self.i + 1 < self.b.len() => {
                     self.i += 1;

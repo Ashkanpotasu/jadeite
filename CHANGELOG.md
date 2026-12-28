@@ -26,6 +26,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `fuzzystrmatch`: `levenshtein`, `levenshtein_less_equal`, `soundex`, `difference`, `metaphone`, `dmetaphone`, `dmetaphone_alt` and `daitch_mokotoff`.
   - `unaccent`: the function `unaccent('Zażółć')`, which gives `Zazolc`, and the dictionary `unaccent` for full-text search, so that searching for `Hotel` finds `Hôtel`. The rules are the same as in PostgreSQL 19. Your own rules can come from a file in `tsearch_data/` next to the database or be written in SQL with `RuleList`.
   - `tablefunc`: `crosstab`, `crosstab2`, `crosstab3` and `crosstab4` turn rows into columns, `connectby` reads a tree, `normal_rand` gives normally distributed random numbers.
+  - `pgcrypto`: password hashes with `crypt` and `gen_salt` (`bf`, `sha256crypt`, `sha512crypt`, `md5`, `xdes`, `des`), `digest` and `hmac` (also SHA-3 and BLAKE2), `encrypt` and `decrypt` (AES, Triple DES, Blowfish, DES, CAST5), random bytes, and OpenPGP messages with a password or a public key (`pgp_sym_encrypt`, `pgp_pub_encrypt`...), which GnuPG can read and write.
   - `pg_dump` files with these extensions load, and Flyway `clean` drops them.
 
 ### Changed
@@ -36,6 +37,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 - `ALTER TABLE ONLY ... DROP EXPRESSION` on a partitioned table now reports `0A000`, as PostgreSQL does (it was `42P16`).
 - Renaming a type, or moving it to another schema, broke `CHECK`, `DEFAULT` and other stored expressions that use it in front of a literal (`mood 'ok'` instead of `'ok'::mood`): inserting into the table failed with `42704`. `DROP TYPE` did not notice such expressions either.
+- String literals separated by a line break are one literal, as in standard SQL and PostgreSQL: `'abc'`, a new line and `'def'` mean `'abcdef'`. It was a syntax error.
 - `x::regconfig` in a view failed with `42704` when `x` contained the name of your own text search configuration without its schema. It now uses the `search_path` of the session that reads the view.
 
 ## [0.14.0] – 2026-12-27

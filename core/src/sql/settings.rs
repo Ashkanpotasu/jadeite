@@ -120,6 +120,7 @@ const FIXED: &[(&str, &str, Other)] = &[
     ("maintenance_work_mem", "0", Other::Ignore),
     ("max_parallel_maintenance_workers", "0", Other::Ignore),
     ("max_parallel_workers_per_gather", "0", Other::Ignore),
+    ("pgcrypto.builtin_crypto_enabled", "on", Other::Refuse),
     ("random_page_cost", "0", Other::Ignore),
     ("server_encoding", "UTF8", Other::Refuse),
     ("standard_conforming_strings", "on", Other::Refuse),

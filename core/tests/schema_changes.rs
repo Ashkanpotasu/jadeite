@@ -599,7 +599,7 @@ fn fill(rng: &mut Rng, template: &str, n: &Names) -> String {
             "h" => if n.operators.is_empty() { "<+> (int, int)".into() } else { of(rng, &n.operators) },
             "j" => if n.configs.is_empty() { "simple".into() } else { of(rng, &n.configs) },
             "p" => if n.dictionaries.is_empty() { "simple".into() } else { of(rng, &n.dictionaries) },
-            "a" => rng.pick(&["fuzzystrmatch", "\"uuid-ossp\"", "tablefunc", "unaccent"]).to_string(),
+            "a" => rng.pick(&["fuzzystrmatch", "\"uuid-ossp\"", "tablefunc", "unaccent", "pgcrypto"]).to_string(),
             "u" => if n.natives.is_empty() { "public.soundex".into() } else { of(rng, &n.natives) },
             "z" => rng.pick(&["<+>", "@+", "===", "+", "-"]).to_string(),
             "e" => of(rng, &n.enums),

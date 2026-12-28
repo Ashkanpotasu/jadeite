@@ -86,6 +86,10 @@ class FlywayTest {
                 CREATE EXTENSION fuzzystrmatch;
                 CREATE EXTENSION tablefunc;
                 CREATE EXTENSION unaccent;
+                CREATE EXTENSION pgcrypto;
+                CREATE TABLE account (id uuid DEFAULT gen_random_uuid() PRIMARY KEY, name TEXT, h bytea GENERATED ALWAYS AS (digest(name, 'sha256')) STORED);
+                CREATE INDEX account_name ON account (hmac(name, 'key', 'sha256'));
+                CREATE VIEW account_id AS SELECT public.gen_random_uuid() AS u;
                 CREATE VIEW pivot AS SELECT * FROM crosstab('SELECT 1, 2, 3; ') AS c(id int, a int);
                 CREATE TABLE cross_row (id INT PRIMARY KEY, r tablefunc_crosstab_2);
                 CREATE VIEW sounds AS SELECT soundex('a') AS s;
