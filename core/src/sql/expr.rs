@@ -3680,7 +3680,7 @@ fn restore_point<'a>(r: &'a RestorePoint, row: &'a [Value], cx: Subqueries<'a>) 
 }
 
 /// Losowy UUID w wersji 4.
-fn random_uuid() -> Result<[u8; 16]> {
+pub fn random_uuid() -> Result<[u8; 16]> {
     let mut u = [0; 16];
     getrandom::fill(&mut u).map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
     u[6] = u[6] & 0x0F | 0x40;

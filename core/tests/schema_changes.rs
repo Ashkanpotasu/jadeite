@@ -321,6 +321,24 @@ const CHANGES: &[&str] = &[
     "ALTER TABLE {t} ADD COLUMN {c} tsvector GENERATED ALWAYS AS (to_tsvector('{j}', id::text)) STORED",
     "CREATE INDEX ON {t} (to_tsvector('{j}', {c}::text)) WHERE ts_lexize('{p}', 'ok') <> ARRAY['ok']",
     "CREATE VIEW {s}.{n} AS SELECT id, to_tsvector('{j}', b) AS a, d.alias FROM t, ts_debug('{j}', b) d WHERE ts_lexize('{p}', 'x') IS NOT NULL",
+    "CREATE EXTENSION {a} SCHEMA {s}",
+    "CREATE EXTENSION IF NOT EXISTS {a}",
+    "ALTER EXTENSION {a} SET SCHEMA {s}",
+    "COMMENT ON EXTENSION {a} IS 'ext'",
+    "DROP EXTENSION {a}{k}",
+    "ALTER FUNCTION {u} SET SCHEMA {s}",
+    "ALTER FUNCTION {u} RENAME TO {n}",
+    "DROP FUNCTION {u}{k}",
+    "CREATE FUNCTION {s}.levenshtein(text, int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $2'",
+    "CREATE OPERATOR {s}.{z} (LEFTARG = text, RIGHTARG = text, FUNCTION = {u})",
+    "ALTER TABLE {t} ADD CHECK (coalesce({u}(b::text, 'x')::text, 'x') <> 'never')",
+    "ALTER TABLE {t} ADD COLUMN {c} text GENERATED ALWAYS AS (coalesce({u}(id::text, 'x')::text, 'x')) STORED",
+    "ALTER TABLE {t} ADD COLUMN {c} uuid DEFAULT {u}()",
+    "CREATE INDEX ON {t} (({u}(id::text, 'x')))",
+    "CREATE INDEX ON {t} (({u}(id::text)))",
+    "CREATE VIEW {s}.{n} AS SELECT id, {u}(b, 'x') AS a, {u}() AS b FROM t",
+    "CREATE VIEW {s}.{n} AS SELECT id, {u}(b, 'x') FROM t",
+    "CREATE FUNCTION {s}.{n}(x text DEFAULT {u}('Anna')) RETURNS text LANGUAGE sql AS 'SELECT x'",
     "CREATE OPERATOR {s}.{z} (LEFTARG = int, RIGHTARG = int, FUNCTION = add2, COMMUTATOR = ===)",
     "CREATE OPERATOR {s}.{z} (LEFTARG = int, RIGHTARG = int, FUNCTION = {f}, COMMUTATOR = OPERATOR({s}.{z}))",
     "CREATE OPERATOR {s}.{z} (RIGHTARG = int, FUNCTION = {f})",
@@ -508,7 +526,7 @@ fn column(s: &Session, sql: &str) -> Vec<String> {
     s.query(sql, &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect()
 }
 
-struct Names { tables: Vec<String>, views: Vec<String>, functions: Vec<String>, aggregates: Vec<String>, composites: Vec<String>, enums: Vec<String>, domains: Vec<String>, sequences: Vec<String>, ranges: Vec<String>, operators: Vec<String>, configs: Vec<String>, dictionaries: Vec<String> }
+struct Names { tables: Vec<String>, views: Vec<String>, functions: Vec<String>, aggregates: Vec<String>, composites: Vec<String>, enums: Vec<String>, domains: Vec<String>, sequences: Vec<String>, ranges: Vec<String>, operators: Vec<String>, configs: Vec<String>, dictionaries: Vec<String>, natives: Vec<String> }
 
 fn names(s: &Session) -> Names {
     let list = |sql: &str| column(s, sql);
@@ -526,6 +544,8 @@ fn names(s: &Session) -> Names {
         dictionaries: list("SELECT nspname || '.' || quote_ident(dictname) FROM pg_ts_dict JOIN pg_namespace n ON n.oid = dictnamespace WHERE nspname <> 'pg_catalog' ORDER BY 1"),
         operators: list("SELECT nspname || '.' || oprname || ' (' || CASE oprleft WHEN 0 THEN 'NONE' ELSE format_type(oprleft, NULL) END || ', ' || format_type(oprright, NULL) || ')' \
             FROM pg_operator JOIN pg_namespace n ON n.oid = oprnamespace WHERE nspname <> 'pg_catalog' ORDER BY 1"),
+        natives: list("SELECT nspname || '.' || quote_ident(proname) FROM pg_proc JOIN pg_namespace n ON n.oid = pronamespace WHERE prolang = 13 AND nspname <> 'pg_catalog' \
+            AND (pronargs = 0 OR proargtypes[0] = 25 AND pronargs < 3 AND proargtypes[pronargs - 1] = 25) ORDER BY 1"),
         sequences: list(&format!("SELECT sequence_schema || '.' || sequence_name FROM information_schema.sequences WHERE sequence_schema {user} ORDER BY 1")),
     }
 }
@@ -575,6 +595,8 @@ fn fill(rng: &mut Rng, template: &str, n: &Names) -> String {
             "h" => if n.operators.is_empty() { "<+> (int, int)".into() } else { of(rng, &n.operators) },
             "j" => if n.configs.is_empty() { "simple".into() } else { of(rng, &n.configs) },
             "p" => if n.dictionaries.is_empty() { "simple".into() } else { of(rng, &n.dictionaries) },
+            "a" => rng.pick(&["fuzzystrmatch", "\"uuid-ossp\""]).to_string(),
+            "u" => if n.natives.is_empty() { "public.soundex".into() } else { of(rng, &n.natives) },
             "z" => rng.pick(&["<+>", "@+", "===", "+", "-"]).to_string(),
             "e" => of(rng, &n.enums),
             "o" => of(rng, &n.composites),
@@ -720,6 +742,8 @@ fn check_catalog(s: &Session) -> Result<(), String> {
         "SELECT oprname FROM pg_operator o WHERE oprresult NOT IN (SELECT oid FROM pg_type) OR oprright NOT IN (SELECT oid FROM pg_type) OR oprleft <> 0 AND oprleft NOT IN (SELECT oid FROM pg_type) \
          OR oid > 16383 AND oprcode NOT IN (SELECT oid FROM pg_proc) OR oprcom <> 0 AND NOT EXISTS (SELECT 1 FROM pg_operator c WHERE c.oid = o.oprcom AND c.oprcom = o.oid) \
          OR oprnegate <> 0 AND NOT EXISTS (SELECT 1 FROM pg_operator c WHERE c.oid = o.oprnegate AND c.oprnegate = o.oid)",
+        "SELECT proname FROM pg_proc p WHERE prolang = 13 AND oid > 16383 AND NOT EXISTS (SELECT 1 FROM pg_depend d JOIN pg_extension e ON e.oid = refobjid WHERE classid = 1255 AND objid = p.oid AND refclassid = 3079)",
+        "SELECT extname FROM pg_extension WHERE extnamespace NOT IN (SELECT oid FROM pg_namespace) OR extowner NOT IN (SELECT oid FROM pg_roles)",
         "SELECT mapcfg FROM pg_ts_config_map WHERE mapcfg NOT IN (SELECT oid FROM pg_ts_config) OR mapdict NOT IN (SELECT oid FROM pg_ts_dict)",
         "SELECT dictname FROM pg_ts_dict WHERE dicttemplate NOT IN (SELECT oid FROM pg_ts_template) OR dictnamespace NOT IN (SELECT oid FROM pg_namespace)",
         "SELECT cfgname FROM pg_ts_config WHERE oid > 16383 AND oid::regconfig::text::regconfig <> oid::regconfig",
@@ -746,7 +770,7 @@ fn numbers(s: &Session) -> Result<std::collections::BTreeSet<String>, String> {
     let list = "SELECT 'c', oid, relkind::text FROM pg_class UNION ALL SELECT 't', oid, typtype::text FROM pg_type UNION ALL SELECT 'p', oid, prokind::text FROM pg_proc \
                 UNION ALL SELECT 'r', oid, contype::text FROM pg_constraint WHERE contype <> 'n' UNION ALL SELECT 'g', oid, '' FROM pg_trigger \
                 UNION ALL SELECT 'n', oid, '' FROM pg_namespace UNION ALL SELECT 'l', oid, '' FROM pg_collation UNION ALL SELECT 'y', oid, '' FROM pg_policy UNION ALL SELECT 'o', oid, '' FROM pg_operator \
-                UNION ALL SELECT 'f', oid, '' FROM pg_ts_config UNION ALL SELECT 'd', oid, '' FROM pg_ts_dict";
+                UNION ALL SELECT 'e', oid, '' FROM pg_extension WHERE oid > 16383 UNION ALL SELECT 'f', oid, '' FROM pg_ts_config UNION ALL SELECT 'd', oid, '' FROM pg_ts_dict";
     Ok(read(s, list)?.into_iter().collect())
 }
 
@@ -780,6 +804,9 @@ fn definitions(s: &Session) -> Result<String, String> {
         "SELECT mapcfg, maptokentype, mapseqno, mapdict FROM pg_ts_config_map WHERE mapcfg > 16383",
         "SELECT dictname, dictnamespace::regnamespace::text, dicttemplate, dictinitoption, obj_description(oid, 'pg_ts_dict') FROM pg_ts_dict WHERE oid > 16383",
         "SELECT cfgowner AS x_privileges, oid FROM pg_ts_config WHERE oid > 16383 UNION ALL SELECT dictowner, oid FROM pg_ts_dict WHERE oid > 16383",
+        "SELECT extname, extnamespace::regnamespace::text, extversion, obj_description(oid, 'pg_extension') FROM pg_extension",
+        "SELECT extowner AS x_privileges, oid FROM pg_extension",
+        "SELECT classid, objid, refobjid FROM pg_depend WHERE refclassid = 3079",
         "SELECT * FROM pg_policies",
         "SELECT schemaname, viewname, definition FROM pg_views WHERE schemaname NOT IN ('pg_catalog', 'information_schema')",
     ] {
@@ -877,7 +904,9 @@ fn round(seed: u64) -> Result<usize, String> {
             let mut known = numbers(&s)?;
             for _ in 0..25 {
                 let template = rng.pick(CHANGES);
-                let sql = fill(&mut rng, template, &names(&s));
+                let now = names(&s);
+                let sql = fill(&mut rng, template, &now);
+                let natives = &now.natives;
                 let fail = |what: String| Err(format!("{what}\n  after: {sql}\n  history:\n    {}", history.join(";\n    ")));
                 let undo = rng.next(4) == 0 && !sql.contains("search_path");
                 if std::env::var_os("JADEITE_DDL_LOG").is_some() {
@@ -901,6 +930,7 @@ fn round(seed: u64) -> Result<usize, String> {
                 if let Err(e) = &result
                     && owner && e.sqlstate() == "42501" && !limited(e)
                     && !["OWNER TO", "OWNED BY other"].iter().any(|w| sql.contains(w))
+                    && !(sql.starts_with("ALTER FUNCTION") && natives.iter().any(|f| sql.contains(f.as_str()))) // funkcje rozszerzenia należą do administratora
                 {
                     return fail(format!("the owner is refused: {e}"));
                 }

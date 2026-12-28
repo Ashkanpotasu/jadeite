@@ -2031,3 +2031,15 @@ Decyzje właściciela: generator jOOQ ma w 0.15.0 sam dopisywać rzutowanie (`bi
 - Testy: `tests/inheritance.rs` (losowo: zmiana całej rodziny wobec `ONLY` na każdej tabeli osobno w drugiej bazie), rodziny w `differential.rs`, `schema_changes.rs` i `corruption.rs`, Java `InheritanceTest`, plik `format31_inherits.jdt`, sonda `inheritance.sql`.
 - Długi przebieg `schema_changes.rs`: 4 × 50 rund, ziarna 271000, 271100, 271200 i 271300, bez błędów.
 - Szybkość wobec wersji sprzed kroku (`jdbc/benchmark` i `bench.rs`, 5 przebiegów na zmianę, mediany): bez zmian, wszystko w granicach ±4%.
+
+## 27d1: rozszerzenia, `uuid-ossp` i `fuzzystrmatch` (28 grudnia 2026)
+
+- **Co to jest**: jak zależność w Mavenie, tylko dodawana do bazy. `CREATE EXTENSION fuzzystrmatch` włącza zestaw gotowych funkcji, a `DROP EXTENSION` go wyłącza.
+- **Pomysł**: kod rozszerzeń jest w bibliotece zawsze, ale jego funkcje trafiają do katalogu dopiero przy `CREATE EXTENSION`, i to jako zwykłe funkcje użytkownika. Zamiast treści mają nazwę funkcji w Ruście (`fuzzystrmatch/soundex`), jak metoda `native` w Javie. Dzięki temu uprawnienia, schematy, zależności widoków i indeksów działają bez osobnego kodu.
+- **Szybkość**: wywołanie nie przechodzi przez drogę funkcji użytkownika (bez osobnego kontekstu i planu treści), tylko działa jak funkcja wbudowana (`Scalar::Native`), więc jest też liczone przy wyborze indeksu.
+- **Własność**: jak w PostgreSQL funkcje należą do administratora, a samo rozszerzenie do roli, która je włączyła. Dlatego zwykła rola może usunąć całe rozszerzenie, ale nie zmieni jednej jego funkcji.
+- **Algorytmy** są napisane od nowa według reguł, bez kopiowania kodu PostgreSQL. `uuid_generate_v1` używa losowego numeru zamiast adresu karty sieciowej (nie zdradza komputera). Nowa zależność: `sha1` (dla `uuid_generate_v5`), z tej samej rodziny co `sha2`.
+- **Świadoma różnica**: w zapisanych wyrażeniach jest sama nazwa funkcji, więc gdy użytkownik ma już własną funkcję o tej samej nazwie i używa jej w zapisanym wyrażeniu, `CREATE EXTENSION` albo `SET SCHEMA`, które zmieniłyby jego sens, dają 0A000.
+- **Błąd znaleziony przez testy losowe**: `pg_extension` wskazywało schemat `public` dla wbudowanego `vector` także po usunięciu tego schematu.
+- Testy: `tests/extensions.rs`, rozszerzenia w `schema_changes.rs`, `corruption.rs` i `extreme_arguments.rs`, Java `FlywayTest`, plik `format31_extensions.jdt`, sonda `extensions.sql`.
+- Długi przebieg `schema_changes.rs`: 4 × 50 rund, ziarna 274100, 274200, 274300 i 274400, bez błędów.

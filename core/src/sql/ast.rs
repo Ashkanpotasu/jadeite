@@ -206,6 +206,24 @@ pub enum CommentOn {
     Text(What, ObjectName),
     Role(RoleSpec),
     Policy(Name, ObjectName),
+    Extension(Name),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateExtension {
+    pub name: Name,
+    pub if_not_exists: bool,
+    pub schema: Option<Name>,
+    pub version: Option<Name>,
+}
+
+/// `ALTER EXTENSION`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExtensionAction {
+    Update(Option<Name>),
+    SetSchema(Name),
+    /// `ADD` i `DROP` obiektu.
+    Member,
 }
 
 /// Rola w instrukcji: nazwa albo `CURRENT_USER`/`CURRENT_ROLE` i `SESSION_USER`.
@@ -618,8 +636,9 @@ pub enum Statement {
     RenameRoutine { target: FunctionRef, kind: RoutineKind, to: Name },
     /// `ALTER FUNCTION ... SECURITY DEFINER`, `STRICT`, `IMMUTABLE`...
     AlterRoutine { target: FunctionRef, kind: RoutineKind, if_exists: bool, options: RoutineOptions },
-    /// Rozszerzenie wbudowane (`vector`, `plpgsql`): instrukcja nic nie robi.
-    CreateExtension,
+    CreateExtension(CreateExtension),
+    AlterExtension { name: Name, action: ExtensionAction },
+    DropExtension { names: Vec<Name>, if_exists: bool, cascade: bool },
     /// Instrukcja, która w Jadeite nic nie zmienia (np. `SET LOGGED`): sprawdza tylko, czy obiekt istnieje.
     NoEffect { on: Option<CommentOn>, if_exists: bool },
     CreateTableAs(Box<CreateTableAs>),
@@ -2139,6 +2158,8 @@ pub enum Language {
     PlPgSql,
     /// Bez treści: agregat.
     Internal,
+    /// Funkcja rozszerzenia, napisana w Ruście ([`super::extension`]).
+    Native,
 }
 
 /// Obietnica autora funkcji, kiedy jej wynik może się zmienić.

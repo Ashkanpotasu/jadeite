@@ -89,6 +89,7 @@ pub enum Kind {
     Operator,
     TextConfig,
     TextDictionary,
+    Extension,
     Schema,
     Database,
 }
@@ -110,6 +111,7 @@ impl Kind {
             Kind::Operator => "operator",
             Kind::TextConfig => "text search configuration",
             Kind::TextDictionary => "text search dictionary",
+            Kind::Extension => "extension",
             Kind::Schema => "schema",
             Kind::Database => "database",
         }
@@ -128,7 +130,7 @@ impl Kind {
             Kind::Type | Kind::Domain => USAGE,
             Kind::Schema => USAGE | CREATE,
             Kind::Database => CREATE | CONNECT | TEMP,
-            Kind::Collation | Kind::Operator | Kind::TextConfig | Kind::TextDictionary => 0,
+            Kind::Collation | Kind::Operator | Kind::TextConfig | Kind::TextDictionary | Kind::Extension => 0,
         }
     }
 }

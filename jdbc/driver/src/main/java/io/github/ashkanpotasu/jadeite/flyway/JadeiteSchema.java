@@ -103,6 +103,11 @@ final class JadeiteSchema extends Schema<JadeiteDatabase, JadeiteTable> {
                 "SELECT table_name FROM information_schema.views WHERE table_schema = ? ORDER BY table_name", name)) {
             jdbcTemplate.execute("DROP VIEW IF EXISTS " + database.quote(name, v) + " CASCADE");
         }
+        // przed funkcjami, bo tych z rozszerzenia nie da się usunąć osobno; vector jest wbudowany
+        for (String e : jdbcTemplate.queryForStringList("SELECT extname FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n"
+                + " ON n.oid = e.extnamespace WHERE nspname = ? AND extname <> 'vector'", name)) {
+            jdbcTemplate.execute("DROP EXTENSION IF EXISTS " + database.quote(e) + " CASCADE");
+        }
         // operator wbudowanej funkcji nie zniknie razem z funkcjami
         for (String o : operators()) {
             jdbcTemplate.execute("DROP OPERATOR IF EXISTS " + o + " CASCADE");

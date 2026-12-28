@@ -5,7 +5,7 @@
 use super::super::ast::{Alter, AlterTypeAction, AstReturnType, AttributeAction, AttributeSpec, ColumnSpec, CommentOn, Copy, CreateTable, FunctionArg, FunctionRef, Name, ObjectName, References, Reindex, RoutineKind, SchemaObjKind, Statement, TypeName};
 use super::super::catalog::{Table, UserType};
 use super::super::exec::Env;
-use super::super::{ddl, operator, routine};
+use super::super::{ddl, extension, operator, routine};
 use super::*;
 use crate::pager::WriteView;
 
@@ -345,8 +345,14 @@ impl Rules<'_, '_> {
                 let o = self.text(*what, n)?;
                 self.own_and_rename(o, false)
             }
+            CommentOn::Extension(n) => self.own_extension(n),
             CommentOn::Role(_) => Ok(()), // sprawdza `roles::change`
         }
+    }
+
+    fn own_extension(&mut self, n: &Name) -> Result<()> {
+        let o = extension::object(&n.text);
+        if catalog::has_key(&mut *self.w, &o.key)? { self.own(&o) } else { Ok(()) }
     }
 
     /// Część relacji: PostgreSQL mówi wtedy o „relacji”, nie o tabeli.
@@ -411,7 +417,16 @@ impl Rules<'_, '_> {
             | Statement::ReassignOwned { .. }
             | Statement::DropOwned { .. }
             | Statement::Owner { .. } => Ok(()),
-            Statement::CreateExtension | Statement::NoEffect { on: None, .. } => Ok(()),
+            Statement::NoEffect { on: None, .. } => Ok(()),
+            Statement::CreateExtension(c) => {
+                if extension::is_built_in(&c.name.text) || self.has(&Object::database(), CREATE) || catalog::has_key(&mut *self.w, &extension::key(&c.name.text))? {
+                    return Ok(());
+                }
+                let e = sql_err("42501", format!("permission denied to create extension \"{}\"", c.name.text));
+                Err(e.with_hint("Must have CREATE privilege on current database to create this extension."))
+            }
+            Statement::AlterExtension { name, .. } => self.own_extension(name),
+            Statement::DropExtension { names, .. } => names.iter().try_for_each(|n| self.own_extension(n)),
             Statement::NoEffect { on: Some(on), .. } | Statement::Comment { on, .. } => self.comment(on),
             Statement::Copy(c) => match c.file {
                 Some(_) => self.superuser(copy_file(c)),

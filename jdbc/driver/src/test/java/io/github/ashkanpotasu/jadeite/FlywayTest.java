@@ -83,6 +83,8 @@ class FlywayTest {
                 CREATE FUNCTION near(a int, b int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT abs(a - b) <= 1; $$;
                 CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = near, COMMUTATOR = ===);
                 CREATE OPERATOR public.<~?> (LEFTARG = int, RIGHTARG = int, FUNCTION = int4eq);
+                CREATE EXTENSION fuzzystrmatch;
+                CREATE VIEW sounds AS SELECT soundex('a') AS s;
                 CREATE TEXT SEARCH DICTIONARY own_words (TEMPLATE = simple, StopWordList = 'i; oraz');
                 CREATE TEXT SEARCH CONFIGURATION own (COPY = english);
                 ALTER TEXT SEARCH CONFIGURATION own ALTER MAPPING FOR asciiword WITH own_words;

@@ -33,6 +33,10 @@ fn block(state: &mut [u32; 4], chunk: &[u8; 64]) {
 
 /// Skrót zapisany szesnastkowo małymi literami.
 pub fn hex(data: &[u8]) -> String {
+    digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn digest(data: &[u8]) -> [u8; 16] {
     let mut state = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
     let (blocks, rest) = data.as_chunks::<64>();
     blocks.iter().for_each(|b| block(&mut state, b));
@@ -43,7 +47,7 @@ pub fn hex(data: &[u8]) -> String {
     let end = if rest.len() < 56 { 64 } else { 128 };
     tail[end - 8..end].copy_from_slice(&(data.len() as u64).wrapping_mul(8).to_le_bytes());
     tail[..end].as_chunks::<64>().0.iter().for_each(|b| block(&mut state, b));
-    state.iter().flat_map(|s| s.to_le_bytes()).map(|b| format!("{b:02x}")).collect()
+    std::array::from_fn(|i| state[i / 4].to_le_bytes()[i % 4])
 }
 
 #[cfg(test)]

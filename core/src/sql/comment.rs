@@ -178,6 +178,7 @@ pub fn set(w: &mut WriteView, env: Env, on: &CommentOn, text: Option<&str>) -> R
         }
         CommentOn::Policy(name, table) => super::policy::comment(w, env, name, table, text),
         CommentOn::Role(role) => super::roles::change::comment(w, env, role, text),
+        CommentOn::Extension(name) => super::extension::comment(w, name, text),
         CommentOn::Routine(target, kind) => {
             let mut f = routine::resolve_target(w, env, target, *kind)?.ok_or_else(|| routine::missing(target, *kind))?;
             f.comment = text;
@@ -224,6 +225,7 @@ fn found(w: &mut WriteView, env: Env, on: &CommentOn) -> Result<()> {
         CommentOn::Routine(target, kind) => routine::resolve_target(w, env, target, *kind)?.map(drop).ok_or_else(|| routine::missing(target, *kind)),
         CommentOn::Operator(target) => operator::required(w, env, target).map(drop),
         CommentOn::Text(what, n) => tsobject::required(w, env, *what, n).map(drop),
+        CommentOn::Extension(n) => super::extension::required(w, n).map(drop),
         // te miejsca mają tylko komentarze
         CommentOn::Column(..) | CommentOn::Constraint(..) | CommentOn::Trigger(..) | CommentOn::DomainConstraint(..) | CommentOn::Role(_) | CommentOn::Policy(..) => Ok(()),
     }

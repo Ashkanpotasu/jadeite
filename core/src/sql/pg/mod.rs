@@ -27,6 +27,7 @@ use super::ast::{ObjectName, TypeName, Volatility};
 use super::catalog::{self, FIRST_OID, Index, Sequence, Table, Types, View};
 use super::collation::CollationDef;
 use super::operator::Operator;
+use super::extension::Extension;
 use super::oid::{Reg, RegKind};
 use super::parser::{self, quote_ident_strict as quote_ident};
 use super::privileges::{AccessMap, Object};
@@ -72,6 +73,7 @@ pub enum Class {
     Operator,
     TextConfig,
     TextDictionary,
+    Extension,
 }
 
 /// Co stoi za wierszem `pg_class`.
@@ -210,6 +212,8 @@ pub struct Dump {
     pub functions: Vec<Function>,
     /// Operatory użytkownika z numerami.
     pub operators: Vec<(u32, Operator)>,
+    /// Włączone rozszerzenia z numerami.
+    pub extensions: Vec<(u32, Extension)>,
     pub types: Types,
     pub collations: Vec<CollationDef>,
     pub relations: Vec<Relation>,
@@ -294,6 +298,9 @@ impl Dump {
         }
         for o in super::operator::load(&mut *p)? {
             d.operators.push((n.own(Class::Operator, key(&o.schema, &o.signature()), o.oid), o));
+        }
+        for e in super::extension::load(&mut *p)? {
+            d.extensions.push((n.own(Class::Extension, e.name.clone(), e.oid), e));
         }
         for (class, what) in [(Class::TextConfig, What::Configuration), (Class::TextDictionary, What::Dictionary)] {
             for (s, name, oid) in d.types.texts.list(what) {

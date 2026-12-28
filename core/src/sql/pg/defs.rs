@@ -306,7 +306,11 @@ impl Dump {
         if let Some(r) = self.result(f) {
             out += &format!(" RETURNS {r}\n");
         }
-        out += if f.language == Language::Sql { " LANGUAGE sql\n" } else { " LANGUAGE plpgsql\n" };
+        out += match f.language {
+            Language::Sql => " LANGUAGE sql\n",
+            Language::Native => " LANGUAGE c\n",
+            _ => " LANGUAGE plpgsql\n",
+        };
         let volatility = match f.volatility {
             Volatility::Immutable => " IMMUTABLE",
             Volatility::Stable => " STABLE",
@@ -321,7 +325,8 @@ impl Dump {
         while f.body.contains(&tag) {
             tag.insert(tag.len() - 1, 'x');
         }
-        out + &format!("AS {tag}{}{tag}\n", f.body)
+        let library = f.extension().map_or(String::new(), |e| format!("'$libdir/{e}', "));
+        out + &format!("AS {library}{tag}{}{tag}\n", f.source())
     }
 
     /// `PARTITION BY ...` bez dwóch pierwszych słów.

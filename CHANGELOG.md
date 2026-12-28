@@ -21,6 +21,10 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - Queries, `UPDATE`, `DELETE`, `MERGE` and `TRUNCATE` on the parent include the rows of its children; `ONLY vehicle` leaves them out, and `tableoid::regclass` shows where a row lives.
   - A table can have several parents and its own children. `ALTER TABLE` on the parent changes the children too, `ALTER TABLE ... INHERIT` and `NO INHERIT` connect and disconnect existing tables, and `CHECK (...) NO INHERIT` stays on one table.
   - `pg_dump` files with `INHERITS` load, Flyway `clean` and Liquibase `dropAll` drop such tables.
+- **Extensions**: `CREATE EXTENSION`, `ALTER EXTENSION ... UPDATE | SET SCHEMA`, `DROP EXTENSION` and `COMMENT ON EXTENSION`, with `pg_extension` and `pg_available_extensions`. The extensions are part of Jadeite, so there is nothing to install, but as in PostgreSQL their functions exist only after `CREATE EXTENSION`.
+  - `uuid-ossp`: `uuid_generate_v1`, `v1mc`, `v3`, `v4`, `v5` and the namespace constants. Version 1 uses a random node instead of the MAC address of the computer.
+  - `fuzzystrmatch`: `levenshtein`, `levenshtein_less_equal`, `soundex`, `difference`, `metaphone`, `dmetaphone`, `dmetaphone_alt` and `daitch_mokotoff`.
+  - `pg_dump` files with these extensions load, and Flyway `clean` drops them.
 
 ### Changed
 

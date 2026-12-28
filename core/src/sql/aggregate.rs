@@ -11,6 +11,7 @@ use super::ast::{AggSpec, ArgMode, CreateAggregate, Expr, Name, ObjectName, Retu
 use super::catalog;
 use super::collation::{Collation, Derivation};
 use super::exec::{Env, set_detail};
+use super::func::Scalar;
 use super::expr::{self, AggKind, Aggregate, Binder, Bound, Session, Ty, Typed, coerce, typed};
 use super::plan::SortKey;
 use super::privileges;
@@ -329,6 +330,14 @@ fn step(w: &mut WriteView, env: Env, schema: &str, name: &ObjectName, args: &[St
         match bind_step(&Binder::plain(&[], env.now, Some(&session)), schema, &step, row) {
             Ok((e, ty, _)) => {
                 let Ty::Is(returns) = ty else { return Err(sql_err("XX000", "a step of an aggregate has no type")) };
+                if let Bound::Call(c) = &e
+                    && let Scalar::Native { def, .. } = c.f
+                    && let Some(at) = def.args.iter().zip(takes).position(|(want, given)| !same(*given, want.1))
+                {
+                    let mut e = sql_err_at("42804", format!("function {} requires run-time type coercion", name.name.text), name.pos());
+                    set_detail(&mut e, format!("Argument {} has type {}.", at + 1, enum_type::display_type_name(takes[at])));
+                    return Err(e);
+                }
                 if let Bound::User(c) = &e {
                     if let Some(at) = c.func.types().zip(takes).position(|(want, given)| !same(*given, want)) {
                         let mut e = sql_err_at("42804", format!("function {} requires run-time type coercion", c.func.display_signature()), name.pos());

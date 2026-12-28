@@ -25,10 +25,12 @@ use super::plan::{self, Context};
 use super::plpgsql;
 use super::record::{self, Shape};
 use super::roles;
+use super::extension;
+use super::func::{self, Scalar};
 use super::run::{Cx, Query};
 use super::settings::Settings;
 use super::types::{DataType, Value, can_cast, cast};
-use super::{Shared, collation::Derivation, view};
+use super::{Shared, collation::{Collation, Derivation}, view};
 use crate::btree::Source;
 use crate::error::{Error, Result, no_match, sql_err, sql_err_at};
 use crate::interrupt;
@@ -206,6 +208,7 @@ enum Code {
     SqlMany(Vec<Parsed>),
     PlPgSql(Box<plpgsql::Code>),
     Aggregate(Box<Definition>),
+    Native(&'static extension::Def),
 }
 
 /// Co znaczy nazwa, która jest i kolumną, i zmienną funkcji.
@@ -336,6 +339,10 @@ impl Function {
                 e.add_context(ctx)
             })?,
             Language::Internal => return Err(sql_err("XX000", "an aggregate has no body")),
+            Language::Native => {
+                let def = extension::function(&body).ok_or_else(|| sql_err("XX000", format!("unknown function of an extension: {body}")))?;
+                (Code::Native(def), false, Vec::new(), Vec::new())
+            }
             Language::PlPgSql => {
                 let c = parser::plpgsql::parse(&body, &head)?;
                 let (dw, calls, tables) = (c.has_writes, c.calls.clone(), c.tables.clone());
@@ -396,6 +403,25 @@ impl Function {
 
     pub fn aggregate(&self) -> Option<&Definition> {
         if let Code::Aggregate(d) = &self.code { Some(d) } else { None }
+    }
+
+    /// Funkcja rozszerzenia.
+    pub fn native(&self) -> Option<&'static extension::Def> {
+        if let Code::Native(d) = self.code { Some(d) } else { None }
+    }
+
+    /// Rozszerzenie, do którego funkcja należy.
+    pub fn extension(&self) -> Option<&str> {
+        self.native().and_then(|_| self.body.split('/').next())
+    }
+
+    /// Treść do pokazania (`pg_proc.prosrc`).
+    pub fn source(&self) -> &str {
+        match &self.code {
+            Code::Aggregate(_) => "aggregate_dummy",
+            Code::Native(d) => d.symbol,
+            _ => &self.body,
+        }
     }
 
     pub fn is_aggregate(&self) -> bool {
@@ -943,6 +969,12 @@ pub fn bind_procedure(b: &Binder, name: &ObjectName, args: &[Expr], variadic: bo
 
 /// Wywołanie `func`, która zwraca jedną wartość.
 pub fn value(func: Arc<Function>, args: Vec<Bound>) -> Typed {
+    if let Some(def) = func.native() {
+        // nie potrzebuje bazy ani osobnego kontekstu, więc działa jak funkcja wbudowana
+        let f = Scalar::Native { def, volatile: func.volatility == Volatility::Volatile };
+        let call = func::Call { f, args, collation: Collation::default(), stable: func.volatility != Volatility::Immutable };
+        return typed(Bound::Call(Box::new(call)), Ty::Is(func.returns));
+    }
     if func.return_type == ReturnType::Record {
         let shape = func.row_shape();
         return (Bound::User(Box::new(UserCall { func, args })), Ty::Is(shape.data_type()), Derivation::Fields(shape));
@@ -1313,7 +1345,7 @@ impl<'a> Host<'a> {
                 let rows = host.run_many(source, settings, f, stmts, args, now, base, false);
                 rows.map(|r| r.into_iter().next().unwrap_or_else(|| vec![Value::Null; f.outs.len()]))
             }
-            Code::Sql(_) | Code::Aggregate(_) => unreachable!("procedures are kept as a list of statements"),
+            Code::Sql(_) | Code::Aggregate(_) | Code::Native(_) => unreachable!("procedures are kept as a list of statements"),
         }
         .map_err(without_position)
     }
@@ -1355,6 +1387,7 @@ impl<'a> Host<'a> {
                 rows.map(|r| r.into_iter().next().and_then(|row| row.into_iter().next()).unwrap_or(Value::Null))
             }
             Code::PlPgSql(code) => plpgsql::call(&host, source, settings, f, code, args, now, base),
+            Code::Native(def) => (def.eval)(&args),
             Code::Aggregate(_) => Err(not_a_call(f)),
         }
         .map_err(without_position)
@@ -1379,6 +1412,7 @@ impl<'a> Host<'a> {
             Code::Sql(parsed) => host.run_rows(source, settings, f, parsed, args, now, base, ro),
             Code::SqlMany(stmts) => host.run_many(source, settings, f, stmts, args, now, base, ro),
             Code::PlPgSql(code) => plpgsql::call_rows(&host, source, settings, f, code, args, now, base),
+            Code::Native(def) => (def.eval)(&args).map(|v| vec![vec![v]]),
             Code::Aggregate(_) => Err(not_a_call(f)),
         }
         .map_err(without_position)
@@ -1852,6 +1886,9 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     let mut variants = catalog::load_functions(&mut *w, &schema, &name.name.text)?;
     let old = variants.iter().position(|f| f.types().eq(new.types())).map(|i| variants.swap_remove(i));
     if let Some(old) = &old {
+        if let Some(e) = old.extension() {
+            return Err(sql_err_at("0A000", format!("cannot replace function {} because it belongs to extension {e}", old.display_signature()), name.pos()));
+        }
         if !c.or_replace {
             let kind = if new.is_procedure() { "procedure" } else { "function" };
             return Err(sql_err_at("42723", format!("{kind} \"{}\" already exists with same argument types", name.name.text), name.pos()));
@@ -1907,7 +1944,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateFunction) -> Result<()> {
     match &new.code {
         // jak w PostgreSQL: błąd w treści wyjdzie dopiero przy wywołaniu
         _ if !checked => {}
-        Code::Aggregate(_) => {}
+        Code::Aggregate(_) | Code::Native(_) => {}
         Code::Sql(parsed) => {
             let (_, columns) = plan::select(Context { vars: Some(&new.vars), ..env.context(&session) }, query(parsed), &[]).map_err(without_position)?;
             check_result(&new, &columns)?;
@@ -1962,6 +1999,9 @@ pub fn alter(w: &mut WriteView, env: Env, target: &FunctionRef, kind: RoutineKin
     }
     if options.rows && !f.set {
         return Err(sql_err("22023", "ROWS is not applicable when function does not return a set"));
+    }
+    if f.native().is_some() && options.strict == Some(false) {
+        return Err(sql_err_at("0A000", format!("function {} of an extension must be strict", f.display_signature()), target.name.pos()));
     }
     let before = (f.volatility, f.strict);
     f.volatility = options.volatility.unwrap_or(f.volatility);
@@ -2176,6 +2216,7 @@ pub fn drop_functions(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exis
             let e = sql_err_at("42809", format!("{} is an aggregate function", f.signature()), target.name.pos());
             return Err(e.with_hint("Use DROP AGGREGATE to drop aggregate functions."));
         }
+        extension::check_drop(&f)?;
         drop_dependents(w, env, &f, cascade)?;
         catalog::drop_function(w, &f)?;
     }
@@ -2249,11 +2290,12 @@ impl Dependent {
 }
 
 /// Czy wyrażenie woła tę funkcję (także przez wartość domyślną parametru innej)?
-fn calls_function(e: &Bound, signature: &str) -> bool {
+fn calls_function(e: &Bound, f: &Function, signature: &str) -> bool {
     e.any(&|e| {
         matches!(e, Bound::User(c) if c.func.qualified_signature() == signature)
-            || matches!(e, Bound::DomainCheck(d) if d.checks.any(&|b| calls_function(b, signature)))
-            || e.any_check(&|b| calls_function(b, signature))
+            || matches!(e, Bound::Call(c) if matches!(c.f, Scalar::Native { def, .. } if f.native() == Some(def)))
+            || matches!(e, Bound::DomainCheck(d) if d.checks.any(&|b| calls_function(b, f, signature)))
+            || e.any_check(&|b| calls_function(b, f, signature))
     })
 }
 
@@ -2280,7 +2322,7 @@ impl Target<'_> {
         Ok(match self {
             Target::Function(f) => {
                 let signature = f.qualified_signature();
-                bound.iter().any(|e| calls_function(e, &signature))
+                bound.iter().any(|e| calls_function(e, f, &signature))
             }
             Target::Operator(o) => operators.contains(&o.key()),
             Target::Text(key) | Target::PrimaryKey(key) => operators.contains(*key),

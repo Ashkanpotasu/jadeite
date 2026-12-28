@@ -13,6 +13,7 @@ use super::collation::{self, Collation, CollationDef, Provider};
 use super::composite::{self, Attribute, CompositeDef};
 use super::domain::{self, DomainCheck, DomainDef};
 use super::enum_type::{self, EnumDef, EnumLabel};
+use super::extension;
 use super::geo::GeoKind;
 use super::geofn;
 use super::exec::{self, Checks, Moment, ColumnInfo, Env, add_index_entry, bind_checks, bind_generated, checked_entries, checked_key, default_expr, index_key_text, key_text, set_detail};
@@ -150,7 +151,9 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
         // wielozakres może leżeć w innym schemacie niż jego zakres
         let apart = |r: &RangeDef| r.schema != *s && r.multi_schema == *s;
         types.ranges.extend(catalog::load_all_types(&mut *w)?.ranges.into_iter().filter(apart));
+        let extensions = extension::in_schema(&mut *w, s)?;
         let empty = views.is_empty()
+            && extensions.is_empty()
             && tables.is_empty()
             && sequences.is_empty()
             && functions.is_empty()
@@ -159,7 +162,7 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
             && texts.is_empty()
             && types.len() == 0;
         if !empty && !cascade {
-            let mut details = Vec::new();
+            let mut details: Vec<_> = extensions.iter().map(|e| format!("extension {} depends on schema {s}", e.name)).collect();
             for v in &views {
                 let kind = if v.materialized { "materialized view" } else { "view" };
                 details.push(format!("{kind} {} depends on schema {s}", catalog::display_object(s, &v.name)));
@@ -170,7 +173,7 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
             for seq in &sequences {
                 details.push(format!("sequence {} depends on schema {s}", catalog::display_object(s, &seq.name)));
             }
-            for f in &functions {
+            for f in functions.iter().filter(|f| f.extension().is_none()) {
                 details.push(format!("function {} depends on schema {s}", f.display_signature()));
             }
             for c in &collations {
@@ -203,6 +206,7 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
 
 /// Usuwa wszystko, co leży w schemacie (`CASCADE`); sam wpis schematu zostaje.
 pub(super) fn drop_schema_contents(w: &mut WriteView, env: Env, s: &str, pos: usize) -> Result<()> {
+    extension::drop_in_schema(w, env, s)?;
     let views = catalog::load_views_in(&mut *w, s)?;
     let tables = catalog::load_tables_in(&mut *w, s)?;
     let sequences = catalog::load_sequences_in(&mut *w, s)?;
@@ -422,6 +426,7 @@ pub fn alter_schema_rename(w: &mut WriteView, env: Env, old: &Name, new: &Name) 
     }
     operator::schema_renamed(w, old_s, new_s)?;
     tsobject::schema_renamed(w, old_s, new_s)?;
+    extension::schema_renamed(w, old_s, new_s)?;
     // Przenieś widoki i zaktualizuj schematy funkcji wyzwalaczy
     for mut v in views {
         let in_old = v.schema == *old_s;

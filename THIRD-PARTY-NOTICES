@@ -1379,6 +1379,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
+sha1 0.11.0 (MIT) – https://github.com/RustCrypto/hashes
 sha2 0.11.3 (MIT) – https://github.com/RustCrypto/hashes
 
 ------------------------------------------------------------------------------

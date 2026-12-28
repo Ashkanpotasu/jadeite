@@ -70,6 +70,7 @@ use super::inherit;
 use super::gin::Ops;
 use super::gist;
 use super::hnsw;
+use super::extension::{self, EXTENSION_TAG};
 use super::operator::{self, OPERATOR_TAG, Operators};
 use super::parser::parse_expr;
 use super::partition::{Above, Bounds, Child, Key, Leaves, Level, Limit, MAX_LEVELS, Scheme, Step as Below, matching_index};
@@ -215,6 +216,8 @@ const FUNCTION_VERSION: u8 = 4;
 const LANGUAGE_SQL: u8 = 1;
 const LANGUAGE_PLPGSQL: u8 = 2;
 const LANGUAGE_AGGREGATE: u8 = 3;
+/// Funkcja rozszerzenia; treścią jest `rozszerzenie/id` ([`super::extension::Def`]).
+const LANGUAGE_NATIVE: u8 = 4;
 /// Flaga obok `STRICT` (1): funkcja nic nie zwraca, więc typu wyniku w opisie nie ma.
 const RETURNS_VOID: u8 = 2;
 /// Flaga obok `STRICT` (1): funkcja wyzwalacza (`RETURNS trigger`).
@@ -1549,6 +1552,7 @@ pub(super) fn kind_of_key(key: &[u8]) -> Option<Kind> {
         OPERATOR_TAG => Kind::Operator,
         tsobject::CONFIG_TAG => Kind::TextConfig,
         tsobject::DICTIONARY_TAG => Kind::TextDictionary,
+        EXTENSION_TAG => Kind::Extension,
         9 => Kind::Schema,
         _ => return None,
     })
@@ -1568,7 +1572,7 @@ pub(super) fn parts_of_key(key: &[u8]) -> Result<(&str, &[u8])> {
 
 /// Schemat obiektu spod tego klucza; `None` = to sam schemat albo baza.
 pub(super) fn schema_of_key(key: &[u8]) -> Option<&str> {
-    kind_of_key(key).filter(|k| *k != Kind::Schema)?;
+    kind_of_key(key).filter(|k| !matches!(k, Kind::Schema | Kind::Extension))?;
     split_key(key, key[0]).ok().map(|(schema, _)| schema)
 }
 
@@ -1585,7 +1589,7 @@ pub(super) fn describe_key(p: &mut dyn PageRead, key: &[u8]) -> Result<String> {
             format!("policy {} on table {}", n.policy, display_object(n.schema, n.table))
         }
         None => format!("database {}", super::system::CATALOG),
-        Some(Kind::Schema) => format!("schema {}", String::from_utf8_lossy(&key[1..])),
+        Some(kind @ (Kind::Schema | Kind::Extension)) => format!("{} {}", kind.shown(), String::from_utf8_lossy(&key[1..])),
         Some(Kind::Operator) => {
             let found = operator::load(p)?.into_iter().find(|o| o.key() == key);
             found.map_or_else(|| "operator".into(), |o| format!("operator {}", o.signature()))
@@ -2314,6 +2318,7 @@ pub fn check_oids(pager: &mut dyn PageRead, tables: &mut [Table], types: Types) 
     all.extend(load_all_functions(&mut *pager)?.iter().map(|f| f.oid));
     all.extend(load_all_collations(&mut *pager)?.iter().map(|c| c.oid));
     all.extend(operator::load(&mut *pager)?.iter().map(|o| o.oid));
+    all.extend(extension::load(&mut *pager)?.iter().map(|e| e.oid));
     all.extend(types.enums.iter().map(|e| e.oid));
     all.extend(types.composites.iter().map(|c| c.oid));
     all.extend(types.texts.oids());
@@ -4166,6 +4171,7 @@ fn encode_function(f: &Function, oid: u32) -> Vec<u8> {
         Language::Sql => LANGUAGE_SQL,
         Language::PlPgSql => LANGUAGE_PLPGSQL,
         Language::Internal => LANGUAGE_AGGREGATE,
+        Language::Native => LANGUAGE_NATIVE,
     };
     let mut flags = match f.return_type {
         ReturnType::Value(_) => 0,
@@ -4234,6 +4240,7 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
         (1..=FUNCTION_VERSION, LANGUAGE_SQL) => Language::Sql,
         (1..=FUNCTION_VERSION, LANGUAGE_PLPGSQL) => Language::PlPgSql,
         (3..=FUNCTION_VERSION, LANGUAGE_AGGREGATE) => Language::Internal,
+        (4..=FUNCTION_VERSION, LANGUAGE_NATIVE) => Language::Native,
         _ => return Err(corrupt()),
     };
     let volatility = match r.u8()? {
@@ -4309,7 +4316,7 @@ fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
     f.comment = comment;
     f.oid = oid.unwrap_or_else(|| oid_of_name(&[schema, &f.signature()]));
     f.definer = flags & SECURITY_DEFINER != 0;
-    if function_key(&f) != key {
+    if function_key(&f) != key || f.native().is_some_and(|d| !d.fits(&f)) {
         return Err(corrupt());
     }
     Ok(f)

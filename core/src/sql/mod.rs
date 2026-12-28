@@ -24,6 +24,7 @@ mod exec;
 mod expand;
 mod explain;
 mod expr;
+mod extension;
 mod foreign;
 mod func;
 mod format;
@@ -1093,6 +1094,7 @@ pub(crate) fn check_database<P: PageRead>(mut pager: P, shared: &Shared) -> Resu
     view::check(&mut pager)?;
     routine::check(&mut pager)?;
     operator::check(&mut pager)?;
+    extension::check(&mut pager)?;
     tsobject::check(&mut pager, &|s| schema_set.contains(s))?;
     trigger::check(&mut pager, &tables)?;
     for t in tables.iter().filter(|t| !t.is_partitioned()) {

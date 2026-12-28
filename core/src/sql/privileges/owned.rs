@@ -5,7 +5,7 @@ use super::super::ast::{Name, ObjectName, RoleSpec};
 use super::super::exec::Env;
 use super::super::roles::change::{forget_grantor, resolve};
 use super::super::roles::{CREATEDB, SUPERUSER};
-use super::super::{ddl, operator, policy, routine, temp, view};
+use super::super::{ddl, extension, operator, policy, routine, temp, view};
 use super::change::{List, check_set_role, hand_over, known};
 use super::*;
 use crate::pager::WriteView;
@@ -113,6 +113,11 @@ fn others(w: &mut WriteView, owned: &[Vec<u8>]) -> Result<Vec<Entry>> {
             entries.push((k, v));
         }
     }
+    // funkcje rozszerzenia znikają razem z nim
+    let gone: Vec<_> = extension::load(&mut *w)?.into_iter().filter(|e| owned.contains(&extension::key(&e.name))).collect();
+    let functions = if gone.is_empty() { Vec::new() } else { catalog::load_all_functions(&mut *w)? };
+    let members: Vec<_> = functions.iter().filter(|f| gone.iter().any(|e| e.functions.contains(&f.oid))).map(catalog::function_key).collect();
+    entries.retain(|(k, _)| !members.contains(k));
     let mut out = Vec::new();
     for (k, v) in entries {
         // zapytanie widoku zmaterializowanego to osobny wpis; właściciela ma jego tabela
@@ -148,6 +153,10 @@ fn remove_objects(w: &mut WriteView, env: Env, owned: &[Vec<u8>]) -> Result<()> 
         }
         Ok(out)
     };
+    // przed resztą, bo ich obiekty należą do administratora
+    for k in owned.iter().filter(|k| catalog::kind_of_key(k) == Some(Kind::Extension)) {
+        extension::remove_key(w, env, k)?;
+    }
     let views = left(w, Kind::View)?;
     view::drop_views(w, env, &views, true, true, false)?;
     let mut tables = Vec::new();

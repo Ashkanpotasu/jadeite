@@ -3,6 +3,7 @@
 
 use super::super::{tsdict::Template, tsobject::What, tsparse::Kind as TokenKind};
 use super::super::array::Array;
+use super::super::extension::{self, VECTOR_VERSION};
 use super::super::ast::{Action, ArgMode, Deferral, Identity, Language, Strategy};
 use super::super::catalog::{Column, KeyOpt, Part, PolicyCommand, Trigger};
 use super::super::{geofn, gist};
@@ -254,6 +255,9 @@ pub fn comments(d: &Dump) -> Vec<Comment> {
     }
     for (oid, k) in &d.operators {
         add(2617, *oid, 0, &k.comment);
+    }
+    for (oid, e) in &d.extensions {
+        add(3079, *oid, 0, &e.comment);
     }
     for c in &d.types.texts.configs {
         add(3602, c.oid, 0, &c.comment);
@@ -565,17 +569,28 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
         "pg_extension" => {
             out = start("oid extname extowner extnamespace extrelocatable extversion");
             out.push([o(13_670), t("plpgsql"), o(ADMIN_OID), o(PG_CATALOG_OID), b(false), t("1.0")]);
-            out.push([o(hashed(&["extension", "vector"])), t("vector"), o(ADMIN_OID), schema(catalog::DEFAULT_SCHEMA), b(true), t(VECTOR_VERSION)]);
+            out.push([o(hashed(&["extension", "vector"])), t("vector"), o(ADMIN_OID), schema(d.vector_schema()), b(true), t(VECTOR_VERSION)]);
+            for (oid, e) in &d.extensions {
+                out.push([o(*oid), t(&e.name), o(d.owner_oid(&extension::object(&e.name))), schema(&e.schema), b(true), t(&e.version)]);
+            }
         }
         "pg_available_extensions" => {
             out = start("name default_version installed_version comment");
             out.push([t("plpgsql"), t("1.0"), t("1.0"), t("PL/pgSQL procedural language")]);
             out.push([t("vector"), t(VECTOR_VERSION), t(VECTOR_VERSION), t("vector data type and hnsw access method")]);
+            for a in &extension::AVAILABLE {
+                let installed = d.extensions.iter().find(|e| e.1.name == a.name).map(|e| e.1.version.clone());
+                out.push([t(a.name), t(a.version), opt(installed), t(a.comment)]);
+            }
         }
         "pg_available_extension_versions" => {
             out = start("name version installed superuser trusted relocatable");
             out.push([t("plpgsql"), t("1.0"), b(true), b(true), b(true), b(false)]);
             out.push([t("vector"), t(VECTOR_VERSION), b(true), b(true), b(true), b(true)]);
+            for a in &extension::AVAILABLE {
+                let installed = d.extensions.iter().any(|e| e.1.name == a.name && e.1.version == a.version);
+                out.push([t(a.name), t(a.version), b(installed), b(true), b(true), b(true)]);
+            }
         }
         "pg_class" => {
             out = start(
@@ -845,6 +860,7 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                     None | Some(Language::Internal) => 12,
                     Some(Language::Sql) => 14,
                     Some(Language::PlPgSql) => PLPGSQL,
+                    Some(Language::Native) => 13,
                 };
                 let params = f.map_or(&[][..], |f| &f.params);
                 let modes = params.iter().any(|p| p.mode != ArgMode::In);
@@ -862,8 +878,7 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                 let defaults: Vec<_> = params.iter().filter_map(|p| p.default.as_ref().map(|x| x.1.clone())).collect();
                 let source = match f {
                     None => p.name.to_string(),
-                    Some(f) if f.is_aggregate() => "aggregate_dummy".into(),
-                    Some(f) => f.body.clone(),
+                    Some(f) => f.source().to_string(),
                 };
                 let own = f.is_some_and(|f| !f.is_aggregate());
                 out.push([
@@ -1366,6 +1381,11 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
                     add(CONSTRAINT, k.oid, RELATION, d.relation_oid(&table.foreign[j].schema, &table.foreign[j].table), 0, 'n');
                 }
             }
+            for (oid, e) in &d.extensions {
+                add(3079, *oid, 2615, d.schema_oid(&e.schema), 0, 'n');
+                let list = d.own_procs.iter().filter(|p| p.own.is_some_and(|i| e.functions.contains(&d.functions[i].oid)));
+                list.for_each(|p| add(1255, p.oid, 3079, *oid, 0, 'e'));
+            }
             for x in &d.triggers {
                 add(2620, x.oid, RELATION, trigger_relation(d, x), 0, 'a');
                 let tr = trigger(d, x);
@@ -1396,7 +1416,7 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
             for (am, name, family, ty, default) in classes() {
                 let input = d.type_rows.iter().find(|x| x.name == ty).map_or(0, |x| x.oid);
                 let method = METHODS.iter().find(|m| m.1 == am).map_or(0, |m| m.0);
-                let space = if am == "hnsw" || ty.ends_with("vec") || ty == "vector" { schema(catalog::DEFAULT_SCHEMA) } else { o(PG_CATALOG_OID) };
+                let space = if am == "hnsw" || ty.ends_with("vec") || ty == "vector" { schema(d.vector_schema()) } else { o(PG_CATALOG_OID) };
                 out.push([o(class_oid(am, name)), o(method), t(name), space, o(ADMIN_OID), o(hashed(&["opfamily", am, family])), o(input), b(default)]);
             }
         }
@@ -1579,9 +1599,6 @@ fn rows(d: &Dump, p: &mut dyn PageRead, name: &str, columns: &[Column]) -> Resul
 }
 
 const PLPGSQL: u32 = 13_674;
-/// Wersja pgvector, z którą sprawdzamy zgodność.
-const VECTOR_VERSION: &str = "0.8.1";
-
 /// Liczniki statystyk (`bigint`, `double precision`) mają zero zamiast NULL.
 fn blank_counters(out: &mut Out, columns: &[Column]) {
     for row in &mut out.rows {

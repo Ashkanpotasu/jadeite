@@ -89,8 +89,6 @@ const OWN_STORAGE: &str = "Jadeite chooses how data is stored itself";
 const OWN_ESTIMATES: &str = "the planner reads estimates straight from the data";
 const ALWAYS_LOGGED: &str = "every table survives a crash";
 
-const BUILT_IN_EXTENSIONS: &[&str] = &["vector", "plpgsql", "btree_gist", "btree_gin"];
-
 /// Parametry `WITH (...)` tabel i indeksów PostgreSQL (`autovacuum_` = wszystkie z tym przedrostkiem).
 const TABLE_PARAMETERS: &[&str] = &[
     "autovacuum_", "fillfactor", "log_autovacuum_min_duration", "log_autoanalyze_min_duration", "parallel_workers", "toast_tuple_target",
@@ -873,6 +871,7 @@ pub fn rename_in_expr(text: &str, old: &str, new: &str, table: bool) -> Result<S
 
 mod copy;
 mod cursor;
+mod extension;
 mod json;
 mod operator;
 mod tsearch;
@@ -1638,6 +1637,8 @@ impl<'a> Parser<'a> {
                 Ok(Statement::CreateSequence { name, if_not_exists, temporary, options, owned_by })
             }
             "create" if self.is_kw_at(1, "extension") => self.create_extension(),
+            "alter" if self.is_kw_at(1, "extension") => self.alter_extension(),
+            "drop" if self.is_kw_at(1, "extension") => self.drop_extension(),
             "create" if self.is_kw_at(1, "collation") => self.create_collation(),
             "drop" if self.is_kw_at(1, "collation") => {
                 self.i += 2;
@@ -1704,35 +1705,6 @@ impl<'a> Parser<'a> {
             )),
             w if FUTURE_STATEMENTS.contains(&w) => Err(self.unsupported(&word.to_uppercase())),
             _ => Err(self.unexpected()),
-        }
-    }
-
-    /// `CREATE EXTENSION [IF NOT EXISTS] nazwa [WITH] [SCHEMA s] [VERSION v] [CASCADE]`: wektory i PL/pgSQL są wbudowane, więc nie ma nic
-    /// do zrobienia, a skrypt napisany dla PostgreSQL z pgvector działa bez zmian.
-    fn create_extension(&mut self) -> Result<Statement> {
-        self.i += 2;
-        self.eat_kws(&["if", "not", "exists"]);
-        let name = self.name()?;
-        if !BUILT_IN_EXTENSIONS.contains(&name.text.as_str()) {
-            return Err(sql_err_at("0A000", format!("extension \"{}\" is not available", name.text), name.pos)
-                .with_detail("Jadeite has no extensions; \"vector\" and \"plpgsql\" are built in."));
-        }
-        self.eat_kw("with");
-        loop {
-            if self.eat_kw("schema") {
-                let s = self.name()?;
-                if s.text != "public" && s.text != "pg_catalog" {
-                    return Err(sql_err_at("0A000", "the types of a built-in extension cannot be placed in another schema", s.pos));
-                }
-            } else if self.eat_kw("version") {
-                if !matches!(self.peek(), Tok::String(_)) {
-                    self.name()?;
-                } else {
-                    self.advance();
-                }
-            } else if !self.eat_kw("cascade") {
-                return Ok(Statement::CreateExtension);
-            }
         }
     }
 
@@ -2271,15 +2243,15 @@ impl<'a> Parser<'a> {
             }
             "extension" => {
                 let name = self.name()?;
-                if !BUILT_IN_EXTENSIONS.contains(&name.text.as_str()) {
-                    return Err(sql_err_at("42704", format!("extension \"{}\" does not exist", name.text), name.pos));
+                if super::extension::is_built_in(&name.text) {
+                    self.expect_kw("is")?;
+                    if !self.eat_kw("null") {
+                        self.string_lit()?;
+                    }
+                    self.ignore("COMMENT ON EXTENSION", "a built-in extension has no stored description");
+                    return Ok(Statement::NoEffect { on: None, if_exists: false });
                 }
-                self.expect_kw("is")?;
-                if !self.eat_kw("null") {
-                    self.string_lit()?;
-                }
-                self.ignore("COMMENT ON EXTENSION", "extensions are built in and have no stored description");
-                return Ok(Statement::NoEffect { on: None, if_exists: false });
+                CommentOn::Extension(name)
             }
             "aggregate" => CommentOn::Routine(self.aggregate_ref()?, RoutineKind::Aggregate),
             "operator" if !self.is_kw("class") && !self.is_kw("family") => CommentOn::Operator(self.operator_ref()?),

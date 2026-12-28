@@ -476,10 +476,11 @@ pub fn view(p: &mut dyn PageRead, name: &str, search_path: &[String]) -> Result<
                     Language::Sql => "SQL",
                     Language::PlPgSql => "PLPGSQL",
                     Language::Internal => "INTERNAL",
+                    Language::Native => "C",
                 };
                 rows.push([&full(&f.schema, &specific_name(&f))[..], &full(&f.schema, f.name()), &[routine_type, data_type], &[udt_catalog, udt_schema, udt_name], &[
                     text(if f.language == Language::Sql { "SQL" } else { "EXTERNAL" }),
-                    text(if f.is_aggregate() { "aggregate_dummy" } else { &f.body }),
+                    text(f.source()),
                     text(language),
                     yes(f.volatility == Volatility::Immutable || f.is_aggregate()),
                     text("MODIFIES"),

@@ -26,6 +26,7 @@ use super::gist;
 use super::matview;
 use super::operator;
 use super::explain;
+use super::extension;
 use super::expr::{Binder, Bound, Lookup, Merged, RunSubquery, ScopeTable, TableRow, Session, SharedRow, Subqueries, Subquery, SubqueryKind, Ty, assign, eval, eval_bool, in_schema, typed};
 use super::foreign::{self, Deferred, Effects};
 use super::parser::{ChangeKind, Parsed, PlanKey, SharedChange, SharedPlan};
@@ -1429,7 +1430,10 @@ fn execute_stmt(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Re
 #[inline(never)]
 fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<Outcome> {
     match stmt {
-        Statement::Empty | Statement::CreateExtension => {}
+        Statement::Empty => {}
+        Statement::CreateExtension(c) => extension::create(w, env, c)?,
+        Statement::AlterExtension { name, action } => extension::alter(w, env, name, action)?,
+        Statement::DropExtension { names, if_exists, cascade } => extension::drop_extensions(w, env, names, *if_exists, *cascade)?,
         Statement::NoEffect { on, if_exists } => {
             if let Some(on) = on {
                 super::comment::require(w, env, on, *if_exists)?;

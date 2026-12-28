@@ -325,6 +325,32 @@ PostgreSQL functions with PostgreSQL result types and error codes:
 - **Rows as values** (0.11.0): `SELECT t FROM t`, `ROW(1, 'a')`, `(row).column`, `row_to_json(t)`, `json_agg(t)`; functions with several columns in the select list (`(f(id)).*`) and `ROWS FROM (f(...), g(...))`.
 - **Set-returning functions in the select list** (0.8.0), also in `GROUP BY` and `ORDER BY`: `SELECT unnest(tags) AS tag, count(*) FROM posts GROUP BY tag`.
 
+### Extensions
+<small>0.15.0</small>
+
+Some functions known from the extensions of PostgreSQL are part of Jadeite. As in PostgreSQL, they exist only after `CREATE EXTENSION`, so the same migration works on both databases:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+CREATE EXTENSION IF NOT EXISTS fuzzystrmatch;
+
+CREATE TABLE person (id uuid DEFAULT uuid_generate_v4() PRIMARY KEY, name text);
+CREATE INDEX ON person (dmetaphone(name));
+
+SELECT name FROM person WHERE dmetaphone(name) = dmetaphone('Smith');   -- also Smyth and Smithe
+SELECT name FROM person WHERE levenshtein_less_equal(name, 'Jonson', 2) <= 2;
+```
+
+| Extension | Functions |
+|---|---|
+| `uuid-ossp` | `uuid_generate_v1`, `uuid_generate_v1mc`, `uuid_generate_v3`, `uuid_generate_v4`, `uuid_generate_v5`, `uuid_nil`, `uuid_ns_dns`, `uuid_ns_url`, `uuid_ns_oid`, `uuid_ns_x500` |
+| `fuzzystrmatch` | `levenshtein`, `levenshtein_less_equal`, `soundex`, `difference`, `metaphone`, `dmetaphone`, `dmetaphone_alt`, `daitch_mokotoff` |
+
+- `WITH SCHEMA name` puts the functions into another schema, and `ALTER EXTENSION ... SET SCHEMA` moves them.
+- `DROP EXTENSION` refuses to remove functions that a view, column or index uses; `CASCADE` removes those too.
+- A role needs the `CREATE` privilege on the database to create an extension.
+- `SELECT * FROM pg_available_extensions` lists all of them. For random identifiers alone you do not need an extension: `gen_random_uuid()` is always there.
+
 ## JSON
 
 `jsonb` (binary, keys sorted, comparable and indexable) and `json` (validated text), with PostgreSQL operators and
