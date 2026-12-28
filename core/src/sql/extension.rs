@@ -417,6 +417,12 @@ fn set_schema(w: &mut WriteView, env: Env, mut e: Extension, schema: &Name) -> R
     }
     let _guard = privileges::trusted();
     let functions = members(w, &e)?;
+    // przed resztą, jak w PostgreSQL
+    for f in functions.iter().filter(|f| f.schema != to) {
+        if catalog::load_functions(&mut *w, &to, f.name())?.iter().any(|x| x.types().eq(f.types())) {
+            return Err(sql_err_at("42723", format!("function {} already exists in schema \"{to}\"", f.signature()), schema.pos));
+        }
+    }
     if let Some(f) = functions.iter().find(|f| f.schema != e.schema) {
         let err = sql_err("0A000", format!("extension \"{}\" does not support SET SCHEMA", e.name));
         return Err(err.with_detail(format!("function {} is not in the extension's schema \"{}\".", f.display_signature(), e.schema)));
@@ -426,9 +432,6 @@ fn set_schema(w: &mut WriteView, env: Env, mut e: Extension, schema: &Name) -> R
         ddl::ranges::no_constructor(w, &to, &Name { text: name.into(), pos: schema.pos })?;
         let own: Vec<&Function> = functions.iter().filter(|f| f.name() == name).collect();
         let there = catalog::load_functions(&mut *w, &to, name)?;
-        if let Some(f) = there.iter().find(|x| own.iter().any(|f| f.types().eq(x.types()))) {
-            return Err(sql_err_at("42723", format!("function {} already exists in schema \"{to}\"", f.signature()), schema.pos));
-        }
         let mut others = catalog::load_functions(&mut *w, &e.schema, name)?;
         others.retain(|f| !e.functions.contains(&f.oid));
         // w tekstach jest sama nazwa, więc obok cudzych wariantów nie wiadomo, które wywołania poprawić

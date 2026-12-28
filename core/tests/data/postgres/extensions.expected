@@ -1,0 +1,123 @@
+SELECT soundex('Anne')	ERROR 42883
+CREATE EXTENSION fuzzystrmatch	
+CREATE EXTENSION fuzzystrmatch	ERROR 42710
+CREATE EXTENSION IF NOT EXISTS fuzzystrmatch	
+CREATE EXTENSION no_such_extension	ERROR 0A000
+CREATE EXTENSION "uuid-ossp" VERSION '0.1'	ERROR 22023
+CREATE EXTENSION "uuid-ossp" SCHEMA no_such_schema	ERROR 3F000
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Schmidt'), (1, 'Thompson'), (2, 'Jackson'), (3, 'Wright'), (4, 'Knight'), (5, 'Pfister')) x(n, w) ORDER BY n	Schmidt|S530|XMT|SMT|{463000}|4\nThompson|T512|TMPS|TMPS|{367460}|1\nJackson|J250|JKSN|AKSN|{154600,145460,454600,445460}|1\nWright|W623|RT|RT|{795300}|0\nKnight|K523|NT|NT|{565300}|1\nPfister|P236|PFST|PFST|{743900}|1
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, 'Schmidt'), (1, 'Thompson'), (2, 'Jackson'), (3, 'Wright'), (4, 'Knight'), (5, 'Pfister')) x(n, w) ORDER BY n	Schmidt|SKMTT|SKM\nThompson|0MPSN|0MP\nJackson|JKSN|JKS\nWright|RFT|RFT\nKnight|NFT|NFT\nPfister|PFSTR|PFS
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Czerny'), (1, 'Washington'), (2, 'Xavier'), (3, 'Zhao'), (4, 'Ghislane'), (5, 'Hugh')) x(n, w) ORDER BY n	Czerny|C650|SRN|XRN|{496000}|1\nWashington|W252|AXNK|FXNK|{746536}|0\nXavier|X160|SF|SFR|{579000}|1\nZhao|Z000|J|J|{400000}|1\nGhislane|G245|JLN|JLN|{548600}|0\nHugh|H200|H|H|{550000}|1
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, 'Czerny'), (1, 'Washington'), (2, 'Xavier'), (3, 'Zhao'), (4, 'Ghislane'), (5, 'Hugh')) x(n, w) ORDER BY n	Czerny|KSRN|KSR\nWashington|WXNKTN|WXN\nXavier|SFR|SFR\nZhao|SH|SH\nGhislane|FSLN|FSL\nHugh|HF|HF
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Laugh'), (1, 'Cough'), (2, 'Tough'), (3, 'Michael'), (4, 'Chianti'), (5, 'Chorus')) x(n, w) ORDER BY n	Laugh|L200|LF|LF|{850000}|1\nCough|C200|KF|KF|{550000,450000}|1\nTough|T200|TF|TF|{350000}|1\nMichael|M240|MKL|MXL|{658000,648000}|1\nChianti|C530|KNT|KNT|{563000,463000}|3\nChorus|C620|KRS|KRS|{594000,494000}|1
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, 'Laugh'), (1, 'Cough'), (2, 'Tough'), (3, 'Michael'), (4, 'Chianti'), (5, 'Chorus')) x(n, w) ORDER BY n	Laugh|LF|LF\nCough|KF|KF\nTough|TF|TF\nMichael|MXL|MXL\nChianti|XNT|XNT\nChorus|XRS|XRS
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Architect'), (1, 'Orchestra'), (2, 'McHugh'), (3, 'Bacchus'), (4, 'Accident'), (5, 'Success')) x(n, w) ORDER BY n	Architect|A623|ARKT|ARKT|{095353,095343,094353,094343}|0\nOrchestra|O622|ARKS|ARKS|{095439,094439}|0\nMcHugh|M220|MK|MK|{655000,645000}|1\nBacchus|B220|PKS|PKS|{754000,754400,745400,744000}|1\nAccident|A235|AKST|AKST|{054363,045363,053630,043630}|1\nSuccess|S220|SKSS|SKSS|{454000,454400,445400,444000}|2
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, 'Architect'), (1, 'Orchestra'), (2, 'McHugh'), (3, 'Bacchus'), (4, 'Accident'), (5, 'Success')) x(n, w) ORDER BY n	Architect|ARXTKT|ARX\nOrchestra|ORXSTR|ORX\nMcHugh|MXF|MXF\nBacchus|BKXS|BKX\nAccident|AKSTNT|AKS\nSuccess|SKSS|SKS
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Focaccia'), (1, 'Edge'), (2, 'Edgar'), (3, 'Raj'), (4, 'Jose'), (5, 'San Jacinto')) x(n, w) ORDER BY n	Focaccia|F220|FKX|FKX|{755000,755400,754500,754000,745000,745400,744500,744000}|1\nEdge|E320|AJ|AJ|{035000}|1\nEdgar|E326|ATKR|ATKR|{035900}|0\nRaj|R200|RJ|R|{900000}|1\nJose|J200|HS|HS|{140000,440000}|1\nSan Jacinto|S522|SNHS|SNHS|{464563,464463,465630,464630}|2
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, 'Focaccia'), (1, 'Edge'), (2, 'Edgar'), (3, 'Raj'), (4, 'Jose'), (5, 'San Jacinto')) x(n, w) ORDER BY n	Focaccia|FKKX|FKK\nEdge|EJ|EJ\nEdgar|ETKR|ETK\nRaj|RJ|RJ\nJose|JS|JS\nSan Jacinto|SNJSNT|SNJ
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Bajador'), (1, 'Yankelovich'), (2, 'Campbell'), (3, 'Raspberry'), (4, 'Rogier'), (5, 'Hochmeier')) x(n, w) ORDER BY n	Bajador|B236|PJTR|PHTR|{713900}|1\nYankelovich|Y524|ANKL|ANKL|{165875,165874}|1\nCampbell|C514|KMPL|KMPL|{567800,467800}|1\nRaspberry|R216|RSPR|RSPR|{947900}|0\nRogier|R260|RJ|RJR|{959000}|1\nHochmeier|H256|HKMR|HKMR|{556190,546190}|0
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, 'Bajador'), (1, 'Yankelovich'), (2, 'Campbell'), (3, 'Raspberry'), (4, 'Rogier'), (5, 'Hochmeier')) x(n, w) ORDER BY n	Bajador|BJTR|BJT\nYankelovich|YNKLFX|YNK\nCampbell|KMPBL|KMP\nRaspberry|RSPBR|RSP\nRogier|RJR|RJR\nHochmeier|HXMR|HXM
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Island'), (1, 'Carlisle'), (2, 'Sugar'), (3, 'Heim'), (4, 'Smith'), (5, 'Snider')) x(n, w) ORDER BY n	Island|I245|ALNT|ALNT|{048630}|0\nCarlisle|C642|KRLL|KRLL|{598480,498480}|0\nSugar|S260|XKR|SKR|{459000}|2\nHeim|H500|HM|HM|{560000}|2\nSmith|S530|SM0|XMT|{463000}|4\nSnider|S536|SNTR|XNTR|{463900}|3
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, 'Island'), (1, 'Carlisle'), (2, 'Sugar'), (3, 'Heim'), (4, 'Smith'), (5, 'Snider')) x(n, w) ORDER BY n	Island|ISLNT|ISL\nCarlisle|KRLSL|KRL\nSugar|SKR|SKR\nHeim|HM|HM\nSmith|SM0|SM0\nSnider|SNTR|SNT
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Schneider'), (1, 'Schenker'), (2, 'Schooner'), (3, 'Resnais'), (4, 'Artois'), (5, 'Nation')) x(n, w) ORDER BY n	Schneider|S536|XNTR|SNTR|{463900}|3\nSchenker|S526|XNKR|SKNK|{465900}|2\nSchooner|S560|SKNR|SKNR|{469000}|3\nResnais|R252|RSN|RSNS|{946400}|0\nArtois|A632|ART|ARTS|{093400}|1\nNation|N350|NXN|NXN|{636000}|1
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, 'Schneider'), (1, 'Schenker'), (2, 'Schooner'), (3, 'Resnais'), (4, 'Artois'), (5, 'Nation')) x(n, w) ORDER BY n	Schneider|SKNTR|SKN\nSchenker|SKNKR|SKN\nSchooner|SKNR|SKN\nResnais|RSNS|RSN\nArtois|ARTS|ART\nNation|NXN|NXN
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Thomas'), (1, 'Thames'), (2, 'Filipowicz'), (3, 'Arnow'), (4, 'Uomo'), (5, 'Breaux')) x(n, w) ORDER BY n	Thomas|T520|TMS|TMS|{364000}|2\nThames|T520|TMS|TMS|{364000}|2\nFilipowicz|F412|FLPT|FLPF|{787740}|0\nArnow|A650|ARN|ARNF|{096700}|1\nUomo|U500|AM|AM|{060000}|2\nBreaux|B620|PR|PR|{795400}|1
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, 'Thomas'), (1, 'Thames'), (2, 'Filipowicz'), (3, 'Arnow'), (4, 'Uomo'), (5, 'Breaux')) x(n, w) ORDER BY n	Thomas|0MS|0MS\nThames|0MS|0MS\nFilipowicz|FLPWKS|FLP\nArnow|ARN|ARN\nUomo|UM|UM\nBreaux|BRKS|BRK
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Gnome'), (1, 'Psychology'), (2, 'Whale'), (3, 'Who'), (4, 'Cabrillo'), (5, 'Gallegos')) x(n, w) ORDER BY n	Gnome|G550|NM|NM|{566000}|2\nPsychology|P224|SXLJ|SKLK|{745850,744850}|0\nWhale|W400|AL|AL|{758000}|1\nWho|W000|A|A|{750000}|1\nCabrillo|C164|KPRL|KPR|{579800,479800}|0\nGallegos|G422|KLKS|KKS|{585400}|0
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, 'Gnome'), (1, 'Psychology'), (2, 'Whale'), (3, 'Who'), (4, 'Cabrillo'), (5, 'Gallegos')) x(n, w) ORDER BY n	Gnome|NM|NM\nPsychology|PSXLJ|PSX\nWhale|HL|HL\nWho|H|H\nCabrillo|KBRL|KBR\nGallegos|KLKS|KLK
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Danger'), (1, 'Ranger'), (2, 'Manger'), (3, 'Agiotage'), (4, 'Biaggi'), (5, 'Tagliaro')) x(n, w) ORDER BY n	Danger|D526|TNJR|TNKR|{365900}|1\nRanger|R526|RNJR|RNKR|{965900}|1\nManger|M526|MNJR|MNKR|{665900}|1\nAgiotage|A232|AJTJ|AKTK|{053500}|1\nBiaggi|B200|PJ|PK|{750000}|1\nTagliaro|T246|TKLR|TLR|{358900}|0
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, 'Danger'), (1, 'Ranger'), (2, 'Manger'), (3, 'Agiotage'), (4, 'Biaggi'), (5, 'Tagliaro')) x(n, w) ORDER BY n	Danger|TNJR|TNJ\nRanger|RNJR|RNJ\nManger|MNJR|MNJ\nAgiotage|AJTJ|AJT\nBiaggi|BK|BK\nTagliaro|TKLR|TKL
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Caesar'), (1, 'Wicz'), (2, 'Bough'), (3, 'Night'), (4, 'Wachtler'), (5, 'Tichner')) x(n, w) ORDER BY n	Caesar|C260|SSR|SSR|{549000,449000}|1\nWicz|W200|ATS|FFX|{740000}|1\nBough|B200|P|P|{750000}|1\nNight|N230|NT|NT|{653000}|2\nWachtler|W234|AKTL|FKTL|{753890,743890}|1\nTichner|T256|TXNR|TKNR|{356900,346900}|0
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, 'Caesar'), (1, 'Wicz'), (2, 'Bough'), (3, 'Night'), (4, 'Wachtler'), (5, 'Tichner')) x(n, w) ORDER BY n	Caesar|KSR|KSR\nWicz|WKS|WKS\nBough|B|B\nNight|NFT|NFT\nWachtler|WXTLR|WXT\nTichner|TXNR|TXN
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Mac Caffrey'), (1, 'Mac Gregor'), (2, 'Czech'), (3, 'Tsar'), (4, 'Tzar'), (5, 'Szczepan')) x(n, w) ORDER BY n	Mac Caffrey|M221|MKFR|MKFR|{657900,654790,645790,647900}|0\nMac Gregor|M226|MKRK|MKRK|{645959,659590}|0\nCzech|C200|SK|XK|{450000,440000}|1\nTsar|T260|TSR|TSR|{490000}|1\nTzar|T260|TSR|TSR|{490000}|1\nSzczepan|S150|SSPN|XXPN|{276000}|2
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, 'Mac Caffrey'), (1, 'Mac Gregor'), (2, 'Czech'), (3, 'Tsar'), (4, 'Tzar'), (5, 'Szczepan')) x(n, w) ORDER BY n	Mac Caffrey|MKKFR|MKK\nMac Gregor|MKKRKR|MKK\nCzech|KSX|KSX\nTsar|TSR|TSR\nTzar|TSR|TSR\nSzczepan|SSKSPN|SSK
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Rzeszów'), (1, 'Łódź'), (2, 'Müller'), (3, 'Straße'), (4, 'François'), (5, 'Peña')) x(n, w) ORDER BY n	Rzeszów|R220|RSS|RTSX|{944700,447000}|1\nŁódź|D000|T|T|{030000}|1\nMüller|M460|MLR|MLR|{689000}|1\nStraße|S360|STR|STR|{294000}|2\nFrançois|F652|FRN|FRNS|{796540,796440}|0\nPeña|P000|P|P|{760000}|1
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Zażółć'), (1, 'Ţepeş'), (2, 'Moskowitz'), (3, 'Peters'), (4, 'Auerbach'), (5, 'Uhrbach')) x(n, w) ORDER BY n	Zażółć|Z000|S|S|{400000}|1\nŢepeş|E100|P|P|{370000,470000}|1\nMoskowitz|M232|MSKT|MSKF|{645740}|1\nPeters|P362|PTRS|PTRS|{739400,734000}|0\nAuerbach|A612|ARPK|ARPK|{097500,097400}|0\nUhrbach|U612|ARPK|ARPK|{097500,097400}|0
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (2, 'Moskowitz'), (3, 'Peters'), (4, 'Auerbach'), (5, 'Uhrbach')) x(n, w) ORDER BY n	Moskowitz|MSKWTS|MSK\nPeters|PTRS|PTR\nAuerbach|ARBX|ARB\nUhrbach|URBX|URB
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Lipshitz'), (1, 'Lewinsky'), (2, 'Levinski'), (3, 'Szlamawicz'), (4, 'Goldberg'), (5, 'Ohrbach')) x(n, w) ORDER BY n	Lipshitz|L123|LPXT|LPXT|{874400}|0\nLewinsky|L520|LNSK|LNSK|{876450}|2\nLevinski|L152|LFNS|LFNS|{876450}|0\nSzlamawicz|S452|SLMT|XLMF|{486740}|1\nGoldberg|G431|KLTP|KLTP|{583795}|1\nOhrbach|O612|ARPK|ARPK|{097500,097400}|0
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, 'Lipshitz'), (1, 'Lewinsky'), (2, 'Levinski'), (3, 'Szlamawicz'), (4, 'Goldberg'), (5, 'Ohrbach')) x(n, w) ORDER BY n	Lipshitz|LPXTS|LPX\nLewinsky|LWNSK|LWN\nLevinski|LFNSK|LFN\nSzlamawicz|SSLMWKS|SSL\nGoldberg|KLTBRK|KLT\nOhrbach|ORBX|ORB
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Jeżewski'), (1, 'Kowalczyk'), (2, 'Dombrowska'), (3, 'Ćwikła'), (4, 'dumb'), (5, 'sceptre')) x(n, w) ORDER BY n	Jeżewski|J200|JSK|AFSK|{174500,474500}|1\nKowalczyk|K422|KLSK|KLXK|{578450}|0\nDombrowska|D516|TMPR|TMPR|{367974}|1\nĆwikła|W200|K|K|{750000}|1\ndumb|D510|TM|TM|{367000}|2\nsceptre|S136|SPTR|SPTR|{273900}|2
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (1, 'Kowalczyk'), (2, 'Dombrowska'), (4, 'dumb'), (5, 'sceptre')) x(n, w) ORDER BY n	Kowalczyk|KWLKSK|KWL\nDombrowska|TMRSK|TMR\ndumb|TM|TM\nsceptre|SPTR|SPT
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'science'), (1, 'school'), (2, 'scythe'), (3, 'judge'), (4, 'judgy'), (5, 'aggie')) x(n, w) ORDER BY n	science|S520|SNS|SNS|{265000,264000}|3\nschool|S400|SKL|SKL|{480000}|2\nscythe|S300|S0|ST|{230000}|2\njudge|J320|JJ|AJ|{135000,435000}|1\njudgy|J320|JJ|AJ|{135000,435000}|1\naggie|A200|AJ|AK|{050000}|1
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, 'science'), (1, 'school'), (2, 'scythe'), (3, 'judge'), (4, 'judgy'), (5, 'aggie')) x(n, w) ORDER BY n	science|SNS|SNS\nschool|SKL|SKL\nscythe|S0|S0\njudge|JJ|JJ\njudgy|JJ|JJ\naggie|AK|AK
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'badge'), (1, 'sign'), (2, 'signed'), (3, 'Phone'), (4, 'Quick'), (5, 'Ox')) x(n, w) ORDER BY n	badge|B320|PJ|PJ|{735000}|1\nsign|S250|SN|SKN|{456000}|2\nsigned|S253|SNT|SKNT|{456300}|1\nPhone|P500|FN|FN|{760000}|2\nQuick|Q200|KK|KK|{550000,545000}|1\nOx|O200|AKS|AKS|{054000}|1
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, 'badge'), (1, 'sign'), (2, 'signed'), (3, 'Phone'), (4, 'Quick'), (5, 'Ox')) x(n, w) ORDER BY n	badge|BJ|BJ\nsign|SN|SN\nsigned|SNT|SNT\nPhone|FN|FN\nQuick|KK|KK\nOx|OKS|OKS
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, 'Wh'), (1, 'aeiou'), (2, 'AEROSOL'), (3, 'x'), (4, '42'), (5, 'a1b2')) x(n, w) ORDER BY n	Wh|W000|A|A|{700000}|1\naeiou|A000|A|A|{010000}|1\nAEROSOL|A624|ARSL|ARSL|{094800}|0\nx|X000|S|S|{500000}|1\n42||||<NULL>|0\na1b2|A000|AP|AP|{070000}|1
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, 'Wh'), (1, 'aeiou'), (2, 'AEROSOL'), (3, 'x'), (4, '42'), (5, 'a1b2')) x(n, w) ORDER BY n	Wh|H|H\naeiou|E|E\nAEROSOL|ERSL|ERS\nx|S|S\n42||\na1b2|AB|AB
+SELECT w, soundex(w), dmetaphone(w), dmetaphone_alt(w), daitch_mokotoff(w), difference(w, 'Smith') FROM (VALUES (0, '-'), (1, ''), (2, 'O''Neill')) x(n, w) ORDER BY n	-||||<NULL>|0\n||||<NULL>|0\nO'Neill|O540|ANL|ANL|{068000}|2
+SELECT w, metaphone(w, 20), metaphone(w, 3) FROM (VALUES (0, '-'), (1, ''), (2, 'O''Neill')) x(n, w) ORDER BY n	-||\n||\nO'Neill|ONL|ONL
+SELECT levenshtein('GUMBO', 'GAMBOL'), levenshtein('', 'abc'), levenshtein('abc', ''), levenshtein('', ''), levenshtein('żółw', 'żółty'), levenshtein('zolw', 'żółw')	2|3|3|0|2|3
+SELECT levenshtein('GUMBO', 'GAMBOL', 2, 1, 1), levenshtein('GAMBOL', 'GUMBO', 2, 1, 1), levenshtein('GUMBO', 'GAMBOL', 1, 1, 2000000000), levenshtein('kitten', 'sitting', 3, 5, 9)	3|2|3|19
+SELECT levenshtein('GUMBO', 'GAMBOL', 2000000000, 2000000000, 2000000000)	ERROR 22003
+SELECT d, levenshtein_less_equal('extensive', 'exhaustive', d), levenshtein_less_equal('kitten', 'sitting', d), levenshtein_less_equal('ab', 'wxyzab', d) FROM generate_series(-2, 8) d ORDER BY d	-2|4|3|4\n-1|4|3|4\n0|1|1|1\n1|2|2|2\n2|3|3|3\n3|4|3|4\n4|4|3|4\n5|4|3|4\n6|4|3|4\n7|4|3|4\n8|4|3|4
+SELECT d, levenshtein_less_equal('extensive', 'exhaustive', 2, 3, 4, d), levenshtein_less_equal('żółw', 'żółty', 1, 2, 5, d) FROM generate_series(-1, 20, 3) d ORDER BY d	-1|14|4\n2|3|3\n5|6|4\n8|9|4\n11|12|4\n14|14|4\n17|14|4\n20|14|4
+SELECT levenshtein_less_equal('aaa', 'aaaaa', 1073741824, 0, 1073741824, 10)	11
+SELECT levenshtein_less_equal('abc', 'xyz', 2147483647), levenshtein_less_equal('abc', 'abcdef', 0)	3|1
+SELECT levenshtein(repeat('a', 255), repeat('b', 255))	255
+SELECT levenshtein(repeat('a', 256), 'b')	ERROR 22023
+SELECT levenshtein(repeat('ż', 255), 'ż')	254
+SELECT metaphone('abc', 0)	ERROR 2200F
+SELECT metaphone('abc', -1)	ERROR 2200F
+SELECT metaphone('', 0)	
+SELECT metaphone('abc', 256)	ERROR 22023
+SELECT metaphone(repeat('a', 256), 4)	ERROR 22023
+SELECT soundex(NULL), levenshtein('a', NULL), daitch_mokotoff(NULL), metaphone(NULL, 1)	<NULL>|<NULL>|<NULL>|<NULL>
+SELECT text_soundex('Margaret'), text_soundex('')	M626|
+SELECT unnest(daitch_mokotoff('Rosochowaciec'))	945755\n945754\n945745\n945744\n944755\n944754\n944745\n944744
+SELECT daitch_mokotoff('Schwartzenegger') && daitch_mokotoff('Shwarzenegger')	t
+SELECT proname, prosrc, provolatile, proisstrict, pronargs FROM pg_proc p JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass JOIN pg_extension e ON e.oid = d.refobjid WHERE deptype = 'e' AND extname = 'fuzzystrmatch' ORDER BY prosrc COLLATE "C"	daitch_mokotoff|daitch_mokotoff|i|t|1\ndifference|difference|i|t|2\ndmetaphone|dmetaphone|i|t|1\ndmetaphone_alt|dmetaphone_alt|i|t|1\nlevenshtein|levenshtein|i|t|2\nlevenshtein_less_equal|levenshtein_less_equal|i|t|3\nlevenshtein_less_equal|levenshtein_less_equal_with_costs|i|t|6\nlevenshtein|levenshtein_with_costs|i|t|5\nmetaphone|metaphone|i|t|2\nsoundex|soundex|i|t|1\ntext_soundex|soundex|i|t|1
+SELECT extname, extversion, extrelocatable, obj_description(oid, 'pg_extension') FROM pg_extension WHERE extname = 'fuzzystrmatch'	fuzzystrmatch|1.2|t|determine similarities and distance between strings
+SELECT name, default_version, installed_version, comment FROM pg_available_extensions WHERE name IN ('fuzzystrmatch', 'uuid-ossp') ORDER BY 1	fuzzystrmatch|1.2|1.2|determine similarities and distance between strings\nuuid-ossp|1.1|<NULL>|generate universally unique identifiers (UUIDs)
+CREATE EXTENSION "uuid-ossp"	
+SELECT uuid_nil(), uuid_ns_dns(), uuid_ns_url(), uuid_ns_oid(), uuid_ns_x500()	00000000-0000-0000-0000-000000000000|6ba7b810-9dad-11d1-80b4-00c04fd430c8|6ba7b811-9dad-11d1-80b4-00c04fd430c8|6ba7b812-9dad-11d1-80b4-00c04fd430c8|6ba7b814-9dad-11d1-80b4-00c04fd430c8
+SELECT uuid_generate_v3(uuid_ns_dns(), 'www.widgets.com'), uuid_generate_v5(uuid_ns_dns(), 'www.widgets.com'), uuid_generate_v3(uuid_ns_url(), ''), uuid_generate_v5(uuid_ns_url(), 'zażółć')	3d813cbb-47fb-32ba-91df-831e1593ac29|21f7f8de-8051-5b89-8680-0195ef798b6a|14cdb9b4-de01-3faa-aff5-65bc2f771745|5ded8794-f040-57e2-8740-dc943ffc5336
+SELECT uuid_generate_v5(NULL, 'x'), uuid_generate_v5(uuid_nil(), NULL)	<NULL>|<NULL>
+SELECT substr(uuid_generate_v1()::text, 15, 1), substr(uuid_generate_v1mc()::text, 15, 1), substr(uuid_generate_v4()::text, 15, 1)	1|1|4
+SELECT get_byte(uuid_send(uuid_generate_v1mc()), 10) & 3	3
+SELECT prosrc, provolatile, proisstrict FROM pg_proc WHERE proname LIKE 'uuid\_%' AND oid > 16383 ORDER BY 1	uuid_generate_v1|v|t\nuuid_generate_v1mc|v|t\nuuid_generate_v3|i|t\nuuid_generate_v4|v|t\nuuid_generate_v5|i|t\nuuid_nil|i|t\nuuid_ns_dns|i|t\nuuid_ns_oid|i|t\nuuid_ns_url|i|t\nuuid_ns_x500|i|t
+SELECT external_language, routine_body FROM information_schema.routines WHERE routine_name = 'uuid_nil'	C|EXTERNAL
+CREATE TABLE t (id uuid DEFAULT uuid_generate_v4() PRIMARY KEY, w text CHECK (levenshtein(w, 'nie') > 0), s text GENERATED ALWAYS AS (soundex(w)) STORED)	
+CREATE INDEX t_m ON t (metaphone(w, 4))	
+CREATE INDEX t_u ON t ((uuid_generate_v4()))	ERROR 42P17
+CREATE VIEW v AS SELECT w, dmetaphone(w) AS d FROM t	
+INSERT INTO t (w) VALUES ('Smith'), ('Smyth'), ('Jones')	
+INSERT INTO t (w) VALUES ('nie')	ERROR 23514
+SELECT w, s FROM t WHERE metaphone(w, 4) = 'SM0' ORDER BY w	Smith|S530\nSmyth|S530
+SELECT * FROM v ORDER BY w	Jones|JNS\nSmith|SM0\nSmyth|SM0
+DROP EXTENSION fuzzystrmatch	ERROR 2BP01
+DROP EXTENSION "uuid-ossp"	ERROR 2BP01
+DROP FUNCTION soundex(text)	ERROR 2BP01
+DROP FUNCTION uuid_nil() CASCADE	ERROR 2BP01
+COMMENT ON EXTENSION fuzzystrmatch IS 'sounds'	
+SELECT obj_description(oid, 'pg_extension') FROM pg_extension WHERE extname = 'fuzzystrmatch'	sounds
+COMMENT ON EXTENSION no_such_extension IS 'x'	ERROR 42704
+CREATE SCHEMA ext	
+ALTER EXTENSION fuzzystrmatch SET SCHEMA ext	
+SELECT soundex('Anne')	ERROR 42883
+SELECT ext.soundex('Anne')	A500
+INSERT INTO t (w) VALUES ('Brown') RETURNING s	B650
+SELECT * FROM v ORDER BY w	Brown|PRN\nJones|JNS\nSmith|SM0\nSmyth|SM0
+SELECT extnamespace::regnamespace FROM pg_extension WHERE extname = 'fuzzystrmatch'	ext
+ALTER EXTENSION fuzzystrmatch UPDATE	
+ALTER EXTENSION fuzzystrmatch UPDATE TO '99'	ERROR 22023
+ALTER EXTENSION no_such_extension UPDATE	ERROR 42704
+ALTER EXTENSION fuzzystrmatch SET SCHEMA no_such_schema	ERROR 3F000
+DROP SCHEMA ext	ERROR 2BP01
+DROP SCHEMA ext CASCADE	
+SELECT count(*) FROM pg_extension WHERE extname = 'fuzzystrmatch'	0
+SELECT * FROM v	ERROR 42P01
+SELECT s FROM t	ERROR 42703
+DROP EXTENSION "uuid-ossp" CASCADE	
+INSERT INTO t (w) VALUES ('Green')	ERROR 23502
+DROP EXTENSION "uuid-ossp"	ERROR 42704
+DROP EXTENSION IF EXISTS "uuid-ossp", fuzzystrmatch	
+CREATE FUNCTION soundex(text) RETURNS text LANGUAGE sql AS 'SELECT $1'	
+CREATE EXTENSION fuzzystrmatch	ERROR 42723
+CREATE EXTENSION fuzzystrmatch SCHEMA public SCHEMA public	ERROR 42601
+CREATE SCHEMA ext	
+CREATE EXTENSION fuzzystrmatch WITH SCHEMA ext VERSION '1.2' CASCADE	
+SELECT soundex('Anne'), ext.soundex('Anne')	Anne|A500
+ALTER EXTENSION fuzzystrmatch SET SCHEMA public	ERROR 42723
+ALTER FUNCTION ext.difference(text, text) SET SCHEMA public	
+ALTER EXTENSION fuzzystrmatch SET SCHEMA public	ERROR 42723
+DROP EXTENSION fuzzystrmatch	

@@ -66,7 +66,7 @@ pub enum F {
     Length, Sha224, Sha256, Sha384, Sha512, Crc32, Crc32c, BitCount, GetByte, SetByte, GetBit, SetBit,
     Btrim, Ltrim, Rtrim, Substring, Position, Overlay, Reverse, ConvertTo, ConvertFrom, Encoding,
     MakeDate, MakeTime, MakeTimestamp, MakeTimestamptz, DateBin, ClockTimestamp, TimeOfDay, IsFinite, Overlaps,
-    UuidVersion, UuidTimestamp, Sleep, SleepFor, SleepUntil,
+    UuidVersion, UuidTimestamp, UuidSend, Sleep, SleepFor, SleepUntil,
     /// `num_nulls`; `true` = `num_nonnulls`.
     CountNulls(bool),
     /// To samo z `VARIADIC tablica`.
@@ -197,6 +197,7 @@ const TABLE: &[Row] = &[
     ("inet_same_family", &[NET, NET], BOO, F::Net(NetFn::SameFamily)),
     ("set_masklen", &[NET, I4], NET, F::Net(NetFn::SetMaskLen)), ("set_masklen", &[CID, I4], CID, F::Net(NetFn::SetMaskLen)),
     ("uuid_extract_version", &[UID], DataType::SmallInt, F::UuidVersion), ("uuid_extract_timestamp", &[UID], TZ, F::UuidTimestamp),
+    ("uuid_send", &[UID], BYT, F::UuidSend),
     ("current_setting", &[TXT], TXT, F::CurrentSetting), ("current_setting", &[TXT, BOO], TXT, F::CurrentSetting),
     ("set_config", &[TXT, TXT, BOO], TXT, F::SetConfig),
     // funkcje bez wyniku (`void`) dają pusty tekst, jak w PostgreSQL
@@ -604,6 +605,10 @@ pub fn eval(f: F, v: &[Value]) -> Result<Value> {
             Value::Interval(i) => i.is_finite(),
             v => v.as_moment().is_none_or(datetime::is_finite),
         })),
+        F::UuidSend => {
+            let Value::Uuid(u) = &v[0] else { return Ok(Value::Null) };
+            Ok(Value::Bytea(u.to_vec()))
+        }
         F::UuidVersion | F::UuidTimestamp => {
             let Value::Uuid(u) = &v[0] else { return Ok(Value::Null) };
             if u[8] >> 6 != 0b10 {

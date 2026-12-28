@@ -2042,4 +2042,5 @@ Decyzje właściciela: generator jOOQ ma w 0.15.0 sam dopisywać rzutowanie (`bi
 - **Świadoma różnica**: w zapisanych wyrażeniach jest sama nazwa funkcji, więc gdy użytkownik ma już własną funkcję o tej samej nazwie i używa jej w zapisanym wyrażeniu, `CREATE EXTENSION` albo `SET SCHEMA`, które zmieniłyby jego sens, dają 0A000.
 - **Błąd znaleziony przez testy losowe**: `pg_extension` wskazywało schemat `public` dla wbudowanego `vector` także po usunięciu tego schematu.
 - Testy: `tests/extensions.rs`, rozszerzenia w `schema_changes.rs`, `corruption.rs` i `extreme_arguments.rs`, Java `FlywayTest`, plik `format31_extensions.jdt`, sonda `extensions.sql`.
+- **Wyniki PostgreSQL z CI** (11 541): wszystkie kody słów i odległości zgodne; dwie różnice poprawione (brak `uuid_send`, kolejność sprawdzania przy `SET SCHEMA`: najpierw 42723).
 - Długi przebieg `schema_changes.rs`: 4 × 50 rund, ziarna 274100, 274200, 274300 i 274400, bez błędów.
