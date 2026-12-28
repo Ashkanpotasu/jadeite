@@ -83,21 +83,57 @@ public final class JadeiteDatabase extends AbstractDatabase {
         return out;
     }
 
+    private Set<List<String>> untypedTypes;
+
+    private Set<List<String>> untypedTypes() {
+        if (untypedTypes == null) {
+            Set<List<String>> found = new HashSet<>();
+            create().fetch("""
+                    SELECT n.nspname::text, t.typname::text
+                    FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+                    WHERE t.typtype IN ('r', 'm')
+                       OR (t.typtype = 'b' AND n.nspname <> 'pg_catalog' AND t.typname IN ('citext', 'hstore', 'ltree', 'lquery', 'ltxtquery'))""")
+                    .forEach(r -> found.add(List.of(r.get(0, String.class), r.get(1, String.class))));
+            untypedTypes = found;
+        }
+        return untypedTypes;
+    }
+
+    String bindingFor(String schema, String udt) {
+        String builtIn = CastBinding.forBuiltIn(schema, udt);
+        if (builtIn != null) {
+            return builtIn;
+        }
+        return schema != null && untypedTypes().contains(List.of(schema, udt)) ? CastBinding.Untyped.class.getCanonicalName() : null;
+    }
+
+    String untypedSchema(String udt) {
+        for (List<String> pair : untypedTypes()) {
+            if (pair.get(1).equals(udt)) {
+                return pair.get(0);
+            }
+        }
+        return null;
+    }
+
     /** Typ z kolumn {@code information_schema}: {@code data_type}, {@code udt_schema}, {@code udt_name} (z domeną, gdy jest). */
     DefaultDataTypeDefinition type(Record r, Boolean nullable, String defaultValue) {
         String type = r.get("data_type", String.class);
         String udtSchema = r.get("udt_schema", String.class);
         String udt = r.get("udt_name", String.class);
-        if ("ARRAY".equals(type)) {
+        boolean array = "ARRAY".equals(type);
+        if (array) {
             udt = udt.substring(1); // tablica nazywa się `_element`
             type = udt + " ARRAY";
         }
         String domain = get(r, "domain_name", String.class);
         Name user = domain == null ? DSL.name(udtSchema, udt) : DSL.name(get(r, "domain_schema", String.class), domain);
+        String binding = !array && domain == null ? bindingFor(udtSchema, udt) : null;
         Integer precision = get(r, "numeric_precision", Integer.class);
         Integer moment = get(r, "datetime_precision", Integer.class);
         return new DefaultDataTypeDefinition(this, getSchema(user.first()), type, get(r, "character_maximum_length", Integer.class),
-                moment != null ? moment : precision, get(r, "numeric_scale", Integer.class), nullable, defaultValue, user);
+                moment != null ? moment : precision, get(r, "numeric_scale", Integer.class), nullable, defaultValue, user,
+                null, binding, binding == null ? null : String.class.getName());
     }
 
     private static <T> T get(Record r, String field, Class<T> as) {

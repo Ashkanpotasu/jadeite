@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.StringWriter;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -72,6 +74,192 @@ class JooqGeneratorTest {
         check(dir, "io.github.ashkanpotasu.jadeite.jooq.JadeiteDatabase", "");
     }
 
+    /** Wygenerowane wiązania {@code CastBinding} zapisują, zmieniają i czytają typy tekstowe bez ręcznych rzutowań. */
+    @Test
+    void generatedCastBindingsReadAndWriteTextTypes(@TempDir Path dir) throws Exception {
+        assumeTrue(classesLoad(), "this jOOQ needs a newer Java");
+        String url = "jdbc:jadeite:mem:jooq_cast";
+        try (Connection c = DriverManager.getConnection(url); Statement s = c.createStatement()) {
+            s.execute("""
+                    CREATE EXTENSION citext;
+                    CREATE EXTENSION hstore;
+                    CREATE EXTENSION ltree;
+                    CREATE SCHEMA shop;
+                    CREATE TYPE shop.status AS ENUM ('new', 'paid');
+                    CREATE TYPE shop.statuses AS RANGE (subtype = shop.status);
+                    CREATE DOMAIN shop.flags AS bit(4);
+                    CREATE TABLE shop.typed (
+                      id int PRIMARY KEY,
+                      b bit(4),
+                      b1 bit(1),
+                      vb varbit(8),
+                      v vector(3),
+                      hv halfvec(2),
+                      sv sparsevec(4),
+                      ts tsvector,
+                      tq tsquery,
+                      p point,
+                      ln line,
+                      ls lseg,
+                      bx box,
+                      pt path,
+                      pg polygon,
+                      ci circle,
+                      ip inet,
+                      net cidr,
+                      m macaddr,
+                      m8 macaddr8,
+                      cash money,
+                      jp jsonpath,
+                      r int4range,
+                      mr int4multirange,
+                      ur shop.statuses,
+                      fl shop.flags,
+                      email citext,
+                      attrs hstore,
+                      tree ltree,
+                      pat lquery,
+                      ltq ltxtquery
+                    );
+                    CREATE MATERIALIZED VIEW shop.typed_mv AS SELECT id, b, v, ts, p, attrs, tree FROM shop.typed;
+                    CREATE FUNCTION shop.bit_text(x bit(4)) RETURNS text LANGUAGE sql AS 'SELECT x::text';
+                    """);
+            Generate.run(url, "io.github.ashkanpotasu.jadeite.jooq.JadeiteDatabase", dir);
+            compile(dir);
+            String typedSrc = Files.readString(dir.resolve("gen/shop/tables/Typed.java"));
+            assertHas(typedSrc, "CastBinding.Bit", "CastBinding.Vector", "CastBinding.TsVector", "CastBinding.Point", "CastBinding.Untyped");
+            RoundTrip.run(c, dir.resolve("classes"));
+        }
+    }
+
+    /** Osobno jak {@link Generate}, żeby klasy jOOQ 3.21 nie ładowały się na Javie 17. */
+    private static final class RoundTrip {
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        static void run(Connection c, Path classes) throws Exception {
+            try (URLClassLoader loader = new URLClassLoader(new URL[] {classes.toUri().toURL()}, JooqGeneratorTest.class.getClassLoader())) {
+                Class<?> typedCls = loader.loadClass("gen.shop.tables.Typed");
+                Class<?> mvCls = loader.loadClass("gen.shop.tables.TypedMv");
+                Class<?> routinesCls = loader.loadClass("gen.shop.Routines");
+                org.jooq.Table<?> typed = (org.jooq.Table<?>) typedCls.getField("TYPED").get(null);
+                org.jooq.Table<?> mv = (org.jooq.Table<?>) mvCls.getField("TYPED_MV").get(null);
+                org.jooq.Field<Integer> id = (org.jooq.Field<Integer>) typedCls.getField("ID").get(typed);
+                org.jooq.Field<String> b = (org.jooq.Field<String>) typedCls.getField("B").get(typed);
+                org.jooq.Field<String> b1 = (org.jooq.Field<String>) typedCls.getField("B1").get(typed);
+                org.jooq.Field<String> vb = (org.jooq.Field<String>) typedCls.getField("VB").get(typed);
+                org.jooq.Field<String> v = (org.jooq.Field<String>) typedCls.getField("V").get(typed);
+                org.jooq.Field<String> hv = (org.jooq.Field<String>) typedCls.getField("HV").get(typed);
+                org.jooq.Field<String> sv = (org.jooq.Field<String>) typedCls.getField("SV").get(typed);
+                org.jooq.Field<String> ts = (org.jooq.Field<String>) typedCls.getField("TS").get(typed);
+                org.jooq.Field<String> tq = (org.jooq.Field<String>) typedCls.getField("TQ").get(typed);
+                org.jooq.Field<String> p = (org.jooq.Field<String>) typedCls.getField("P").get(typed);
+                org.jooq.Field<String> ln = (org.jooq.Field<String>) typedCls.getField("LN").get(typed);
+                org.jooq.Field<String> ls = (org.jooq.Field<String>) typedCls.getField("LS").get(typed);
+                org.jooq.Field<String> bx = (org.jooq.Field<String>) typedCls.getField("BX").get(typed);
+                org.jooq.Field<String> pt = (org.jooq.Field<String>) typedCls.getField("PT").get(typed);
+                org.jooq.Field<String> pg = (org.jooq.Field<String>) typedCls.getField("PG").get(typed);
+                org.jooq.Field<String> ci = (org.jooq.Field<String>) typedCls.getField("CI").get(typed);
+                org.jooq.Field<String> ip = (org.jooq.Field<String>) typedCls.getField("IP").get(typed);
+                org.jooq.Field<String> net = (org.jooq.Field<String>) typedCls.getField("NET").get(typed);
+                org.jooq.Field<String> m = (org.jooq.Field<String>) typedCls.getField("M").get(typed);
+                org.jooq.Field<String> m8 = (org.jooq.Field<String>) typedCls.getField("M8").get(typed);
+                org.jooq.Field<String> cash = (org.jooq.Field<String>) typedCls.getField("CASH").get(typed);
+                org.jooq.Field<String> jp = (org.jooq.Field<String>) typedCls.getField("JP").get(typed);
+                org.jooq.Field<String> r = (org.jooq.Field<String>) typedCls.getField("R").get(typed);
+                org.jooq.Field<String> mr = (org.jooq.Field<String>) typedCls.getField("MR").get(typed);
+                org.jooq.Field<String> ur = (org.jooq.Field<String>) typedCls.getField("UR").get(typed);
+                org.jooq.Field<String> fl = (org.jooq.Field<String>) typedCls.getField("FL").get(typed);
+                org.jooq.Field<String> email = (org.jooq.Field<String>) typedCls.getField("EMAIL").get(typed);
+                org.jooq.Field<String> attrs = (org.jooq.Field<String>) typedCls.getField("ATTRS").get(typed);
+                org.jooq.Field<String> tree = (org.jooq.Field<String>) typedCls.getField("TREE").get(typed);
+                org.jooq.Field<String> pat = (org.jooq.Field<String>) typedCls.getField("PAT").get(typed);
+                org.jooq.Field<String> ltq = (org.jooq.Field<String>) typedCls.getField("LTQ").get(typed);
+
+                org.jooq.DSLContext dsl = org.jooq.impl.DSL.using(c, org.jooq.SQLDialect.POSTGRES);
+                org.jooq.DSLContext inlined = org.jooq.impl.DSL.using(c, org.jooq.SQLDialect.POSTGRES,
+                        new org.jooq.conf.Settings().withParamType(org.jooq.conf.ParamType.INLINED));
+
+                // 1. INSERT z parametrami (bez ręcznych rzutowań)
+                dsl.insertInto(typed)
+                        .set(id, 1).set(b, "1010").set(b1, "1").set(vb, "110")
+                        .set(v, "[1,2,3]").set(hv, "[0.5,1.5]").set(sv, "{1:2.5}/4")
+                        .set(ts, "'alpha':1 'beta':2").set(tq, "alpha & beta")
+                        .set(p, "(1,2)").set(ln, "{1,-1,0}").set(ls, "[(0,0),(1,1)]")
+                        .set(bx, "(2,3),(0,1)").set(pt, "[(0,0),(1,2)]").set(pg, "((0,0),(2,0),(0,2))")
+                        .set(ci, "<(1,2),3>").set(ip, "192.168.1.5").set(net, "10.0.0.0/8")
+                        .set(m, "08:00:2b:01:02:03").set(m8, "08:00:2b:01:02:03:04:05")
+                        .set(cash, "12.34").set(jp, "$.a").set(r, "[1,5)").set(mr, "{[1,2),[4,6)}")
+                        .set(ur, "[new,paid]").set(fl, "0110")
+                        .set(email, "Ala@Example.com").set(attrs, "k=>v").set(tree, "Top.Sci.Astro")
+                        .set(pat, "Top.*.Astro*").set(ltq, "Sci & !Sport")
+                        .execute();
+
+                // 2. INSERT z NULL-ami
+                dsl.insertInto(typed).set(id, 2).set(b, (String) null).set(v, (String) null).set(attrs, (String) null).execute();
+
+                // 3. INSERT z wartościami wklejonymi (ParamType.INLINED)
+                inlined.insertInto(typed)
+                        .set(id, 3).set(b, "0101").set(v, "[4,5,6]").set(p, "(3,4)")
+                        .set(email, "Bob@Example.com").set(attrs, "x=>1").set(tree, "Top.Art")
+                        .set(r, "[10,20)").set(ur, "[new,new]").set(fl, "1111")
+                        .execute();
+
+                // 4. UPDATE i odczyt
+                dsl.update(typed)
+                        .set(b, "1100").set(v, "[7,8,9]").set(p, "(5,6)")
+                        .set(attrs, "k=>updated").set(tree, "Top.Sci.Bio")
+                        .where(id.eq(1)).execute();
+
+                // 5. SELECT z warunkami WHERE (w tym citext bez wielkości liter)
+                assertEquals(1, dsl.select(id).from(typed)
+                        .where(b.eq("1100").and(v.eq("[7,8,9]")).and(email.eq("ala@example.com"))
+                                .and(tree.eq("Top.Sci.Bio")).and(r.eq("[1,5)"))
+                                .and(ur.eq("[new,paid]")).and(fl.eq("0110")))
+                        .fetchSingle(id));
+                org.jooq.Record row1 = dsl.selectFrom(typed).where(id.eq(1)).fetchSingle();
+                assertEquals("1100", row1.get(b));
+                assertEquals("1", row1.get(b1));
+                assertEquals("110", row1.get(vb));
+                assertEquals("[7,8,9]", row1.get(v));
+                assertEquals("[0.5,1.5]", row1.get(hv));
+                assertEquals("{1:2.5}/4", row1.get(sv));
+                assertEquals("'alpha':1 'beta':2", row1.get(ts));
+                assertEquals("'alpha' & 'beta'", row1.get(tq));
+                assertEquals("(5,6)", row1.get(p));
+                assertEquals("08:00:2b:01:02:03", row1.get(m));
+                assertEquals("$12.34", row1.get(cash));
+                assertEquals("$.\"a\"", row1.get(jp));
+                assertEquals("\"k\"=>\"updated\"", row1.get(attrs));
+                assertEquals("Top.Sci.Bio", row1.get(tree));
+                assertEquals(1, dsl.selectCount().from(typed).where(id.eq(2).and(b.isNull()).and(v.isNull()).and(attrs.isNull())).fetchSingle(0, int.class));
+                assertEquals("0101", dsl.select(b).from(typed).where(id.eq(3)).fetchSingle(b));
+
+                // 6. Widok zmaterializowany
+                try (Statement s = c.createStatement()) {
+                    s.execute("REFRESH MATERIALIZED VIEW shop.typed_mv");
+                }
+                org.jooq.Field<String> mvB = (org.jooq.Field<String>) mvCls.getField("B").get(mv);
+                org.jooq.Field<String> mvV = (org.jooq.Field<String>) mvCls.getField("V").get(mv);
+                org.jooq.Field<String> mvTree = (org.jooq.Field<String>) mvCls.getField("TREE").get(mv);
+                org.jooq.Field<Integer> mvId = (org.jooq.Field<Integer>) mvCls.getField("ID").get(mv);
+                org.jooq.Record mvRow = dsl.selectFrom(mv).where(mvId.eq(1)).fetchSingle();
+                assertEquals("1100", mvRow.get(mvB));
+                assertEquals("[7,8,9]", mvRow.get(mvV));
+                assertEquals("Top.Sci.Bio", mvRow.get(mvTree));
+
+                // 7. Funkcja z parametrem bit(4)
+                String bitOut = (String) routinesCls.getMethod("bitText", org.jooq.Configuration.class, String.class)
+                        .invoke(null, dsl.configuration(), "1010");
+                assertEquals("1010", bitOut);
+
+                // 8. Zła długość bit(4) nadal daje błąd 22026
+                org.jooq.exception.DataAccessException ex = org.junit.jupiter.api.Assertions.assertThrows(
+                        org.jooq.exception.DataAccessException.class,
+                        () -> dsl.insertInto(typed).set(id, 4).set(b, "101").execute());
+                assertEquals("22026", ex.sqlState());
+            }
+        }
+    }
+
     /** Generator jOOQ dla PostgreSQL czyta {@code pg_catalog}; nieudane zapytania tylko loguje, więc brak klasy = błąd u nas. */
     @Test
     void theGeneratorForPostgresWorksToo(@TempDir Path dir) throws Exception {
@@ -96,10 +284,17 @@ class JooqGeneratorTest {
         String orders = Files.readString(shop.resolve("tables/Orders.java"));
         assertHas(orders, "TableField<OrdersRecord, Status> STATUS", "Status[]> PAST", "BigDecimal> TOTAL", "NUMERIC(12, 2)", "OffsetDateTime> AT", "YearToSecond> TOOK",
                 "\\\"public\\\".\\\"vector\\\"", "\"positive\"", "total >= 0");
+        if (database.endsWith("JadeiteDatabase")) {
+            assertHas(orders, "TableField<OrdersRecord, String> V", "CastBinding.Vector");
+        }
         // ta sama nazwa CHECK w dwóch tabelach i domenie
         assertHas(Files.readString(shop.resolve("tables/Refund.java")), "\"positive\"", "total > 5");
-        assertHas(Files.readString(shop.resolve("tables/Stored.java")), "Long> ID", "Status> STATUS", "Status[]> PAST", "NUMERIC(12, 2)", "OffsetDateTime> AT",
+        String stored = Files.readString(shop.resolve("tables/Stored.java"));
+        assertHas(stored, "Long> ID", "Status> STATUS", "Status[]> PAST", "NUMERIC(12, 2)", "OffsetDateTime> AT",
                 "\\\"public\\\".\\\"vector\\\"", "TableOptions.materializedView(");
+        if (database.endsWith("JadeiteDatabase")) {
+            assertHas(stored, "TableField<StoredRecord, String> V", "CastBinding.Vector");
+        }
         assertHas(Files.readString(shop.resolve("tables/Names.java")), "TableOptions.view(", "Long> ID", "String> NAME");
         // nazwa ze znakami wzorca LIKE nie bierze kolumn innej tabeli
         assertFalse(Files.readString(shop.resolve("tables/Order_25.java")).contains("\"a\""));

@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (27 grudnia 2026): tag `v0.14.0` wypchnięty, właściciel publikuje 0.14.0 (limit Maven Central: `RELEASING.md`, wysłał prośbę o 700 MB miesięcznie; gdyby data była inna niż 27 grudnia, popraw ją w `CHANGELOG.md`, `RELEASING.md` i tabeli wersji).
-Wersje w repozytorium podbite do `0.15.0-SNAPSHOT` (Java) i `0.15.0` (crate-y), format 31 (niewydany, więc kolejne kroki 0.15.0 go nie podbijają), protokół 27 (wydany, następna zmiana to 28). Następny krok: 27f (generator jOOQ).
+Wersje w repozytorium podbite do `0.15.0-SNAPSHOT` (Java) i `0.15.0` (crate-y), format 31 (niewydany, więc kolejne kroki 0.15.0 go nie podbijają), protokół 27 (wydany, następna zmiana to 28). Następny krok: 27g (audyt, próby z aplikacjami, próba przejścia z 0.14.0, dokumenty do wydania).
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
 (domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
@@ -268,7 +268,7 @@ Format pliku rośnie do 31 (zgoda właściciela). Rozszerzenia piszemy sami i wb
    - ✅ **27e2** `pg_trgm` (format 31; 28 grudnia 2026).
    - ✅ **27e3** `hstore` (format 31; 28 grudnia 2026; `hstore.expected` zweryfikowane — 12 248 / 12 248, 0 różnic z PG 19).
    - ✅ **27e4** `ltree` (format 31; 28 grudnia 2026; `ltree.expected` zweryfikowane — 12 355 / 12 355, 1 różnica w `ltree.differences`).
-6. **27f** Generator jOOQ sam dopisuje rzutowanie typów, które jOOQ wysyła jako tekst (`bit`, `vector`, `tsvector`, geometryczne). Świadomie zostają: `DROP TABLE` przy otwartym kursorze i `EXECUTE` po `ADD COLUMN` działają, choć PostgreSQL zgłasza błąd.
+6. ✅ **27f** Generator jOOQ sam dopisuje rzutowanie typów, które jOOQ wysyła jako tekst (`CastBinding`: `bit`/`varbit`, `vector`/`halfvec`/`sparsevec`, `tsvector`/`tsquery`, geometryczne, sieciowe, `money`, `jsonpath`, zakresy/wielozakresy oraz `Untyped` dla typów rozszerzeń i zakresów użytkownika; 28 grudnia 2026). Świadomie zostają: `DROP TABLE` przy otwartym kursorze i `EXECUTE` po `ADD COLUMN` działają, choć PostgreSQL zgłasza błąd.
 7. **27g** Audyt, próby z aplikacjami, próba przejścia z 0.14.0, dokumenty do wydania.
 
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)
@@ -466,7 +466,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `jdbc/…/flyway/Jadeite{DatabaseType,Database,Connection,Schema,Table,Parser}.java` | Wtyczka Flyway (`META-INF/services/org.flywaydb.core.extensibility.Plugin`), wzorowana na SQLite |
 | `jdbc/…/springboot/JadeiteDriverDefault.java` | Podpowiada Spring Bootowi klasę sterownika z adresu (0.9.0, 21b) |
 | `jdbc/…/springdata/JadeiteDialectProvider.java` | Dialekt dla Spring Data JDBC (0.10.0, 22h): ten sam co dla PostgreSQL |
-| `jdbc/…/jooq/Jadeite{Database,Table,Routine,TableFunction}.java` | Generator klas jOOQ (0.10.0, 22h): schemat z `information_schema` i `DatabaseMetaData`; jOOQ 3.21, a z `-Dboot3` 3.19 (używaj tylko tego, co mają obie); test `JooqGeneratorTest` |
+| `jdbc/…/jooq/Jadeite{Database,Table,Routine,TableFunction}.java`, `CastBinding.java` | Generator klas jOOQ (0.10.0, 22h; `CastBinding` w 0.15.0, 27f): schemat z `information_schema` i `DatabaseMetaData`, automatyczne rzutowania SQL dla typów wysyłanych jako tekst; jOOQ 3.21, a z `-Dboot3` 3.19 (używaj tylko tego, co mają obie); test `JooqGeneratorTest` |
 | `jdbc/…/liquibase/Jadeite{Database,Liquibase4Database,ServiceLocator,BlobType,UuidType,IntervalType,CreateIndexGenerator,UniqueConstraintGenerator,TableRemarksGenerator,SequenceSnapshotGenerator,ColumnExistsPrecondition,ViewDefinitionGenerator}.java`, `Support.java`, `CatalogQueries.java` | Wtyczka Liquibase (pliki `META-INF/services/liquibase.*`): baza z rodziny `AbstractPostgresDatabase` bez `pg_catalog`; osobna klasa dla Liquibase 4 |
 | `scripts/third-party.py` | `THIRD-PARTY-NOTICES`: biblioteki Rusta wkompilowane w `jadeite-ffi` na 8 platformach (bez makr proceduralnych) z tekstami licencji z ich katalogów; `--check` w CI. **Po każdej zmianie zależności Rusta uruchom go i zatwierdź wynik** |
 | `.github/workflows/ci.yml` | CI: `rust` (testy na 5 systemach, clippy i debug na Linuksie x64), `native` (8 bibliotek: glibc w `manylinux_2_28`, musl w `rust:alpine` z `-crt-static`, macOS arm64 krzyżowo na maszynie Intel `macos-15-intel` – maszyn arm64 bywa brak), `java`/`java-alpine` (`./mvnw test` z JAR-em zawierającym wszystkie biblioteki; buduje JDK 25, testy na 25, 17, 21 i 22 przez `-Djvm`), `release` przy tagu `v*` |
@@ -1573,7 +1573,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - `COPY`: bez `FORMAT binary`, `PROGRAM` i kodowań innych niż UTF-8, nie działa w funkcjach; dane `copyIn` są w całości w pamięci.
 - Skrypty (`RUNSCRIPT`, `importDump`): tylko tekst SQL w UTF-8 i jedna baza; z poleceń psql znane są `\restrict` i `\unrestrict`; `ROLLBACK` i savepointy w skrypcie to błąd. Dane tabeli z wyzwalaczami, z kluczem obcym do samej siebie albo w CSV są w całości w pamięci.
 - `BETWEEN SYMMETRIC` nie używa indeksu.
-- Kursory (26d): cały wynik w pamięci; `BINARY` bez skutku; `WHERE CURRENT OF` tylko z kluczem głównym, nie przez widok ani po `OPEN ... FOR EXECUTE`; `DECLARE` poza transakcją z błędnym zapytaniem daje 25P01, nie błąd zapytania.
+- Kursory (26d): cały wynik w pamięci; `BINARY` bez skutku; `WHERE CURRENT OF` tylko z kluczem głównym, nie przez widok ani po `OPEN ... FOR EXECUTE`; `DECLARE` poza transakcją z błędnym zapytaniem daje 25P01, nie błąd zapytania; `DROP TABLE` przy otwartym kursorze i `EXECUTE` po `ADD COLUMN` działają, choć PostgreSQL zgłasza błąd (27f, świadomie zostawione).
 - Klucze z okresem (26e): `PERIOD` tylko z `NO ACTION` (jak PostgreSQL); `WITHOUT OVERLAPS` bez `INCLUDE` i `NULLS NOT DISTINCT`; przy partycjach błąd podaje nazwę tabeli głównej, nie partycji.
 - 26b: `TABLESAMPLE SYSTEM` wybiera wiersze, nie strony, i czyta całą tabelę; `txid_current` w transakcji tylko do odczytu → 25006, a numer transakcji wycofanej albo bez zmian może wrócić; `pg_column_size` to nasz rozmiar; `nextval` w argumentach `EXECUTE` → 25006; `LOCK TABLE` nie zatrzymuje czytelników.
 - SQL: brak `ALTER INDEX` poza `RENAME TO`; brak podzapytań w `RETURNING`; agregat w oknie z `EXCLUDE` jest liczony od nowa dla każdego wiersza;

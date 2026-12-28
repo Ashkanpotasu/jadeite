@@ -67,8 +67,10 @@ final class JadeiteTable extends AbstractTableDefinition {
             default -> false;
         };
         Integer digits = sized ? (Integer) rs.getInt("DECIMAL_DIGITS") : null;
+        String binding = !array ? db.bindingFor(typeSchema, element) : null;
         return new DefaultDataTypeDefinition(db, db.getSchema(typeSchema), array ? element + " ARRAY" : name, sized && !moment ? (Integer) size : null,
-                moment ? digits : sized ? (Integer) size : null, moment ? null : digits, true, (String) null, DSL.name(typeSchema, element));
+                moment ? digits : sized ? (Integer) size : null, moment ? null : digits, true, (String) null, DSL.name(typeSchema, element),
+                null, binding, binding == null ? null : String.class.getName());
     }
 
     /** Schemat typu, którego metadane nie podają: najpierw schemat widoku, potem pozostałe, na końcu typ wbudowany. */
@@ -79,6 +81,10 @@ final class JadeiteTable extends AbstractTableDefinition {
             if (db.getEnum(s, type) != null || db.getDomain(s, type) != null) {
                 return s.getInputName();
             }
+        }
+        String untyped = db.untypedSchema(type);
+        if (untyped != null) {
+            return untyped;
         }
         return switch (type) {
             case "vector", "halfvec", "sparsevec" -> "public"; // jak rozszerzenie pgvector

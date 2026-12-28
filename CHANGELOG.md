@@ -36,6 +36,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 ### Changed
 
 - `UPDATE` of a row in a GIN index changes only the entries that differ. Changing one word of a long indexed text is up to 20 times faster.
+- The jOOQ code generator (`JadeiteDatabase`) now attaches `CastBinding` bindings automatically for types that jOOQ sends as text (`bit`/`varbit`, `vector`/`halfvec`/`sparsevec`, `tsvector`/`tsquery`, geometric, network/MAC, `money`, `jsonpath`, ranges/multiranges, and extension types `citext`/`hstore`/`ltree`/`lquery`/`ltxtquery`), so generated classes read and write them without manual casts.
 - New user-defined types cannot be named `point`, `line`, `lseg`, `box`, `path`, `polygon` or `circle` (`0A000`). A database that already has such a type keeps working: there the name without a schema still means your type, and `pg_catalog.point` the built-in one.
 
 ### Fixed
