@@ -30,10 +30,27 @@ pub(crate) fn default_search_path() -> &'static Arc<[String]> {
 /// Nazwy i wartości z `ALTER ROLE ... SET`.
 type Defaults = Arc<[(String, Vec<SetArg>)]>;
 
+/// Limity pamięci dla sortowania, złączeń, grupowania i budowy indeksów (0.16.0, 28a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MemoryLimits {
+    /// `work_mem` w kB (domyślnie 4 MiB).
+    pub(crate) work_kb: u32,
+    /// `maintenance_work_mem` w kB (domyślnie 64 MiB).
+    pub(crate) maintenance_kb: u32,
+}
+
+impl Default for MemoryLimits {
+    fn default() -> MemoryLimits {
+        MemoryLimits { work_kb: 4096, maintenance_kb: 65_536 }
+    }
+}
+
 /// Wartości parametrów jednej sesji (albo transakcji – `SET LOCAL`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settings {
     pub(crate) hnsw: Hnsw,
+    /// Limity pamięci (`work_mem`, `maintenance_work_mem`).
+    pub(crate) mem: MemoryLimits,
     /// Strefa czasowa sesji; `None` = UTC (domyślna).
     pub(crate) zone: Option<Arc<SessionZone>>,
     /// `synchronous_commit`; `None` = tryb, z którym otwarto bazę ([`SyncMode`]).
@@ -87,7 +104,7 @@ impl Default for Hnsw {
 }
 
 /// Parametry, które znamy (jak w PostgreSQL wielkość liter nie ma znaczenia).
-const NAMES: [&str; 14] = ["TimeZone", "lc_monetary", "default_text_search_config", "row_security", "check_function_bodies", "synchronous_commit", "search_path", "hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier", "pg_trgm.similarity_threshold", "pg_trgm.word_similarity_threshold", "pg_trgm.strict_word_similarity_threshold"];
+const NAMES: [&str; 16] = ["TimeZone", "lc_monetary", "default_text_search_config", "row_security", "check_function_bodies", "synchronous_commit", "search_path", "work_mem", "maintenance_work_mem", "hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier", "pg_trgm.similarity_threshold", "pg_trgm.word_similarity_threshold", "pg_trgm.strict_word_similarity_threshold"];
 
 /// Co zrobić z inną wartością parametru, który istnieje tylko w PostgreSQL.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -118,7 +135,6 @@ const FIXED: &[(&str, &str, Other)] = &[
     ("IntervalStyle", "postgres", Other::Refuse),
     ("jit", "off", Other::Ignore),
     ("lock_timeout", "0", Other::Ignore),
-    ("maintenance_work_mem", "0", Other::Ignore),
     ("max_parallel_maintenance_workers", "0", Other::Ignore),
     ("max_parallel_workers_per_gather", "0", Other::Ignore),
     ("pgcrypto.builtin_crypto_enabled", "on", Other::Refuse),
@@ -128,7 +144,6 @@ const FIXED: &[(&str, &str, Other)] = &[
     ("statement_timeout", "0", Other::Ignore),
     ("temp_buffers", "0", Other::Ignore),
     ("transaction_timeout", "0", Other::Ignore),
-    ("work_mem", "0", Other::Ignore),
     ("xmloption", "content", Other::Ignore),
 ];
 
@@ -235,6 +250,56 @@ fn int(name: &str, value: &str, min: i32, max: i32) -> Result<i32> {
         return Err(sql_err("22023", format!("{v} is outside the valid range for parameter \"{name}\" ({min} .. {max})")));
     }
     Ok(v as i32)
+}
+
+/// Formatuje limit pamięci podany w kB tak jak PostgreSQL (`4MB`, `1GB`, `64kB`).
+fn format_memory_kb(kb: u32) -> String {
+    if kb > 0 && kb.is_multiple_of(1024 * 1024) {
+        format!("{}GB", kb / (1024 * 1024))
+    } else if kb > 0 && kb.is_multiple_of(1024) {
+        format!("{}MB", kb / 1024)
+    } else {
+        format!("{kb}kB")
+    }
+}
+
+/// Parsuje limit pamięci jak PostgreSQL (`'64kB'`, `'4MB'`, `'1.5MB'`, `'1GB'`, `'4096'`). Jednostka domyślna: kB.
+fn parse_memory_kb(name: &str, text: &str, min_kb: u32, max_kb: u32) -> Result<u32> {
+    let s = text.trim();
+    if s.is_empty() {
+        return Err(invalid(name, text));
+    }
+    let split = s.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '+' | '-'))).unwrap_or(s.len());
+    let (num_str, unit_raw) = s.split_at(split);
+    if num_str.is_empty() {
+        return Err(invalid(name, text));
+    }
+    let unit = unit_raw.trim().to_ascii_lowercase();
+    let mult_kb: f64 = match unit.as_str() {
+        "" | "kb" => 1.0,
+        "b" => 1.0 / 1024.0,
+        "mb" => 1024.0,
+        "gb" => 1024.0 * 1024.0,
+        "tb" => 1024.0 * 1024.0 * 1024.0,
+        _ => return Err(invalid(name, text)),
+    };
+    let val = num_str.parse::<f64>().map_err(|_| invalid(name, text))?;
+    if !val.is_finite() {
+        return Err(invalid(name, text));
+    }
+    let kb_f = val * mult_kb;
+    let kb = if unit.is_empty() {
+        if val.fract() != 0.0 || val < i64::MIN as f64 || val > i64::MAX as f64 {
+            return Err(invalid(name, text));
+        }
+        val as i64
+    } else {
+        kb_f.round() as i64
+    };
+    if kb < i64::from(min_kb) || kb > i64::from(max_kb) {
+        return Err(sql_err("22023", format!("{kb} is outside the valid range for parameter \"{name}\" ({min_kb} .. {max_kb})")));
+    }
+    Ok(kb as u32)
 }
 
 fn real(name: &str, value: &str, min: f64, max: f64) -> Result<f64> {
@@ -354,6 +419,14 @@ impl Settings {
         self.sync_commit.map_or(sync == SyncMode::Full, |v| v != "off")
     }
 
+    pub(crate) fn work_mem(&self) -> usize {
+        (self.mem.work_kb as usize).saturating_mul(1024)
+    }
+
+    pub(crate) fn maintenance_work_mem(&self) -> usize {
+        (self.mem.maintenance_kb as usize).saturating_mul(1024)
+    }
+
     /// Wartość parametru jako tekst (`SHOW`).
     pub(crate) fn show(&self, name: &str, sync: SyncMode) -> Result<String> {
         if name.eq_ignore_ascii_case("role") {
@@ -372,6 +445,8 @@ impl Settings {
             "lc_monetary" => self.style().money.map_or(money::DOLLAR, |m| m.name).into(),
             "default_text_search_config" => self.style().text.map_or(tsobject::DEFAULT_CONFIG.into(), |t| t.to_string()),
             "search_path" => format_search_path(self.listed()),
+            "work_mem" => format_memory_kb(self.mem.work_kb),
+            "maintenance_work_mem" => format_memory_kb(self.mem.maintenance_kb),
             "hnsw.ef_search" => self.hnsw.ef_search.to_string(),
             "hnsw.iterative_scan" => match self.hnsw.iterative_scan {
                 IterativeScan::Off => "off",
@@ -465,6 +540,10 @@ impl Settings {
                 self.zone = SessionZone::of(self.zone.as_deref(), Style { text, ..self.style() });
             }
             "synchronous_commit" => self.sync_commit = value.map(|v| sync_commit(key, v)).transpose()?,
+            "work_mem" => self.mem.work_kb = value.map_or(Ok(MemoryLimits::default().work_kb), |v| parse_memory_kb(key, v, 64, 2_147_483_647))?,
+            "maintenance_work_mem" => {
+                self.mem.maintenance_kb = value.map_or(Ok(MemoryLimits::default().maintenance_kb), |v| parse_memory_kb(key, v, 1024, 2_147_483_647))?
+            }
             "hnsw.ef_search" => self.hnsw.ef_search = value.map_or(Ok(default.ef_search), |v| int(key, v, 1, 1000))?,
             "hnsw.max_scan_tuples" => {
                 self.hnsw.max_scan_tuples = value.map_or(Ok(default.max_scan_tuples), |v| int(key, v, 1, i32::MAX))?;
@@ -1058,7 +1137,16 @@ mod tests {
             Err("22023 0.5 is outside the valid range for parameter \"hnsw.scan_mem_multiplier\" (1 .. 1000)".into())
         );
         assert_eq!(set("hnsw.foo", "1").unwrap_err()[..5], *"42602");
-        assert_eq!(set("work_mem", "4MB"), Ok("0".into()));
+        assert_eq!(set("work_mem", "4MB"), Ok("4MB".into()));
+        assert_eq!(set("work_mem", "64kB"), Ok("64kB".into()));
+        assert_eq!(set("work_mem", "1.5MB"), Ok("1536kB".into()));
+        assert_eq!(set("work_mem", "1GB"), Ok("1GB".into()));
+        assert_eq!(set("work_mem", "2048"), Ok("2MB".into()));
+        assert_eq!(set("maintenance_work_mem", "128MB"), Ok("128MB".into()));
+        assert_eq!(set("maintenance_work_mem", "512kB").unwrap_err()[..5], *"22023");
+        assert_eq!(set("work_mem", "32kB").unwrap_err()[..5], *"22023");
+        assert_eq!(set("work_mem", "-1MB").unwrap_err()[..5], *"22023");
+        assert_eq!(set("work_mem", "4XB").unwrap_err()[..5], *"22023");
         assert_eq!(set("shared_buffers", "4MB").unwrap_err()[..5], *"0A000");
         assert_eq!(set("statement_timeout", "0"), Ok("0".into()));
         assert_eq!(set("client_encoding", "utf-8"), Ok("UTF8".into()));

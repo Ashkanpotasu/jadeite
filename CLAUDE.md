@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (28 grudnia 2026): tag `v0.15.0` wypchnięty na `0797d78`.
-Wersje w repozytorium podbite do `0.16.0-SNAPSHOT` (Java) i `0.16.0` (crate-y), format 31 (wydany — pierwsza zmiana formatu w 0.16.0 podbije go do 32), protokół 27 (wydany — następna zmiana to 28). Następny krok: `28a` (sortowanie i duże wyniki na dysku).
+Wersje w repozytorium podbite do `0.16.0-SNAPSHOT` (Java) i `0.16.0` (crate-y), format 31 (wydany — pierwsza zmiana formatu w 0.16.0 podbije go do 32), protokół 27 (wydany — następna zmiana to 28). Następny krok: `28b` (szybsza budowa indeksów HNSW).
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
 (domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
@@ -274,7 +274,7 @@ Format pliku rośnie do 31 (zgoda właściciela). Rozszerzenia piszemy sami i wb
 
 ### Plan 0.16.0 (decyzja właściciela, 28 grudnia 2026): duże dane i szybkość
 
-1. **28a** Sortowanie i duże wyniki na dysku (spill-to-disk): zewnętrzne sortowanie (`ORDER BY`, budowa indeksów B-drzewa), duże `GROUP BY` / `DISTINCT` / hash joiny i duże wyniki z limitem `work_mem` (bez zmiany formatu i protokołu).
+1. **28a** ✅ Sortowanie i duże wyniki na dysku (spill-to-disk): aktywne `work_mem` (4 MB, min 64 kB) i `maintenance_work_mem` (64 MB, min 1 MB), plik tymczasowy z opcjonalnym szyfrowaniem XAES-256-GCM na blok, zewnętrzne sortowanie (`ORDER BY`, budowa indeksów), `GROUP BY` / `GROUPING SETS`, `DISTINCT`, `UNION`/`INTERSECT`/`EXCEPT`, Grace Hash Join i przelany Nested Loop, `WITH`, kursory, `SELECT` w transakcji zapisu i `RETURNING` (bez zmiany formatu i protokołu).
 2. **28b** Szybsza budowa indeksów HNSW (`CREATE INDEX ... USING hnsw`, bez zmiany formatu).
 3. **28c** Mniejsze indeksy GIN: skompresowane listy kluczy wierszy (*posting lists*) zamiast powtarzania termu dla każdego wiersza (format 32; stare indeksy GIN dalej działają).
 4. **28d** Strumieniowe BLOB-y: odczyt i zapis dużych wartości kawałkami (`InputStream`/`OutputStream`, `Blob.getBinaryStream`, `setBinaryStream`, FFI i tryb serwerowy → protokół 28).
@@ -382,7 +382,8 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/rowlock.rs` | Blokady wierszy (0.7.0, 19f): `Locks` (lista zajętych wierszy, właściciele, graf oczekiwań → 40P01, osłona `GRACE`), zmienne wątku `enter`/`lock_row`/`write`/`table`, ponowienie instrukcji (`take_retry`), „cała baza” (`whole`); opis w `docs/row-locks.md` |
 | `src/draft.rs` | Kilku piszących naraz (0.13.0, 25d): `Log`, lista zmian drzew jednej transakcji i nanoszenie ich na nowszy stan; przenoszenie brudnopisu w `pager.rs` (`park`, `resume`, `settle_draft`), blokady kluczy i wartości oraz bramka w `rowlock.rs`, ponawianie instrukcji w `lib.rs` (`draft_sql`); testy `tests/concurrent_writes.rs` (`JADEITE_WRITERS_ROUNDS`/`SEED`), `sched_tests.rs`, Java `ConcurrentWritesTest` |
 | `src/interrupt.rs` | Przerywanie instrukcji (0.6.0, 18n): `Interrupt` (`cancel`, `run` z limitem czasu), `check` w pętlach, `shield` na czas commitu i rollbacku |
-| `src/session.rs`, `src/sql/settings.rs` | Sesja SQL (`Session`, `Db::session`) i jej ustawienia (`SET`/`RESET`/`SHOW`, `SessionHandle`, bloki transakcji, `Scope` transakcji) – parametry `hnsw.*` jak w pgvector i `TimeZone` |
+| `src/session.rs`, `src/sql/settings.rs` | Sesja SQL (`Session`, `Db::session`) i jej ustawienia (`SET`/`RESET`/`SHOW`, `SessionHandle`, bloki transakcji, `Scope` transakcji) – parametry `hnsw.*` jak w pgvector, `TimeZone`, `work_mem` i `maintenance_work_mem` |
+| `src/sql/spill.rs` | Rozlewanie dużych operacji na dysk (0.16.0, 28a): bezstratny zapis wszystkich wariantów `Value` w blokach pliku tymczasowego (szyfrowanych XAES-256-GCM dla bazy szyfrowanej, usuwanych przy `Drop`), `SpillList`, `IndexedSpill`, `ExternalSorter`, `EntrySorter` i `SpillPartitions` |
 | `src/sql/vecfn.rs` | Wiązanie i wykonanie operatorów i funkcji wektorów i bitów (`Bound::Vec(Box<VecCall>)`): wybór wariantu jak w PostgreSQL z pgvector (`resolve`: rzutowania niejawne tylko `vector` → `halfvec` → `sparsevec`, najwięcej dokładnych trafień, remis → 42725), odległości, `+ - * \|\|`, `l2_normalize`, `subvector`, `binary_quantize`, `ARRAY[...]::vector` (`array_to_vector`), agregaty `avg`/`sum` |
 | `src/sql/interval.rs` | `Interval` (miesiące, dni, mikrosekundy jak w PostgreSQL), `IntervalFields`: parsowanie (styl PostgreSQL, słowa, `HH:MM:SS`, ISO 8601), tekst, obcinanie do pól i precyzji, działania z datami (`add_to_timestamp`, `between`, `age`) |
 | `src/sql/datetime.rs`, `datetime/words.rs` | Daty i czas: kalendarz, szybkie parsowanie ISO (też ze strefą na końcu), zapis tekstowy, `infinity`; `words` = wszystkie inne zapisy dat i słowa `now`, `today` (0.14.0, 26c); testy `tests/special_values.rs`, Java `InfinityTest`, zgodność CI w `data/postgres/{infinity,date_input}.sql` |

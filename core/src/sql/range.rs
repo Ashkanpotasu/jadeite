@@ -195,6 +195,10 @@ fn touch(coll: &Collation, a: &Edge, b: &Edge) -> bool {
     a.value.is_some() && b.value.is_some() && cmp_values(coll, a, Side::Upper, b, Side::Lower).is_eq() && a.inclusive != b.inclusive
 }
 
+/// Surowe krańce zakresu (wypożyczone i własne) używane przy zapisie tymczasowym na dysk.
+pub(crate) type RawEdges<'a> = ((Option<&'a Value>, bool), (Option<&'a Value>, bool));
+pub(crate) type OwnedEdges = ((Option<Value>, bool), (Option<Value>, bool));
+
 /// Wartość zakresu, np. `[2026-12-01,2026-12-24)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Range {
@@ -317,6 +321,17 @@ impl Range {
 
     pub fn kind(&self) -> RangeKind {
         self.kind
+    }
+
+    /// Surowe końce i sortowanie zakresu (do bezstratnego zapisu tymczasowego na dysk).
+    pub(crate) fn raw_parts(&self) -> (RangeKind, Option<RawEdges<'_>>, &Collation) {
+        let edges = self.edges.as_ref().map(|(l, u)| ((l.value.as_ref(), l.inclusive), (u.value.as_ref(), u.inclusive)));
+        (self.kind, edges, &self.coll)
+    }
+
+    pub(crate) fn from_raw(kind: RangeKind, edges: Option<OwnedEdges>, coll: Collation) -> Range {
+        let edges = edges.map(|((lv, li), (uv, ui))| (Edge { value: lv, inclusive: li }, Edge { value: uv, inclusive: ui }));
+        Range { kind, edges, coll }
     }
 
     pub(crate) fn collation(&self) -> &Collation {
@@ -659,6 +674,10 @@ impl Multirange {
 
     pub fn kind(&self) -> RangeKind {
         self.kind
+    }
+
+    pub(crate) fn from_raw(kind: RangeKind, ranges: Vec<Range>) -> Multirange {
+        Multirange { kind, ranges }
     }
 
     /// Zakresy po kolei: niepuste i rozłączne.

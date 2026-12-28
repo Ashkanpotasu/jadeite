@@ -2388,7 +2388,7 @@ impl Run<'_> {
     #[inline(never)]
     fn fetch_cursor(&mut self, f: &FetchCursor) -> Result<()> {
         let moved = self.walk(f.var, &f.dir, false)?;
-        let row = moved.rows.last().map(|&i| moved.content.row(i));
+        let row = moved.rows.last().map(|&i| moved.content.row(i)).transpose()?;
         self.store(&f.target, &moved.content.shape, row)
     }
 
@@ -2413,7 +2413,7 @@ impl Run<'_> {
             interrupt::check()?;
             // po COMMIT w pętli kursora już nie ma, ale pętla idzie dalej
             let _ = cursor::with(|c| c.walk(&name, Direction::Forward, 1, true));
-            self.store(target, &content.shape, Some(content.row(i)))?;
+            self.store(target, &content.shape, Some(content.row(i)?))?;
             if let Some(flow) = self.turn(l)? {
                 out = flow;
                 break;

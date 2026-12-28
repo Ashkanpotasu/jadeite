@@ -1972,6 +1972,13 @@ impl PageRead for Source<'_> {
             Source::Failed(_) => Err(Error::TransactionAborted),
         }
     }
+    fn is_encrypted(&self) -> bool {
+        match self {
+            Source::Snapshot { view: v, .. } | Source::View(v) => v.is_encrypted(),
+            Source::Borrowed(p) => p.is_encrypted(),
+            Source::Failed(_) => false,
+        }
+    }
     fn header(&self) -> &Header {
         match self {
             Source::Snapshot { view: v, .. } | Source::View(v) => v.header(),

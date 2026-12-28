@@ -240,6 +240,10 @@ pub(crate) trait PageRead: Send {
     /// `pos`: indeks komórki z kluczem ([`POS_UNKNOWN`], gdy klucza nie ma albo pozycja nie jest znana);
     /// `rightmost`: czy liść jest skrajnie prawy w drzewie (wolno dopisywać za jego ostatnim kluczem).
     fn note_leaf(&mut self, _root: PageId, _leaf: PageId, _pos: u16, _rightmost: bool) {}
+    /// Czy to źródło stron należy do zaszyfrowanej bazy?
+    fn is_encrypted(&self) -> bool {
+        false
+    }
     /// Czy to źródło stron pozwala zapisywać (czyli jest to [`WriteView`])?
     fn is_writable(&self) -> bool {
         false
@@ -358,6 +362,9 @@ impl<T: PageRead + ?Sized> PageRead for &mut T {
     }
     fn is_writable(&self) -> bool {
         (**self).is_writable()
+    }
+    fn is_encrypted(&self) -> bool {
+        (**self).is_encrypted()
     }
     fn write_with(&mut self, f: &mut dyn FnMut(&mut WriteView<'_>) -> Result<()>) -> Result<bool> {
         (**self).write_with(f)
@@ -1609,6 +1616,10 @@ impl PageRead for View<'_> {
     fn header(&self) -> &Header {
         &self.header
     }
+
+    fn is_encrypted(&self) -> bool {
+        self.pager.layout.is_encrypted()
+    }
 }
 
 /// Własny, tylko-do-odczytu obraz stanu stron transakcji piszącej z chwili utworzenia.
@@ -1633,6 +1644,10 @@ impl PageRead for ReadSnapshot<'_> {
 
     fn transaction_number(&self) -> Option<u64> {
         Some(self.number)
+    }
+
+    fn is_encrypted(&self) -> bool {
+        self.pager.layout.is_encrypted()
     }
 
     fn read(&mut self, id: PageId) -> Result<&PageBuf> {
@@ -2371,6 +2386,9 @@ impl WriteView<'_> {
 }
 
 impl PageRead for WriteView<'_> {
+    fn is_encrypted(&self) -> bool {
+        self.pager.layout.is_encrypted()
+    }
     fn read(&mut self, id: PageId) -> Result<&PageBuf> {
         check_id(id, &self.header)?;
         if self.dirty.contains_key(&id) {

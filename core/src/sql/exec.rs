@@ -121,6 +121,8 @@ enum State<'a> {
     Copy(Box<(Cx<'a>, Query)>, Box<copy::Output>),
     /// Wiersze już policzone (zapytanie w transakcji piszącej).
     Ready(std::vec::IntoIter<Row>),
+    /// Wiersze już policzone i rozlane na dysk (`work_mem`).
+    Spilled(Box<super::spill::SpillListReader>),
     Done,
 }
 
@@ -128,6 +130,17 @@ impl<'a> Rows<'a> {
     pub(crate) fn ready(columns: Arc<[ColumnInfo]>, rows: Vec<Vec<Value>>) -> Rows<'a> {
         let rows: Vec<Row> = rows.into_iter().map(|values| Row { columns: columns.clone(), values }).collect();
         Rows { columns, state: State::Ready(rows.into_iter()), zone: None, acting: roles::acting(), enums: enum_type::current(), domains: domain::current(), path: tsobject::current_path(), seen: seqmem::Reading::NONE }
+    }
+
+    pub(crate) fn spilled(columns: Arc<[ColumnInfo]>, reader: super::spill::SpillListReader) -> Rows<'a> {
+        let state = match reader {
+            super::spill::SpillListReader::Memory(it, _) => {
+                let rows: Vec<Row> = it.map(|values| Row { columns: columns.clone(), values }).collect();
+                State::Ready(rows.into_iter())
+            }
+            disk => State::Spilled(Box::new(disk)),
+        };
+        Rows { columns, state, zone: None, acting: roles::acting(), enums: enum_type::current(), domains: domain::current(), path: tsobject::current_path(), seen: seqmem::Reading::NONE }
     }
 
     /// Wiersze otwartego kursora, z mapami typów z chwili jego otwarcia.
@@ -141,7 +154,11 @@ impl<'a> Rows<'a> {
 
     /// Liczba wierszy gotowego wyniku.
     fn ready_len(&self) -> usize {
-        if let State::Ready(rows) = &self.state { rows.len() } else { 0 }
+        match &self.state {
+            State::Ready(rows) => rows.len(),
+            State::Spilled(r) => r.len(),
+            _ => 0,
+        }
     }
 
     /// Ten sam wynik ze strefą sesji.
@@ -181,7 +198,7 @@ impl<'a> Rows<'a> {
     /// Wiersze są już policzone, a instrukcja skończona.
     #[doc(hidden)]
     pub fn is_ready(&self) -> bool {
-        matches!(self.state, State::Ready(_))
+        matches!(self.state, State::Ready(_) | State::Spilled(_))
     }
 
     /// Wynik całej instrukcji sesji: jej koniec to koniec czytania.
@@ -190,11 +207,27 @@ impl<'a> Rows<'a> {
         self
     }
 
-    /// Liczy wszystkie wiersze od razu i uwalnia źródło danych.
+    /// Liczy wszystkie wiersze od razu i uwalnia źródło danych (po przekroczeniu `work_mem` na dysk).
     pub(crate) fn into_ready<'b>(self) -> Result<Rows<'b>> {
+        let (work_mem, encrypted) = match &self.state {
+            State::Running(r) => (r.0.settings.work_mem(), r.0.is_encrypted()),
+            State::Copy(r, _) => (r.0.settings.work_mem(), r.0.is_encrypted()),
+            _ => (4 * 1024 * 1024, false),
+        };
         let (columns, zone, acting, enums, domains, path) = (self.columns.clone(), self.zone.clone(), self.acting, self.enums.clone(), self.domains.clone(), self.path.clone());
-        let rows: Vec<Row> = self.collect::<Result<_>>()?;
-        Ok(Rows { columns, state: State::Ready(rows.into_iter()), zone, acting, enums, domains, path, seen: seqmem::Reading::NONE })
+        let mut list = super::spill::SpillList::new(work_mem, encrypted);
+        for r in self {
+            list.push(r?.into_values())?;
+        }
+        let reader = list.into_reader()?;
+        let state = match reader {
+            super::spill::SpillListReader::Memory(it, _) => {
+                let rows: Vec<Row> = it.map(|values| Row { columns: columns.clone(), values }).collect();
+                State::Ready(rows.into_iter())
+            }
+            disk => State::Spilled(Box::new(disk)),
+        };
+        Ok(Rows { columns, state, zone, acting, enums, domains, path, seen: seqmem::Reading::NONE })
     }
 }
 
@@ -205,6 +238,13 @@ impl Iterator for Rows<'_> {
         let result = match &mut self.state {
             State::Done => return None,
             State::Ready(rows) => return rows.next().map(Ok),
+            State::Spilled(reader) => {
+                let next = reader.next_row().transpose();
+                if !matches!(next, Some(Ok(_))) {
+                    self.state = State::Done;
+                }
+                return next.map(|r| r.map(|values| Row { columns: self.columns.clone(), values }));
+            }
             state => {
                 super::routine::enter();
                 // UTC jest zwykle już ustawione, a zmiana strefy kosztuje
@@ -217,7 +257,7 @@ impl Iterator for Rows<'_> {
                 match state {
                     State::Running(r) => r.1.next(&r.0).transpose(),
                     State::Copy(r, out) => out.chunk(|| r.1.next(&r.0)).transpose(),
-                    State::Ready(_) | State::Done => None, // są wyżej
+                    State::Ready(_) | State::Spilled(_) | State::Done => None, // są wyżej
                 }
             }
         };
@@ -1322,18 +1362,19 @@ pub(super) fn execute_in_fn(w: &mut WriteView, env: Env, p: &Parsed) -> Result<O
                     let (plan, columns) = plan::select(env.context(&session), s, &[])?;
                     (plan, columns, session.into_used())
                 };
+                let encrypted = w.is_encrypted();
                 let cx = match &mut snap {
                     Some(sn) => env.cx(Source::Borrowed(sn)).with_writer(w),
                     None => env.cx(Source::Borrowed(w)),
                 };
                 let mut q = Query::new(Arc::new(plan));
-                let mut collected = Vec::new();
+                let mut collected = super::spill::SpillList::new(env.settings.work_mem(), encrypted);
                 while let Some(row) = q.next(&cx)? {
-                    collected.push(row);
+                    collected.push(row)?;
                 }
                 drop(cx);
                 sequences.iter().try_for_each(|sq| catalog::save_sequence(w, sq))?;
-                let rows = Rows::ready(columns.into(), collected).in_zone(&env.settings.zone);
+                let rows = Rows::spilled(columns.into(), collected.into_reader()?).in_zone(&env.settings.zone);
                 return Ok(Outcome { count: 0, rows: Some(rows), ..Outcome::default() });
             }
             let (rows, used) = select(Source::Borrowed(w), env.shared, env, p, s, true)?;
@@ -1529,7 +1570,7 @@ fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<
         Statement::Analyze(tables) => super::prepared::analyze(w, env, tables)?,
         Statement::LockTable(l) => super::prepared::lock_table(w, env, l)?,
         Statement::Discard(Discard::Temp) => super::prepared::discard_temp(w, env)?,
-        Statement::Declare(d) => super::cursor::declare(env, d, || execute_stmt(w, env, p, &d.query)?.rows.ok_or_else(super::no_rows)?.into_ready())?,
+        Statement::Declare(d) => super::cursor::declare(env, d, w.is_encrypted(), || execute_stmt(w, env, p, &d.query)?.rows.ok_or_else(super::no_rows)?.into_ready())?,
         Statement::Fetch(_) | Statement::CloseCursor(_) => {
             let (count, rows) = super::cursor::with(|c| super::cursor::run(c, stmt, &env.settings.zone))?;
             return Ok(Outcome { count, rows, ..Outcome::default() });
@@ -1589,17 +1630,18 @@ fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<
                     let (plan, columns) = plan::select(env.context(&session), s, &[])?;
                     (plan, columns, session.into_used(), points)
                 };
+                let encrypted = w.is_encrypted();
                 let cx = match &mut snap {
                     Some(sn) => env.cx(Source::Borrowed(sn)).with_writer(w),
                     None => env.cx(Source::Borrowed(w)),
                 };
                 let mut running = (cx, Query::new(Arc::new(plan)));
                 note_query(env, &running)?;
-                let mut collected = Vec::new();
+                let mut collected = super::spill::SpillList::new(env.settings.work_mem(), encrypted);
                 while let Some(row) = running.1.next(&running.0)? {
-                    collected.push(row);
+                    collected.push(row)?;
                 }
-                let rows = Rows::ready(columns.into(), collected).in_zone(&env.settings.zone);
+                let rows = Rows::spilled(columns.into(), collected.into_reader()?).in_zone(&env.settings.zone);
                 (rows, Used { sequences, points: Some(points) })
             } else {
                 let (rows, used) = select(Source::Borrowed(w), env.shared, env, p, s, true)?;
@@ -2214,13 +2256,9 @@ struct Returning {
     columns: Vec<ColumnInfo>,
     /// Sortowania kolumn – dla zmiany danych w WITH, z której ktoś czyta.
     derivs: Vec<Derivation>,
-    rows: Vec<Vec<Value>>,
-    /// Są tu funkcje użytkownika: `rows` to wiersze celu, a wyrażenia liczy dopiero [`finish`](Self::finish), bo wcześniej
-    /// baza jest zajęta zapisem. Tylko `IMMUTABLE`: inne mogłyby zauważyć, kiedy są liczone.
+    rows: super::spill::SpillList,
     late: bool,
-    /// Lista czyta `old` albo `new`: szerokość każdego z tych wierszy (stoją za wierszem podanym do [`add`](Self::add)).
     versions: Option<usize>,
-    /// Używane kolumny wirtualne: (początek wiersza `old` albo `new` za wierszem podanym do `add`, numer kolumny, wyrażenie).
     virtuals: Vec<(usize, usize, Bound)>,
 }
 
@@ -2292,7 +2330,14 @@ impl Returning {
         if late && items.iter().any(|e| e.any(&|e| matches!(e, Bound::User(c) if c.func.volatility != Volatility::Immutable))) {
             return Err(sql_err("0A000", "only IMMUTABLE user-defined functions are supported in RETURNING yet"));
         }
-        Ok(Returning { items, columns, derivs, rows: Vec::new(), late, versions: None, virtuals: Vec::new() })
+        Ok(Returning { items, columns, derivs, rows: super::spill::SpillList::new(4 * 1024 * 1024, false), late, versions: None, virtuals: Vec::new() })
+    }
+
+    fn with_budget(mut self, work_mem: usize, encrypted: bool) -> Returning {
+        if self.rows.is_empty() && !self.rows.is_spilled() {
+            self.rows = super::spill::SpillList::new(work_mem, encrypted);
+        }
+        self
     }
 
     /// `row` to wiersz widoczny pod nazwą tabeli (ze źródłami FROM), `old` i `new` – wersje wiersza celu przed zmianą i po niej.
@@ -2318,21 +2363,29 @@ impl Returning {
             }
         };
         if self.late {
-            self.rows.push(row.to_vec());
+            self.rows.push(row.to_vec())?;
         } else if !self.items.is_empty() {
-            self.rows.push(project(&self.items, row, None)?);
+            self.rows.push(project(&self.items, row, None)?)?;
         }
         Ok(())
     }
 
     /// Kończy instrukcję: zapisuje stan użytych sekwencji.
-    fn finish(mut self, w: &mut WriteView, env: Env, used: &[Arc<Sequence>], count: u64) -> Result<Outcome> {
+    fn finish(self, w: &mut WriteView, env: Env, used: &[Arc<Sequence>], count: u64) -> Result<Outcome> {
         used.iter().try_for_each(|s| catalog::save_sequence(w, s))?;
-        if self.late {
+        let reader = if self.late {
+            let encrypted = w.is_encrypted();
             let cx = env.cx(Source::Borrowed(w));
-            self.rows.iter_mut().try_for_each(|row| project(&self.items, row, Some(&cx)).map(|new| *row = new))?;
-        }
-        let rows = (!self.items.is_empty()).then(|| Rows::ready(self.columns.into(), self.rows));
+            let mut src = self.rows.into_reader()?;
+            let mut out = super::spill::SpillList::new(env.settings.work_mem(), encrypted);
+            while let Some(row) = src.next_row()? {
+                out.push(project(&self.items, &row, Some(&cx))?)?;
+            }
+            out.into_reader()?
+        } else {
+            self.rows.into_reader()?
+        };
+        let rows = (!self.items.is_empty()).then(|| Rows::spilled(self.columns.into(), reader));
         Ok(Outcome { count, rows, derivs: self.derivs, ..Outcome::default() })
     }
 }
@@ -2694,6 +2747,7 @@ pub(super) fn update_one_row(
 }
 
 fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
+    let encrypted = w.is_encrypted();
     let relation = env.relation(w, &ins.table.name)?;
     let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let b = env.binder(&session);
@@ -2762,7 +2816,7 @@ fn insert(w: &mut WriteView, env: Env, ins: &Insert, read: &mut Option<&mut dyn 
         .as_ref()
         .map(|oc| bind_conflict(&b, &target, visible(&ins.table), oc))
         .transpose()?;
-    let mut returning = Returning::new(&b, &target, visible(&ins.table), &ins.returning)?;
+    let mut returning = Returning::new(&b, &target, visible(&ins.table), &ins.returning)?.with_budget(env.settings.work_mem(), encrypted);
     let updates = conflict.as_ref().is_some_and(|c| matches!(c.action, BoundConflictAction::Update { .. }));
     let selects = match conflict.as_ref().map(|c| &c.action) {
         Some(BoundConflictAction::Select { lock, .. }) => Some(lock.is_some()),
@@ -3736,6 +3790,7 @@ fn change(w: &mut WriteView, env: Env, c: &SharedChange) -> Result<Outcome> {
 }
 
 fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
+    let encrypted = w.is_encrypted();
     let relation = env.named(w, &u.table)?;
     let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let plain = env.binder(&session);
@@ -3764,7 +3819,7 @@ fn update(w: &mut WriteView, env: Env, u: &Update, read: &mut Option<&mut dyn Pa
     let mut returning = match &from {
         Some(f) => Returning::beside(&b, &target, &u.returning, f.width())?,
         None => Returning::new(&b, &target, visible(&u.table), &u.returning)?,
-    };
+    }.with_budget(env.settings.work_mem(), encrypted);
     if let Some(f) = &mut from {
         f.restrict(own);
     }
@@ -4006,6 +4061,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
         }
         return Ok(Outcome { count: BTree::new(w, t.tree()).clear()?, rows: None, ..Outcome::default() });
     }
+    let encrypted = w.is_encrypted();
     let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let plain = env.binder(&session);
     let target = Target::new(relation, &plain, view::Op::Delete)?;
@@ -4032,7 +4088,7 @@ fn delete(w: &mut WriteView, env: Env, table: &TableRef, using: Option<&From>, f
     let mut returning = match &from {
         Some(f) => Returning::beside(&b, &target, returning, f.width())?,
         None => Returning::new(&b, &target, visible(table), returning)?,
-    };
+    }.with_budget(env.settings.work_mem(), encrypted);
     if let Some(f) = &mut from {
         f.restrict(own);
     }
@@ -4517,6 +4573,7 @@ fn merge_twice() -> Error {
 }
 
 fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn PageRead>) -> Result<Outcome> {
+    let encrypted = w.is_encrypted();
     let relation = env.named(w, &m.table)?;
     let session = Session::new(w, &env.shared.objects, env.private, true).with_search_path(env.search_path());
     let plain = env.binder(&session);
@@ -4658,7 +4715,7 @@ fn merge(w: &mut WriteView, env: Env, m: &Merge, read: &mut Option<&mut dyn Page
     let mut shown = comb_tables.clone();
     shown.rotate_left(1);
     let rb = Binder { tables: &shown, merge_action: Some(action_col), ..comb_b };
-    let mut returning = Returning::beside(&rb, &target, &m.returning, source_width + 1)?;
+    let mut returning = Returning::beside(&rb, &target, &m.returning, source_width + 1)?.with_budget(env.settings.work_mem(), encrypted);
     let (view_base, view_rest) = target.filters(None);
     let view_base = target.secured(&plain, None, view_base)?;
     let limits = target.row_checks(&plain, m.writes())?;

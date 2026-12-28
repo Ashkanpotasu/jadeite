@@ -124,11 +124,11 @@ fn postgres_settings_are_accepted_only_when_harmless() {
         "SET statement_timeout = 0", "SET lock_timeout TO '0ms'", "SET client_encoding = 'UTF8'", "SET client_encoding TO unicode", "SET standard_conforming_strings = on",
         "SET check_function_bodies = false", "SET xmloption = content", "SET row_security = off", "SET default_tablespace = ''", "SET default_table_access_method = heap",
         "SET datestyle = 'ISO, MDY'", "SET DateStyle TO ISO, MDY", "SET intervalstyle = 'postgres'", "SET bytea_output = 'hex'", "RESET statement_timeout", "SET LOCAL lock_timeout = DEFAULT",
-        "SET application_name = 'x'",
+        "SET application_name = 'x'", "SET work_mem = '64MB'", "SET LOCAL maintenance_work_mem = '1GB'",
     ] {
         assert_eq!(warnings(&s, sql), [""; 0], "{sql}");
     }
-    for sql in ["SET statement_timeout = 5000", "SET client_min_messages = warning", "SET work_mem = '64MB'", "SET LOCAL maintenance_work_mem = '1GB'"] {
+    for sql in ["SET statement_timeout = 5000", "SET client_min_messages = warning"] {
         assert_eq!(warnings(&s, sql).len(), 1, "{sql}");
     }
     assert_eq!(all(&s, "SHOW statement_timeout"), "0"); // pokazujemy, co naprawdę obowiązuje

@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use super::access::{self, Choice, Cursor, Estimates, Place, Wanted, choose_access, conjuncts, equality_access};
@@ -34,6 +34,7 @@ use super::srf::Scan;
 use super::array::{self, Array};
 use super::types::{DataType, Value, float_overflow, out_of_range, real};
 use super::settings::Settings;
+use super::spill;
 use super::window;
 use super::zone;
 use crate::btree::{BTree, Root, Source};
@@ -140,6 +141,11 @@ impl<'a> Cx<'a> {
     pub fn with_settings(mut self, settings: &Settings) -> Cx<'a> {
         self.settings = settings.clone();
         self
+    }
+
+    /// Czy baza danych jest szyfrowana (pliki rozlania na dysku dostaną wtedy klucz sesyjny).
+    pub(crate) fn is_encrypted(&self) -> bool {
+        self.source.borrow().is_encrypted()
     }
 
     /// Wartości pierwszej kolumny, najwyżej `limit`.
@@ -626,14 +632,104 @@ enum State {
     Function(Option<Box<Scan>>),
 }
 
-#[derive(Default)]
-struct SetState {
-    /// Które zapytanie jest czytane.
-    at: usize,
-    query: Option<Query>,
+/// Maksymalna głębokość rekurencyjnego podziału partycji na dysku (gwarantuje zakończenie przy silnym skosie kluczy).
+const MAX_SPILL_DEPTH: u8 = 4;
+
+struct DedupActive {
+    reader: spill::PartitionReader,
+    depth: u8,
     seen: HashSet<Vec<u8>>,
-    /// INTERSECT/EXCEPT: ile razy wiersz występuje po prawej stronie.
-    right: Option<HashMap<Vec<u8>, usize>>,
+    bytes: usize,
+    sub: Option<spill::SpillPartitions>,
+}
+
+/// Strumieniowa deduplikacja partycji na dysku z rekurencyjnym podziałem przy przekroczeniu `work_mem`.
+fn next_dedup(
+    tasks: &mut VecDeque<(spill::PartitionReader, u8)>,
+    active: &mut Option<DedupActive>,
+    work_mem: usize,
+    encrypted: bool,
+) -> Result<Option<Vec<Value>>> {
+    loop {
+        if let Some(cur) = active {
+            while let Some((key, row)) = cur.reader.next_key_row()? {
+                interrupt::check()?;
+                if cur.seen.contains(&key) {
+                    continue;
+                }
+                let cost = key.len().saturating_add(64);
+                if cur.sub.is_none() && cur.depth < MAX_SPILL_DEPTH && cur.bytes.saturating_add(cost) > work_mem {
+                    cur.sub = Some(spill::SpillPartitions::new(work_mem, encrypted, u64::from(cur.depth) + 1)?);
+                }
+                if let Some(sub) = &mut cur.sub {
+                    sub.push_key_row(&key, &row)?;
+                } else {
+                    cur.bytes = cur.bytes.saturating_add(cost);
+                    cur.seen.insert(key);
+                    return Ok(Some(row));
+                }
+            }
+            if let Some(sub) = cur.sub.take() {
+                let next_depth = cur.depth + 1;
+                for pr in sub.finish()?.into_iter().rev() {
+                    if !pr.is_empty() {
+                        tasks.push_front((pr, next_depth));
+                    }
+                }
+            }
+            *active = None;
+        }
+        let Some((reader, depth)) = tasks.pop_front() else { return Ok(None) };
+        if reader.is_empty() {
+            continue;
+        }
+        *active = Some(DedupActive { reader, depth, seen: HashSet::new(), bytes: 0, sub: None });
+    }
+}
+
+struct SetState(SetMode);
+
+impl Default for SetState {
+    fn default() -> SetState {
+        SetState(SetMode::Streaming { at: 0, query: None, seen: HashSet::new(), seen_bytes: 0, right: None })
+    }
+}
+
+struct SetOpSpilled {
+    tasks: VecDeque<(spill::PartitionReader, spill::PartitionReader, u8)>,
+    pending_dedup: VecDeque<(spill::PartitionReader, u8)>,
+    dedup_active: Option<DedupActive>,
+    active: Option<SetOpActive>,
+    work_mem: usize,
+    encrypted: bool,
+}
+
+enum SetMode {
+    Streaming {
+        /// Które zapytanie jest czytane.
+        at: usize,
+        query: Option<Query>,
+        seen: HashSet<Vec<u8>>,
+        seen_bytes: usize,
+        /// INTERSECT/EXCEPT: ile razy wiersz występuje po prawej stronie.
+        right: Option<HashMap<Vec<u8>, usize>>,
+    },
+    UnionSpilled {
+        tasks: VecDeque<(spill::PartitionReader, u8)>,
+        active: Option<DedupActive>,
+        work_mem: usize,
+        encrypted: bool,
+    },
+    SetOpSpilled(Box<SetOpSpilled>),
+}
+
+struct SetOpActive {
+    left: spill::PartitionReader,
+    counts: HashMap<Vec<u8>, usize>,
+    seen: HashSet<Vec<u8>>,
+    seen_bytes: usize,
+    sub_dedup: Option<spill::SpillPartitions>,
+    depth: u8,
 }
 
 #[derive(Default)]
@@ -646,11 +742,16 @@ struct RecursiveState {
 }
 
 /// Policzona część zapytania z WITH.
-#[derive(Default)]
 pub struct CteRows {
-    rows: Vec<Vec<Value>>,
+    rows: spill::IndexedSpill,
     query: Option<Query>,
     done: bool,
+}
+
+impl Default for CteRows {
+    fn default() -> CteRows {
+        CteRows { rows: spill::IndexedSpill::new(4 * 1024 * 1024, false), query: None, done: false }
+    }
 }
 
 /// Następny wiersz jednego z łączonych zapytań, we wspólnych typach.
@@ -661,48 +762,264 @@ fn next_input(query: &mut Query, casts: Option<&Vec<Bound>>, cx: &Cx) -> Result<
     }
 }
 
+fn push_non_empty_pairs(
+    tasks: &mut VecDeque<(spill::PartitionReader, spill::PartitionReader, u8)>,
+    left: spill::SpillPartitions,
+    right: spill::SpillPartitions,
+    depth: u8,
+    keep_unmatched_right: bool,
+) -> Result<()> {
+    for (lp, rp) in left.finish()?.into_iter().zip(right.finish()?) {
+        if !lp.is_empty() || (keep_unmatched_right && !rp.is_empty()) {
+            tasks.push_back((lp, rp, depth));
+        }
+    }
+    Ok(())
+}
+
 impl SetState {
     fn next(&mut self, s: &SetPlan, cx: &Cx) -> Result<Option<Vec<Value>>> {
-        if s.kind != SetKind::Union && self.right.is_none() {
-            let mut counts = HashMap::new();
-            for (plan, casts) in &s.inputs[1..] {
-                let mut query = Query::new(plan.clone());
-                while let Some(row) = next_input(&mut query, casts.as_ref(), cx)? {
-                    *counts.entry(group_key_with(&row, &s.collations)).or_insert(0) += 1;
+        let work_mem = cx.settings.work_mem();
+        let encrypted = cx.is_encrypted();
+        loop {
+            match &mut self.0 {
+                SetMode::UnionSpilled { tasks, active, work_mem, encrypted } => {
+                    return next_dedup(tasks, active, *work_mem, *encrypted);
                 }
-            }
-            self.right = Some(counts);
-        }
-        let inputs = if s.kind == SetKind::Union { &s.inputs[..] } else { &s.inputs[..1] };
-        while let Some((plan, casts)) = inputs.get(self.at) {
-            let query = self.query.get_or_insert_with(|| Query::new(plan.clone()));
-            let Some(row) = next_input(query, casts.as_ref(), cx)? else {
-                self.query = None;
-                self.at += 1;
-                continue;
-            };
-            if s.kind == SetKind::Union && s.all {
-                return Ok(Some(row));
-            }
-            let key = group_key_with(&row, &s.collations);
-            if let Some(right) = &mut self.right {
-                let hit = match right.get_mut(&key) {
-                    Some(0) | None => false,
-                    Some(n) => {
-                        // ALL: każdy wiersz z prawej odpowiada tylko jednemu z lewej
-                        *n -= usize::from(s.all);
-                        true
+                SetMode::SetOpSpilled(sp) => {
+                    let SetOpSpilled { tasks, pending_dedup, dedup_active, active, work_mem, encrypted } = &mut **sp;
+                    if let Some(row) = next_dedup(pending_dedup, dedup_active, *work_mem, *encrypted)? {
+                        return Ok(Some(row));
                     }
-                };
-                if hit != (s.kind == SetKind::Intersect) {
-                    continue;
+                    if let Some(cur) = active {
+                        while let Some((key, row)) = cur.left.next_key_row()? {
+                            interrupt::check()?;
+                            let hit = match cur.counts.get_mut(&key) {
+                                Some(0) | None => false,
+                                Some(n) => {
+                                    *n -= usize::from(s.all);
+                                    true
+                                }
+                            };
+                            if hit != (s.kind == SetKind::Intersect) {
+                                continue;
+                            }
+                            if s.all {
+                                return Ok(Some(row));
+                            }
+                            if cur.seen.contains(&key) {
+                                continue;
+                            }
+                            let cost = key.len().saturating_add(64);
+                            if cur.sub_dedup.is_none() && cur.depth < MAX_SPILL_DEPTH && cur.seen_bytes.saturating_add(cost) > *work_mem {
+                                cur.sub_dedup = Some(spill::SpillPartitions::new(*work_mem, *encrypted, u64::from(cur.depth) + 1)?);
+                            }
+                            if let Some(sub) = &mut cur.sub_dedup {
+                                sub.push_key_row(&key, &row)?;
+                            } else {
+                                cur.seen_bytes = cur.seen_bytes.saturating_add(cost);
+                                cur.seen.insert(key);
+                                return Ok(Some(row));
+                            }
+                        }
+                        if let Some(sub) = cur.sub_dedup.take() {
+                            let next_depth = cur.depth + 1;
+                            for pr in sub.finish()?.into_iter().rev() {
+                                if !pr.is_empty() {
+                                    pending_dedup.push_front((pr, next_depth));
+                                }
+                            }
+                        }
+                        *active = None;
+                        continue;
+                    }
+                    let Some((mut lp, mut rp, depth)) = tasks.pop_front() else { return Ok(None) };
+                    if lp.is_empty() {
+                        continue;
+                    }
+                    let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
+                    let mut mem_bytes = 0usize;
+                    let mut spilled: Option<(spill::SpillPartitions, spill::SpillPartitions)> = None;
+                    while let Some((key, val_row)) = rp.next_key_row()? {
+                        interrupt::check()?;
+                        let delta = val_row.first().and_then(Value::as_i64).unwrap_or(1) as usize;
+                        if let Some((_, sub_r)) = &mut spilled {
+                            sub_r.push_key_row(&key, &[Value::BigInt(delta as i64)])?;
+                            continue;
+                        }
+                        if let Some(c) = counts.get_mut(&key) {
+                            *c += delta;
+                            continue;
+                        }
+                        let cost = key.len().saturating_add(80);
+                        if depth < MAX_SPILL_DEPTH && mem_bytes.saturating_add(cost) > *work_mem {
+                            let mut sub_r = spill::SpillPartitions::new(*work_mem, *encrypted, u64::from(depth) + 1)?;
+                            let sub_l = spill::SpillPartitions::new(*work_mem, *encrypted, u64::from(depth) + 1)?;
+                            for (k, c) in counts.drain() {
+                                sub_r.push_key_row(&k, &[Value::BigInt(c as i64)])?;
+                            }
+                            sub_r.push_key_row(&key, &[Value::BigInt(delta as i64)])?;
+                            spilled = Some((sub_l, sub_r));
+                        } else {
+                            mem_bytes = mem_bytes.saturating_add(cost);
+                            counts.insert(key, delta);
+                        }
+                    }
+                    if let Some((mut sub_l, sub_r)) = spilled {
+                        while let Some((key, row)) = lp.next_key_row()? {
+                            interrupt::check()?;
+                            sub_l.push_key_row(&key, &row)?;
+                        }
+                        push_non_empty_pairs(tasks, sub_l, sub_r, depth + 1, false)?;
+                        continue;
+                    }
+                    *active = Some(SetOpActive {
+                        left: lp,
+                        counts,
+                        seen: HashSet::new(),
+                        seen_bytes: 0,
+                        sub_dedup: None,
+                        depth,
+                    });
+                }
+                SetMode::Streaming { at, query, seen, seen_bytes, right } => {
+                    if s.kind != SetKind::Union && right.is_none() {
+                        let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
+                        let mut mem_bytes = 0usize;
+                        let mut spill_pair: Option<(spill::SpillPartitions, spill::SpillPartitions)> = None;
+                        for (plan, casts) in &s.inputs[1..] {
+                            let mut q = Query::new(plan.clone());
+                            while let Some(row) = next_input(&mut q, casts.as_ref(), cx)? {
+                                interrupt::check()?;
+                                let key = group_key_with(&row, &s.collations);
+                                if let Some((_, right_parts)) = &mut spill_pair {
+                                    right_parts.push_key_row(&key, &[Value::BigInt(1)])?;
+                                    continue;
+                                }
+                                if let Some(c) = counts.get_mut(&key) {
+                                    *c += 1;
+                                    continue;
+                                }
+                                let cost = key.len().saturating_add(80);
+                                if mem_bytes.saturating_add(cost) > work_mem {
+                                    let left_parts = spill::SpillPartitions::new(work_mem, encrypted, 0)?;
+                                    let mut right_parts = spill::SpillPartitions::new(work_mem, encrypted, 0)?;
+                                    for (k, c) in counts.drain() {
+                                        right_parts.push_key_row(&k, &[Value::BigInt(c as i64)])?;
+                                    }
+                                    right_parts.push_key_row(&key, &[Value::BigInt(1)])?;
+                                    spill_pair = Some((left_parts, right_parts));
+                                } else {
+                                    mem_bytes = mem_bytes.saturating_add(cost);
+                                    counts.insert(key, 1);
+                                }
+                            }
+                        }
+                        if let Some((mut left_parts, right_parts)) = spill_pair {
+                            let (plan, casts) = &s.inputs[0];
+                            let mut q = Query::new(plan.clone());
+                            while let Some(row) = next_input(&mut q, casts.as_ref(), cx)? {
+                                interrupt::check()?;
+                                let key = group_key_with(&row, &s.collations);
+                                left_parts.push_key_row(&key, &row)?;
+                            }
+                            let mut tasks = VecDeque::new();
+                            push_non_empty_pairs(&mut tasks, left_parts, right_parts, 0, false)?;
+                            self.0 = SetMode::SetOpSpilled(Box::new(SetOpSpilled {
+                                tasks,
+                                pending_dedup: VecDeque::new(),
+                                dedup_active: None,
+                                active: None,
+                                work_mem,
+                                encrypted,
+                            }));
+                            continue;
+                        }
+                        *right = Some(counts);
+                    }
+                    let inputs = if s.kind == SetKind::Union { &s.inputs[..] } else { &s.inputs[..1] };
+                    while let Some((plan, casts)) = inputs.get(*at) {
+                        let q = query.get_or_insert_with(|| Query::new(plan.clone()));
+                        let Some(row) = next_input(q, casts.as_ref(), cx)? else {
+                            *query = None;
+                            *at += 1;
+                            continue;
+                        };
+                        if s.kind == SetKind::Union && s.all {
+                            return Ok(Some(row));
+                        }
+                        let key = group_key_with(&row, &s.collations);
+                        if let Some(counts) = right {
+                            let hit = match counts.get_mut(&key) {
+                                Some(0) | None => false,
+                                Some(n) => {
+                                    // ALL: każdy wiersz z prawej odpowiada tylko jednemu z lewej
+                                    *n -= usize::from(s.all);
+                                    true
+                                }
+                            };
+                            if hit != (s.kind == SetKind::Intersect) {
+                                continue;
+                            }
+                        }
+                        if s.all {
+                            return Ok(Some(row));
+                        }
+                        if seen.contains(&key) {
+                            continue;
+                        }
+                        let cost = key.len().saturating_add(64);
+                        if seen_bytes.saturating_add(cost) > work_mem {
+                            let mut parts = spill::SpillPartitions::new(work_mem, encrypted, 0)?;
+                            parts.push_key_row(&key, &row)?;
+                            let frozen_seen = std::mem::take(seen);
+                            let frozen_right = right.take();
+                            let mut active_q = query.take();
+                            let mut cur_at = *at;
+                            let mut cur_casts = casts.as_ref();
+                            while let Some(q) = &mut active_q {
+                                while let Some(r) = next_input(q, cur_casts, cx)? {
+                                    interrupt::check()?;
+                                    let k = group_key_with(&r, &s.collations);
+                                    if let Some(counts) = &frozen_right {
+                                        let hit = matches!(counts.get(&k), Some(&n) if n > 0);
+                                        if hit != (s.kind == SetKind::Intersect) {
+                                            continue;
+                                        }
+                                    }
+                                    if !frozen_seen.contains(&k) {
+                                        parts.push_key_row(&k, &r)?;
+                                    }
+                                }
+                                cur_at += 1;
+                                if let Some((next_plan, next_casts)) = inputs.get(cur_at) {
+                                    active_q = Some(Query::new(next_plan.clone()));
+                                    cur_casts = next_casts.as_ref();
+                                } else {
+                                    active_q = None;
+                                }
+                            }
+                            drop(frozen_seen);
+                            drop(frozen_right);
+                            let mut tasks = VecDeque::new();
+                            for pr in parts.finish()? {
+                                if !pr.is_empty() {
+                                    tasks.push_back((pr, 0));
+                                }
+                            }
+                            self.0 = SetMode::UnionSpilled { tasks, active: None, work_mem, encrypted };
+                            break;
+                        }
+                        *seen_bytes = seen_bytes.saturating_add(cost);
+                        seen.insert(key);
+                        return Ok(Some(row));
+                    }
+                    if matches!(self.0, SetMode::Streaming { .. }) {
+                        return Ok(None);
+                    }
                 }
             }
-            if s.all || self.seen.insert(key) {
-                return Ok(Some(row));
-            }
         }
-        Ok(None)
     }
 }
 
@@ -749,7 +1066,12 @@ struct JoinState {
     /// RIGHT/FULL: które prawe wiersze znalazły parę.
     matched: Vec<bool>,
     /// Pozycja w niedopasowanych prawych wierszach, gdy lewa strona się skończyła.
-    tail: Option<usize>,
+    tail: Option<Tail>,
+}
+
+enum Tail {
+    Loaded(usize),
+    Spilled(Box<spill::SpillListReader>, usize),
 }
 
 struct Current {
@@ -767,6 +1089,8 @@ enum Candidates {
     All(std::ops::Range<usize>),
     /// Trafienia z tablicy skrótów.
     Hits(Arc<[usize]>, usize),
+    /// Przelana prawa strona dla złączeń bez równości.
+    Spilled(Box<spill::SpillListReader>, usize),
     /// Wiersze funkcji liczonej dla tego lewego wiersza (LATERAL).
     Function(Box<Scan>),
     /// Wiersze podzapytania LATERAL liczonego dla tego lewego wiersza.
@@ -780,6 +1104,175 @@ enum Right {
     Lookup(Option<Box<Memo>>),
     /// Cała prawa strona w pamięci; `hash` = skrót kolumn złączenia → numery wierszy.
     Loaded { rows: Vec<Vec<Value>>, hash: Option<HashMap<Vec<u8>, Arc<[usize]>>> },
+    /// Cała prawa strona przelana na dysk (dla złączeń bez równości).
+    Spilled(Box<spill::SpillList>),
+    /// Grace Hash Join na dysku (dla złączeń z równością).
+    Grace(Box<GraceJoin>),
+}
+
+struct GraceCurrent {
+    row: Vec<Value>,
+    hits: Arc<[usize]>,
+    at: usize,
+    matched: bool,
+}
+
+struct GraceActive {
+    right_rows: Vec<Vec<Value>>,
+    hash: HashMap<Vec<u8>, Arc<[usize]>>,
+    matched: Vec<bool>,
+    left: spill::PartitionReader,
+    current: Option<GraceCurrent>,
+    tail: Option<usize>,
+}
+
+enum GracePhase {
+    Partitions,
+    LeftNulls,
+    RightNulls,
+    Done,
+}
+
+struct GraceJoin {
+    work_mem: usize,
+    encrypted: bool,
+    tasks: VecDeque<(spill::PartitionReader, spill::PartitionReader, u8)>,
+    left_nulls: Option<spill::SpillListReader>,
+    right_nulls: Option<spill::SpillListReader>,
+    active: Option<GraceActive>,
+    phase: GracePhase,
+}
+
+impl GraceJoin {
+    fn next(&mut self, j: &Join, cx: &Cx) -> Result<Option<Vec<Value>>> {
+        let keeps_left = matches!(j.kind, JoinKind::Left | JoinKind::Full);
+        let keeps_right = matches!(j.kind, JoinKind::Right | JoinKind::Full);
+        loop {
+            if let Some(cur) = &mut self.active {
+                if let Some(i) = &mut cur.tail {
+                    while *i < cur.right_rows.len() {
+                        *i += 1;
+                        if !cur.matched[*i - 1] {
+                            let mut row = vec![Value::Null; j.left.width];
+                            row.extend_from_slice(&cur.right_rows[*i - 1]);
+                            return Ok(Some(row));
+                        }
+                    }
+                    self.active = None;
+                    continue;
+                }
+                if let Some(GraceCurrent { row: lrow, hits, at, matched }) = &mut cur.current {
+                    while *at < hits.len() {
+                        let idx = hits[*at];
+                        *at += 1;
+                        let mut row = Vec::with_capacity(j.left.width + j.right.width);
+                        row.extend_from_slice(lrow);
+                        row.extend_from_slice(&cur.right_rows[idx]);
+                        if cx.joins(j.on.as_ref(), &row)? {
+                            *matched = true;
+                            if keeps_right {
+                                cur.matched[idx] = true;
+                            }
+                            return Ok(Some(row));
+                        }
+                    }
+                    let GraceCurrent { row: mut lrow, matched, .. } = cur.current.take().expect("checked above");
+                    if !matched && keeps_left {
+                        lrow.resize(j.left.width + j.right.width, Value::Null);
+                        return Ok(Some(lrow));
+                    }
+                    continue;
+                }
+                match cur.left.next_key_row()? {
+                    Some((key, mut lrow)) => {
+                        interrupt::check()?;
+                        if let Some(hits) = cur.hash.get(&key) {
+                            cur.current = Some(GraceCurrent { row: lrow, hits: hits.clone(), at: 0, matched: false });
+                        } else if keeps_left {
+                            lrow.resize(j.left.width + j.right.width, Value::Null);
+                            return Ok(Some(lrow));
+                        }
+                    }
+                    None if keeps_right => cur.tail = Some(0),
+                    None => self.active = None,
+                }
+                continue;
+            }
+            match self.phase {
+                GracePhase::Partitions => {
+                    let Some((mut lp, mut rp, depth)) = self.tasks.pop_front() else {
+                        self.phase = GracePhase::LeftNulls;
+                        continue;
+                    };
+                    if (rp.is_empty() && !keeps_left) || (lp.is_empty() && !keeps_right) {
+                        continue;
+                    }
+                    let mut right_rows: Vec<Vec<Value>> = Vec::new();
+                    let mut index: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+                    let mut mem_bytes = 0usize;
+                    let mut spilled: Option<(spill::SpillPartitions, spill::SpillPartitions)> = None;
+                    while let Some((key, row)) = rp.next_key_row()? {
+                        interrupt::check()?;
+                        if let Some((_, sub_r)) = &mut spilled {
+                            sub_r.push_key_row(&key, &row)?;
+                            continue;
+                        }
+                        let cost = spill::row_memory_bytes(&row).saturating_add(key.len() + 48);
+                        if depth < MAX_SPILL_DEPTH && mem_bytes.saturating_add(cost) > self.work_mem {
+                            let sub_l = spill::SpillPartitions::new(self.work_mem, self.encrypted, u64::from(depth) + 1)?;
+                            let mut sub_r = spill::SpillPartitions::new(self.work_mem, self.encrypted, u64::from(depth) + 1)?;
+                            for (k, idxs) in index.drain() {
+                                for idx in idxs {
+                                    sub_r.push_key_row(&k, &right_rows[idx])?;
+                                }
+                            }
+                            sub_r.push_key_row(&key, &row)?;
+                            right_rows.clear();
+                            spilled = Some((sub_l, sub_r));
+                        } else {
+                            let idx = right_rows.len();
+                            right_rows.push(row);
+                            index.entry(key).or_default().push(idx);
+                            mem_bytes = mem_bytes.saturating_add(cost);
+                        }
+                    }
+                    if let Some((mut sub_l, sub_r)) = spilled {
+                        while let Some((key, row)) = lp.next_key_row()? {
+                            interrupt::check()?;
+                            sub_l.push_key_row(&key, &row)?;
+                        }
+                        push_non_empty_pairs(&mut self.tasks, sub_l, sub_r, depth + 1, keeps_right)?;
+                        continue;
+                    }
+                    let matched = if keeps_right { vec![false; right_rows.len()] } else { Vec::new() };
+                    let hash = index.into_iter().map(|(k, v)| (k, v.into())).collect();
+                    self.active = Some(GraceActive { right_rows, hash, matched, left: lp, current: None, tail: None });
+                }
+                GracePhase::LeftNulls => {
+                    if let Some(lr) = &mut self.left_nulls
+                        && let Some(mut lrow) = lr.next_row()?
+                    {
+                        lrow.resize(j.left.width + j.right.width, Value::Null);
+                        return Ok(Some(lrow));
+                    }
+                    self.left_nulls = None;
+                    self.phase = GracePhase::RightNulls;
+                }
+                GracePhase::RightNulls => {
+                    if let Some(rr) = &mut self.right_nulls
+                        && let Some(rrow) = rr.next_row()?
+                    {
+                        let mut row = vec![Value::Null; j.left.width];
+                        row.extend_from_slice(&rrow);
+                        return Ok(Some(row));
+                    }
+                    self.right_nulls = None;
+                    self.phase = GracePhase::Done;
+                }
+                GracePhase::Done => return Ok(None),
+            }
+        }
+    }
 }
 
 /// Do ilu wierszy prawej tabeli planer liczy na to, że [`Memo`] pomieści wszystkie.
@@ -972,12 +1465,18 @@ impl State {
                 }
                 (State::Cte(i), NodeKind::Cte(c)) => {
                     let CteRows { rows, query, done } = &mut *c.rows.lock().unwrap_or_else(|e| e.into_inner());
+                    rows.configure(cx.settings.work_mem(), cx.is_encrypted());
                     if *i == rows.len() && !*done {
                         let row = query.get_or_insert_with(|| Query::new(c.plan.clone())).next(cx)?;
-                        *done = row.is_none();
-                        rows.extend(row);
+                        match row {
+                            Some(r) => rows.push(r)?,
+                            None => {
+                                *done = true;
+                                rows.finish()?;
+                            }
+                        }
                     }
-                    let row = rows.get(*i).cloned();
+                    let row = rows.get(*i)?;
                     *i += usize::from(row.is_some());
                     row
                 }
@@ -1006,18 +1505,37 @@ impl JoinState {
     fn next(&mut self, j: &Join, cx: &Cx) -> Result<Option<Vec<Value>>> {
         let keeps_right = matches!(j.kind, JoinKind::Right | JoinKind::Full);
         loop {
-            if let Some(i) = &mut self.tail {
+            if let Right::Grace(g) = &mut self.right {
+                return g.next(j, cx);
+            }
+            if let Some(tail) = &mut self.tail {
                 // prawe wiersze bez pary, z NULL-ami po lewej
-                let Right::Loaded { rows, .. } = &self.right else { return Ok(None) };
-                while *i < rows.len() {
-                    *i += 1;
-                    if !self.matched[*i - 1] {
-                        let mut row = vec![Value::Null; j.left.width];
-                        row.extend_from_slice(&rows[*i - 1]);
-                        return Ok(Some(row));
+                match (tail, &self.right) {
+                    (Tail::Loaded(i), Right::Loaded { rows, .. }) => {
+                        while *i < rows.len() {
+                            *i += 1;
+                            if !self.matched[*i - 1] {
+                                let mut row = vec![Value::Null; j.left.width];
+                                row.extend_from_slice(&rows[*i - 1]);
+                                return Ok(Some(row));
+                            }
+                        }
+                        return Ok(None);
                     }
+                    (Tail::Spilled(reader, i), Right::Spilled(_)) => {
+                        while let Some(rrow) = reader.next_row()? {
+                            let idx = *i;
+                            *i += 1;
+                            if !self.matched[idx] {
+                                let mut row = vec![Value::Null; j.left.width];
+                                row.extend_from_slice(&rrow);
+                                return Ok(Some(row));
+                            }
+                        }
+                        return Ok(None);
+                    }
+                    _ => return Ok(None),
                 }
-                return Ok(None);
             }
             if let Some(cur) = &mut self.current {
                 loop {
@@ -1036,6 +1554,16 @@ impl JoinState {
                                 owned = r;
                                 last = rows.len() == 0;
                                 (None, &owned)
+                            }
+                            None => break,
+                        },
+                        (Candidates::Spilled(reader, at), Right::Spilled(_)) => match reader.next_row()? {
+                            Some(r) => {
+                                let idx = *at;
+                                *at += 1;
+                                owned = r;
+                                last = reader.len() == 0;
+                                (Some(idx), &owned)
                             }
                             None => break,
                         },
@@ -1099,11 +1627,19 @@ impl JoinState {
             match self.left.next(&j.left, cx)? {
                 Some(row) => {
                     let candidates = self.candidates(j, &row, cx)?;
+                    if matches!(self.right, Right::Grace(_)) {
+                        continue; // `row` został już przekazany do GraceJoin
+                    }
                     self.current = Some(Current { row, candidates, matched: false });
                 }
                 None if keeps_right => {
-                    self.load(j, cx)?;
-                    self.tail = Some(0);
+                    self.load(j, cx, None)?;
+                    self.tail = match &self.right {
+                        Right::Loaded { .. } => Some(Tail::Loaded(0)),
+                        Right::Spilled(list) => Some(Tail::Spilled(Box::new(list.reader()?), 0)),
+                        Right::Grace(_) => continue,
+                        _ => None,
+                    };
                 }
                 None => return Ok(None),
             }
@@ -1151,36 +1687,137 @@ impl JoinState {
                     });
                 }
             }
-            self.load(j, cx)?;
+            self.load(j, cx, Some(row))?;
         }
-        let Right::Loaded { rows, hash } = &self.right else { return Ok(Candidates::All(0..0)) };
-        let Some(hash) = hash else { return Ok(Candidates::All(0..rows.len())) };
-        let key = project(j.keys.iter().map(|k| &k.0), row, Some(cx))?;
-        // NULL nigdy nie jest równy, więc taki wiersz nie ma pary
-        let hits = if key.iter().any(Value::is_null) { None } else { hash.get(&bucket(&key, &self.collations)) };
-        Ok(Candidates::Hits(hits.cloned().unwrap_or_default(), 0))
+        match &self.right {
+            Right::Loaded { rows, hash } => {
+                let Some(hash) = hash else { return Ok(Candidates::All(0..rows.len())) };
+                let key = project(j.keys.iter().map(|k| &k.0), row, Some(cx))?;
+                // NULL nigdy nie jest równy, więc taki wiersz nie ma pary
+                let hits = if key.iter().any(Value::is_null) { None } else { hash.get(&bucket(&key, &self.collations)) };
+                Ok(Candidates::Hits(hits.cloned().unwrap_or_default(), 0))
+            }
+            Right::Spilled(list) => Ok(Candidates::Spilled(Box::new(list.reader()?), 0)),
+            _ => Ok(Candidates::All(0..0)),
+        }
     }
 
-    /// Wczytuje prawą stronę do pamięci.
-    fn load(&mut self, j: &Join, cx: &Cx) -> Result<()> {
-        if matches!(self.right, Right::Loaded { .. }) {
+    /// Wczytuje prawą stronę do pamięci; po przekroczeniu `work_mem` przechodzi na Grace Hash Join lub przelany Nested Loop.
+    fn load(&mut self, j: &Join, cx: &Cx, first_left: Option<&[Value]>) -> Result<()> {
+        if matches!(self.right, Right::Loaded { .. } | Right::Spilled(_) | Right::Grace(_)) {
             return Ok(());
         }
+        let work_mem = cx.settings.work_mem();
+        let encrypted = cx.is_encrypted();
+        let keeps_left = matches!(j.kind, JoinKind::Left | JoinKind::Full);
+        let keeps_right = matches!(j.kind, JoinKind::Right | JoinKind::Full);
         let mut state = State::new(&j.right);
         cx.begin(&j.right);
         if let Some(needed) = &self.right_needed {
             state.prune(&j.right, needed.clone());
         }
         self.collations = j.keys.iter().map(|k| k.2.clone()).collect();
-        let mut rows = Vec::new();
+        let mut rows: Vec<Vec<Value>> = Vec::new();
         let mut index: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        let mut mem_bytes = 0usize;
         while let Some(row) = state.next(&j.right, cx)? {
+            let cost = spill::row_memory_bytes(&row).saturating_add(if j.keys.is_empty() { 0 } else { 48 });
+            if mem_bytes.saturating_add(cost) > work_mem && !rows.is_empty() {
+                if j.keys.is_empty() {
+                    let mut list = spill::SpillList::new(work_mem, encrypted);
+                    for r in rows {
+                        list.push(r)?;
+                    }
+                    list.push(row)?;
+                    while let Some(r) = state.next(&j.right, cx)? {
+                        interrupt::check()?;
+                        list.push(r)?;
+                    }
+                    list.finish()?;
+                    self.matched = if keeps_right { vec![false; list.len()] } else { Vec::new() };
+                    self.right = Right::Spilled(Box::new(list));
+                    return Ok(());
+                }
+                let mut r_parts = spill::SpillPartitions::new(work_mem, encrypted, 0)?;
+                let mut l_parts = spill::SpillPartitions::new(work_mem, encrypted, 0)?;
+                let mut right_nulls = keeps_right.then(|| spill::SpillList::new(work_mem, encrypted));
+                let mut left_nulls = keeps_left.then(|| spill::SpillList::new(work_mem, encrypted));
+                let mut in_index = if keeps_right { vec![false; rows.len()] } else { Vec::new() };
+                for (k, idxs) in index {
+                    for idx in idxs {
+                        r_parts.push_key_row(&k, &rows[idx])?;
+                        if keeps_right {
+                            in_index[idx] = true;
+                        }
+                    }
+                }
+                if let Some(rn) = &mut right_nulls {
+                    for (idx, r) in rows.into_iter().enumerate() {
+                        if !in_index[idx] {
+                            rn.push(r)?;
+                        }
+                    }
+                }
+                // bieżący prawy wiersz i reszta prawej strony
+                let mut push_right = |r: Vec<Value>| -> Result<()> {
+                    let key = project(j.keys.iter().map(|k| &k.1), &r, Some(cx))?;
+                    if key.iter().any(Value::is_null) {
+                        if let Some(rn) = &mut right_nulls {
+                            rn.push(r)?;
+                        }
+                    } else {
+                        r_parts.push_key_row(&bucket(&key, &self.collations), &r)?;
+                    }
+                    Ok(())
+                };
+                push_right(row)?;
+                while let Some(r) = state.next(&j.right, cx)? {
+                    interrupt::check()?;
+                    push_right(r)?;
+                }
+                // pierwszy już pobrany lewy wiersz i reszta lewej strony
+                let mut push_left = |r: Vec<Value>| -> Result<()> {
+                    let key = project(j.keys.iter().map(|k| &k.0), &r, Some(cx))?;
+                    if key.iter().any(Value::is_null) {
+                        if let Some(ln) = &mut left_nulls {
+                            ln.push(r)?;
+                        }
+                    } else {
+                        l_parts.push_key_row(&bucket(&key, &self.collations), &r)?;
+                    }
+                    Ok(())
+                };
+                if let Some(first) = first_left {
+                    push_left(first.to_vec())?;
+                }
+                while let Some(r) = self.left.next(&j.left, cx)? {
+                    interrupt::check()?;
+                    push_left(r)?;
+                }
+                let mut tasks = VecDeque::new();
+                push_non_empty_pairs(&mut tasks, l_parts, r_parts, 0, keeps_right)?;
+                let left_nulls = left_nulls.map(spill::SpillList::into_reader).transpose()?;
+                let right_nulls = right_nulls.map(spill::SpillList::into_reader).transpose()?;
+                self.right = Right::Grace(Box::new(GraceJoin {
+                    work_mem,
+                    encrypted,
+                    tasks,
+                    left_nulls,
+                    right_nulls,
+                    active: None,
+                    phase: GracePhase::Partitions,
+                }));
+                return Ok(());
+            }
             if !j.keys.is_empty() {
                 let key = project(j.keys.iter().map(|k| &k.1), &row, Some(cx))?;
                 if !key.iter().any(Value::is_null) {
-                    index.entry(bucket(&key, &self.collations)).or_default().push(rows.len());
+                    let bk = bucket(&key, &self.collations);
+                    mem_bytes = mem_bytes.saturating_add(bk.len());
+                    index.entry(bk).or_default().push(rows.len());
                 }
             }
+            mem_bytes = mem_bytes.saturating_add(cost);
             rows.push(row);
         }
         self.matched = vec![false; rows.len()];
@@ -1241,6 +1878,159 @@ pub fn row_count(e: Option<&Bound>, cx: &Cx, what: &str, code: &'static str) -> 
     }
 }
 
+/// Strumień zebranych wierszy (po grupowaniu, oknach lub sortowaniu).
+enum RowStream {
+    Memory(std::vec::IntoIter<Vec<Value>>),
+    Merge(Box<spill::MergeStream>),
+    Group(Box<GroupStream>),
+    #[allow(dead_code)]
+    Spill(Box<spill::SpillListReader>),
+}
+
+impl RowStream {
+    fn next(&mut self, cx: &Cx) -> Result<Option<Vec<Value>>> {
+        match self {
+            RowStream::Memory(it) => Ok(it.next()),
+            RowStream::Merge(m) => m.next_row(),
+            RowStream::Group(g) => g.next(cx),
+            RowStream::Spill(r) => r.next_row(),
+        }
+    }
+
+    fn known_len(&self) -> Option<usize> {
+        match self {
+            RowStream::Memory(it) => Some(it.len()),
+            RowStream::Merge(m) => Some(m.remaining()),
+            RowStream::Spill(r) => Some(r.len()),
+            RowStream::Group(_) => None,
+        }
+    }
+}
+
+/// Strumień wyników `GROUP BY` / `GROUPING SETS` po przelaniu na dysk.
+struct GroupStream {
+    plan: GroupPlan,
+    /// `GROUPING(...)` policzone z góry dla każdego zestawu.
+    set_calls: Vec<Vec<(usize, i32)>>,
+    ready: std::vec::IntoIter<Vec<Value>>,
+    tasks: VecDeque<(spill::PartitionReader, u8)>,
+    work_mem: usize,
+    encrypted: bool,
+}
+
+impl GroupStream {
+    fn new(plan: GroupPlan, ready: Vec<Vec<Value>>, parts: Vec<spill::PartitionReader>, work_mem: usize, encrypted: bool) -> GroupStream {
+        let set_calls = match &plan.sets {
+            None => Vec::new(),
+            Some(s) => s
+                .sets
+                .iter()
+                .map(|set| {
+                    let bits = |keys: &[usize]| keys.iter().fold(0, |n, k| n << 1 | i32::from(!set[*k]));
+                    s.calls.iter().map(|(i, keys)| (*i, bits(keys))).collect()
+                })
+                .collect(),
+        };
+        let mut tasks = VecDeque::new();
+        for pr in parts {
+            if !pr.is_empty() {
+                tasks.push_back((pr, 0));
+            }
+        }
+        GroupStream { plan, set_calls, ready: ready.into_iter(), tasks, work_mem, encrypted }
+    }
+
+    fn next(&mut self, cx: &Cx) -> Result<Option<Vec<Value>>> {
+        let start = || self.plan.aggregates.iter().map(Accumulator::new).collect::<Vec<_>>();
+        loop {
+            if let Some(row) = self.ready.next() {
+                return Ok(Some(row));
+            }
+            let Some((mut reader, depth)) = self.tasks.pop_front() else { return Ok(None) };
+            if reader.is_empty() {
+                continue;
+            }
+            let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
+            let mut groups: Vec<(usize, Vec<Value>, Vec<Accumulator>)> = Vec::new();
+            let mut mem_bytes = 0usize;
+            let mut sub: Option<spill::SpillPartitions> = None;
+            let acc_bytes = self.plan.aggregates.len().saturating_mul(size_of::<Accumulator>());
+            while let Some((key, keys, row)) = reader.next_group()? {
+                interrupt::check()?;
+                let i = match index.get(&key) {
+                    Some(&i) => i,
+                    None => {
+                        if let Some(parts) = &mut sub {
+                            parts.push_group(&key, &keys, &row)?;
+                            continue;
+                        }
+                        let cost = key.len().saturating_add(64).saturating_add(spill::row_memory_bytes(&keys)).saturating_add(acc_bytes);
+                        if depth < MAX_SPILL_DEPTH && mem_bytes.saturating_add(cost) > self.work_mem && !groups.is_empty() {
+                            let mut parts = spill::SpillPartitions::new(self.work_mem, self.encrypted, u64::from(depth) + 1)?;
+                            parts.push_group(&key, &keys, &row)?;
+                            sub = Some(parts);
+                            continue;
+                        }
+                        let si = match &self.plan.sets {
+                            Some(_) if key.len() >= 4 => u32::from_le_bytes(key[..4].try_into().expect("4 bytes")) as usize,
+                            _ => 0,
+                        };
+                        let own = match &self.plan.sets {
+                            Some(s) => keys.into_iter().zip(&s.sets[si]).map(|(v, used)| if *used { v } else { Value::Null }).collect(),
+                            None => keys,
+                        };
+                        index.insert(key, groups.len());
+                        groups.push((si, own, start()));
+                        mem_bytes = mem_bytes.saturating_add(cost);
+                        groups.len() - 1
+                    }
+                };
+                for (acc, a) in groups[i].2.iter_mut().zip(&self.plan.aggregates) {
+                    acc.add(a, &row, Some(cx))?;
+                }
+            }
+            if let Some(parts) = sub {
+                let next_depth = depth + 1;
+                for pr in parts.finish()?.into_iter().rev() {
+                    if !pr.is_empty() {
+                        self.tasks.push_front((pr, next_depth));
+                    }
+                }
+            }
+            let mut out = Vec::with_capacity(groups.len());
+            for (si, row, accs) in groups {
+                interrupt::check()?;
+                let calls = if self.set_calls.is_empty() { &[][..] } else { &self.set_calls[si][..] };
+                out.extend(finish_row(&self.plan, row, accs, calls, cx)?);
+            }
+            self.ready = out.into_iter();
+        }
+    }
+}
+
+struct UnorderedDistinct {
+    tasks: VecDeque<(spill::PartitionReader, u8)>,
+    active: Option<DedupActive>,
+    work_mem: usize,
+    encrypted: bool,
+}
+
+/// Stan deduplikacji dla `DISTINCT` i `DISTINCT ON`.
+enum DistinctState {
+    /// `DISTINCT ON`: tylko klucz ostatniej grupy.
+    Last(Option<Vec<u8>>),
+    /// `DISTINCT` w pamięci (strumieniowo do `work_mem`).
+    Memory { set: HashSet<Vec<u8>>, bytes: usize },
+    /// Przelane `DISTINCT` bez `ORDER BY`.
+    UnorderedSpilled(Box<UnorderedDistinct>),
+    /// Przelane `DISTINCT` z `ORDER BY`: wiersze posortowane po oryginalnym numerze `seq`.
+    OrderedSpilled {
+        stream: spill::SortStream,
+        out_width: usize,
+        has_ties: bool,
+    },
+}
+
 /// Wykonywane zapytanie (główne albo podzapytanie).
 pub struct Query {
     plan: Arc<SelectPlan>,
@@ -1249,9 +2039,11 @@ pub struct Query {
     /// Lista SELECT to same różne kolumny w rosnącej kolejności, więc wartości można przenieść z wiersza bez kopiowania ([`take`]).
     takes: bool,
     /// Wiersze po grupowaniu i/lub sortowaniu.
-    collected: Option<std::vec::IntoIter<Vec<Value>>>,
-    /// DISTINCT: wiersze już zwrócone.
-    seen: Option<HashSet<Vec<u8>>>,
+    collected: Option<RowStream>,
+    /// Numer kroku `EXPLAIN ANALYZE`, który mierzy strumieniowe `GROUP BY` po przelaniu na dysk.
+    collected_traced: Option<u32>,
+    /// DISTINCT: wiersze już zwrócone (lub strumień przelany na dysk).
+    seen: Option<DistinctState>,
     limit: Option<u64>,
     /// `WITH TIES` po ostatnim wierszu z limitu: jego wartości z ORDER BY.
     ties: Option<Box<[Value]>>,
@@ -1265,24 +2057,46 @@ impl Query {
     }
 
     pub fn new(plan: Arc<SelectPlan>) -> Query {
-        let seen = plan.distinct.then(HashSet::new);
+        let seen = plan.distinct.then(|| {
+            if plan.distinct_on > 0 {
+                DistinctState::Last(None)
+            } else {
+                DistinctState::Memory { set: HashSet::new(), bytes: 0 }
+            }
+        });
         let takes = plan.items.is_sorted_by(|a, b| matches!((a, b), (Bound::Column(a), Bound::Column(b)) if a < b))
             && matches!(plan.items.first(), Some(Bound::Column(_)));
         let expanding = plan.expand.as_ref().map(|e| Box::new(Expanding::new(e)));
-        Query { from: plan.from.as_ref().map(State::new), expanding, plan, started: false, takes, collected: None, seen, limit: None, ties: None, offset: 0 }
+        Query {
+            from: plan.from.as_ref().map(State::new),
+            expanding,
+            plan,
+            started: false,
+            takes,
+            collected: None,
+            collected_traced: None,
+            seen,
+            limit: None,
+            ties: None,
+            offset: 0,
+        }
     }
 
     /// Następny wiersz z FROM spełniający WHERE (albo już zebrany).
     fn input(&mut self, cx: &Cx) -> Result<Option<Vec<Value>>> {
         interrupt::check()?;
         if let Some(rows) = &mut self.collected {
-            return Ok(rows.next());
+            return match self.collected_traced {
+                Some(id) => cx.one(id, || rows.next(cx)),
+                None => rows.next(cx),
+            };
         }
         if let (Some(state), Some(node)) = (&mut self.from, &self.plan.from) {
             return state.next(node, cx);
         }
         // bez FROM: jeden pusty wiersz
-        self.collected = Some(Vec::new().into_iter());
+        self.collected = Some(RowStream::Memory(Vec::new().into_iter()));
+        self.collected_traced = None;
         if cx.traced {
             return explain::all(self.plan.ids + explain::RESULT, || Ok(cx.accepts(self.plan.filter.as_ref(), &[])?.then(Vec::new)), |r| Some(r.iter().len()));
         }
@@ -1350,7 +2164,13 @@ impl Query {
             return Ok(());
         }
         if let Some(g) = &plan.group {
-            self.collected = Some(cx.all(plan.ids + explain::GROUP, || self.group(g, cx))?.into_iter());
+            let id = plan.ids + explain::GROUP;
+            let stream = match cx.traced {
+                true => explain::all(id, || self.group(g, cx), |s| s.known_len().or(Some(0)))?,
+                false => self.group(g, cx)?,
+            };
+            self.collected_traced = (cx.traced && stream.known_len().is_none()).then_some(id);
+            self.collected = Some(stream);
         }
         if !plan.windows.is_empty() {
             let width = match (&plan.group, &plan.from) {
@@ -1364,10 +2184,16 @@ impl Query {
                 }
                 window::run(&plan.windows, width, rows, cx)
             })?;
-            self.collected = Some(rows.into_iter());
+            self.collected = Some(RowStream::Memory(rows.into_iter()));
+            self.collected_traced = None;
         }
         if !plan.order.is_empty() {
-            self.collected = Some(cx.all(plan.ids + explain::SORT, || self.sort(cx))?.into_iter());
+            let stream = match cx.traced {
+                true => explain::all(plan.ids + explain::SORT, || self.sort(cx), |s| s.known_len())?,
+                false => self.sort(cx)?,
+            };
+            self.collected = Some(stream);
+            self.collected_traced = None;
         }
         Ok(())
     }
@@ -1421,40 +2247,74 @@ impl Query {
             return Ok(None);
         }
         loop {
-            let row = match &self.plan.expand {
-                Some(e) if !e.before_sort => self.expanded(expand::LAST, cx)?,
-                _ => self.input(cx)?,
-            };
-            let Some(row) = row else { return Ok(None) };
-            if let Some(l) = &self.plan.locking
-                && !lock_rows(l, &row)?
-            {
-                continue;
-            }
-            let picked = self.plan.expand.as_ref().is_some_and(|e| !e.before_sort); // już w `picked`
-            if self.plan.distinct_on > 0 && !picked && !self.first_of_group(&row, cx)? {
-                continue;
-            }
-            // przed `take`, które zabiera wartości z wiersza
-            let place = match self.plan.ties && self.limit.is_some_and(|n| n <= 1) {
-                true => Some(project(self.plan.order.iter().map(|o| &o.expr), &row, Some(cx))?),
-                false => None,
+            let (out, place) = match &mut self.seen {
+                Some(DistinctState::UnorderedSpilled(u)) => {
+                    let Some(row) = next_dedup(&mut u.tasks, &mut u.active, u.work_mem, u.encrypted)? else { return Ok(None) };
+                    (row, None)
+                }
+                Some(DistinctState::OrderedSpilled { stream, out_width, has_ties }) => {
+                    let next = match stream {
+                        spill::SortStream::Memory(it) => it.next(),
+                        spill::SortStream::Merge(m) => m.next_row()?,
+                    };
+                    let Some(mut row) = next else { return Ok(None) };
+                    row.remove(0); // numer kolejności `seq`
+                    let place = has_ties.then(|| row.split_off(*out_width));
+                    (row, place)
+                }
+                _ => {
+                    let row = match &self.plan.expand {
+                        Some(e) if !e.before_sort => self.expanded(expand::LAST, cx)?,
+                        _ => self.input(cx)?,
+                    };
+                    let Some(row) = row else { return Ok(None) };
+                    if let Some(l) = &self.plan.locking
+                        && !lock_rows(l, &row)?
+                    {
+                        continue;
+                    }
+                    let picked = self.plan.expand.as_ref().is_some_and(|e| !e.before_sort); // już w `picked`
+                    if self.plan.distinct_on > 0 && !picked && !self.first_of_group(&row, cx)? {
+                        continue;
+                    }
+                    // przed `take`, które zabiera wartości z wiersza
+                    let place = match self.plan.ties && self.limit.is_some_and(|n| n <= 1) {
+                        true => Some(project(self.plan.order.iter().map(|o| &o.expr), &row, Some(cx))?),
+                        false => None,
+                    };
+                    if let (Some(last), Some(place)) = (&self.ties, &place)
+                        && compare_keys(&self.plan.order, last, place) != Ordering::Equal
+                    {
+                        self.ties = None;
+                        return Ok(None);
+                    }
+                    let out = match self.takes {
+                        true => take(&self.plan.items, row),
+                        false => project(&self.plan.items, &row, Some(cx))?,
+                    };
+                    if let Some(DistinctState::Memory { set, bytes }) = &mut self.seen
+                        && self.plan.distinct_on == 0
+                    {
+                        let key = group_key_with(&out, &self.plan.distinct_collations);
+                        if set.contains(&key) {
+                            continue;
+                        }
+                        let cost = key.len().saturating_add(64);
+                        if bytes.saturating_add(cost) > cx.settings.work_mem() {
+                            self.spill_distinct(key, out, place, cx)?;
+                            continue;
+                        }
+                        *bytes = bytes.saturating_add(cost);
+                        set.insert(key);
+                    }
+                    (out, place)
+                }
             };
             if let (Some(last), Some(place)) = (&self.ties, &place)
                 && compare_keys(&self.plan.order, last, place) != Ordering::Equal
             {
                 self.ties = None;
                 return Ok(None);
-            }
-            let out = match self.takes {
-                true => take(&self.plan.items, row),
-                false => project(&self.plan.items, &row, Some(cx))?,
-            };
-            if let Some(seen) = &mut self.seen
-                && self.plan.distinct_on == 0
-                && !seen.insert(group_key_with(&out, &self.plan.distinct_collations))
-            {
-                continue;
             }
             if cx.traced && self.plan.distinct && self.plan.distinct_on == 0 {
                 explain::unique(&self.plan);
@@ -1475,6 +2335,80 @@ impl Query {
         }
     }
 
+    /// Przelewa `DISTINCT` na dysk po przekroczeniu `work_mem`, zachowując kolejność `ORDER BY` (jeśli jest).
+    #[cold]
+    #[inline(never)]
+    fn spill_distinct(&mut self, first_key: Vec<u8>, first_out: Vec<Value>, first_place: Option<Vec<Value>>, cx: &Cx) -> Result<()> {
+        let work_mem = cx.settings.work_mem();
+        let encrypted = cx.is_encrypted();
+        let frozen = match self.seen.take() {
+            Some(DistinctState::Memory { set, .. }) => set,
+            _ => HashSet::new(),
+        };
+        let ordered = !self.plan.order.is_empty();
+        let has_ties = ordered && self.plan.ties;
+        let out_width = first_out.len();
+        let mut parts = spill::SpillPartitions::new(work_mem, encrypted, 0)?;
+        let mut seq = 0i64;
+        let mut push_entry = |key: &[u8], out: Vec<Value>, place: Option<Vec<Value>>| -> Result<()> {
+            if !ordered {
+                return parts.push_key_row(key, &out);
+            }
+            let mut tagged = Vec::with_capacity(1 + out.len() + place.as_ref().map_or(0, Vec::len));
+            tagged.push(Value::BigInt(seq));
+            seq += 1;
+            tagged.extend(out);
+            if let Some(p) = place {
+                tagged.extend(p);
+            }
+            parts.push_key_row(key, &tagged)
+        };
+        push_entry(&first_key, first_out, first_place)?;
+        loop {
+            let row = match &self.plan.expand {
+                Some(e) if !e.before_sort => self.expanded(expand::LAST, cx)?,
+                _ => self.input(cx)?,
+            };
+            let Some(row) = row else { break };
+            interrupt::check()?;
+            if let Some(l) = &self.plan.locking
+                && !lock_rows(l, &row)?
+            {
+                continue;
+            }
+            let place = has_ties.then(|| project(self.plan.order.iter().map(|o| &o.expr), &row, Some(cx))).transpose()?;
+            let out = match self.takes {
+                true => take(&self.plan.items, row),
+                false => project(&self.plan.items, &row, Some(cx))?,
+            };
+            let key = group_key_with(&out, &self.plan.distinct_collations);
+            if frozen.contains(&key) {
+                continue;
+            }
+            push_entry(&key, out, place)?;
+        }
+        drop(frozen);
+        let mut tasks = VecDeque::new();
+        for pr in parts.finish()? {
+            if !pr.is_empty() {
+                tasks.push_back((pr, 0));
+            }
+        }
+        if !ordered {
+            self.seen = Some(DistinctState::UnorderedSpilled(Box::new(UnorderedDistinct { tasks, active: None, work_mem, encrypted })));
+            return Ok(());
+        }
+        let seq_order = vec![SortKey { expr: Bound::Column(0), desc: false, nulls_first: false, collation: Collation::default() }];
+        let mut sorter = spill::ExternalSorter::new(seq_order, work_mem, encrypted, None);
+        let mut active = None;
+        while let Some(row) = next_dedup(&mut tasks, &mut active, work_mem, encrypted)? {
+            let key = row[0].clone();
+            sorter.push(vec![key], row)?;
+        }
+        self.seen = Some(DistinctState::OrderedSpilled { stream: sorter.finish()?, out_width, has_ties });
+        Ok(())
+    }
+
     /// `DISTINCT ON`: czy to pierwszy wiersz swojej grupy? Grupy idą po kolei, więc wystarczy pamiętać klucz ostatniej.
     #[inline(never)]
     fn first_of_group(&mut self, row: &[Value], cx: &Cx) -> Result<bool> {
@@ -1483,12 +2417,14 @@ impl Query {
         for k in keys {
             push_equal(&mut key, &*eval(&k.expr, row, Some(cx))?, &k.collation);
         }
-        let seen = self.seen.get_or_insert_default();
-        if seen.contains(&key) {
+        let last = match self.seen.get_or_insert(DistinctState::Last(None)) {
+            DistinctState::Last(last) => last,
+            _ => return Ok(true),
+        };
+        if last.as_deref() == Some(key.as_slice()) {
             return Ok(false);
         }
-        seen.clear();
-        seen.insert(key);
+        *last = Some(key);
         if cx.traced {
             explain::unique(&self.plan);
         }
@@ -1496,16 +2432,21 @@ impl Query {
     }
 
     /// Grupuje wszystkie wiersze. Wynik: wartości kluczy, za nimi agregaty.
-    fn group(&mut self, g: &GroupPlan, cx: &Cx) -> Result<Vec<Vec<Value>>> {
+    fn group(&mut self, g: &GroupPlan, cx: &Cx) -> Result<RowStream> {
         if let Some(s) = &g.sets {
             return self.group_by_sets(g, s, cx);
         }
+        let work_mem = cx.settings.work_mem();
+        let encrypted = cx.is_encrypted();
         let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut groups: Vec<(Vec<Value>, Vec<Accumulator>)> = Vec::new();
         let start = || g.aggregates.iter().map(Accumulator::new).collect::<Vec<_>>();
         if g.keys.is_empty() {
             groups.push((Vec::new(), start())); // bez GROUP BY zawsze jest jedna grupa, nawet pusta
         }
+        let acc_bytes = g.aggregates.len().saturating_mul(size_of::<Accumulator>());
+        let mut mem_bytes = 0usize;
+        let mut spilled: Option<spill::SpillPartitions> = None;
         let mut key = Vec::new(); // jeden bufor dla wszystkich wierszy
         while let Some(row) = self.expanded(expand::GROUP, cx)? {
             let i = if g.keys.is_empty() {
@@ -1518,8 +2459,21 @@ impl Query {
                 match index.get(&key) {
                     Some(&i) => i,
                     None => {
+                        let owned_keys: Vec<Value> = keys.into_iter().map(|v| v.into_owned()).collect();
+                        if let Some(parts) = &mut spilled {
+                            parts.push_group(&key, &owned_keys, &row)?;
+                            continue;
+                        }
+                        let cost = key.len().saturating_add(64).saturating_add(spill::row_memory_bytes(&owned_keys)).saturating_add(acc_bytes);
+                        if mem_bytes.saturating_add(cost) > work_mem && !groups.is_empty() {
+                            let mut parts = spill::SpillPartitions::new(work_mem, encrypted, 0)?;
+                            parts.push_group(&key, &owned_keys, &row)?;
+                            spilled = Some(parts);
+                            continue;
+                        }
                         index.insert(key.clone(), groups.len());
-                        groups.push((keys.into_iter().map(|v| v.into_owned()).collect(), start()));
+                        groups.push((owned_keys, start()));
+                        mem_bytes = mem_bytes.saturating_add(cost);
                         groups.len() - 1
                     }
                 }
@@ -1532,13 +2486,18 @@ impl Query {
         for (row, accs) in groups {
             out.extend(finish_row(g, row, accs, &[], cx)?);
         }
-        Ok(out)
+        match spilled {
+            None => Ok(RowStream::Memory(out.into_iter())),
+            Some(parts) => Ok(RowStream::Group(Box::new(GroupStream::new(g.clone(), out, parts.finish()?, work_mem, encrypted)))),
+        }
     }
 
     /// Grupowanie po kilku zestawach kluczy naraz: każdy wiersz jest dodawany do jednej grupy w każdym zestawie, w jednym przejściu.
     #[inline(never)]
-    fn group_by_sets(&mut self, g: &GroupPlan, s: &GroupingSets, cx: &Cx) -> Result<Vec<Vec<Value>>> {
+    fn group_by_sets(&mut self, g: &GroupPlan, s: &GroupingSets, cx: &Cx) -> Result<RowStream> {
         type Groups = Vec<(Vec<Value>, Vec<Accumulator>)>;
+        let work_mem = cx.settings.work_mem();
+        let encrypted = cx.is_encrypted();
         let start = || g.aggregates.iter().map(Accumulator::new).collect::<Vec<_>>();
         let mut found: Vec<(HashMap<Vec<u8>, usize>, Groups)> = s.sets.iter().map(|_| Default::default()).collect();
         for ((index, groups), set) in found.iter_mut().zip(&s.sets) {
@@ -1548,7 +2507,10 @@ impl Query {
                 groups.push((vec![Value::Null; g.keys.len()], start()));
             }
         }
-        let (mut parts, mut ends, mut key) = (Vec::new(), Vec::new(), Vec::new());
+        let acc_bytes = g.aggregates.len().saturating_mul(size_of::<Accumulator>());
+        let mut mem_bytes = 0usize;
+        let mut spilled: Option<spill::SpillPartitions> = None;
+        let (mut parts, mut ends, mut key, mut pkey) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         while let Some(row) = self.expanded(expand::GROUP, cx)? {
             let keys = g.keys.iter().map(|e| eval(e, &row, Some(cx))).collect::<Result<Vec<_>>>()?;
             parts.clear();
@@ -1557,7 +2519,7 @@ impl Query {
                 push_equal(&mut parts, v, c);
                 ends.push(parts.len());
             }
-            for ((index, groups), set) in found.iter_mut().zip(&s.sets) {
+            for (si, ((index, groups), set)) in found.iter_mut().zip(&s.sets).enumerate() {
                 key.clear();
                 for (i, end) in ends.iter().enumerate().filter(|(i, _)| set[*i]) {
                     key.extend_from_slice(&parts[i.checked_sub(1).map_or(0, |b| ends[b])..*end]);
@@ -1565,9 +2527,24 @@ impl Query {
                 let i = match index.get(&key) {
                     Some(&i) => i,
                     None => {
+                        let own: Vec<Value> = keys.iter().zip(set).map(|(v, used)| if *used { (**v).clone() } else { Value::Null }).collect();
+                        let cost = key.len().saturating_add(64).saturating_add(spill::row_memory_bytes(&own)).saturating_add(acc_bytes);
+                        let has_groups = !groups.is_empty() || mem_bytes > 0;
+                        if spilled.is_some() || (mem_bytes.saturating_add(cost) > work_mem && has_groups) {
+                            let sp = match &mut spilled {
+                                Some(sp) => sp,
+                                None => spilled.insert(spill::SpillPartitions::new(work_mem, encrypted, 0)?),
+                            };
+                            pkey.clear();
+                            pkey.extend_from_slice(&(si as u32).to_le_bytes());
+                            pkey.extend_from_slice(&key);
+                            let full_keys: Vec<Value> = keys.iter().map(|v| (**v).clone()).collect();
+                            sp.push_group(&pkey, &full_keys, &row)?;
+                            continue;
+                        }
                         index.insert(key.clone(), groups.len());
-                        let own = keys.iter().zip(set).map(|(v, used)| if *used { (**v).clone() } else { Value::Null });
-                        groups.push((own.collect(), start()));
+                        groups.push((own, start()));
+                        mem_bytes = mem_bytes.saturating_add(cost);
                         groups.len() - 1
                     }
                 };
@@ -1585,27 +2562,27 @@ impl Query {
                 out.extend(finish_row(g, row, accs, &calls, cx)?);
             }
         }
-        Ok(out)
+        match spilled {
+            None => Ok(RowStream::Memory(out.into_iter())),
+            Some(sp) => Ok(RowStream::Group(Box::new(GroupStream::new(g.clone(), out, sp.finish()?, work_mem, encrypted)))),
+        }
     }
 
     /// Sortuje wszystkie wiersze. Przy LIMIT trzyma w pamięci tylko te, które mogą się przydać.
-    fn sort(&mut self, cx: &Cx) -> Result<Vec<Vec<Value>>> {
+    fn sort(&mut self, cx: &Cx) -> Result<RowStream> {
         let plan = self.plan.clone();
-        let compare_rows = |a: &(Vec<Value>, Vec<Value>), b: &(Vec<Value>, Vec<Value>)| compare_keys(&plan.order, &a.0, &b.0);
         // funkcje zwracające wiersze liczone po sortowaniu mogą z wiersza nie dać nic, więc LIMIT nie ogranicza wtedy sortowania
         let (before_sort, after_sort) = plan.expand.as_ref().map_or((false, false), |e| (e.before_sort, !e.before_sort));
         let needed = self.limit.filter(|_| !plan.distinct && !after_sort && !plan.ties).and_then(|n| usize::try_from(n.checked_add(self.offset)?).ok());
-        let most = needed.and_then(|n| n.checked_mul(2)).map_or(usize::MAX, |n| n.max(1000));
-        let mut rows = Vec::new();
+        let mut sorter = spill::ExternalSorter::new(plan.order.clone(), cx.settings.work_mem(), cx.is_encrypted(), needed);
         while let Some(row) = if before_sort { self.expanded(expand::LAST, cx)? } else { self.input(cx)? } {
-            rows.push((project(plan.order.iter().map(|o| &o.expr), &row, Some(cx))?, row));
-            if rows.len() > most {
-                rows.sort_by(compare_rows);
-                rows.truncate(needed.unwrap_or(usize::MAX));
-            }
+            let keys = project(plan.order.iter().map(|o| &o.expr), &row, Some(cx))?;
+            sorter.push(keys, row)?;
         }
-        rows.sort_by(compare_rows);
-        Ok(rows.into_iter().map(|(_, row)| row).collect())
+        Ok(match sorter.finish()? {
+            spill::SortStream::Memory(it) => RowStream::Memory(it),
+            spill::SortStream::Merge(m) => RowStream::Merge(m),
+        })
     }
 }
 

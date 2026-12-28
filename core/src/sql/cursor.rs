@@ -33,7 +33,7 @@ pub(crate) struct Content {
     /// Te same kolumny dla zmiennych PL/pgSQL.
     pub shape: Arc<Columns>,
     /// Za kolumnami może stać jeszcze wiersz z kluczami tabel ([`Expr::RowKeys`]).
-    pub rows: Vec<Vec<Value>>,
+    pub rows: super::spill::IndexedSpill,
     pub enums: Option<Arc<EnumMap>>,
     pub domains: Option<Arc<DomainMap>>,
     /// Instrukcja albo zapytanie, które go otworzyło (`pg_cursors.statement`).
@@ -46,6 +46,10 @@ pub(crate) struct Content {
 
 impl Content {
     pub fn new(columns: Arc<[ColumnInfo]>, rows: Vec<Vec<Value>>, source: String) -> Content {
+        Content::from_spill(columns, super::spill::IndexedSpill::in_memory(rows), source)
+    }
+
+    pub(crate) fn from_spill(columns: Arc<[ColumnInfo]>, rows: super::spill::IndexedSpill, source: String) -> Content {
         let shown = columns.iter().take_while(|c| c.name != KEYS).count();
         let columns: Arc<[ColumnInfo]> = if shown == columns.len() { columns } else { columns[..shown].into() };
         let shape = Arc::new(columns.iter().map(|c| (c.name.clone(), c.data_type)).collect());
@@ -54,8 +58,10 @@ impl Content {
     }
 
     /// Widoczne kolumny wiersza.
-    pub fn row(&self, i: usize) -> Vec<Value> {
-        self.rows[i][..self.columns.len()].to_vec()
+    pub fn row(&self, i: usize) -> Result<Vec<Value>> {
+        let mut r = self.rows.get(i)?.ok_or_else(|| Error::Corruption("cursor row out of range".into()))?;
+        r.truncate(self.columns.len());
+        Ok(r)
     }
 }
 
@@ -237,7 +243,7 @@ impl Cursors {
         }
         let unusable = || sql_err("24000", format!("cursor \"{name}\" is not a simply updatable scan of table \"{table_name}\""));
         let off_row = || sql_err("24000", format!("cursor \"{name}\" is not positioned on a row"));
-        let Some(row) = usize::try_from(p.pos).ok().and_then(|i| p.content.rows.get(i)) else {
+        let Some(row) = usize::try_from(p.pos).ok().map(|i| p.content.rows.get(i)).transpose()?.flatten() else {
             return Err(off_row());
         };
         let Some(Value::Record(tables)) = row.get(p.content.columns.len()) else { return Err(unusable()) };
@@ -409,7 +415,7 @@ pub(super) fn run(cursors: &Cursors, stmt: &Statement, zone: &Option<Arc<Session
             if *moving {
                 return Ok((count, None));
             }
-            let rows = rows.into_iter().map(|i| c.row(i)).collect();
+            let rows = rows.into_iter().map(|i| c.row(i)).collect::<Result<Vec<_>>>()?;
             Ok((count, Some(Rows::kept(c.columns.clone(), rows, c.enums.clone(), c.domains.clone()).in_zone(zone))))
         }
         Statement::CloseCursor(Some(name)) => cursors.close(name).map(|()| (0, None)),
@@ -433,7 +439,7 @@ pub(super) fn describe(env: Env, stmt: &Statement) -> Result<Vec<ColumnInfo>> {
 }
 
 /// `DECLARE`: `rows` = całe zapytanie policzone na snapshocie albo w transakcji piszącej.
-pub(super) fn declare(env: Env, d: &Declare, rows: impl FnOnce() -> Result<Rows<'static>>) -> Result<()> {
+pub(super) fn declare(env: Env, d: &Declare, encrypted: bool, rows: impl FnOnce() -> Result<Rows<'static>>) -> Result<()> {
     with(|cursors| {
         if !d.hold && !cursors.in_block() && DEPTH.get() == 0 {
             return Err(sql_err("25P01", "DECLARE CURSOR can only be used in transaction blocks"));
@@ -447,8 +453,12 @@ pub(super) fn declare(env: Env, d: &Declare, rows: impl FnOnce() -> Result<Rows<
         env.now.get_or_init(super::now);
         let rows = rows()?;
         let columns = rows.shared_columns();
-        let rows = rows.map(|r| r.map(super::Row::into_values)).collect::<Result<_>>()?;
-        let content = Content { scroll: d.scroll, hold: d.hold, binary: d.binary, ..Content::new(columns, rows, d.source.clone()) };
+        let mut spilled = super::spill::IndexedSpill::new(env.settings.work_mem(), encrypted);
+        for r in rows {
+            spilled.push(r?.into_values())?;
+        }
+        spilled.finish()?;
+        let content = Content { scroll: d.scroll, hold: d.hold, binary: d.binary, ..Content::from_spill(columns, spilled, d.source.clone()) };
         cursors.open(Some(d.name.clone()), content).map(drop)
     })
 }

@@ -87,6 +87,7 @@ mod sample;
 mod seqmem;
 mod sets;
 mod settings;
+mod spill;
 mod stats;
 mod system;
 mod temp;
@@ -751,7 +752,8 @@ impl Shared {
                 if let Some((strength, _)) = &p.0.lock {
                     return Err(sql_err("25006", format!("cannot execute SELECT {} in a read-only transaction", strength.clause())));
                 }
-                cursor::declare(env, d, || exec::select(source, self, env, &p.0, s, false)?.0.into_ready()).map(|()| counted(0))
+                let encrypted = source.is_encrypted();
+                cursor::declare(env, d, encrypted, || exec::select(source, self, env, &p.0, s, false)?.0.into_ready()).map(|()| counted(0))
             }
             _ => Err(sql_err("25006", "cannot change data in a read-only transaction")),
         };

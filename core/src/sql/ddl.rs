@@ -2932,27 +2932,29 @@ fn fill_index(w: &mut WriteView, env: Env, t: &Table, ix: &mut Index) -> Result<
         // graf powstaje przez kolejne wstawienia (jak przy INSERT)
         return scan_rows(w, t, |w, key, row| add_index_entry(w, env, t, ix, key, &row));
     }
-    let mut entries = Vec::new();
+    let mut sorter = super::spill::EntrySorter::new(env.settings.maintenance_work_mem(), w.is_encrypted());
     scan_rows(w, t, |w, key, row| {
         let list = checked_entries(w, env, t, ix, &row, key)?;
-        // przy duplikacie komunikat potrzebuje wiersza; trzymamy go tylko dla indeksu UNIQUE
-        if ix.unique && !list.is_empty() {
-            entries.extend(list.into_iter().map(|e| (e, row.clone())));
-        } else {
-            entries.extend(list.into_iter().map(|e| (e, Vec::new())));
+        // przy duplikacie komunikat potrzebuje wiersza; trzymamy tylko klucz wiersza dla indeksu UNIQUE
+        for (k, v) in list {
+            let rk = if ix.unique { key.to_vec() } else { Vec::new() };
+            sorter.push(k, v, rk)?;
         }
         Ok(())
     })?;
-    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0)); // po kolei = pełne strony
+    let mut entries = sorter.finish()?;
     let mut tree = BTree::new(&mut *w, Root::Fixed(ix.root));
-    for ((k, v), row) in &entries {
-        if !tree.insert_new(k, v)? {
+    while let Some((k, v, row_key)) = entries.next_entry()? {
+        if !tree.insert_new(&k, &v)? {
             if !ix.unique {
                 // wpis zwykłego indeksu zawiera klucz wiersza, więc powtórzyć się może tylko w uszkodzonej tabeli
                 return Err(Error::Corruption(format!("table \"{}\" returns the same row twice", t.name)));
             }
+            let row = BTree::new(&mut *w, t.tree())
+                .get_with(&row_key, |bytes| super::codec::decode_row(t, &row_key, bytes))?
+                .ok_or_else(|| Error::Corruption(format!("row disappeared while building index \"{}\"", ix.name)))?;
             let mut e = sql_err("23505", format!("could not create unique index \"{}\"", ix.name));
-            set_detail(&mut e, format!("{} is duplicated.", index_key_text(w, env, t, ix, row)));
+            set_detail(&mut e, format!("{} is duplicated.", index_key_text(w, env, t, ix, &row)));
             return Err(e);
         }
     }

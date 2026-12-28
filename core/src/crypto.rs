@@ -304,6 +304,32 @@ impl Cipher {
         }
     }
 
+    /// Szyfruje tymczasowy kawałek danych (np. plik rozlania na dysk) ze świeżym nonce.
+    pub fn seal_chunk(&self, id: u64, plain: &[u8]) -> Result<Vec<u8>> {
+        let nonce = random::<NONCE>()?;
+        let mut out = Vec::with_capacity(NONCE + plain.len() + TAG);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(plain);
+        let tag = self.xaes.seal(&nonce, &id.to_le_bytes(), &mut out[NONCE..])?;
+        out.extend_from_slice(&tag);
+        Ok(out)
+    }
+
+    /// Odszyfrowuje tymczasowy kawałek danych zaszyfrowany przez [`Cipher::seal_chunk`].
+    pub fn open_chunk(&self, id: u64, sealed: &[u8]) -> Result<Vec<u8>> {
+        if sealed.len() < NONCE + TAG {
+            return Err(Error::Corruption("encrypted temporary block has a wrong length".into()));
+        }
+        let nonce: [u8; NONCE] = sealed[..NONCE].try_into().expect("24 bytes");
+        let end = sealed.len() - TAG;
+        let tag: [u8; TAG] = sealed[end..].try_into().expect("16 bytes");
+        let mut plain = sealed[NONCE..end].to_vec();
+        match self.xaes.open(&nonce, &id.to_le_bytes(), &mut plain, &tag) {
+            true => Ok(plain),
+            false => Err(Error::Corruption("encrypted temporary block was modified or damaged".into())),
+        }
+    }
+
     /// Blok klucza otwierany tym hasłem.
     pub fn key_block(&self, password: &Password) -> Result<Box<PageBuf>> {
         if password.0.is_empty() {
@@ -387,6 +413,11 @@ pub fn write_raw(db: &dyn Storage, id: PageId, raw: &[u8]) -> Result<()> {
 }
 
 impl Layout {
+    /// Czy strony na dysku są szyfrowane?
+    pub fn is_encrypted(&self) -> bool {
+        matches!(self, Layout::Encrypted(_))
+    }
+
     /// Ile bajtów zajmuje strona na dysku.
     pub fn page_len(&self) -> usize {
         match self {

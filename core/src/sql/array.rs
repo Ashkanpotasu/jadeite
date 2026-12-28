@@ -148,6 +148,10 @@ impl Array {
         self.items.is_empty()
     }
 
+    pub(crate) fn is_spaced(&self) -> bool {
+        self.spaced
+    }
+
     /// Ta sama tablica z elementami zamienionymi przez `f` (rzutowanie) i nowym typem elementów.
     pub(crate) fn map(self, elem: DataType, mut f: impl FnMut(Value) -> Result<Value>) -> Result<Array> {
         let items = self.items.into_iter().map(|v| if v.is_null() { Ok(v) } else { f(v) }).collect::<Result<_>>()?;
