@@ -1,0 +1,80 @@
+SELECT similarity('a', 'b')	ERROR 42883
+SELECT 'a'::text % 'b'::text	ERROR 42883
+CREATE TABLE early (w text) ;; CREATE INDEX ON early USING gin (w gin_trgm_ops)	ERROR 42704
+CREATE EXTENSION pg_trgm	
+SELECT extversion FROM pg_extension WHERE extname = 'pg_trgm'	1.6
+SELECT proname, pg_get_function_identity_arguments(oid), prorettype::regtype, provolatile, proisstrict FROM pg_proc WHERE proname IN ('set_limit', 'show_limit', 'show_trgm', 'similarity', 'similarity_op', 'similarity_dist', 'word_similarity', 'word_similarity_op', 'word_similarity_commutator_op', 'word_similarity_dist_op', 'word_similarity_dist_commutator_op', 'strict_word_similarity', 'strict_word_similarity_op', 'strict_word_similarity_commutator_op', 'strict_word_similarity_dist_op', 'strict_word_similarity_dist_commutator_op') ORDER BY proname	set_limit|real|real|v|t\nshow_limit||real|s|t\nshow_trgm|text|text[]|i|t\nsimilarity|text, text|real|i|t\nsimilarity_dist|text, text|real|i|t\nsimilarity_op|text, text|boolean|s|t\nstrict_word_similarity|text, text|real|i|t\nstrict_word_similarity_commutator_op|text, text|boolean|s|t\nstrict_word_similarity_dist_commutator_op|text, text|real|i|t\nstrict_word_similarity_dist_op|text, text|real|i|t\nstrict_word_similarity_op|text, text|boolean|s|t\nword_similarity|text, text|real|i|t\nword_similarity_commutator_op|text, text|boolean|s|t\nword_similarity_dist_commutator_op|text, text|real|i|t\nword_similarity_dist_op|text, text|real|i|t\nword_similarity_op|text, text|boolean|s|t
+SELECT oprname, oprleft::regtype, oprright::regtype, oprresult::regtype, (SELECT c.oprname FROM pg_operator c WHERE c.oid = o.oprcom) AS other, oprcode::text FROM pg_operator o WHERE oid >= 16384 ORDER BY oprname	%|text|text|boolean|%|similarity_op\n%>|text|text|boolean|<%|word_similarity_commutator_op\n%>>|text|text|boolean|<<%|strict_word_similarity_commutator_op\n<%|text|text|boolean|%>|word_similarity_op\n<->|text|text|real|<->|similarity_dist\n<->>|text|text|real|<<->|word_similarity_dist_commutator_op\n<->>>|text|text|real|<<<->|strict_word_similarity_dist_commutator_op\n<<%|text|text|boolean|%>>|strict_word_similarity_op\n<<->|text|text|real|<->>|word_similarity_dist_op\n<<<->|text|text|real|<->>>|strict_word_similarity_dist_op
+SELECT opcname, opcdefault, opcintype::regtype, amname FROM pg_opclass JOIN pg_am a ON a.oid = opcmethod WHERE opcname = 'gin_trgm_ops'	gin_trgm_ops|f|text|gin
+SELECT show_trgm(''), show_trgm('(*&^$@%@'), show_trgm('a b c'), show_trgm(' a b c '), show_trgm('aA bB cC'), show_trgm(' aA bB cC ')	{}|{}|{"  a","  b","  c"," a "," b "," c "}|{"  a","  b","  c"," a "," b "," c "}|{"  a","  b","  c"," aa"," bb"," cc","aa ","bb ","cc "}|{"  a","  b","  c"," aa"," bb"," cc","aa ","bb ","cc "}
+SELECT show_trgm('a b C0*%^'), show_trgm('cat'), show_trgm('foo|bar'), show_trgm('a_b-c'), show_trgm('aaa aaaa'), show_trgm('x'), show_trgm(NULL)	{"  a","  b","  c"," a "," b "," c0","c0 "}|{"  c"," ca","at ",cat}|{"  b","  f"," ba"," fo","ar ",bar,foo,"oo "}|{"  a","  b","  c"," a "," b "," c "}|{"  a"," aa","aa ",aaa}|{"  x"," x "}|<NULL>
+SELECT show_trgm('żaba')	{0x992daf,0xcacb2e,0xd110fa,aba,"ba "}
+SELECT similarity('wow', 'WOWa '), similarity('wow', ' WOW '), similarity('---', '####---'), similarity('word', 'two words'), similarity('', ''), similarity('a', ''), similarity('abc', 'abc'), similarity('abc', 'xyz')	0.5|1|0|0.36363637|0|0|1|0
+SELECT similarity('Kowalski', 'Kowalska'), similarity('Kowalski', 'Nowak'), similarity('Warszawa', 'warzsawa'), similarity('aaaa', 'aa'), similarity('a b', 'b a'), similarity(NULL, 'a')	0.6363636|0.071428575|0.3846154|0.75|1|<NULL>
+SELECT similarity('żółw', 'żółwik'), similarity('ŻÓŁW', 'żółw'), similarity('zolw', 'żółw'), similarity('日本語', '日本'), similarity('łódź', 'Łodzianin')	0.5|1|0|0.4|0.071428575
+SELECT word_similarity('word', 'two words'), word_similarity('two words', 'word'), strict_word_similarity('word', 'two words'), strict_word_similarity('two words', 'word'), similarity('word', 'words')	0.8|0.4|0.5714286|0.36363637|0.5714286
+SELECT word_similarity('kan', 'Kazan and Kansas'), strict_word_similarity('kan', 'Kazan and Kansas'), word_similarity('baykal', 'Lake Baikal region'), strict_word_similarity('baykal', 'Lake Baikal region'), word_similarity('Baykal', 'kabankala')	0.75|0.42857143|0.4|0.4|0.14285715
+SELECT word_similarity('', 'abc'), word_similarity('abc', ''), word_similarity('', ''), strict_word_similarity('abc', ''), strict_word_similarity('', 'abc'), word_similarity('abc', 'xyz abd ab'), strict_word_similarity('abc', 'xyz abd ab')	0|0|0|0|0|0.5|0.4
+SELECT word_similarity('a b', 'b a c a b'), strict_word_similarity('a b', 'b a c a b'), word_similarity('one two', 'two one three one two'), strict_word_similarity('one two', 'two one three one two'), word_similarity('aaa', 'aa aaa aaaa'), strict_word_similarity('aaa', 'aa aaa aaaa')	1|1|1|1|1|1
+SELECT word_similarity('żół', 'mały żółwik'), strict_word_similarity('żół', 'mały żółwik'), word_similarity('kot', 'kotek kot kocur'), strict_word_similarity('koty', 'kotek kot kocur')	0.75|0.375|1|0.5
+SELECT 'word' % 'two words', 'word' <-> 'two words', 'word' <% 'two words', 'two words' %> 'word', 'word' <<% 'two words', 'two words' %>> 'word'	t|0.6363636|t|t|t|t
+SELECT 'word' <<-> 'two words', 'two words' <->> 'word', 'word' <<<-> 'two words', 'two words' <->>> 'word', 'two words' <<-> 'word', 'word' <->> 'two words'	0.19999999|0.19999999|0.4285714|0.4285714|0.6|0.6
+SELECT pg_typeof('a' <-> 'b'::text), pg_typeof(similarity('a', 'b')), 'a'::varchar % 'a'::varchar, 'a'::text % 'a'::varchar, 7 % 4, 7.5 % 2, 'a'::char(3) % 'a'	real|real|t|t|3|1.5|t
+SELECT 1 % 'a'	ERROR 22P02
+SELECT '7' % '4'	f
+SELECT '1' <-> '2'	1
+SELECT show_limit() ;; SHOW pg_trgm.similarity_threshold ;; SHOW pg_trgm.word_similarity_threshold ;; SHOW pg_trgm.strict_word_similarity_threshold	0.3\n0.3\n0.6\n0.5
+SELECT set_limit(0.5), show_limit() ;; SELECT show_limit(), 'kot' % 'kotek', 'kot' % 'koty' ;; SHOW pg_trgm.similarity_threshold ;; RESET pg_trgm.similarity_threshold ;; SELECT show_limit()	0.5|0.5\n0.5|f|t\n0.5\n0.3
+SELECT show_limit() ;; SET pg_trgm.similarity_threshold = 0.7 ;; SELECT show_limit(), 'abc' % 'abcd', current_setting('pg_trgm.similarity_threshold')	0.3\n0.7|f|0.7
+SELECT show_limit() ;; SET pg_trgm.word_similarity_threshold = 0.9 ;; SET pg_trgm.strict_word_similarity_threshold = 0.2 ;; SELECT 'kot' <% 'kotek', 'kot' <<% 'kotek', 'kot' %> 'kotek', 'kot' %>> 'kotek'	0.3\nf|t|f|t
+SELECT show_limit() ;; SET pg_trgm.similarity_threshold = 0 ;; SELECT 'abc' % 'xyz', '' % '' ;; SET pg_trgm.similarity_threshold = 1 ;; SELECT 'abc' % 'abc', 'abc' % 'abcd'	0.3\nt|t\nt|f
+SELECT show_limit() ;; SET pg_trgm.similarity_threshold = 1.5	ERROR 22023
+SELECT show_limit() ;; SET pg_trgm.similarity_threshold = 'much'	ERROR 22023
+SELECT show_limit() ;; SET pg_trgm.unknown = 1	ERROR 42602
+SELECT set_limit(-1)	ERROR 22023
+SELECT set_limit(1.5)	ERROR 22023
+CREATE TABLE w (id int PRIMARY KEY, t text, v varchar(40), n int)	
+INSERT INTO w VALUES (1, 'the quick brown fox', 'Kowalski', 1), (2, 'Quick brown foxes', 'Kowalska', 1), (3, 'lazy dog', 'Nowak', 2), (4, 'quickly done', 'Nowakowski', 2), (5, '100% sure_thing', 'kowal', 3), (6, '', NULL, 3), (7, NULL, 'Żółkiewski', 4)	
+CREATE INDEX w_t ON w USING gin (t gin_trgm_ops)	
+CREATE INDEX w_v ON w USING gin (v gin_trgm_ops)	
+CREATE INDEX w_l ON w USING gin (lower(t) gin_trgm_ops) WHERE n < 3	
+SELECT indexdef FROM pg_indexes WHERE indexname LIKE 'w__' ORDER BY 1	CREATE INDEX w_l ON public.w USING gin (lower(t) gin_trgm_ops) WHERE (n < 3)\nCREATE INDEX w_t ON public.w USING gin (t gin_trgm_ops)\nCREATE INDEX w_v ON public.w USING gin (v gin_trgm_ops)
+SELECT id, similarity(t, 'quick fox') FROM w WHERE t % 'quick fox' ORDER BY 2 DESC, 1	1|0.5\n2|0.47368422
+SELECT id, t <-> 'quick fox' AS d FROM w ORDER BY d, id	1|0.5\n2|0.5263158\n4|0.7222222\n3|1\n5|1\n6|1\n7|<NULL>
+SELECT id, word_similarity('quik', t) FROM w WHERE 'quik' <% t ORDER BY 2 DESC, 1	1|0.6\n2|0.6\n4|0.6
+SELECT id FROM w WHERE t %> 'brown' ORDER BY id	1\n2
+SELECT id FROM w WHERE t %>> 'brown' ORDER BY id	1\n2
+SELECT id, similarity(v, 'Kowal') FROM w WHERE v % 'Kowal' ORDER BY 2 DESC, 1	5|1\n1|0.5\n2|0.5
+SELECT id FROM w WHERE t LIKE '%quick%' ORDER BY id	1\n4
+SELECT id FROM w WHERE t ILIKE '%QUICK br%' ORDER BY id	1\n2
+SELECT id FROM w WHERE t LIKE '%0\%%' OR t LIKE '%e\_t%' ORDER BY id	5
+SELECT id FROM w WHERE t LIKE '%' ORDER BY id	1\n2\n3\n4\n5\n6
+SELECT id FROM w WHERE t ~ 'qui(ck|et).*fox' ORDER BY id	1
+SELECT id FROM w WHERE t ~* '^quick' ORDER BY id	2\n4
+SELECT id FROM w WHERE t ~ '(foo|dog)$' ORDER BY id	3
+SELECT id FROM w WHERE v ILIKE '%ŻÓŁK%' ORDER BY id	7
+SELECT id FROM w WHERE t = 'lazy dog'	3
+SELECT id FROM w WHERE t % 'zzz'	
+SELECT a.id, b.id FROM w a JOIN w b ON a.v % b.v AND a.id < b.id ORDER BY 1, 2	1|2\n1|5\n2|5\n3|4
+SELECT show_limit() ;; SELECT id FROM w WHERE t LIKE '%row%' ORDER BY id ;; SELECT id FROM w WHERE t ~ 'b.own' ORDER BY id ;; SELECT id FROM w WHERE t % 'brown foxes' ORDER BY id	0.3\n1\n2\n1\n2\n1\n2
+CREATE INDEX ON w USING gin (id gin_trgm_ops)	ERROR 42804
+CREATE INDEX ON w USING gin (t gist_trgm_ops)	ERROR 42704
+CREATE INDEX ON w USING gist (t gin_trgm_ops)	ERROR 42704
+CREATE INDEX ON w (t gin_trgm_ops)	ERROR 42704
+CREATE INDEX w_siglen ON w USING gist (t gist_trgm_ops(siglen = 64))	
+CREATE INDEX ON w USING gist (t gist_trgm_ops(siglen = 5000))	ERROR 22023
+CREATE INDEX ON w USING gist (t gist_trgm_ops(len = 5))	ERROR 22023
+SELECT id FROM w ORDER BY t <-> 'lazy dog', id LIMIT 2	3\n4
+CREATE INDEX ON w ((t OPERATOR(public.%) 'a'))	ERROR 42P17
+CREATE INDEX ON w (similarity(t, 'a'))	
+DROP INDEX w_siglen	
+DROP FUNCTION similarity(text, text)	ERROR 2BP01
+DROP OPERATOR % (text, text)	ERROR 2BP01
+DROP EXTENSION pg_trgm	ERROR 2BP01
+CREATE SCHEMA ext ;; ALTER EXTENSION pg_trgm SET SCHEMA ext	
+SELECT 'a'::text % 'b'::text	ERROR 42883
+SELECT 'a' OPERATOR(ext.%) 'a', ext.similarity('a', 'b')	t|0
+SELECT id FROM w WHERE t LIKE '%quick%' ORDER BY id	1\n4
+DROP EXTENSION pg_trgm CASCADE	
+SELECT count(*) FROM pg_indexes WHERE indexname LIKE 'w__'	0
+SELECT id FROM w WHERE t LIKE '%quick%' ORDER BY id	1\n4
