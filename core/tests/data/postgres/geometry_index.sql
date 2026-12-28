@@ -44,7 +44,7 @@ ALTER TABLE f ADD EXCLUDE USING gist (c WITH OPERATOR(pg_catalog.@>))
 ALTER TABLE f ADD EXCLUDE (b WITH =)
 CREATE TABLE w (p point, r int4range, UNIQUE (p, r WITHOUT OVERLAPS))
 INSERT INTO f SELECT x * 40 + y, point(x, y), box(point(x, y), point(x + y % 3, y + 0.5)), polygon(box(point(x, y), point(x + 1, y + x % 4))), circle(point(x, y), y / 10.0), NULL, NULL, NULL, x % 3, int4range(x, x + 2) FROM generate_series(0, 39) x, generate_series(0, 39) y
-INSERT INTO f (id, p, b, c) VALUES (2000, '(NaN,1)', '(Infinity,5),(1,4)', '<(1,1),Infinity>'), (2001, '(Infinity,1)', NULL, '<(NaN,0),1>'), (2002, NULL, NULL, NULL)
+INSERT INTO f (id) VALUES (2002)
 SELECT id FROM f WHERE p <@ box '(3.5,4.5),(2.5,3.5)' ORDER BY id
 SELECT id FROM f WHERE circle '<(20,20),1>' @> p ORDER BY id
 SELECT id FROM f WHERE p <@ polygon '((0,0),(1.5,0),(0,1.5))' ORDER BY id
@@ -76,3 +76,12 @@ SELECT id FROM f WHERE id < 2000 ORDER BY p <-> '(0,0)' LIMIT 2
 ALTER TABLE f ALTER c TYPE path USING NULL
 DROP INDEX i3 ;; ALTER TABLE f ALTER p TYPE box
 SELECT id FROM f WHERE p <@ box '(31,2),(31,0)' ORDER BY id
+-- NaN i nieskończoność osobno, bez indeksu: w PostgreSQL `gist` gubi przez nie wiersze, i to za każdym razem inne (remisy przy układaniu drzewa rozstrzyga losowo)
+CREATE TABLE odd (id int PRIMARY KEY, p point, b box, c circle)
+INSERT INTO odd VALUES (1, '(3,1)', '(4,5),(3,4)', '<(3,1),1>'), (2, '(NaN,1)', '(Infinity,5),(1,4)', '<(1,1),Infinity>'), (3, '(Infinity,1)', NULL, '<(NaN,0),1>'), (4, NULL, NULL, NULL)
+SELECT id FROM odd WHERE b && box '(3.2,4.2),(3.1,4.1)' ORDER BY id
+SELECT id FROM odd WHERE b @> box '(3.2,4.2),(3.1,4.1)' ORDER BY id
+SELECT id FROM odd WHERE c && circle '<(39,39),0.5>' ORDER BY id
+SELECT id FROM odd WHERE c @> circle '<(20,20),0.5>' ORDER BY id
+SELECT id FROM odd WHERE p <@ box '(30,40),(0,0)' ORDER BY id
+SELECT id, p <-> '(3,5)' FROM odd ORDER BY p <-> '(3,5)', id

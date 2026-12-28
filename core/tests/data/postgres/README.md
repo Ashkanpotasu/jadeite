@@ -32,3 +32,6 @@ przed uruchomieniem zadanie CI, a w Jadeite test.
 `*.differences` – świadome różnice: `wyrażenie<TAB>wynik w Jadeite`, linie `#` to komentarze (każda różnica z powodem).
 Test sprawdza, że wyrażenie jest w `.sql`, że Jadeite daje zapisany wynik i że ten wynik **różni się** od PostgreSQL
 (różnica, która zniknęła, też jest błędem – trzeba ją usunąć z listy).
+
+Wynik musi być za każdym razem taki sam. Nie wstawiaj więc NaN ani nieskończoności do figur w tabeli z indeksem `gist`: PostgreSQL gubi
+wtedy wiersze, i to w każdym przebiegu inne.
