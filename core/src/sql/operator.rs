@@ -124,6 +124,11 @@ impl Operator {
         if link == Link::Commutator { &mut self.commutator } else { &mut self.negator }
     }
 
+    /// Czy to połączenie z operatorem, którego jeszcze nie było, gdy powstał ten?
+    pub fn awaits(&self, other: &Operator) -> bool {
+        LINKS.iter().any(|l| self.points_at(*l, other))
+    }
+
     /// Czy `other` jest operatorem, na który wskazuje to połączenie?
     fn points_at(&self, link: Link, other: &Operator) -> bool {
         self.link(link).as_ref().is_some_and(|n| n.0 == other.schema && n.1 == other.name) && self.other_types(link) == other.types()
@@ -999,7 +1004,10 @@ pub fn drop_with_dependents(w: &mut WriteView, env: Env, o: &Operator, cascade: 
 pub fn drop_operators(w: &mut WriteView, env: Env, list: &[FunctionRef], if_exists: bool, cascade: bool) -> Result<()> {
     for target in list {
         match required(w, env, target) {
-            Ok(o) => drop_with_dependents(w, env, &o, cascade)?,
+            Ok(o) => {
+                super::extension::check_drop_member(&mut *w, super::extension::Member::Operator, o.oid, || format!("operator {}", o.signature()))?;
+                drop_with_dependents(w, env, &o, cascade)?;
+            }
             Err(Error::Sql(e)) if if_exists && matches!(e.code, "42883" | "42704" | "3F000") => {}
             Err(e) => return Err(e),
         }

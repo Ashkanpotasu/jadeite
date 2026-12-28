@@ -11,6 +11,7 @@ use super::ast::{BinOp, Strategy};
 use super::catalog::{Index, KeyOpt, Part, Table};
 use super::codec::{ALL_COLUMNS, Columns, VALUES, decode_columns, decode_row, index_target, push_key_collated, push_part};
 use super::collation::Collation;
+use super::extension::trigram_search;
 use super::expr::{Bound, LikeExpr, Subqueries, cmp_with, eval};
 use super::gin::{self, Ops, Plan};
 use super::gist::{self, Relation, Shape};
@@ -777,6 +778,47 @@ fn gist_relation<'b>(part: &Part, p: &'b Bound) -> Option<(Relation, &'b Bound)>
     }
 }
 
+/// Plan indeksu trójek (`gin_trgm_ops`) dla jednego członu WHERE. Trójki nie znają wielkości liter, więc sortowanie przeszkadza tylko wtedy, gdy uznaje za
+/// równe teksty różniące się czymś więcej.
+fn trigram_plan(part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<Plan>> {
+    let constant = |e: &Bound| -> Result<Option<Value>> { if e.is_const() { Ok(Some(eval(e, &[], cx)?.into_owned())) } else { Ok(None) } };
+    let known = |c: &Collation| c.is_deterministic() || c.is_fold();
+    // `None` = nie stała, NULL nigdy nie daje prawdy
+    let search = |e: &Bound, plan: &dyn Fn(&str) -> Plan| Ok(constant(e)?.map(|v| v.as_str().map_or(Plan::Empty, plan)));
+    // `citext` uznaje `İ` za równe `i` z kropką jako osobnym znakiem, a trójki nie
+    let equal = |t: &str, c: &Collation| if c.is_fold() && t.contains(['\u{130}', '\u{307}']) { Plan::All } else { gin::trigram_eq(t) };
+    match p {
+        Bound::Compare(BinOp::Eq, c, l, r) if known(c) && is_part(part, l) => search(r, &|t| equal(t, c)),
+        Bound::Compare(BinOp::Eq, c, l, r) if known(c) && is_part(part, r) => search(l, &|t| equal(t, c)),
+        Bound::Like(l) if !l.not && known(&l.collation) && is_part(part, &l.expr) => {
+            let escape = match &l.escape {
+                None => Some('\\'),
+                Some(e) => match constant(e)? {
+                    None => return Ok(None),
+                    Some(v) => match v.as_str() {
+                        None => return Ok(Some(Plan::Empty)),
+                        Some(e) => e.chars().next(),
+                    },
+                },
+            };
+            search(&l.pattern, &|t| gin::trigram_like(t, escape))
+        }
+        Bound::Call(c) => match (c.f, &c.args[..]) {
+            (Scalar::Regex { ic, neg: false }, [e, pattern]) if is_part(part, e) => search(pattern, &|t| gin::trigram_regex(t, ic).unwrap_or(Plan::All)),
+            (Scalar::Native { def, .. }, [a, b]) => {
+                let Some((places, limit)) = trigram_search(def) else { return Ok(None) };
+                let args = [a, b];
+                match places.iter().find(|p| is_part(part, args[p.0])) {
+                    Some(p) => search(args[p.1], &|t| gin::trigram_similar(t, limit)),
+                    None => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
 /// Plan GIN dla jednego członu WHERE (`None` = człon nie dotyczy indeksu).
 fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<Plan>> {
     let constant = |e: &Bound| -> Result<Option<Value>> {
@@ -790,6 +832,7 @@ fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<P
             Some(Value::TsQuery(q)) => Some(gin::tsquery(&q)),
             _ => None,
         },
+        p if ops == Ops::Trigram => trigram_plan(part, p, cx)?,
         Bound::Json(c) if matches!(ops, Ops::Jsonb | Ops::JsonbPath) => {
             let (doc, other) = match c.op {
                 JsonOp::Contains | JsonOp::Exists | JsonOp::ExistsAny | JsonOp::ExistsAll => (c.args.first(), c.args.get(1)),

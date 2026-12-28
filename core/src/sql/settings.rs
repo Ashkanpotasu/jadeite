@@ -16,7 +16,8 @@ use super::temp::{Temp, TempPath};
 use super::tsobject;
 use super::types::{DataType, Value};
 use super::money::{self, Currency};
-use super::zone::SessionZone;
+use super::trigram::Limits;
+use super::zone::{SessionZone, Style};
 use crate::SyncMode;
 use crate::error::{Error, Result, sql_err};
 
@@ -86,7 +87,7 @@ impl Default for Hnsw {
 }
 
 /// Parametry, które znamy (jak w PostgreSQL wielkość liter nie ma znaczenia).
-const NAMES: [&str; 11] = ["TimeZone", "lc_monetary", "default_text_search_config", "row_security", "check_function_bodies", "synchronous_commit", "search_path", "hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier"];
+const NAMES: [&str; 14] = ["TimeZone", "lc_monetary", "default_text_search_config", "row_security", "check_function_bodies", "synchronous_commit", "search_path", "hnsw.ef_search", "hnsw.iterative_scan", "hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier", "pg_trgm.similarity_threshold", "pg_trgm.word_similarity_threshold", "pg_trgm.strict_word_similarity_threshold"];
 
 /// Co zrobić z inną wartością parametru, który istnieje tylko w PostgreSQL.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -165,9 +166,9 @@ fn lookup(name: &str) -> Result<Known> {
     }
     if lower.contains('.') {
         let invalid = |detail: &str| sql_err("42602", format!("invalid configuration parameter name \"{name}\"")).with_detail(detail);
-        // pgvector rezerwuje przedrostek `hnsw` (MarkGUCPrefixReserved)
-        if lower.starts_with("hnsw.") {
-            return Err(invalid("\"hnsw\" is a reserved prefix."));
+        // rozszerzenia rezerwują swoje przedrostki (MarkGUCPrefixReserved)
+        if let Some(prefix) = ["hnsw", "pg_trgm"].iter().find(|p| lower.split('.').next() == Some(p)) {
+            return Err(invalid(&format!("\"{prefix}\" is a reserved prefix.")));
         }
         let word = |s: &str| {
             s.starts_with(|c: char| c.is_alphabetic() || c == '_') && s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
@@ -246,6 +247,20 @@ fn real(name: &str, value: &str, min: f64, max: f64) -> Result<f64> {
         return Err(sql_err("22023", format!("{v} is outside the valid range for parameter \"{name}\" ({min} .. {max})")));
     }
     Ok(v)
+}
+
+/// Próg o tej nazwie parametru.
+fn threshold<'a>(limits: &'a mut Limits, key: &str) -> &'a mut f64 {
+    match key {
+        "pg_trgm.similarity_threshold" => &mut limits.similarity,
+        "pg_trgm.word_similarity_threshold" => &mut limits.word,
+        _ => &mut limits.strict_word,
+    }
+}
+
+/// `pg_trgm.similarity_threshold` prosto z ustawień sesji; `None` = poza sesją.
+pub(crate) fn similarity_threshold() -> Option<f64> {
+    calling_session("show_limit").ok().map(|(handle, _)| handle.current().style().limits.similarity)
 }
 
 /// Zła wartość parametru wyliczeniowego, z podpowiedzią jak w PostgreSQL.
@@ -354,8 +369,8 @@ impl Settings {
             "row_security" => if self.rows_off { "off" } else { "on" }.into(),
             "synchronous_commit" => self.sync_commit.unwrap_or(if sync == SyncMode::Full { "on" } else { "off" }).into(),
             "TimeZone" => self.zone.as_ref().map_or("UTC", |z| &z.name).into(),
-            "lc_monetary" => self.zone.as_ref().and_then(|z| z.money()).map_or(money::DOLLAR, |m| m.name).into(),
-            "default_text_search_config" => self.zone.as_ref().and_then(|z| z.text()).map_or(tsobject::DEFAULT_CONFIG.into(), |t| t.to_string()),
+            "lc_monetary" => self.style().money.map_or(money::DOLLAR, |m| m.name).into(),
+            "default_text_search_config" => self.style().text.map_or(tsobject::DEFAULT_CONFIG.into(), |t| t.to_string()),
             "search_path" => format_search_path(self.listed()),
             "hnsw.ef_search" => self.hnsw.ef_search.to_string(),
             "hnsw.iterative_scan" => match self.hnsw.iterative_scan {
@@ -365,8 +380,13 @@ impl Settings {
             }
             .into(),
             "hnsw.max_scan_tuples" => self.hnsw.max_scan_tuples.to_string(),
-            _ => self.hnsw.scan_mem_multiplier.to_string(),
+            "hnsw.scan_mem_multiplier" => self.hnsw.scan_mem_multiplier.to_string(),
+            _ => threshold(&mut self.style().limits, key).to_string(),
         })
+    }
+
+    fn style(&self) -> Style {
+        self.zone.as_ref().map_or_else(Style::default, |z| z.style().clone())
     }
 
     /// Własny parametr aplikacji. Jak w PostgreSQL: raz ustawiony w sesji zostaje znany i po `RESET` albo rollbacku jest pusty.
@@ -434,18 +454,15 @@ impl Settings {
             }
             "TimeZone" => {
                 let zone = value.map_or(Ok(None), SessionZone::find)?;
-                self.zone = match &self.zone {
-                    None => zone,
-                    Some(old) => SessionZone::of(zone.as_deref(), old.money(), old.text()),
-                };
+                self.zone = SessionZone::of(zone.as_deref(), self.style());
             }
             "lc_monetary" => {
                 let money = value.map_or(Ok(None), Currency::find)?;
-                self.zone = SessionZone::of(self.zone.as_deref(), money, self.zone.as_ref().and_then(|z| z.text()));
+                self.zone = SessionZone::of(self.zone.as_deref(), Style { money, ..self.style() });
             }
             "default_text_search_config" => {
                 let text = value.map_or(Ok(None), |v| tsobject::default_setting(v, self.path()))?;
-                self.zone = SessionZone::of(self.zone.as_deref(), self.zone.as_ref().and_then(|z| z.money()), text);
+                self.zone = SessionZone::of(self.zone.as_deref(), Style { text, ..self.style() });
             }
             "synchronous_commit" => self.sync_commit = value.map(|v| sync_commit(key, v)).transpose()?,
             "hnsw.ef_search" => self.hnsw.ef_search = value.map_or(Ok(default.ef_search), |v| int(key, v, 1, 1000))?,
@@ -461,7 +478,12 @@ impl Settings {
                     Some(_) => return Err(invalid_choice(key, value.unwrap_or_default(), "off, relaxed_order, strict_order")),
                 };
             }
-            _ => self.hnsw.scan_mem_multiplier = value.map_or(Ok(default.scan_mem_multiplier), |v| real(key, v, 1.0, 1000.0))?,
+            "hnsw.scan_mem_multiplier" => self.hnsw.scan_mem_multiplier = value.map_or(Ok(default.scan_mem_multiplier), |v| real(key, v, 1.0, 1000.0))?,
+            _ => {
+                let mut style = self.style();
+                *threshold(&mut style.limits, key) = value.map_or_else(|| Ok(*threshold(&mut Limits::DEFAULT.clone(), key)), |v| real(key, v, 0.0, 1.0))?;
+                self.zone = SessionZone::of(self.zone.as_deref(), style);
+            }
         }
         Ok(())
     }

@@ -8,6 +8,7 @@ use crate::sync::{Arc, PoisonError, RwLock};
 
 use super::datetime::{DAY, civil_from_days, days_from_civil, is_finite};
 use super::money::Currency;
+use super::trigram::Limits;
 use super::types::{DataType, Value};
 use crate::error::{Result, sql_err};
 
@@ -115,10 +116,24 @@ pub struct SessionZone {
     /// Nazwa pokazywana przez `SHOW TIME ZONE`.
     pub name: String,
     rules: Arc<Rules>,
+    style: Style,
+}
+
+/// Ustawienia sesji inne niż strefa.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Style {
     /// `None` = dolar.
-    money: Option<&'static Currency>,
+    pub money: Option<&'static Currency>,
     /// `default_text_search_config` ze schematem; `None` = `pg_catalog.english`.
-    text: Option<Arc<str>>,
+    pub text: Option<Arc<str>>,
+    /// Progi `pg_trgm.*`.
+    pub limits: Limits,
+}
+
+impl Default for Style {
+    fn default() -> Style {
+        Style { money: None, text: None, limits: Limits::DEFAULT }
+    }
 }
 
 /// Nazwa strefy domyślnej.
@@ -126,7 +141,7 @@ const UTC: &str = "UTC";
 
 impl PartialEq for SessionZone {
     fn eq(&self, other: &SessionZone) -> bool {
-        self.name == other.name && self.money == other.money && self.text == other.text
+        self.name == other.name && self.style == other.style
     }
 }
 
@@ -172,25 +187,21 @@ impl SessionZone {
         if rules.kinds.iter().any(|k| k.offset.abs() > 18 * 3600) {
             return Err(out_of_range());
         }
-        Ok((name != UTC).then(|| Arc::new(SessionZone { name, rules, money: None, text: None })))
+        Ok((name != UTC).then(|| Arc::new(SessionZone { name, rules, style: Style::default() })))
     }
 
-    /// Strefa `zone` (`None` = UTC) z kwotami zapisywanymi jak `money` i konfiguracją `text`; `None` = wszystko domyślne.
-    pub fn of(zone: Option<&SessionZone>, money: Option<&'static Currency>, text: Option<Arc<str>>) -> Option<Arc<SessionZone>> {
+    /// Strefa `zone` (`None` = UTC) z pozostałymi ustawieniami `style`; `None` = wszystko domyślne.
+    pub fn of(zone: Option<&SessionZone>, style: Style) -> Option<Arc<SessionZone>> {
         let (name, rules) = match zone {
             Some(z) if !z.is_utc() => (z.name.clone(), z.rules.clone()),
-            _ if money.is_none() && text.is_none() => return None,
+            _ if style == Style::default() => return None,
             _ => (UTC.to_string(), Arc::new(posix("UTC0")?)),
         };
-        Some(Arc::new(SessionZone { name, rules, money, text }))
+        Some(Arc::new(SessionZone { name, rules, style }))
     }
 
-    pub fn text(&self) -> Option<Arc<str>> {
-        self.text.clone()
-    }
-
-    pub fn money(&self) -> Option<&'static Currency> {
-        self.money
+    pub fn style(&self) -> &Style {
+        &self.style
     }
 
     fn is_utc(&self) -> bool {
@@ -314,7 +325,7 @@ pub fn literal(text: &str, read: impl Fn() -> Result<Value>) -> Result<Value> {
     };
     if mode == Literals::Stored && let Ok(v) = read() && in_utc.as_ref().ok() != Some(&v) {
         let zoned = {
-            let _dollars = enter(&CURRENT.with_borrow(|z| SessionZone::of(z.as_deref(), None, None)));
+            let _dollars = enter(&CURRENT.with_borrow(|z| SessionZone::of(z.as_deref(), Style::default())));
             read().ok() == Some(v)
         };
         return Err(if zoned && !is_utc() {
@@ -396,12 +407,17 @@ pub fn is_default() -> bool {
 
 /// Zapis kwot w tej sesji; `None` = dolar.
 pub fn currency() -> Option<&'static Currency> {
-    CURRENT.with_borrow(|z| z.as_ref().and_then(|z| z.money))
+    CURRENT.with_borrow(|z| z.as_ref().and_then(|z| z.style.money))
 }
 
 /// `default_text_search_config` tej sesji; `None` = `pg_catalog.english`.
 pub fn text_config() -> Option<Arc<str>> {
-    CURRENT.with_borrow(|z| z.as_ref().and_then(|z| z.text()))
+    CURRENT.with_borrow(|z| z.as_ref().and_then(|z| z.style.text.clone()))
+}
+
+/// Progi podobieństwa `pg_trgm.*` tej sesji.
+pub fn limits() -> Limits {
+    CURRENT.with_borrow(|z| z.as_ref().map_or(Limits::DEFAULT, |z| z.style.limits))
 }
 
 /// Strefa sesji; `None` = UTC.

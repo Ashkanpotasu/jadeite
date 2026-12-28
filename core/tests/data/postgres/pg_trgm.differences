@@ -1,0 +1,2 @@
+# trójka w `show_trgm` to zawsze trzy litery; PostgreSQL pokazuje skrót (`0x...`), gdy któraś litera nie jest z ASCII
+SELECT show_trgm('żaba')	{"  ż"," ża",aba,"ba ",żab}

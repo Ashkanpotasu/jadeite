@@ -89,6 +89,7 @@ mod stats;
 mod system;
 mod temp;
 mod trigger;
+mod trigram;
 mod tsearch;
 mod tsconfig;
 mod tsdict;

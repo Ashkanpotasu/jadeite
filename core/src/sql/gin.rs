@@ -18,6 +18,7 @@
 //! - `3` null, `4` false, `5` true – bez treści;
 //! - `6` liczba: klucz `Numeric::push_key` (równe liczby, np. `1` i `1.0`, mają równe klucze; sam wyznacza swój koniec);
 //! - `8` (`jsonb_path_ops`) wartość prosta razem ze ścieżką kluczy od korzenia: 8 B skrótu FNV-1a 64 (big-endian);
+//! - `12` (`gin_trgm_ops`, od wersji 31) trójka znaków ([`super::trigram`]), zapisana jak leksem;
 //! - `9` (`array_ops`) nie-NULL element tablicy: 8 B skrótu FNV-1a 64 (big-endian) z `codec::push_key` elementu;
 //! - `10` (`array_ops`) pusta tablica (`{}`) – bez treści (potrzebne dla `<@` i `= '{}'`);
 //! - `11` (od wersji 28) wartość zwykłego typu, jak w rozszerzeniu `btree_gin`: [`scalar_body`] zapisane jak tekst w leksemie, więc kolejność
@@ -36,6 +37,9 @@ use super::codec::push_option;
 use super::collation::Collation;
 use super::json::{self, Jsonb, Kind, Node as JsonNode};
 use super::tsearch::{Node, TsQuery, TsVector};
+use super::base_type::BaseKind;
+use super::regex::{self, Need};
+use super::trigram::{self, Trigram};
 use super::types::{DataType, Value};
 use crate::btree::{BTree, Root, Scan, prefix_end};
 use crate::error::{Error, Result};
@@ -54,9 +58,11 @@ pub enum Ops {
     Array,
     /// Zwykłe typy (`int4_ops`, `text_ops`...) z rozszerzenia `btree_gin`: porównania i `LIKE 'abc%'`.
     Scalar,
+    /// `gin_trgm_ops` z rozszerzenia `pg_trgm`: trójki znaków; podobieństwo, `LIKE '%abc%'`, wyrażenia regularne, `=`.
+    Trigram,
 }
 
-const ALL: [Ops; 5] = [Ops::TsVector, Ops::Jsonb, Ops::JsonbPath, Ops::Array, Ops::Scalar];
+const ALL: [Ops; 6] = [Ops::TsVector, Ops::Jsonb, Ops::JsonbPath, Ops::Array, Ops::Scalar, Ops::Trigram];
 
 /// Nazwa klasy operatorów zwykłego typu (`None` = GIN go nie zna).
 fn scalar_class(ty: DataType) -> Option<&'static str> {
@@ -102,6 +108,7 @@ impl Ops {
             Ops::JsonbPath => 3,
             Ops::Array => 4,
             Ops::Scalar => 5,
+            Ops::Trigram => 6,
         }
     }
 
@@ -117,6 +124,7 @@ impl Ops {
             Ops::JsonbPath => "jsonb_path_ops",
             Ops::Array => "array_ops",
             Ops::Scalar => scalar_class(ty).unwrap_or("scalar"),
+            Ops::Trigram => TRIGRAM_OPS,
         }
     }
 
@@ -128,6 +136,7 @@ impl Ops {
             Ops::Jsonb | Ops::JsonbPath => ty == DataType::Jsonb,
             Ops::Array => ty.element().is_some_and(|e| e.require(false).is_ok()),
             Ops::Scalar => scalar_class(ty).is_some(),
+            Ops::Trigram => matches!(ty, DataType::Text | DataType::Varchar(_) | DataType::Base(BaseKind::Citext)),
         }
     }
 
@@ -138,7 +147,7 @@ impl Ops {
             "bytea_ops", "date_ops", "time_ops", "timetz_ops", "timestamp_ops", "timestamptz_ops", "interval_ops", "uuid_ops", "enum_ops",
             "bit_ops", "varbit_ops", "inet_ops", "cidr_ops", "macaddr_ops", "macaddr8_ops", "oid_ops",
         ];
-        if let Some(ops) = ALL[..4].iter().copied().find(|o| o.name(ty) == name) {
+        if let Some(ops) = ALL.iter().copied().find(|o| *o != Ops::Scalar && o.name(ty) == name) {
             return Some(if ops.accepts(ty) { Ok(ops) } else { Err(()) });
         }
         // `text_ops` pasuje też do `varchar`
@@ -173,6 +182,10 @@ const PATH: u8 = 8;
 const ELEM: u8 = 9;
 const EMPTY: u8 = 10;
 const SCALAR: u8 = 11;
+const TRIGRAM: u8 = 12;
+
+/// Nazwa klasy [`Ops::Trigram`].
+pub const TRIGRAM_OPS: &str = "gin_trgm_ops";
 
 /// Napis w termie: bajty (`0` jako `0 FF`), bez zakończenia – początek zakresu dla prefiksu.
 fn push_text_body(out: &mut Vec<u8>, s: &[u8]) {
@@ -194,7 +207,7 @@ fn text_term(kind: u8, s: &str) -> Vec<u8> {
 /// Długość termu na początku wpisu (wpis = term + klucz wiersza). `None` = uszkodzony wpis.
 fn term_len(entry: &[u8]) -> Option<usize> {
     match *entry.first()? {
-        LEXEME | KEY | STRING | SCALAR => {
+        LEXEME | KEY | STRING | SCALAR | TRIGRAM => {
             let mut i = 1;
             loop {
                 match (*entry.get(i)?, entry.get(i + 1)) {
@@ -228,12 +241,17 @@ pub fn terms(ops: Ops, v: &Value, coll: &Collation) -> Vec<Vec<u8>> {
         (Ops::Jsonb, Value::Jsonb(j)) => json_terms(j.root(), true, &mut out),
         (Ops::JsonbPath, Value::Jsonb(j)) => path_terms(j.root(), FNV_START, &mut out),
         (Ops::Array, Value::Array(a)) => array_terms(a, coll, &mut out),
+        (Ops::Trigram, v) => out.extend(v.as_str().map(trigram::set).unwrap_or_default().into_iter().map(trigram_term)),
         (Ops::Scalar, v) if !v.is_null() => out.push(scalar_value_term(v, coll)),
         _ => {}
     }
     out.sort_unstable();
     out.dedup();
     out
+}
+
+fn trigram_term(t: Trigram) -> Vec<u8> {
+    text_term(TRIGRAM, &t.iter().collect::<String>())
 }
 
 /// Wartość zwykłego typu jako bajty, których kolejność to kolejność wartości (jak część klucza w B+drzewie; liczby całkowite krótko).
@@ -386,6 +404,8 @@ pub enum Plan {
     Between(Vec<u8>, Range<Vec<u8>>),
     And(Vec<Plan>),
     Or(Vec<Plan>),
+    /// Wiersze, które ma co najmniej tyle z tych planów.
+    AtLeast(usize, Vec<Plan>),
     /// Indeks zakresów ([`super::gist`]).
     Spans(super::gist::Query),
 }
@@ -407,6 +427,7 @@ impl Plan {
             }),
             Plan::And(list) => Plan::And(list.into_iter().map(|p| p.at_part(i)).collect()),
             Plan::Or(list) => Plan::Or(list.into_iter().map(|p| p.at_part(i)).collect()),
+            Plan::AtLeast(n, list) => Plan::AtLeast(n, list.into_iter().map(|p| p.at_part(i)).collect()),
             p @ (Plan::All | Plan::Empty | Plan::Spans(_)) => p,
         }
     }
@@ -472,10 +493,78 @@ pub fn tsquery(q: &TsQuery) -> Plan {
     q.root().map_or(Plan::All, node)
 }
 
+/// Najwięcej trójek, których naraz wymaga plan z `LIKE` albo `=`: kolejne prawie nic już nie odsiewają, a każda kosztuje szukanie w indeksie.
+const MAX_TRIGRAMS: usize = 32;
+
+fn all_trigrams(mut list: Vec<Trigram>) -> Plan {
+    list.truncate(MAX_TRIGRAMS);
+    and(list.into_iter().map(|t| Plan::Term(trigram_term(t))).collect())
+}
+
+/// `kolumna = stała` (`gin_trgm_ops`).
+pub fn trigram_eq(text: &str) -> Plan {
+    all_trigrams(trigram::set(text))
+}
+
+/// `kolumna % stała` i podobne: tekst podobny co najmniej w stopniu `limit`.
+pub fn trigram_similar(text: &str, limit: f64) -> Plan {
+    let list = trigram::set(text);
+    match trigram::needed(list.len(), limit) {
+        None => Plan::Empty,
+        Some(0) => Plan::All,
+        Some(n) => {
+            let all = list.len();
+            let list: Vec<Plan> = list.into_iter().map(|t| Plan::Term(trigram_term(t))).collect();
+            if n == all { and(list) } else if n == 1 { or(list) } else { Plan::AtLeast(n, list) }
+        }
+    }
+}
+
+/// `kolumna LIKE wzorzec` albo `ILIKE`.
+pub fn trigram_like(pattern: &str, escape: Option<char>) -> Plan {
+    // kawałki między `%` i `_`
+    let mut pieces = vec![String::new()];
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        let c = match c {
+            c if Some(c) == escape => match chars.next() {
+                Some(c) => c,
+                None => return Plan::All, // błąd wzorca zgłosi wiersz
+            },
+            '%' | '_' => {
+                pieces.push(String::new());
+                continue;
+            }
+            c => c,
+        };
+        if let Some(p) = pieces.last_mut() {
+            p.push(c);
+        }
+    }
+    let last = pieces.len() - 1;
+    let mut list: Vec<Trigram> = pieces.iter().enumerate().flat_map(|(i, p)| trigram::required(p, (i > 0, i < last))).collect();
+    list.sort_unstable();
+    list.dedup();
+    all_trigrams(list)
+}
+
+/// `kolumna ~ wzorzec`; `None` = błędny wzorzec (zgłosi go wiersz).
+pub fn trigram_regex(pattern: &str, icase: bool) -> Option<Plan> {
+    fn plan(n: &Need) -> Plan {
+        match n {
+            Need::Piece(p) => all_trigrams(trigram::required(p, (true, true))),
+            Need::All(list) => and(list.iter().map(plan).collect()),
+            Need::Any(list) if list.is_empty() => Plan::Empty,
+            Need::Any(list) => or(list.iter().map(plan).collect()),
+        }
+    }
+    regex::compile(pattern, icase).ok().map(|r| plan(&r.needs()))
+}
+
 /// `kolumna @> dokument`: wiersz musi mieć wszystkie termy dokumentu.
 pub fn contains(ops: Ops, doc: &Jsonb) -> Plan {
     let list = match ops {
-        Ops::TsVector | Ops::Array | Ops::Scalar => return Plan::All,
+        Ops::TsVector | Ops::Array | Ops::Scalar | Ops::Trigram => return Plan::All,
         ops => terms(ops, &Value::Jsonb(doc.clone()), &Collation::default()),
     };
     and(list.into_iter().map(Plan::Term).collect())
@@ -549,6 +638,13 @@ fn term_range(p: &Plan) -> (Vec<u8>, Range<Vec<u8>>) {
     }
 }
 
+/// Plany od tego, który ma najmniej wierszy.
+fn by_size<'a>(list: impl IntoIterator<Item = &'a Plan>, root: u64, source: &mut impl PageRead) -> Result<Vec<(f64, &'a Plan)>> {
+    let mut out = list.into_iter().map(|p| Ok((estimate(p, root, source)?, p))).collect::<Result<Vec<_>>>()?;
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(out)
+}
+
 /// Szacowana liczba wierszy.
 pub fn estimate(plan: &Plan, root: u64, source: &mut impl PageRead) -> Result<f64> {
     Ok(match plan {
@@ -565,6 +661,12 @@ pub fn estimate(plan: &Plan, root: u64, source: &mut impl PageRead) -> Result<f6
         Plan::Spans(q) => q.estimate(root, source)?,
         Plan::And(list) => list.iter().map(|p| estimate(p, root, source)).try_fold(f64::INFINITY, |a, b| Ok::<_, Error>(a.min(b?)))?,
         Plan::Or(list) => list.iter().map(|p| estimate(p, root, source)).sum::<Result<f64>>()?,
+        Plan::AtLeast(n, list) => {
+            let sizes = by_size(list, root, source)?;
+            // każdy szukany wiersz jest na `n` listach, w tym na którejś z najkrótszych
+            let (all, first): (f64, f64) = (sizes.iter().map(|s| s.0).sum(), sizes[..=sizes.len().saturating_sub(*n)].iter().map(|s| s.0).sum());
+            first.min(all / *n as f64)
+        }
     })
 }
 
@@ -635,9 +737,7 @@ pub fn fetch(plan: &Plan, parts: bool, root: u64, source: &mut impl PageRead) ->
                 }
             }
             // reszta od najrzadszego
-            let mut list = rest.into_iter().map(|p| Ok((estimate(p, root, source)?, p))).collect::<Result<Vec<_>>>()?;
-            list.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for (cost, p) in list {
+            for (cost, p) in by_size(rest, root, source)? {
                 if result.as_ref().is_some_and(|r| cost > r.len() as f64 * ENTRIES_PER_ROW) {
                     break;
                 }
@@ -651,6 +751,34 @@ pub fn fetch(plan: &Plan, parts: bool, root: u64, source: &mut impl PageRead) ->
                 }
             }
             result.unwrap_or_default()
+        }
+        Plan::AtLeast(n, list) => {
+            let sizes = by_size(list, root, source)?;
+            // wiersz, którego nie ma na żadnej z tych list, jest najwyżej na `n - 1` pozostałych
+            let (first, rest) = sizes.split_at(sizes.len() + 1 - *n);
+            let mut all = Vec::new();
+            for (_, p) in first {
+                all.extend(fetch(p, parts, root, source)?);
+            }
+            // każda lista jest bez powtórzeń, więc wiersz stoi obok siebie tyle razy, na ilu listach jest
+            all.sort_unstable();
+            let mut found: Vec<(Vec<u8>, usize)> = all.chunk_by(|a, b| a == b).map(|same| (same[0].clone(), same.len())).collect();
+            let mut needed = *n;
+            for (i, (size, p)) in rest.iter().enumerate() {
+                if *size > found.len() as f64 * ENTRIES_PER_ROW {
+                    // długie listy taniej sprawdzić na samych wierszach, więc przyjmujemy, że każdy na nich jest
+                    needed = needed.saturating_sub(rest.len() - i);
+                    break;
+                }
+                let mut keys = fetch(p, parts, root, source)?.into_iter().peekable();
+                for (key, count) in &mut found {
+                    while keys.next_if(|k| k < key).is_some() {}
+                    *count += usize::from(keys.next_if(|k| k == key).is_some());
+                }
+                let left = rest.len() - i - 1;
+                found.retain(|f| f.1 + left >= needed);
+            }
+            found.into_iter().filter(|f| f.1 >= needed).map(|f| f.0).collect()
         }
         Plan::Or(list) => {
             let mut all = Vec::new();

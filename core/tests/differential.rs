@@ -248,6 +248,8 @@ const INDEXES: &[&str] = &[
     "CREATE INDEX ON {T} USING gin (a, s, ar, j jsonb_path_ops, sc, ts)",
     "CREATE INDEX ON {T} USING gin (n, d, r, c, b) WHERE a > 0",
     "CREATE INDEX ON {T} USING gin (sp, iv, tz, ip)",
+    "CREATE INDEX ON {T} USING gin (s gin_trgm_ops, a)",
+    "CREATE INDEX ON {T} USING gin (sp gin_trgm_ops, sc gin_trgm_ops)",
 ];
 
 
@@ -525,6 +527,7 @@ fn random_queries_match_tables_without_indexes() {
             let sql = format!("CREATE COLLATION {name} (provider = icu, locale = 'und-u-ks-level{level}', deterministic = false)");
             db.execute(&sql, &[]).unwrap();
         }
+        db.execute("CREATE EXTENSION pg_trgm", &[]).unwrap();
         db.execute("CREATE TYPE words AS RANGE (subtype = text, collation = ci)", &[]).unwrap();
         let cols: Vec<String> = COLS.iter().map(|c| format!("{} {}", c.name, c.ty)).collect();
         // co druga runda: tabela z indeksami jest też podzielona na partycje

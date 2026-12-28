@@ -2730,8 +2730,10 @@ impl<'a> Parser<'a> {
                 _ => false,
             };
             keys.opclasses.push(if named { Some(p.operator_class()?) } else { None });
-            if p.is_op("(") {
-                return Err(p.unsupported("operator class parameters"));
+            match keys.opclasses.last() {
+                Some(Some(n)) if n.text == "gist_trgm_ops" && p.is_op("(") => p.signature_length()?,
+                _ if p.is_op("(") => return Err(p.unsupported("operator class parameters")),
+                _ => {}
             }
             let asc = p.eat_kw("asc");
             let desc = !asc && p.eat_kw("desc");
@@ -2753,6 +2755,23 @@ impl<'a> Parser<'a> {
             Ok(part)
         })?;
         Ok(keys)
+    }
+
+    /// `(siglen = 32)`: rozmiar podpisu w prawdziwym indeksie GiST. Sprawdzamy go, ale nasz indeks nie ma podpisów.
+    fn signature_length(&mut self) -> Result<()> {
+        self.expect_op("(")?;
+        let n = self.name()?;
+        if n.text != "siglen" {
+            return Err(sql_err_at("22023", format!("unrecognized parameter \"{}\"", n.text), n.pos));
+        }
+        self.expect_op("=")?;
+        let text = self.option_value()?;
+        let value = super::settings::parse_int(&text).ok_or_else(|| sql_err_at("22023", format!("invalid value for integer option \"siglen\": {text}"), n.pos))?;
+        if !(1..=2024).contains(&value) {
+            let e = sql_err_at("22023", format!("value {text} out of bounds for option \"siglen\""), n.pos);
+            return Err(e.with_detail("Valid values are between \"1\" and \"2024\"."));
+        }
+        self.expect_op(")")
     }
 
     /// Operator za `WITH` w `EXCLUDE`: symetryczny, bo konflikt działa w obie strony.
@@ -2855,7 +2874,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Klasa operatorów, także ze schematem (`public.vector_l2_ops`, jak pisze `pg_dump`). Wszystkie są wbudowane, więc schemat niczego nie wybiera.
+    /// Klasa operatorów, także ze schematem (`public.vector_l2_ops`, jak pisze `pg_dump`). Nazwy klas się nie powtarzają, więc schemat niczego nie wybiera.
     fn operator_class(&mut self) -> Result<Name> {
         let n = self.name()?;
         if !self.eat_op(".") {
@@ -2864,6 +2883,8 @@ impl<'a> Parser<'a> {
         let class = self.name()?;
         match n.text.as_str() {
             "public" | "pg_catalog" => Ok(class),
+            // leży tam, gdzie rozszerzenie `pg_trgm`
+            _ if matches!(class.text.as_str(), "gin_trgm_ops" | "gist_trgm_ops") => Ok(class),
             _ => Err(sql_err_at("42704", format!("operator class \"{}.{}\" does not exist", n.text, class.text), n.pos)),
         }
     }

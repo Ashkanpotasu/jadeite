@@ -28,10 +28,12 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   - `tablefunc`: `crosstab`, `crosstab2`, `crosstab3` and `crosstab4` turn rows into columns, `connectby` reads a tree, `normal_rand` gives normally distributed random numbers.
   - `pgcrypto`: password hashes with `crypt` and `gen_salt` (`bf`, `sha256crypt`, `sha512crypt`, `md5`, `xdes`, `des`), `digest` and `hmac` (also SHA-3 and BLAKE2), `encrypt` and `decrypt` (AES, Triple DES, Blowfish, DES, CAST5), random bytes, and OpenPGP messages with a password or a public key (`pgp_sym_encrypt`, `pgp_pub_encrypt`...), which GnuPG can read and write.
   - `citext`: a text type that compares without regard to case, so `email citext UNIQUE` accepts only one of `Ala@example.com` and `ala@EXAMPLE.com`, and `WHERE email = 'ALA@example.com'` finds it through the index. It works in keys, indexes, partitions, `LIKE`, regular expressions, `citext[]` with GIN, and in `replace`, `split_part`, `strpos`, `translate` and `regexp_*`. In JDBC the values are `String`.
+  - `pg_trgm`: finds similar text, so a search for `Kowalsky` also finds `Kowalski`: `similarity`, `word_similarity`, `strict_word_similarity`, `show_trgm`, the operators `%`, `<%`, `%>`, `<<%`, `%>>` and the distances `<->`, `<<->`, `<->>`, `<<<->`, `<->>>`, with the thresholds in `pg_trgm.similarity_threshold` and the two related settings. An index `USING gin (name gin_trgm_ops)` serves these operators, and also `LIKE '%text%'`, `ILIKE` and regular expressions, which no other index can help.
   - `pg_dump` files with these extensions load, and Flyway `clean` drops them.
 
 ### Changed
 
+- `UPDATE` of a row in a GIN index changes only the entries that differ. Changing one word of a long indexed text is up to 20 times faster.
 - New user-defined types cannot be named `point`, `line`, `lseg`, `box`, `path`, `polygon` or `circle` (`0A000`). A database that already has such a type keeps working: there the name without a schema still means your type, and `pg_catalog.point` the built-in one.
 
 ### Fixed

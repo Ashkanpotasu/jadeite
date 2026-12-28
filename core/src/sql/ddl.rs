@@ -31,7 +31,7 @@ use super::trigger::{self, Event, Transitions};
 use super::parser::{parse_expr, rename_in_expr};
 use super::types::{DataType, Value};
 use super::codec::{decode_row, encode_row, index_prefix};
-use super::gin::Ops;
+use super::gin::{self, Ops};
 use super::gist;
 use super::hnsw;
 use super::inherit;
@@ -180,10 +180,10 @@ pub fn drop_schema(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool,
             for c in &collations {
                 details.push(format!("collation {} depends on schema {s}", catalog::display_object(s, &c.name)));
             }
-            for o in &operators {
+            let part = |kind, oid| extensions.iter().any(|e| e.owns(kind, oid));
+            for o in operators.iter().filter(|o| !part(extension::Member::Operator, o.oid)) {
                 details.push(format!("operator {} depends on schema {s}", o.signature()));
             }
-            let part = |kind, oid| extensions.iter().any(|e| e.owns(kind, oid));
             details.extend(texts.iter().filter(|o| !part(extension::Member::Dictionary, o.oid())).map(|o| format!("{} depends on schema {s}", o.shown())));
             let composites = types.composites.iter().filter(|c| !part(extension::Member::Type, c.oid)).map(|c| &c.name);
             for name in types.enums.iter().map(|e| &e.name).chain(composites) {
@@ -3178,6 +3178,37 @@ fn gist_class(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<()> {
     }
 }
 
+/// Klasy z rozszerzenia `pg_trgm` istnieją dopiero po jego włączeniu.
+fn check_trigram_classes(w: &mut WriteView, method: AccessMethod, opclasses: &[Option<Name>]) -> Result<()> {
+    let (own, shown) = match method {
+        AccessMethod::Gin => (gin::TRIGRAM_OPS, "gin"),
+        AccessMethod::Gist => (GIST_TRIGRAMS, "gist"),
+        _ => return Ok(()),
+    };
+    match opclasses.iter().flatten().find(|n| n.text == own) {
+        Some(n) if !extension::has_trigrams(w)? => {
+            let e = sql_err_at("42704", format!("operator class \"{own}\" does not exist for access method \"{shown}\""), n.pos);
+            Err(e.with_hint("Use CREATE EXTENSION pg_trgm to enable it."))
+        }
+        _ => Ok(()),
+    }
+}
+
+const GIST_TRIGRAMS: &str = "gist_trgm_ops";
+
+/// Klasa GIN, której szuka część indeksu `gist`, gdy cały indeks powstanie jako GIN ([`described_index`]).
+fn gist_ops(ty: DataType, opclass: Option<&Name>, pos: usize, exclude: bool) -> Result<Option<Ops>> {
+    let Some(n) = opclass.filter(|n| n.text == GIST_TRIGRAMS) else {
+        gist_class(ty, opclass, pos)?;
+        return Ok(Ops::default_for(ty));
+    };
+    if !Ops::Trigram.accepts(ty) {
+        return Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {}", n.text, ty.shown()), n.pos));
+    }
+    // w `EXCLUDE` liczy się sama równość, a tę ma zwykła klasa
+    Ok(if exclude { Ops::default_for(ty) } else { Some(Ops::Trigram) })
+}
+
 /// Czy metoda indeksu ma dla typu `ty` ten operator (B+drzewo i skróty: tylko równość)?
 fn exclusion_op(method: AccessMethod, ty: DataType, (known, pos): (gist::Op, usize)) -> Result<gist::Op> {
     let name = ty.shown();
@@ -3287,7 +3318,8 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
     let mut gin_ops = Vec::new();
     let mut vector_ops = None;
     let mut operators = Vec::new();
-    let mut full_text = None;
+    let mut as_gin = None;
+    check_trigram_classes(w, method, opclasses)?;
     for (i, ((p, opclass), coll_name)) in parts.iter().zip(opclasses).zip(collations).enumerate() {
         let opt = match exclude.is_empty() {
             true => catalog::KeyOpt { desc: options[i].0, nulls_first: options[i].1 },
@@ -3300,9 +3332,8 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
                 match method {
                     AccessMethod::Hnsw => vector_ops = Some(hnsw_ops(t.columns[c].ty, opclass.as_ref(), n.pos)?),
                     AccessMethod::Gist => {
-                        gist_class(t.columns[c].ty, opclass.as_ref(), n.pos)?;
-                        ops = Ops::default_for(t.columns[c].ty);
-                        full_text = full_text.or((ops == Some(Ops::TsVector)).then_some(n.pos));
+                        ops = gist_ops(t.columns[c].ty, opclass.as_ref(), n.pos, !exclude.is_empty())?;
+                        as_gin = as_gin.or(ops.filter(|o| matches!(o, Ops::TsVector | Ops::Trigram)).map(|o| (o, n.pos)));
                     }
                     _ => ops = index_ops(gin, t.columns[c].ty, opclass.as_ref(), n.pos)?,
                 }
@@ -3330,9 +3361,8 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
                 match method {
                     AccessMethod::Hnsw => vector_ops = Some(hnsw_ops(ty, opclass.as_ref(), *pos)?),
                     AccessMethod::Gist => {
-                        gist_class(ty, opclass.as_ref(), *pos)?;
-                        ops = Ops::default_for(ty);
-                        full_text = full_text.or((ops == Some(Ops::TsVector)).then_some(*pos));
+                        ops = gist_ops(ty, opclass.as_ref(), *pos, !exclude.is_empty())?;
+                        as_gin = as_gin.or(ops.filter(|o| matches!(o, Ops::TsVector | Ops::Trigram)).map(|o| (o, *pos)));
                     }
                     _ => ops = index_ops(gin, ty, opclass.as_ref(), *pos)?,
                 }
@@ -3366,20 +3396,22 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
     };
     let mut ix = Index::new(String::new(), unique, false, list, predicate).with_options(opts).with_collations(colls).with_nulls_equal(nulls_equal);
     ix.include = include_cols;
-    if let Some(pos) = full_text {
-        // pełny tekst szuka po słowach, a do tego służy GIN: znajduje te same wiersze i nie musi ich potem odsiewać jak GiST
+    if let Some((ops, pos)) = as_gin {
+        // pełny tekst szuka po słowach, a podobieństwo po trójkach znaków; do tego służy GIN: znajduje te same wiersze i nie musi ich potem odsiewać jak GiST
         if gin_ops.len() != ix.parts.len() {
-            return Err(sql_err_at("0A000", "GiST indexes on tsvector together with ranges are not supported yet", pos));
+            let what = if ops == Ops::Trigram { "with gist_trgm_ops" } else { "on tsvector" };
+            return Err(sql_err_at("0A000", format!("GiST indexes {what} together with ranges are not supported yet"), pos));
         }
-        routine::warn("USING gist is ignored: an index on tsvector is built as GIN, which finds the same rows".into());
+        let what = if ops == Ops::Trigram { "with gist_trgm_ops" } else { "on tsvector" };
+        routine::warn(format!("USING gist is ignored: an index {what} is built as GIN, which finds the same rows"));
     }
-    if gin || full_text.is_some() {
+    if gin || as_gin.is_some() {
         ix = ix.with_gin(gin_ops);
     }
     if let Some(ops) = vector_ops {
         ix = ix.with_hnsw(hnsw::options(ops, with)?);
     }
-    if is_gist && full_text.is_none() || !exclude.is_empty() {
+    if is_gist && as_gin.is_none() || !exclude.is_empty() {
         ix = ix.with_gist(operators);
     }
     Ok((bound_index(w, t, ix)?, labels))

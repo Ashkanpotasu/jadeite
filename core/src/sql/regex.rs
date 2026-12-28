@@ -137,7 +137,7 @@ impl SetKind {
     }
 }
 
-fn is_alnum(c: char) -> bool {
+pub(super) fn is_alnum(c: char) -> bool {
     c.is_alphabetic() || c.is_ascii_digit()
 }
 
@@ -162,7 +162,7 @@ fn single(c: char, mut mapped: impl Iterator<Item = char>) -> char {
     }
 }
 
-fn lower(c: char) -> char {
+pub(super) fn lower(c: char) -> char {
     if c.is_ascii() { c.to_ascii_lowercase() } else { single(c, c.to_lowercase()) }
 }
 
@@ -883,6 +883,10 @@ impl Regex {
         Ok(out)
     }
 
+    pub fn needs(&self) -> Need {
+        Needs::of(&self.root, self.flags.icase)
+    }
+
     fn find_at(&self, chars: &[char], start: usize) -> Result<Option<(usize, usize, Caps)>> {
         let mut state = MatchState::new();
         for st in start..=chars.len() {
@@ -1333,6 +1337,177 @@ pub fn substring_regex(source: &str, pattern: &str) -> Result<Option<String>> {
         Some(m) => Some(m.whole(source).to_string()),
         None => None,
     })
+}
+
+/// Co musi zawierać każdy tekst pasujący do wzorca (dla indeksu `gin_trgm_ops`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Need {
+    /// Taki kawałek tekstu: litery małe, a odstęp znaczy „cokolwiek poza literą i cyfrą albo brzeg tekstu”.
+    Piece(String),
+    All(Vec<Need>),
+    /// Wystarczy jedno z nich.
+    Any(Vec<Need>),
+}
+
+/// Najwięcej wariantów jednego kawałka (`[ab][cd]` ma 4) i znaków w kawałku. Dłuższe są dzielone, więc wymagają trochę mniej.
+const MAX_VARIANTS: usize = 32;
+const MAX_PIECE: usize = 200;
+
+/// Zbiera kawałki, idąc po wzorcu od lewej.
+struct Needs {
+    icase: bool,
+    /// Warianty tego, co stoi bezpośrednio przed bieżącym miejscem.
+    run: Vec<String>,
+    found: Vec<Need>,
+}
+
+/// Każdy tekst z `a` połączony z każdym z `b`; `None` = za dużo.
+fn joined(a: &[String], b: &[String]) -> Option<Vec<String>> {
+    let longest = |l: &[String]| l.iter().map(String::len).max().unwrap_or(0);
+    if a.len() * b.len() > MAX_VARIANTS || longest(a) + longest(b) > MAX_PIECE {
+        return None;
+    }
+    let mut out: Vec<String> = a.iter().flat_map(|x| b.iter().map(move |y| format!("{x}{y}"))).collect();
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
+}
+
+impl Needs {
+    fn of(node: &Node, icase: bool) -> Need {
+        let mut n = Needs { icase, run: vec![String::new()], found: Vec::new() };
+        n.walk(node);
+        n.flush();
+        Need::All(n.found)
+    }
+
+    /// Kończy bieżący kawałek: dalej stoi coś, czego nie znamy.
+    fn flush(&mut self) {
+        let run = std::mem::replace(&mut self.run, vec![String::new()]);
+        if !run.iter().any(String::is_empty) {
+            self.found.push(Need::Any(run.into_iter().map(Need::Piece).collect()));
+        }
+    }
+
+    fn append(&mut self, next: Vec<String>) {
+        match joined(&self.run, &next) {
+            Some(run) => self.run = run,
+            None => {
+                self.flush();
+                self.run = next;
+            }
+        }
+    }
+
+    fn walk(&mut self, node: &Node) {
+        if let Some(all) = self.variants(node) {
+            return self.append(all);
+        }
+        match node {
+            Node::Concat(parts) => parts.iter().for_each(|p| self.walk(p)),
+            Node::Group { node, .. } => self.walk(node),
+            Node::Alt(list) => {
+                self.flush();
+                self.found.push(Need::Any(list.iter().map(|n| Needs::of(n, self.icase)).collect()));
+            }
+            Node::Repeat { node, min: 1.., .. } => {
+                self.walk(node);
+                self.flush();
+                // za ostatnim powtórzeniem stoi reszta wzorca
+                if let Some(all) = self.variants(node) {
+                    self.run = all;
+                }
+            }
+            _ => self.flush(),
+        }
+    }
+
+    /// Wszystkie teksty, do których pasuje `node`; `None` = za dużo albo nie wiadomo.
+    fn variants(&self, node: &Node) -> Option<Vec<String>> {
+        let one = |s: &str| Some(vec![s.to_string()]);
+        match node {
+            // sprawdzenia bez własnej treści, z których nic nie wynika dla liter obok
+            Node::Empty | Node::Look { .. } | Node::Word { neg: true, .. } => one(""),
+            // tu kończy się albo zaczyna słowo
+            Node::Anchor { .. } | Node::Word { .. } => one(" "),
+            Node::Char(c) => Some(vec![self.letter(*c)?]),
+            Node::Class { neg, items } => self.class(*neg, items),
+            Node::Concat(parts) => parts.iter().try_fold(vec![String::new()], |all, p| joined(&all, &self.variants(p)?)),
+            Node::Alt(list) => {
+                let mut out = Vec::new();
+                for n in list {
+                    out.extend(self.variants(n)?);
+                    if out.len() > MAX_VARIANTS {
+                        return None;
+                    }
+                }
+                Some(out)
+            }
+            Node::Group { node, .. } => self.variants(node),
+            Node::Repeat { node, min, max, .. } => {
+                let each = self.variants(node)?;
+                if each == [" "] {
+                    // ile odstępów, nie ma znaczenia
+                    return Some(if *min == 0 { vec![String::new(), " ".into()] } else { each });
+                }
+                let max = max.filter(|m| *m <= 16)?;
+                let mut out = Vec::new();
+                let mut power = vec![String::new()];
+                for n in 0..=max {
+                    if n >= *min {
+                        out.extend(power.iter().cloned());
+                    }
+                    if out.len() > MAX_VARIANTS {
+                        return None;
+                    }
+                    if n < max {
+                        power = joined(&power, &each)?;
+                    }
+                }
+                Some(out)
+            }
+            Node::Any | Node::Backref(_) => None,
+        }
+    }
+
+    /// Znak wzorca: mała litera albo odstęp. `None`, gdy bez rozróżniania wielkości pasuje też litera o innej małej (`ſ` i `S`).
+    fn letter(&self, c: char) -> Option<String> {
+        let small = lower(c);
+        if self.icase && (lower(upper(c)) != small || lower(small) != small) {
+            return None;
+        }
+        Some(if is_alnum(c) { small } else { ' ' }.to_string())
+    }
+
+    fn class(&self, neg: bool, items: &[ClassItem]) -> Option<Vec<String>> {
+        let word = |k: &SetKind| matches!(k, SetKind::W | SetKind::Word | SetKind::Alnum);
+        if neg {
+            // `[^\w]`
+            return items.iter().any(|i| matches!(i, ClassItem::Set { kind, neg: false } if word(kind))).then(|| vec![" ".into()]);
+        }
+        let mut out = Vec::new();
+        for i in items {
+            match i {
+                ClassItem::Ch(c) => out.push(self.letter(*c)?),
+                ClassItem::Range(a, b) => {
+                    let list: Vec<char> = (*a..=*b).take(MAX_VARIANTS + 1).collect();
+                    // bez rozróżniania wielkości do zakresu należą też litery, których w nim nie widać
+                    if list.len() > MAX_VARIANTS || self.icase && list.iter().any(|c| c.is_alphabetic()) {
+                        return None;
+                    }
+                    for c in list {
+                        out.push(self.letter(c)?);
+                    }
+                }
+                ClassItem::Set { kind, neg: true } if word(kind) => out.push(" ".into()),
+                ClassItem::Set { kind: SetKind::Space | SetKind::S | SetKind::Punct | SetKind::Cntrl | SetKind::Blank, neg: false } => out.push(" ".into()),
+                ClassItem::Set { .. } => return None,
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        (out.len() <= MAX_VARIANTS).then_some(out)
+    }
 }
 
 /// Tłumaczy wyrażenie SQL:2003 (`SIMILAR TO`, `substring ... FOR escape`) na zakotwiczone ARE:

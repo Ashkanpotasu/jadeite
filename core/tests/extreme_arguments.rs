@@ -47,6 +47,7 @@ const VALUES: &[&str] = &[
 const OPERATORS: &[&str] = &[
     "+", "-", "*", "/", "%", "^", "||", "&&", "@>", "<@", "->", "->>", "#>", "#>>", "#-", "@@", "@?", "?", "?|", "<->", "<#>", "<=>", "<+>", "<~>", "<%>",
     "<<", ">>", "&", "|", "#", "~", "~*", "=", "<", "IS DISTINCT FROM", "LIKE", "SIMILAR TO", "AT TIME ZONE", "&<", "&>", "-|-", "<<|", "|>>", "&<|", "|&>", "##", "?#", "?-", "?-|", "?||", "~=", "<^", ">^", "@@", "+", "*", "/", "<<=", ">>=",
+    "<%", "%>", "<<%", "%>>", "<<->", "<->>", "<<<->", "<->>>",
 ];
 
 const TYPES: &[&str] = &[
@@ -105,7 +106,7 @@ fn extreme_arguments_give_results_or_errors() {
     let mut rng = Rng(env("JADEITE_CALLS_SEED").unwrap_or(1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let db = Db::memory().unwrap();
     let s = db.session();
-    for e in ["fuzzystrmatch", "uuid-ossp", "tablefunc", "unaccent", "pgcrypto", "citext"] {
+    for e in ["fuzzystrmatch", "uuid-ossp", "tablefunc", "unaccent", "pgcrypto", "citext", "pg_trgm"] {
         s.execute(&format!("CREATE EXTENSION \"{e}\""), &[]).unwrap();
     }
     let mut list = BTreeSet::new();

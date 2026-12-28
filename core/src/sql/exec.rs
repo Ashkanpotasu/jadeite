@@ -1879,11 +1879,16 @@ pub(super) fn with_calls<R>(w: &mut WriteView, env: Env, calls: bool, f: impl Fn
 
 pub(super) fn checked_entries(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<Entries> {
     let entries = entries_of(w, env, t, ix, row, key)?;
+    check_sizes(ix, &entries)?;
+    Ok(entries)
+}
+
+fn check_sizes(ix: &catalog::Index, entries: &Entries) -> Result<()> {
     if let Some((k, _)) = entries.iter().find(|(k, _)| k.len() > MAX_KEY_SIZE) {
         let msg = format!("index row size {} exceeds maximum {MAX_KEY_SIZE} for index \"{}\"", k.len(), ix.name);
         return Err(sql_err("54000", msg));
     }
-    Ok(entries)
+    Ok(())
 }
 
 /// Części indeksu tak, jak je widać w komunikatach.
@@ -2022,17 +2027,37 @@ fn remove_index_entry(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Inde
         }
         return Ok(());
     }
-    for (k, _) in entries_of(w, env, t, ix, row, key)? {
-        if !BTree::new(&mut *w, Root::Fixed(ix.root)).delete(&k)? {
-            if ix.calls {
-                // funkcja oznaczona IMMUTABLE dała inny wynik niż przy zapisie wiersza (np. czyta tabelę, która się zmieniła)
-                return Err(sql_err("55000", format!("index \"{}\" does not match the current results of the functions it uses", ix.name))
-                    .with_hint(format!("Run REINDEX INDEX {}; functions used in an index must always return the same result.", ix.name)));
-            }
-            return Err(Error::Corruption(format!("index \"{}\" has no entry for an existing row", ix.name)));
-        }
+    entries_of(w, env, t, ix, row, key)?.iter().try_for_each(|(k, _)| delete_entry(w, ix, k))
+}
+
+fn delete_entry(w: &mut WriteView, ix: &catalog::Index, k: &[u8]) -> Result<()> {
+    if BTree::new(&mut *w, Root::Fixed(ix.root)).delete(k)? {
+        return Ok(());
     }
-    Ok(())
+    if ix.calls {
+        // funkcja oznaczona IMMUTABLE dała inny wynik niż przy zapisie wiersza (np. czyta tabelę, która się zmieniła)
+        return Err(sql_err("55000", format!("index \"{}\" does not match the current results of the functions it uses", ix.name))
+            .with_hint(format!("Run REINDEX INDEX {}; functions used in an index must always return the same result.", ix.name)));
+    }
+    Err(Error::Corruption(format!("index \"{}\" has no entry for an existing row", ix.name)))
+}
+
+/// Czy zmiana wiersza zostawia jego wpisy w indeksie bez zmian. Indeks GIN poprawia od razu, bo nie pilnuje powtórzeń, a wiersz ma w nim wiele
+/// wpisów, z których zwykle zmienia się kilka.
+fn same_entries(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, key: &[u8], old: &[Value], new: &[Value]) -> Result<bool> {
+    let (before, after) = (entries_of(w, env, t, ix, old, key)?, entries_of(w, env, t, ix, new, key)?);
+    if before == after || ix.gin.is_empty() {
+        return Ok(before == after);
+    }
+    check_sizes(ix, &after)?;
+    let (mut before, mut after): (Vec<_>, Vec<_>) = (before.into_iter().collect(), after.into_iter().collect());
+    before.sort_unstable();
+    after.sort_unstable();
+    before.iter().filter(|e| after.binary_search(e).is_err()).try_for_each(|(k, _)| delete_entry(w, ix, k))?;
+    for (k, v) in after.iter().filter(|e| before.binary_search(e).is_err()) {
+        BTree::new(&mut *w, Root::Fixed(ix.root)).insert(k, v)?;
+    }
+    Ok(true)
 }
 
 fn insert_row(w: &mut WriteView, env: Env, t: &Table, key: &[u8], row: &[Value]) -> Result<()> {
@@ -2659,7 +2684,7 @@ pub(super) fn update_one_row(
     }
     BTree::new(&mut *w, t.tree()).insert(key, &encode_row(t, new))?;
     for ix in &t.indexes {
-        if entries_of(w, env, t, ix, old, key)? != entries_of(w, env, t, ix, new, key)? {
+        if !same_entries(w, env, t, ix, key, old, new)? {
             remove_index_entry(w, env, t, ix, key, old)?;
             add_index_entry(w, env, t, ix, key, new)?;
         }
@@ -3055,7 +3080,7 @@ fn rewrite_rows<'r>(
         BTree::new(&mut *w, t.tree()).insert(key, &encoded)?;
         let mut changed = Vec::new();
         for &i in &affected {
-            if entries_of(w, env, t, &t.indexes[i], old, key)? != entries_of(w, env, t, &t.indexes[i], new, key)? {
+            if !same_entries(w, env, t, &t.indexes[i], key, old, new)? {
                 changed.push(i);
             }
         }

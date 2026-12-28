@@ -753,6 +753,11 @@ fn write_format31_extensions() {
         "CREATE TABLE people (nick ext.citext PRIMARY KEY, tags ext.citext[], r text GENERATED ALWAYS AS (replace(nick, 'A', 'x')) STORED)",
         "CREATE INDEX people_t ON people USING gin (tags)",
         "INSERT INTO people VALUES ('Ala', '{Kot,Pies}'), ('ola', '{KOT}')",
+        "CREATE EXTENSION pg_trgm SCHEMA ext",
+        "CREATE TABLE near (id int PRIMARY KEY, w text CHECK (w OPERATOR(ext.<->) 'never' > 0), n int)",
+        "CREATE INDEX near_w ON near USING gin (w gin_trgm_ops, n)",
+        "INSERT INTO near SELECT g, 'word ' || g, g FROM generate_series(1, 300) g",
+        "CREATE VIEW like_word AS SELECT id FROM near WHERE w OPERATOR(ext.%) '77'",
         "CREATE TABLE t (id int PRIMARY KEY, w text CHECK (levenshtein(w, 'never') > 0), u uuid DEFAULT ext.uuid_generate_v5(ext.uuid_ns_dns(), 'x'))",
         "CREATE INDEX t_m ON t (metaphone(w, 4))",
         "INSERT INTO t (id, w) VALUES (1, 'Smith'), (2, 'Jones')",
@@ -780,6 +785,10 @@ fn format31_file_opens() {
         assert_eq!(one(s, "SELECT id, h = sha256('abc') FROM secret WHERE ext.hmac(w, 'key', 'sha1') = ext.hmac('abc', 'key', 'sha1')"), "1|true");
         assert_eq!(one(s, "SELECT * FROM headers"), "a|b");
         assert_eq!(rows(s, "SELECT nick, r FROM people WHERE nick >= 'ALA' AND tags @> '{kOt}' ORDER BY nick"), ["Ala|xlx", "ola|olx"]);
+        assert_eq!(rows(s, "SELECT id FROM near WHERE w LIKE '%d 77%'"), ["77"]);
+        assert!(rows(s, "EXPLAIN SELECT id FROM near WHERE w LIKE '%d 77%'").concat().contains("Bitmap Index Scan using near_w"));
+        assert_eq!(rows(s, "SELECT id FROM like_word"), ["77"]);
+        fails(s, "INSERT INTO near VALUES (0, 'Never')", "23514", "near_w_check");
         fails(s, "INSERT INTO people VALUES ('OLA')", "23505", "people");
         fails(s, "INSERT INTO t (id, w) VALUES (3, 'never')", "23514", "check");
         run(s, "DROP EXTENSION fuzzystrmatch CASCADE");

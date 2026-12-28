@@ -348,6 +348,7 @@ SELECT name FROM person WHERE levenshtein_less_equal(name, 'Jonson', 2) <= 2;
 | `pgcrypto` | `crypt`, `gen_salt`, `digest`, `hmac`, `encrypt`, `decrypt`, `encrypt_iv`, `decrypt_iv`, `gen_random_bytes`, `gen_random_uuid`, `pgp_sym_encrypt`, `pgp_sym_decrypt`, `pgp_pub_encrypt`, `pgp_pub_decrypt` (each also with `_bytea`), `pgp_key_id`, `armor`, `dearmor`, `pgp_armor_headers`, `fips_mode` |
 | `tablefunc` | `crosstab`, `crosstab2`, `crosstab3`, `crosstab4`, `connectby`, `normal_rand` |
 | `citext` | the type `citext` and its variants of `replace`, `split_part`, `strpos`, `translate`, `regexp_match`, `regexp_matches`, `regexp_replace`, `regexp_split_to_array`, `regexp_split_to_table` |
+| `pg_trgm` | `similarity`, `word_similarity`, `strict_word_similarity`, `show_trgm`, `set_limit`, `show_limit`, the operators `%`, `<%`, `%>`, `<<%`, `%>>`, `<->`, `<<->`, `<->>`, `<<<->`, `<->>>` and the index class `gin_trgm_ops` |
 | `unaccent` | `unaccent`, and the text search dictionary and template with the same name |
 
 `tablefunc` makes pivot tables and reads trees. As in PostgreSQL, you name the columns of the result:
@@ -376,6 +377,26 @@ INSERT INTO account VALUES (2, 'ALA@EXAMPLE.COM');                -- 23505
 
 !!! warning "Parameters in Java"
     `citext` compared with `text` or `varchar` is an ordinary, case-sensitive comparison, and `setString` sends `varchar`. The PostgreSQL driver behaves the same way. Write `WHERE email = ?::citext`, or use `setObject(1, email, Types.OTHER)`.
+
+`pg_trgm` finds similar text and makes a search inside a text fast. It compares the groups of three letters that two texts share:
+
+```sql
+CREATE EXTENSION pg_trgm;
+CREATE INDEX person_name ON person USING gin (name gin_trgm_ops);
+
+SELECT name FROM person WHERE name ILIKE '%wals%';                -- any part of the text, through the index
+SELECT name FROM person WHERE name ~ 'Kowalsk[ai]';               -- also regular expressions
+
+SELECT name, similarity(name, 'Kowalsky') AS s                    -- finds Kowalski despite the typo
+FROM person WHERE name % 'Kowalsky' ORDER BY s DESC LIMIT 5;
+SELECT title FROM book WHERE 'wether' <% title;                   -- a similar word anywhere in the title
+
+SET pg_trgm.similarity_threshold = 0.5;                           -- how similar is similar enough for % (0.3)
+```
+
+- In a table with 100,000 rows of 80 characters, `LIKE '%abc12%'` took 0.2 ms with the index and 24 ms without it.
+- The index needs at least three letters or digits in a row (`'%ab%'` reads the whole table), or fewer at the start or end of a word.
+- It has an entry for every three letters, so it is larger than the text, and writing to the table takes longer.
 
 `unaccent` removes accents, in a function and in full-text search:
 

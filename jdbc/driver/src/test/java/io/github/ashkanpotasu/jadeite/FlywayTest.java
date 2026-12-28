@@ -88,6 +88,9 @@ class FlywayTest {
                 CREATE EXTENSION unaccent;
                 CREATE EXTENSION pgcrypto;
                 CREATE EXTENSION citext;
+                CREATE EXTENSION pg_trgm;
+                CREATE INDEX parent_near ON parent USING gin (name gin_trgm_ops);
+                CREATE VIEW near_names AS SELECT id FROM parent WHERE name % 'x' OR name <-> 'x' < 0.5;
                 CREATE TABLE person (email citext PRIMARY KEY, r text GENERATED ALWAYS AS (replace(email, 'a', 'b')) STORED);
                 CREATE TABLE account (id uuid DEFAULT gen_random_uuid() PRIMARY KEY, name TEXT, h bytea GENERATED ALWAYS AS (digest(name, 'sha256')) STORED);
                 CREATE INDEX account_name ON account (hmac(name, 'key', 'sha256'));

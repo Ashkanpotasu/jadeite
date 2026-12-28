@@ -5,13 +5,14 @@
 //! treści mają nazwę funkcji w Ruście ([`Def::id`]). To, co należy do rozszerzenia, zapisujemy numerami, bo te przeżywają `RENAME`.
 //!
 //! ```text
-//! klucz [22] nazwa → [wersja u8 = 1][schemat][wersja rozszerzenia][liczba varint] × [rodzaj u8: 1 = funkcja, 2 = typ, 3 = słownik][oid u32 LE]
+//! klucz [22] nazwa → [wersja u8 = 1][schemat][wersja rozszerzenia][liczba varint] × [rodzaj u8: 1 = funkcja, 2 = typ, 3 = słownik, 4 = operator][oid u32 LE]
 //!                    [komentarz][oid u32 LE]
 //! ```
 
 mod citext;
 mod dmetaphone;
 mod fuzzy;
+mod pg_trgm;
 mod pgcrypto;
 mod sound;
 mod tablefunc;
@@ -27,11 +28,13 @@ use super::catalog::{self, Comment, UserType, put_str};
 use super::codec::{Reader, put_varint};
 use super::composite::{Attribute, CompositeDef};
 use super::exec::{Env, set_detail};
+use super::gin::{self, Ops};
 use super::names::{self, Moves};
+use super::operator::Operator;
 use super::privileges::{self, Object};
 use super::roles::ADMIN;
 use super::plpgsql::Shape;
-use super::routine::{self, Function, Header, Notice, Param, Target};
+use super::routine::{self, Dependent, Function, Header, Notice, Param, Target};
 use super::tsdict::Template;
 use super::tsobject::{self, TextObject};
 use super::types::{DataType, Value};
@@ -49,6 +52,11 @@ pub enum Member {
     Function = 1,
     Type = 2,
     Dictionary = 3,
+    Operator = 4,
+}
+
+impl Member {
+    const LIST: [Member; 4] = [Member::Function, Member::Type, Member::Dictionary, Member::Operator];
 }
 
 /// Co funkcja rozszerzenia zwraca.
@@ -152,6 +160,14 @@ impl Def {
     }
 }
 
+/// Operator rozszerzenia na dwóch tekstach.
+pub struct Sign {
+    pub name: &'static str,
+    /// [`Def::name`].
+    pub function: &'static str,
+    pub commutator: &'static str,
+}
+
 /// Każda funkcja jest tylko raz, w [`AVAILABLE`].
 impl PartialEq for Def {
     fn eq(&self, other: &Def) -> bool {
@@ -175,16 +191,21 @@ pub struct Available {
     types: &'static [(&'static str, &'static [(&'static str, DataType)])],
     /// Typy podstawowe.
     bases: &'static [BaseKind],
+    operators: &'static [Sign],
 }
 
 /// W kolejności nazw.
-pub static AVAILABLE: [Available; 6] = [
-    Available { name: "citext", version: "1.8", comment: "data type for case-insensitive character strings", functions: citext::FUNCTIONS, types: &[], bases: &[BaseKind::Citext] },
-    Available { name: "fuzzystrmatch", version: "1.2", comment: "determine similarities and distance between strings", functions: fuzzy::FUNCTIONS, types: &[], bases: &[] },
-    Available { name: "pgcrypto", version: "1.4", comment: "cryptographic functions", functions: pgcrypto::FUNCTIONS, types: &[], bases: &[] },
-    Available { name: "tablefunc", version: "1.0", comment: "functions that manipulate whole tables, including crosstab", functions: tablefunc::FUNCTIONS, types: tablefunc::TYPES, bases: &[] },
-    Available { name: unaccent::NAME, version: "1.1", comment: "text search dictionary that removes accents", functions: unaccent::FUNCTIONS, types: &[], bases: &[] },
-    Available { name: "uuid-ossp", version: "1.1", comment: "generate universally unique identifiers (UUIDs)", functions: uuid_ossp::FUNCTIONS, types: &[], bases: &[] },
+pub static AVAILABLE: [Available; 7] = [
+    Available { name: "citext", version: "1.8", comment: "data type for case-insensitive character strings", functions: citext::FUNCTIONS, types: &[], bases: &[BaseKind::Citext], operators: &[] },
+    Available { name: "fuzzystrmatch", version: "1.2", comment: "determine similarities and distance between strings", functions: fuzzy::FUNCTIONS, types: &[], bases: &[], operators: &[] },
+    Available {
+        name: pg_trgm::NAME, version: "1.6", comment: "text similarity measurement and index searching based on trigrams",
+        functions: pg_trgm::FUNCTIONS, types: &[], bases: &[], operators: pg_trgm::OPERATORS,
+    },
+    Available { name: "pgcrypto", version: "1.4", comment: "cryptographic functions", functions: pgcrypto::FUNCTIONS, types: &[], bases: &[], operators: &[] },
+    Available { name: "tablefunc", version: "1.0", comment: "functions that manipulate whole tables, including crosstab", functions: tablefunc::FUNCTIONS, types: tablefunc::TYPES, bases: &[], operators: &[] },
+    Available { name: unaccent::NAME, version: "1.1", comment: "text search dictionary that removes accents", functions: unaccent::FUNCTIONS, types: &[], bases: &[], operators: &[] },
+    Available { name: "uuid-ossp", version: "1.1", comment: "generate universally unique identifiers (UUIDs)", functions: uuid_ossp::FUNCTIONS, types: &[], bases: &[], operators: &[] },
 ];
 
 /// Wersja pgvector, z którą sprawdzamy zgodność.
@@ -205,6 +226,26 @@ fn available(name: &str) -> Option<&'static Available> {
 pub fn function(body: &str) -> Option<&'static Def> {
     let (extension, id) = body.split_once('/')?;
     available(extension)?.functions.iter().find(|d| d.id == id)
+}
+
+/// Warunek `pg_trgm`, w którym może pomóc indeks trójek (patrz [`pg_trgm::search`]).
+pub fn trigram_search(def: &Def) -> Option<(&'static [(usize, usize)], f64)> {
+    pg_trgm::search(def)
+}
+
+/// Czy baza ma `pg_trgm`, a więc i klasę indeksu `gin_trgm_ops`?
+pub fn has_trigrams(p: &mut dyn PageRead) -> Result<bool> {
+    Ok(find(p, pg_trgm::NAME)?.is_some())
+}
+
+/// Indeksy z klasą `gin_trgm_ops`: schemat, tabela i nazwa.
+fn trigram_indexes(p: &mut dyn PageRead) -> Result<Vec<Dependent>> {
+    let mut out = Vec::new();
+    for t in catalog::load_all_unbound(p)? {
+        let list = t.indexes.iter().filter(|ix| ix.gin.contains(&Ops::Trigram));
+        out.extend(list.map(|ix| Dependent::Index { schema: t.schema.clone(), table: t.name.clone(), name: ix.name.clone() }));
+    }
+    Ok(out)
 }
 
 /// Czy rozszerzenie dodaje własny wariant tej funkcji wbudowanej?
@@ -260,7 +301,7 @@ fn decode(k: &[u8], data: &[u8]) -> Result<Extension> {
     let mut members = BTreeSet::new();
     for _ in 0..r.len()? {
         let code = r.u8()?;
-        let kind = [Member::Function, Member::Type, Member::Dictionary].into_iter().find(|m| *m as u8 == code).ok_or_else(corrupt)?;
+        let kind = Member::LIST.into_iter().find(|m| *m as u8 == code).ok_or_else(corrupt)?;
         if !members.insert((kind, catalog::read_oid(&mut r, &corrupt)?)) {
             return Err(corrupt());
         }
@@ -321,6 +362,10 @@ fn dictionaries(p: &mut dyn PageRead, e: &Extension) -> Result<Vec<TextObject>> 
     Ok(list.iter().filter(|d| e.owns(Member::Dictionary, d.oid)).map(|d| TextObject::Dictionary((**d).clone())).collect())
 }
 
+fn operators(p: &mut dyn PageRead, e: &Extension) -> Result<Vec<Operator>> {
+    Ok(operator::load(p)?.into_iter().filter(|o| e.owns(Member::Operator, o.oid)).collect())
+}
+
 /// Schemat, w którym jest wzorzec słownika z rozszerzenia; `None` = rozszerzenie nie jest włączone.
 pub fn template_schema(p: &mut dyn PageRead, template: Template) -> Result<Option<String>> {
     let Some(name) = template.extension() else { return Ok(None) };
@@ -331,7 +376,8 @@ pub fn template_schema(p: &mut dyn PageRead, template: Template) -> Result<Optio
 pub fn member_keys(p: &mut dyn PageRead, e: &Extension) -> Result<Vec<Vec<u8>>> {
     let mut keys: Vec<_> = functions(&mut *p, e)?.iter().map(catalog::function_key).collect();
     keys.extend(types(&mut *p, e)?.iter().map(|t| catalog::type_key(t.schema(), t.name())));
-    keys.extend(dictionaries(p, e)?.iter().map(TextObject::key));
+    keys.extend(dictionaries(&mut *p, e)?.iter().map(TextObject::key));
+    keys.extend(operators(p, e)?.iter().map(Operator::key));
     Ok(keys)
 }
 
@@ -340,7 +386,13 @@ pub fn check(p: &mut dyn PageRead) -> Result<()> {
     let functions = catalog::load_all_functions(p)?;
     let types: BTreeSet<u32> = all_types(catalog::load_all_types(&mut *p)?).map(|t| t.0).collect();
     let texts = tsobject::load(&mut *p)?;
-    let list = load(p)?;
+    let signs = operator::load(&mut *p)?;
+    let list = load(&mut *p)?;
+    if list.iter().all(|e| e.name != pg_trgm::NAME)
+        && let Some(ix) = trigram_indexes(&mut *p)?.first()
+    {
+        return Err(Error::Corruption(format!("{ix} uses an operator class of a missing extension")));
+    }
     for d in &texts.dictionaries {
         if d.template.extension().is_some_and(|x| list.iter().all(|e| e.name != x)) {
             return Err(Error::Corruption(format!("text search dictionary \"{}\" uses a template of a missing extension", d.name)));
@@ -362,7 +414,11 @@ pub fn check(p: &mut dyn PageRead) -> Result<()> {
             Member::Function => true,
             Member::Type => types.contains(oid),
             Member::Dictionary => texts.dictionaries.iter().any(|d| d.oid == *oid),
+            Member::Operator => signs.iter().any(|o| o.oid == *oid),
         });
+        if e.oids(Member::Operator).len() != available(&e.name).map_or(0, |a| a.operators.len()) {
+            return bad("does not match its operators");
+        }
         if !there || e.oids(Member::Type).len() != available(&e.name).map_or(0, |a| a.types.len() + a.bases.len()) || e.oids(Member::Dictionary).len() != usize::from(e.name == unaccent::NAME) {
             return bad("does not match its types or dictionaries");
         }
@@ -426,6 +482,7 @@ pub fn create(w: &mut WriteView, env: Env, c: &CreateExtension) -> Result<()> {
     };
     let mut members = install_types(w, env, &c.name, found, &schema)?;
     members.extend(install(w, env, &c.name, found, &schema)?);
+    members.extend(install_operators(w, &c.name, found, &schema)?);
     if name == unaccent::NAME {
         members.insert((Member::Dictionary, tsobject::create_unaccent(w, env, &schema, c.name.pos)?));
     }
@@ -509,6 +566,34 @@ fn install(w: &mut WriteView, env: Env, name: &Name, found: &Available, schema: 
     Ok(members)
 }
 
+/// Zapisuje operatory rozszerzenia; ich funkcje już są w tym samym schemacie.
+fn install_operators(w: &mut WriteView, name: &Name, found: &Available, schema: &str) -> Result<BTreeSet<(Member, u32)>> {
+    let there = if found.operators.is_empty() { Vec::new() } else { operator::load(&mut *w)? };
+    let mut members = BTreeSet::new();
+    for s in found.operators {
+        let link = |sign: &str| Some((schema.to_string(), sign.to_string()));
+        let returns = found.functions.iter().find(|d| d.name == s.function).map(|d| d.result);
+        let Some(Output::Value(returns)) = returns else { return Err(sql_err("XX000", format!("operator {} has no function", s.name))) };
+        let estimated = returns == DataType::Boolean;
+        let o = Operator {
+            schema: schema.into(), name: s.name.into(), left: Some(DataType::Text), right: DataType::Text, returns,
+            function: (schema.into(), s.function.into()), commutator: link(s.commutator), negator: None,
+            restrict: estimated.then(|| "matchingsel".into()), join: estimated.then(|| "matchingjoinsel".into()),
+            hashes: false, merges: false, comment: None, oid: catalog::assigned(w, 0)?,
+        };
+        if there.iter().any(|x| x.key() == o.key()) {
+            return Err(sql_err_at("42723", format!("operator {} already exists", o.name), name.pos));
+        }
+        if let Some(x) = there.iter().find(|x| x.awaits(&o)) {
+            return Err(sql_err_at("42723", format!("operator {} is already linked with operator {}", o.name, x.signature()), name.pos));
+        }
+        operator::save(w, &o)?;
+        privileges::created_for(w, &o.key(), ADMIN)?;
+        members.insert((Member::Operator, o.oid));
+    }
+    Ok(members)
+}
+
 // ---------------------------------------------------------------- DROP
 
 pub fn drop_extensions(w: &mut WriteView, env: Env, names: &[Name], if_exists: bool, cascade: bool) -> Result<()> {
@@ -533,9 +618,19 @@ fn remove(w: &mut WriteView, env: Env, e: &Extension, cascade: bool) -> Result<(
         Err(err.with_hint(ddl::CASCADE_HINT))
     };
     let own = functions(w, e)?;
+    let signs = operators(w, e)?;
     let mut lines = Vec::new();
+    if e.name == pg_trgm::NAME {
+        let list = trigram_indexes(w)?;
+        match cascade {
+            true => routine::drop_list(w, env, &list)?,
+            false => lines.extend(list.iter().map(|d| format!("{d} depends on operator class {}", gin::TRIGRAM_OPS))),
+        }
+    }
     for f in &own {
-        let list = routine::dependents(w, env, Target::Function(f))?;
+        let mut list = routine::dependents(w, env, Target::Function(f))?;
+        // operator rozszerzenia zniknie i tak, a kto go używa, używa też jego funkcji
+        list.retain(|d| !matches!(d, Dependent::Operator { key, .. } if signs.iter().any(|o| o.key() == *key)));
         match cascade {
             true => routine::drop_list(w, env, &list)?,
             false => lines.extend(list.iter().map(|d| format!("{d} depends on function {}", f.display_signature()))),
@@ -551,6 +646,9 @@ fn remove(w: &mut WriteView, env: Env, e: &Extension, cascade: bool) -> Result<(
     }
     if !cascade && !lines.is_empty() {
         return refused(lines.join("\n"));
+    }
+    for o in &signs {
+        operator::remove(w, o)?;
     }
     for f in &own {
         catalog::drop_function(w, f)?;
@@ -593,6 +691,7 @@ pub fn in_schema(p: &mut dyn PageRead, schema: &str) -> Result<Vec<Extension>> {
     }
     let mut inside: BTreeSet<_> = catalog::load_functions_in(&mut *p, schema)?.iter().map(|f| (Member::Function, f.oid)).collect();
     inside.extend(all_types(catalog::load_types_in(&mut *p, schema)?).map(|t| (Member::Type, t.0)));
+    inside.extend(operator::load(&mut *p)?.iter().filter(|o| o.schema == schema).map(|o| (Member::Operator, o.oid)));
     inside.extend(tsobject::load(p)?.dictionaries.iter().filter(|d| d.schema == schema).map(|d| (Member::Dictionary, d.oid)));
     list.retain(|e| e.schema == schema || !e.members.is_disjoint(&inside));
     Ok(list)
@@ -615,7 +714,7 @@ pub fn check_drop(f: &Function) -> Result<()> {
     }
 }
 
-/// To samo dla typu albo słownika.
+/// To samo dla typu, słownika albo operatora.
 pub fn check_drop_member(p: &mut dyn PageRead, kind: Member, oid: u32, shown: impl Fn() -> String) -> Result<()> {
     match load(p)?.iter().find(|e| e.owns(kind, oid)) {
         Some(e) => Err(is_required(&shown(), &e.name)),
@@ -666,9 +765,15 @@ fn set_schema(w: &mut WriteView, env: Env, mut e: Extension, schema: &Name) -> R
             return Err(sql_err_at("42723", format!("function {} already exists in schema \"{to}\"", f.signature()), schema.pos));
         }
     }
-    let (records, texts) = (types(w, &e)?, dictionaries(w, &e)?);
+    let (records, texts, signs) = (types(w, &e)?, dictionaries(w, &e)?, operators(w, &e)?);
+    for o in &signs {
+        if o.schema != to && catalog::has_key(&mut *w, &operator::key(&to, &o.name, &o.types()))? {
+            return Err(sql_err_at("42723", format!("operator {} already exists in schema \"{to}\"", o.signature()), schema.pos));
+        }
+    }
     let elsewhere = own.iter().find(|f| f.schema != e.schema).map(|f| format!("function {}", f.display_signature()));
     let elsewhere = elsewhere.or_else(|| records.iter().find(|t| t.schema() != e.schema).map(|t| format!("type {}", catalog::display_object(t.schema(), t.name()))));
+    let elsewhere = elsewhere.or_else(|| signs.iter().find(|o| o.schema != e.schema).map(|o| format!("operator {}", o.signature())));
     if let Some(what) = elsewhere.or_else(|| texts.iter().find(|d| d.schema() != e.schema).map(TextObject::shown)) {
         let err = sql_err("0A000", format!("extension \"{}\" does not support SET SCHEMA", e.name));
         return Err(err.with_detail(format!("{what} is not in the extension's schema \"{}\".", e.schema)));
@@ -678,6 +783,9 @@ fn set_schema(w: &mut WriteView, env: Env, mut e: Extension, schema: &Name) -> R
     }
     for d in &texts {
         tsobject::relocate(w, env, d, &to, d.name())?;
+    }
+    for o in &signs {
+        operator::set_schema(w, env, o, &to)?;
     }
     // jeszcze raz, bo zmienił się typ ich wierszy
     let functions = functions(w, &e)?;

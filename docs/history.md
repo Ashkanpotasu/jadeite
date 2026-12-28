@@ -2083,3 +2083,15 @@ Decyzje właściciela: generator jOOQ ma w 0.15.0 sam dopisywać rzutowanie (`bi
 - Testy: `citext_*` w `tests/extensions.rs` (losowo wobec kolumny z `lower()`, z indeksami, GIN i kluczem obcym), rozszerzenie w `schema_changes.rs`, `corruption.rs` i `extreme_arguments.rs`, Java `CitextTest` (lokalnie i po TCP) i `FlywayTest`, plik `format31_extensions.jdt` (od nowa), sonda `citext.sql`.
 - Długi przebieg `schema_changes.rs`: 4 × 50 rund, ziarna 277100, 277200, 277300 i 277400, bez uwag.
 - **Wyniki PostgreSQL z CI**: poprawione `citext COLLATE "C"` (działa, bo nic nie zmienia), kolejność w `string_agg(citext, ... ORDER BY ten sam argument)` (PostgreSQL układa go już jako tekst) i wyrażenia regularne: silnik ARE znał litery tylko z ASCII, także poza `citext` (`'Żółw' ~* 'żółw'` było fałszem). `ALTER TYPE citext RENAME` zostaje błędem (PostgreSQL pozwala), więc zniknęło z sondy. Nowa sonda `regex_unicode.sql`: jedna różnica, `[[:blank:]]` to tylko spacja i tabulator. Świadoma różnica: w PostgreSQL `citext` porównuje jak zwykły tekst, gdy schematu rozszerzenia nie ma na `search_path`, u nas nigdy (`citext.differences`).
+
+## 27e2: rozszerzenie `pg_trgm` (28 grudnia 2026)
+
+- **Co daje**: szukanie podobnych tekstów (literówki, odmiana nazwisk) i indeks dla `LIKE '%abc%'`, `ILIKE` i wyrażeń regularnych. Zwykły indeks pomaga tylko przy `LIKE 'abc%'`, bo jest jak alfabetyczny spis: znajdzie początek słowa, ale nie środek.
+- **Jak działa**: tekst jest dzielony na trójki liter (`kot` → `"  k"`, `" ko"`, `kot`, `"ot "`). Podobieństwo to liczba wspólnych trójek przez liczbę wszystkich, a indeks to nasz GIN z trójkami zamiast słów.
+- **Pierwsze rozszerzenie z operatorami** (`%`, `<->`, `<%`...). To zwykłe wpisy operatorów z 26f3, tyle że należą do rozszerzenia.
+- **Nowy plan GIN „co najmniej n z listy”** (`AtLeast`): czyta najkrótsze listy, a długich nie, bo taniej sprawdzić same wiersze.
+- **Z wyrażenia regularnego** wyliczane są trójki, które na pewno są w pasującym tekście: `(quick|slow) fox` daje „`quick` albo `slow`, i `fox`”. Gdy nic nie wynika, indeks nie jest używany.
+- **Przy okazji**: UPDATE poprawia w każdym indeksie GIN tylko wpisy, które się zmieniły (1000 zmian tekstu po 80 znaków: 0,68 → 0,034 s).
+- Szybkość (100 tys. wierszy po 80 znaków, bez indeksu → z indeksem): `LIKE '%abc12%'` 24 → 0,23 ms, `ILIKE` 39 → 0,24 ms, `~ 'abc[12]f'` 210 → 0,8 ms, `'fe4dabc' <% w` 431 → 0,5 ms; budowa indeksu 2,75 s. Gdy szukany tekst składa się z trójek, które ma każdy wiersz, planer czyta tabelę (250 ms).
+- Testy: `tests/trigrams.rs` (losowo ta sama tabela z indeksem i bez niego, 4 × 1200 rund z ziarnami 11–14 bez różnic), indeksy trójek w `differential.rs`, `schema_changes.rs` i `corruption.rs`, operatory w `extreme_arguments.rs`, Java `FlywayTest`, plik `format31_extensions.jdt` (od nowa), sonda `pg_trgm.sql`.
+- Długi przebieg `schema_changes.rs`: po 50 rund, ziarna 278100, 278200, 278300 i 278400, po poprawce testu jeszcze 278300 i 278500; jedyne zgłoszenie dotyczyło testu, nie bazy (operatory rozszerzenia należą do administratora, więc zwykły właściciel słusznie dostaje 42501).
