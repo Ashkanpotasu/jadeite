@@ -36,6 +36,7 @@ mod gin;
 mod gist;
 mod hnsw;
 mod hstore;
+mod ltree;
 mod inherit;
 mod bits;
 mod builtin;

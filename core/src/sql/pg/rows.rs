@@ -82,7 +82,7 @@ fn classes() -> impl Iterator<Item = (&'static str, &'static str, &'static str, 
 
 type OpClass = (&'static str, &'static str, &'static str, &'static str, bool);
 
-/// Klasy operatorów z rozszerzeń `pg_trgm` i `hstore` razem ze schematem rozszerzenia.
+/// Klasy operatorów z rozszerzeń `pg_trgm`, `hstore` i `ltree` razem ze schematem rozszerzenia.
 fn extension_classes(d: &Dump) -> Vec<(&str, OpClass)> {
     let mut out = Vec::new();
     if let Some(s) = d.extensions.iter().find(|e| e.1.name == "pg_trgm").map(|e| &*e.1.schema) {
@@ -92,6 +92,11 @@ fn extension_classes(d: &Dump) -> Vec<(&str, OpClass)> {
         out.push((s, ("btree", "btree_hstore_ops", "btree_hstore_ops", "hstore", true)));
         out.push((s, ("gin", super::super::gin::HSTORE_OPS, super::super::gin::HSTORE_OPS, "hstore", true)));
         out.push((s, ("gist", "gist_hstore_ops", "gist_hstore_ops", "hstore", true)));
+    }
+    if let Some(s) = d.extensions.iter().find(|e| e.1.name == "ltree").map(|e| &*e.1.schema) {
+        out.push((s, ("btree", "ltree_ops", "ltree_ops", "ltree", true)));
+        out.push((s, ("gist", "gist_ltree_ops", "gist_ltree_ops", "ltree", true)));
+        out.push((s, ("gist", "gist__ltree_ops", "gist__ltree_ops", "_ltree", true)));
     }
     out
 }

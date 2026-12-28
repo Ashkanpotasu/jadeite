@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::array::{self, Array};
 use super::base_type::BaseKind;
 use super::hstore::Hstore;
+use super::ltree::{Lquery, Ltree, Ltxtquery};
 use super::datetime::{self, DAY, TimeTz};
 use super::money::Money;
 use super::geo::{GeoKind, Geometry};
@@ -179,6 +180,8 @@ pub struct ArrayType(ScalarType);
 
 impl ArrayType {
     pub const TEXT: ArrayType = ArrayType(ScalarType::Text);
+    pub const LTREE: ArrayType = ArrayType(ScalarType::Base(BaseKind::Ltree));
+    pub const LQUERY: ArrayType = ArrayType(ScalarType::Base(BaseKind::Lquery));
 
     /// Typ elementów (z parametrami, np. `varchar(10)`).
     pub fn element(self) -> DataType {
@@ -279,6 +282,9 @@ impl ArrayType {
             ScalarType::Multirange(k) => k.array_name(true),
             ScalarType::Base(BaseKind::Citext) => "citext[]",
             ScalarType::Base(BaseKind::Hstore) => "hstore[]",
+            ScalarType::Base(BaseKind::Ltree) => "ltree[]",
+            ScalarType::Base(BaseKind::Lquery) => "lquery[]",
+            ScalarType::Base(BaseKind::Ltxtquery) => "ltxtquery[]",
         }
     }
 
@@ -330,6 +336,9 @@ impl ArrayType {
             ScalarType::Multirange(k) => k.array_udt(true),
             ScalarType::Base(BaseKind::Citext) => "_citext",
             ScalarType::Base(BaseKind::Hstore) => "_hstore",
+            ScalarType::Base(BaseKind::Ltree) => "_ltree",
+            ScalarType::Base(BaseKind::Lquery) => "_lquery",
+            ScalarType::Base(BaseKind::Ltxtquery) => "_ltxtquery",
         }
     }
 }
@@ -752,7 +761,7 @@ impl DataType {
         if let DataType::Range(RangeKind::User(_)) | DataType::Multirange(RangeKind::User(_)) = s.element().unwrap_or(s) {
             return s.element().unwrap_or(s).range_kind().map_or(Ok(()), |(k, _)| k.element().require(ordering));
         }
-        if !matches!(s.element().unwrap_or(s), DataType::Json | DataType::Jsonpath | DataType::Xml | DataType::RefCursor | DataType::Geo(_)) {
+        if !matches!(s.element().unwrap_or(s), DataType::Json | DataType::Jsonpath | DataType::Xml | DataType::RefCursor | DataType::Geo(_) | DataType::Base(BaseKind::Lquery | BaseKind::Ltxtquery)) {
             return Ok(());
         }
         let what = if ordering { "an ordering" } else { "an equality" };
@@ -857,6 +866,12 @@ pub enum Value {
     Reg(Box<Reg>),
     /// `hstore`: mapa par klucz–wartość.
     Hstore(Box<Hstore>),
+    /// `ltree`: ścieżka etykiet.
+    Ltree(Box<Ltree>),
+    /// `lquery`: wzorzec ścieżki etykiet.
+    Lquery(Box<Lquery>),
+    /// `ltxtquery`: zapytanie logiczne na etykietach.
+    Ltxtquery(Box<Ltxtquery>),
 }
 
 // `Value` jest w każdym wierszu i wyniku: nowe warianty nie mogą go powiększać (rzadkie i duże – w `Box`).
@@ -891,6 +906,24 @@ impl From<Array> for Value {
 impl From<Hstore> for Value {
     fn from(h: Hstore) -> Value {
         Value::Hstore(Box::new(h))
+    }
+}
+
+impl From<Ltree> for Value {
+    fn from(l: Ltree) -> Value {
+        Value::Ltree(Box::new(l))
+    }
+}
+
+impl From<Lquery> for Value {
+    fn from(q: Lquery) -> Value {
+        Value::Lquery(Box::new(q))
+    }
+}
+
+impl From<Ltxtquery> for Value {
+    fn from(q: Ltxtquery) -> Value {
+        Value::Ltxtquery(Box::new(q))
     }
 }
 
@@ -951,6 +984,9 @@ impl fmt::Display for Value {
             Value::Range(r) => write!(f, "{r}"),
             Value::Multirange(m) => write!(f, "{m}"),
             Value::Hstore(h) => write!(f, "{h}"),
+            Value::Ltree(l) => write!(f, "{l}"),
+            Value::Lquery(q) => write!(f, "{q}"),
+            Value::Ltxtquery(q) => write!(f, "{q}"),
             Value::TimeTz(t) => write!(f, "{t}"),
             Value::Inet(a) => write!(f, "{a}"),
             Value::Mac(a) => write!(f, "{a}"),
@@ -1132,6 +1168,9 @@ impl Value {
             Value::Range(r) => DataType::Range(r.kind()),
             Value::Multirange(m) => DataType::Multirange(m.kind()),
             Value::Hstore(_) => DataType::Base(BaseKind::Hstore),
+            Value::Ltree(_) => DataType::Base(BaseKind::Ltree),
+            Value::Lquery(_) => DataType::Base(BaseKind::Lquery),
+            Value::Ltxtquery(_) => DataType::Base(BaseKind::Ltxtquery),
         })
     }
 }
@@ -1195,6 +1234,7 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
         (Value::Record(a), Value::Record(b)) => a.compare(b),
         (Value::Range(_) | Value::Multirange(_), Value::Range(_) | Value::Multirange(_)) => range::compare_lists(range::list(a), range::list(b)),
         (Value::Hstore(a), Value::Hstore(b)) => a.cmp(b),
+        (Value::Ltree(a), Value::Ltree(b)) => a.cmp(b),
         (Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_), _) => {
             let (a, b) = zone::aligned(a, b);
             a.cmp(&b)
@@ -1341,6 +1381,9 @@ pub(crate) fn parse_text(s: &str, t: DataType) -> Result<Value> {
         DataType::TsQuery => TsQuery::parse(s).map(Value::TsQuery),
         DataType::RefCursor | DataType::Base(BaseKind::Citext) => Ok(Value::Text(s.to_string())),
         DataType::Base(BaseKind::Hstore) => Hstore::parse(s).map(Value::from),
+        DataType::Base(BaseKind::Ltree) => Ltree::parse(s).map(Value::from),
+        DataType::Base(BaseKind::Lquery) => Lquery::parse(s).map(Value::from),
+        DataType::Base(BaseKind::Ltxtquery) => Ltxtquery::parse(s).map(Value::from),
         DataType::Vector(n) => Vector::parse(s, n).map(Value::Vector),
         DataType::HalfVec(n) => HalfVec::parse(s, n).map(Value::HalfVec),
         DataType::SparseVec(n) => SparseVec::parse(s, n).map(Value::SparseVec),

@@ -153,6 +153,8 @@ pub fn push_key_collated(out: &mut Vec<u8>, v: &Value, coll: &Collation) {
         Value::Range(r) => r.push_key(out),
         Value::Multirange(m) => m.push_key(out),
         Value::Hstore(h) => h.push_key(out),
+        Value::Ltree(l) => l.push_key(out),
+        Value::Lquery(_) | Value::Ltxtquery(_) => {}
         // osłonięty jak `bytea`, więc da się go przeskoczyć bez definicji typu (także po zmianie atrybutów)
         Value::Record(r) => {
             let mut key = Vec::new();
@@ -749,7 +751,7 @@ pub(crate) fn put_value(out: &mut Vec<u8>, v: &Value) {
             }
         }
         Value::TsVector(_) | Value::TsQuery(_) | Value::Vector(_) | Value::HalfVec(_) | Value::SparseVec(_) | Value::Bit(_)
-        | Value::Array(_) | Value::Range(_) | Value::Multirange(_) | Value::Hstore(_) => {
+        | Value::Array(_) | Value::Range(_) | Value::Multirange(_) | Value::Hstore(_) | Value::Ltree(_) | Value::Lquery(_) | Value::Ltxtquery(_) => {
             let mut b = Vec::new();
             match v {
                 Value::TsVector(x) => x.encode(&mut b),
@@ -762,6 +764,9 @@ pub(crate) fn put_value(out: &mut Vec<u8>, v: &Value) {
                 Value::Range(x) => x.encode(&mut b),
                 Value::Multirange(x) => x.encode(&mut b),
                 Value::Hstore(x) => x.encode(&mut b),
+                Value::Ltree(x) => x.encode(&mut b),
+                Value::Lquery(x) => x.encode(&mut b),
+                Value::Ltxtquery(x) => x.encode(&mut b),
                 _ => unreachable!("value with a length prefix"),
             }
             put_varint(out, b.len() as u64);
@@ -947,6 +952,11 @@ impl<'a> Reader<'a> {
                 super::hstore::skip_key(self).ok_or_else(corrupt)?;
                 Ok(Value::Null)
             }
+            DataType::Base(BaseKind::Ltree) => {
+                super::ltree::skip_key(self).ok_or_else(corrupt)?;
+                Ok(Value::Null)
+            }
+            DataType::Base(BaseKind::Lquery | BaseKind::Ltxtquery) => Err(corrupt()),
             // pełna wartość jest w wierszu
             DataType::Range(k) | DataType::Multirange(k) => {
                 let (element, coll) = (k.element(), k.collation());
@@ -1057,7 +1067,7 @@ impl<'a> Reader<'a> {
     /// Przeskakuje wartość typu `t` w postaci wiersza. Typy z długością na początku nie są przy tym kopiowane.
     fn skip(&mut self, t: DataType) -> Result<()> {
         let t = t.storage_type();
-        if t.is_string() || matches!(t, DataType::Bytea | DataType::Json | DataType::Jsonb | DataType::Xml | DataType::Array(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_) | DataType::Base(BaseKind::Hstore)) {
+        if t.is_string() || matches!(t, DataType::Bytea | DataType::Json | DataType::Jsonb | DataType::Xml | DataType::Array(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_) | DataType::Base(BaseKind::Hstore | BaseKind::Ltree | BaseKind::Lquery | BaseKind::Ltxtquery)) {
             let n = self.len()?;
             return self.bytes(n).map(drop);
         }
@@ -1164,6 +1174,18 @@ impl<'a> Reader<'a> {
             DataType::Base(BaseKind::Hstore) => {
                 let n = self.len()?;
                 super::hstore::Hstore::decode(self.bytes(n)?).map(Value::from).ok_or_else(corrupt)
+            }
+            DataType::Base(BaseKind::Ltree) => {
+                let n = self.len()?;
+                super::ltree::Ltree::decode(self.bytes(n)?).map(Value::from).ok_or_else(corrupt)
+            }
+            DataType::Base(BaseKind::Lquery) => {
+                let n = self.len()?;
+                super::ltree::Lquery::decode(self.bytes(n)?).map(Value::from).ok_or_else(corrupt)
+            }
+            DataType::Base(BaseKind::Ltxtquery) => {
+                let n = self.len()?;
+                super::ltree::Ltxtquery::decode(self.bytes(n)?).map(Value::from).ok_or_else(corrupt)
             }
             DataType::Interval(..) => {
                 let months = i32::try_from(self.zigzag()?).map_err(|_| corrupt())?;

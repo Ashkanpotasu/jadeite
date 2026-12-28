@@ -55,6 +55,9 @@ fn value_bytes(v: &Value) -> usize {
         Value::Range(_) => 128,
         Value::Geo(g) => g.heap_size(),
         Value::Hstore(h) => h.memory_bytes(),
+        Value::Ltree(l) => l.memory_bytes(),
+        Value::Lquery(q) => q.memory_bytes(),
+        Value::Ltxtquery(q) => q.memory_bytes(),
         _ => 0,
     };
     std::mem::size_of::<Value>().saturating_add(extra)

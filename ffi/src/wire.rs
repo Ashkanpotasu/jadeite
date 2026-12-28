@@ -240,7 +240,7 @@ impl Out {
                 self.str(&e.label);
             }
             // zakresy i adresy: tekst z nazwą typu w opisie kolumny, jak `ENUM`
-            Value::Range(_) | Value::Multirange(_) | Value::Inet(_) | Value::Mac(_) | Value::Xml(_) | Value::Geo(_) | Value::Reg(_) | Value::Hstore(_) => {
+            Value::Range(_) | Value::Multirange(_) | Value::Inet(_) | Value::Mac(_) | Value::Xml(_) | Value::Geo(_) | Value::Reg(_) | Value::Hstore(_) | Value::Ltree(_) | Value::Lquery(_) | Value::Ltxtquery(_) => {
                 self.u8(27);
                 self.str(&v.to_string());
             }

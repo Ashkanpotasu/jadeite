@@ -90,11 +90,15 @@ class FlywayTest {
                 CREATE EXTENSION citext;
                 CREATE EXTENSION pg_trgm;
                 CREATE EXTENSION hstore;
+                CREATE EXTENSION ltree;
                 CREATE INDEX parent_near ON parent USING gin (name gin_trgm_ops);
                 CREATE VIEW near_names AS SELECT id FROM parent WHERE name % 'x' OR name <-> 'x' < 0.5;
                 CREATE TABLE kv_store (id INT PRIMARY KEY, attrs hstore);
                 CREATE INDEX kv_store_gin ON kv_store USING gin (attrs gin_hstore_ops);
                 CREATE VIEW kv_view AS SELECT id, attrs -> 'k' AS k FROM kv_store WHERE attrs @> 'k=>v'::hstore;
+                CREATE TABLE tax_tree (id INT PRIMARY KEY, path ltree);
+                CREATE INDEX tax_tree_gist ON tax_tree USING gist (path gist_ltree_ops);
+                CREATE VIEW tax_view AS SELECT id, nlevel(path) AS depth FROM tax_tree WHERE path <@ 'Top'::ltree;
                 CREATE TABLE person (email citext PRIMARY KEY, r text GENERATED ALWAYS AS (replace(email, 'a', 'b')) STORED);
                 CREATE TABLE account (id uuid DEFAULT gen_random_uuid() PRIMARY KEY, name TEXT, h bytea GENERATED ALWAYS AS (digest(name, 'sha256')) STORED);
                 CREATE INDEX account_name ON account (hmac(name, 'key', 'sha256'));

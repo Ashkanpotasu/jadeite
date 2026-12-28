@@ -43,6 +43,8 @@ const VALUES: &[&str] = &[
     "'<?xml version=\"1.0\" standalone=\"yes\"?><a/>'::xml", "''::xml", "'//b[@c > 0]/text()'", "'count(//*) div 0'", "'//p:b'", "'{{p,u}}'::text[]",
     "(SELECT max(oid) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid)", "'t'",
     "''::hstore", "'a=>1, b=>NULL'::hstore", "'\"a\\\"b\"=>\"c\\\\d\"'::hstore", "ARRAY['a=>1'::hstore, NULL]",
+    "''::ltree", "'Top.Science.Astronomy'::ltree", "'foo-bar.baz_1'::ltree", "ARRAY['a.b'::ltree, NULL]",
+    "'Top.*{1,2}.sport*@'::lquery", "'foo_bar%*%'::lquery", "'a & !b | c*'::ltxtquery", "ARRAY['a.*'::lquery, NULL]",
 ];
 
 const OPERATORS: &[&str] = &[
@@ -50,6 +52,7 @@ const OPERATORS: &[&str] = &[
     "<<", ">>", "&", "|", "#", "~", "~*", "=", "<", "IS DISTINCT FROM", "LIKE", "SIMILAR TO", "AT TIME ZONE", "&<", "&>", "-|-", "<<|", "|>>", "&<|", "|&>", "##", "?#", "?-", "?-|", "?||", "~=", "<^", ">^", "@@", "+", "*", "/", "<<=", ">>=",
     "<%", "%>", "<<%", "%>>", "<<->", "<->>", "<<<->", "<->>>",
     "#=", "%%", "%#",
+    "@", "?@>", "?<@", "?~", "?@",
 ];
 
 const TYPES: &[&str] = &[
@@ -58,7 +61,7 @@ const TYPES: &[&str] = &[
     "bit(64)", "vector(3)", "halfvec", "sparsevec", "tsvector", "tsquery",
     "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange", "int4multirange", "datemultirange", "int4range[]", "timetz(0)", "inet", "cidr", "cidr[]", "oid", "oid[]",
     "regclass", "regtype", "regproc", "regprocedure", "regnamespace", "regrole", "regcollation", "name", "\"char\"", "money", "money[]", "xml", "xml[]",
-    "point", "lseg", "path", "box", "polygon", "line", "circle", "box[]", "hstore", "hstore[]",
+    "point", "lseg", "path", "box", "polygon", "line", "circle", "box[]", "hstore", "hstore[]", "ltree", "ltree[]", "lquery", "lquery[]", "ltxtquery",
 ];
 
 struct Rng(u64);
@@ -108,7 +111,7 @@ fn extreme_arguments_give_results_or_errors() {
     let mut rng = Rng(env("JADEITE_CALLS_SEED").unwrap_or(1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let db = Db::memory().unwrap();
     let s = db.session();
-    for e in ["fuzzystrmatch", "uuid-ossp", "tablefunc", "unaccent", "pgcrypto", "citext", "pg_trgm", "hstore"] {
+    for e in ["fuzzystrmatch", "uuid-ossp", "tablefunc", "unaccent", "pgcrypto", "citext", "pg_trgm", "hstore", "ltree"] {
         s.execute(&format!("CREATE EXTENSION \"{e}\""), &[]).unwrap();
     }
     let mut list = BTreeSet::new();

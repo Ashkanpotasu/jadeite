@@ -189,6 +189,12 @@ const COLS: &[Col] = &[
         values: &["NULL", "''", "'a=>1'", "'a=>1, b=>NULL'", "'a=>2, c=>x'", "'b=>NULL'"],
         consts: &["''::hstore", "'a=>1'::hstore", "'b=>NULL'::hstore", "'a=>1, b=>NULL'::hstore", "NULL::hstore"],
     },
+    Col {
+        name: "lt",
+        ty: "ltree",
+        values: &["NULL", "''", "'a'", "'a.b'", "'a.b.c'", "'a.c'", "'b.x'"],
+        consts: &["''::ltree", "'a'::ltree", "'a.b'::ltree", "'a.c'::ltree", "'b'::ltree", "NULL::ltree"],
+    },
 ];
 
 /// Teksty równe dopiero po pominięciu wielkości liter albo akcentów.
@@ -258,6 +264,8 @@ const INDEXES: &[&str] = &[
     "CREATE INDEX ON {T} USING gin (sp gin_trgm_ops, sc gin_trgm_ops)",
     "CREATE INDEX ON {T} USING gin (hs gin_hstore_ops)",
     "CREATE INDEX ON {T} (hs)",
+    "CREATE INDEX ON {T} USING gist (lt gist_ltree_ops)",
+    "CREATE INDEX ON {T} (lt)",
 ];
 
 
@@ -328,6 +336,9 @@ fn atom(rng: &mut Rng, q: &str) -> String {
         _ if c.name == "hs" && rng.below(3) == 0 => format!("{name} {} {}", rng.pick(&["@>", "<@"]), k(rng)),
         _ if c.name == "hs" && rng.below(2) == 0 => format!("{name} ? {}", rng.pick(&["'a'", "'b'", "'c'", "'z'", "NULL"])),
         _ if c.name == "hs" => format!("{name} {} {}", rng.pick(&["?|", "?&"]), rng.pick(&["ARRAY['a','b']", "ARRAY['b','c']", "ARRAY[]::text[]", "ARRAY['a',NULL]"])),
+        _ if c.name == "lt" && rng.below(3) == 0 => format!("{name} {} {}", rng.pick(&["@>", "<@"]), k(rng)),
+        _ if c.name == "lt" && rng.below(2) == 0 => format!("{name} ~ {}", rng.pick(&["'a.*'::lquery", "'*.b'::lquery", "'a.!b'::lquery", "'a.b|c'::lquery", "NULL::lquery"])),
+        _ if c.name == "lt" => format!("{name} @ {}", rng.pick(&["'a & b'::ltxtquery", "'a | b'::ltxtquery", "'!c'::ltxtquery", "NULL::ltxtquery"])),
         _ if matches!(c.name, "s" | "sc" | "sp") && rng.below(4) == 0 => format!("({name} LIKE 'a%' AND {name} {} {})", rng.pick(&["<", ">", ">="]), k(rng)),
         _ if matches!(c.name, "s" | "sc" | "sp") => format!("{name} LIKE {}", rng.pick(&["'a%'", "'ab%'", "'a\\_%'", "'%'", "'ż%'", "'a'", "'_'", "'A_%'", "'a|%%' ESCAPE '|'", "'ó' || '%'", "NULL::text"])),
         _ => format!("{name} = {}", k(rng)),
@@ -543,6 +554,7 @@ fn random_queries_match_tables_without_indexes() {
         }
         db.execute("CREATE EXTENSION pg_trgm", &[]).unwrap();
         db.execute("CREATE EXTENSION hstore", &[]).unwrap();
+        db.execute("CREATE EXTENSION ltree", &[]).unwrap();
         db.execute("CREATE TYPE words AS RANGE (subtype = text, collation = ci)", &[]).unwrap();
         let cols: Vec<String> = COLS.iter().map(|c| format!("{} {}", c.name, c.ty)).collect();
         // co druga runda: tabela z indeksami jest też podzielona na partycje

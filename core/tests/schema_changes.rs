@@ -399,6 +399,8 @@ const CHANGES: &[&str] = &[
     "CREATE INDEX {n} ON {t} USING gist ({c} gist_trgm_ops) WHERE ({b})",
     "CREATE INDEX {n} ON {t} USING gin ({c} gin_hstore_ops)",
     "CREATE INDEX {n} ON {t} USING gist ({c} gist_hstore_ops) WHERE ({b})",
+    "CREATE INDEX {n} ON {t} USING gist ({c} gist_ltree_ops) WHERE ({b})",
+    "CREATE INDEX {n} ON {t} USING gist ({c} gist__ltree_ops) WHERE ({b})",
     "ALTER TABLE {t} ADD CHECK ({c}::text OPERATOR({s}.<->) 'x' >= 0)",
     "CREATE VIEW {s}.{n} AS SELECT id, {c}::text OPERATOR({s}.<->) 'x' AS a FROM {t} WHERE {c}::text OPERATOR({s}.%) 'sad'",
     "ALTER TABLE {t} ADD CONSTRAINT {n} EXCLUDE USING gist ({c} WITH =, id WITH <>)",
@@ -605,7 +607,7 @@ fn fill(rng: &mut Rng, template: &str, n: &Names) -> String {
             "h" => if n.operators.is_empty() { "<+> (int, int)".into() } else { of(rng, &n.operators) },
             "j" => if n.configs.is_empty() { "simple".into() } else { of(rng, &n.configs) },
             "p" => if n.dictionaries.is_empty() { "simple".into() } else { of(rng, &n.dictionaries) },
-            "a" => rng.pick(&["fuzzystrmatch", "\"uuid-ossp\"", "tablefunc", "unaccent", "pgcrypto", "citext", "citext", "pg_trgm", "pg_trgm", "hstore", "hstore", "hstore"]).to_string(),
+            "a" => rng.pick(&["fuzzystrmatch", "\"uuid-ossp\"", "tablefunc", "unaccent", "pgcrypto", "citext", "citext", "pg_trgm", "pg_trgm", "hstore", "hstore", "ltree", "ltree", "ltree"]).to_string(),
             "u" => if n.natives.is_empty() { "public.soundex".into() } else { of(rng, &n.natives) },
             "z" => rng.pick(&["<+>", "@+", "===", "+", "-"]).to_string(),
             "e" => of(rng, &n.enums),
@@ -618,8 +620,9 @@ fn fill(rng: &mut Rng, template: &str, n: &Names) -> String {
             "n" => rng.pick(&["t", "u", "v", "w", "x", "f", "g", "sq", "mood", "pos", "\"user\"", "ti", "\"A b\"", "tg", "u_b_key", "t_a_check"]).to_string(),
             "s" => rng.pick(SCHEMAS).to_string(),
             "l" => rng.pick(&["sad", "ok", "happy", "new", "it''s"]).to_string(),
-            "y" => match rng.next(12) {
+            "y" => match rng.next(13) {
                 // nazwa istnieje tylko, gdy rozszerzenie jest włączone
+                12 => rng.pick(&["ltree", "public.ltree", "s1.ltree", "ltree[]", "lquery", "lquery[]", "ltxtquery"]).to_string(),
                 11 => rng.pick(&["hstore", "public.hstore", "s1.hstore", "hstore[]"]).to_string(),
                 10 => rng.pick(&["citext", "public.citext", "s1.citext", "citext[]"]).to_string(),
                 9 => of(rng, &n.ranges),
@@ -944,7 +947,7 @@ fn round(seed: u64) -> Result<usize, String> {
                     && owner && e.sqlstate() == "42501" && !limited(e)
                     && !["OWNER TO", "OWNED BY other"].iter().any(|w| sql.contains(w))
                     && !(sql.starts_with("ALTER FUNCTION") && natives.iter().any(|f| sql.contains(f.as_str()))) // to, co należy do rozszerzenia, należy do administratora
-                    && !["%", "<%", "%>", "<<%", "%>>", "<->", "<<->", "<->>", "<<<->", "<->>>", "->", "||", "?", "?|", "?&", "@>", "<@", "-", "%%", "%#", "#="].iter().any(|o| e.to_string().contains(&format!("must be owner of operator {o} ")))
+                    && !["%", "<%", "%>", "<<%", "%>>", "<->", "<<->", "<->>", "<<<->", "<->>>", "->", "||", "?", "?|", "?&", "@>", "<@", "-", "%%", "%#", "#=", "~", "@", "?@>", "?<@", "?~", "?@"].iter().any(|o| e.to_string().contains(&format!("must be owner of operator {o} ")))
                     && !["tablefunc_crosstab", "unaccent"].iter().any(|m| e.to_string().contains(m))
                 {
                     return fail(format!("the owner is refused: {e}"));

@@ -3056,6 +3056,7 @@ fn btree_class(ty: DataType, n: &Name) -> Result<()> {
         "varbit_ops" => matches!(ty, VarBit(_)),
         "citext_ops" | "citext_pattern_ops" if base_type::is_enabled(BaseKind::Citext) => ty == Base(BaseKind::Citext),
         "btree_hstore_ops" if base_type::is_enabled(BaseKind::Hstore) => ty == Base(BaseKind::Hstore),
+        "ltree_ops" if base_type::is_enabled(BaseKind::Ltree) => ty == Base(BaseKind::Ltree),
         _ => return Err(sql_err_at("42704", format!("operator class \"{}\" does not exist for access method \"btree\"", n.text), n.pos)),
     };
     match accepts {
@@ -3163,6 +3164,8 @@ fn gist_class(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<()> {
         Geo(GeoKind::Polygon) => "poly_ops",
         Geo(GeoKind::Circle) => "circle_ops",
         Base(BaseKind::Hstore) if base_type::is_enabled(BaseKind::Hstore) => GIST_HSTORE,
+        Base(BaseKind::Ltree) if base_type::is_enabled(BaseKind::Ltree) => GIST_LTREE,
+        Array(a) if a.element() == Base(BaseKind::Ltree) && base_type::is_enabled(BaseKind::Ltree) => GIST_LTREE_ARRAY,
         TsQuery => return Err(sql_err_at("0A000", "GiST indexes on type tsquery are not supported yet", pos)),
         _ => {
             let msg = format!("data type {} has no default operator class for access method \"gist\"", ty.shown());
@@ -3180,7 +3183,7 @@ fn gist_class(ty: DataType, opclass: Option<&Name>, pos: usize) -> Result<()> {
     }
 }
 
-/// Klasy z rozszerzeń `pg_trgm` i `hstore` istnieją dopiero po ich włączeniu.
+/// Klasy z rozszerzeń `pg_trgm`, `hstore` i `ltree` istnieją dopiero po ich włączeniu.
 fn check_trigram_classes(w: &mut WriteView, method: AccessMethod, opclasses: &[Option<Name>]) -> Result<()> {
     let (trgm, hstore, shown) = match method {
         AccessMethod::Gin => (gin::TRIGRAM_OPS, gin::HSTORE_OPS, "gin"),
@@ -3199,11 +3202,20 @@ fn check_trigram_classes(w: &mut WriteView, method: AccessMethod, opclasses: &[O
         let e = sql_err_at("42704", format!("operator class \"{hstore}\" does not exist for access method \"{shown}\""), n.pos);
         return Err(e.with_hint("Use CREATE EXTENSION hstore to enable it."));
     }
+    if method == AccessMethod::Gist
+        && let Some(n) = opclasses.iter().flatten().find(|n| matches!(n.text.as_str(), GIST_LTREE | GIST_LTREE_ARRAY))
+        && !base_type::is_enabled(BaseKind::Ltree)
+    {
+        let e = sql_err_at("42704", format!("operator class \"{}\" does not exist for access method \"gist\"", n.text), n.pos);
+        return Err(e.with_hint("Use CREATE EXTENSION ltree to enable it."));
+    }
     Ok(())
 }
 
 const GIST_TRIGRAMS: &str = "gist_trgm_ops";
 const GIST_HSTORE: &str = "gist_hstore_ops";
+const GIST_LTREE: &str = "gist_ltree_ops";
+const GIST_LTREE_ARRAY: &str = "gist__ltree_ops";
 
 /// Klasa GIN, której szuka część indeksu `gist`, gdy cały indeks powstanie jako GIN ([`described_index`]).
 fn gist_ops(ty: DataType, opclass: Option<&Name>, pos: usize, exclude: bool) -> Result<Option<Ops>> {
@@ -3215,6 +3227,22 @@ fn gist_ops(ty: DataType, opclass: Option<&Name>, pos: usize, exclude: bool) -> 
     }
     if opclass.is_none() && !exclude && ty.storage_type() == DataType::Base(BaseKind::Hstore) && base_type::is_enabled(BaseKind::Hstore) {
         return Ok(Some(Ops::Hstore));
+    }
+    if let Some(n) = opclass.filter(|n| matches!(n.text.as_str(), GIST_LTREE | GIST_LTREE_ARRAY)) {
+        let ops = if n.text == GIST_LTREE { Ops::Ltree } else { Ops::LtreeArray };
+        if !ops.accepts(ty) {
+            return Err(sql_err_at("42804", format!("operator class \"{}\" does not accept data type {}", n.text, ty.shown()), n.pos));
+        }
+        return Ok(if exclude { None } else { Some(ops) });
+    }
+    if opclass.is_none() && !exclude && base_type::is_enabled(BaseKind::Ltree) {
+        let st = ty.storage_type();
+        if st == DataType::Base(BaseKind::Ltree) {
+            return Ok(Some(Ops::Ltree));
+        }
+        if st.element() == Some(DataType::Base(BaseKind::Ltree)) {
+            return Ok(Some(Ops::LtreeArray));
+        }
     }
     let Some(n) = opclass.filter(|n| n.text == GIST_TRIGRAMS) else {
         gist_class(ty, opclass, pos)?;
@@ -3351,7 +3379,7 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
                     AccessMethod::Hnsw => vector_ops = Some(hnsw_ops(t.columns[c].ty, opclass.as_ref(), n.pos)?),
                     AccessMethod::Gist => {
                         ops = gist_ops(t.columns[c].ty, opclass.as_ref(), n.pos, !exclude.is_empty())?;
-                        as_gin = as_gin.or(ops.filter(|o| matches!(o, Ops::TsVector | Ops::Trigram | Ops::Hstore)).map(|o| (o, n.pos)));
+                        as_gin = as_gin.or(ops.filter(|o| matches!(o, Ops::TsVector | Ops::Trigram | Ops::Hstore | Ops::Ltree | Ops::LtreeArray)).map(|o| (o, n.pos)));
                     }
                     _ => ops = index_ops(gin, t.columns[c].ty, opclass.as_ref(), n.pos)?,
                 }
@@ -3380,7 +3408,7 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
                     AccessMethod::Hnsw => vector_ops = Some(hnsw_ops(ty, opclass.as_ref(), *pos)?),
                     AccessMethod::Gist => {
                         ops = gist_ops(ty, opclass.as_ref(), *pos, !exclude.is_empty())?;
-                        as_gin = as_gin.or(ops.filter(|o| matches!(o, Ops::TsVector | Ops::Trigram | Ops::Hstore)).map(|o| (o, *pos)));
+                        as_gin = as_gin.or(ops.filter(|o| matches!(o, Ops::TsVector | Ops::Trigram | Ops::Hstore | Ops::Ltree | Ops::LtreeArray)).map(|o| (o, *pos)));
                     }
                     _ => ops = index_ops(gin, ty, opclass.as_ref(), *pos)?,
                 }
@@ -3419,6 +3447,8 @@ fn described_index(w: &mut WriteView, env: Env, t: &Table, def: IndexDef, table_
         let what = match ops {
             Ops::Trigram => "with gist_trgm_ops",
             Ops::Hstore => "on hstore",
+            Ops::Ltree => "on ltree",
+            Ops::LtreeArray => "on ltree[]",
             _ => "on tsvector",
         };
         if gin_ops.len() != ix.parts.len() {

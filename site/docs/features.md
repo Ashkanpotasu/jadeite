@@ -350,6 +350,7 @@ SELECT name FROM person WHERE levenshtein_less_equal(name, 'Jonson', 2) <= 2;
 | `citext` | the type `citext` and its variants of `replace`, `split_part`, `strpos`, `translate`, `regexp_match`, `regexp_matches`, `regexp_replace`, `regexp_split_to_array`, `regexp_split_to_table` |
 | `pg_trgm` | `similarity`, `word_similarity`, `strict_word_similarity`, `show_trgm`, `set_limit`, `show_limit`, the operators `%`, `<%`, `%>`, `<<%`, `%>>`, `<->`, `<<->`, `<->>`, `<<<->`, `<->>>` and the index class `gin_trgm_ops` |
 | `hstore` | the type `hstore`, `tconvert`, `akeys`, `avals`, `skeys`, `svals`, `each`, `slice`, `defined`, `exist`, `delete`, `populate_record`, `hstore_to_array`, `hstore_to_matrix`, `hstore_to_json*`, the operators `->`, `\|\|`, `?`, `?\|`, `?&`, `@>`, `<@`, `-`, `%%`, `%#`, `#=`, `h['key']` subscripting, and the index classes `btree_hstore_ops`, `gin_hstore_ops`, `gist_hstore_ops` |
+| `ltree` | the types `ltree`, `lquery`, `ltxtquery`, `nlevel`, `subltree`, `subpath`, `index`, `lca`, `text2ltree`, `ltree2text`, the operators `@>`, `<@`, `~`, `?`, `@`, `\|\|`, `?@>`, `?<@`, `?~`, `?@`, and the index classes `ltree_ops`, `gist_ltree_ops`, `gist__ltree_ops` |
 | `unaccent` | `unaccent`, and the text search dictionary and template with the same name |
 
 `tablefunc` makes pivot tables and reads trees. As in PostgreSQL, you name the columns of the result:
@@ -409,6 +410,18 @@ CREATE INDEX item_attrs ON item USING gin (attrs);
 INSERT INTO item VALUES (1, 'color=>red, size=>L, note=>NULL');
 SELECT id, attrs -> 'color', attrs['size'] FROM item WHERE attrs ? 'note' AND attrs @> 'color=>red';
 UPDATE item SET attrs['size'] = 'XL' WHERE id = 1;
+```
+
+`ltree` stores hierarchical dot-separated label paths (`ltree`), pattern queries (`lquery`), and boolean label queries (`ltxtquery`):
+
+```sql
+CREATE EXTENSION ltree;
+CREATE TABLE category (id int PRIMARY KEY, path ltree);
+CREATE INDEX category_path ON category USING gist (path gist_ltree_ops);
+
+INSERT INTO category VALUES (1, 'Top.Science.Astronomy');
+SELECT id, nlevel(path), subpath(path, 0, 2) FROM category
+WHERE path <@ 'Top.Science' AND path ~ 'Top.*{1,2}.Astro*' AND path @ 'Astronomy & !Sport';
 ```
 
 `unaccent` removes accents, in a function and in full-text search:

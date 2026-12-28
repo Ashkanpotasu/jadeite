@@ -11,7 +11,7 @@ use super::ast::{BinOp, Strategy};
 use super::catalog::{Index, KeyOpt, Part, Table};
 use super::codec::{ALL_COLUMNS, Columns, VALUES, decode_columns, decode_row, index_target, push_key_collated, push_part};
 use super::collation::Collation;
-use super::extension::{hstore::Search as HstoreSearch, hstore_search, trigram_search};
+use super::extension::{hstore::Search as HstoreSearch, hstore_search, ltree::Search as LtreeSearch, ltree_search, trigram_search};
 use super::expr::{Bound, LikeExpr, Subqueries, cmp_with, eval};
 use super::gin::{self, Ops, Plan};
 use super::gist::{self, Relation, Shape};
@@ -857,6 +857,64 @@ fn hstore_plan(part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<Plan>> {
     }
 }
 
+/// Plan indeksu `gist_ltree_ops` / `gist__ltree_ops` (zbudowanych jako GIN) dla jednego członu WHERE.
+fn ltree_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<Plan>> {
+    let constant = |e: &Bound| -> Result<Option<Value>> {
+        if e.is_const() { Ok(Some(eval(e, &[], cx)?.into_owned())) } else { Ok(None) }
+    };
+    let on_path = |e: &Bound, f: fn(&super::ltree::Ltree) -> Plan| -> Result<Option<Plan>> {
+        Ok(match constant(e)? {
+            Some(Value::Ltree(l)) => Some(f(&l)),
+            Some(Value::Null) => Some(Plan::Empty),
+            _ => None,
+        })
+    };
+    let on_lquery = |e: &Bound| -> Result<Option<Plan>> {
+        Ok(match constant(e)? {
+            Some(Value::Lquery(q)) => gin::ltree_lquery(&q),
+            Some(Value::Null) => Some(Plan::Empty),
+            _ => None,
+        })
+    };
+    let on_lquery_any = |e: &Bound| -> Result<Option<Plan>> {
+        Ok(match constant(e)? {
+            Some(Value::Array(arr)) => gin::ltree_lquery_any(&arr),
+            Some(Value::Null) => Some(Plan::Empty),
+            _ => None,
+        })
+    };
+    let on_ltxtquery = |e: &Bound| -> Result<Option<Plan>> {
+        Ok(match constant(e)? {
+            Some(Value::Ltxtquery(q)) => gin::ltree_ltxtquery(&q),
+            Some(Value::Null) => Some(Plan::Empty),
+            _ => None,
+        })
+    };
+    match p {
+        Bound::Compare(BinOp::Eq, _, l, r) if ops == Ops::Ltree && is_part(part, l) => on_path(r, gin::ltree_self),
+        Bound::Compare(BinOp::Eq, _, l, r) if ops == Ops::Ltree && is_part(part, r) => on_path(l, gin::ltree_self),
+        Bound::Call(c) => match (c.f, &c.args[..]) {
+            (Scalar::Native { def, .. }, [a, b]) => match ltree_search(def) {
+                Some(LtreeSearch::Ancestor) if is_part(part, a) => on_path(b, gin::ltree_ancestor_of),
+                Some(LtreeSearch::Ancestor) if ops == Ops::Ltree && is_part(part, b) => on_path(a, gin::ltree_descendant_of),
+                Some(LtreeSearch::Descendant) if is_part(part, a) => on_path(b, gin::ltree_descendant_of),
+                Some(LtreeSearch::Descendant) if ops == Ops::Ltree && is_part(part, b) => on_path(a, gin::ltree_ancestor_of),
+                Some(LtreeSearch::RevAncestor) if is_part(part, b) => on_path(a, gin::ltree_ancestor_of),
+                Some(LtreeSearch::RevDescendant) if is_part(part, b) => on_path(a, gin::ltree_descendant_of),
+                Some(LtreeSearch::Lquery) if is_part(part, a) => on_lquery(b),
+                Some(LtreeSearch::RevLquery) if is_part(part, b) => on_lquery(a),
+                Some(LtreeSearch::LqueryAny) if is_part(part, a) => on_lquery_any(b),
+                Some(LtreeSearch::RevLqueryAny) if is_part(part, b) => on_lquery_any(a),
+                Some(LtreeSearch::Ltxtquery) if is_part(part, a) => on_ltxtquery(b),
+                Some(LtreeSearch::RevLtxtquery) if is_part(part, b) => on_ltxtquery(a),
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
 /// Plan GIN dla jednego członu WHERE (`None` = człon nie dotyczy indeksu).
 fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<Plan>> {
     let constant = |e: &Bound| -> Result<Option<Value>> {
@@ -872,6 +930,7 @@ fn gin_plan(ops: Ops, part: &Part, p: &Bound, cx: Subqueries) -> Result<Option<P
         },
         p if ops == Ops::Trigram => trigram_plan(part, p, cx)?,
         p if ops == Ops::Hstore => hstore_plan(part, p, cx)?,
+        p if matches!(ops, Ops::Ltree | Ops::LtreeArray) => ltree_plan(ops, part, p, cx)?,
         Bound::Json(c) if matches!(ops, Ops::Jsonb | Ops::JsonbPath) => {
             let (doc, other) = match c.op {
                 JsonOp::Contains | JsonOp::Exists | JsonOp::ExistsAny | JsonOp::ExistsAll => (c.args.first(), c.args.get(1)),

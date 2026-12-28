@@ -1,4 +1,4 @@
-//! Typy, które istnieją dopiero po `CREATE EXTENSION` (0.15.0, 27e): na razie `citext`.
+//! Typy, które istnieją dopiero po `CREATE EXTENSION` (0.15.0, 27e): `citext`, `hstore`, `ltree`, `lquery`, `ltxtquery`.
 //!
 //! Zachowują się jak wbudowane ([`DataType::Base`] nie ma numeru, bo rozszerzenie można włączyć tylko raz), ale nazwę, schemat i numer mają w
 //! katalogu, obok typów użytkownika. Dlatego baza bez rozszerzenia nie zna nazwy `citext`, a typ użytkownika, który się tak nazywa, działa dalej.
@@ -16,10 +16,16 @@ pub enum BaseKind {
     Citext = 1,
     /// Mapa par klucz–wartość z rozszerzenia `hstore`.
     Hstore = 2,
+    /// Ścieżka etykiet z rozszerzenia `ltree`.
+    Ltree = 3,
+    /// Wzorzec ścieżki etykiet z rozszerzenia `ltree`.
+    Lquery = 4,
+    /// Zapytanie logiczne na etykietach z rozszerzenia `ltree`.
+    Ltxtquery = 5,
 }
 
 impl BaseKind {
-    pub const LIST: [BaseKind; 2] = [BaseKind::Citext, BaseKind::Hstore];
+    pub const LIST: [BaseKind; 5] = [BaseKind::Citext, BaseKind::Hstore, BaseKind::Ltree, BaseKind::Lquery, BaseKind::Ltxtquery];
 
     pub fn code(self) -> u8 {
         self as u8
@@ -33,6 +39,9 @@ impl BaseKind {
         match self {
             BaseKind::Citext => "citext",
             BaseKind::Hstore => "hstore",
+            BaseKind::Ltree => "ltree",
+            BaseKind::Lquery => "lquery",
+            BaseKind::Ltxtquery => "ltxtquery",
         }
     }
 
@@ -40,7 +49,7 @@ impl BaseKind {
     pub fn category(self) -> char {
         match self {
             BaseKind::Citext => 'S',
-            BaseKind::Hstore => 'U',
+            BaseKind::Hstore | BaseKind::Ltree | BaseKind::Lquery | BaseKind::Ltxtquery => 'U',
         }
     }
 
@@ -49,6 +58,9 @@ impl BaseKind {
         match self {
             BaseKind::Citext => "citextin",
             BaseKind::Hstore => "hstore_in",
+            BaseKind::Ltree => "ltree_in",
+            BaseKind::Lquery => "lquery_in",
+            BaseKind::Ltxtquery => "ltxtq_in",
         }
     }
 

@@ -13,6 +13,7 @@ mod citext;
 mod dmetaphone;
 mod fuzzy;
 pub mod hstore;
+pub mod ltree;
 mod pg_trgm;
 mod pgcrypto;
 mod sound;
@@ -201,12 +202,16 @@ pub struct Available {
 }
 
 /// W kolejności nazw.
-pub static AVAILABLE: [Available; 8] = [
+pub static AVAILABLE: [Available; 9] = [
     Available { name: "citext", version: "1.8", comment: "data type for case-insensitive character strings", functions: citext::FUNCTIONS, types: &[], bases: &[BaseKind::Citext], operators: &[] },
     Available { name: "fuzzystrmatch", version: "1.2", comment: "determine similarities and distance between strings", functions: fuzzy::FUNCTIONS, types: &[], bases: &[], operators: &[] },
     Available {
         name: hstore::NAME, version: "1.8", comment: "data type for storing sets of (key, value) pairs",
         functions: hstore::FUNCTIONS, types: &[], bases: &[BaseKind::Hstore], operators: hstore::OPERATORS,
+    },
+    Available {
+        name: ltree::NAME, version: "1.3", comment: "data type for hierarchical tree-like structures",
+        functions: ltree::FUNCTIONS, types: &[], bases: &[BaseKind::Ltree, BaseKind::Lquery, BaseKind::Ltxtquery], operators: ltree::OPERATORS,
     },
     Available {
         name: pg_trgm::NAME, version: "1.6", comment: "text similarity measurement and index searching based on trigrams",
@@ -246,6 +251,11 @@ pub fn trigram_search(def: &Def) -> Option<(&'static [(usize, usize)], f64)> {
 /// Warunek `hstore`, w którym może pomóc indeks `gin_hstore_ops` (patrz [`hstore::search`]).
 pub fn hstore_search(def: &Def) -> Option<hstore::Search> {
     hstore::search(def)
+}
+
+/// Warunek `ltree`, w którym może pomóc indeks `gist_ltree_ops` albo `gist__ltree_ops` (patrz [`ltree::search`]).
+pub fn ltree_search(def: &Def) -> Option<ltree::Search> {
+    ltree::search(def)
 }
 
 /// Czy baza ma `pg_trgm`, a więc i klasę indeksu `gin_trgm_ops`?
@@ -410,6 +420,11 @@ pub fn check(p: &mut dyn PageRead) -> Result<()> {
     }
     if list.iter().all(|e| e.name != hstore::NAME)
         && let Some(ix) = extension_indexes(&mut *p, Ops::Hstore)?.first()
+    {
+        return Err(Error::Corruption(format!("{ix} uses an operator class of a missing extension")));
+    }
+    if list.iter().all(|e| e.name != ltree::NAME)
+        && let Some(ix) = extension_indexes(&mut *p, Ops::Ltree)?.into_iter().chain(extension_indexes(&mut *p, Ops::LtreeArray)?).next()
     {
         return Err(Error::Corruption(format!("{ix} uses an operator class of a missing extension")));
     }
@@ -655,6 +670,15 @@ fn remove(w: &mut WriteView, env: Env, e: &Extension, cascade: bool) -> Result<(
         match cascade {
             true => routine::drop_list(w, env, &list)?,
             false => lines.extend(list.iter().map(|d| format!("{d} depends on operator class {}", gin::HSTORE_OPS))),
+        }
+    }
+    if e.name == ltree::NAME {
+        for (ops, class) in [(Ops::Ltree, gin::LTREE_OPS), (Ops::LtreeArray, gin::LTREE_ARRAY_OPS)] {
+            let list = extension_indexes(w, ops)?;
+            match cascade {
+                true => routine::drop_list(w, env, &list)?,
+                false => lines.extend(list.iter().map(|d| format!("{d} depends on operator class {class}"))),
+            }
         }
     }
     for f in &own {

@@ -32,6 +32,7 @@ use std::ops::Bound as Range;
 use std::borrow::Cow;
 
 use super::array::Array;
+use super::ltree::{Lquery, Ltree, LtxtNode, Ltxtquery, LqueryKind, Variant};
 use super::catalog::{Index, KeyOpt};
 use super::codec::push_option;
 use super::collation::Collation;
@@ -62,9 +63,13 @@ pub enum Ops {
     Trigram,
     /// `gin_hstore_ops` z rozszerzenia `hstore`: klucze i pary klucz–wartość; `@>`, `<@`, `?`, `?|`, `?&`, `=`.
     Hstore,
+    /// `gist_ltree_ops` z rozszerzenia `ltree`: etykiety, prefiksy ścieżki i cała ścieżka; `@>`, `<@`, `~`, `?`, `@`, `=`.
+    Ltree,
+    /// `gist__ltree_ops` z rozszerzenia `ltree`: to samo dla elementów `ltree[]`.
+    LtreeArray,
 }
 
-const ALL: [Ops; 7] = [Ops::TsVector, Ops::Jsonb, Ops::JsonbPath, Ops::Array, Ops::Scalar, Ops::Trigram, Ops::Hstore];
+const ALL: [Ops; 9] = [Ops::TsVector, Ops::Jsonb, Ops::JsonbPath, Ops::Array, Ops::Scalar, Ops::Trigram, Ops::Hstore, Ops::Ltree, Ops::LtreeArray];
 
 /// Nazwa klasy operatorów zwykłego typu (`None` = GIN go nie zna).
 fn scalar_class(ty: DataType) -> Option<&'static str> {
@@ -112,6 +117,8 @@ impl Ops {
             Ops::Scalar => 5,
             Ops::Trigram => 6,
             Ops::Hstore => 7,
+            Ops::Ltree => 8,
+            Ops::LtreeArray => 9,
         }
     }
 
@@ -129,6 +136,8 @@ impl Ops {
             Ops::Scalar => scalar_class(ty).unwrap_or("scalar"),
             Ops::Trigram => TRIGRAM_OPS,
             Ops::Hstore => HSTORE_OPS,
+            Ops::Ltree => LTREE_OPS,
+            Ops::LtreeArray => LTREE_ARRAY_OPS,
         }
     }
 
@@ -142,6 +151,8 @@ impl Ops {
             Ops::Scalar => scalar_class(ty).is_some(),
             Ops::Trigram => matches!(ty, DataType::Text | DataType::Varchar(_) | DataType::Base(BaseKind::Citext)),
             Ops::Hstore => ty == DataType::Base(BaseKind::Hstore),
+            Ops::Ltree => ty == DataType::Base(BaseKind::Ltree),
+            Ops::LtreeArray => ty == DataType::Array(super::types::ArrayType::LTREE),
         }
     }
 
@@ -152,7 +163,7 @@ impl Ops {
             "bytea_ops", "date_ops", "time_ops", "timetz_ops", "timestamp_ops", "timestamptz_ops", "interval_ops", "uuid_ops", "enum_ops",
             "bit_ops", "varbit_ops", "inet_ops", "cidr_ops", "macaddr_ops", "macaddr8_ops", "oid_ops",
         ];
-        if let Some(ops) = ALL.iter().copied().find(|o| *o != Ops::Scalar && o.name(ty) == name) {
+        if let Some(ops) = ALL.iter().copied().find(|o| !matches!(*o, Ops::Scalar | Ops::Ltree | Ops::LtreeArray) && o.name(ty) == name) {
             return Some(if ops.accepts(ty) { Ok(ops) } else { Err(()) });
         }
         // `text_ops` pasuje też do `varchar`
@@ -191,11 +202,18 @@ const SCALAR: u8 = 11;
 const TRIGRAM: u8 = 12;
 const HSTORE_KEY: u8 = 13;
 const HSTORE_PAIR: u8 = 14;
+const LTREE_LABEL: u8 = 15;
+const LTREE_PREFIX: u8 = 16;
+const LTREE_SELF: u8 = 17;
 
 /// Nazwa klasy [`Ops::Trigram`].
 pub const TRIGRAM_OPS: &str = "gin_trgm_ops";
 /// Nazwa klasy [`Ops::Hstore`].
 pub const HSTORE_OPS: &str = "gin_hstore_ops";
+/// Nazwa klasy [`Ops::Ltree`].
+pub const LTREE_OPS: &str = "gist_ltree_ops";
+/// Nazwa klasy [`Ops::LtreeArray`].
+pub const LTREE_ARRAY_OPS: &str = "gist__ltree_ops";
 
 /// Napis w termie: bajty (`0` jako `0 FF`), bez zakończenia – początek zakresu dla prefiksu.
 fn push_text_body(out: &mut Vec<u8>, s: &[u8]) {
@@ -217,7 +235,7 @@ fn text_term(kind: u8, s: &str) -> Vec<u8> {
 /// Długość termu na początku wpisu (wpis = term + klucz wiersza). `None` = uszkodzony wpis.
 fn term_len(entry: &[u8]) -> Option<usize> {
     match *entry.first()? {
-        LEXEME | KEY | STRING | SCALAR | TRIGRAM | HSTORE_KEY => {
+        LEXEME | KEY | STRING | SCALAR | TRIGRAM | HSTORE_KEY | LTREE_LABEL => {
             let mut i = 1;
             loop {
                 match (*entry.get(i)?, entry.get(i + 1)) {
@@ -238,7 +256,7 @@ fn term_len(entry: &[u8]) -> Option<usize> {
             }
             _ => None,
         },
-        PATH | ELEM | HSTORE_PAIR => (entry.len() >= 9).then_some(9),
+        PATH | ELEM | HSTORE_PAIR | LTREE_PREFIX | LTREE_SELF => (entry.len() >= 9).then_some(9),
         _ => None,
     }
 }
@@ -253,6 +271,14 @@ pub fn terms(ops: Ops, v: &Value, coll: &Collation) -> Vec<Vec<u8>> {
         (Ops::Array, Value::Array(a)) => array_terms(a, coll, &mut out),
         (Ops::Trigram, v) => out.extend(v.as_str().map(trigram::set).unwrap_or_default().into_iter().map(trigram_term)),
         (Ops::Hstore, Value::Hstore(h)) => hstore_terms(h, &mut out),
+        (Ops::Ltree, Value::Ltree(l)) => ltree_terms(l, &mut out),
+        (Ops::LtreeArray, Value::Array(a)) => {
+            for e in a.elements() {
+                if let Value::Ltree(l) = e {
+                    ltree_terms(l, &mut out);
+                }
+            }
+        }
         (Ops::Scalar, v) if !v.is_null() => out.push(scalar_value_term(v, coll)),
         _ => {}
     }
@@ -310,6 +336,123 @@ pub fn hstore_contains(h: &super::hstore::Hstore) -> Plan {
     }
     let list: Vec<Plan> = h.pairs().iter().map(|(k, v)| Plan::Term(hstore_pair_term(k, v.as_deref()))).collect();
     and(list)
+}
+
+fn ltree_hash_term(kind: u8, h: u64) -> Vec<u8> {
+    let mut t = Vec::with_capacity(9);
+    t.push(kind);
+    t.extend_from_slice(&h.to_be_bytes());
+    t
+}
+
+fn path_hash(labels: &[String]) -> u64 {
+    let mut h = FNV_START;
+    for (i, label) in labels.iter().enumerate() {
+        if i > 0 {
+            h = fnv(h, b".");
+        }
+        h = fnv(h, label.as_bytes());
+    }
+    h
+}
+
+fn ltree_terms(l: &Ltree, out: &mut Vec<Vec<u8>>) {
+    let mut h = FNV_START;
+    out.push(ltree_hash_term(LTREE_PREFIX, h));
+    for (i, label) in l.labels().iter().enumerate() {
+        out.push(text_term(LTREE_LABEL, label));
+        if i > 0 {
+            h = fnv(h, b".");
+        }
+        h = fnv(h, label.as_bytes());
+        out.push(ltree_hash_term(LTREE_PREFIX, h));
+    }
+    out.push(ltree_hash_term(LTREE_SELF, h));
+}
+
+pub fn ltree_self(l: &Ltree) -> Plan {
+    Plan::Term(ltree_hash_term(LTREE_SELF, path_hash(l.labels())))
+}
+
+pub fn ltree_descendant_of(l: &Ltree) -> Plan {
+    Plan::Term(ltree_hash_term(LTREE_PREFIX, path_hash(l.labels())))
+}
+
+pub fn ltree_ancestor_of(l: &Ltree) -> Plan {
+    let mut h = FNV_START;
+    let mut list = vec![Plan::Term(ltree_hash_term(LTREE_SELF, h))];
+    for (i, label) in l.labels().iter().enumerate() {
+        if i > 0 {
+            h = fnv(h, b".");
+        }
+        h = fnv(h, label.as_bytes());
+        list.push(Plan::Term(ltree_hash_term(LTREE_SELF, h)));
+    }
+    or(list)
+}
+
+fn ltree_variant_plan(v: &Variant) -> Option<Plan> {
+    if v.incase {
+        return None;
+    }
+    let word = v.word.as_bytes();
+    if !v.anyend && !v.sublexeme {
+        return Some(Plan::Term(text_term(LTREE_LABEL, &v.word)));
+    }
+    let prefix = if v.sublexeme && v.anyend { v.word.split('_').next().unwrap_or("") } else { &v.word };
+    if word.is_empty() || prefix.is_empty() || prefix.len() > TEXT_MAX {
+        return None;
+    }
+    let mut t = vec![LTREE_LABEL];
+    push_text_body(&mut t, prefix.as_bytes());
+    Some(Plan::Prefix(t))
+}
+
+pub fn ltree_lquery(q: &Lquery) -> Option<Plan> {
+    let mut required = Vec::new();
+    for item in q.items() {
+        if item.low == 0 {
+            continue;
+        }
+        let LqueryKind::Labels { not: false, variants } = &item.kind else { continue };
+        let mut branch = Vec::with_capacity(variants.len());
+        for v in variants {
+            branch.push(ltree_variant_plan(v)?);
+        }
+        if !branch.is_empty() {
+            required.push(or(branch));
+        }
+    }
+    (!required.is_empty()).then(|| and(required))
+}
+
+pub fn ltree_lquery_any(arr: &Array) -> Option<Plan> {
+    let mut branches = Vec::new();
+    for e in arr.elements() {
+        match e {
+            Value::Null => {}
+            Value::Lquery(q) => branches.push(ltree_lquery(q)?),
+            _ => return None,
+        }
+    }
+    Some(if branches.is_empty() { Plan::Empty } else { or(branches) })
+}
+
+fn ltxt_node_plan(n: &LtxtNode) -> Option<Plan> {
+    match n {
+        LtxtNode::Word(v) => ltree_variant_plan(v),
+        LtxtNode::Not(_) => None,
+        LtxtNode::And(a, b) => match (ltxt_node_plan(a), ltxt_node_plan(b)) {
+            (Some(x), Some(y)) => Some(and(vec![x, y])),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        },
+        LtxtNode::Or(a, b) => Some(or(vec![ltxt_node_plan(a)?, ltxt_node_plan(b)?])),
+    }
+}
+
+pub fn ltree_ltxtquery(q: &Ltxtquery) -> Option<Plan> {
+    ltxt_node_plan(q.root())
 }
 
 /// Wartość zwykłego typu jako bajty, których kolejność to kolejność wartości (jak część klucza w B+drzewie; liczby całkowite krótko).
@@ -622,7 +765,7 @@ pub fn trigram_regex(pattern: &str, icase: bool) -> Option<Plan> {
 /// `kolumna @> dokument`: wiersz musi mieć wszystkie termy dokumentu.
 pub fn contains(ops: Ops, doc: &Jsonb) -> Plan {
     let list = match ops {
-        Ops::TsVector | Ops::Array | Ops::Scalar | Ops::Trigram | Ops::Hstore => return Plan::All,
+        Ops::TsVector | Ops::Array | Ops::Scalar | Ops::Trigram | Ops::Hstore | Ops::Ltree | Ops::LtreeArray => return Plan::All,
         ops => terms(ops, &Value::Jsonb(doc.clone()), &Collation::default()),
     };
     and(list.into_iter().map(Plan::Term).collect())
