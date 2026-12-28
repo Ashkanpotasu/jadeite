@@ -140,7 +140,7 @@ pub(super) fn parents(w: &mut WriteView, env: Env, schema: &str, c: &CreateTable
         out.push(load(w, &key(&p))?);
     }
     if let Some(by) = c.partition_by.as_ref().filter(|_| !out.is_empty()) {
-        return Err(wrong("cannot create partitioned table as inheritance child".into(), by.pos));
+        return Err(sql_err_at("42P17", "cannot create partitioned table as inheritance child", by.pos));
     }
     Ok(out)
 }
@@ -730,7 +730,7 @@ fn refuse_only(t: &Table, a: &Alter) -> Result<()> {
         Alter::RenameConstraint(name, _) if passes_check(t, &name.text) => {
             no(format!("inherited constraint \"{}\" must be renamed in child tables too", name.text), name.pos)
         }
-        Alter::Expression { column, expr: None, .. } => no("ALTER TABLE / DROP EXPRESSION must be applied to child tables too".into(), column.pos),
+        Alter::Expression { column, expr: None, .. } => Err(sql_err_at("0A000", "ALTER TABLE / DROP EXPRESSION must be applied to child tables too", column.pos)),
         Alter::Validate(name) if t.checks.iter().any(|k| k.name == name.text && k.not_valid && !k.no_inherit) => {
             no("constraint must be validated on child tables too".into(), name.pos)
         }

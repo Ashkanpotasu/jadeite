@@ -134,7 +134,7 @@ fn several_parents_are_merged() {
         ("CREATE TABLE x () INHERITS (nie)", "42P01 relation \"nie\" does not exist"),
         ("CREATE TABLE x (CONSTRAINT pos CHECK (id > 5)) INHERITS (a)", "42710 constraint \"pos\" for relation \"x\" already exists"),
         ("CREATE TABLE x (id int GENERATED ALWAYS AS (1) STORED) INHERITS (a)", "42611 child column \"id\" specifies generation expression"),
-        ("CREATE TABLE x () INHERITS (a) PARTITION BY LIST (id)", "42809 cannot create partitioned table as inheritance child"),
+        ("CREATE TABLE x () INHERITS (a) PARTITION BY LIST (id)", "42P17 cannot create partitioned table as inheritance child"),
     ] {
         assert_eq!(error(&db, sql), e, "{sql}");
     }
@@ -527,4 +527,22 @@ fn format31_file_opens() {
     }
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+}
+
+#[test]
+fn expression_cannot_change_only_in_the_parent() {
+    let db = Db::memory().unwrap();
+    run(&db, &[
+        "CREATE TABLE a (id int, g int GENERATED ALWAYS AS (id * 2) STORED)",
+        "CREATE TABLE b () INHERITS (a)",
+        "CREATE TABLE p (id int, g int GENERATED ALWAYS AS (id * 2) STORED) PARTITION BY LIST (id)",
+        "CREATE TABLE p1 PARTITION OF p DEFAULT",
+    ]);
+    for t in ["a", "p"] {
+        let sql = format!("ALTER TABLE ONLY {t} ALTER COLUMN g DROP EXPRESSION");
+        assert_eq!(error(&db, &sql), "0A000 ALTER TABLE / DROP EXPRESSION must be applied to child tables too");
+    }
+    // zmianę samego wyrażenia odrzucamy tylko przy partycjach
+    let sql = "ALTER TABLE ONLY p ALTER COLUMN g SET EXPRESSION AS (id * 3)";
+    assert_eq!(error(&db, sql), "0A000 ALTER TABLE / SET EXPRESSION must be applied to child tables too");
 }

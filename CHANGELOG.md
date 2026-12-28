@@ -28,6 +28,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Fixed
 
+- `ALTER TABLE ONLY ... DROP EXPRESSION` on a partitioned table now reports `0A000`, as PostgreSQL does (it was `42P16`).
 - Renaming a type, or moving it to another schema, broke `CHECK`, `DEFAULT` and other stored expressions that use it in front of a literal (`mood 'ok'` instead of `'ok'::mood`): inserting into the table failed with `42704`. `DROP TYPE` did not notice such expressions either.
 - `x::regconfig` in a view failed with `42704` when `x` contained the name of your own text search configuration without its schema. It now uses the `search_path` of the session that reads the view.
 

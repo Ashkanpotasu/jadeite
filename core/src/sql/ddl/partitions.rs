@@ -911,7 +911,10 @@ fn refuse_only(t: &Table, a: &Alter) -> Result<()> {
             true => hinted("constraint must be added to child tables too", column.pos),
             false => hinted("cannot remove constraint from only the partitioned table when partitions exist", column.pos),
         },
-        Alter::Expression { column, .. } => no("ALTER TABLE / DROP EXPRESSION must be applied to child tables too".into(), column.pos),
+        Alter::Expression { column, expr, .. } => {
+            let what = if expr.is_some() { "SET" } else { "DROP" };
+            Err(sql_err_at("0A000", format!("ALTER TABLE / {what} EXPRESSION must be applied to child tables too"), column.pos))
+        }
         Alter::AddIdentity { column, .. } => hinted("cannot add identity to a column of only the partitioned table", column.pos),
         Alter::DropIdentity { column, .. } => hinted("cannot drop identity from a column of only the partitioned table", column.pos),
         Alter::Validate(name) if t.checks.iter().any(|k| k.name == name.text && k.not_valid) => no("constraint must be validated on child tables too".into(), name.pos),
