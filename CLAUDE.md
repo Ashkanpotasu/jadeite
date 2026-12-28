@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (27 grudnia 2026): tag `v0.14.0` wypchnięty, właściciel publikuje 0.14.0 (limit Maven Central: `RELEASING.md`, wysłał prośbę o 700 MB miesięcznie; gdyby data była inna niż 27 grudnia, popraw ją w `CHANGELOG.md`, `RELEASING.md` i tabeli wersji).
-Wersje w repozytorium podbite do `0.15.0-SNAPSHOT` (Java) i `0.15.0` (crate-y), format 31 (niewydany, więc kolejne kroki 0.15.0 go nie podbijają), protokół 27 (wydany, następna zmiana to 28). Wszystkie kroki planu 0.15.0 (`27a`–`27g`) są zakończone; decyzja o wydaniu należy do właściciela.
+Stan (28 grudnia 2026): tag `v0.15.0` wypchnięty na `0797d78`.
+Wersje w repozytorium podbite do `0.16.0-SNAPSHOT` (Java) i `0.16.0` (crate-y), format 31 (wydany — pierwsza zmiana formatu w 0.16.0 podbije go do 32), protokół 27 (wydany — następna zmiana to 28). Następny krok: `28a` (sortowanie i duże wyniki na dysku).
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
 (domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
@@ -131,6 +131,7 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 | 0.12.0 (25 grudnia 2026) | typy złożone, zakresy, `EXCLUDE` i `gist`, `inet`/`cidr`/`timetz`, `LISTEN`/`NOTIFY`, `CREATE AGGREGATE`, kolumny `VIRTUAL`, GIN na kilku kolumnach, dowolny operator z `ANY`/`ALL`, `RENAME` funkcji (format 28, protokół 26) |
 | 0.13.0 (26 grudnia 2026) | role, uprawnienia i RLS, logowanie rolą, partycje, `pg_catalog`, `oid`/`reg*`, `concurrentWrites=true`, `money` i `xml`, `lz4_flex` 1.0 (format 29, protokół 27) |
 | 0.14.0 (27 grudnia 2026) | kursory, `PREPARE`/`EXECUTE`, `LOCK TABLE`, `infinity` i `NaN`, `WITHOUT OVERLAPS` i `PERIOD`, własne typy zakresów, operatory i pełny tekst (też `ispell`), `macaddr`, `USING INDEX` (format 30, protokół 27) |
+| 0.15.0 (28 grudnia 2026) | geometria i indeksy GiST/KNN/`EXCLUDE`, dziedziczenie tabel (`INHERITS`, `ONLY`), rozszerzenia `uuid-ossp`, `fuzzystrmatch`, `unaccent`, `tablefunc`, `pgcrypto`, `citext`, `pg_trgm`, `hstore`, `ltree`, wyrażenia regularne Unicode, automatyczne `CastBinding` w generatorze jOOQ (format 31, protokół 27) |
 
 ### Kroki wersji 0.6.0 i 0.7.0
 
@@ -271,9 +272,17 @@ Format pliku rośnie do 31 (zgoda właściciela). Rozszerzenia piszemy sami i wb
 6. ✅ **27f** Generator jOOQ sam dopisuje rzutowanie typów, które jOOQ wysyła jako tekst (`CastBinding`: `bit`/`varbit`, `vector`/`halfvec`/`sparsevec`, `tsvector`/`tsquery`, geometryczne, sieciowe, `money`, `jsonpath`, zakresy/wielozakresy oraz `Untyped` dla typów rozszerzeń i zakresów użytkownika; 28 grudnia 2026). Świadomie zostają: `DROP TABLE` przy otwartym kursorze i `EXECUTE` po `ADD COLUMN` działają, choć PostgreSQL zgłasza błąd.
 7. ✅ **27g** Audyt, próby z aplikacjami, próba przejścia z 0.14.0, dokumenty do wydania (28 grudnia 2026).
 
+### Plan 0.16.0 (decyzja właściciela, 28 grudnia 2026): duże dane i szybkość
+
+1. **28a** Sortowanie i duże wyniki na dysku (spill-to-disk): zewnętrzne sortowanie (`ORDER BY`, budowa indeksów B-drzewa), duże `GROUP BY` / `DISTINCT` / hash joiny i duże wyniki z limitem `work_mem` (bez zmiany formatu i protokołu).
+2. **28b** Szybsza budowa indeksów HNSW (`CREATE INDEX ... USING hnsw`, bez zmiany formatu).
+3. **28c** Mniejsze indeksy GIN: skompresowane listy kluczy wierszy (*posting lists*) zamiast powtarzania termu dla każdego wiersza (format 32; stare indeksy GIN dalej działają).
+4. **28d** Strumieniowe BLOB-y: odczyt i zapis dużych wartości kawałkami (`InputStream`/`OutputStream`, `Blob.getBinaryStream`, `setBinaryStream`, FFI i tryb serwerowy → protokół 28).
+5. **28e** `CREATE INDEX CONCURRENTLY` (i `DROP INDEX CONCURRENTLY`): budowa indeksu bez blokowania równoległych zapisów.
+6. **28f** Audyt, benchmarki dużych danych, próba przejścia z `0.15.0`, dokumenty do wydania.
+
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)
 
-- **0.16.0:** duże dane i szybkość: strumieniowe BLOB-y, sortowanie i duże wyniki na dysku zamiast w pamięci, mniejsze indeksy GIN, szybsza budowa HNSW, `CREATE INDEX CONCURRENTLY`.
 - **0.17.0:** stabilizacja, bez dużych nowości: przegląd publicznego API Javy i Rusta, decyzja o domyślnym `concurrentWrites`, długi fuzzing, naprawianie uszkodzonych plików, dokumentacja.
 - **1.0.0:** 0.17 z poprawkami, po sprawdzeniu w prawdziwych aplikacjach. Znaczy: API się nie psuje, a plik z 1.0 otworzy każda wersja 1.x. Nie znaczy „wszystko, co ma PostgreSQL”.
 

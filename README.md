@@ -32,7 +32,7 @@ Java 17 or newer, on Linux, macOS or Windows (x64 and arm64):
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.14.0</version>
+    <version>0.15.0</version>
 </dependency>
 ```
 
@@ -67,7 +67,7 @@ The crate is not on crates.io yet:
 
 ```toml
 [dependencies]
-jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.14.0" }
+jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.15.0" }
 ```
 
 ```rust

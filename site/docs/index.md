@@ -15,7 +15,7 @@ same way in tests and in embedded deployments.
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.14.0</version>
+    <version>0.15.0</version>
 </dependency>
 ```
 
@@ -74,8 +74,8 @@ spring.datasource.url=jdbc:jadeite:./data/app.jdt
 
 !!! info "Project status"
 
-    Version **0.14.0** is the latest in Maven Central. It adds SQL cursors, `PREPARE` / `EXECUTE`, keys with a period of validity (`WITHOUT OVERLAPS`), your own range types and operators,
-    your own full-text search configurations with `ispell` dictionaries, and `infinity` and `NaN` values.
+    Version **0.15.0** is the latest in Maven Central. It adds geometric types (`point`, `line`, `lseg`, `box`, `path`, `polygon`, `circle`) with GiST, KNN and `EXCLUDE` indexes, table inheritance (`INHERITS`, `ONLY`),
+    nine built-in extensions (`uuid-ossp`, `fuzzystrmatch`, `unaccent`, `tablefunc`, `pgcrypto`, `citext`, `pg_trgm`, `hstore`, `ltree`), Unicode regular expressions, and automatic `CastBinding` casts in the jOOQ code generator.
     See the [changelog](changelog.md).
 
 Jadeite is open source under the [Apache License 2.0](https://github.com/Ashkanpotasu/jadeite/blob/main/LICENSE).
