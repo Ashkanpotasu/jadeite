@@ -309,6 +309,7 @@ fn atom(rng: &mut Rng, q: &str) -> String {
             0 => format!("{left} IN ({}, {}, {})", row(rng), row(rng), row(rng)),
             1 => format!("{left} NOT IN ({}, {})", row(rng), row(rng)),
             2 => format!("{left} IS NOT DISTINCT FROM {}", row(rng)),
+            _ if c.name == "hs" || d.name == "hs" => format!("{left} {} {}", rng.pick(&["=", "<>"]), row(rng)),
             _ => format!("{left} {} {}", rng.pick(&["=", "<>", "<", "<=", ">", ">="]), row(rng)),
         };
     }
@@ -316,9 +317,11 @@ fn atom(rng: &mut Rng, q: &str) -> String {
     let name = format!("{q}{}", c.name);
     let k = |rng: &mut Rng| rng.pick(c.consts);
     match rng.below(12) {
+        0..=5 if c.name == "hs" => format!("{name} {} {}", rng.pick(&["=", "<>"]), k(rng)),
         0..=5 => format!("{name} {} {}", rng.pick(&["=", "<>", "<", "<=", ">", ">="]), k(rng)),
         6 => format!("{name} IN ({}, {}, {})", k(rng), k(rng), k(rng)),
         7 => format!("{name} NOT IN ({}, {})", k(rng), k(rng)),
+        8 if c.name == "hs" => format!("{name} {} {}", rng.pick(&["=", "<>"]), k(rng)),
         8 => format!("{name} BETWEEN {}{} AND {}", rng.pick(&["", "SYMMETRIC "]), k(rng), k(rng)),
         9 => format!("{name} IS {}NULL", rng.pick(&["", "NOT "])),
         10 => format!("{name} IS {}DISTINCT FROM {}", rng.pick(&["", "NOT "]), k(rng)),

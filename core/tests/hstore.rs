@@ -62,9 +62,10 @@ fn hstore_parsing_formatting_and_ordering() {
     assert_eq!(rows(&db, "SELECT ''::hstore, '   '::hstore"), ["|"]);
     assert_eq!(rows(&db, r#"SELECT 'a=>1, b=>2'::hstore"#), [r#""a"=>"1", "b"=>"2""#]);
     assert_eq!(rows(&db, r#"SELECT 'a=>1,'::hstore"#), [r#""a"=>"1""#]);
-    assert_eq!(rows(&db, r#"SELECT 'a=>NULL, b=>null, c=>"NULL", d=>\NULL, NULL=>1'::hstore"#), [r#""a"=>NULL, "b"=>NULL, "c"=>"NULL", "d"=>"NULL", "NULL"=>"1""#]);
+    assert_eq!(rows(&db, r#"SELECT 'a=>NULL, b=>null, c=>"NULL", d=>\NULL, NULL=>1'::hstore"#), [r#""a"=>NULL, "b"=>NULL, "c"=>"NULL", "d"=>NULL, "NULL"=>"1""#]);
+    assert_eq!(rows(&db, r#"SELECT ',a=>1'::hstore"#), [r#"",a"=>"1""#]);
     assert_eq!(rows(&db, r#"SELECT '"a\"b"=>"c\\d", "e,f"=>"g=>h"'::hstore"#), [r#""a\"b"=>"c\\d", "e,f"=>"g=>h""#]);
-    assert_eq!(rows(&db, r#"SELECT 'a=>1, a=>2'::hstore"#), [r#""a"=>"2""#]);
+    assert_eq!(rows(&db, r#"SELECT 'a=>1, a=>2'::hstore"#), [r#""a"=>"1""#]);
     assert_eq!(rows(&db, r#"SELECT 'aa=>1, b=>2, a=>3'::hstore"#), [r#""a"=>"3", "b"=>"2", "aa"=>"1""#]);
 
     // Błędy składni i znak zero
@@ -72,22 +73,30 @@ fn hstore_parsing_formatting_and_ordering() {
         "SELECT 'a'::hstore",
         "SELECT '=>1'::hstore",
         "SELECT 'a=>'::hstore",
-        "SELECT ',a=>1'::hstore",
         "SELECT 'a=>1, , b=>2'::hstore",
         "SELECT '\"unclosed=>1'::hstore",
         r#"SELECT 'a=>1\'::hstore"#,
         "SELECT 'a=>1 x'::hstore",
     ] {
-        assert_eq!(err_code(&db, bad), "22P02", "{bad}");
+        assert_eq!(err_code(&db, bad), "42601", "{bad}");
     }
     // Parametr z bajtem zero jest odrzucany kodem 22021
     assert_eq!(db.query("SELECT hstore($1, '1')", &[Value::Text("a\0".into())]).map(|_| ()).unwrap_err().sqlstate(), "22021");
 
-    // Porządek B+drzewa zgodny z `=` / `<` / `ORDER BY`
-    assert_eq!(rows(&db, "SELECT ''::hstore < 'a=>1'::hstore, 'a=>1'::hstore < 'a=>NULL'::hstore, 'a=>1'::hstore = 'a=>1, a=>1'::hstore, 'b=>1'::hstore < 'aa=>1'::hstore"), ["t|t|t|t"]);
+    // Brak operatorów `<`, `<=`, `>`, `>=` (42883) i porządek B+drzewa `hstore_cmp` w `ORDER BY`
+    for bad_cmp in [
+        "SELECT ''::hstore < 'a=>1'::hstore",
+        "SELECT 'a=>1'::hstore <= 'a=>2'::hstore",
+        "SELECT 'a=>1'::hstore > 'a=>2'::hstore",
+        "SELECT 'a=>1'::hstore >= 'a=>2'::hstore",
+        "SELECT 'a=>1'::hstore BETWEEN ''::hstore AND 'b=>1'::hstore",
+    ] {
+        assert_eq!(err_code(&db, bad_cmp), "42883", "{bad_cmp}");
+    }
+    assert_eq!(rows(&db, "SELECT 'a=>1'::hstore = 'a=>1, a=>1'::hstore"), ["t"]);
     assert_eq!(
         rows(&db, "SELECT h FROM (VALUES ('a=>NULL'::hstore), ('a=>1'::hstore), (''::hstore), ('b=>0'::hstore), ('aa=>0'::hstore)) t(h) ORDER BY h"),
-        ["", r#""a"=>"1""#, r#""a"=>NULL"#, r#""b"=>"0""#, r#""aa"=>"0""#]
+        ["", r#""a"=>NULL"#, r#""a"=>"1""#, r#""aa"=>"0""#, r#""b"=>"0""#]
     );
 }
 
@@ -138,14 +147,14 @@ fn hstore_functions_operators_casts_and_records() {
 
     // Rzutowania i JSON
     assert_eq!(rows(&db, "SELECT 'a=>1, b=>NULL, c=>t, d=>f'::hstore::json, 'a=>1, b=>NULL'::hstore::jsonb"), [
-        r#"{"a":"1","b":null,"c":"t","d":"f"}|{"a": "1", "b": null}"#,
+        r#"{"a": "1", "b": null, "c": "t", "d": "f"}|{"a": "1", "b": null}"#,
     ]);
     assert_eq!(rows(&db, "SELECT to_json('a=>1, b=>NULL'::hstore), to_jsonb('a=>1, b=>NULL'::hstore)"), [
-        r#"{"a":"1","b":null}|{"a": "1", "b": null}"#,
+        r#"{"a": "1", "b": null}|{"a": "1", "b": null}"#,
     ]);
-    // `hstore_to_json_loose` zachowuje zwarty zapis JSON w kolejności par `(długość, bajty)`
+    // `hstore_to_json_loose` zachowuje zapis JSON ze spacjami PostgreSQL w kolejności par `(długość, bajty)`
     assert_eq!(rows(&db, "SELECT hstore_to_json_loose('n=>42, f=>3.5, bt=>t, bf=>f, s=>012, nil=>NULL')"), [
-        r#"{"f":"3.5","n":"42","s":"012","bf":false,"bt":true,"nil":null}"#.replace("\"3.5\"", "3.5").replace("\"42\"", "42"),
+        r#"{"f": 3.5, "n": 42, "s": "012", "bf": false, "bt": true, "nil": null}"#,
     ]);
     // Porównanie JSON bezpośrednio (bez zależności od kolejności kluczy w jsonb)
     assert_eq!(rows(&db, r#"SELECT hstore_to_jsonb_loose('n=>42, bt=>t, bf=>f, nil=>NULL') = '{"n":42,"bt":true,"bf":false,"nil":null}'::jsonb"#), ["t"]);

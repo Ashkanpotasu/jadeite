@@ -1,0 +1,104 @@
+SELECT ''::hstore;	ERROR 42704
+CREATE EXTENSION hstore;	
+SELECT extname, extversion FROM pg_extension WHERE extname = 'hstore';	hstore|1.8
+SELECT typname, typcategory FROM pg_type WHERE typname IN ('hstore', '_hstore') ORDER BY typname;	_hstore|A\nhstore|U
+SELECT opcname, opcdefault FROM pg_opclass WHERE opcname IN ('btree_hstore_ops', 'gin_hstore_ops', 'gist_hstore_ops') ORDER BY opcname;	btree_hstore_ops|t\ngin_hstore_ops|t\ngist_hstore_ops|t
+SELECT ''::hstore;	
+SELECT '   '::hstore;	
+SELECT 'a=>1, b=>2'::hstore;	"a"=>"1", "b"=>"2"
+SELECT 'a=>1,'::hstore;	"a"=>"1"
+SELECT 'a=>NULL, b=>null, c=>"NULL", d=>\NULL, NULL=>1'::hstore;	"a"=>NULL, "b"=>NULL, "c"=>"NULL", "d"=>NULL, "NULL"=>"1"
+SELECT '"a\"b"=>"c\\d", "e,f"=>"g=>h"'::hstore;	"a\\"b"=>"c\\\\d", "e,f"=>"g=>h"
+SELECT 'a=>1, a=>2'::hstore;	"a"=>"1"
+SELECT 'aa=>1, b=>2, a=>3'::hstore;	"a"=>"3", "b"=>"2", "aa"=>"1"
+SELECT 'a'::hstore;	ERROR 42601
+SELECT '=>1'::hstore;	ERROR 42601
+SELECT 'a=>'::hstore;	ERROR 42601
+SELECT ',a=>1'::hstore;	",a"=>"1"
+SELECT 'a=>1, , b=>2'::hstore;	ERROR 42601
+SELECT '"unclosed=>1'::hstore;	ERROR 42601
+SELECT 'a=>1\'::hstore;	ERROR 42601
+SELECT 'a=>1 x'::hstore;	ERROR 42601
+SELECT ''::hstore < 'a=>1'::hstore;	ERROR 42883
+SELECT 'a=>1'::hstore < 'a=>NULL'::hstore;	ERROR 42883
+SELECT 'a=>1'::hstore = 'a=>1, a=>1'::hstore;	t
+SELECT 'b=>1'::hstore < 'aa=>1'::hstore;	ERROR 42883
+SELECT h FROM (VALUES ('a=>NULL'::hstore), ('a=>1'::hstore), (''::hstore), ('b=>0'::hstore), ('aa=>0'::hstore)) t(h) ORDER BY h;	\n"a"=>NULL\n"a"=>"1"\n"aa"=>"0"\n"b"=>"0"
+SELECT hstore('a', '1');	"a"=>"1"
+SELECT hstore('a', NULL);	"a"=>NULL
+SELECT hstore(NULL::text, '1');	<NULL>
+SELECT tconvert('k', 'v');	"k"=>"v"
+SELECT tconvert(NULL::text, 'v');	<NULL>
+SELECT hstore(ARRAY['a', '1', 'b', NULL]);	"a"=>"1", "b"=>NULL
+SELECT hstore(ARRAY[['a', '1'], ['b', '2']]);	"a"=>"1", "b"=>"2"
+SELECT hstore(ARRAY['a', 'b'], ARRAY['1', NULL]);	"a"=>"1", "b"=>NULL
+SELECT hstore(ARRAY['a', 'b'], NULL);	"a"=>NULL, "b"=>NULL
+SELECT hstore(ARRAY[]::text[]);	
+SELECT hstore(ARRAY['a']);	ERROR 2202E
+SELECT hstore(ARRAY[NULL, '1']);	ERROR 22004
+SELECT hstore(ARRAY['a', 'b'], ARRAY['1']);	ERROR 2202E
+SELECT hstore(ARRAY[NULL::text], ARRAY['1']);	ERROR 22004
+SELECT 'a=>1, b=>NULL, c=>3'::hstore -> 'a';	1
+SELECT 'a=>1, b=>NULL'::hstore -> 'b';	<NULL>
+SELECT 'a=>1'::hstore -> 'z';	<NULL>
+SELECT 'a=>1, b=>2, c=>NULL'::hstore -> ARRAY['a', 'c', 'z'];	{1,NULL,NULL}
+SELECT 'a=>1, b=>2'::hstore || 'b=>9, c=>3'::hstore;	"a"=>"1", "b"=>"9", "c"=>"3"
+SELECT 'a=>1, b=>NULL'::hstore ? 'b';	t
+SELECT 'a=>1'::hstore ? 'z';	f
+SELECT exist('a=>1', 'a');	t
+SELECT isexists('a=>1', 'z');	f
+SELECT 'a=>1, b=>NULL'::hstore ?| ARRAY['z', 'b'];	t
+SELECT 'a=>1, b=>NULL'::hstore ?& ARRAY['a', 'b'];	t
+SELECT 'a=>1'::hstore ?& ARRAY['a', 'z'];	f
+SELECT defined('a=>1, b=>NULL', 'a');	t
+SELECT defined('a=>1, b=>NULL', 'b');	f
+SELECT isdefined('a=>1, b=>NULL', 'z');	f
+SELECT 'a=>1, b=>NULL, c=>3'::hstore @> 'b=>NULL'::hstore;	t
+SELECT 'b=>NULL'::hstore <@ 'a=>1, b=>NULL'::hstore;	t
+SELECT 'a=>1'::hstore @> 'a=>2'::hstore;	f
+SELECT 'a=>1, b=>2, c=>3'::hstore - 'b'::text;	"a"=>"1", "c"=>"3"
+SELECT 'a=>1, b=>2, c=>3'::hstore - ARRAY['a', 'c'];	"b"=>"2"
+SELECT 'a=>1, b=>2, c=>NULL'::hstore - 'a=>1, b=>9, c=>NULL'::hstore;	"b"=>"2"
+SELECT delete('a=>1, b=>2'::hstore, 'a');	"b"=>"2"
+SELECT delete('a=>1, b=>2'::hstore, ARRAY['b']);	"a"=>"1"
+SELECT delete('a=>1, b=>2'::hstore, 'a=>1'::hstore);	"b"=>"2"
+SELECT slice('a=>1, b=>2, c=>3'::hstore, ARRAY['c', 'a', 'z']);	"a"=>"1", "c"=>"3"
+SELECT akeys('a=>1, b=>NULL'::hstore);	{a,b}
+SELECT avals('a=>1, b=>NULL'::hstore);	{1,NULL}
+SELECT %% 'a=>1, b=>NULL'::hstore;	{a,1,b,NULL}
+SELECT %# 'a=>1, b=>NULL'::hstore;	{{a,1},{b,NULL}}
+SELECT hstore_to_array('a=>1'::hstore);	{a,1}
+SELECT hstore_to_matrix('a=>1'::hstore);	{{a,1}}
+SELECT k FROM skeys('a=>1, b=>2'::hstore) k ORDER BY k;	a\nb
+SELECT v FROM svals('a=>1, b=>NULL'::hstore) v ORDER BY v NULLS LAST;	1\n<NULL>
+SELECT key, value FROM each('a=>1, b=>NULL'::hstore) ORDER BY key;	a|1\nb|<NULL>
+SELECT 'a=>1, b=>NULL, c=>t, d=>f'::hstore::json;	{"a": "1", "b": null, "c": "t", "d": "f"}
+SELECT 'a=>1, b=>NULL'::hstore::jsonb;	{"a": "1", "b": null}
+SELECT to_json('a=>1, b=>NULL'::hstore);	{"a": "1", "b": null}
+SELECT to_jsonb('a=>1, b=>NULL'::hstore);	{"a": "1", "b": null}
+SELECT hstore_to_json_loose('n=>42, f=>3.5, bt=>t, bf=>f, s=>012, nil=>NULL');	{"f": 3.5, "n": 42, "s": "012", "bf": false, "bt": true, "nil": null}
+SELECT hstore_to_jsonb_loose('n=>42, bt=>t, bf=>f, nil=>NULL') = '{"n":42,"bt":true,"bf":false,"nil":null}'::jsonb;	t
+CREATE TYPE hs_item AS (id int, name text, flag boolean);	
+CREATE TABLE hs_t (id int PRIMARY KEY, h hstore, hs hstore[]);	
+CREATE INDEX hs_gin ON hs_t USING gin (h);	
+CREATE INDEX hs_bt ON hs_t USING btree (h btree_hstore_ops);	
+CREATE INDEX hs_gist ON hs_t USING gist (h gist_hstore_ops);	
+INSERT INTO hs_t VALUES (1, 'a=>1, b=>two, c=>NULL', ARRAY['x=>1'::hstore]);	
+INSERT INTO hs_t (id, h['a'], h['d']) VALUES (2, '10', 'four');	
+SELECT id, h['a'], h['b'], h['missing'] FROM hs_t ORDER BY id;	1|1|two|<NULL>\n2|10|<NULL>|<NULL>
+UPDATE hs_t SET h['a'] = '9', h['e'] = NULL WHERE id = 1;	
+SELECT id, h ? 'e', h['e'] FROM hs_t WHERE id = 1;	1|t|<NULL>
+SELECT hstore(ROW(1, 'ok', true)::hs_item);	"id"=>"1", "flag"=>"t", "name"=>"ok"
+SELECT id, name, flag FROM populate_record(NULL::hs_item, 'id=>5, name=>pen, flag=>t'::hstore);	5|pen|t
+SELECT (ROW(1, 'old', false)::hs_item #= 'name=>new, flag=>t'::hstore).name;	new
+SELECT (populate_record(ROW(1, 'old', false)::hs_item, 'name=>NULL'::hstore)).name;	<NULL>
+SELECT (populate_record(ROW(1, 'old', false)::hs_item, NULL::hstore)).name;	old
+CREATE VIEW hs_v AS SELECT id, h -> 'a' AS a, h - 'd'::text AS trimmed FROM hs_t;	
+CREATE SCHEMA hs_ext;	
+ALTER EXTENSION hstore SET SCHEMA hs_ext;	
+SELECT id, a FROM hs_v ORDER BY id;	1|9\n2|10
+DROP EXTENSION hstore;	ERROR 2BP01
+DROP EXTENSION hstore CASCADE;	
+DROP TABLE hs_t;	
+DROP TYPE hs_item;	
+DROP SCHEMA hs_ext;	

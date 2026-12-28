@@ -967,6 +967,14 @@ pub fn comparable(op: &str, l: Typed, r: Typed) -> Result<(Typed, Typed)> {
             geofn::check_comparable(op, a, b)?;
             Ok((l, r))
         }
+        // w PostgreSQL `hstore` nie ma operatorów `<`, `<=`, `>`, `>=` (do B-drzewa służą `#<`, `#<=`, `#>`, `#>=`)
+        (Ty::Is(a), Ty::Is(b))
+            if matches!(op, "<" | "<=" | ">" | ">=")
+                && (a.storage_type() == DataType::Base(super::base_type::BaseKind::Hstore)
+                    || b.storage_type() == DataType::Base(super::base_type::BaseKind::Hstore)) =>
+        {
+            Err(no_operator(op, before.0, before.1))
+        }
         // w PostgreSQL porównania tablic wymagają tego samego typu elementów (`anyarray = anyarray`)
         (Ty::Is(a), Ty::Is(b)) if a.is_array() || b.is_array() => {
             let (Some(ea), Some(eb)) = (a.element(), b.element()) else { return Err(no_operator(op, before.0, before.1)) };

@@ -1,7 +1,8 @@
 //! Typ `hstore` z rozszerzenia `hstore` (0.15.0, 27e3): posortowany zbiór par (klucz tekstowy → opcjonalna wartość tekstowa).
 //!
-//! Klucze są trzymane bez powtórzeń w kolejności PostgreSQL (`(długość, bajty)`). Tak samo porównuje [`Ord`] i zapis klucza B+drzewa
-//! ([`Hstore::push_key`]), przy czym wartość `NULL` jest większa od każdej niepustej i pustej wartości tekstowej.
+//! Klucze są trzymane bez powtórzeń w kolejności PostgreSQL (`(długość, bajty)`). Natomiast [`Ord`] i zapis klucza B+drzewa
+//! ([`Hstore::push_key`]) odpowiadają `hstore_cmp` z PostgreSQL: najpierw liczba par, potem porównanie par po bajtach UTF-8
+//! klucza (`as_bytes()`) i wartości (`NULL` mniejsze od każdej wartości tekstowej, potem `as_bytes()`).
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -37,10 +38,10 @@ pub(crate) fn key_cmp(a: &str, b: &str) -> Ordering {
 
 fn value_cmp(a: Option<&str>, b: Option<&str>) -> Ordering {
     match (a, b) {
-        (Some(x), Some(y)) => key_cmp(x, y),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
         (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (Some(x), Some(y)) => x.as_bytes().cmp(y.as_bytes()),
     }
 }
 
@@ -67,7 +68,7 @@ impl Hstore {
         Hstore { pairs: Vec::new() }
     }
 
-    /// Buduje `hstore`; przy powtórzonym kluczu wygrywa ostatnia wartość.
+    /// Buduje `hstore`; przy powtórzonym kluczu wygrywa pierwsza wartość (jak `hstoreUniquePairs` w PostgreSQL).
     pub fn new(pairs: Vec<(String, Option<String>)>) -> Result<Hstore> {
         let mut map: BTreeMap<Key, Option<String>> = BTreeMap::new();
         for (k, v) in pairs {
@@ -75,7 +76,7 @@ impl Hstore {
             if let Some(ref s) = v {
                 no_nul(s)?;
             }
-            map.insert(Key(k), v);
+            map.entry(Key(k)).or_insert(v);
         }
         Ok(Hstore { pairs: map.into_iter().map(|(k, v)| (k.0, v)).collect() })
     }
@@ -322,10 +323,10 @@ impl Hstore {
         out.push('{');
         for (i, (k, v)) in self.pairs.iter().enumerate() {
             if i > 0 {
-                out.push(',');
+                out.push_str(", ");
             }
             super::json::escape(k, out);
-            out.push(':');
+            out.push_str(": ");
             match v {
                 None => out.push_str("null"),
                 Some(s) if loose => match loose_json_value(s) {
@@ -345,7 +346,7 @@ impl Hstore {
 
     /// Czyta tekst w formacie `hstore_in` PostgreSQL.
     pub fn parse(s: &str) -> Result<Hstore> {
-        let bad = |why: &str| sql_err("22P02", format!("Syntax error near '{why}'")).with_detail(format!("Invalid input syntax for type hstore: \"{s}\"."));
+        let bad = |why: &str| sql_err("42601", format!("Syntax error near '{why}'")).with_detail(format!("Invalid input syntax for type hstore: \"{s}\"."));
         let mut chars = s.chars().peekable();
         let mut pairs = Vec::new();
         loop {
@@ -362,13 +363,13 @@ impl Hstore {
             match (chars.next(), chars.next()) {
                 (Some('='), Some('>')) => {}
                 (Some(c), _) => return Err(bad(&c.to_string())),
-                (None, _) => return Err(sql_err("22P02", "Unexpected end of string")),
+                (None, _) => return Err(sql_err("42601", "Unexpected end of string")),
             }
             while chars.peek().is_some_and(|c| is_ws(*c)) {
                 chars.next();
             }
-            let (raw, escaped_or_quoted) = parse_word(&mut chars, false, s)?;
-            let val = if !escaped_or_quoted && raw.eq_ignore_ascii_case("NULL") { None } else { Some(raw) };
+            let (raw, quoted) = parse_word(&mut chars, false, s)?;
+            let val = if !quoted && raw.eq_ignore_ascii_case("NULL") { None } else { Some(raw) };
             pairs.push((key, val));
             while chars.peek().is_some_and(|c| is_ws(*c)) {
                 chars.next();
@@ -432,15 +433,15 @@ impl Hstore {
     pub fn push_key(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&(self.pairs.len() as u32).to_be_bytes());
         for (k, v) in &self.pairs {
-            out.extend_from_slice(&(k.len() as u32).to_be_bytes());
             out.extend_from_slice(k.as_bytes());
+            out.push(0);
             match v {
+                None => out.push(0),
                 Some(s) => {
-                    out.push(0);
-                    out.extend_from_slice(&(s.len() as u32).to_be_bytes());
+                    out.push(1);
                     out.extend_from_slice(s.as_bytes());
+                    out.push(0);
                 }
-                None => out.push(1),
             }
         }
     }
@@ -449,14 +450,14 @@ impl Hstore {
 pub fn skip_key(r: &mut Reader) -> Option<()> {
     let n = u32::from_be_bytes(r.array().ok()?) as usize;
     for _ in 0..n {
-        let klen = u32::from_be_bytes(r.array().ok()?) as usize;
-        r.bytes(klen).ok()?;
+        let k_end = r.0.iter().position(|&b| b == 0)?;
+        r.0 = &r.0[k_end + 1..];
         match r.u8().ok()? {
-            0 => {
-                let vlen = u32::from_be_bytes(r.array().ok()?) as usize;
-                r.bytes(vlen).ok()?;
+            0 => {}
+            1 => {
+                let v_end = r.0.iter().position(|&b| b == 0)?;
+                r.0 = &r.0[v_end + 1..];
             }
-            1 => {}
             _ => return None,
         }
     }
@@ -464,7 +465,7 @@ pub fn skip_key(r: &mut Reader) -> Option<()> {
 }
 
 fn parse_word(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, is_key: bool, whole: &str) -> Result<(String, bool)> {
-    let bad = |msg: &str| sql_err("22P02", msg).with_detail(format!("Invalid input syntax for type hstore: \"{whole}\"."));
+    let bad = |msg: &str| sql_err("42601", msg).with_detail(format!("Invalid input syntax for type hstore: \"{whole}\"."));
     match chars.peek().copied() {
         None => Err(bad("Unexpected end of string")),
         Some('"') => {
@@ -482,20 +483,16 @@ fn parse_word(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, is_key: bool
                 }
             }
         }
-        Some(c @ ('=' | '>' | ',')) => Err(bad(&format!("Syntax error near '{c}'"))),
+        Some(c @ ('=' | '>')) => Err(bad(&format!("Syntax error near '{c}'"))),
+        Some(',') if !is_key => Err(bad("Syntax error near ','")),
         Some(_) => {
             let mut out = String::new();
-            let mut escaped = false;
             while let Some(&c) = chars.peek() {
-                if is_ws(c) || c == ',' || c == '=' || c == '>' {
-                    break;
-                }
-                if c == '"' {
+                if is_ws(c) || (!is_key && c == ',') || c == '=' || c == '>' || c == '"' {
                     break;
                 }
                 chars.next();
                 if c == '\\' {
-                    escaped = true;
                     match chars.next() {
                         None => return Err(bad("Unexpected end of string")),
                         Some(ch) => out.push(ch),
@@ -508,7 +505,7 @@ fn parse_word(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, is_key: bool
                 let what = if is_key { "key" } else { "value" };
                 return Err(bad(&format!("Unexpected end of {what}")));
             }
-            Ok((out, escaped))
+            Ok((out, false))
         }
     }
 }
@@ -595,7 +592,7 @@ impl Ord for Hstore {
     fn cmp(&self, other: &Self) -> Ordering {
         self.pairs.len().cmp(&other.pairs.len()).then_with(|| {
             for ((ka, va), (kb, vb)) in self.pairs.iter().zip(&other.pairs) {
-                let ord = key_cmp(ka, kb).then_with(|| value_cmp(va.as_deref(), vb.as_deref()));
+                let ord = ka.as_bytes().cmp(kb.as_bytes()).then_with(|| value_cmp(va.as_deref(), vb.as_deref()));
                 if ord != Ordering::Equal {
                     return ord;
                 }
