@@ -1,0 +1,98 @@
+SELECT unaccent('ą')	ERROR 42883
+CREATE TEXT SEARCH DICTIONARY early (TEMPLATE = unaccent, RULES = 'unaccent')	ERROR 42704
+CREATE EXTENSION unaccent	
+SELECT unaccent('foobar'), unaccent('unaccent', 'foobar'), ts_lexize('unaccent', 'foobar')	foobar|foobar|<NULL>
+SELECT unaccent('ёлка'), unaccent('unaccent', 'ёлка'), ts_lexize('unaccent', 'ёлка')	елка|елка|{елка}
+SELECT unaccent('ЁЖИК'), unaccent('unaccent', 'ЁЖИК'), ts_lexize('unaccent', 'ЁЖИК')	ЕЖИК|ЕЖИК|{ЕЖИК}
+SELECT unaccent('˃˖˗˜'), unaccent('unaccent', '˃˖˗˜'), ts_lexize('unaccent', '˃˖˗˜')	>+-~|>+-~|{>+-~}
+SELECT unaccent('À'), unaccent('unaccent', 'À'), ts_lexize('unaccent', 'À')	A|A|{A}
+SELECT unaccent('℃℉'), unaccent('unaccent', '℃℉'), ts_lexize('unaccent', '℃℉')	°C°F|°C°F|{°C°F}
+SELECT unaccent('℗'), unaccent('unaccent', '℗'), ts_lexize('unaccent', '℗')	(P)|(P)|{(P)}
+SELECT unaccent('1½'), unaccent('unaccent', '1½'), ts_lexize('unaccent', '1½')	1 1/2|1 1/2|{"1 1/2"}
+SELECT unaccent('〝'), unaccent('unaccent', '〝'), ts_lexize('unaccent', '〝')	"|"|{"\\""}
+SELECT unaccent('ℌ'), unaccent('unaccent', 'ℌ'), ts_lexize('unaccent', 'ℌ')	H|H|{H}
+SELECT unaccent('Zażółć gęślą jaźń'), unaccent('unaccent', 'Zażółć gęślą jaźń'), ts_lexize('unaccent', 'Zażółć gęślą jaźń')	Zazolc gesla jazn|Zazolc gesla jazn|{"Zazolc gesla jazn"}
+SELECT unaccent('ŁÓDŹ Øresund Straße Æther œuvre'), unaccent('unaccent', 'ŁÓDŹ Øresund Straße Æther œuvre'), ts_lexize('unaccent', 'ŁÓDŹ Øresund Straße Æther œuvre')	LODZ Oresund Strasse AEther oeuvre|LODZ Oresund Strasse AEther oeuvre|{"LODZ Oresund Strasse AEther oeuvre"}
+SELECT unaccent('ﬁrst ﬃ ㎞ № ™ ² Ⅳ ⓐ ⒜ Ａ！'), unaccent('unaccent', 'ﬁrst ﬃ ㎞ № ™ ² Ⅳ ⓐ ⒜ Ａ！'), ts_lexize('unaccent', 'ﬁrst ﬃ ㎞ № ™ ² Ⅳ ⓐ ⒜ Ａ！')	first ffi km No ™ ² IV ⓐ (a) A!|first ffi km No ™ ² IV ⓐ (a) A!|{"first ffi km No ™ ² IV ⓐ (a) A!"}
+SELECT unaccent('Ά ώ ᾧ ϓ'), unaccent('unaccent', 'Ά ώ ᾧ ϓ'), ts_lexize('unaccent', 'Ά ώ ᾧ ϓ')	Α ω ω ϓ|Α ω ω ϓ|{"Α ω ω ϓ"}
+SELECT unaccent('ệ ḥ ṩ'), unaccent('unaccent', 'ệ ḥ ṩ'), ts_lexize('unaccent', 'ệ ḥ ṩ')	e h s|e h s|{"e h s"}
+SELECT unaccent('漢字 かな'), unaccent('unaccent', '漢字 かな'), ts_lexize('unaccent', '漢字 かな')	漢字 かな|漢字 かな|<NULL>
+SELECT unaccent(''), unaccent('unaccent', ''), ts_lexize('unaccent', '')	||<NULL>
+SELECT unaccent('Đorđe ħ ı ŋ þ'), unaccent('unaccent', 'Đorđe ħ ı ŋ þ'), ts_lexize('unaccent', 'Đorđe ħ ı ŋ þ')	Dorde h i n th|Dorde h i n th|{"Dorde h i n th"}
+SELECT unaccent('e' || chr(769) || chr(803) || ' a' || chr(8413) || ' o' || chr(867) || ' ' || chr(173) || ' ' || chr(160) || 'x')	e a oͣ -  x
+SELECT unaccent(NULL), unaccent('unaccent', NULL), unaccent(NULL::regdictionary, 'ą')	<NULL>|<NULL>|<NULL>
+SELECT unaccent('simple', 'The ŻÓŁW'), unaccent('english_stem', 'Running'), unaccent('english_stem', 'the')	the żółw|run|the
+SELECT unaccent('nope', 'x')	ERROR 42704
+SELECT unaccent('ą'::varchar), unaccent('unaccent'::regdictionary, 'ą'), pg_typeof(unaccent('ą'))	a|a|text
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(160, 591) i WHERE unaccent(chr(i)) <> chr(i)	364|82a408e4c45fb0045f2918a2a7e4fe09
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(592, 767) i WHERE unaccent(chr(i)) <> chr(i)	66|d38f0a2d289df6cc17ee590d91d6546c
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(768, 1023) i WHERE unaccent(chr(i)) <> chr(i)	130|439665e4f68f34fe9526909d44289ba9
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(1024, 1327) i WHERE unaccent(chr(i)) <> chr(i)	2|60a44f74d38f1e4d9531e780ad9eec11
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(1328, 7423) i WHERE unaccent(chr(i)) <> chr(i)	0|<NULL>
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(7424, 7679) i WHERE unaccent(chr(i)) <> chr(i)	102|41f11a4b3e986043fcb3a66f6cc9ea49
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(7680, 8191) i WHERE unaccent(chr(i)) <> chr(i)	472|506dfe272db45799d8c745e536ff1414
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(8192, 8335) i WHERE unaccent(chr(i)) <> chr(i)	32|643416a1174830761487c62a6c5914bf
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(8352, 8447) i WHERE unaccent(chr(i)) <> chr(i)	14|5a3fa3146e5adf82089a271f96b7cb0d
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(8448, 8591) i WHERE unaccent(chr(i)) <> chr(i)	99|c7486afb55379f4e717e49fa8a50fc85
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(8592, 9215) i WHERE unaccent(chr(i)) <> chr(i)	7|e747ba5a12ad975cfaa777b1acf7f9bc
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(9216, 9727) i WHERE unaccent(chr(i)) <> chr(i)	66|5a213c940e34a0e4433071e6ac312fde
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(9728, 11263) i WHERE unaccent(chr(i)) <> chr(i)	5|283434e159cda0c2b7a090056ed6e62f
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(11264, 11775) i WHERE unaccent(chr(i)) <> chr(i)	24|0b67e1d9ed2ebe5b7626f96fa7e85555
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(11776, 13311) i WHERE unaccent(chr(i)) <> chr(i)	96|598428ccf9dd396e36db3ea12c7a54e4
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(13312, 42783) i WHERE unaccent(chr(i)) <> chr(i)	0|<NULL>
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(42784, 42943) i WHERE unaccent(chr(i)) <> chr(i)	76|e437fcf71e43ec6810ff89d968487e8a
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(43824, 43887) i WHERE unaccent(chr(i)) <> chr(i)	0|<NULL>
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(63744, 65535) i WHERE unaccent(chr(i)) <> chr(i)	156|cf81c946983a93d4728973340b0c7504
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(65536, 119807) i WHERE unaccent(chr(i)) <> chr(i)	1|c8a9dd7bce3541cd1a2aac4d38d2b340
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(119808, 120777) i WHERE unaccent(chr(i)) <> chr(i)	897|8974beb41bcf0d58200735673c1e45fb
+SELECT count(*), md5(string_agg(i || unaccent(chr(i)), ',' ORDER BY i)) FROM generate_series(127232, 127487) i WHERE unaccent(chr(i)) <> chr(i)	37|3ceff1182d1a8b64ac843c020901ede1
+SELECT i, unaccent(chr(i)) FROM generate_series(383, 603) i WHERE unaccent(chr(i)) <> chr(i) AND i % 7 = 0	385|B\n392|c\n406|I\n413|N\n420|P\n427|t\n434|V\n455|LJ\n462|a\n469|U\n476|u\n490|O\n497|DZ\n504|N\n518|E\n525|o\n532|U\n539|t\n553|e\n560|O\n567|j\n574|T\n588|R\n595|b
+CREATE TEXT SEARCH CONFIGURATION fr (COPY = french)	
+ALTER TEXT SEARCH CONFIGURATION fr ALTER MAPPING FOR hword, hword_part, word WITH unaccent, french_stem	
+SELECT to_tsvector('fr', 'Hôtels de la Mer'), to_tsvector('fr', 'Hôtels de la Mer') @@ to_tsquery('fr', 'Hotels')	'hotel':1 'mer':4|t
+SELECT to_tsquery('fr', 'Hôtel & été'), plainto_tsquery('fr', 'les élèves'), phraseto_tsquery('fr', 'élève à côté')	'hotel' & 'ete'|'le' & 'elev'|'elev' <-> 'a' <-> 'cot'
+SELECT ts_headline('fr', 'Hôtel de la Mer', to_tsquery('fr', 'Hôtels'))	<b>Hôtel</b> de la Mer
+SELECT ts_headline('fr', 'Hôtel de la Mer', to_tsquery('fr', 'hotel'))	<b>Hôtel</b> de la Mer
+SELECT * FROM ts_debug('fr', 'Hôtel de été')	word|Word, all letters|Hôtel|{unaccent,french_stem}|unaccent|{Hotel}\nblank|Space symbols| |{}|<NULL>|<NULL>\nasciiword|Word, all ASCII|de|{french_stem}|french_stem|{}\nblank|Space symbols| |{}|<NULL>|<NULL>\nword|Word, all letters|été|{unaccent,french_stem}|unaccent|{ete}
+CREATE TEXT SEARCH CONFIGURATION bare (COPY = simple)	
+ALTER TEXT SEARCH CONFIGURATION bare ALTER MAPPING FOR word, asciiword WITH unaccent	
+SELECT to_tsvector('bare', 'żółw idzie żwawo')	
+ALTER TEXT SEARCH CONFIGURATION bare ALTER MAPPING FOR word, asciiword WITH unaccent, unaccent, simple	
+SELECT to_tsvector('bare', 'żółw idzie żwawo')	'idzie':2 'zolw':1 'zwawo':3
+CREATE TEXT SEARCH DICTIONARY d1 (TEMPLATE = unaccent)	ERROR 22023
+CREATE TEXT SEARCH DICTIONARY d1 (TEMPLATE = unaccent, RULES = 'unaccent', nope = 'x')	ERROR 22023
+CREATE TEXT SEARCH DICTIONARY d1 (TEMPLATE = unaccent, RULES = 'no_such_rules')	ERROR F0000
+CREATE TEXT SEARCH DICTIONARY d1 (TEMPLATE = unaccent, RULES = 'unaccent')	
+SELECT unaccent('d1', 'żółw'), ts_lexize('d1', 'kot')	zolw|<NULL>
+SELECT dictname, dictinitoption, tmplname FROM pg_ts_dict d JOIN pg_ts_template t ON t.oid = d.dicttemplate WHERE dictname IN ('unaccent', 'd1') ORDER BY 1	d1|rules = 'unaccent'|unaccent\nunaccent|rules = 'unaccent'|unaccent
+SELECT t.typname FROM pg_ts_template x JOIN pg_depend d ON d.objid = x.oid AND d.deptype = 'e' JOIN pg_extension e ON e.oid = d.refobjid JOIN pg_type t ON t.typname = 'text' WHERE tmplname = 'unaccent'	text
+SELECT pg_get_function_arguments(oid), pg_get_function_result(oid), prosrc, provolatile, proisstrict FROM pg_proc WHERE proname = 'unaccent' ORDER BY 1	regdictionary, text|text|unaccent_dict|s|t\ntext|text|unaccent_dict|s|t
+CREATE TABLE t (id int PRIMARY KEY, a text)	
+INSERT INTO t VALUES (1, 'Żółw'), (2, 'zolw'), (3, 'kot')	
+SELECT id FROM t WHERE unaccent(lower(a)) = 'zolw' ORDER BY 1	1\n2
+CREATE INDEX i ON t (unaccent(a))	ERROR 42P17
+CREATE FUNCTION plain(text) RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT public.unaccent('public.unaccent'::regdictionary, $1) $$	
+CREATE INDEX i ON t (plain(lower(a)))	
+SELECT id FROM t WHERE plain(lower(a)) = 'zolw' ORDER BY 1	1\n2
+DROP TEXT SEARCH DICTIONARY unaccent	ERROR 2BP01
+DROP TEXT SEARCH DICTIONARY unaccent CASCADE	ERROR 2BP01
+DROP EXTENSION unaccent	ERROR 2BP01
+DROP TEXT SEARCH CONFIGURATION fr, bare	
+DROP EXTENSION unaccent	ERROR 2BP01
+DROP TEXT SEARCH DICTIONARY d1	
+DROP EXTENSION unaccent	
+CREATE SCHEMA ext	
+CREATE EXTENSION unaccent SCHEMA ext	
+SELECT unaccent('ą')	ERROR 42883
+SELECT ext.unaccent('ą'), ext.unaccent('ext.unaccent', 'ą')	a|a
+SELECT ext.unaccent('unaccent', 'ą')	ERROR 42704
+CREATE TEXT SEARCH DICTIONARY d2 (TEMPLATE = unaccent, RULES = 'unaccent')	ERROR 42704
+CREATE TEXT SEARCH DICTIONARY d2 (TEMPLATE = ext.unaccent, RULES = 'unaccent')	
+ALTER EXTENSION unaccent SET SCHEMA public	
+SELECT unaccent('ą'), unaccent('d2', 'ą')	a|a
+ALTER TEXT SEARCH DICTIONARY unaccent RENAME TO other	
+SELECT unaccent('ą')	ERROR 42704
+SELECT unaccent('other', 'ą')	a
+DROP EXTENSION unaccent CASCADE	
+SELECT count(*) FROM pg_ts_dict WHERE dictname IN ('other', 'd2')	0
+SELECT count(*) FROM pg_ts_template WHERE tmplname = 'unaccent'	0

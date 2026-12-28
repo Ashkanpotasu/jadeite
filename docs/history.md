@@ -2055,4 +2055,5 @@ Decyzje właściciela: generator jOOQ ma w 0.15.0 sam dopisywać rzutowanie (`bi
 - **Błąd znaleziony przez sondę**: `connectby` z zapytaniem, które daje jedną kolumnę, kończyło się paniką; teraz 22023, jak w PostgreSQL.
 - Szybkość: `unaccent` ok. 1 µs na krótki tekst, `crosstab` z miliona wierszy 0,25 s.
 - Testy: `tests/extensions.rs`, rozszerzenia w `schema_changes.rs`, `corruption.rs` i `extreme_arguments.rs`, Java `FlywayTest`, plik `format31_extensions.jdt` (od nowa, format 31 nie był wydany), sondy `tablefunc.sql` i `unaccent.sql`.
+- **Wyniki PostgreSQL z CI**: obie sondy (221 instrukcji) zgodne od razu, bez żadnej różnicy, także skróty MD5 z zamian `unaccent` w 22 zakresach znaków Unicode.
 - Długi przebieg `schema_changes.rs`: 4 × 50 rund, ziarna 275100, 275200, 275300 i 275400; trzy zgłoszenia dotyczyły testu, nie bazy (typy i słownik rozszerzenia należą do administratora, więc zwykły właściciel słusznie dostaje 42501).
