@@ -131,7 +131,7 @@ impl SetKind {
             SetKind::Graph => is_graph(c),
             SetKind::Cntrl => c.is_control(),
             SetKind::Xdigit => c.is_ascii_hexdigit(),
-            SetKind::Blank => c == '\t' || (is_space(c) && !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')),
+            SetKind::Blank => matches!(c, ' ' | '\t'),
             SetKind::Word | SetKind::W => is_word(c),
         }
     }

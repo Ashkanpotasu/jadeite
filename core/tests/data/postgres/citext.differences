@@ -1,0 +1,3 @@
+# PostgreSQL szuka operatorów na `search_path`: gdy nie ma na niej schematu rozszerzenia, porównuje `citext` jak zwykły tekst. U nas typ pomija wielkość liter zawsze.
+SELECT count(*) FROM users WHERE email = 'ALA@example.com'::ext.citext	1
+SELECT count(*) FROM users WHERE email = 'ALA@example.com'	1

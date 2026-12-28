@@ -1,0 +1,36 @@
+'Żółw' ~* 'żÓŁW'	t
+'żółw' ~* 'ŻÓŁW'	t
+'żółw' ~ 'ŻÓŁW'	f
+'zażółć' ~ '^\w+$'	t
+'zażółć' ~ '^[[:alpha:]]+$'	t
+'zażółć1' ~ '^[[:alnum:]]+$'	t
+'ŻÓŁW' ~ '^[[:upper:]]+$'	t
+'żółw' ~ '^[[:upper:]]+$'	f
+'żółw' ~* '^[[:upper:]]+$'	t
+'abc' ~* '^[[:upper:]]+$'	t
+'ABC' ~* '^[[:lower:]]+$'	t
+'Ł' ~* '[ą-ż]'	t
+'ł' ~* '[Ą-Ż]'	t
+'żŻ' ~* '^(.)\1$'	t
+'Σ' ~* 'ς'	t
+'ς' ~* 'Σ'	f
+'σ' ~* 'ς'	f
+'ß' ~* 'SS'	f
+'ł' ~ '[[:punct:]]'	f
+'„' ~ '[[:punct:]]'	t
+'€' ~ '[[:punct:]]'	t
+'ł' ~ '[[:print:]]'	t
+'ł' ~ '[[:graph:]]'	t
+'ł' ~ '[[:cntrl:]]'	f
+'٣' ~ '\d'	f
+E'a\u2003b' ~ '\s'	t
+E'a\u00a0b' ~ '\s'	f
+E'a\u2003b' ~ '[[:blank:]]'	f
+E'a\u2028b' ~ '[[:blank:]]'	f
+E'a\u2028b' ~ '[[:space:]]'	t
+E'\u2003' ~ '[[:print:]]'	t
+regexp_replace('gęś i żółw', '\w+', 'x', 'g')	x x x
+regexp_replace('gęś i żółw', '\mż\w*\M', 'x')	gęś i x
+regexp_split_to_array('Jeż, żuk; Łoś', '\W+')	{Jeż,żuk,Łoś}
+regexp_count('Ala ŻALA żala', 'ż', 1, 'i')	2
+'żółw' SIMILAR TO '[[:lower:]]+'	t
