@@ -181,4 +181,27 @@ class ConcurrentWritesTest {
     void theOptionIsABoolean() {
         assertEquals("22023", assertThrows(SQLException.class, () -> open("jdbc:jadeite:mem:bad;concurrentWrites=maybe")).getSQLState());
     }
+
+    @Test
+    void createAndDropIndexConcurrently(@TempDir Path dir) throws Exception {
+        try (JadeiteServer server = new JadeiteServer(0, dir)) {
+            server.start();
+            for (String target : List.of(url("conc_idx"), "jdbc:jadeite:tcp://127.0.0.1:" + server.port() + "/ci.jdt;concurrentWrites=true")) {
+                try (Connection c = open(target)) {
+                    exec(c, "CREATE TABLE ci (id INT PRIMARY KEY, v INT)", "INSERT INTO ci SELECT g, g * 2 FROM generate_series(1, 200) g");
+                    exec(c, "CREATE INDEX CONCURRENTLY ci_v ON ci (v)");
+                    assertEquals("1", one(c, "SELECT count(*) FROM pg_indexes WHERE indexname = 'ci_v'"));
+                    assertEquals("10", one(c, "SELECT count(*) FROM ci WHERE v BETWEEN 2 AND 20"));
+                    c.setAutoCommit(false);
+                    assertEquals("25001", assertThrows(SQLException.class, () -> exec(c, "CREATE INDEX CONCURRENTLY ci_v2 ON ci (v)")).getSQLState());
+                    c.rollback();
+                    assertEquals("25001", assertThrows(SQLException.class, () -> exec(c, "DROP INDEX CONCURRENTLY ci_v")).getSQLState());
+                    c.rollback();
+                    c.setAutoCommit(true);
+                    exec(c, "DROP INDEX CONCURRENTLY ci_v");
+                    assertEquals("0", one(c, "SELECT count(*) FROM pg_indexes WHERE indexname = 'ci_v'"));
+                }
+            }
+        }
+    }
 }

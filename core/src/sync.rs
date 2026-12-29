@@ -349,6 +349,10 @@ pub(crate) mod sched {
             RwLock(std_sync::RwLock::new(v))
         }
 
+        pub(crate) fn into_inner(self) -> LockResult<T> {
+            self.0.into_inner()
+        }
+
         #[track_caller]
         pub(crate) fn read(&self) -> LockResult<RwGuard<std_sync::RwLockReadGuard<'_, T>>> {
             let addr = address(&self.0);

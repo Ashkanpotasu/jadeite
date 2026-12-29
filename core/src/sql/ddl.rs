@@ -46,6 +46,7 @@ use crate::page::{PageId, put_u64};
 use crate::pager::{PageRead, PageWrite, WriteView, freelist_pages};
 use crate::rowlock;
 
+pub(crate) mod concurrent;
 mod inheritance;
 pub mod partitions;
 pub mod ranges;
@@ -2832,20 +2833,24 @@ fn build_index(w: &mut WriteView, env: Env, t: &mut Table, mut ix: Index) -> Res
 
 /// Znajduje właściciela indeksu `(schema, table)` według `ObjectName` i `search_path`.
 pub(super) fn resolve_index_owner(w: &mut WriteView, env: Env, name: &ObjectName) -> Result<Option<(String, String)>> {
+    resolve_index_owner_in(w, env, name)
+}
+
+pub(super) fn resolve_index_owner_in(p: &mut dyn PageRead, env: Env, name: &ObjectName) -> Result<Option<(String, String)>> {
     match temp::real(name.schema_str(), env.search_path()) {
         Some("pg_catalog") | Some("information_schema") => Ok(None),
         Some(s) => {
-            if !env.shared.objects.schema_exists(&mut *w, env.private, s)? {
+            if !env.shared.objects.schema_exists(&mut *p, env.private, s)? {
                 return Err(sql_err_at("3F000", format!("schema \"{s}\" does not exist"), name.pos()));
             }
-            Ok(catalog::index_owner(&mut *w, s, &name.name.text)?.map(|t| (s.to_string(), t)))
+            Ok(catalog::index_owner(&mut *p, s, &name.name.text)?.map(|t| (s.to_string(), t)))
         }
         None => {
             for s in env.search_path() {
                 if temp::skipped(s) {
                     continue;
                 }
-                if let Some(t) = catalog::index_owner(&mut *w, s, &name.name.text)? {
+                if let Some(t) = catalog::index_owner(&mut *p, s, &name.name.text)? {
                     return Ok(Some((s.clone(), t)));
                 }
             }

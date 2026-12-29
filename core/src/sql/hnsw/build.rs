@@ -449,6 +449,55 @@ impl Builder {
         Ok(())
     }
 
+    /// Próbuje dodać węzeł do bufora w pamięci bez dostępu do stron (`CREATE INDEX CONCURRENTLY`).
+    /// Zwraca `Ok(false)`, gdy przekroczony został budżet pamięci (wołający odkłada resztę na dysk).
+    pub fn try_push_staged(&mut self, key: &[u8], stored: &[u8]) -> Result<bool> {
+        interrupt::check()?;
+        let level = random_level(key, self.spec.m()).min(max_level(&self.spec, key.len()));
+        let key_overflow = self.keys.len().saturating_add(key.len()) > u32::MAX as usize;
+        let id_overflow = self.levels.len() >= u32::MAX as usize;
+        if !self.levels.is_empty() && (key_overflow || id_overflow || self.estimated_bytes_with(key.len(), stored.len(), level) > self.budget) {
+            return Ok(false);
+        }
+        self.vectors.push(self.spec.ops, stored)?;
+        self.keys.extend_from_slice(key);
+        self.key_offs.push(self.keys.len() as u32);
+        self.levels.push(level as u8);
+        if level > 0 {
+            self.upper_count += 1;
+        }
+        Ok(true)
+    }
+
+    /// Buduje graf równolegle w pamięci bez trzymania blokady pisarza (`CREATE INDEX CONCURRENTLY`).
+    pub fn build_staged(self) -> Result<StagedGraph> {
+        if self.levels.is_empty() {
+            return Ok(StagedGraph {
+                spec: self.spec,
+                vectors: Vectors::Empty,
+                keys: Vec::new(),
+                key_offs: vec![0],
+                levels: Vec::new(),
+                built: None,
+            });
+        }
+        let n = self.levels.len();
+        let cap0 = self.spec.capacity(0);
+        let use_dists0 = self.spec.ops.family() != Family::Bit
+            && self.estimated_bytes_base().saturating_add(n.saturating_mul(cap0.saturating_mul(4))) <= self.budget;
+        let mem = MemGraph::new(self.spec, &self.vectors, &self.levels, use_dists0);
+        mem.build(Token::current())?;
+        let built = mem.into_built();
+        Ok(StagedGraph {
+            spec: self.spec,
+            vectors: self.vectors,
+            keys: self.keys,
+            key_offs: self.key_offs,
+            levels: self.levels,
+            built: Some(built),
+        })
+    }
+
     fn build_and_flush<P: PageWrite>(&mut self, p: &mut P, ix: &Index) -> Result<Meta> {
         let n = self.levels.len();
         let cap0 = self.spec.capacity(0);
@@ -464,6 +513,50 @@ impl Builder {
         self.levels = Vec::new();
         self.upper_count = 0;
         Ok(meta)
+    }
+}
+
+/// Gotowy graf HNSW zbudowany w pamięci poza blokadą pisarza.
+pub struct StagedGraph {
+    spec: Spec,
+    vectors: Vectors,
+    keys: Vec<u8>,
+    key_offs: Vec<u32>,
+    levels: Vec<u8>,
+    built: Option<BuiltShards>,
+}
+
+impl StagedGraph {
+    pub fn flush_to_disk<P: PageWrite>(self, p: &mut P, ix: &Index) -> Result<bool> {
+        let Some(built) = self.built else { return Ok(false) };
+        let _ = flush_built(p, ix, self.spec, &built, &self.vectors, &self.keys, &self.key_offs, &self.levels)?;
+        Ok(true)
+    }
+}
+
+struct BuiltShards {
+    cap0: usize,
+    shard_bits: u32,
+    shard_mask: usize,
+    shards: Vec<Shard>,
+    entry: (u32, usize),
+}
+
+impl BuiltShards {
+    fn read_neighbors(&self, id: u32, layer: usize, out: &mut Vec<u32>) {
+        out.clear();
+        let si = (id as usize) & self.shard_mask;
+        let li = (id as usize) >> self.shard_bits;
+        let shard = &self.shards[si];
+        if layer == 0 {
+            let n = usize::from(shard.len0[li]);
+            let base = li * self.cap0;
+            out.extend_from_slice(&shard.links0[base..base + n]);
+        } else if let Some(layers) = shard.upper.get(&id)
+            && let Some(list) = layers.get(layer - 1)
+        {
+            out.extend(list.iter().map(|&(nbr, _)| nbr));
+        }
     }
 }
 
@@ -1312,8 +1405,18 @@ impl<'a> MemGraph<'a> {
         }
     }
 
+    fn into_built(self) -> BuiltShards {
+        BuiltShards {
+            cap0: self.cap0,
+            shard_bits: self.shard_bits,
+            shard_mask: self.shard_mask,
+            shards: self.shards.into_iter().map(|s| s.into_inner().unwrap_or_else(|e| e.into_inner())).collect(),
+            entry: self.entry.into_inner().unwrap_or_else(|e| e.into_inner()),
+        }
+    }
+
     fn flush_to_disk<P: PageWrite>(
-        &self,
+        self,
         p: &mut P,
         ix: &Index,
         vectors: &Vectors,
@@ -1321,133 +1424,148 @@ impl<'a> MemGraph<'a> {
         key_offs: &[u32],
         levels: &[u8],
     ) -> Result<Meta> {
-        let n = levels.len();
         let spec = self.spec;
-        let map = get_u64(p.read(ix.root)?, OFF_MAP);
-        let key_of = |id: usize| &keys[key_offs[id] as usize..key_offs[id + 1] as usize];
-
-        // Najpierw zapisz łańcuchy przepełnienia (dla wektorów nie mieszczących się w rekordzie strony).
-        let mut overflow_pages: HashMap<u32, PageId> = HashMap::new();
-        let mut vec_buf = Vec::new();
-        for id in 0..n {
-            interrupt::check()?;
-            let level = usize::from(levels[id]);
-            let kl = key_offs[id + 1] as usize - key_offs[id] as usize;
-            let vl = vectors.stored_len(id);
-            if record_size(&spec, level, kl, vl) > MAX_RECORD {
-                vectors.write_stored(id, &mut vec_buf);
-                let first = overflow::write(&mut *p, &vec_buf)?;
-                overflow_pages.insert(id as u32, first);
-            }
-        }
-
-        // Wyznacz układ wszystkich stron węzłów w jednym przebiegu.
-        let mut refs = vec![0u64; n];
-        let mut pages: Vec<(PageId, usize, usize)> = Vec::new();
-        let mut offs = vec![0u16; n];
-        let mut cur_page = p.allocate()?;
-        let mut page_start = 0usize;
-        let mut slots_used = 0usize;
-        let mut bytes_used = 0usize;
-        for id in 0..n {
-            let level = usize::from(levels[id]);
-            let kl = key_offs[id + 1] as usize - key_offs[id] as usize;
-            let is_ov = overflow_pages.contains_key(&(id as u32));
-            let vl = vectors.stored_len(id);
-            let rec_len = record_size(&spec, level, kl, if is_ov { 8 } else { vl });
-            let need = SLOTS + 2 * (slots_used + 1) + bytes_used + rec_len;
-            if slots_used > 0 && (slots_used >= MAX_SLOTS || need > PAGE_SIZE) {
-                pages.push((cur_page, page_start, id));
-                cur_page = p.allocate()?;
-                page_start = id;
-                slots_used = 0;
-                bytes_used = 0;
-            }
-            bytes_used += rec_len;
-            let off = PAGE_SIZE - bytes_used;
-            offs[id] = off as u16;
-            refs[id] = make_ref(cur_page, slots_used);
-            slots_used += 1;
-        }
-        pages.push((cur_page, page_start, n));
-
-        // Zapisz każdą stronę węzłów dokładnie raz.
-        let mut nbrs = Vec::new();
-        for (pi, &(page_id, start_id, end_id)) in pages.iter().enumerate() {
-            interrupt::check()?;
-            let next_page = pages.get(pi + 1).map_or(0, |x| x.0);
-            let count = end_id - start_id;
-            let page_start_off = offs[end_id - 1];
-            let buf = p.overwrite(page_id)?;
-            buf.fill(0);
-            buf[OFF_TYPE] = PageType::HnswNodes as u8;
-            put_u16(buf, OFF_SLOT_COUNT, count as u16);
-            put_u16(buf, OFF_START, page_start_off);
-            put_u16(buf, OFF_DEAD, 0);
-            put_u64(buf, OFF_NEXT, next_page);
-            put_u64(buf, OFF_NEXT_EMPTY, 0);
-            for id in start_id..end_id {
-                let slot = id - start_id;
-                let off = usize::from(offs[id]);
-                let level = usize::from(levels[id]);
-                let key = key_of(id);
-                let vl = vectors.stored_len(id);
-                let ov = overflow_pages.get(&(id as u32)).copied();
-                let rec = Rec { off, level, key_len: key.len(), vec_len: vl, overflow: ov.is_some() };
-                put_u16(buf, SLOTS + 2 * slot, off as u16);
-                buf[off] = level as u8;
-                buf[off + 1] = if ov.is_some() { IN_OVERFLOW } else { 0 };
-                put_u16(buf, off + 2, key.len() as u16);
-                put_u32(buf, off + 4, vl as u32);
-                for layer in 0..=level {
-                    self.read_neighbors(id as u32, layer, &mut nbrs);
-                    let cap = spec.capacity(layer);
-                    let cnt = nbrs.len().min(cap);
-                    buf[off + RECORD_HEADER + layer] = cnt as u8;
-                    let base = rec.layer_start(&spec, layer);
-                    for (i, &nbr) in nbrs.iter().take(cnt).enumerate() {
-                        put_ref(buf, base + i * REF_LEN, refs[nbr as usize]);
-                    }
-                }
-                let k_at = rec.key_start(&spec);
-                buf[k_at..k_at + key.len()].copy_from_slice(key);
-                let v_at = rec.vec_start(&spec);
-                if let Some(first) = ov {
-                    put_u64(buf, v_at, first);
-                } else {
-                    vectors.write_stored(id, &mut vec_buf);
-                    buf[v_at..v_at + vec_buf.len()].copy_from_slice(&vec_buf);
-                }
-            }
-        }
-
-        // Wpisz mapę klucz wiersza → węzeł.
-        let mut tree = BTree::new(&mut *p, Root::Fixed(map));
-        for (id, &r) in refs.iter().enumerate() {
-            interrupt::check()?;
-            if !tree.insert_new(key_of(id), &r.to_le_bytes()[..REF_LEN])? {
-                return Err(corrupt("row is already in the index"));
-            }
-        }
-
-        let (entry_id, entry_level) = *self.entry.read().unwrap_or_else(|e| e.into_inner());
-        let meta = Meta {
-            entry: refs[entry_id as usize],
-            entry_level,
-            first: pages[0].0,
-            insert: pages[pages.len() - 1].0,
-            empty: 0,
-            count: n as u64,
-            map,
-        };
-        let buf = p.write(ix.root)?;
-        put_u64(buf, OFF_ENTRY, meta.entry);
-        buf[OFF_ENTRY_LEVEL] = meta.entry_level as u8;
-        put_u64(buf, OFF_FIRST, meta.first);
-        put_u64(buf, OFF_INSERT, meta.insert);
-        put_u64(buf, OFF_EMPTY, meta.empty);
-        put_u64(buf, OFF_COUNT, meta.count);
-        put_u64(buf, OFF_MAP, meta.map);
-        Ok(meta)
+        let built = self.into_built();
+        flush_built(p, ix, spec, &built, vectors, keys, key_offs, levels)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_built<P: PageWrite>(
+    p: &mut P,
+    ix: &Index,
+    spec: Spec,
+    built: &BuiltShards,
+    vectors: &Vectors,
+    keys: &[u8],
+    key_offs: &[u32],
+    levels: &[u8],
+) -> Result<Meta> {
+    let n = levels.len();
+    let map = get_u64(p.read(ix.root)?, OFF_MAP);
+    let key_of = |id: usize| &keys[key_offs[id] as usize..key_offs[id + 1] as usize];
+
+    // Najpierw zapisz łańcuchy przepełnienia (dla wektorów nie mieszczących się w rekordzie strony).
+    let mut overflow_pages: HashMap<u32, PageId> = HashMap::new();
+    let mut vec_buf = Vec::new();
+    for id in 0..n {
+        interrupt::check()?;
+        let level = usize::from(levels[id]);
+        let kl = key_offs[id + 1] as usize - key_offs[id] as usize;
+        let vl = vectors.stored_len(id);
+        if record_size(&spec, level, kl, vl) > MAX_RECORD {
+            vectors.write_stored(id, &mut vec_buf);
+            let first = overflow::write(&mut *p, &vec_buf)?;
+            overflow_pages.insert(id as u32, first);
+        }
+    }
+
+    // Wyznacz układ wszystkich stron węzłów w jednym przebiegu.
+    let mut refs = vec![0u64; n];
+    let mut pages: Vec<(PageId, usize, usize)> = Vec::new();
+    let mut offs = vec![0u16; n];
+    let mut cur_page = p.allocate()?;
+    let mut page_start = 0usize;
+    let mut slots_used = 0usize;
+    let mut bytes_used = 0usize;
+    for id in 0..n {
+        let level = usize::from(levels[id]);
+        let kl = key_offs[id + 1] as usize - key_offs[id] as usize;
+        let is_ov = overflow_pages.contains_key(&(id as u32));
+        let vl = vectors.stored_len(id);
+        let rec_len = record_size(&spec, level, kl, if is_ov { 8 } else { vl });
+        let need = SLOTS + 2 * (slots_used + 1) + bytes_used + rec_len;
+        if slots_used > 0 && (slots_used >= MAX_SLOTS || need > PAGE_SIZE) {
+            pages.push((cur_page, page_start, id));
+            cur_page = p.allocate()?;
+            page_start = id;
+            slots_used = 0;
+            bytes_used = 0;
+        }
+        bytes_used += rec_len;
+        let off = PAGE_SIZE - bytes_used;
+        offs[id] = off as u16;
+        refs[id] = make_ref(cur_page, slots_used);
+        slots_used += 1;
+    }
+    pages.push((cur_page, page_start, n));
+
+    // Zapisz każdą stronę węzłów dokładnie raz.
+    let mut nbrs = Vec::new();
+    for (pi, &(page_id, start_id, end_id)) in pages.iter().enumerate() {
+        interrupt::check()?;
+        let next_page = pages.get(pi + 1).map_or(0, |x| x.0);
+        let count = end_id - start_id;
+        let page_start_off = offs[end_id - 1];
+        let buf = p.overwrite(page_id)?;
+        buf.fill(0);
+        buf[OFF_TYPE] = PageType::HnswNodes as u8;
+        put_u16(buf, OFF_SLOT_COUNT, count as u16);
+        put_u16(buf, OFF_START, page_start_off);
+        put_u16(buf, OFF_DEAD, 0);
+        put_u64(buf, OFF_NEXT, next_page);
+        put_u64(buf, OFF_NEXT_EMPTY, 0);
+        for id in start_id..end_id {
+            let slot = id - start_id;
+            let off = usize::from(offs[id]);
+            let level = usize::from(levels[id]);
+            let key = key_of(id);
+            let vl = vectors.stored_len(id);
+            let ov = overflow_pages.get(&(id as u32)).copied();
+            let rec = Rec { off, level, key_len: key.len(), vec_len: vl, overflow: ov.is_some() };
+            put_u16(buf, SLOTS + 2 * slot, off as u16);
+            buf[off] = level as u8;
+            buf[off + 1] = if ov.is_some() { IN_OVERFLOW } else { 0 };
+            put_u16(buf, off + 2, key.len() as u16);
+            put_u32(buf, off + 4, vl as u32);
+            for layer in 0..=level {
+                built.read_neighbors(id as u32, layer, &mut nbrs);
+                let cap = spec.capacity(layer);
+                let cnt = nbrs.len().min(cap);
+                buf[off + RECORD_HEADER + layer] = cnt as u8;
+                let base = rec.layer_start(&spec, layer);
+                for (i, &nbr) in nbrs.iter().take(cnt).enumerate() {
+                    put_ref(buf, base + i * REF_LEN, refs[nbr as usize]);
+                }
+            }
+            let k_at = rec.key_start(&spec);
+            buf[k_at..k_at + key.len()].copy_from_slice(key);
+            let v_at = rec.vec_start(&spec);
+            if let Some(first) = ov {
+                put_u64(buf, v_at, first);
+            } else {
+                vectors.write_stored(id, &mut vec_buf);
+                buf[v_at..v_at + vec_buf.len()].copy_from_slice(&vec_buf);
+            }
+        }
+    }
+
+    // Wpisz mapę klucz wiersza → węzeł.
+    let mut tree = BTree::new(&mut *p, Root::Fixed(map));
+    for (id, &r) in refs.iter().enumerate() {
+        interrupt::check()?;
+        if !tree.insert_new(key_of(id), &r.to_le_bytes()[..REF_LEN])? {
+            return Err(corrupt("row is already in the index"));
+        }
+    }
+
+    let (entry_id, entry_level) = built.entry;
+    let meta = Meta {
+        entry: refs[entry_id as usize],
+        entry_level,
+        first: pages[0].0,
+        insert: pages[pages.len() - 1].0,
+        empty: 0,
+        count: n as u64,
+        map,
+    };
+    let buf = p.write(ix.root)?;
+    put_u64(buf, OFF_ENTRY, meta.entry);
+    buf[OFF_ENTRY_LEVEL] = meta.entry_level as u8;
+    put_u64(buf, OFF_FIRST, meta.first);
+    put_u64(buf, OFF_INSERT, meta.insert);
+    put_u64(buf, OFF_EMPTY, meta.empty);
+    put_u64(buf, OFF_COUNT, meta.count);
+    put_u64(buf, OFF_MAP, meta.map);
+    Ok(meta)
 }

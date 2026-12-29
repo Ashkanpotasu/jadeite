@@ -47,7 +47,7 @@ use crate::error::{Error, Result};
 use crate::pager::PageRead;
 
 mod postings;
-pub(crate) use postings::{build_compact, check, compact, delete_posting, delete_posting_raw, insert_posting, insert_posting_raw};
+pub(crate) use postings::{build_compact, build_compact_filtered, check, compact, delete_posting, delete_posting_raw, insert_posting, insert_posting_raw};
 
 /// Klasa operatorów indeksu GIN (jak w PostgreSQL).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

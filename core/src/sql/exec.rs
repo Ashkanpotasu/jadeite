@@ -1554,13 +1554,21 @@ fn perform(w: &mut WriteView, env: Env, p: &Parsed, stmt: &Statement) -> Result<
         Statement::DropSequence { names, if_exists, cascade } => {
             names.iter().try_for_each(|n| ddl::drop_sequence(w, env, n, *if_exists, *cascade))?;
         }
-        Statement::CreateIndex { name, if_not_exists, unique, table, only, method, parts, options, include, nulls_equal, opclasses, collations, with, predicate } => {
+        Statement::CreateIndex { name, if_not_exists, concurrently, unique, table, only, method, parts, options, include, nulls_equal, opclasses, collations, with, predicate } => {
+            if *concurrently {
+                return Err(sql_err("25001", "CREATE INDEX CONCURRENTLY cannot run inside a transaction block"));
+            }
             let def = ddl::IndexDef { unique: *unique, method: *method, parts, options, include, nulls_equal: *nulls_equal, opclasses, collations, with, predicate: predicate.as_ref(), exclude: &[] };
             ddl::create_index(w, env, name.as_ref(), *if_not_exists, table, *only, def)?;
         }
         Statement::AttachIndex { name, partition } => ddl::partitions::attach_index(w, env, name, partition)?,
         Statement::RenameIndex { name, if_exists, new } => ddl::rename_index(w, env, name, *if_exists, new)?,
-        Statement::DropIndex { names, if_exists } => names.iter().try_for_each(|n| ddl::drop_index(w, env, n, *if_exists))?,
+        Statement::DropIndex { names, if_exists, concurrently } => {
+            if *concurrently {
+                return Err(sql_err("25001", "DROP INDEX CONCURRENTLY cannot run inside a transaction block"));
+            }
+            names.iter().try_for_each(|n| ddl::drop_index(w, env, n, *if_exists))?;
+        }
         Statement::CreateCollation { name, if_not_exists, from, options } => {
             ddl::create_collation(w, env, name, *if_not_exists, from.as_ref(), options)?;
         }
@@ -1903,11 +1911,11 @@ pub(super) fn checked_key(t: &Table, row: &[Value]) -> Result<Vec<u8>> {
 }
 
 /// [`index_entries`] z dostępem do bazy, gdy indeks woła funkcje użytkownika.
-pub(super) fn entries_of(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<Entries> {
+pub(super) fn entries_of(p: &mut dyn PageRead, env: Env, t: &Table, ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<Entries> {
     if !ix.calls {
         return index_entries(t, ix, row, key, None);
     }
-    index_entries(t, ix, row, key, Some(&env.cx_read_only(Source::Borrowed(w))))
+    index_entries(t, ix, row, key, Some(&env.cx_read_only(Source::Borrowed(p))))
 }
 
 /// Wybór partycji dla wiersza tabeli `t`: `f` dostaje dostęp do bazy, gdy klucz podziału woła funkcje użytkownika.
@@ -1919,8 +1927,8 @@ pub(super) fn with_calls<R>(w: &mut WriteView, env: Env, calls: bool, f: impl Fn
     if calls { f(Some(&env.cx_read_only(Source::Borrowed(w)))) } else { f(None) }
 }
 
-pub(super) fn checked_entries(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<Entries> {
-    let entries = entries_of(w, env, t, ix, row, key)?;
+pub(super) fn checked_entries(p: &mut dyn PageRead, env: Env, t: &Table, ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<Entries> {
+    let entries = entries_of(p, env, t, ix, row, key)?;
     check_sizes(ix, &entries)?;
     Ok(entries)
 }

@@ -750,6 +750,38 @@ pub(crate) struct Pager {
     /// Katalog archiwum WAL (8e): przed każdym czyszczeniem WAL-a jego zatwierdzone ramki trafiają tam
     /// jako segment.
     archive: Option<std::path::PathBuf>,
+    /// Liczba aktywnych obserwatorów zmian korzeni drzew (`CREATE INDEX CONCURRENTLY`).
+    watch_count: AtomicUsize,
+    watches: Mutex<Vec<Arc<Mutex<WatchInner>>>>,
+}
+
+struct WatchInner {
+    root: PageId,
+    dirty_keys: HashSet<Vec<u8>>,
+    rescan: bool,
+}
+
+/// Obserwator zmian wierszy w drzewie `root` na czas budowy indeksu bez blokady pisarza.
+pub(crate) struct RootWatch<'a> {
+    pager: &'a Pager,
+    inner: Arc<Mutex<WatchInner>>,
+}
+
+impl RootWatch<'_> {
+    pub fn take(&self) -> (HashSet<Vec<u8>>, bool) {
+        let mut inner = lock(&self.inner);
+        let keys = std::mem::take(&mut inner.dirty_keys);
+        let rescan = std::mem::take(&mut inner.rescan);
+        (keys, rescan)
+    }
+}
+
+impl Drop for RootWatch<'_> {
+    fn drop(&mut self) {
+        let mut list = lock(&self.pager.watches);
+        list.retain(|w| !Arc::ptr_eq(w, &self.inner));
+        self.pager.watch_count.store(list.len(), Ordering::Release);
+    }
 }
 
 impl Pager {
@@ -899,6 +931,8 @@ impl Pager {
             commit_arrived: Condvar::new(),
             poisoned: AtomicBool::new(false),
             archive: options.wal_archive.clone(),
+            watch_count: AtomicUsize::new(0),
+            watches: Mutex::new(Vec::new()),
         };
         if fresh {
             // Nagłówek nowej bazy też idzie przez WAL – utworzenie jest atomowe.
@@ -1114,6 +1148,7 @@ impl Pager {
             leaf: LeafMemos::default(),
             points: Vec::new(),
             sequences: Vec::new(),
+            watched: Vec::new(),
             number: AtomicU64::new(0),
         };
         self.check_poisoned()?; // przy błędzie `view` oddaje stan pisarza w Drop
@@ -1141,8 +1176,42 @@ impl Pager {
             leaf: LeafMemos::default(),
             points: Vec::new(),
             sequences: Vec::new(),
+            watched: Vec::new(),
             number: AtomicU64::new(0),
         }
+    }
+
+    /// Rejestruje obserwatora zmian kluczy w drzewie `root` (wywoływane pod blokadą pisarza).
+    pub fn watch_root(&self, root: PageId) -> RootWatch<'_> {
+        let inner = Arc::new(Mutex::new(WatchInner { root, dirty_keys: HashSet::new(), rescan: false }));
+        let mut list = lock(&self.watches);
+        list.push(inner.clone());
+        self.watch_count.store(list.len(), Ordering::Release);
+        RootWatch { pager: self, inner }
+    }
+
+    fn notify_watches(&self, keys: &[(PageId, Vec<u8>)], rescan: bool) {
+        let list = lock(&self.watches);
+        for w in list.iter() {
+            let mut inner = lock(w);
+            if rescan {
+                inner.rescan = true;
+            } else {
+                for (r, k) in keys {
+                    if *r == inner.root {
+                        inner.dirty_keys.insert(k.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Czeka, aż commit `lsn` będzie widoczny dla nowych snapshotów (bez luki między fazami `CONCURRENTLY`).
+    pub fn ensure_visible(&self, lsn: u64) -> Result<()> {
+        if lsn == 0 || lock(&self.read_state[0]).visible_lsn >= lsn {
+            return Ok(());
+        }
+        self.sync_to(lsn, false)
     }
 
     /// Czeka w kolejce na pisarza, najwyżej `timeout`.
@@ -1838,6 +1907,8 @@ pub(crate) struct WriteView<'a> {
     points: Vec<String>,
     /// Sekwencje użyte w tej transakcji: numer i ostatni stan. Powrót do savepointu ich nie cofa.
     sequences: Vec<(u32, SequenceBytes)>,
+    /// Klucze zmienione w obserwowanych drzewach (`CREATE INDEX CONCURRENTLY`).
+    watched: Vec<(PageId, Vec<u8>)>,
     /// Numer wydany przez [`number`](Self::number), 0 = jeszcze żaden.
     number: AtomicU64,
 }
@@ -1846,6 +1917,10 @@ pub(crate) struct WriteView<'a> {
 pub(crate) type SequenceBytes = [u8; 9];
 
 impl WriteView<'_> {
+    pub fn base_lsn(&self) -> u64 {
+        self.base_lsn
+    }
+
     fn st(&mut self) -> &mut WriterState {
         self.st.as_mut().expect("write transaction already finished")
     }
@@ -2129,6 +2204,11 @@ impl WriteView<'_> {
         } else {
             pager.set_visible(commit_lsn, header);
         }
+        if pager.watch_count.load(Ordering::Acquire) > 0 {
+            pager.notify_watches(&std::mem::take(&mut self.watched), self.disruptive || self.schema_changed());
+        } else {
+            self.watched.clear();
+        }
         Ok(Some(commit_lsn))
     }
 
@@ -2188,6 +2268,7 @@ impl WriteView<'_> {
         self.leaf.clear();
         self.points.clear();
         self.sequences.clear();
+        self.watched.clear();
         self.number = AtomicU64::new(0);
         self.st = Some(st);
     }
@@ -2215,6 +2296,7 @@ fn flush_points_on_rollback(pager: &Pager, st: &mut WriterState, points: Vec<Str
         leaf: LeafMemos::default(),
         points,
         sequences: Vec::new(),
+        watched: Vec::new(),
         number: AtomicU64::new(0),
     };
     match view.commit_inner(st, pager.sync == SyncMode::Full) {
@@ -2561,6 +2643,11 @@ impl PageWrite for WriteView<'_> {
         if let Some(log) = &mut self.log {
             let fits = matches!(root, Root::Fixed(r) if log.add(r, key, val));
             self.unlogged |= !fits;
+        }
+        if let Root::Fixed(r) = root
+            && self.pager.watch_count.load(Ordering::Acquire) > 0
+        {
+            self.watched.push((r, key.to_vec()));
         }
     }
 

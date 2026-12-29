@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (29 grudnia 2026): tag `v0.15.0` wypchnięty na `0797d78`.
-Wersje w repozytorium podbite do `0.16.0-SNAPSHOT` (Java) i `0.16.0` (crate-y), format 32 (nowy w 0.16.0 — skompresowane listy kluczy GIN), protokół 28 (nowy w 0.16.0 — strumieniowe BLOB-y). Następny krok: `28e` (`CREATE INDEX CONCURRENTLY`).
+Wersje w repozytorium podbite do `0.16.0-SNAPSHOT` (Java) i `0.16.0` (crate-y), format 32 (nowy w 0.16.0 — skompresowane listy kluczy GIN), protokół 28 (nowy w 0.16.0 — strumieniowe BLOB-y). Następny krok: `28f` (audyt, benchmarki dużych danych, próba przejścia z `0.15.0`, dokumenty do wydania).
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
 (domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
@@ -278,7 +278,7 @@ Format pliku rośnie do 31 (zgoda właściciela). Rozszerzenia piszemy sami i wb
 2. **28b** ✅ Szybsza budowa indeksów HNSW (`CREATE INDEX ... USING hnsw`, `REINDEX`, `VACUUM`): równoległy budowniczy w pamięci w limicie `maintenance_work_mem` (`hnsw/build.rs`) z blokadami na wycinkach, `repair_layer0`, jednoprzebiegowym zapisem stron i przelewem na dysk po przekroczeniu budżetu; 100 tys. × `vector(128)` w 5,6 s (~17 700 wierszy/s, 8,8× szybciej niż `20j` i 17,4× szybciej niż ścieżka dyskowa; bez zmiany formatu i protokołu).
 3. **28c** ✅ Mniejsze indeksy GIN: skompresowane listy kluczy wierszy (*posting lists*: singleton, delta-varint i front-coding w liściach B+drzewa) w miejsce powtarzania termu dla każdego wiersza; ~11,4× mniejsze indeksy przy 100 tys. dokumentów (489 vs ~5 556 stron), pełna obsługa `concurrent_writes = true` przez logiczne wpisy `GIN_ADD`/`GIN_DEL` w `draft.rs` (format 32; stare indeksy GIN dalej działają, `REINDEX` przenosi na nowy układ).
 4. **28d** ✅ Strumieniowe BLOB-y: prymitywy strumieniowe w rdzeniu (`overflow::{Reader,Writer}`, `compress::{StreamDecoder,pack_chunked}`, `btree::{ValueReader,get_reader,insert_from}`, `blob::BlobBuffer` z przelewem powyżej 2 MiB do pliku tymczasowego szyfrowanego XAES-256-GCM w blokach 64 KiB), uchwyty BLOB-ów po stronie FFI i TCP (protokół 28: tag `33`, `jd_call` 22–26, TCP 20–24, próg `256 KiB`, sprzątanie przy `jd_close`) oraz `StreamBlob` i strumieniowy `JadeiteBlob`/`JadeiteResultSet`/`JadeitePreparedStatement` w JDBC (bez zmiany formatu pliku `32`).
-5. **28e** `CREATE INDEX CONCURRENTLY` (i `DROP INDEX CONCURRENTLY`): budowa indeksu bez blokowania równoległych zapisów.
+5. **28e** ✅ `CREATE INDEX CONCURRENTLY` i `DROP INDEX CONCURRENTLY`: trójfazowa budowa bez blokady pisarza (`ddl/concurrent.rs`, `Pager::watch_root`/`ensure_visible`, równoległy `StagedGraph` dla HNSW i `EntrySorter`/`build_compact_filtered` poza pisarzem, nadrobienie `dirty_keys` pod `writer_alone` i bezpieczny fallback przy `TRUNCATE`/DDL); odrzucane w bloku transakcji (`25001`) oraz na tabelach partycjonowanych (`0A000`); bez zmiany formatu (`32`) ani protokołu (`28`).
 6. **28f** Audyt, benchmarki dużych danych, próba przejścia z `0.15.0`, dokumenty do wydania.
 
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)
@@ -439,7 +439,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/run.rs` | Wykonanie planu: `Cx` (źródło stron), `Query`, JOIN-y, podzapytania, grupowanie, sortowanie |
 | `src/sql/exec.rs` | INSERT/UPDATE/DELETE z indeksami i RETURNING, `Rows`, `Row` |
 | `src/sql/exec/describe.rs` | Typy parametrów i kolumny wyniku bez wykonania instrukcji (0.6.0, 18o): `describe`, `infer`, `unset`; testy w `tests/parameters.rs`. Także `Open` (0.7.0, 19i): parametry JDBC, których typ wyznacza instrukcja |
-| `src/sql/ddl.rs` | CREATE/ALTER/DROP; `rebuild` przepisuje tabelę do nowych drzew |
+| `src/sql/ddl.rs`, `ddl/concurrent.rs` | CREATE/ALTER/DROP; `rebuild` przepisuje tabelę do nowych drzew; `ddl/concurrent.rs` (0.16.0, 28e) = trójfazowe `CREATE/DROP INDEX CONCURRENTLY` (`Pager::watch_root`, budowa na snapshocie poza blokadą pisarza, nadrobienie `dirty_keys` pod `writer_alone`); testy `tests/concurrent_index.rs` |
 | `src/sql/domain.rs` | Domeny użytkownika (0.10.0, 22b2): `DomainDef`, `DomainMap` w TLS, łańcuch dziedziczenia (`DEFAULT`/`COLLATE`/`NOT NULL`/`CHECK`), `BoundDomainLevel`, `DomainCheckExpr` (`VALUE` jako syntetyczna kolumna `0`), `bind_target`, `check_value` |
 | `src/sql/names.rs` | Nazwy w zapisanych wyrażeniach (0.10.0, 22i): `anchored` dopisuje schemat przy tworzeniu obiektu, `moved` poprawia wszystkie zapisane teksty przed zmianą nazwy albo schematu; testy w `tests/schemas.rs` |
 | `src/sql/labels.rs` | Etykiety `ENUM` w zapisanych wyrażeniach (0.10.0, 22j): `renamed` poprawia teksty przy `RENAME VALUE`; test `renamed_label_in_stored_expressions` |

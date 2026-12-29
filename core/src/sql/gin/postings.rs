@@ -319,6 +319,16 @@ pub(crate) fn delete_posting_raw<P: PageWrite>(p: &mut P, root: PageId, term: &[
 
 /// Zapisuje posortowane pary `(term, row_key)` z [`EntryStream`] do gęstych porcji w B+drzewie.
 pub(crate) fn build_compact<P: PageWrite>(p: &mut P, root: PageId, entries: &mut EntryStream) -> Result<()> {
+    build_compact_filtered(p, root, entries, &std::collections::HashSet::new())
+}
+
+/// Jak [`build_compact`], z pominięciem wierszy z `skip_keys` (dla `CREATE INDEX CONCURRENTLY`).
+pub(crate) fn build_compact_filtered<P: PageWrite>(
+    p: &mut P,
+    root: PageId,
+    entries: &mut EntryStream,
+    skip_keys: &std::collections::HashSet<Vec<u8>>,
+) -> Result<()> {
     let mut tree = BTree::new(&mut *p, Root::Fixed(root));
     let mut cur_term: Vec<u8> = Vec::new();
     let mut chunk: Vec<Vec<u8>> = Vec::new();
@@ -335,6 +345,9 @@ pub(crate) fn build_compact<P: PageWrite>(p: &mut P, root: PageId, entries: &mut
         Ok(())
     };
     while let Some((term, row_key, _)) = entries.next_entry()? {
+        if skip_keys.contains(&row_key) {
+            continue;
+        }
         if term != cur_term {
             flush(&mut tree, &cur_term, &mut chunk)?;
             cur_term = term;

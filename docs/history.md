@@ -2216,3 +2216,19 @@ Protokół podniesiony z `27` do `28`, format pliku bez zmian (`32`), bez nowych
 - **Testy:**
   - Nowe testy jednostkowe: `overflow::tests::streaming_writer_and_reader_match_bulk`, `compress::tests::stream_encoder_and_decoder_roundtrip`, `btree::tests::stream_insert_and_get_reader_roundtrip`, `blob::tests::*`, `ffi::tests::streamed_blobs_round_trip_and_cleanup` (razem 18/18 `core` + 19/19 `ffi`).
   - Rozszerzony `LobTest.java`: `streamingEmbedded`, `streamingEncrypted`, `streamingOverTcp`, `tcpDisconnectCleansUpBlobs` (5 MiB+, `skip`, wycinki, `position`, copy-on-write, batch, `TYPE_SCROLL_INSENSITIVE`, sprawdzenie braku resztkowych plików tymczasowych `jadeite-blob-*`).
+
+## 28e: CREATE/DROP INDEX CONCURRENTLY (29 grudnia 2026)
+
+Bez zmiany formatu pliku (`32`) ani protokołu (`28`), bez nowych zależności.
+
+- **Składnia i reguły transakcji (`ast.rs`, `parser.rs`, `sql/mod.rs`, `exec.rs`, `session.rs`, `lib.rs`):** pole `concurrently: bool` w `Statement::CreateIndex` i `Statement::DropIndex`; `DROP INDEX CONCURRENTLY` odrzuca wiele indeksów naraz (`0A000`), a `DROP SEQUENCE CONCURRENTLY` nadal jest odrzucane. W bloku transakcji (`Transaction::execute`, `Session`, PL/pgSQL `DO`, JDBC `setAutoCommit(false)`) obie instrukcje zwracają `25001`.
+- **Obserwator korzeni i widoczność snapshotu (`core/src/pager.rs`):** `Pager::watch_root(root) -> RootWatch` (zerowy narzut przy braku obserwatorów dzięki `AtomicUsize`), rejestrowanie mutowanych kluczy w `WriteView::note_change` i powiadamianie w `WriteView::commit_inner` (z flagą `rescan` przy zmianach destrukcyjnych / DDL) oraz `Pager::ensure_visible(lsn)` i `WriteView::base_lsn()`.
+- **Budowa poza blokadą pisarza (`exec.rs`, `gin/postings.rs`, `gin.rs`, `hnsw.rs`, `hnsw/build.rs`, `sync.rs`, `sql/ddl/concurrent.rs`):**
+  - `exec::entries_of`/`checked_entries` i `sql::next_rows` przyjmują `&mut dyn PageRead`, dzięki czemu działają bezpośrednio na `Snapshot::view()`.
+  - `gin::build_compact_filtered` pomija klucze z `skip_keys` przy składaniu porcji GIN.
+  - `hnsw::delete_if_present` oraz `Builder::try_push_staged` / `build_staged` / `StagedGraph::flush_to_disk` (wspólny pomocnik `flush_built` przez `BuiltShards` i `RwLock::into_inner` w `sync.rs`).
+  - `ddl/concurrent.rs` realizuje 3 fazy `CREATE INDEX CONCURRENTLY` (krótka walidacja + obserwator pod pisarzem → ciężkie skanowanie/sortowanie/budowa HNSW na `Snapshot` bez pisarza → `writer_alone`, ponowna walidacja, dołączenie gotowego indeksu z pominięciem `dirty_keys` i nadrobienie bieżących wersji tych wierszy; bezpieczny fallback do pełnej budowy przy `rescan`/zmianie korzenia) oraz 2 fazy `DROP INDEX CONCURRENTLY` (wstępne sprawdzenie na `Snapshot` bez pisarza → atomowe usunięcie pod `writer_alone`).
+  - Indeksy na tabelach partycjonowanych odrzucają `CONCURRENTLY` (`0A000`), jak w PostgreSQL.
+- **Testy:**
+  - Nowy plik integracyjny `core/tests/concurrent_index.rs` (4 testy: składnia/błędy/`25001`/wszystkie metody indeksowania, wielowątkowe `INSERT`/`UPDATE`/`DELETE` podczas budowy B-tree/`UNIQUE`/`GIN`/`GiST`/`HNSW` dla wszystkich 4 kombinacji `concurrent_writes` × `SyncMode`, naruszenie `23505`, `DROP INDEX CONCURRENTLY` przy aktywnym czytelniku, równoległy `ALTER TABLE`/`TRUNCATE`, `Interrupt` `57014`).
+  - Nowy test `createAndDropIndexConcurrently` w `ConcurrentWritesTest.java` (tryb wbudowany, TCP i `25001` przy `setAutoCommit(false)`).

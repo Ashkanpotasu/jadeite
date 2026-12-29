@@ -150,6 +150,7 @@ pub fn parse_jsonpath(text: &str) -> Result<String> {
     jsonpath::parse(text).map(|p| jsonpath::to_string(&p))
 }
 pub(crate) use foreign::Deferred;
+pub(crate) use ddl::concurrent::PreparedCreate;
 pub(crate) use settings::Settings;
 pub(crate) use temp::orphans;
 pub use tsearch::{TsQuery, TsVector};
@@ -523,6 +524,24 @@ impl Prepared {
         matches!(self.0.stmt, ast::Statement::Vacuum(_))
     }
 
+    /// `CREATE/DROP INDEX CONCURRENTLY` – nie może działać w jawnym bloku transakcji.
+    pub fn is_concurrent_index(&self) -> bool {
+        matches!(self.executed(), ast::Statement::CreateIndex { concurrently: true, .. } | ast::Statement::DropIndex { concurrently: true, .. })
+    }
+
+    /// Błąd `25001`, gdy `CREATE/DROP INDEX CONCURRENTLY` próbuje działać w jawnym bloku transakcji.
+    pub(crate) fn concurrent_index_in_transaction(&self) -> Option<Error> {
+        match self.executed() {
+            ast::Statement::CreateIndex { concurrently: true, .. } => {
+                Some(sql_err("25001", "CREATE INDEX CONCURRENTLY cannot run inside a transaction block"))
+            }
+            ast::Statement::DropIndex { concurrently: true, .. } => {
+                Some(sql_err("25001", "DROP INDEX CONCURRENTLY cannot run inside a transaction block"))
+            }
+            _ => None,
+        }
+    }
+
     /// Czy instrukcja to `CALL` albo `DO` (może wykonać `COMMIT`/`ROLLBACK`, więc nie powtarzamy jej przy blokadzie).
     pub fn may_commit(&self) -> bool {
         matches!(self.0.stmt, ast::Statement::Call { .. } | ast::Statement::Do { .. })
@@ -886,6 +905,151 @@ impl Shared {
         &self.objects.advisory
     }
 
+    /// Uruchamia fazę `CREATE/DROP INDEX CONCURRENTLY` na `WriteView` albo na snapshocie z pełnym kontekstem TLS.
+    pub(crate) fn with_env_write<R>(
+        &self,
+        w: &mut WriteView,
+        sql: &str,
+        params: &[Value],
+        settings: &Settings,
+        f: impl FnOnce(&mut WriteView, exec::Env) -> Result<R>,
+    ) -> Result<R> {
+        let clock = OnceCell::new();
+        routine::enter();
+        let _zone = (settings.zone.is_some() || !zone::is_default()).then(|| zone::enter(&settings.zone));
+        let _acting = roles::enter(settings.identity());
+        let _seen = seqmem::enter(settings);
+        let changed = w.schema_changed();
+        let (enums, domains) = self.objects.type_maps(&mut *w, changed)?;
+        let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
+        let _texts = tsobject::in_path(settings.search_path());
+        composite::check_params(params)?;
+        let env = exec::Env {
+            shared: self,
+            params,
+            now: &clock,
+            private: changed,
+            settings,
+            ctes: None,
+            changes: None,
+            deferred: None,
+            vars: None,
+            tx_control: false,
+            read_only_fn: false,
+            in_use: None,
+        };
+        f(w, env).map_err(|e| e.with_char_position(sql))
+    }
+
+    pub(crate) fn with_env_read<R>(
+        &self,
+        p: &mut dyn PageRead,
+        sql: &str,
+        params: &[Value],
+        settings: &Settings,
+        f: impl FnOnce(&mut dyn PageRead, exec::Env) -> Result<R>,
+    ) -> Result<R> {
+        let clock = OnceCell::new();
+        routine::enter();
+        let _zone = (settings.zone.is_some() || !zone::is_default()).then(|| zone::enter(&settings.zone));
+        let _acting = roles::enter(settings.identity());
+        let _seen = seqmem::enter(settings);
+        let (enums, domains) = self.objects.type_maps(&mut *p, false)?;
+        let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
+        let _texts = tsobject::in_path(settings.search_path());
+        composite::check_params(params)?;
+        let env = exec::Env {
+            shared: self,
+            params,
+            now: &clock,
+            private: false,
+            settings,
+            ctes: None,
+            changes: None,
+            deferred: None,
+            vars: None,
+            tx_control: false,
+            read_only_fn: false,
+            in_use: None,
+        };
+        f(p, env).map_err(|e| e.with_char_position(sql))
+    }
+
+    pub(crate) fn concurrent_prepare_create(
+        &self,
+        w: &mut WriteView,
+        p: &Prepared,
+        sql: &str,
+        params: &[Value],
+        settings: &Settings,
+    ) -> Result<ddl::concurrent::PreparedCreate> {
+        self.with_env_write(w, sql, params, settings, |w, env| ddl::concurrent::prepare_create(w, env, p.executed()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn concurrent_build(
+        &self,
+        view: &mut dyn PageRead,
+        sql: &str,
+        params: &[Value],
+        settings: &Settings,
+        table: &catalog::Table,
+        ix: &catalog::Index,
+        encrypted: bool,
+    ) -> Result<ddl::concurrent::BuiltIndex> {
+        self.with_env_read(view, sql, params, settings, |view, env| ddl::concurrent::build_off_lock(view, env, table, ix, encrypted))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn concurrent_finish_create(
+        &self,
+        w: &mut WriteView,
+        p: &Prepared,
+        sql: &str,
+        params: &[Value],
+        settings: &Settings,
+        orig_table: &catalog::Table,
+        ix: catalog::Index,
+        built: ddl::concurrent::BuiltIndex,
+        dirty_keys: std::collections::HashSet<Vec<u8>>,
+        rescan: bool,
+    ) -> Result<()> {
+        self.with_env_write(w, sql, params, settings, |w, env| {
+            ddl::concurrent::finish_create(w, env, p.executed(), orig_table, ix, built, dirty_keys, rescan)
+        })
+    }
+
+    pub(crate) fn concurrent_precheck_drop(
+        &self,
+        view: &mut dyn PageRead,
+        p: &Prepared,
+        sql: &str,
+        params: &[Value],
+        settings: &Settings,
+    ) -> Result<Option<bool>> {
+        let Statement::DropIndex { names, if_exists, concurrently: true } = p.executed() else {
+            return Ok(None);
+        };
+        let Some(name) = names.first() else { return Ok(None) };
+        self.with_env_read(view, sql, params, settings, |view, env| ddl::concurrent::precheck_drop(view, env, name, *if_exists))
+            .map(Some)
+    }
+
+    pub(crate) fn concurrent_finish_drop(
+        &self,
+        w: &mut WriteView,
+        p: &Prepared,
+        sql: &str,
+        params: &[Value],
+        settings: &Settings,
+    ) -> Result<()> {
+        let Statement::DropIndex { names, if_exists, concurrently: true } = p.executed() else {
+            return Ok(());
+        };
+        let Some(name) = names.first() else { return Ok(()) };
+        self.with_env_write(w, sql, params, settings, |w, env| ddl::concurrent::finish_drop(w, env, p.executed(), name, *if_exists))
+    }
+
     /// Tuż przed zatwierdzeniem transakcji, która była brudnopisem – patrz [`catalog::flush_sequences`].
     pub fn flush_sequences(&self, w: &mut WriteView) -> Result<()> {
         catalog::flush_sequences(w, &self.objects)
@@ -973,7 +1137,7 @@ pub(crate) fn backup_in_transaction() -> Error {
 type RawRows = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// Następna porcja zapisanych wierszy tabeli; `after` = ostatni klucz poprzedniej.
-fn next_rows<P: PageRead>(pager: &mut P, t: &catalog::Table, after: &mut Option<Vec<u8>>) -> Result<Option<RawRows>> {
+fn next_rows(pager: &mut dyn PageRead, t: &catalog::Table, after: &mut Option<Vec<u8>>) -> Result<Option<RawRows>> {
     let start = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
     let batch = Iter::new(Source::Borrowed(pager), t.tree(), start, Bound::Unbounded).take(256).collect::<Result<Vec<_>>>()?;
     let last = batch.last().map(|(k, _)| k.clone());

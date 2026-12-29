@@ -487,6 +487,9 @@ impl Db {
         if p.locks_tables().is_some() {
             return Err(sql::lock_outside_transaction());
         }
+        if p.is_concurrent_index() {
+            return self.run_concurrent_index(p, sql, params, settings, owner);
+        }
         if p.counts_only() && !p.writes() {
             let snap = self.pager.snapshot();
             if !self.sql.calls_writer(&mut snap.view(), false, p)? {
@@ -498,6 +501,51 @@ impl Db {
             self.pager.checkpoint_quiet()?;
         }
         Ok(n)
+    }
+
+    /// `CREATE/DROP INDEX CONCURRENTLY`: budowa odbywa się poza blokadą pisarza.
+    fn run_concurrent_index(&self, p: &sql::Prepared, sql: &str, params: &[Value], settings: &Settings, owner: u64) -> Result<u64> {
+        // Najpierw sprawdź, czy to `DROP INDEX CONCURRENTLY`.
+        {
+            let snap = self.pager.snapshot();
+            let mut view = snap.view();
+            if let Some(exists) = self.sql.concurrent_precheck_drop(&mut view, p, sql, params, settings)? {
+                drop(view);
+                drop(snap);
+                if !exists {
+                    return Ok(0);
+                }
+                let mut w = self.writer_alone(owner, None)?;
+                self.sql.concurrent_finish_drop(&mut w, p, sql, params, settings)?;
+                w.commit_as(settings.waits_for_disk(self.pager.sync_mode()))?;
+                return Ok(0);
+            }
+        }
+        // `CREATE INDEX CONCURRENTLY`: faza 1 (krótka walidacja + obserwator).
+        let (table, ix, base_lsn, encrypted, watch) = {
+            let mut w = self.writer(owner, None)?;
+            match self.sql.concurrent_prepare_create(&mut w, p, sql, params, settings)? {
+                sql::PreparedCreate::AlreadyExists => return Ok(0),
+                sql::PreparedCreate::Ready { table, ix, base_lsn, encrypted } => {
+                    let watch = self.pager.watch_root(table.root);
+                    (table, ix, base_lsn, encrypted, watch)
+                }
+            }
+        };
+        // Faza 2: ciężkie skanowanie i sortowanie / budowa HNSW na snapshocie bez blokady pisarza.
+        self.pager.ensure_visible(base_lsn)?;
+        let built = {
+            let snap = self.pager.snapshot();
+            let mut view = snap.view();
+            self.sql.concurrent_build(&mut view, sql, params, settings, &table, &ix, encrypted)?
+        };
+        // Faza 3: krótkie przejęcie pisarza, podpięcie gotowego indeksu i nadrobienie zmian.
+        let mut w = self.writer_alone(owner, None)?;
+        let (dirty_keys, rescan) = watch.take();
+        self.sql.concurrent_finish_create(&mut w, p, sql, params, settings, &table, *ix, built, dirty_keys, rescan)?;
+        w.commit_as(settings.waits_for_disk(self.pager.sync_mode()))?;
+        drop(watch);
+        Ok(0)
     }
 
     /// Instrukcja zmieniająca dane we własnej transakcji: liczba wierszy i ewentualny wynik.
@@ -1001,6 +1049,9 @@ impl<'db> Transaction<'db> {
             if p.is_vacuum() {
                 return Err(sql::vacuum_in_transaction());
             }
+            if let Some(err) = p.concurrent_index_in_transaction() {
+                return Err(err);
+            }
             if p.is_backup() {
                 return Err(sql::backup_in_transaction());
             }
@@ -1103,6 +1154,7 @@ impl<'db> Transaction<'db> {
         if p.drives_transaction()
             || p.is_select()
             || p.is_vacuum()
+            || p.is_concurrent_index()
             || p.is_backup()
             || p.is_session_command()
             || p.is_call()

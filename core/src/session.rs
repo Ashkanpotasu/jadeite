@@ -124,6 +124,11 @@ impl<'db> Session<'db> {
             tx.commit()?;
             return Ok(rows);
         }
+        if let Some(err) = p.concurrent_index_in_transaction()
+            && self.handle.block_owner().is_some()
+        {
+            return Err(err);
+        }
         let owner = self.handle.block_owner().unwrap_or_else(rowlock::new_owner);
         let result = self.db.execute_prepared(&p, sql, params, &self.handle.current(), owner);
         self.handle.end_statement(result.is_ok());

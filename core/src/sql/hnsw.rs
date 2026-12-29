@@ -49,7 +49,7 @@ use crate::page::*;
 use crate::pager::{PageRead, PageWrite};
 
 mod build;
-pub use build::Builder;
+pub use build::{Builder, StagedGraph};
 
 // ---------------------------------------------------------------- klasy operatorów i parametry
 
@@ -1546,6 +1546,17 @@ pub fn insert<P: PageWrite>(mut p: P, ix: &Index, key: &[u8], stored: &[u8]) -> 
 pub fn delete<P: PageWrite>(mut p: P, ix: &Index, key: &[u8]) -> Result<()> {
     p.note_unlogged(false);
     Graph::open(p, ix)?.delete(key)
+}
+
+/// Usuwa wiersz z indeksu HNSW tylko wtedy, gdy istnieje w mapie (bez błędu przy braku).
+pub fn delete_if_present<P: PageWrite>(mut p: P, ix: &Index, key: &[u8]) -> Result<bool> {
+    p.note_unlogged(false);
+    let mut g = Graph::open(p, ix)?;
+    if g.map_get(key)?.is_none() {
+        return Ok(false);
+    }
+    g.delete(key)?;
+    Ok(true)
 }
 
 /// Usuwa cały indeks razem ze stroną główną.

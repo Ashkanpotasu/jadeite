@@ -691,6 +691,7 @@ pub enum Statement {
     CreateIndex {
         name: Option<Name>,
         if_not_exists: bool,
+        concurrently: bool,
         unique: bool,
         table: ObjectName,
         /// `ON ONLY`: bez indeksów w partycjach.
@@ -713,7 +714,7 @@ pub enum Statement {
         /// Indeks częściowy: `WHERE warunek` i jego tekst.
         predicate: Option<(Expr, String)>,
     },
-    DropIndex { names: Vec<ObjectName>, if_exists: bool },
+    DropIndex { names: Vec<ObjectName>, if_exists: bool, concurrently: bool },
     /// `ALTER INDEX ... RENAME TO`.
     RenameIndex { name: ObjectName, if_exists: bool, new: Name },
     RenameSequence { name: ObjectName, if_exists: bool, new: Name },

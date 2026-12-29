@@ -144,7 +144,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 
 ## Indexes
 
-- **Not supported:** `CONCURRENTLY`. `ASC`/`DESC`, `NULLS FIRST/LAST` and `INCLUDE` work per key column
+- **`CREATE INDEX CONCURRENTLY` and `DROP INDEX CONCURRENTLY`** are supported since 0.16.0 (not supported inside transaction blocks or on partitioned tables). `ASC`/`DESC`, `NULLS FIRST/LAST` and `INCLUDE` work per key column
   (0.5.0); GIN and HNSW do not take these options.
 - **Partial indexes** are used when the query's `WHERE` contains the index condition or, since 0.10.0, a stronger comparison
   of the same expression with a constant (`x > 10`, `x = 7` or `x IN (6, 7)` for an index `WHERE x > 5`). Implications that need several columns are not proven.

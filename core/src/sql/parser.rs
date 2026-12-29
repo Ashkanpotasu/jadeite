@@ -1653,16 +1653,24 @@ impl<'a> Parser<'a> {
             "drop" if self.is_kw_at(1, "sequence") || self.is_kw_at(1, "index") => {
                 let sequence = self.is_kw_at(1, "sequence");
                 self.i += 2;
-                self.reject(&["concurrently"])?;
+                let concurrently = if sequence {
+                    self.reject(&["concurrently"])?;
+                    false
+                } else {
+                    self.eat_kw("concurrently")
+                };
                 let if_exists = self.eat_kws(&["if", "exists"]);
                 let names = self.comma_list(Self::object_name)?;
                 if sequence {
                     let cascade = self.cascade();
                     return Ok(Statement::DropSequence { names, if_exists, cascade });
                 }
+                if concurrently && names.len() > 1 {
+                    return Err(sql_err_at("0A000", "DROP INDEX CONCURRENTLY does not support dropping multiple objects", names[1].pos()));
+                }
                 self.reject(&["cascade"])?;
                 self.eat_kw("restrict");
-                Ok(Statement::DropIndex { names, if_exists })
+                Ok(Statement::DropIndex { names, if_exists, concurrently })
             }
             "create" | "drop" | "alter" if ["role", "user", "group"].iter().any(|w| self.is_kw_at(1, w)) && !self.is_kw_at(2, "mapping") => self.role_statement(&word),
             "grant" | "revoke" => self.grant_or_revoke(word == "grant"),
@@ -2651,7 +2659,7 @@ impl<'a> Parser<'a> {
         self.advance();
         let unique = self.eat_kw("unique");
         self.advance();
-        self.reject(&["concurrently"])?;
+        let concurrently = self.eat_kw("concurrently");
         let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
         let name = if self.is_kw("on") { None } else { Some(self.name()?) };
         self.expect_kw("on")?;
@@ -2714,7 +2722,7 @@ impl<'a> Parser<'a> {
             }
             false => None,
         };
-        Ok(Statement::CreateIndex { name, if_not_exists, unique, table, only, method, parts, options, include, nulls_equal, opclasses, collations, with, predicate })
+        Ok(Statement::CreateIndex { name, if_not_exists, concurrently, unique, table, only, method, parts, options, include, nulls_equal, opclasses, collations, with, predicate })
     }
 
     /// Części klucza indeksu; przy `EXCLUDE` każda ma za sobą `WITH operator`.
