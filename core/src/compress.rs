@@ -78,6 +78,173 @@ pub fn unpack(packed: &[u8], raw_len: u32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Strumieniowy dekoder wartości skompresowanej blokami po [`BLOCK`] (256 KiB).
+/// Trzyma w pamięci co najwyżej jeden rozpakowany i jeden skompresowany blok.
+#[allow(dead_code)]
+pub struct StreamDecoder<R> {
+    src: R,
+    raw_len: usize,
+    done: usize,
+    buf: Vec<u8>,
+    scratch: Vec<u8>,
+    pos: usize,
+    end: usize,
+}
+
+#[allow(dead_code)]
+impl<R: crate::overflow::ChunkRead> StreamDecoder<R> {
+    pub(crate) fn new(src: R, packed_len: usize, raw_len: u32) -> Result<Self> {
+        let raw_len = raw_len as usize;
+        if raw_len > MAX_VALUE_SIZE || raw_len > packed_len.saturating_mul(256) {
+            return Err(Error::Corruption("compressed value: impossible length".into()));
+        }
+        Ok(StreamDecoder {
+            src,
+            raw_len,
+            done: 0,
+            buf: Vec::new(),
+            scratch: Vec::new(),
+            pos: 0,
+            end: 0,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.raw_len
+    }
+
+    fn read_exact_src(src: &mut R, dst: &mut [u8]) -> Result<bool> {
+        let mut off = 0;
+        while off < dst.len() {
+            let n = src.read_chunk(&mut dst[off..])?;
+            if n == 0 {
+                return if off == 0 {
+                    Ok(false)
+                } else {
+                    Err(Error::Corruption("compressed value: truncated".into()))
+                };
+            }
+            off += n;
+        }
+        Ok(true)
+    }
+
+    fn fill_block(&mut self) -> Result<bool> {
+        if self.pos < self.end {
+            return Ok(true);
+        }
+        if self.done >= self.raw_len {
+            let mut extra = [0u8; 1];
+            if self.src.read_chunk(&mut extra)? != 0 {
+                return Err(Error::Corruption("compressed value: trailing bytes".into()));
+            }
+            return Ok(false);
+        }
+        let corrupt = |what: &str| Error::Corruption(format!("compressed value: {what}"));
+        let expected = (self.raw_len - self.done).min(BLOCK);
+        let mut hdr = [0u8; 4];
+        if !Self::read_exact_src(&mut self.src, &mut hdr)? {
+            return Err(corrupt("truncated"));
+        }
+        let len = get_u32(&hdr, 0);
+        let size = (len & !STORED) as usize;
+        if len & STORED != 0 {
+            if size != expected {
+                return Err(corrupt("wrong block length"));
+            }
+            self.buf.resize(expected, 0);
+            if !Self::read_exact_src(&mut self.src, &mut self.buf[..expected])? {
+                return Err(corrupt("truncated"));
+            }
+        } else {
+            let max_in = lz4_flex::block::get_maximum_output_size(expected);
+            if size > max_in {
+                return Err(corrupt("invalid block"));
+            }
+            self.scratch.resize(size, 0);
+            if !Self::read_exact_src(&mut self.src, &mut self.scratch[..size])? {
+                return Err(corrupt("truncated"));
+            }
+            self.buf.resize(expected, 0);
+            if !matches!(lz4_flex::block::decompress_into(&self.scratch[..size], &mut self.buf[..expected]), Ok(n) if n == expected) {
+                return Err(corrupt("invalid block"));
+            }
+        }
+        self.done += expected;
+        self.pos = 0;
+        self.end = expected;
+        Ok(true)
+    }
+
+    pub fn read_chunk(&mut self, dst: &mut [u8]) -> Result<usize> {
+        if dst.is_empty() || !self.fill_block()? {
+            return Ok(0);
+        }
+        let n = (self.end - self.pos).min(dst.len());
+        dst[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Kompresuje strumień blokami po [`BLOCK`] (256 KiB) i przekazuje gotowe bloki do `emit`.
+/// Zwraca łączną liczbę wysłanych bajtów.
+#[allow(dead_code)]
+pub fn pack_chunked(
+    src: &mut dyn std::io::Read,
+    total_len: usize,
+    mut emit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<usize> {
+    let mut left = total_len;
+    let mut plain = vec![0u8; total_len.min(BLOCK)];
+    let mut scratch = vec![0u8; lz4_flex::block::get_maximum_output_size(plain.len())];
+    let mut emitted = 0usize;
+    while left > 0 {
+        let want = left.min(BLOCK);
+        let buf = &mut plain[..want];
+        let mut got = 0;
+        while got < want {
+            match src.read(&mut buf[got..]) {
+                Ok(0) => {
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "stream ended before declared length",
+                    )));
+                }
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+        left -= want;
+        let hopeless = want > 4 * PROBE && match lz4_flex::block::compress_into(&buf[..PROBE], &mut scratch) {
+            Ok(n) => n > PROBE - PROBE / 32,
+            Err(_) => true,
+        };
+        let mut hdr = [0u8; 4];
+        let compressed = if hopeless {
+            None
+        } else {
+            lz4_flex::block::compress_into(buf, &mut scratch).ok().filter(|&n| n < want)
+        };
+        match compressed {
+            Some(n) => {
+                put_u32(&mut hdr, 0, n as u32);
+                emit(&hdr)?;
+                emit(&scratch[..n])?;
+                emitted += 4 + n;
+            }
+            None => {
+                put_u32(&mut hdr, 0, STORED | want as u32);
+                emit(&hdr)?;
+                emit(buf)?;
+                emitted += 4 + want;
+            }
+        }
+    }
+    Ok(emitted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +318,52 @@ mod tests {
         for n in [0, raw.len() as u32 - 1, raw.len() as u32 + 1, u32::MAX] {
             assert!(matches!(unpack(&packed, n), Err(Error::Corruption(_))), "length {n}");
         }
+    }
+
+    #[test]
+    fn stream_encoder_and_decoder_roundtrip() {
+        let text: Vec<u8> = b"{\"name\": \"Ala\", \"tags\": [\"a\", \"b\"]} ".repeat(30_000);
+        let mixed: Vec<u8> = [noise(BLOCK + 10, 1), text[..BLOCK].to_vec(), noise(999, 2)].concat();
+        for raw in [&text[..], &mixed[..], &noise(2 * BLOCK + 50, 9)[..]] {
+            let mut packed = Vec::new();
+            let mut cur = std::io::Cursor::new(raw);
+            let plen = pack_chunked(&mut cur, raw.len(), |b| {
+                packed.extend_from_slice(b);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(plen, packed.len());
+            assert_eq!(unpack(&packed, raw.len() as u32).unwrap(), raw);
+
+            let mut dec = StreamDecoder::new(&packed[..], packed.len(), raw.len() as u32).unwrap();
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4099];
+            loop {
+                let n = dec.read_chunk(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(out, raw);
+        }
+        // dopisane bajty za końcem strumienia
+        let mut packed = pack(&text).unwrap();
+        packed.push(0);
+        let mut dec = StreamDecoder::new(&packed[..], packed.len(), text.len() as u32).unwrap();
+        let mut buf = [0u8; 65_536];
+        let mut saw_err = false;
+        loop {
+            match dec.read_chunk(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(Error::Corruption(_)) => {
+                    saw_err = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+        assert!(saw_err, "expected trailing bytes error");
     }
 }

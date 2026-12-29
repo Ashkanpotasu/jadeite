@@ -53,6 +53,8 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
     private final List<byte[]> batch = new ArrayList<>();
     /** To samo, gdy w tekście jest kilka instrukcji: na wiersz wsadu parametry każdej z nich. */
     private final List<List<byte[]>> partsBatch = new ArrayList<>();
+    /** Zatrzymane uchwyty strumieniowych BLOB-ów używanych przez bieżący wsad. */
+    private final List<StreamBlob> batchBlobs = new ArrayList<>();
 
     JadeitePreparedStatement(JadeiteConnection conn, String sql, String[] returning) {
         this(conn, SqlText.translate(sql), SqlText.translateParts(sql), returning);
@@ -87,9 +89,49 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
     void set(int i, Object v) throws SQLException {
         checkOpen();
         if (i < 1 || i > params.length) {
+            if (v instanceof StreamBlob sb) {
+                sb.release();
+            }
             throw new SQLException("The column index is out of range: " + i + ", number of columns: " + params.length + ".", "22023");
         }
+        if (params[i - 1] instanceof StreamBlob old && old != v) {
+            old.release();
+        }
         params[i - 1] = v;
+    }
+
+    private void releaseParams() {
+        for (int i = 0; i < params.length; i++) {
+            if (params[i] instanceof StreamBlob sb) {
+                sb.release();
+            }
+            params[i] = UNSET;
+        }
+    }
+
+    private void releaseBatchBlobs() {
+        for (StreamBlob sb : batchBlobs) {
+            sb.release();
+        }
+        batchBlobs.clear();
+    }
+
+    private void retainParamBlobs() {
+        for (Object p : params) {
+            if (p instanceof StreamBlob sb) {
+                batchBlobs.add(sb.retain());
+            }
+        }
+    }
+
+    @Override
+    public void close() throws SQLException {
+        try {
+            releaseBatchBlobs();
+            releaseParams();
+        } finally {
+            super.close();
+        }
     }
 
     private static SQLException withText() {
@@ -147,6 +189,7 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
         } else {
             partsBatch.add(encodeParts());
         }
+        retainParamBlobs();
     }
 
     @Override
@@ -154,22 +197,27 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
         checkOpen();
         batch.clear();
         partsBatch.clear();
+        releaseBatchBlobs();
     }
 
     @Override
     public long[] executeLargeBatch() throws SQLException {
         checkOpen();
-        if (parts != null) {
-            List<List<byte[]>> todo = new ArrayList<>(partsBatch);
-            partsBatch.clear();
-            return runBatch(todo.size(), i -> singleCount(runParts(todo.get(i))));
+        try {
+            if (parts != null) {
+                List<List<byte[]>> todo = new ArrayList<>(partsBatch);
+                partsBatch.clear();
+                return runBatch(todo.size(), i -> singleCount(runParts(todo.get(i))));
+            }
+            List<byte[]> todo = new ArrayList<>(batch);
+            batch.clear();
+            if (!todo.isEmpty() && returning == null && !catalog && conn.engine().hasBatches()) {
+                return nativeBatch(todo);
+            }
+            return runBatch(todo.size(), i -> runRow(todo.get(i)));
+        } finally {
+            releaseBatchBlobs();
         }
-        List<byte[]> todo = new ArrayList<>(batch);
-        batch.clear();
-        if (!todo.isEmpty() && returning == null && !catalog && conn.engine().hasBatches()) {
-            return nativeBatch(todo);
-        }
-        return runBatch(todo.size(), i -> runRow(todo.get(i)));
     }
 
     private long runRow(byte[] row) throws SQLException {
@@ -214,7 +262,7 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
     @Override
     public void clearParameters() throws SQLException {
         checkOpen();
-        Arrays.fill(params, UNSET);
+        releaseParams();
     }
 
     @Override
@@ -540,19 +588,52 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
         }
     }
 
+    /** Czyta do {@link StreamBlob#STREAM_MIN}; większe strumienie trafiają porcjami do {@link StreamBlob}. */
+    private Object readOrStream(InputStream in, long length) throws SQLException {
+        try {
+            if (length == 0) {
+                return new byte[0];
+            }
+            int limit = length < 0 ? StreamBlob.STREAM_MIN : (int) Math.min(length, StreamBlob.STREAM_MIN);
+            byte[] buf = new byte[limit];
+            int got = 0;
+            while (got < limit) {
+                int n = in.read(buf, got, limit - got);
+                if (n < 0) {
+                    return Arrays.copyOf(buf, got);
+                }
+                got += n;
+            }
+            if (length >= 0 && got >= length) {
+                return buf;
+            }
+            // sprawdź czy to już koniec przed alokacją uchwytu strumieniowego
+            int next = in.read();
+            if (next < 0) {
+                return buf;
+            }
+            byte[] initial = Arrays.copyOf(buf, got + 1);
+            initial[got] = (byte) next;
+            long remaining = length < 0 ? -1 : length - got - 1;
+            return StreamBlob.upload(conn.engine(), conn.handle(), initial, got + 1, in, remaining);
+        } catch (IOException e) {
+            throw new SQLException("cannot read the stream", "58030", e);
+        }
+    }
+
     @Override
     public void setBinaryStream(int i, InputStream x, int length) throws SQLException {
-        set(i, x == null ? null : readAll(x, length));
+        set(i, x == null ? null : readOrStream(x, length));
     }
 
     @Override
     public void setBinaryStream(int i, InputStream x, long length) throws SQLException {
-        set(i, x == null ? null : readAll(x, length));
+        set(i, x == null ? null : readOrStream(x, length));
     }
 
     @Override
     public void setBinaryStream(int i, InputStream x) throws SQLException {
-        set(i, x == null ? null : readAll(x, -1));
+        set(i, x == null ? null : readOrStream(x, -1));
     }
 
     @Override
@@ -613,7 +694,19 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
 
     @Override
     public void setBlob(int i, Blob x) throws SQLException {
-        set(i, x == null ? null : x.getBytes(1, (int) Math.min(x.length(), Integer.MAX_VALUE)));
+        if (x == null) {
+            set(i, null);
+        } else if (x instanceof JadeiteBlob jb) {
+            set(i, jb.toParam(conn.engine(), conn.handle()));
+        } else if (x.length() >= StreamBlob.STREAM_MIN) {
+            try (InputStream in = x.getBinaryStream()) {
+                set(i, readOrStream(in, x.length()));
+            } catch (IOException e) {
+                throw new SQLException("cannot read the stream", "58030", e);
+            }
+        } else {
+            set(i, x.getBytes(1, (int) x.length()));
+        }
     }
 
     @Override

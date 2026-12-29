@@ -151,6 +151,9 @@ final class Wire {
 
     // ---- zapis (parametry, ustawienia) ----
 
+    /** Referencja do strumieniowego BLOB-a po stronie silnika (protokół 28). */
+    record BlobRef(long handle, long length) {}
+
     /** Parametr bez typu, jak literał {@code '...'}: typ wyznacza miejsce w instrukcji (np. kolumna {@code jsonb}). */
     record Untyped(String text) {}
 
@@ -285,6 +288,8 @@ final class Wire {
                 u8(6).str(c.toString());
             } else if (o instanceof byte[] b) {
                 u8(7).bytes(b);
+            } else if (o instanceof StreamBlob sb) {
+                u8(33).u64(sb.handle());
             } else if (o instanceof float[] f) { // vector, jak PGvector z pgvector-java
                 u8(21).str(vectorText(f));
             } else if (o instanceof UUID u) {
@@ -515,6 +520,7 @@ final class Wire {
                 case 25 -> readArray();
                 case 28 -> readStruct();
                 case 32 -> new Money(BigDecimal.valueOf(b.getLong(), 2), readString());
+                case 33 -> new BlobRef(b.getLong(), b.getLong());
                 case 31 -> {
                     long us = b.getLong();
                     LocalTime t = us >= MICROS_PER_DAY ? LocalTime.MAX : LocalTime.ofNanoOfDay(us * 1000);

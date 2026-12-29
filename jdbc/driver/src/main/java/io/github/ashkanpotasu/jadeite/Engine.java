@@ -12,7 +12,7 @@ import java.util.function.Consumer;
  */
 interface Engine {
     /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs} (biblioteka natywna i TCP). */
-    int PROTOCOL = 27;
+    int PROTOCOL = 28;
 
     /** Flaga {@link #execute}: zapytanie {@code DatabaseMetaData} (widoki zmaterializowane w {@code information_schema}). */
     int CATALOG = 1;
@@ -23,7 +23,8 @@ interface Engine {
     // Rodzaje komunikatów TCP (klient → serwer); odpowiedź ma postać bufora biblioteki natywnej: [status][treść].
     int HANDSHAKE = 0, OPEN = 1, CLOSE = 2, EXECUTE = 3, FETCH = 4, CURSOR_CLOSE = 5, COMMIT = 6, ROLLBACK = 7,
             SET = 8, BACKUP = 9, CHANGE_PASSWORD = 10, CHECKPOINT = 11, LAST_COMMIT = 12, INDEXES = 13, PING = 14, CANCEL = 15, DESCRIBE = 16,
-            STOP_KEEP_ALIVE = 17, IMPORT = 18, NOTIFICATIONS = 19;
+            STOP_KEEP_ALIVE = 17, IMPORT = 18, NOTIFICATIONS = 19,
+            BLOB_CREATE = 20, BLOB_READ = 21, BLOB_WRITE = 22, BLOB_TRUNCATE = 23, BLOB_CLOSE = 24;
 
     // Kroki wczytywania skryptu (`importScript`)
     int IMPORT_START = 0, IMPORT_DATA = 1, IMPORT_END = 2, IMPORT_ABORT = 3;
@@ -86,6 +87,21 @@ interface Engine {
     Wire.Reader fetch(long cursor, int fetch) throws SQLException;
 
     void closeCursor(long cursor) throws SQLException;
+
+    /** Strumieniowy BLOB (protokół 28): tworzy zapisywalny uchwyt przypisany do połączenia. */
+    long blobCreate(long conn) throws SQLException;
+
+    /** Odczytuje do {@code len} bajtów (najwyżej 4 MiB) od {@code offset}. */
+    byte[] blobRead(long conn, long blob, long offset, int len) throws SQLException;
+
+    /** Zapisuje {@code data} od {@code offset} i zwraca nową długość BLOB-a. */
+    long blobWrite(long conn, long blob, long offset, byte[] data) throws SQLException;
+
+    /** Przycina zapisywalny BLOB do {@code newLen}. */
+    void blobTruncate(long conn, long blob, long newLen) throws SQLException;
+
+    /** Zamyka uchwyt strumieniowego BLOB-a. */
+    void blobClose(long conn, long blob) throws SQLException;
 
     List<Wire.Warning> commit(long conn) throws SQLException;
 

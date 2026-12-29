@@ -23,6 +23,191 @@ const OFF_DATA: usize = 24;
 /// Bajty danych na jednej stronie przepełnienia.
 pub const OVERFLOW_CAP: usize = PAGE_SIZE - OFF_DATA;
 
+/// Wspólne źródło bajtów dla strumieniowego dekodera kompresji ([`crate::compress::StreamDecoder`]).
+#[allow(dead_code)]
+pub(crate) trait ChunkRead {
+    fn read_chunk(&mut self, dst: &mut [u8]) -> Result<usize>;
+}
+
+impl ChunkRead for &[u8] {
+    fn read_chunk(&mut self, dst: &mut [u8]) -> Result<usize> {
+        let n = self.len().min(dst.len());
+        dst[..n].copy_from_slice(&self[..n]);
+        *self = &self[n..];
+        Ok(n)
+    }
+}
+
+/// Strumieniowy czytnik łańcucha przepełnienia – trzyma w pamięci tylko jedną stronę (4 KiB).
+#[allow(dead_code)]
+pub struct Reader<'a, P: PageRead + ?Sized> {
+    pager: &'a mut P,
+    next: PageId,
+    remaining: usize,
+    buf: [u8; PAGE_SIZE],
+    pos: usize,
+    end: usize,
+    total: usize,
+}
+
+#[allow(dead_code)]
+impl<'a, P: PageRead + ?Sized> Reader<'a, P> {
+    pub fn new(pager: &'a mut P, first: PageId, len: u32) -> Result<Self> {
+        let total = checked_len(pager, first, len)?;
+        Ok(Reader {
+            pager,
+            next: first,
+            remaining: total,
+            buf: [0u8; PAGE_SIZE],
+            pos: 0,
+            end: 0,
+            total,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.total
+    }
+
+    pub fn remaining(&self) -> usize {
+        (self.end - self.pos) + self.remaining
+    }
+
+    fn fill(&mut self) -> Result<bool> {
+        if self.pos < self.end {
+            return Ok(true);
+        }
+        if self.remaining == 0 {
+            return Ok(false);
+        }
+        let id = self.next;
+        self.pager.read_uncached(id, &mut self.buf)?;
+        let corrupt = |what: &str| Error::Corruption(format!("overflow page {id}: {what}"));
+        if self.buf[OFF_TYPE] != PageType::Overflow as u8 {
+            return Err(corrupt("not an overflow page"));
+        }
+        let used = get_u16(&self.buf, OFF_USED) as usize;
+        if used != self.remaining.min(OVERFLOW_CAP) {
+            return Err(corrupt("length does not match the value length"));
+        }
+        self.remaining -= used;
+        let next = get_u64(&self.buf, OFF_NEXT);
+        if self.remaining == 0 && next != 0 {
+            return Err(corrupt("chain longer than the value"));
+        }
+        self.next = next;
+        self.pos = OFF_DATA;
+        self.end = OFF_DATA + used;
+        Ok(true)
+    }
+
+    pub fn read_chunk(&mut self, dst: &mut [u8]) -> Result<usize> {
+        if dst.is_empty() || !self.fill()? {
+            return Ok(0);
+        }
+        let n = (self.end - self.pos).min(dst.len());
+        dst[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+
+    pub fn skip(&mut self, mut n: usize) -> Result<usize> {
+        let mut skipped = 0;
+        while n > 0 && self.fill()? {
+            let take = (self.end - self.pos).min(n);
+            self.pos += take;
+            skipped += take;
+            n -= take;
+        }
+        Ok(skipped)
+    }
+}
+
+impl<P: PageRead + ?Sized> ChunkRead for Reader<'_, P> {
+    fn read_chunk(&mut self, dst: &mut [u8]) -> Result<usize> {
+        Reader::read_chunk(self, dst)
+    }
+}
+
+impl<P: PageRead + ?Sized> std::io::Read for Reader<'_, P> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read_chunk(buf).map_err(|e| match e {
+            Error::Io(io) => io,
+            other => std::io::Error::other(other.to_string()),
+        })
+    }
+}
+
+/// Strumieniowy pisarz łańcucha przepełnienia – przydziela i zapisuje kolejne strony w miarę napływu danych.
+#[allow(dead_code)]
+pub struct Writer<'a, P: PageWrite + ?Sized> {
+    pager: &'a mut P,
+    first: Option<PageId>,
+    cur: Option<PageId>,
+    buf: [u8; OVERFLOW_CAP],
+    used: usize,
+    total: usize,
+}
+
+#[allow(dead_code)]
+impl<'a, P: PageWrite + ?Sized> Writer<'a, P> {
+    pub fn new(pager: &'a mut P) -> Self {
+        Writer { pager, first: None, cur: None, buf: [0u8; OVERFLOW_CAP], used: 0, total: 0 }
+    }
+
+    fn flush_page(&mut self, next: PageId) -> Result<PageId> {
+        let id = match self.cur {
+            Some(id) => id,
+            None => {
+                let id = self.pager.allocate()?;
+                self.first = Some(id);
+                id
+            }
+        };
+        let page = self.pager.overwrite(id)?;
+        page.fill(0);
+        page[OFF_TYPE] = PageType::Overflow as u8;
+        put_u16(page, OFF_USED, self.used as u16);
+        put_u64(page, OFF_NEXT, next);
+        page[OFF_DATA..OFF_DATA + self.used].copy_from_slice(&self.buf[..self.used]);
+        self.used = 0;
+        Ok(id)
+    }
+
+    pub fn write_all(&mut self, mut data: &[u8]) -> Result<()> {
+        let new_total = self.total.saturating_add(data.len());
+        if new_total > crate::MAX_VALUE_SIZE {
+            return Err(Error::ValueTooLarge { len: new_total, max: crate::MAX_VALUE_SIZE });
+        }
+        while !data.is_empty() {
+            if self.used == OVERFLOW_CAP {
+                let next = self.pager.allocate()?;
+                self.flush_page(next)?;
+                self.cur = Some(next);
+            }
+            if self.cur.is_none() {
+                let id = self.pager.allocate()?;
+                self.first = Some(id);
+                self.cur = Some(id);
+            }
+            let space = OVERFLOW_CAP - self.used;
+            let take = space.min(data.len());
+            self.buf[self.used..self.used + take].copy_from_slice(&data[..take]);
+            self.used += take;
+            self.total += take;
+            data = &data[take..];
+        }
+        Ok(())
+    }
+
+    /// Zamyka łańcuch i zwraca `(pierwsza strona, długość)`. Wymaga zapisania co najmniej 1 bajtu.
+    pub fn finish(mut self) -> Result<(PageId, u32)> {
+        debug_assert!(self.total > 0);
+        let last = self.flush_page(0)?;
+        Ok((self.first.unwrap_or(last), self.total as u32))
+    }
+}
+
 /// Zapisuje wartość w nowym łańcuchu stron. Zwraca numer pierwszej strony.
 pub fn write<P: PageWrite + ?Sized>(pager: &mut P, data: &[u8]) -> Result<PageId> {
     debug_assert!(!data.is_empty());
@@ -203,5 +388,50 @@ mod tests {
         assert_corrupt(read(&mut p, 0, len));
         assert!(matches!(free(&mut p, first, len + 1), Err(Error::Corruption(_))));
         assert_eq!(read(&mut p, first, len).unwrap().len(), len as usize); // nic nie zostało zwolnione
+    }
+
+    #[test]
+    fn streaming_writer_and_reader_match_bulk() {
+        let pager = new_pager();
+        let mut p = pager.begin().unwrap();
+        let data: Vec<u8> = (0..3 * OVERFLOW_CAP + 777).map(|i| (i * 31 + 7) as u8).collect();
+        let mut w = Writer::new(&mut p);
+        for chunk in data.chunks(500) {
+            w.write_all(chunk).unwrap();
+        }
+        let (first, len) = w.finish().unwrap();
+        assert_eq!(len as usize, data.len());
+        assert_eq!(read(&mut p, first, len).unwrap(), data);
+
+        let mut r = Reader::new(&mut p, first, len).unwrap();
+        assert_eq!(r.len(), data.len());
+        let mut out = Vec::new();
+        let mut buf = [0u8; 333];
+        loop {
+            let n = r.read_chunk(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(r.remaining(), 0);
+        assert_eq!(out, data);
+
+        // `skip` przez granice stron
+        let mut r = Reader::new(&mut p, first, len).unwrap();
+        let skip_n = OVERFLOW_CAP + 123;
+        assert_eq!(r.skip(skip_n).unwrap(), skip_n);
+        let mut tail = Vec::new();
+        std::io::Read::read_to_end(&mut r, &mut tail).unwrap();
+        assert_eq!(tail, data[skip_n..]);
+
+        // wykrywanie uszkodzenia ostatniej strony w strumieniu
+        let second = get_u64(p.read(first).unwrap(), OFF_NEXT);
+        p.write(second).unwrap()[OFF_TYPE] = PageType::Leaf as u8;
+        let mut r = Reader::new(&mut p, first, len).unwrap();
+        let mut tmp = vec![0u8; data.len()];
+        assert!(matches!(r.read_chunk(&mut tmp), Err(Error::Corruption(_)) | Ok(_)));
+        let err = (0..10).find_map(|_| r.read_chunk(&mut tmp).err());
+        assert!(matches!(err, Some(Error::Corruption(_))));
     }
 }

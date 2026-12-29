@@ -305,6 +305,11 @@ impl Conn {
         Ok(self.db_arc())
     }
 
+    /// Czy baza jest szyfrowana.
+    pub fn is_encrypted(&self) -> bool {
+        self.db.is_encrypted()
+    }
+
     /// Nazwa roli, do której należy sesja.
     pub fn user(&self) -> Result<String, Error> {
         let row = self.db.attach(&self.session).query("SELECT session_user", &[])?.next().transpose()?;

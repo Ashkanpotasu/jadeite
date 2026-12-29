@@ -2194,3 +2194,25 @@ Format pliku podniesiony z `31` do `32`, protokół bez zmian (`27`), bez nowych
   - Nowy plik integracyjny `core/tests/gin_postings.rs` (4 testy: wszystkie 9 klas operatorów i indeksy wielokolumnowe z `UPDATE`/`DELETE`/`VACUUM`/`REINDEX`, różne typy klucza głównego i kolejność budowy, 4 wątki z `concurrent_writes = true`, zgodność wsteczna `format14.jdt` + `REINDEX` + rozmiar `< 120` stron dla 10 tys. dokumentów).
   - Zaktualizowane asercje wersji formatu (`31 → 32`) w `core/tests/special_values.rs` i `core/tests/sql.rs`.
   - Przy okazji naprawiono rzadki błąd harmonogramu w `28b` (`sql::hnsw::tests::parallel_build_distant_groups_stay_reachable`, `repair_layer0` w `core/src/sql/hnsw/build.rs` łączy teraz nieosiągalny węzeł z maksymalnie `min(m, 4)` najbliższymi osiągalnymi sąsiadami, a test sprawdza 100% osiągalności i przybliżony recall ≥ 90%).
+
+## 28d: strumieniowe BLOB-y (29 grudnia 2026)
+
+Protokół podniesiony z `27` do `28`, format pliku bez zmian (`32`), bez nowych zależności.
+
+- **Prymitywy strumieniowe w rdzeniu (`core/src/overflow.rs`, `compress.rs`, `btree.rs`, `blob.rs`, `pager.rs`, `lib.rs`):**
+  - `overflow::{ChunkRead, Reader, Writer}` — strumieniowy odczyt (`skip`, weryfikacja długości i łańcucha) oraz zapis stron przepełnienia strona po stronie.
+  - `compress::{StreamDecoder, pack_chunked}` — strumieniowe kodowanie i dekodowanie bloków LZ4 po `256 KiB` bez trzymania całej wartości w pamięci.
+  - `btree::{ValueReader, BTree::get_reader, BTree::insert_from}` — strumieniowy odczyt i zapis wpisów w B+drzewie (wspólny pomocnik `place_and_split` z `insert_with`).
+  - `core/src/blob.rs` (`BlobBuffer`, próg `SPILL_THRESHOLD = 2 MiB`): w pamięci do 2 MiB, powyżej plik tymczasowy `jadeite-blob-*` w blokach `64 KiB` (dla bazy szyfrowanej `XAES-256-GCM` ze świeżym nonce przy każdym zapisie bloku), obsługa zapisu/odczytu pod dowolnym offsetem, `truncate`, `Drop` usuwający plik tymczasowy.
+- **FFI i protokół 28 (`ffi/src/lib.rs`, `wire.rs`, `conn.rs`):**
+  - `Handle::Blob(Arc<Mutex<BlobEntry>>)` śledzony w `Running::blobs` (sprawdzanie właściciela połączenia, automatyczne sprzątanie przy `jd_close`).
+  - Tag `33`: w wynikach `bytea >= 256 KiB` (`STREAM_BLOB_MIN`) zwracane jako `[33][handle u64][len u64]` bez kopiowania do bufora odpowiedzi; w parametrach `[33][handle u64]` (`In::params_with` / `In::params_into_with`; `jd_describe` sprawdza sam uchwyt w O(1)).
+  - 5 nowych funkcji FFI (`jd_blob_create`, `jd_blob_read`, `jd_blob_write`, `jd_blob_truncate`, `jd_blob_close`, `jd_call` `22..=26`, komunikaty TCP `20..=24`, maks. porcja odczytu `4 MiB`).
+- **JDBC i serwer (`Engine.java`, `Native.java`, `LocalEngine.java`, `RemoteEngine.java`, `JadeiteServer.java`, `Wire.java`, `StreamBlob.java`, `JadeiteBlob.java`, `JadeiteConnection.java`, `JadeiteResultSet.java`, `JadeitePreparedStatement.java`):**
+  - `StreamBlob` (licznik odwołań + `Cleaner`, porcje `256 KiB`, leniwy `ChunkInputStream` z O(1) `skip`, pętla odczytu powyżej `4 MiB`, `upload`, `copyTo`).
+  - `JadeiteBlob` automatycznie awansuje z pamięci do `StreamBlob` powyżej `256 KiB`, buforuje zapis w `setBinaryStream`, szuka wzorca (`position`) porcjami i wykonuje copy-on-write przy modyfikacji read-only uchwytu z wyniku.
+  - `JadeiteResultSet` strumieniuje `getBinaryStream` i `getBlob`, zwalnia porcję uchwytów w `next()`/`finish()`/`close()` (bez psucia `makeScrollable()`/`loadAll()`), obsługuje `getObject(i, InputStream.class)`.
+  - `JadeitePreparedStatement` przesyła strumienie ≥ `256 KiB` przez `StreamBlob.upload` i zwalnia uchwyty w `set`/`clearParameters`/`clearBatch`/`executeLargeBatch`/`close`.
+- **Testy:**
+  - Nowe testy jednostkowe: `overflow::tests::streaming_writer_and_reader_match_bulk`, `compress::tests::stream_encoder_and_decoder_roundtrip`, `btree::tests::stream_insert_and_get_reader_roundtrip`, `blob::tests::*`, `ffi::tests::streamed_blobs_round_trip_and_cleanup` (razem 18/18 `core` + 19/19 `ffi`).
+  - Rozszerzony `LobTest.java`: `streamingEmbedded`, `streamingEncrypted`, `streamingOverTcp`, `tcpDisconnectCleansUpBlobs` (5 MiB+, `skip`, wycinki, `position`, copy-on-write, batch, `TYPE_SCROLL_INSENSITIVE`, sprawdzenie braku resztkowych plików tymczasowych `jadeite-blob-*`).

@@ -320,6 +320,11 @@ impl LeafMemos {
 pub(crate) trait PageWrite: PageRead {
     /// Czy nowe duże wartości mają być kompresowane.
     fn compression(&self) -> bool;
+    /// Czy bieżąca transakcja zapisuje logiczny dziennik brudnopisu (`concurrent_writes`).
+    #[allow(dead_code)]
+    fn is_logging(&self) -> bool {
+        false
+    }
     /// Strona do zmiany w miejscu (kopia prywatna transakcji).
     fn write(&mut self, id: PageId) -> Result<&mut PageBuf>;
     /// Strona do całkowitego nadpisania (bez czytania starej treści).
@@ -455,6 +460,9 @@ impl<P: PageWrite + ?Sized> PageWrite for NoLog<'_, P> {
 impl<T: PageWrite + ?Sized> PageWrite for &mut T {
     fn compression(&self) -> bool {
         (**self).compression()
+    }
+    fn is_logging(&self) -> bool {
+        (**self).is_logging()
     }
     fn note_sequence(&mut self, id: u32, state: SequenceBytes) -> bool {
         (**self).note_sequence(id, state)
@@ -1302,6 +1310,11 @@ impl Pager {
     /// Postać stron na dysku (zwykła albo zaszyfrowana).
     pub fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    /// Czy baza jest szyfrowana.
+    pub fn is_encrypted(&self) -> bool {
+        self.layout.is_encrypted()
     }
 
     /// Kopia aktualnego bloku klucza (`None` = baza niezaszyfrowana).
@@ -2530,6 +2543,10 @@ impl PageRead for WriteView<'_> {
 impl PageWrite for WriteView<'_> {
     fn compression(&self) -> bool {
         self.pager.compression
+    }
+
+    fn is_logging(&self) -> bool {
+        self.log.is_some()
     }
 
     fn note_sequence(&mut self, id: u32, state: SequenceBytes) -> bool {

@@ -6,9 +6,12 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.Writer;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Blob;
 import java.sql.Clob;
@@ -22,19 +25,35 @@ import java.sql.Statement;
 import java.sql.Types;
 import java.util.Arrays;
 import java.util.Random;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 
-/** {@code Blob} i {@code Clob} nad kolumnami {@code bytea} i {@code text}. */
+/** {@code Blob} i {@code Clob} nad kolumnami {@code bytea} i {@code text}, w tym strumieniowe BLOB-y (protokół 28). */
 class LobTest {
     private static void state(String expected, Executable e) {
         assertEquals(expected, assertThrows(SQLException.class, e).getSQLState());
     }
 
+    private static byte[] pattern(int len, long seed) {
+        byte[] data = new byte[len];
+        new Random(seed).nextBytes(data);
+        return data;
+    }
+
+    private static void assertNoBlobTempFiles() throws IOException {
+        Path tmp = Path.of(System.getProperty("java.io.tmpdir"));
+        long pid = ProcessHandle.current().pid();
+        String prefix = "jadeite-blob-" + pid + "-";
+        try (Stream<Path> files = Files.list(tmp)) {
+            long leftover = files.map(p -> p.getFileName().toString()).filter(n -> n.startsWith(prefix)).count();
+            assertEquals(0, leftover, "leftover jadeite-blob temp files for pid " + pid);
+        }
+    }
+
     private static void roundTrip(Connection c) throws SQLException, IOException {
-        byte[] big = new byte[3_000_000];
-        new Random(7).nextBytes(big);
+        byte[] big = pattern(3_000_000, 7);
         try (Statement s = c.createStatement()) {
             s.execute("CREATE TABLE l (id INT PRIMARY KEY, b BYTEA, t TEXT)");
         }
@@ -62,6 +81,7 @@ class LobTest {
             p.setBlob(2, (Blob) null);
             p.setClob(3, (Clob) null);
             p.executeUpdate();
+            b.free();
         }
         try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT b, t, id FROM l ORDER BY id")) {
             Blob kept = null;
@@ -83,10 +103,103 @@ class LobTest {
             assertEquals("3", rs.getClob(3).getSubString(1, 5));
             state("22003", () -> rs.getBlob(3));
             assertEquals(big.length, kept.length()); // działa po przejściu dalej
+            kept.free();
         }
         try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT b FROM l WHERE id = 1")) {
             rs.next();
             state("22003", () -> rs.getClob(1));
+        }
+    }
+
+    private static void streamingScenario(Connection c) throws SQLException, IOException {
+        byte[] large = pattern(5 * 1024 * 1024 + 1234, 42); // > 2 MiB: wymusza plik tymczasowy
+        byte[] marker = new byte[] {0x0A, 0x7F, (byte) 0xE3, 0x11, 0x55, (byte) 0xC9};
+        int markerPos = 3 * 1024 * 1024 - 2; // przekracza granicę bloku i porcji
+        System.arraycopy(marker, 0, large, markerPos, marker.length);
+
+        try (Statement s = c.createStatement()) {
+            s.execute("CREATE TABLE sb (id INT PRIMARY KEY, data BYTEA)");
+        }
+        // setBinaryStream bez długości, z długością oraz setBlob(InputStream)
+        try (PreparedStatement p = c.prepareStatement("INSERT INTO sb VALUES (?, ?)")) {
+            p.setInt(1, 1);
+            p.setBinaryStream(2, new ByteArrayInputStream(large));
+            assertEquals(2, p.getParameterMetaData().getParameterCount());
+            p.executeUpdate();
+            // ponowne wykonanie z tym samym parametrem strumieniowym
+            p.setInt(1, 2);
+            p.executeUpdate();
+
+            p.setInt(1, 3);
+            p.setBinaryStream(2, new ByteArrayInputStream(large), 600_000L);
+            p.executeUpdate();
+
+            p.setInt(1, 4);
+            p.setBlob(2, new ByteArrayInputStream(large), 700_000L);
+            p.executeUpdate();
+
+            // batch z wieloma strumieniowymi BLOB-ami
+            p.setInt(1, 5);
+            p.setBinaryStream(2, new ByteArrayInputStream(large, 0, 400_000));
+            p.addBatch();
+            p.setInt(1, 6);
+            p.setBinaryStream(2, new ByteArrayInputStream(large, 1000, 450_000));
+            p.addBatch();
+            assertArrayEquals(new int[] {1, 1}, p.executeBatch());
+        }
+
+        // weryfikacja odczytu strumieniowego, skip, wycinków, position i copy-on-write
+        try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT id, data FROM sb ORDER BY id")) {
+            assertTrue(rs.next());
+            assertEquals(1, rs.getInt(1));
+            try (InputStream in = rs.getBinaryStream(2)) {
+                assertArrayEquals(large, in.readAllBytes());
+            }
+            try (InputStream in = rs.getObject(2, InputStream.class)) {
+                assertEquals(markerPos, in.skip(markerPos));
+                assertArrayEquals(marker, in.readNBytes(marker.length));
+            }
+            Blob b = rs.getBlob(2);
+            assertEquals(large.length, b.length());
+            assertEquals(markerPos + 1L, b.position(marker, 1));
+            assertEquals(-1, b.position(marker, markerPos + 2L));
+            try (InputStream sub = b.getBinaryStream(markerPos + 1L, marker.length)) {
+                assertArrayEquals(marker, sub.readAllBytes());
+            }
+            assertArrayEquals(marker, b.getBytes(markerPos + 1L, marker.length));
+            assertArrayEquals(large, rs.getBytes(2));
+            // modyfikacja Bloba nie zmienia wiersza w ResultSet (copy-on-write)
+            b.setBytes(1, new byte[] {0, 1, 2, 3});
+            b.truncate(100);
+            assertEquals(100, b.length());
+            assertEquals(large.length, rs.getBlob(2).length());
+            assertArrayEquals(Arrays.copyOfRange(large, 0, 10), rs.getBlob(2).getBytes(1, 10));
+            b.free();
+
+            // iteracja po pozostałych wierszach bez wycieku uchwytów
+            assertTrue(rs.next());
+            assertArrayEquals(large, rs.getObject(2, Blob.class).getBytes(1, large.length));
+            assertTrue(rs.next());
+            assertArrayEquals(Arrays.copyOfRange(large, 0, 600_000), rs.getBytes(2));
+            assertTrue(rs.next());
+            assertArrayEquals(Arrays.copyOfRange(large, 0, 700_000), rs.getBytes(2));
+            assertTrue(rs.next());
+            assertArrayEquals(Arrays.copyOfRange(large, 0, 400_000), rs.getBytes(2));
+            assertTrue(rs.next());
+            assertArrayEquals(Arrays.copyOfRange(large, 1000, 451_000), rs.getBytes(2));
+        }
+
+        // wynik przewijany (TYPE_SCROLL_INSENSITIVE) nad strumieniowymi BLOB-ami
+        try (Statement s = c.createStatement(ResultSet.TYPE_SCROLL_INSENSITIVE, ResultSet.CONCUR_READ_ONLY);
+                ResultSet rs = s.executeQuery("SELECT id, data FROM sb ORDER BY id")) {
+            assertTrue(rs.last());
+            assertEquals(6, rs.getInt(1));
+            try (InputStream in = rs.getBinaryStream(2)) {
+                assertArrayEquals(Arrays.copyOfRange(large, 1000, 451_000), in.readAllBytes());
+            }
+            assertTrue(rs.first());
+            assertEquals(1, rs.getInt(1));
+            assertArrayEquals(large, rs.getBlob(2).getBytes(1, large.length));
         }
     }
 
@@ -95,6 +208,24 @@ class LobTest {
         try (Connection c = DriverManager.getConnection("jdbc:jadeite:mem:")) {
             roundTrip(c);
         }
+        assertNoBlobTempFiles();
+    }
+
+    @Test
+    void streamingEmbedded() throws SQLException, IOException {
+        try (Connection c = DriverManager.getConnection("jdbc:jadeite:mem:")) {
+            streamingScenario(c);
+        }
+        assertNoBlobTempFiles();
+    }
+
+    @Test
+    void streamingEncrypted(@TempDir Path dir) throws SQLException, IOException {
+        Path db = dir.resolve("enc.jdt");
+        try (Connection c = DriverManager.getConnection("jdbc:jadeite:" + db + ";password=secret")) {
+            streamingScenario(c);
+        }
+        assertNoBlobTempFiles();
     }
 
     @Test
@@ -106,6 +237,37 @@ class LobTest {
         } finally {
             server.stop();
         }
+        assertNoBlobTempFiles();
+    }
+
+    @Test
+    void streamingOverTcp(@TempDir Path dir) throws SQLException, IOException {
+        JadeiteServer server = new JadeiteServer(0, dir);
+        server.start();
+        try (Connection c = DriverManager.getConnection("jdbc:jadeite:tcp://127.0.0.1:" + server.port() + "/s.jdt")) {
+            streamingScenario(c);
+        } finally {
+            server.stop();
+        }
+        assertNoBlobTempFiles();
+    }
+
+    @Test
+    void tcpDisconnectCleansUpBlobs(@TempDir Path dir) throws SQLException, IOException {
+        JadeiteServer server = new JadeiteServer(0, dir);
+        server.start();
+        byte[] large = pattern(3 * 1024 * 1024, 99);
+        try (Connection c = DriverManager.getConnection("jdbc:jadeite:tcp://127.0.0.1:" + server.port() + "/leak.jdt")) {
+            Blob b = c.createBlob();
+            try (OutputStream out = b.setBinaryStream(1)) {
+                out.write(large);
+            }
+            // celowo bez b.free() – zamknięcie połączenia/serwera musi posprzątać plik tymczasowy
+            assertEquals(large.length, b.length());
+        } finally {
+            server.stop();
+        }
+        assertNoBlobTempFiles();
     }
 
     @Test

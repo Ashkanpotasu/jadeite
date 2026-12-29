@@ -704,7 +704,7 @@ public final class JadeiteConnection implements Connection {
     @Override
     public Blob createBlob() throws SQLException {
         checkOpen();
-        return new JadeiteBlob(new byte[0]);
+        return JadeiteBlob.forConnection(engine, handle);
     }
 
     @Override

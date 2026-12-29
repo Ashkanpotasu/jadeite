@@ -20,6 +20,7 @@
 //! ```text
 //! 28 tekst bez typu, napis | 29 chwila z Javy [wartość w czasie lokalnym JVM][ta sama chwila: mikrosekundy UTC i64]
 //! 30 tablica enumów [nazwa typu napis][ndims u8][ndims × (len u32, lower i32)][elementy: 0 NULL albo 6/27 napis]
+//! 33 uchwyt strumieniowego BLOB-a [handle u64] (w odpowiedziach [handle u64][długość u64])
 //! ```
 //! Typ kolumny: bajt rodzaju + parametry.
 //! ```text
@@ -540,14 +541,27 @@ impl<'a> In<'a> {
     }
 
     /// Lista parametrów: `[n u32][wartości]`.
+    #[cfg(test)]
     pub fn params(&mut self) -> Result<Params, Error> {
+        self.params_with(|_| Err(protocol("blob handle requires a connection")))
+    }
+
+    /// Jak [`In::params`], ale pozwala rozstrzygać uchwyty strumieniowych BLOB-ów (tag `33`).
+    pub fn params_with(&mut self, resolve_blob: impl FnMut(u64) -> Result<Value, Error>) -> Result<Params, Error> {
         let mut out = Params { values: Vec::new(), open: Vec::new() };
-        self.params_into(&mut out)?;
+        self.params_into_with(&mut out, resolve_blob)?;
         Ok(out)
     }
 
     /// Jak [`In::params`], ale wypełnia podany bufor (wsad bez alokacji listy na wiersz).
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn params_into(&mut self, params: &mut Params) -> Result<(), Error> {
+        self.params_into_with(params, |_| Err(protocol("blob handle requires a connection")))
+    }
+
+    /// Jak [`In::params_into`], z obsługą uchwytów strumieniowych BLOB-ów (tag `33`).
+    pub fn params_into_with(&mut self, params: &mut Params, mut resolve_blob: impl FnMut(u64) -> Result<Value, Error>) -> Result<(), Error> {
         let n = self.u32()? as usize;
         // każda wartość to co najmniej 1 bajt – ochrona przed ogromną alokacją ze złej długości
         if n > self.buf.len() {
@@ -606,6 +620,12 @@ impl<'a> In<'a> {
                         items.push(item);
                     }
                     Open::Array { type_name, dims, items }
+                }
+                [33, ..] => {
+                    self.u8()?;
+                    let id = u64::from_le_bytes(self.array()?);
+                    params.values.push(resolve_blob(id)?);
+                    continue;
                 }
                 _ => {
                     params.values.push(self.value()?);

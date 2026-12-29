@@ -171,6 +171,31 @@ final class RemoteEngine implements Engine {
     }
 
     @Override
+    public long blobCreate(long conn) throws SQLException {
+        return request(new Wire.Writer().u8(BLOB_CREATE).u64(conn)).readLong();
+    }
+
+    @Override
+    public byte[] blobRead(long conn, long blob, long offset, int len) throws SQLException {
+        return request(new Wire.Writer().u8(BLOB_READ).u64(conn).u64(blob).u64(offset).u32(len)).readBytes();
+    }
+
+    @Override
+    public long blobWrite(long conn, long blob, long offset, byte[] data) throws SQLException {
+        return request(new Wire.Writer().u8(BLOB_WRITE).u64(conn).u64(blob).u64(offset).bytes(data)).readLong();
+    }
+
+    @Override
+    public void blobTruncate(long conn, long blob, long newLen) throws SQLException {
+        request(new Wire.Writer().u8(BLOB_TRUNCATE).u64(conn).u64(blob).u64(newLen));
+    }
+
+    @Override
+    public void blobClose(long conn, long blob) throws SQLException {
+        request(new Wire.Writer().u8(BLOB_CLOSE).u64(conn).u64(blob));
+    }
+
+    @Override
     public List<Wire.Warning> commit(long conn) throws SQLException {
         return request(new Wire.Writer().u8(COMMIT).u64(conn)).readWarnings();
     }

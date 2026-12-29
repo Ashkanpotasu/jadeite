@@ -144,6 +144,18 @@ final class JadeiteResultSet implements ResultSet {
         this.maxRows = 0;
     }
 
+    private void releaseBatch() {
+        for (Object[] r : rows) {
+            for (Object v : r) {
+                if (v instanceof StreamBlob sb) {
+                    sb.release();
+                }
+            }
+        }
+        rows.clear();
+        index = -1;
+    }
+
     private void readBatch(Wire.Reader r) throws SQLException {
         rows.clear();
         index = -1;
@@ -151,7 +163,11 @@ final class JadeiteResultSet implements ResultSet {
         for (int i = 0; i < n; i++) {
             Object[] values = new Object[columns.length];
             for (int c = 0; c < values.length; c++) {
-                values[c] = r.readValue();
+                Object v = r.readValue();
+                if (v instanceof Wire.BlobRef ref) {
+                    v = new StreamBlob(engine, stmt.conn.handle(), ref.handle(), false, ref.length());
+                }
+                values[c] = v;
             }
             rows.add(values);
         }
@@ -265,6 +281,7 @@ final class JadeiteResultSet implements ResultSet {
             if (cursor == 0) {
                 return finish();
             }
+            releaseBatch();
             readBatch(engine.fetch(cursor, fetch));
             if (rows.isEmpty()) {
                 return finish();
@@ -278,7 +295,7 @@ final class JadeiteResultSet implements ResultSet {
     private boolean finish() {
         afterLast = true;
         row = null;
-        rows.clear();
+        releaseBatch();
         closeCursor();
         return false;
     }
@@ -309,7 +326,7 @@ final class JadeiteResultSet implements ResultSet {
             return;
         }
         closed = true;
-        rows.clear();
+        releaseBatch();
         row = null;
         if (cleanable != null) {
             cleanable.clean();
@@ -446,7 +463,8 @@ final class JadeiteResultSet implements ResultSet {
     }
 
     private static SQLException bad(String type, Object v) {
-        return new SQLDataException("Bad value for type " + type + " : " + Wire.text(v), "22003");
+        String shown = v instanceof StreamBlob sb ? "<blob " + sb.length() + " bytes>" : Wire.text(v);
+        return new SQLDataException("Bad value for type " + type + " : " + shown, "22003");
     }
 
     /** Wartość kolumny; kwota {@code money} jako liczba, niezależnie od waluty w jej tekście. */
@@ -465,7 +483,8 @@ final class JadeiteResultSet implements ResultSet {
 
     @Override
     public String getString(int i) throws SQLException {
-        return Wire.text(value(i));
+        Object v = value(i);
+        return v instanceof StreamBlob sb ? Wire.text(sb.readAll()) : Wire.text(v);
     }
 
     @Override
@@ -627,7 +646,13 @@ final class JadeiteResultSet implements ResultSet {
     @Override
     public byte[] getBytes(int i) throws SQLException {
         Object v = value(i);
-        return v == null ? null : v instanceof byte[] b ? b.clone() : Wire.text(v).getBytes(StandardCharsets.UTF_8);
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof StreamBlob sb) {
+            return sb.readAll();
+        }
+        return v instanceof byte[] b ? b.clone() : Wire.text(v).getBytes(StandardCharsets.UTF_8);
     }
 
     // ---- daty i czas ----
@@ -769,6 +794,9 @@ final class JadeiteResultSet implements ResultSet {
         if (v instanceof String name && Wire.isText(columns[i - 1], "refcursor")) {
             return cursor(name);
         }
+        if (v instanceof StreamBlob sb) {
+            return sb.readAll();
+        }
         return jdbcObject(v);
     }
 
@@ -875,6 +903,8 @@ final class JadeiteResultSet implements ResultSet {
             out = getBytes(i);
         } else if (type == Blob.class) {
             out = getBlob(i);
+        } else if (type == InputStream.class) {
+            out = getBinaryStream(i);
         } else if (type == Clob.class || type == NClob.class) {
             out = getNClob(i);
         } else if (type == SQLXML.class) {
@@ -999,8 +1029,15 @@ final class JadeiteResultSet implements ResultSet {
 
     @Override
     public InputStream getBinaryStream(int i) throws SQLException {
-        byte[] b = getBytes(i);
-        return b == null ? null : new ByteArrayInputStream(b);
+        Object v = value(i);
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof StreamBlob sb) {
+            return sb.openInputStream(0, sb.length());
+        }
+        byte[] b = v instanceof byte[] bytes ? bytes.clone() : Wire.text(v).getBytes(StandardCharsets.UTF_8);
+        return new ByteArrayInputStream(b);
     }
 
     @Override
@@ -1043,6 +1080,9 @@ final class JadeiteResultSet implements ResultSet {
         if (v == null) {
             return null;
         }
+        if (v instanceof StreamBlob sb) {
+            return JadeiteBlob.fromStream(sb.retain());
+        }
         if (v instanceof byte[] b) {
             return new JadeiteBlob(b.clone());
         }
@@ -1060,7 +1100,7 @@ final class JadeiteResultSet implements ResultSet {
         if (v == null) {
             return null;
         }
-        if (v instanceof byte[]) {
+        if (v instanceof byte[] || v instanceof StreamBlob) {
             throw new SQLDataException("cannot read a value of type bytea as a Clob", "22003");
         }
         return new JadeiteClob(Wire.text(v));

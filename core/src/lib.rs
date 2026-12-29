@@ -34,6 +34,7 @@
 mod advisory;
 mod notify;
 mod backup;
+mod blob;
 mod btree;
 mod cache;
 mod compress;
@@ -75,6 +76,8 @@ pub use restore::{RestoreOptions, Restored, Until, prune_archive, restore};
 pub use error::{Error, Result, SqlError};
 pub use page::PAGE_SIZE;
 pub use script::{ImportOptions, Imported, Skipped};
+#[doc(hidden)]
+pub use blob::BlobBuffer;
 #[doc(hidden)]
 pub use script::Loader;
 pub use notify::Notification;
@@ -244,6 +247,12 @@ impl Db {
     /// ```
     pub fn memory() -> Result<Db> {
         Self::memory_with(Options::default())
+    }
+
+    /// Czy baza jest szyfrowana.
+    #[doc(hidden)]
+    pub fn is_encrypted(&self) -> bool {
+        self.pager.is_encrypted()
     }
 
     /// Jak [`Db::memory`], z opcjami. `password` i `wal_archive` nie mają tu sensu (nic nie trafia na dysk)

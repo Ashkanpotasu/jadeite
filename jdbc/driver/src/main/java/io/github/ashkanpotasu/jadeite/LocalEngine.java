@@ -76,6 +76,31 @@ final class LocalEngine implements Engine {
     }
 
     @Override
+    public long blobCreate(long conn) throws SQLException {
+        return Native.blobCreate(conn);
+    }
+
+    @Override
+    public byte[] blobRead(long conn, long blob, long offset, int len) throws SQLException {
+        return Native.blobRead(conn, blob, offset, len);
+    }
+
+    @Override
+    public long blobWrite(long conn, long blob, long offset, byte[] data) throws SQLException {
+        return Native.blobWrite(conn, blob, offset, data);
+    }
+
+    @Override
+    public void blobTruncate(long conn, long blob, long newLen) throws SQLException {
+        Native.blobTruncate(conn, blob, newLen);
+    }
+
+    @Override
+    public void blobClose(long conn, long blob) throws SQLException {
+        Native.blobClose(conn, blob);
+    }
+
+    @Override
     public List<Wire.Warning> commit(long conn) throws SQLException {
         return Native.commit(conn).readWarnings();
     }

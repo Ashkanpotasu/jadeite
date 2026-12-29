@@ -140,8 +140,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   expressions and `ILIKE` reject such collations, as in PostgreSQL.
 - **SQL/JSON** (0.11.0): `RETURNING` and the columns of `JSON_TABLE` do not accept the row type of a table. A column of a table whose row type a view uses (`jsonb_populate_record(NULL::my_table, ...)`) cannot be renamed while the view exists (`0A000`).
 - **`SET`** supports `search_path` (0.10.0), `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0), `lc_monetary` (0.13.0), `default_text_search_config` (0.14.0), `work_mem` and `maintenance_work_mem` (0.16.0), and the `hnsw.*` parameters.
-- **Size limits:** a primary key or index key is at most 512 bytes; a value is at most 1 GiB and is held in memory
-  whole (no BLOB streaming).
+- **Size limits:** a primary key or index key is at most 512 bytes; a value is at most 1 GiB. `BYTEA`/`Blob` values stream in chunks over FFI and TCP (`InputStream`/`OutputStream`, `Blob.getBinaryStream`, `setBinaryStream`, since 0.16.0); staged buffers above 2 MiB spill to temporary files (encrypted when the database is encrypted).
 
 ## Indexes
 

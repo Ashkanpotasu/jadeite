@@ -12,7 +12,7 @@ mod jni;
 mod wire;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -30,7 +30,12 @@ use wire::{In, Out, Params, sql_error};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Wersja protokołu między tą biblioteką a `Engine.PROTOCOL`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 27;
+pub const PROTOCOL: u32 = 28;
+
+/// Próg wysyłania `bytea` jako uchwyt strumieniowego BLOB-a (256 KiB).
+const STREAM_BLOB_MIN: usize = 256 * 1024;
+/// Maksymalny rozmiar jednego kawałka w `jd_blob_read` (4 MiB).
+const MAX_BLOB_CHUNK: usize = 4 * 1024 * 1024;
 
 /// Flaga `jd_execute`: zapytanie o metadane (protokół 10).
 const CATALOG: u32 = 1;
@@ -44,12 +49,23 @@ const BATCH_BYTES: usize = 1 << 20;
 enum Handle {
     Conn(Arc<Mutex<Conn>>, Arc<Running>),
     Cursor(Arc<Mutex<Open>>),
+    Blob(Arc<Mutex<BlobEntry>>),
+}
+
+/// Bufor strumieniowego BLOB-a powiązany z połączeniem właściciela.
+struct BlobEntry {
+    owner_conn: u64,
+    writable: bool,
+    buf: jadeite::BlobBuffer,
 }
 
 /// Otwarty wynik i to, co może przerwać jego czytanie.
 struct Open {
     cursor: Cursor,
     active: Active,
+    owner_conn: u64,
+    running: Arc<Running>,
+    encrypted: bool,
 }
 
 /// Instrukcja, którą można przerwać: znacznik i czas, jaki jej został. Liczy się tylko czas pracy silnika, a nie ten,
@@ -84,9 +100,22 @@ struct Running {
     /// Ostatnie numery z `cancel`. Wsad ma numer użyty tylko raz, więc po nim pozna przerwanie wysłane, zanim się zaczął
     /// (albo między jego częściami). Zwykła instrukcja używa swojego numeru wiele razy i tu nie zagląda.
     cancelled: Mutex<VecDeque<u64>>,
+    /// Otwarte uchwyty strumieniowych BLOB-ów należące do tego połączenia (sprzątane przy `jd_close`).
+    blobs: Mutex<HashSet<u64>>,
 }
 
 impl Running {
+    fn add_blob(&self, id: u64) {
+        lock(&self.blobs).insert(id);
+    }
+
+    fn remove_blob(&self, id: u64) {
+        lock(&self.blobs).remove(&id);
+    }
+
+    fn take_blobs(&self) -> Vec<u64> {
+        lock(&self.blobs).drain().collect()
+    }
     fn start(&self, statement: u64) -> Arc<Interrupt> {
         let mut list = lock(&self.list);
         let shared = Arc::as_ptr(&self.shared);
@@ -201,18 +230,52 @@ fn cursor(id: u64) -> Result<Shared<Open>, Error> {
     }
 }
 
+fn register_blob(owner_conn: u64, running: &Running, writable: bool, buf: jadeite::BlobBuffer) -> u64 {
+    let id = register(Handle::Blob(Arc::new(Mutex::new(BlobEntry { owner_conn, writable, buf }))));
+    running.add_blob(id);
+    id
+}
+
+fn blob(conn_id: u64, blob_id: u64) -> Result<Arc<Mutex<BlobEntry>>, Error> {
+    let entry = match handles(blob_id).as_ref().and_then(|h| h.get(&blob_id)) {
+        Some(Handle::Blob(b)) => b.clone(),
+        _ => return Err(sql_error("55000", "invalid or closed blob handle")),
+    };
+    if lock(&entry).owner_conn != conn_id {
+        return Err(sql_error("55000", "invalid or closed blob handle"));
+    }
+    Ok(entry)
+}
+
+fn read_blob_param(conn_id: u64, blob_id: u64) -> Result<jadeite::Value, Error> {
+    let entry = blob(conn_id, blob_id)?;
+    let bytes = lock(&entry).buf.read_all()?;
+    Ok(jadeite::Value::Bytea(bytes))
+}
+
+fn check_blob_param(conn_id: u64, blob_id: u64) -> Result<jadeite::Value, Error> {
+    let _ = blob(conn_id, blob_id)?;
+    Ok(jadeite::Value::Bytea(Vec::new()))
+}
+
 /// Usuwa uchwyt; to, co trzymał, jest porzucane pod blokadą rejestru baz (przez [`Shared`] – także wtedy,
 /// gdy ostatnie odwołanie ma jeszcze trwające wywołanie).
 fn close(id: u64) {
     let removed = handles(id).as_mut().and_then(|h| h.remove(&id));
     match removed {
-        Some(Handle::Conn(c, _)) => {
+        Some(Handle::Conn(c, running)) => {
+            for blob_id in running.take_blobs() {
+                let _ = handles(blob_id).as_mut().and_then(|h| h.remove(&blob_id));
+            }
             drop(lock(&c)); // poczekaj, aż skończy się trwające wywołanie
             drop(Shared(Some(c)));
         }
         Some(Handle::Cursor(c)) => {
             drop(lock(&c));
             drop(Shared(Some(c)));
+        }
+        Some(Handle::Blob(b)) => {
+            drop(lock(&b));
         }
         None => {}
     }
@@ -274,20 +337,47 @@ fn reply(out_len: *mut usize, f: impl FnOnce(&mut Out) -> Result<(), Error>) -> 
     Box::into_raw(buf.into_boxed_slice()).cast::<u8>()
 }
 
-/// Wiersze z wyniku do bufora: `[n u32][wiersze]`. Zwraca, czy wynik się skończył.
-fn fetch_rows(out: &mut Out, cursor: &mut Cursor, max: u32) -> Result<bool, Error> {
+/// Wiersze z wyniku do bufora: `[n u32][wiersze]`. Duże wartości `bytea` (`>= STREAM_BLOB_MIN`)
+/// trafiają jako uchwyt `[33 u8][handle u64][długość u64]`. Zwraca, czy wynik się skończył.
+fn fetch_rows(out: &mut Out, cursor: &mut Cursor, max: u32, owner_conn: u64, running: &Running, encrypted: bool) -> Result<bool, Error> {
     let count_at = out.0.len();
     out.u32(0);
     let start = out.0.len();
+    let mut streamed_bytes = 0usize;
     let mut n = 0u32;
     let mut done = false;
     let zone = cursor.zone();
     let enums = cursor.enums();
-    while n < max.max(1) && out.0.len() - start < BATCH_BYTES {
+    while n < max.max(1) && (out.0.len() - start).saturating_add(streamed_bytes) < BATCH_BYTES {
         match cursor.next_row() {
             Some(row) => {
                 let row = row?;
-                zone.scope(|| row.values().iter().for_each(|v| out.value_with(v, &enums)));
+                let mut created = Vec::new();
+                let res: Result<(), Error> = (|| {
+                    for v in row.into_values() {
+                        match v {
+                            jadeite::Value::Bytea(b) if b.len() >= STREAM_BLOB_MIN => {
+                                let len = b.len() as u64;
+                                let buf = jadeite::BlobBuffer::from_vec(b, encrypted)?;
+                                let handle = register_blob(owner_conn, running, false, buf);
+                                created.push(handle);
+                                out.u8(33);
+                                out.u64(handle);
+                                out.u64(len);
+                                streamed_bytes = streamed_bytes.saturating_add(len as usize);
+                            }
+                            other => zone.scope(|| out.value_with(&other, &enums)),
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    for handle in created {
+                        running.remove_blob(handle);
+                        let _ = handles(handle).as_mut().and_then(|h| h.remove(&handle));
+                    }
+                    return Err(e);
+                }
                 n += 1;
             }
             None => {
@@ -383,8 +473,9 @@ pub unsafe extern "C" fn jd_execute(
     reply(out_len, |out| {
         // SAFETY: jak w opisie funkcji
         let sql = unsafe { text(sql, sql_len)? };
-        let params = In::new(unsafe { bytes(params, params_len) }).params()?;
         let (c, running) = conn_running(conn)?;
+        let params = In::new(unsafe { bytes(params, params_len) }).params_with(|id| read_blob_param(conn, id))?;
+        let encrypted = lock(&c).is_encrypted();
         let interrupt = running.start(statement);
         if flags & CANCELLED != 0 {
             interrupt.cancel();
@@ -410,9 +501,15 @@ pub unsafe extern "C" fn jd_execute(
                         out.u32(columns.len() as u32);
                         columns.iter().for_each(|c| out.column_with(c, &enums));
                     });
-                    let done = active.run(|| fetch_rows(out, &mut cursor, fetch));
+                    let done = active.run(|| fetch_rows(out, &mut cursor, fetch, conn, &running, encrypted));
                     if matches!(done, Ok(false)) {
-                        let id = register(Handle::Cursor(Arc::new(Mutex::new(Open { cursor, active }))));
+                        let id = register(Handle::Cursor(Arc::new(Mutex::new(Open {
+                            cursor,
+                            active,
+                            owner_conn: conn,
+                            running: running.clone(),
+                            encrypted,
+                        }))));
                         out.0[id_at..id_at + 8].copy_from_slice(&id.to_le_bytes());
                     }
                     // skończony wynik wolno porzucić bez blokady rejestru baz: `c` trzyma połączenie, a ono bazę
@@ -463,11 +560,12 @@ pub unsafe extern "C" fn jd_execute_batch(
         let mut done = 0u32;
         let mut failure = None;
         let (batch_res, notices) = jadeite::collect_notices(|| -> Result<(), Error> {
+            let conn_id = conn;
             let mut conn = lock(&c);
             let mut prepared = None;
             let mut params = Params { values: Vec::new(), open: Vec::new() };
             conn.set_batch(true);
-            while rows.next_params_into(&mut params)? {
+            while rows.next_params_into(conn_id, &mut params)? {
                 active.left = per_row; // limit czasu liczy się dla każdego wiersza osobno
                 match active.run(|| conn.execute_batch_row(sql, &mut params, &mut prepared)) {
                     Ok(Outcome::Count(n)) => {
@@ -515,7 +613,7 @@ impl<'a> Batch<'a> {
     }
 
     /// Parametry następnego wiersza wpisane do `out`; `false` na końcu (bufor musi być wtedy przeczytany w całości).
-    fn next_params_into(&mut self, out: &mut Params) -> Result<bool, Error> {
+    fn next_params_into(&mut self, conn_id: u64, out: &mut Params) -> Result<bool, Error> {
         if self.left == 0 {
             if !self.input.is_empty() {
                 return Err(sql_error("08P01", "invalid message from the JDBC driver: trailing bytes in a batch"));
@@ -524,7 +622,7 @@ impl<'a> Batch<'a> {
         }
         self.left -= 1;
         let row = self.input.bytes()?;
-        In::new(row).params_into(out)?;
+        In::new(row).params_into_with(out, |id| read_blob_param(conn_id, id))?;
         Ok(true)
     }
 }
@@ -555,13 +653,13 @@ pub unsafe extern "C" fn jd_fetch(cursor: u64, fetch: u32, out_len: *mut usize) 
         let c = self::cursor(cursor)?;
         let (done, notices) = jadeite::collect_notices(|| {
             let mut open = lock(&c);
-            let Open { cursor, active } = &mut *open;
+            let Open { cursor, active, owner_conn, running, encrypted } = &mut *open;
             // wynik policzony od razu nie ma już czego sprawdzać, więc anulowanie widać tylko tutaj
             active.run(|| {
                 if !cursor.is_committed() {
                     jadeite::check_interrupt()?;
                 }
-                fetch_rows(out, cursor, fetch)
+                fetch_rows(out, cursor, fetch, *owner_conn, running, *encrypted)
             })
         });
         if !matches!(done, Ok(false)) {
@@ -603,8 +701,8 @@ pub unsafe extern "C" fn jd_describe(
     reply(out_len, |out| {
         // SAFETY: jak w opisie funkcji
         let sql = unsafe { text(sql, sql_len)? };
-        let params = In::new(unsafe { bytes(params, params_len) }).params()?;
         let c = self::conn(conn)?;
+        let params = In::new(unsafe { bytes(params, params_len) }).params_with(|id| check_blob_param(conn, id))?;
         let d = lock(&c).describe(sql, &params.values)?;
         let enums = d.enums();
         out.u32(d.params.len() as u32);
@@ -918,6 +1016,104 @@ pub unsafe extern "C" fn jd_import(conn: u64, data: *const u8, data_len: usize, 
     })
 }
 
+/// Tworzy nowy, zapisywalny uchwyt strumieniowego BLOB-a (protokół 28). Odpowiedź: `[handle u64]`.
+///
+/// # Safety
+/// `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_blob_create(conn: u64, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |out| {
+        let (c, running) = conn_running(conn)?;
+        let encrypted = lock(&c).is_encrypted();
+        let id = register_blob(conn, &running, true, jadeite::BlobBuffer::new(encrypted));
+        out.u64(id);
+        Ok(())
+    })
+}
+
+/// Odczytuje do `len` bajtów (najwyżej [`MAX_BLOB_CHUNK`]) od `offset`. Odpowiedź: `[bytes]`.
+///
+/// # Safety
+/// `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_blob_read(conn: u64, blob_id: u64, offset: u64, len: u32, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |out| {
+        let entry = blob(conn, blob_id)?;
+        let want = (len as usize).min(MAX_BLOB_CHUNK);
+        let data = lock(&entry).buf.read_at(offset, want)?;
+        out.bytes(&data);
+        Ok(())
+    })
+}
+
+/// Zapisuje `data` w buforze strumieniowego BLOB-a od `offset`. Odpowiedź: `[nowa długość u64]`.
+///
+/// # Safety
+/// `data` wskazuje `data_len` bajtów ważnych przez czas wywołania; `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_blob_write(
+    conn: u64,
+    blob_id: u64,
+    offset: u64,
+    data: *const u8,
+    data_len: usize,
+    out_len: *mut usize,
+) -> *mut u8 {
+    reply(out_len, |out| {
+        // SAFETY: jak w opisie funkcji
+        let data = unsafe { bytes(data, data_len) };
+        let entry = blob(conn, blob_id)?;
+        let mut entry = lock(&entry);
+        if !entry.writable {
+            return Err(sql_error("55000", "blob handle is read-only"));
+        }
+        let new_len = entry.buf.write_at(offset, data)?;
+        out.u64(new_len);
+        Ok(())
+    })
+}
+
+/// Przycina zapisywalny bufor strumieniowego BLOB-a do `new_len`.
+///
+/// # Safety
+/// `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_blob_truncate(conn: u64, blob_id: u64, new_len: u64, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |_| {
+        let entry = blob(conn, blob_id)?;
+        let mut entry = lock(&entry);
+        if !entry.writable {
+            return Err(sql_error("55000", "blob handle is read-only"));
+        }
+        entry.buf.truncate(new_len)?;
+        Ok(())
+    })
+}
+
+/// Zamyka uchwyt strumieniowego BLOB-a (bez błędu, gdy już zamknięty).
+///
+/// # Safety
+/// `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_blob_close(conn: u64, blob_id: u64, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |_| {
+        let owned = match handles(blob_id).as_ref().and_then(|h| h.get(&blob_id)) {
+            Some(Handle::Blob(b)) => lock(b).owner_conn == conn,
+            _ => false,
+        };
+        if owned {
+            let removed = handles(blob_id).as_mut().and_then(|h| h.remove(&blob_id));
+            if let Some(Handle::Blob(b)) = removed {
+                drop(lock(&b));
+            }
+            if let Some(r) = running(conn) {
+                r.remove_blob(blob_id);
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Jedno wejście do wszystkich funkcji zwracających odpowiedź (protokół 19). Dzięki niemu FFM i JNI nie mają własnych list funkcji,
 /// które mogłyby się rozjechać. Numery jak w `Native.java`; znaczenie argumentów zależy od funkcji:
 /// `first` i `second` to bufory (tekst w UTF-8 albo wartości), reszta to liczby.
@@ -962,6 +1158,11 @@ pub unsafe extern "C" fn jd_call(
             19 => jd_execute_batch(handle, first, first_len, second, second_len, c, d, out_len),
             20 => jd_import(handle, first, first_len, a, b, out_len),
             21 => jd_notifications(handle, a, out_len),
+            22 => jd_blob_create(handle, out_len),
+            23 => jd_blob_read(handle, c, d, a, out_len),
+            24 => jd_blob_write(handle, c, d, first, first_len, out_len),
+            25 => jd_blob_truncate(handle, c, d, out_len),
+            26 => jd_blob_close(handle, c, out_len),
             _ => reply(out_len, |_| Err(sql_error("08P01", format!("invalid message from the JDBC driver: function {function}")))),
         }
     }
@@ -1085,9 +1286,82 @@ mod tests {
         at(2, c, &[], &[], 0, 0).unwrap();
         assert_eq!(at(8, c, &[], &[], 0, 0), Err("08003".into()));
         assert_eq!(at(21, c, &[], &[], 0, 0), Err("08003".into()));
-        for unknown in [0, 22, u32::MAX] {
+        assert_eq!(at(22, c, &[], &[], 0, 0), Err("08003".into()));
+        for unknown in [0, 27, u32::MAX] {
             assert_eq!(at(unknown, 0, &[], &[], 0, 0), Err("08P01".into()));
         }
+    }
+
+    #[test]
+    fn streamed_blobs_round_trip_and_cleanup() {
+        let c1 = open(Path::new("mem:"), &[]).unwrap();
+        let c2 = open(Path::new("mem:"), &[]).unwrap();
+        execute(c1, "CREATE TABLE blobs (id INT PRIMARY KEY, data BYTEA)", NO_PARAMS, 10).unwrap();
+
+        let b = u64::from_le_bytes(call(|len| unsafe { jd_blob_create(c1, len) }).unwrap()[..8].try_into().unwrap());
+        let part1 = vec![0x11u8; 200 * 1024];
+        let part2 = vec![0x22u8; 150 * 1024];
+        let mut expected = part1.clone();
+        expected.extend_from_slice(&part2);
+        let l1 = u64::from_le_bytes(call(|len| unsafe { jd_blob_write(c1, b, 0, part1.as_ptr(), part1.len(), len) }).unwrap()[..8].try_into().unwrap());
+        assert_eq!(l1 as usize, part1.len());
+        let l2 = u64::from_le_bytes(call(|len| unsafe { jd_blob_write(c1, b, l1, part2.as_ptr(), part2.len(), len) }).unwrap()[..8].try_into().unwrap());
+        assert_eq!(l2 as usize, expected.len());
+        // inne połączenie nie ma dostępu do uchwytu
+        assert_eq!(call(|len| unsafe { jd_blob_read(c2, b, 0, 10, len) }), Err("55000".into()));
+
+        // truncate i ponowne dopisanie
+        let cut = expected.len() - 1024;
+        call(|len| unsafe { jd_blob_truncate(c1, b, cut as u64, len) }).unwrap();
+        let tail = vec![0x33u8; 1024];
+        expected.truncate(cut);
+        expected.extend_from_slice(&tail);
+        call(|len| unsafe { jd_blob_write(c1, b, cut as u64, tail.as_ptr(), tail.len(), len) }).unwrap();
+
+        // describe i execute z parametrem tag 33
+        let mut p = Out::default();
+        p.u32(2);
+        p.value(&jadeite::Value::Integer(1));
+        p.u8(33);
+        p.u64(b);
+        let d_sql = "INSERT INTO blobs VALUES ($1, $2)";
+        assert_eq!(
+            call(|len| unsafe { jd_describe(c1, d_sql.as_ptr(), d_sql.len(), p.0.as_ptr(), p.0.len(), len) }).unwrap()[..6],
+            [2, 0, 0, 0, 2, 7]
+        );
+        execute(c1, d_sql, &p.0, 10).unwrap();
+        call(|len| unsafe { jd_blob_close(c1, b, len) }).unwrap();
+        assert_eq!(call(|len| unsafe { jd_blob_read(c1, b, 0, 10, len) }), Err("55000".into()));
+
+        // SELECT >= 256 KiB wraca jako tag 33 + handle + len
+        let res = execute(c1, "SELECT data FROM blobs WHERE id = 1", NO_PARAMS, 10).unwrap();
+        let mut r = In::new(&res[1 + 8 + 4..]); // pomiń kind=1, cursor, col_count
+        let _col_name = r.str().unwrap();
+        let col_kind = r.u8().unwrap();
+        assert_eq!(col_kind, 7);
+        assert_eq!(r.u32().unwrap(), 1);
+        assert_eq!(r.u8().unwrap(), 33);
+        let rb = u64::from_le_bytes((0..8).map(|_| r.u8().unwrap()).collect::<Vec<_>>().try_into().unwrap());
+        let rlen = u64::from_le_bytes((0..8).map(|_| r.u8().unwrap()).collect::<Vec<_>>().try_into().unwrap());
+        assert_eq!(rlen as usize, expected.len());
+        // uchwyt odczytowy jest tylko do odczytu
+        assert_eq!(call(|len| unsafe { jd_blob_write(c1, rb, 0, b"x".as_ptr(), 1, len) }), Err("55000".into()));
+        let mut got = Vec::new();
+        let mut off = 0u64;
+        while off < rlen {
+            let reply = call(|len| unsafe { jd_blob_read(c1, rb, off, 65_536, len) }).unwrap();
+            let chunk_len = u32::from_le_bytes(reply[..4].try_into().unwrap()) as usize;
+            assert!(chunk_len > 0);
+            got.extend_from_slice(&reply[4..4 + chunk_len]);
+            off += chunk_len as u64;
+        }
+        assert_eq!(got, expected);
+
+        // nie zamknięty uchwyt `rb` znika przy jd_close(c1)
+        call(|len| unsafe { jd_close(c1, len) }).unwrap();
+        assert_eq!(call(|len| unsafe { jd_blob_read(c2, rb, 0, 10, len) }), Err("55000".into()));
+        assert!(handles(rb).as_ref().and_then(|h| h.get(&rb)).is_none());
+        call(|len| unsafe { jd_close(c2, len) }).unwrap();
     }
 
     /// Skrypt po kawałku: w trakcie połączenie nie przyjmuje niczego innego, a porzucenie i błąd wycofują całość.

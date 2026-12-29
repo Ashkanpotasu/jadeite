@@ -38,6 +38,11 @@ final class Native {
     private static final int EXECUTE_BATCH = 19;
     private static final int IMPORT = 20;
     private static final int NOTIFICATIONS = 21;
+    private static final int BLOB_CREATE = 22;
+    private static final int BLOB_READ = 23;
+    private static final int BLOB_WRITE = 24;
+    private static final int BLOB_TRUNCATE = 25;
+    private static final int BLOB_CLOSE = 26;
 
     private static final byte[] NONE = {};
 
@@ -139,6 +144,26 @@ final class Native {
 
     static void closeCursor(long cursor) throws SQLException {
         call(CURSOR_CLOSE, cursor);
+    }
+
+    static long blobCreate(long conn) throws SQLException {
+        return call(BLOB_CREATE, conn).readLong();
+    }
+
+    static byte[] blobRead(long conn, long blob, long offset, int len) throws SQLException {
+        return call(BLOB_READ, conn, NONE, NONE, len, 0, blob, offset).readBytes();
+    }
+
+    static long blobWrite(long conn, long blob, long offset, byte[] data) throws SQLException {
+        return call(BLOB_WRITE, conn, data, NONE, 0, 0, blob, offset).readLong();
+    }
+
+    static void blobTruncate(long conn, long blob, long newLen) throws SQLException {
+        call(BLOB_TRUNCATE, conn, NONE, NONE, 0, 0, blob, newLen);
+    }
+
+    static void blobClose(long conn, long blob) throws SQLException {
+        call(BLOB_CLOSE, conn, NONE, NONE, 0, 0, blob, 0);
     }
 
     /** Typy parametrów i kolumny wyniku instrukcji ({@code jd_describe}). */

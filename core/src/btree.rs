@@ -716,6 +716,43 @@ impl Checker {
     }
 }
 
+/// Strumieniowy czytnik wartości w B+drzewie: małe wartości leżą w pamięci, duże czytają
+/// strony przepełnienia (i dekompresują bloki LZ4 po 256 KiB) bez ładowania całości naraz.
+#[allow(dead_code)]
+pub enum ValueReader<'a, P: PageRead + ?Sized> {
+    Inline(std::io::Cursor<Vec<u8>>),
+    Overflow(overflow::Reader<'a, P>),
+    Compressed(compress::StreamDecoder<overflow::Reader<'a, P>>),
+}
+
+#[allow(dead_code)]
+impl<P: PageRead + ?Sized> ValueReader<'_, P> {
+    pub fn len(&self) -> usize {
+        match self {
+            ValueReader::Inline(c) => c.get_ref().len(),
+            ValueReader::Overflow(r) => r.len(),
+            ValueReader::Compressed(d) => d.len(),
+        }
+    }
+
+    pub fn read_chunk(&mut self, dst: &mut [u8]) -> Result<usize> {
+        match self {
+            ValueReader::Inline(c) => Ok(std::io::Read::read(c, dst).unwrap_or(0)),
+            ValueReader::Overflow(r) => r.read_chunk(dst),
+            ValueReader::Compressed(d) => d.read_chunk(dst),
+        }
+    }
+}
+
+impl<P: PageRead + ?Sized> std::io::Read for ValueReader<'_, P> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read_chunk(buf).map_err(|e| match e {
+            Error::Io(io) => io,
+            other => std::io::Error::other(other.to_string()),
+        })
+    }
+}
+
 impl<P: PageRead> BTree<P> {
     pub fn new(pager: P, root: Root) -> Self {
         BTree { pager, root }
@@ -983,6 +1020,26 @@ impl<P: PageRead> BTree<P> {
     }
 
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let Some(p) = self.get_payload(key)? else { return Ok(None) };
+        Ok(Some(self.materialize(p)?))
+    }
+
+    /// Zwraca strumieniowy czytnik wartości dla `key` bez ładowania dużych łańcuchów przepełnienia w całości.
+    #[allow(dead_code)]
+    pub fn get_reader(&mut self, key: &[u8]) -> Result<Option<ValueReader<'_, P>>> {
+        let Some(p) = self.get_payload(key)? else { return Ok(None) };
+        Ok(Some(match p {
+            Payload::Inline(v) => ValueReader::Inline(std::io::Cursor::new(v)),
+            Payload::Packed(v) => ValueReader::Inline(std::io::Cursor::new(compress::unpack(&v[4..], get_u32(&v, 0))?)),
+            Payload::Overflow { len, first, raw: 0 } => ValueReader::Overflow(overflow::Reader::new(&mut self.pager, first, len)?),
+            Payload::Overflow { len, first, raw } => {
+                let reader = overflow::Reader::new(&mut self.pager, first, len)?;
+                ValueReader::Compressed(compress::StreamDecoder::new(reader, len as usize, raw)?)
+            }
+        }))
+    }
+
+    fn get_payload(&mut self, key: &[u8]) -> Result<Option<Payload>> {
         enum Step {
             Next(PageId),
             Found(Option<Payload>),
@@ -1002,8 +1059,7 @@ impl<P: PageRead> BTree<P> {
             })?;
             match step? {
                 Step::Next(child) => id = child,
-                Step::Found(Some(p)) => return Ok(Some(self.materialize(p)?)),
-                Step::Found(None) => return Ok(None),
+                Step::Found(p) => return Ok(p),
             }
         }
         Err(Error::Corruption("tree too deep (cycle?)".into()))
@@ -1353,79 +1409,85 @@ impl<P: PageWrite> BTree<P> {
         }
     }
 
-    /// Wstawia lub nadpisuje wpis.
-    pub fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
-        self.insert_with(key, val, Put::Any)?;
-        self.pager.note_change(self.root, key, Some(val));
-        Ok(())
-    }
-
-    /// Wstawia wpis tylko, gdy klucza nie ma. `false` = klucz już istnieje (nic nie zmieniono).
-    pub fn insert_new(&mut self, key: &[u8], val: &[u8]) -> Result<bool> {
-        let done = self.insert_with(key, val, Put::New)?;
-        if done {
-            self.pager.note_change(self.root, key, Some(val));
-        }
-        Ok(done)
-    }
-
-    fn insert_with(&mut self, key: &[u8], val: &[u8], put: Put) -> Result<bool> {
+    /// Wstawia lub nadpisuje wpis czytając wartość strumieniowo bez ładowania całości do pamięci.
+    #[allow(dead_code)]
+    pub fn insert_from(&mut self, key: &[u8], reader: &mut dyn std::io::Read, len: usize) -> Result<()> {
         if key.len() > MAX_KEY_SIZE {
             return Err(Error::KeyTooLarge { len: key.len(), max: MAX_KEY_SIZE });
         }
-        if val.len() > MAX_VALUE_SIZE {
-            return Err(Error::ValueTooLarge { len: val.len(), max: MAX_VALUE_SIZE });
+        if len > MAX_VALUE_SIZE {
+            return Err(Error::ValueTooLarge { len, max: MAX_VALUE_SIZE });
         }
+        if len <= INLINE_LIMIT || self.pager.is_logging() {
+            let mut buf = vec![0u8; len];
+            reader.read_exact(&mut buf).map_err(Error::Io)?;
+            return self.insert(key, &buf);
+        }
+        let payload = if self.pager.compression() {
+            let mut writer = overflow::Writer::new(&mut self.pager);
+            let packed_len = compress::pack_chunked(reader, len, |chunk| writer.write_all(chunk))?;
+            let (first, stored_len) = writer.finish()?;
+            debug_assert_eq!(packed_len, stored_len as usize);
+            self.mark_new_format();
+            Payload::Overflow { len: stored_len, first, raw: len as u32 }
+        } else {
+            let mut writer = overflow::Writer::new(&mut self.pager);
+            let mut buf = vec![0u8; len.min(64 * 1024)];
+            let mut left = len;
+            while left > 0 {
+                let want = left.min(buf.len());
+                let n = match reader.read(&mut buf[..want]) {
+                    Ok(0) => {
+                        return Err(Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "stream ended before declared length",
+                        )));
+                    }
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(Error::Io(e)),
+                };
+                writer.write_all(&buf[..n])?;
+                left -= n;
+            }
+            let (first, stored_len) = writer.finish()?;
+            Payload::Overflow { len: stored_len, first, raw: 0 }
+        };
+        let res = self.insert_payload(key, payload);
+        self.pager.note_unlogged(res.is_err());
+        res
+    }
+
+    #[allow(dead_code)]
+    fn insert_payload(&mut self, key: &[u8], val: Payload) -> Result<()> {
         if self.root == Root::Fixed(0) {
-            return Err(corrupt(0, "tree has no root page")); // uszkodzony numer strony; stałe drzewo zawsze ma korzeń
+            return Err(corrupt(0, "tree has no root page"));
         }
         if self.root() == 0 {
-            let val = self.make_payload(key, val)?.into_owned_payload();
             let id = self.pager.allocate()?;
             self.store(id, &Node::Leaf { keys: vec![key.to_vec()], vals: vec![val] })?;
             self.set_root(id);
-            return Ok(true);
+            return Ok(());
         }
-
-        // nadpisanie zwykle dotyczy wpisu przed chwilą przeczytanego (UPDATE), a sekwencyjny INSERT dopisuje
-        // za ostatnim kluczem skrajnie prawego liścia: obie drogi omijają schodzenie od korzenia;
-        // gdy pamięć zawiedzie, `descend` i tak znajdzie właściwy liść
-        let memo = match self.root {
-            Root::Fixed(root) => self.pager.recent_leaf(root),
-            _ => None,
-        };
-        let placed = match memo {
-            // Nowy klucz z pamięci ma sens tylko dla liścia skrajnie prawego (sekwencyjny INSERT);
-            // losowy klucz prawie nigdy nie trafia do zapamiętanego liścia, a szukanie w nim kosztuje
-            Some(m) if put == Put::Any || m.rightmost => {
-                let attempt = if put == Put::Any { Put::Existing } else { put };
-                self.leaf_insert_in_place(m.leaf, key, val, attempt, Hint::Memo { pos: m.pos, rightmost: m.rightmost })?
-            }
-            _ => Placed::Missing,
-        };
-        let (mut path, leaf, rightmost, val) = match placed {
-            Placed::Done => return Ok(true),
-            Placed::Exists => return Ok(false), // duplikat: klucz jest w zapamiętanym liściu
-            Placed::NoRoom(val) => {
-                let (path, leaf, rightmost) = self.descend(key)?;
-                (path, leaf, rightmost, val)
-            }
-            Placed::Missing => {
-                let (path, leaf, rightmost) = self.descend(key)?;
-                match self.leaf_insert_in_place(leaf, key, val, put, Hint::Descended)? {
-                    Placed::NoRoom(val) => (path, leaf, rightmost, val),
-                    Placed::Exists => return Ok(false),
-                    Placed::Done | Placed::Missing => {
-                        if let Root::Fixed(root) = self.root {
-                            self.pager.note_leaf(root, leaf, POS_UNKNOWN, rightmost); // następny wiersz bywa tuż obok
-                        }
-                        return Ok(true);
-                    }
+        let (path, leaf, rightmost) = self.descend(key)?;
+        let old_chain = {
+            let buf = self.pager.read(leaf)?;
+            let l = Layout::read(buf, leaf, LEAF_HDR)?;
+            match leaf_search(buf, leaf, &l, key)? {
+                Ok(i) => {
+                    let c = leaf_cell_at(buf, leaf, &l, i)?;
+                    (c.len_field & OVERFLOW_FLAG != 0).then(|| c.payload())
                 }
+                Err(_) => None,
             }
         };
+        if let Some(chain) = old_chain {
+            self.release(&chain)?;
+        }
+        self.place_and_split(path, leaf, rightmost, key, val).map(|_| ())
+    }
 
-        // Brak ciągłego miejsca: przebudowa strony (kompaktowanie dziur) albo podział.
+    fn place_and_split(&mut self, mut path: DescentPath, leaf: PageId, rightmost: bool, key: &[u8], val: Payload) -> Result<bool> {
         let Node::Leaf { mut keys, mut vals } = self.load(leaf)? else { unreachable!() };
         let mut appended = false;
         match keys.binary_search_by(|k| k.as_slice().cmp(key)) {
@@ -1490,6 +1552,82 @@ impl<P: PageWrite> BTree<P> {
         self.store(new_page, &Node::Internal { keys: vec![sep], children: vec![left, right] })?;
         self.set_root(new_page);
         Ok(true)
+    }
+
+    /// Wstawia lub nadpisuje wpis.
+    pub fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
+        self.insert_with(key, val, Put::Any)?;
+        self.pager.note_change(self.root, key, Some(val));
+        Ok(())
+    }
+
+    /// Wstawia wpis tylko, gdy klucza nie ma. `false` = klucz już istnieje (nic nie zmieniono).
+    pub fn insert_new(&mut self, key: &[u8], val: &[u8]) -> Result<bool> {
+        let done = self.insert_with(key, val, Put::New)?;
+        if done {
+            self.pager.note_change(self.root, key, Some(val));
+        }
+        Ok(done)
+    }
+
+    fn insert_with(&mut self, key: &[u8], val: &[u8], put: Put) -> Result<bool> {
+        if key.len() > MAX_KEY_SIZE {
+            return Err(Error::KeyTooLarge { len: key.len(), max: MAX_KEY_SIZE });
+        }
+        if val.len() > MAX_VALUE_SIZE {
+            return Err(Error::ValueTooLarge { len: val.len(), max: MAX_VALUE_SIZE });
+        }
+        if self.root == Root::Fixed(0) {
+            return Err(corrupt(0, "tree has no root page")); // uszkodzony numer strony; stałe drzewo zawsze ma korzeń
+        }
+        if self.root() == 0 {
+            let val = self.make_payload(key, val)?.into_owned_payload();
+            let id = self.pager.allocate()?;
+            self.store(id, &Node::Leaf { keys: vec![key.to_vec()], vals: vec![val] })?;
+            self.set_root(id);
+            return Ok(true);
+        }
+
+        // nadpisanie zwykle dotyczy wpisu przed chwilą przeczytanego (UPDATE), a sekwencyjny INSERT dopisuje
+        // za ostatnim kluczem skrajnie prawego liścia: obie drogi omijają schodzenie od korzenia;
+        // gdy pamięć zawiedzie, `descend` i tak znajdzie właściwy liść
+        let memo = match self.root {
+            Root::Fixed(root) => self.pager.recent_leaf(root),
+            _ => None,
+        };
+        let placed = match memo {
+            // Nowy klucz z pamięci ma sens tylko dla liścia skrajnie prawego (sekwencyjny INSERT);
+            // losowy klucz prawie nigdy nie trafia do zapamiętanego liścia, a szukanie w nim kosztuje
+            Some(m) if put == Put::Any || m.rightmost => {
+                let attempt = if put == Put::Any { Put::Existing } else { put };
+                self.leaf_insert_in_place(m.leaf, key, val, attempt, Hint::Memo { pos: m.pos, rightmost: m.rightmost })?
+            }
+            _ => Placed::Missing,
+        };
+        let (path, leaf, rightmost, val) = match placed {
+            Placed::Done => return Ok(true),
+            Placed::Exists => return Ok(false), // duplikat: klucz jest w zapamiętanym liściu
+            Placed::NoRoom(val) => {
+                let (path, leaf, rightmost) = self.descend(key)?;
+                (path, leaf, rightmost, val)
+            }
+            Placed::Missing => {
+                let (path, leaf, rightmost) = self.descend(key)?;
+                match self.leaf_insert_in_place(leaf, key, val, put, Hint::Descended)? {
+                    Placed::NoRoom(val) => (path, leaf, rightmost, val),
+                    Placed::Exists => return Ok(false),
+                    Placed::Done | Placed::Missing => {
+                        if let Root::Fixed(root) = self.root {
+                            self.pager.note_leaf(root, leaf, POS_UNKNOWN, rightmost); // następny wiersz bywa tuż obok
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
+        };
+
+        // Brak ciągłego miejsca: przebudowa strony (kompaktowanie dziur) albo podział.
+        self.place_and_split(path, leaf, rightmost, key, val)
     }
 
     /// Usuwa wpis bez przebudowy strony: zeruje komórkę i zsuwa sloty. `hint`: znana pozycja
@@ -2603,5 +2741,48 @@ mod tests {
         Node::Internal { keys: vec![b"m".to_vec()], children: vec![1, 2] }.encode(&mut src.pages[1]);
         let mut rev = Scan::new(Root::Kv, Bound::Unbounded, Bound::Unbounded).reversed();
         assert!(matches!(rev.next(&mut src), Some(Err(Error::Corruption(_)))));
+    }
+
+    #[test]
+    fn stream_insert_and_get_reader_roundtrip() {
+        use crate::SyncMode;
+        use crate::pager::Pager;
+        use crate::storage::sim::SimDisk;
+        for compress in [false, true] {
+            let disk = SimDisk::new(2);
+            let pager = Pager::open(
+                disk.file(0),
+                disk.file(1),
+                &crate::Options { cache_pages: 32, sync: SyncMode::Normal, compression: compress, ..Default::default() },
+            )
+            .unwrap();
+            let mut w = pager.begin().unwrap();
+            let mut tree = BTree::new(&mut w, Root::Kv);
+            let inline = b"short inline value".to_vec();
+            let big = b"streaming btree payload pattern 0123456789! ".repeat(14_000); // > 512 KiB
+            let mut c1 = std::io::Cursor::new(&inline);
+            let mut c2 = std::io::Cursor::new(&big);
+            tree.insert_from(b"k1", &mut c1, inline.len()).unwrap();
+            tree.insert_from(b"k2", &mut c2, big.len()).unwrap();
+            // nadpisanie istniejącego klucza strumieniowego
+            let replaced = b"replaced stream value!".repeat(15_000);
+            let mut c3 = std::io::Cursor::new(&replaced);
+            tree.insert_from(b"k2", &mut c3, replaced.len()).unwrap();
+            tree.check(&mut Checker::default()).unwrap();
+            w.commit().unwrap();
+
+            let snap = pager.snapshot();
+            let mut r = snap.view();
+            let mut tree = BTree::new(&mut r, Root::Kv);
+            for (k, expected) in [(b"k1".as_slice(), inline.as_slice()), (b"k2".as_slice(), replaced.as_slice())] {
+                let mut reader = tree.get_reader(k).unwrap().unwrap();
+                assert_eq!(reader.len(), expected.len());
+                let mut got = Vec::new();
+                std::io::Read::read_to_end(&mut reader, &mut got).unwrap();
+                assert_eq!(got, expected);
+                assert_eq!(tree.get(k).unwrap().unwrap(), expected);
+            }
+            assert!(tree.get_reader(b"missing").unwrap().is_none());
+        }
     }
 }

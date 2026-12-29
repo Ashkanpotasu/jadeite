@@ -1,6 +1,11 @@
 package io.github.ashkanpotasu.jadeite;
 
 import static io.github.ashkanpotasu.jadeite.Engine.BACKUP;
+import static io.github.ashkanpotasu.jadeite.Engine.BLOB_CLOSE;
+import static io.github.ashkanpotasu.jadeite.Engine.BLOB_CREATE;
+import static io.github.ashkanpotasu.jadeite.Engine.BLOB_READ;
+import static io.github.ashkanpotasu.jadeite.Engine.BLOB_TRUNCATE;
+import static io.github.ashkanpotasu.jadeite.Engine.BLOB_WRITE;
 import static io.github.ashkanpotasu.jadeite.Engine.CANCEL;
 import static io.github.ashkanpotasu.jadeite.Engine.CANCEL_KEY;
 import static io.github.ashkanpotasu.jadeite.Engine.CHANGE_PASSWORD;
@@ -796,6 +801,32 @@ public final class JadeiteServer implements AutoCloseable {
                     long cursor = requireCursor(r.readLong());
                     Native.closeCursor(cursor);
                     cursors.remove(cursor);
+                }
+                case BLOB_CREATE -> w.u64(Native.blobCreate(requireConn(r.readLong())));
+                case BLOB_READ -> {
+                    long c = requireConn(r.readLong());
+                    long blob = r.readLong();
+                    long offset = r.readLong();
+                    int len = r.readInt();
+                    w.bytes(Native.blobRead(c, blob, offset, len));
+                }
+                case BLOB_WRITE -> {
+                    long c = requireConn(r.readLong());
+                    long blob = r.readLong();
+                    long offset = r.readLong();
+                    byte[] data = r.readBytes();
+                    w.u64(Native.blobWrite(c, blob, offset, data));
+                }
+                case BLOB_TRUNCATE -> {
+                    long c = requireConn(r.readLong());
+                    long blob = r.readLong();
+                    long newLen = r.readLong();
+                    Native.blobTruncate(c, blob, newLen);
+                }
+                case BLOB_CLOSE -> {
+                    long c = requireConn(r.readLong());
+                    long blob = r.readLong();
+                    Native.blobClose(c, blob);
                 }
                 case COMMIT -> w.raw(Native.commit(requireConn(r.readLong())).rest());
                 case ROLLBACK -> Native.rollback(requireConn(r.readLong()));
