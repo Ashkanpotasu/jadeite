@@ -2296,3 +2296,33 @@ Bez zmiany formatu pliku (`32`) ani protokołu (`28`), bez nowych zależności.
   - Próba TCP nie przeszła w sandboxie (`SocketException: Operation not permitted`).
 - **Analiza ryzyka:** przy domyślnym `true` doszłyby błędy zakleszczeń `40P01`, widoczność cudzych commitów po pierwszym zapisie w transakcji oraz ekspozycja najbardziej złożonej ścieżki silnika (`draft.rs`, `WriteView::resume`, limity blokad i dziennika) dla aplikacji, które tego nie potrzebują.
 - **Decyzja właściciela:** domyślne `concurrentWrites` zostaje **`false`** w `0.17.0` i `1.0.0` (świadomy opt-in dla obciążeń „pisze → czeka → pisze”). Bez zmian w kodzie; zaktualizowane `docs/benchmarks.md`, `docs/writers.md`, `site/docs/limitations.md`, `CLAUDE.md` i `docs/history.md`.
+
+## 29c: Długi fuzzing i testy odporności (29 grudnia 2026)
+
+Bez zmian w kodzie produkcyjnym, formacie pliku (`32`), protokole (`28`) ani zależnościach. Rozszerzono pokrycie fuzzingu i testów odporności we wszystkich 5 obszarach oraz uruchomiono długie kampanie w trybie `release` ze świeżym ziarnem `2901`. **Nie znaleziono żadnego błędu silnika.**
+
+- **Nowe i rozszerzone testy:**
+  1. **Parser i wykonanie SQL (`core/tests/fuzz.rs`):** rozszerzona lista `WORDS` o konstrukcje `0.15`–`0.16` (`CONCURRENTLY`, `INHERITS`, `NO INHERIT`, `WITHOUT OVERLAPS`, `PERIOD`, `USING gin/gist/hnsw`, `SET work_mem = '64kB'`, `REFRESH MATERIALIZED VIEW CONCURRENTLY`, `VACUUM`, `REINDEX`, `OPERATOR(public.&&)` oraz rzutowania nowych typów).
+  2. **Format pliku `32` i skompresowany GIN (`core/src/sql/gin/postings.rs`, `core/tests/corruption.rs`):**
+     - `fuzz_posting_chunks_and_mutations` (`JADEITE_POSTINGS_ROUNDS`/`SEED`): losowe i zmutowane porcje dla `posting_count`/`decode_chunk`, model-checked (`BTreeSet`) sekwencje `insert_posting_raw`/`delete_posting_raw`/`compact`/`check` dla kluczy `u32` i zmiennej długości (`TEXT`) oraz odporność na uszkodzone/nakładające się porcje bezpośrednio w B+drzewie GIN;
+     - `core/tests/corruption.rs`: wzbogacone `build()` o wieloporcjowe skompresowane listy postowań `MODE_DELTA` (`doc` ze wspólnym słowem `common` + 320 wierszy) i `MODE_PREFIX` (`text_gin` z `TEXT PRIMARY KEY` + 350 wierszy) oraz zapytania/zapisy obejmujące GIN, `pg_trgm`, `hstore`, `ltree` i `VACUUM`.
+  3. **Pliki `spill` i szyfrowany `BlobBuffer` (`core/src/sql/spill.rs`, `core/src/blob.rs`):**
+     - `fuzz_spill_decode_and_file_corruption` (`JADEITE_SPILL_ROUNDS`/`SEED`): zmutowane/losowe bufory dla `decode_row`/`decode_value` (puste i pełne `SpillMeta`) oraz uszkodzenia nagłówków, długości, bajtów i obcięcia w jawnym i szyfrowanym `SpillFile` z asercją `Error::Corruption` przy modyfikacji szyfrogramu i usunięcia pliku po `Drop`;
+     - `fuzz_blob_buffer_and_encrypted_corruption` (`JADEITE_BLOB_ROUNDS`/`SEED`): model-checked losowe `write_at`/`read_at`/`truncate`/`read_all` przez próg przelewu i granicę bloków `64 KiB` (jawny i szyfrowany) oraz uszkodzenia szyfrowanego pliku tymczasowego z kontrolą braku wycieku po `Drop`.
+  4. **FFI i protokół TCP `28` (`ffi/src/lib.rs`, `jdbc/driver/src/test/java/io/github/ashkanpotasu/jadeite/ServerTest.java`):**
+     - `fuzz_jd_call_and_wire_protocol` (`JADEITE_FFI_ROUNDS`/`SEED`): fuzzowanie dekodera `wire` (`In::value`/`In::params_with`) oraz wszystkich kodów operacji `jd_call` `0..=27` i `u32::MAX` (w tym uchwytów strumieniowych BLOB-ów `22..=26`), z ograniczeniem operacji plikowych do katalogu tymczasowego, ograniczonymi timeoutami i sprzątaniem uchwytów;
+     - `ServerTest.fuzzRandomMalformedTcpFramesServerSurvives` (`jadeite.tcp.fuzz.rounds`, domyślnie `150`): losowe, obcięte, ujemne i ogromne ramki TCP przed i po handshake (z `raw.shutdownOutput()` dla szybkiej obsługi obciętych ramek) oraz sprawdzenie sprawności serwera po ataku.
+  5. **Deterministyczny planista `sched` (`core/src/sched_tests.rs`):** nowy scenariusz `gin_and_concurrent_indexes_under_crash` łączący `concurrent_writes = true`/`false`, skompresowany GIN (`tsvector` + `text[]`), `VACUUM`, `REINDEX`, `CREATE/DROP INDEX CONCURRENTLY`, awarie `SimDisk`, weryfikację zgodności wyników indeksów GIN ze skanem tabeli na spójnym snapshocie oraz test determinizmu dla ziaren `0..6`.
+- **Kampanie `release` (ziarno `2901`):**
+  - SQL: `fuzz` (`15 000` rund → `237 446` instrukcji, `52 328` poprawnych, `16,16 s`), `schema_changes` (`200` rund, `402,06 s`), `write_paths` (`100` rund, `0,86 s`), `concurrent_writes` (`100` rund, `2,53 s`), `gin_columns` (`5 000` rund, `3,12 s`; wstępne uruchomienie z `200` rundami nie przeszło asercji testu `by_index > 100` przy `72` trafieniach, bo `200 < 1500` domyślnych), oraz 12 losowych zestawów funkcji (`trigrams`, `pgcrypto`, `script`, `copy`, `money_xml`, `geometry_index`, `inheritance`, `hstore`, `ranges`, `exclusion`, `row_security`, `roles`) — wszystkie OK.
+  - Format `32` i GIN: `fuzz_tests` (`1 000` rund, `47,24 s`), `gin::postings` (`5 000` rund, `0,05 s`), `corruption` (`1 000` rund, `118,56 s`) — wszystkie OK.
+  - `spill` i `BlobBuffer`: `sql::spill` (`2 000` rund, `0,89 s`), `blob::tests` (`1 000` rund, `0,23 s`), `tests/spill.rs` (`9/9`, `4,79 s`) — wszystkie OK.
+  - FFI i TCP `28`: `jadeite-ffi` (`5 000` rund, `1,89 s`, `21/21`), `ServerTest` (`500` rund TCP fuzzingu, `38/38`, `14,12 s`) — wszystkie OK.
+  - `sched_tests`: `JADEITE_SCHED_ROUNDS=3000` (`13,64 s`, `40 440` przelewów, `2 460` odmów, w tym `gin_and_concurrent_indexes_under_crash` i test determinizmu) — wszystkie OK.
+- **Weryfikacja końcowa:**
+  - `cargo clippy --workspace --all-targets -- -D warnings` (poprawiony `collapsible_if` w `sched_tests.rs:542`) – 0 ostrzeżeń;
+  - `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p jadeite` – 0 ostrzeżeń;
+  - `cargo test --workspace` (debug: `165` testów jednostkowych `core`, wszystkie integracyjne, `21` `jadeite-ffi`, `12` doc-testów) – OK;
+  - `cargo test --workspace --release` (`165` + wszystkie integracyjne + `21` + `12`) – OK;
+  - `jdbc/mvnw -f jdbc/pom.xml test -Djadeite.native.skip=true -Djadeite.tcp.fuzz.rounds=500` (na przebudowanej `libjadeite_native.dylib`, wszystkie 5 modułów Maven) – OK (`1 min 17 s`).
+  - Bez zmian w `CHANGELOG.md` (dodano wyłącznie testy, bez poprawek w silniku/sterowniku).

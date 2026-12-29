@@ -370,4 +370,99 @@ mod tests {
         assert_eq!(b2.len(), 16);
         assert!(matches!(b2.write_at(17, b"x"), Err(Error::Sql(_))));
     }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+    }
+
+    fn env_u64(name: &str) -> Option<u64> {
+        std::env::var(name).ok().and_then(|v| v.parse().ok())
+    }
+
+    #[test]
+    fn fuzz_blob_buffer_and_encrypted_corruption() {
+        let rounds = env_u64("JADEITE_BLOB_ROUNDS").unwrap_or(if cfg!(debug_assertions) { 100 } else { 1000 });
+        let seed = env_u64("JADEITE_BLOB_SEED").unwrap_or(0);
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+
+        // 1. Model-checked losowe operacje write_at/read_at/truncate przez granicę pamięci i bloków 64 KiB.
+        for encrypted in [false, true] {
+            let mut b = BlobBuffer::with_threshold(encrypted, 1024);
+            let mut model: Vec<u8> = Vec::new();
+            let mut seen_path = None;
+            let ops = (rounds / 2).clamp(40, 400);
+            for _ in 0..ops {
+                if let Some(p) = b.temp_path() {
+                    seen_path = Some(p.to_path_buf());
+                }
+                match rng.below(10) {
+                    0..=4 => {
+                        let pos = if model.is_empty() { 0 } else { rng.below(model.len() + 1) };
+                        let len = 1 + rng.below(if pos > BLOCK_SIZE - 512 && pos < BLOCK_SIZE + 512 { 4096 } else { 20_000 });
+                        let data: Vec<u8> = (0..len).map(|i| (rng.next() as u8).wrapping_add(i as u8)).collect();
+                        let new_len = b.write_at(pos as u64, &data).unwrap();
+                        let end = pos + len;
+                        if end > model.len() {
+                            model.resize(end, 0);
+                        }
+                        model[pos..end].copy_from_slice(&data);
+                        assert_eq!(new_len, model.len() as u64);
+                    }
+                    5..=7 => {
+                        let pos = if model.is_empty() { 0 } else { rng.below(model.len() + 16) };
+                        let want = rng.below(10_000);
+                        let got = b.read_at(pos as u64, want).unwrap();
+                        let expected = if pos >= model.len() { &[] } else { &model[pos..(pos + want).min(model.len())] };
+                        assert_eq!(got.as_slice(), expected);
+                    }
+                    8 => {
+                        let cut = if model.is_empty() { 0 } else { rng.below(model.len() + 1) };
+                        b.truncate(cut as u64).unwrap();
+                        model.truncate(cut);
+                        assert_eq!(b.len(), model.len() as u64);
+                    }
+                    _ => {
+                        assert_eq!(b.read_all().unwrap(), model);
+                    }
+                }
+            }
+            assert_eq!(b.read_all().unwrap(), model);
+            drop(b);
+            if let Some(p) = seen_path {
+                assert!(!p.exists(), "blob temp file leaked");
+            }
+        }
+
+        // 2. Uszkodzenia zaszyfrowanego pliku tymczasowego -> Err, bez paniki i bez wycieku.
+        let corrupt_rounds = (rounds / 10).clamp(20, 150);
+        for _ in 0..corrupt_rounds {
+            let mut b = BlobBuffer::with_threshold(true, 1024);
+            let data: Vec<u8> = (0..(BLOCK_SIZE + 5000)).map(|i| (i * 31) as u8).collect();
+            b.write_at(0, &data).unwrap();
+            let path = b.temp_path().expect("expected temp file").to_path_buf();
+            let mut raw = std::fs::read(&path).unwrap();
+            if rng.below(3) == 0 {
+                let cut = rng.below(raw.len());
+                raw.truncate(cut);
+            } else {
+                let pos = rng.below(raw.len());
+                raw[pos] ^= 1 << rng.below(8);
+            }
+            std::fs::write(&path, &raw).unwrap();
+            assert!(b.read_all().is_err());
+            let _ = b.read_at(0, 100);
+            let _ = b.read_at(BLOCK_SIZE as u64, 100);
+            drop(b);
+            assert!(!path.exists(), "corrupted blob temp file leaked");
+        }
+    }
 }

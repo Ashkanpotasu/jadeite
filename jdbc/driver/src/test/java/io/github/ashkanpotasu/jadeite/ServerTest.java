@@ -911,4 +911,96 @@ class ServerTest {
             }
         }
     }
+
+    @Test
+    void fuzzRandomMalformedTcpFramesServerSurvives() throws Exception {
+        int rounds = Integer.getInteger("jadeite.tcp.fuzz.rounds", 150);
+        java.util.Random rng = new java.util.Random(2901L);
+        for (int round = 0; round < rounds; round++) {
+            try (Socket raw = new Socket()) {
+                raw.connect(new InetSocketAddress("127.0.0.1", server.port()), 2_000);
+                raw.setSoTimeout(2_000);
+                OutputStream out = raw.getOutputStream();
+                InputStream in = raw.getInputStream();
+                try {
+                    if (rng.nextInt(4) == 0) {
+                        // Śmieci / obcięte albo ujemne / ogromne długości przed handshake.
+                        switch (rng.nextInt(4)) {
+                            case 0 -> {
+                                int n = rng.nextInt(32);
+                                byte[] junk = new byte[n];
+                                rng.nextBytes(junk);
+                                out.write(junk);
+                            }
+                            case 1 -> {
+                                int badLen = rng.nextBoolean() ? -1 : Integer.MAX_VALUE;
+                                out.write(new byte[] {
+                                    (byte) badLen, (byte) (badLen >>> 8),
+                                    (byte) (badLen >>> 16), (byte) (badLen >>> 24)
+                                });
+                            }
+                            case 2 -> {
+                                // Deklaruje 100 bajtów, wysyła 3 i zamyka.
+                                out.write(new byte[] {100, 0, 0, 0, 1, 2, 3});
+                            }
+                            default -> {
+                                byte[] body = new byte[1 + rng.nextInt(40)];
+                                rng.nextBytes(body);
+                                sendRawFrame(out, body);
+                            }
+                        }
+                        out.flush();
+                    } else {
+                        // Poprawny handshake, potem 1–3 losowe / uszkodzone ramki.
+                        sendRawFrame(out, new Wire.Writer().u8(Engine.HANDSHAKE).u32(Engine.PROTOCOL).str("").str("").toArray());
+                        byte[] hs = readRawFrame(in);
+                        assertEquals(0, hs[0] & 0xff);
+                        int frames = 1 + rng.nextInt(3);
+                        for (int f = 0; f < frames; f++) {
+                            int mode = rng.nextInt(5);
+                            if (mode == 0) {
+                                int bogusLen = switch (rng.nextInt(3)) {
+                                    case 0 -> -1;
+                                    case 1 -> Integer.MAX_VALUE;
+                                    default -> 1000;
+                                };
+                                out.write(new byte[] {
+                                    (byte) bogusLen, (byte) (bogusLen >>> 8),
+                                    (byte) (bogusLen >>> 16), (byte) (bogusLen >>> 24),
+                                    (byte) rng.nextInt(256)
+                                });
+                                out.flush();
+                                break;
+                            } else if (mode == 1) {
+                                // OPEN z ogromną długością stringa.
+                                sendRawFrame(out, new Wire.Writer().u8(Engine.OPEN).u32(Integer.MAX_VALUE).u32(0).toArray());
+                            } else {
+                                int len = rng.nextInt(64);
+                                byte[] body = new byte[len];
+                                rng.nextBytes(body);
+                                if (len > 0 && rng.nextBoolean()) {
+                                    body[0] = (byte) rng.nextInt(32);
+                                }
+                                sendRawFrame(out, body);
+                            }
+                        }
+                    }
+                    // Półzamknięcie po stronie zapisu przyspiesza obsługę obciętych ramek (serwer nadal może wysłać odpowiedź).
+                    raw.shutdownOutput();
+                    byte[] drain = new byte[256];
+                    in.read(drain);
+                } catch (IOException ignored) {
+                    // Odrzucone lub zerwane połączenie jest oczekiwanym wynikiem dla błędnych ramek.
+                }
+            }
+        }
+        try (Connection c = open("after-fuzz.jdt"); Statement s = c.createStatement()) {
+            s.executeUpdate("CREATE TABLE ok (id INT PRIMARY KEY, v TEXT)");
+            s.executeUpdate("INSERT INTO ok VALUES (1, 'alive')");
+            try (ResultSet rs = s.executeQuery("SELECT v FROM ok WHERE id = 1")) {
+                assertTrue(rs.next());
+                assertEquals("alive", rs.getString(1));
+            }
+        }
+    }
 }

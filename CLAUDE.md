@@ -19,7 +19,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (29 grudnia 2026): tag `v0.16.0` wypchnięty na `f1ce91d` i opublikowany w Maven Central.
-Wersje w repozytorium podbite do `0.17.0-SNAPSHOT` (Java) i `0.17.0` (crate-y), format 32 (wydany — pierwsza zmiana formatu w 0.17.0 podbiłaby go do 33), protokół 28 (wydany — następna zmiana to 29). Kroki `29a` i `29b` zakończone (decyzja właściciela z 29 grudnia 2026: `concurrentWrites` zostaje domyślnie `false` w `1.0.0`); następny krok: `29c` (długi fuzzing i testy odporności).
+Wersje w repozytorium podbite do `0.17.0-SNAPSHOT` (Java) i `0.17.0` (crate-y), format 32 (wydany — pierwsza zmiana formatu w 0.17.0 podbiłaby go do 33), protokół 28 (wydany — następna zmiana to 29). Kroki `29a`, `29b` i `29c` zakończone (decyzja właściciela z 29 grudnia 2026: `concurrentWrites` zostaje domyślnie `false` w `1.0.0`; długi fuzzing i testy odporności w 5 obszarach: 0 błędów silnika); następny krok: `29d` (naprawianie uszkodzonych plików).
 **Decyzje z kroku `29a`** (właściciel, 29 grudnia 2026):
 - `A1`: `Options`, `BackupOptions`, `RestoreOptions` (i pozostałe typy wyników/błędów/opcji) mają `#[non_exhaustive]` + płynne metody buildera (`new()` i settery), pola pozostają `pub`.
 - `A2`: dodane `JadeiteDataSource` (`javax.sql.DataSource`), `JadeiteServer.builder(port, dir)` (w miejsce konstruktora 6-argumentowego; `JadeiteServer(int, Path)` zostaje) oraz 1-argumentowe `JadeiteConnection.importDump(InputStream)`.
@@ -290,7 +290,7 @@ Format pliku rośnie do 31 (zgoda właściciela). Rozszerzenia piszemy sami i wb
 
 1. **29a** ✅ Przegląd i stabilizacja publicznego API Rusta (`jadeite`) i Javy przed `1.0.0`: `#[non_exhaustive]` i buildery, `#[doc(hidden)] pub mod __ffi`, awans `Interrupt`/`Notice`/`collect_notices`/`Db::is_encrypted`, `StatementInfo` i `describe_for_ffi`, cechy i ergonomia (`Debug`, `Hash`, `FromStr`, `SqlError` `Display`/`Error::source`, `Value::data_type`, `Session::indexes`, `Send`/`Sync`), `JadeiteDataSource`, `JadeiteServer.builder`, `importDump(InputStream)`, poprawki błędów w klasach publicznych Javy, `sources.jar` z `hibernate5` i `java22`, pełny angielski rustdoc i Javadoc (0 ostrzeżeń).
 2. **29b** ✅ Decyzja o domyślnym `concurrentWrites`: zostaje **`false`** w `1.0.0` (opt-in dla obciążeń „pisze → czeka → pisze”). Pomiary `0.17.0` w `docs/benchmarks.md`: gorący wiersz przy `sync=full` 3,4–8,2× wolniejszy, `UPDATE` 1 000 wierszy −29–37%, jednowątkowy skompresowany GIN −20%, „czyta → czeka → pisze” bez zysku.
-3. **29c** Długi fuzzing i testy odporności: parser SQL, format pliku `32` (w tym skompresowane GIN), pliki spill, protokół FFI/TCP `28`, deterministyczny planista `sched`.
+3. **29c** ✅ Długi fuzzing i testy odporności w 5 obszarach (parser SQL, format `32` ze skompresowanym GIN, pliki `spill` i szyfrowany `BlobBuffer`, FFI/TCP `28`, deterministyczny planista `sched` z GIN i `CREATE/DROP INDEX CONCURRENTLY`). Dodane nowe testy fuzzingu, długie kampanie release ze świeżym ziarnem `2901` — **0 błędów silnika** (`docs/history.md`).
 4. **29d** Naprawianie uszkodzonych plików (tryb/narzędzie odzyskiwania danych z uszkodzonego `.jdt` — odczyt ocalałych tabel i przebudowa do zdrowego pliku).
 5. **29e** Przegląd i domknięcie dokumentacji (`site/docs/`, gwarancje zgodności formatu i API `1.x`), audyt końcowy, próba przejścia z `0.16.0` i przygotowanie do `1.0.0`.
 

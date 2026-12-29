@@ -1891,4 +1891,264 @@ mod tests {
         }
         call(|len| unsafe { jd_close(c, len) }).unwrap();
     }
+
+    struct FuzzRng(u64);
+    impl FuzzRng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+    }
+
+    fn env_u64(name: &str) -> Option<u64> {
+        std::env::var(name).ok().and_then(|v| v.parse().ok())
+    }
+
+    #[test]
+    fn fuzz_jd_call_and_wire_protocol() {
+        let rounds = env_u64("JADEITE_FFI_ROUNDS").unwrap_or(if cfg!(debug_assertions) { 300 } else { 3000 });
+        let seed = env_u64("JADEITE_FFI_SEED").unwrap_or(0);
+        let mut rng = FuzzRng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+
+        // 1. Fuzzowanie dekodera wire (In::value i In::params_with).
+        let mut sample_param = Out::default();
+        sample_param.u32(2);
+        sample_param.value(&jadeite::Value::Integer(7));
+        sample_param.u8(33);
+        sample_param.u64(123);
+        let sample_arr = {
+            let mut o = Out::default();
+            o.u8(25);
+            o.u8(3);
+            o.u8(1);
+            o.u32(2);
+            o.i32(1);
+            o.value(&jadeite::Value::Integer(10));
+            o.value(&jadeite::Value::Null);
+            o.0
+        };
+        let wire_bases = [sample_param.0.as_slice(), sample_arr.as_slice()];
+        for _ in 0..rounds {
+            let buf: Vec<u8> = match rng.below(3) {
+                0 => {
+                    let len = rng.below(64);
+                    (0..len).map(|_| rng.next() as u8).collect()
+                }
+                1 => {
+                    let mut v = wire_bases[rng.below(wire_bases.len())].to_vec();
+                    let flips = 1 + rng.below(4);
+                    for _ in 0..flips {
+                        if !v.is_empty() {
+                            let i = rng.below(v.len());
+                            v[i] = match rng.below(3) {
+                                0 => rng.next() as u8,
+                                1 => [0, 1, 25, 28, 29, 30, 33, 0xff][rng.below(8)],
+                                _ => v[i] ^ (1 << rng.below(8)),
+                            };
+                        }
+                    }
+                    v
+                }
+                _ => {
+                    let b = wire_bases[rng.below(wire_bases.len())];
+                    b[..rng.below(b.len() + 1)].to_vec()
+                }
+            };
+            let _ = In::new(&buf).value();
+            let _ = In::new(&buf).params_with(|_| Ok(jadeite::Value::Bytea(b"x".to_vec())));
+        }
+
+        // 2. Fuzzowanie jd_call po wszystkich kodach operacji 0..=27 i u32::MAX.
+        // Katalog tymczasowy gwarantuje, że żadna operacja plikowa nie wyjdzie poza temp_dir.
+        let fuzz_dir = std::env::temp_dir().join(format!("jadeite-ffi-fuzz-{}-{seed}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fuzz_dir);
+        std::fs::create_dir_all(&fuzz_dir).unwrap();
+        let backup_path = fuzz_dir.join("bak.jdt");
+        let open_path = fuzz_dir.join("db.jdt");
+        let mem_url = b"mem:";
+        let open_bytes = open_path.to_str().unwrap().as_bytes().to_vec();
+        let backup_bytes = backup_path.to_str().unwrap().as_bytes().to_vec();
+
+        let invoke = |func: u32, handle: u64, first: &[u8], second: &[u8], a: u32, b: u32, c: u64, d: u64| -> (bool, Vec<u8>) {
+            let mut len = 0usize;
+            // SAFETY: bufory żyją przez czas wywołania, `len` jest poprawnym wskaźnikiem
+            let ptr = unsafe {
+                jd_call(func, handle, first.as_ptr(), first.len(), second.as_ptr(), second.len(), a, b, c, d, &mut len)
+            };
+            assert!(!ptr.is_null(), "jd_call returned null for function {func}");
+            assert!(len >= 1, "jd_call returned empty reply for function {func}");
+            // SAFETY: `ptr` ma co najmniej `len` bajtów i został zaalokowany przez `jd_call`
+            let reply = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+            // SAFETY: zwalniamy bufor zwrócony przez `jd_call`
+            unsafe { jd_free(ptr, len) };
+            match reply[0] {
+                0 => (true, reply[1..].to_vec()),
+                1 => {
+                    assert!(reply.len() >= 6, "short error reply for function {func}: {reply:?}");
+                    let code = &reply[1..6];
+                    assert!(code.iter().all(|b| b.is_ascii_alphanumeric()), "bad SQLSTATE {code:?} for function {func}");
+                    (false, reply[1..].to_vec())
+                }
+                tag => panic!("invalid reply tag {tag} for function {func}"),
+            }
+        };
+
+        let (ok, r) = invoke(1, 0, mem_url, NO_PARAMS, 0, 0, 0, 0);
+        assert!(ok);
+        let main_conn = u64::from_le_bytes(r[..8].try_into().unwrap());
+        let _ = invoke(3, main_conn, b"CREATE TABLE ft (id INT PRIMARY KEY, v TEXT, b BYTEA)", NO_PARAMS, 10, 0, 50, 0);
+        let _ = invoke(3, main_conn, b"INSERT INTO ft VALUES (1, 'a', '\\x0102'::bytea)", NO_PARAMS, 10, 0, 50, 0);
+
+        let mut conns = vec![main_conn];
+        let mut cursors: Vec<u64> = Vec::new();
+        let mut blobs: Vec<u64> = Vec::new();
+        let sqls: [&[u8]; 6] = [
+            b"SELECT * FROM ft",
+            b"SELECT $1, $2",
+            b"INSERT INTO ft VALUES (9, 'z', NULL)",
+            b"SELECT FROM",
+            b"\xff\xfe",
+            b"",
+        ];
+
+        for _ in 0..rounds {
+            let func = match rng.below(30) {
+                28 => 27,
+                29 => u32::MAX,
+                x => x as u32,
+            };
+            let random_bytes = |rng: &mut FuzzRng| -> Vec<u8> {
+                let len = rng.below(48);
+                (0..len).map(|_| rng.next() as u8).collect()
+            };
+            let pick_handle = |rng: &mut FuzzRng, list: &[u64]| -> u64 {
+                if !list.is_empty() && rng.below(2) == 0 {
+                    list[rng.below(list.len())]
+                } else {
+                    match rng.below(4) {
+                        0 => 0,
+                        1 => u64::MAX,
+                        2 => main_conn,
+                        _ => rng.next(),
+                    }
+                }
+            };
+            let handle = match func {
+                5 | 6 => pick_handle(&mut rng, &cursors),
+                _ => pick_handle(&mut rng, &conns),
+            };
+            let (first, second, a, b, c, d): (Vec<u8>, Vec<u8>, u32, u32, u64, u64) = match func {
+                1 => {
+                    // Tylko `mem:` lub kontrolowany katalog tymczasowy (nigdy CWD).
+                    let p = if rng.below(2) == 0 { mem_url.to_vec() } else { open_bytes.clone() };
+                    let opts = if rng.below(2) == 0 { NO_PARAMS.to_vec() } else { random_bytes(&mut rng) };
+                    (p, opts, 0, 0, 0, 0)
+                }
+                3 | 7 => {
+                    let sql = if rng.below(2) == 0 { sqls[rng.below(sqls.len())].to_vec() } else { random_bytes(&mut rng) };
+                    let params = match rng.below(3) {
+                        0 => NO_PARAMS.to_vec(),
+                        1 => sample_param.0.clone(),
+                        _ => random_bytes(&mut rng),
+                    };
+                    (sql, params, rng.below(20) as u32, rng.below(4) as u32, (1 + rng.below(50)) as u64, rng.next())
+                }
+                11 => {
+                    // Zapis tylko do kontrolowanego pliku w temp_dir.
+                    (backup_bytes.clone(), random_bytes(&mut rng), rng.below(3) as u32, 0, 0, 0)
+                }
+                17 | 18 => {
+                    // Niepoprawne bufory opcji: failują na dekodowaniu zanim dotkną obcych ścieżek.
+                    let mut bad = random_bytes(&mut rng);
+                    if !bad.is_empty() && bad[0] == 0 {
+                        bad[0] = 9;
+                    }
+                    (bad, Vec::new(), 0, 0, 0, 0)
+                }
+                19 => {
+                    let sql = sqls[rng.below(sqls.len())].to_vec();
+                    (sql, random_bytes(&mut rng), 0, 0, (rng.below(50)) as u64, rng.below(2) as u64)
+                }
+                21 => {
+                    // Ograniczone czekanie na powiadomienia (0..=5 ms).
+                    (Vec::new(), Vec::new(), rng.below(5) as u32, 0, 0, 0)
+                }
+                23 => {
+                    let bid = pick_handle(&mut rng, &blobs);
+                    let want = [0, 1, 64, MAX_BLOB_CHUNK as u32, u32::MAX][rng.below(5)];
+                    (Vec::new(), Vec::new(), want, 0, bid, rng.below(4096) as u64)
+                }
+                24 => {
+                    let bid = pick_handle(&mut rng, &blobs);
+                    let data = random_bytes(&mut rng);
+                    (data, Vec::new(), 0, 0, bid, rng.below(4096) as u64)
+                }
+                25 | 26 => {
+                    let bid = pick_handle(&mut rng, &blobs);
+                    (Vec::new(), Vec::new(), 0, 0, bid, rng.below(4096) as u64)
+                }
+                _ => {
+                    let f = if rng.below(2) == 0 { random_bytes(&mut rng) } else { Vec::new() };
+                    let s = if rng.below(2) == 0 { random_bytes(&mut rng) } else { Vec::new() };
+                    (f, s, rng.below(12) as u32, rng.below(12) as u32, rng.next(), rng.next())
+                }
+            };
+            let (ok, payload) = invoke(func, handle, &first, &second, a, b, c, d);
+            if ok {
+                match func {
+                    1 if payload.len() >= 8 => {
+                        let new_c = u64::from_le_bytes(payload[..8].try_into().unwrap());
+                        if conns.len() < 8 {
+                            conns.push(new_c);
+                        } else {
+                            let _ = invoke(2, new_c, &[], &[], 0, 0, 0, 0);
+                        }
+                    }
+                    3 if payload.len() >= 9 && payload[0] == 1 => {
+                        let cur = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+                        if cursors.len() < 16 {
+                            cursors.push(cur);
+                        } else {
+                            let _ = invoke(6, cur, &[], &[], 0, 0, 0, 0);
+                        }
+                    }
+                    22 if payload.len() >= 8 => {
+                        let bid = u64::from_le_bytes(payload[..8].try_into().unwrap());
+                        if blobs.len() < 16 {
+                            blobs.push(bid);
+                        } else {
+                            let _ = invoke(26, handle, &[], &[], 0, 0, bid, 0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Nie pozwól, by główny uchwyt zniknął na długo z puli fuzzowania.
+            if func == 2 && handle == main_conn {
+                let (ok, r) = invoke(1, 0, mem_url, NO_PARAMS, 0, 0, 0, 0);
+                if ok && r.len() >= 8 {
+                    let c = u64::from_le_bytes(r[..8].try_into().unwrap());
+                    if !conns.contains(&c) {
+                        conns.push(c);
+                    }
+                }
+            }
+        }
+
+        for cur in cursors {
+            let _ = invoke(6, cur, &[], &[], 0, 0, 0, 0);
+        }
+        for c in conns {
+            for b in &blobs {
+                let _ = invoke(26, c, &[], &[], 0, 0, *b, 0);
+            }
+            let _ = invoke(2, c, &[], &[], 0, 0, 0, 0);
+        }
+        let _ = std::fs::remove_dir_all(&fuzz_dir);
+    }
 }

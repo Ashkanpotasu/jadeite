@@ -1828,4 +1828,130 @@ mod tests {
         let mut r = Reader(&[0xFF, 0xFF, 0xFF, 0x7F]);
         assert!(matches!(decode_row(&mut r, &meta), Err(Error::Corruption(_))));
     }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+    }
+
+    fn env_u64(name: &str) -> Option<u64> {
+        std::env::var(name).ok().and_then(|v| v.parse().ok())
+    }
+
+    #[test]
+    fn fuzz_spill_decode_and_file_corruption() {
+        let rounds = env_u64("JADEITE_SPILL_ROUNDS").unwrap_or(if cfg!(debug_assertions) { 200 } else { 2000 });
+        let seed = env_u64("JADEITE_SPILL_SEED").unwrap_or(0);
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+
+        // 1. Zmutowane i losowe bufory dla decode_row i decode_value (puste i pełne SpillMeta).
+        let empty_meta = SpillMeta::default();
+        let mut full_meta = SpillMeta::default();
+        let mut valid_row = Vec::new();
+        encode_row(&mut valid_row, &all_sample_values(), &mut full_meta);
+        let mut valid_val = Vec::new();
+        encode_value(&mut valid_val, &Value::Text("hello world".into()), &mut full_meta);
+
+        for _ in 0..rounds {
+            let meta = if rng.below(2) == 0 { &full_meta } else { &empty_meta };
+            let buf: Vec<u8> = match rng.below(4) {
+                0 => {
+                    let len = rng.below(96);
+                    (0..len).map(|_| rng.next() as u8).collect()
+                }
+                1 => {
+                    let mut v = valid_row.clone();
+                    let flips = 1 + rng.below(5);
+                    for _ in 0..flips {
+                        if !v.is_empty() {
+                            let i = rng.below(v.len());
+                            v[i] = match rng.below(3) {
+                                0 => rng.next() as u8,
+                                1 => [0, 1, 0x7f, 0x80, 0xff][rng.below(5)],
+                                _ => v[i] ^ (1 << rng.below(8)),
+                            };
+                        }
+                    }
+                    v
+                }
+                2 => {
+                    let cut = rng.below(valid_row.len() + 1);
+                    valid_row[..cut].to_vec()
+                }
+                _ => {
+                    let mut v = valid_val.clone();
+                    if !v.is_empty() {
+                        let i = rng.below(v.len());
+                        v[i] ^= 1 << rng.below(8);
+                    }
+                    v
+                }
+            };
+            let mut r1 = Reader(&buf);
+            let _ = decode_row(&mut r1, meta);
+            let mut r2 = Reader(&buf);
+            let _ = decode_value(&mut r2, meta);
+        }
+
+        // 2. Uszkodzenia nagłówków, bajtów i obcięcia w SpillFile (jawny i szyfrowany).
+        let file_rounds = (rounds / 10).clamp(20, 200);
+        for round in 0..file_rounds {
+            let encrypted = round % 2 == 1;
+            let mut f = SpillFile::new(encrypted).unwrap();
+            let path = f.temp.path.clone();
+            let mut offsets = Vec::new();
+            for i in 0..4usize {
+                let len = 32 + rng.below(2048);
+                let payload = vec![(i as u8).wrapping_mul(37).wrapping_add(1); len];
+                offsets.push(f.append_block(&payload).unwrap());
+            }
+            let raw = std::fs::read(&path).unwrap();
+            let mut bad = raw.clone();
+            match rng.below(4) {
+                0 => {
+                    // obcięcie
+                    let cut = rng.below(bad.len());
+                    bad.truncate(cut);
+                }
+                1 => {
+                    // zepsucie pola długości w nagłówku bloku
+                    let off = offsets[rng.below(offsets.len())] as usize;
+                    if off + 12 <= bad.len() {
+                        let bogus: u32 = [0, 1, u32::MAX, 0x7FFF_FFFF, 100_000][rng.below(5)];
+                        bad[off + 8..off + 12].copy_from_slice(&bogus.to_le_bytes());
+                    }
+                }
+                _ => {
+                    // odwrócenie bajtu w nagłówku albo treści bloku
+                    if !bad.is_empty() {
+                        let i = rng.below(bad.len());
+                        bad[i] ^= 1 << rng.below(8);
+                    }
+                }
+            }
+            std::fs::write(&path, &bad).unwrap();
+            for &off in &offsets {
+                let _ = f.read_block(off);
+            }
+            // W szyfrowanym pliku przy modyfikacji samego payloadu (bez obcięcia i bez nagłówka) musi być Error::Corruption.
+            if encrypted && bad.len() == raw.len() {
+                let off = offsets[0] as usize;
+                let mut payload_flip = raw.clone();
+                payload_flip[off + 12] ^= 0x01;
+                std::fs::write(&path, &payload_flip).unwrap();
+                assert!(matches!(f.read_block(offsets[0]), Err(Error::Corruption(_))));
+            }
+            let _ = f.read_block(rng.next());
+            drop(f);
+            assert!(!path.exists(), "spill temp file leaked");
+        }
+    }
 }

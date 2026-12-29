@@ -608,4 +608,171 @@ mod tests {
         let chunks_after = BTree::new(&mut w, Root::Fixed(root)).pages().unwrap();
         assert!(chunks_after <= chunks_before);
     }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+    }
+
+    fn env_u64(name: &str) -> Option<u64> {
+        std::env::var(name).ok().and_then(|v| v.parse().ok())
+    }
+
+    #[test]
+    fn fuzz_posting_chunks_and_mutations() {
+        use std::collections::BTreeSet;
+        let rounds = env_u64("JADEITE_POSTINGS_ROUNDS").unwrap_or(if cfg!(debug_assertions) { 200 } else { 2000 });
+        let seed = env_u64("JADEITE_POSTINGS_SEED").unwrap_or(0);
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+
+        // 1. Losowe i zmutowane porcje dla dekodera (bez panik i OOM).
+        let valid_delta = encode_chunk(&(0u32..40).map(|x| (x * 7).to_be_bytes().to_vec()).collect::<Vec<_>>());
+        let valid_delta64 = encode_chunk(&(0u64..25).map(|x| (x * 13).to_be_bytes().to_vec()).collect::<Vec<_>>());
+        let valid_prefix = encode_chunk(&(0..30).map(|i| format!("tenant-{}:k{i:04}", i / 5).into_bytes()).collect::<Vec<_>>());
+        let bases = [valid_delta.as_slice(), valid_delta64.as_slice(), valid_prefix.as_slice()];
+        let first_keys: [&[u8]; 6] = [&[], &[1], &[1, 2, 3], &0u32.to_be_bytes(), &42u64.to_be_bytes(), b"tenant-0:k00000000000000"];
+
+        for _ in 0..rounds {
+            let mut buf = match rng.below(4) {
+                0 => {
+                    let len = rng.below(80);
+                    (0..len).map(|_| rng.next() as u8).collect::<Vec<_>>()
+                }
+                1 => {
+                    let mut v = bases[rng.below(bases.len())].to_vec();
+                    let flips = 1 + rng.below(4);
+                    for _ in 0..flips {
+                        if !v.is_empty() {
+                            let i = rng.below(v.len());
+                            v[i] = match rng.below(3) {
+                                0 => rng.next() as u8,
+                                1 => [0, 1, 2, 0x7f, 0x80, 0xff][rng.below(6)],
+                                _ => v[i] ^ (1 << rng.below(8)),
+                            };
+                        }
+                    }
+                    v
+                }
+                2 => {
+                    let b = bases[rng.below(bases.len())];
+                    let cut = rng.below(b.len() + 1);
+                    b[..cut].to_vec()
+                }
+                _ => {
+                    let mut v = bases[rng.below(bases.len())].to_vec();
+                    let extra = 1 + rng.below(8);
+                    for _ in 0..extra {
+                        v.push(rng.next() as u8);
+                    }
+                    v
+                }
+            };
+            if rng.below(16) == 0 && !buf.is_empty() {
+                buf[0] = [0, MODE_DELTA, MODE_PREFIX, 3, 255][rng.below(5)];
+            }
+            let _ = posting_count(&buf);
+            let k0 = first_keys[rng.below(first_keys.len())];
+            let mut out = Vec::new();
+            let _ = decode_chunk(k0, &buf, &mut out);
+        }
+
+        // 2. Model-checked mutacje w prawdziwym B+drzewie (u32 oraz klucze tekstowe o zmiennej długości).
+        let model_rounds = (rounds / 20).clamp(10, 80);
+        for run in 0..model_rounds {
+            let db = Db::memory().unwrap();
+            let mut w = db.pager.begin().unwrap();
+            let root = BTree::create(&mut w).unwrap();
+            let mut model: BTreeSet<(Vec<u8>, Vec<u8>)> = BTreeSet::new();
+            let varlen = run % 2 == 1;
+            let terms: [&[u8]; 3] = [b"\x01a\x00\x00", b"\x01bbb\x00\x00", b"\x01zz\x00\x00"];
+            let ops = if varlen { 120 } else { 400 };
+            for _ in 0..ops {
+                let term = terms[rng.below(terms.len())];
+                let rk = if varlen {
+                    let idx = rng.below(180);
+                    format!("org-{:02}:doc-{idx:04}:tail-{}", idx % 4, idx % 3).into_bytes()
+                } else {
+                    (rng.below(900) as u32).to_be_bytes().to_vec()
+                };
+                match rng.below(10) {
+                    0..=6 => {
+                        let added = insert_posting_raw(&mut w, root, term, &rk).unwrap();
+                        assert_eq!(added, model.insert((term.to_vec(), rk)));
+                    }
+                    7..=8 => {
+                        let removed = delete_posting_raw(&mut w, root, term, &rk).unwrap();
+                        assert_eq!(removed, model.remove(&(term.to_vec(), rk)));
+                    }
+                    _ => {
+                        let tbl = Table::new(1, 0, "t".into(), vec![], vec![], "t_pkey".into(), vec![], vec![]);
+                        let mut ix = Index::plain("ix".into(), false, false, vec![0]).with_gin(vec![Ops::TsVector]);
+                        ix.root = root;
+                        compact(&mut w, &ix).unwrap();
+                        check(&mut w, &tbl, &ix, model.iter().cloned().collect()).unwrap();
+                    }
+                }
+            }
+            let tbl = Table::new(1, 0, "t".into(), vec![], vec![], "t_pkey".into(), vec![], vec![]);
+            let mut ix = Index::plain("ix".into(), false, false, vec![0]).with_gin(vec![Ops::TsVector]);
+            ix.root = root;
+            check(&mut w, &tbl, &ix, model.iter().cloned().collect()).unwrap();
+            compact(&mut w, &ix).unwrap();
+            check(&mut w, &tbl, &ix, model.iter().cloned().collect()).unwrap();
+        }
+
+        // 3. Odporność na uszkodzone porcje bezpośrednio w B+drzewie GIN.
+        let corrupt_rounds = (rounds / 10).clamp(20, 150);
+        for _ in 0..corrupt_rounds {
+            let db = Db::memory().unwrap();
+            let mut w = db.pager.begin().unwrap();
+            let root = BTree::create(&mut w).unwrap();
+            let term = b"\x01t\x00\x00";
+            let mut keys_inserted = Vec::new();
+            for i in 0..20u32 {
+                let rk = (i * 5).to_be_bytes().to_vec();
+                insert_posting_raw(&mut w, root, term, &rk).unwrap();
+                keys_inserted.push(rk);
+            }
+            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            let mut scan = Scan::new(Root::Fixed(root), Range::Unbounded, Range::Unbounded);
+            while let Some(item) = scan.next(&mut w) {
+                entries.push(item.unwrap());
+            }
+            {
+                let mut tree = BTree::new(&mut w, Root::Fixed(root));
+                for (k, mut v) in entries {
+                    if rng.below(2) == 0 {
+                        let len = rng.below(24);
+                        v = (0..len).map(|_| rng.next() as u8).collect();
+                    } else if !v.is_empty() {
+                        let i = rng.below(v.len());
+                        v[i] ^= 0xFF;
+                    }
+                    let _ = tree.insert(&k, &v);
+                }
+                if rng.below(3) == 0 {
+                    // celowo nakładająca się porcja
+                    let bad_k = make_btree_key(term, &2u32.to_be_bytes());
+                    let bad_v = encode_chunk(&[2u32.to_be_bytes().to_vec(), 99u32.to_be_bytes().to_vec()]);
+                    let _ = tree.insert(&bad_k, &bad_v);
+                }
+            }
+            let tbl = Table::new(1, 0, "t".into(), vec![], vec![], "t_pkey".into(), vec![], vec![]);
+            let mut ix = Index::plain("ix".into(), false, false, vec![0]).with_gin(vec![Ops::TsVector]);
+            ix.root = root;
+            let probe = (rng.below(120) as u32).to_be_bytes().to_vec();
+            let _ = insert_posting_raw(&mut w, root, term, &probe);
+            let _ = delete_posting_raw(&mut w, root, term, &probe);
+            let _ = compact(&mut w, &ix);
+            let _ = check(&mut w, &tbl, &ix, vec![]);
+        }
+    }
 }

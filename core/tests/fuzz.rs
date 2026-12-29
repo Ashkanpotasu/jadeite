@@ -171,6 +171,8 @@ const WORDS: &[&str] = &[
     "UNION ALL SELECT 1", "LATERAL", "WITH", "RECURSIVE", "RETURNING *", "FOR UPDATE", "ON CONFLICT DO NOTHING", "CASCADE", "COLLATE \"C\"", "AS", "*", ",", "(", ")", "[", "]", "[1]", "[1:2]", ".", ";", ":",
     "::text", "::int", "::int[]", "::jsonb", "::numeric(5,2)", "::date", "::timestamptz", "::interval", "::vector", "::bytea", "::char(3)", "::tsvector", "$1", "$2", "$$", "--", "/*", "*/", "\"", "'", "\\",
     "BEGIN", "END", "LOOP", "END LOOP;", "EXIT;", "RETURN", "RETURN NEXT", "IF true THEN", "END IF;", "EXCEPTION WHEN OTHERS THEN", "RAISE NOTICE '%', 1;", "PERFORM 1;", "EXECUTE 'SELECT 1'", "INTO", "DECLARE", "x int := 1;", "NEW", "OLD", "TG_OP",
+    "CONCURRENTLY", "INHERITS", "NO INHERIT", "WITHOUT OVERLAPS", "PERIOD", "USING gin", "USING gist", "USING hnsw", "SET work_mem = '64kB'", "REFRESH MATERIALIZED VIEW CONCURRENTLY", "VACUUM", "REINDEX", "OPERATOR(public.&&)",
+    "::hstore", "::ltree", "::lquery", "::ltxtquery", "::point", "::box", "::polygon", "::circle", "::money", "::xml", "::inet", "::macaddr", "::int4range", "::oid", "::regclass",
 ];
 
 const CHARS: &[char] = &['\0', '\u{1}', '\u{7f}', 'é', 'ß', 'İ', '\u{301}', '\u{200d}', '😀', '\u{fffd}', '\u{10ffff}', '\u{a0}', '\'', '"', '\\', '%', '$', '\r', '٣'];

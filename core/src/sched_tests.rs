@@ -438,3 +438,163 @@ fn transfers_with_row_locks_and_schema_changes() {
         assert_eq!(bank_round(seed, SyncMode::Full), bank_round(seed, SyncMode::Full), "seed {seed}");
     }
 }
+
+// ---------------------------------------------------------------- SQL: skompresowany GIN, CREATE INDEX CONCURRENTLY i awarie
+
+const ARTICLES: i64 = 30;
+const WORDS: &[&str] = &["alpha", "beta", "gamma", "delta"];
+const TAGS: &[&str] = &["hot", "news", "tech", "rust"];
+
+fn expected_gin(e: &Error) -> bool {
+    matches!(e.sqlstate(), "40P01" | "55P03" | "40001" | "23505" | "42P07" | "42704" | "55000")
+}
+
+/// Sprawdza, czy na spójnym snapshocie oba indeksy GIN dają dokładnie ten sam zbiór wierszy co pełny skan tabeli.
+fn check_gin_snapshot(r: &crate::ReadTransaction<'_>) -> crate::Result<(usize, usize)> {
+    use std::collections::BTreeSet;
+    let mut want_alpha = BTreeSet::new();
+    let mut want_hot = BTreeSet::new();
+    for row in r.query("SELECT id, body, tags FROM article ORDER BY id", &[])? {
+        let row = row?;
+        let id = row[0].as_i64().expect("id");
+        let body = match &row[1] {
+            Value::Text(s) => s.as_str(),
+            _ => panic!("expected text body"),
+        };
+        if body.split_whitespace().any(|w| w == "alpha") {
+            want_alpha.insert(id);
+        }
+        if let Value::Array(arr) = &row[2]
+            && arr.elements().iter().any(|v| matches!(v, Value::Text(s) if s == "hot"))
+        {
+            want_hot.insert(id);
+        }
+    }
+    let collect_ids = |sql: &str| -> crate::Result<BTreeSet<i64>> {
+        r.query(sql, &[])?.map(|row| row.map(|row| row[0].as_i64().expect("id"))).collect()
+    };
+    let got_alpha = collect_ids("SELECT id FROM article WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 'alpha') ORDER BY id")?;
+    let got_hot = collect_ids("SELECT id FROM article WHERE tags @> ARRAY['hot'] ORDER BY id")?;
+    assert_eq!(got_alpha, want_alpha, "GIN tsvector index diverges from table scan");
+    assert_eq!(got_hot, want_hot, "GIN text[] index diverges from table scan");
+    Ok((got_alpha.len(), got_hot.len()))
+}
+
+fn gin_round(seed: u64, sync: SyncMode) -> u64 {
+    let mut rng = Rng::new(seed, 5);
+    let disk = SimDisk::new(2);
+    let concurrent_writes = rng.below(2) == 0;
+    let cache = [16, 200][rng.below(2) as usize];
+    let db = open_with(&disk, sync, cache, concurrent_writes).unwrap();
+    db.execute("CREATE TABLE article (id BIGINT PRIMARY KEY, body TEXT NOT NULL, tags TEXT[])", &[]).unwrap();
+    db.execute("CREATE INDEX article_v ON article USING gin (to_tsvector('simple', body))", &[]).unwrap();
+    db.execute("CREATE INDEX article_tags ON article USING gin (tags)", &[]).unwrap();
+    for id in 1..=ARTICLES {
+        let w1 = WORDS[(id as usize) % WORDS.len()];
+        let w2 = WORDS[(id as usize + 1) % WORDS.len()];
+        let t1 = TAGS[(id as usize) % TAGS.len()];
+        let t2 = TAGS[(id as usize + 2) % TAGS.len()];
+        db.execute(
+            "INSERT INTO article VALUES ($1, $2, ARRAY[$3, $4])",
+            &[Value::BigInt(id), Value::Text(format!("{w1} {w2} item{id}")), Value::Text(t1.into()), Value::Text(t2.into())],
+        )
+        .unwrap();
+    }
+    db.checkpoint().unwrap();
+    match rng.below(4) {
+        0 | 1 => {}
+        2 => disk.crash_after(1 + rng.below(280)),
+        _ => disk.crash_at_sync(1 + rng.below(10)),
+    }
+    let (d, disk_ref) = (&db, &disk);
+    let mut tasks: Vec<Task> = Vec::new();
+    let writers = 2 + rng.below(2);
+    for i in 0..writers {
+        tasks.push(Box::new(move || {
+            let mut rng = Rng::new(seed, 50 + i);
+            let s = d.session();
+            for _ in 0..6 {
+                let id = 1 + rng.below((ARTICLES + 10) as u64) as i64;
+                let w1 = WORDS[rng.below(WORDS.len() as u64) as usize];
+                let w2 = WORDS[rng.below(WORDS.len() as u64) as usize];
+                let t1 = TAGS[rng.below(TAGS.len() as u64) as usize];
+                let r = (|| -> crate::Result<()> {
+                    let mut tx = s.begin_concurrent()?;
+                    match rng.below(3) {
+                        0 => {
+                            tx.execute(
+                                "INSERT INTO article VALUES ($1, $2, ARRAY[$3]) ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body, tags = EXCLUDED.tags",
+                                &[Value::BigInt(id), Value::Text(format!("{w1} {w2}")), Value::Text(t1.into())],
+                            )?;
+                        }
+                        1 => {
+                            tx.execute(
+                                "UPDATE article SET body = $2, tags = ARRAY[$3] WHERE id = $1",
+                                &[Value::BigInt(id), Value::Text(format!("{w1} {w2}")), Value::Text(t1.into())],
+                            )?;
+                        }
+                        _ => {
+                            tx.execute("DELETE FROM article WHERE id = $1", &[Value::BigInt(id)])?;
+                        }
+                    }
+                    tx.commit()
+                })();
+                if let Err(e) = r
+                    && !expected_gin(&e)
+                {
+                    return stop(disk_ref, e);
+                }
+            }
+        }));
+    }
+    tasks.push(Box::new(move || {
+        let mut rng = Rng::new(seed, 70);
+        for _ in 0..6 {
+            let sql = match rng.below(6) {
+                0 => "VACUUM",
+                1 => "REINDEX INDEX article_v",
+                2 => "CREATE INDEX CONCURRENTLY IF NOT EXISTS article_body ON article (body)",
+                3 => "DROP INDEX CONCURRENTLY IF EXISTS article_body",
+                4 => "CREATE INDEX CONCURRENTLY IF NOT EXISTS article_gin2 ON article USING gin (tags)",
+                _ => "DROP INDEX CONCURRENTLY IF EXISTS article_gin2",
+            };
+            if let Err(e) = d.execute(sql, &[]).map_err(|e| e.add_context(sql))
+                && !expected_gin(&e)
+            {
+                return stop(disk_ref, e);
+            }
+        }
+    }));
+    tasks.push(Box::new(move || {
+        for _ in 0..5 {
+            let r = d.read();
+            if let Err(e) = check_gin_snapshot(&r).and_then(|_| r.check_integrity().map(drop)) {
+                return stop(disk_ref, e);
+            }
+        }
+        if let Err(e) = d.checkpoint() {
+            stop(disk_ref, e);
+        }
+    }));
+    let trace = sched::run(seed, tasks);
+    drop(db);
+    let down = disk.is_down();
+    disk.cancel_crash();
+    if down {
+        disk.crash(seed | 1);
+    }
+    let db = open(&disk, sync, 200).unwrap();
+    db.check_integrity().unwrap();
+    check_gin_snapshot(&db.read()).unwrap();
+    trace
+}
+
+#[test]
+fn gin_and_concurrent_indexes_under_crash() {
+    seeds(1000, |seed| {
+        gin_round(seed, if seed % 3 == 0 { SyncMode::Normal } else { SyncMode::Full });
+    });
+    for seed in 0..6 {
+        assert_eq!(gin_round(seed, SyncMode::Full), gin_round(seed, SyncMode::Full), "seed {seed}");
+    }
+}

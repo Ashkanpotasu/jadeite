@@ -158,6 +158,8 @@ const SETUP: &[&str] = &[
     "CREATE TABLE doc (body TEXT, v TSVECTOR, j JSON, e VECTOR(3), h HALFVEC(2), s SPARSEVEC(10), b BIT(4))",
     "CREATE INDEX doc_v ON doc USING gin (v)",
     "CREATE INDEX doc_e ON doc USING hnsw (e vector_l2_ops) WITH (m = 4, ef_construction = 8)",
+    "CREATE TABLE text_gin (id TEXT PRIMARY KEY, tags TEXT[])",
+    "CREATE INDEX text_gin_tags ON text_gin USING gin (tags)",
     "CREATE SEQUENCE ticket START 100",
     "CREATE VIEW grown AS SELECT id, name FROM person WHERE born < '2000-01-01'",
     "CREATE MATERIALIZED VIEW per_city AS SELECT city, count(*) AS n FROM address GROUP BY city",
@@ -268,6 +270,13 @@ const QUERIES: &[&str] = &[
     "SELECT id FROM address WHERE codes @> '{5}'",
     "SELECT id FROM address WHERE codes && '{2,6}'",
     "SELECT body FROM doc WHERE v @@ to_tsquery('word5 & word7')",
+    "SELECT count(*) FROM doc WHERE v @@ to_tsquery('common')",
+    "SELECT count(*) FROM text_gin WHERE tags @> ARRAY['shared']",
+    "SELECT id FROM near WHERE w LIKE '%word%'",
+    "SELECT id FROM near WHERE w % 'word 1'",
+    "SELECT k FROM kv WHERE v @> 'k=>v1'::hstore",
+    "SELECT k FROM kv WHERE v ? 'k'",
+    "SELECT p FROM tree WHERE p <@ 'top.n1'::ltree",
     "SELECT body FROM doc ORDER BY e <-> '[1,2,3]' LIMIT 5",
     "SELECT * FROM doc",
     "SELECT * FROM grown",
@@ -339,6 +348,9 @@ const WRITES: &[&str] = &[
     "ALTER TABLE made DROP COLUMN b",
     "DELETE FROM doc WHERE body LIKE '%3%'",
     "INSERT INTO doc VALUES ('fresh word1', 'word1', '{}', '[3,2,1]', '[1,1]', '{1:1}/10', B'1100')",
+    "DELETE FROM text_gin WHERE id < 'k050'",
+    "INSERT INTO text_gin VALUES ('k999', ARRAY['shared', 'new'])",
+    "VACUUM",
     "REFRESH MATERIALIZED VIEW CONCURRENTLY per_city",
     "ALTER TABLE person ADD COLUMN extra INT DEFAULT 5",
     "ALTER TABLE address ALTER COLUMN city TYPE VARCHAR(50)",
@@ -424,7 +436,7 @@ fn build(path: &std::path::Path) {
             tx.execute("INSERT INTO aux.note VALUES ($1, $2)", &[Value::Integer(i as i32), Value::Text(format!("aux {i}"))]).unwrap();
         }
         let words: Vec<String> = (0..12).map(|k| format!("word{}", (i * 7 + k * 3) % 40)).collect();
-        let body = words.join(" ") + &" padding text that compresses well".repeat(if i % 15 == 0 { 200 } else { 1 });
+        let body = format!("common {} {}", words.join(" "), " padding text that compresses well".repeat(if i % 15 == 0 { 200 } else { 1 }));
         tx.execute(
             "INSERT INTO doc VALUES ($1, to_tsvector('english', $1), $2::json, $3::vector, $4::halfvec, $5::sparsevec, $6::bit(4))",
             &[
@@ -438,6 +450,9 @@ fn build(path: &std::path::Path) {
         )
         .unwrap();
     }
+    // Wieloporcjowe skompresowane listy postowań GIN: MODE_DELTA (doc) oraz MODE_PREFIX (text_gin).
+    tx.execute("INSERT INTO doc SELECT 'common bulk' || g, to_tsvector('english', 'common rare' || (g % 5)), '{}', '[0,0,0]', '[0,0]', '{1:1}/10', B'0000' FROM generate_series(1, 320) g", &[]).unwrap();
+    tx.execute("INSERT INTO text_gin SELECT 'k' || lpad(g::text, 4, '0'), ARRAY['shared', 'grp' || (g % 3)] FROM generate_series(1, 350) g", &[]).unwrap();
     for i in 0..400u32 {
         let value = if i % 50 == 0 { vec![b'x'; 20_000] } else { format!("value {i}").into_bytes() };
         tx.put(format!("key-{i:05}").repeat(1 + (i % 3) as usize).as_bytes(), &value).unwrap();
