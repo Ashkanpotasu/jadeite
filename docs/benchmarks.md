@@ -1156,3 +1156,26 @@ Tryb `release`, pojedyncza sesja pomiarowa (`bench_016`):
 ### Kontrolny przebieg `examples/bench.rs` (pełne LTO, `codegen-units = 1`, macOS arm64)
 
 Brak regresji względem wcześniejszych pomiarów silnika: `insert sekwencyjny` 4,17 mln op/s, `insert losowy` 1,38 mln op/s, `get losowy` 1,47 mln (1 wątek) / 3,72 mln (4 wątki), `pełny skan` 19,1 mln op/s, `autocommit Normal` 127,6 tys./s, `autocommit Full` 251/s (8 wątków: 1 390/s), SQL `INSERT` 3,57 mln/s, `IDENTITY + UNIQUE` 1,66 mln/s, `SELECT` po kluczu 1,16 mln/s, `UPDATE` po kluczu 1,03 mln/s, `GROUP BY` 9,12 mln/s, `JOIN` (hash) 1,93 mln/s, `UNION` 4,94 mln/s, `CREATE INDEX USING gin` 281,9 tys. dok./s (`@@` ~100 trafień: 13 513 op/s, `AND`: 214 tys. op/s, `INSERT` z GIN: 89,1 tys./s), `CREATE INDEX hnsw` 100 tys. × 128 w 5,94 s (16 824 op/s, `ef_search` 40/200: 3 812 / 1 058 op/s).
+
+
+## 29b: decyzja o domyślnym `concurrentWrites` (29 grudnia 2026, macOS arm64)
+
+Pomiary porównawcze na `0.17.0` (JDBC, 50 tys. wierszy, macOS arm64 M5, mediana z 3 rund × 700 ms, transakcje/s; dla GIN: 10 tys. dokumentów):
+
+| Scenariusz | Wątki | `normal` (`false`) | `normal` (`true`) | `full` (`false`) | `full` (`true`) |
+|---|---:|---:|---:|---:|---:|
+| 1× `UPDATE` po PK | 1 | 115 490 | 110 649 (−4,2%) | 251 | 253 (+0,6%) |
+| 1× `UPDATE` po PK | 16 | 98 711 | 93 050 (−5,7%) | 2 303 | 2 457 (+6,7%) |
+| pisze → czeka 1 ms → pisze | 16 | 760 | **11 759 (+15,5×)** | 739 | **1 999 (+2,7×)** |
+| pisze → czeka 10 ms → pisze | 16 | 104 | **1 316 (+12,7×)** | 103 | **889 (+8,6×)** |
+| czyta → czeka 1 ms → pisze | 16 | 11 923 | 11 850 (−0,6%) | 1 990 | 1 991 (+0,1%) |
+| gorący wiersz (`id=1`, 0 ms) | 16 | 99 993 | 86 467 (−13,5%) | **2 226** | **273 (−87,7%, 8,2× wolniej)** |
+| gorący wiersz (`id=1`, 1 ms) | 16 | 764 | 756 (−1,1%) | **741** | **221 (−70,1%, 3,4× wolniej)** |
+| `UPDATE` 1 000 wierszy | 1 | 4 229 | 2 674 (−36,8%) | 247 | 224 (−9,2%) |
+| `UPDATE` 1 000 wierszy | 8 | 4 044 | 2 879 (−28,8%) | 997 | 977 (−2,0%) |
+| skompresowany GIN `UPDATE` (1 wiersz) | 1 | 47 130 | 37 871 (−19,6%) | 260 | 263 (+1,1%) |
+| skompresowany GIN `UPDATE` (1 wiersz) | 8 | 36 774 | 36 609 (−0,5%) | 1 199 | 1 144 (−4,5%) |
+
+Uwaga: próba trybu TCP nie uruchomiła się w sandboxie (`SocketException: Operation not permitted`).
+
+**Decyzja właściciela (29 grudnia 2026):** `concurrentWrites` zostaje domyślnie **`false`** w `0.17.0` i `1.0.0`. Zysk (2,7–15,5×) występuje wyłącznie przy transakcjach „pisze → czeka → pisze”, natomiast gorący wiersz w domyślnym `sync=full` zwalnia 3,4–8,2× (blokada wiersza musi trzymać się do `fsync`), duże `UPDATE`-y 29–37%, a jednowątkowy `UPDATE` skompresowanego GIN ok. 20%; typowy schemat „czyta → czeka → pisze” (Hibernate) nie zyskuje nic. Do tego dochodzą zakleszczenia `40P01` i widoczność cudzych commitów po pierwszym zapisie w transakcji.

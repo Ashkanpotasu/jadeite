@@ -2286,3 +2286,13 @@ Bez zmiany formatu pliku (`32`) ani protokołu (`28`), bez nowych zależności.
   - `package-info.java` we wszystkich 7 publicznych pakietach, pełny angielski Javadoc (bez uszkodzonych `{@link}` i nieaktualnych opisów) oraz dołączenie `src/main/hibernate5` i `src/main/java22` (`META-INF/versions/22`) do `sources.jar` w profilu `release`.
   - Nowe testy regresji: `DataSourceTest`, `ServerSecurityTest.nonLoopbackRejectsEmptyPasswordAndInvalidPort`, rozszerzone `ImportTest.terminalCommand` oraz `DriverTest.api29aRegressions`.
 - **Dokumenty:** zaktualizowane `site/docs/rust.md`, `site/docs/getting-started.md`, `CHANGELOG.md` (`[0.17.0] – unreleased`), `CLAUDE.md`, `docs/history.md`.
+
+## 29b: Decyzja o domyślnym `concurrentWrites` (29 grudnia 2026)
+
+- **Pomiary porównawcze na `0.17.0`** (JDBC, 50 tys. wierszy, macOS arm64 M5, mediana z 3 rund × 700 ms; GIN: 10 tys. dokumentów; pełna tabela w `docs/benchmarks.md`, sekcja `29b`):
+  - Zysk tylko przy „pisze → czeka → pisze” (16 wątków): 1 ms → **15,5×** w `normal` (11 759 vs 760 tx/s) i **2,7×** w `full` (1 999 vs 739); 10 ms → **12,7×** / **8,6×**.
+  - „Czyta → czeka 1 ms → pisze” (typowy Hibernate): bez zysku (−0,6% / +0,1%).
+  - Koszty: gorący wiersz (`id=1`) w domyślnym `sync=full` **3,4–8,2× wolniej** (273 vs 2 226 tx/s przy 0 ms, 221 vs 741 przy 1 ms — blokada trzyma się do `fsync`), `UPDATE` 1 000 wierszy **−28,8–36,8%** (`normal`), jednowątkowy `UPDATE` skompresowanego GIN **−19,6%**, 1× `UPDATE` po PK **−4,2–5,7%** (`normal`).
+  - Próba TCP nie przeszła w sandboxie (`SocketException: Operation not permitted`).
+- **Analiza ryzyka:** przy domyślnym `true` doszłyby błędy zakleszczeń `40P01`, widoczność cudzych commitów po pierwszym zapisie w transakcji oraz ekspozycja najbardziej złożonej ścieżki silnika (`draft.rs`, `WriteView::resume`, limity blokad i dziennika) dla aplikacji, które tego nie potrzebują.
+- **Decyzja właściciela:** domyślne `concurrentWrites` zostaje **`false`** w `0.17.0` i `1.0.0` (świadomy opt-in dla obciążeń „pisze → czeka → pisze”). Bez zmian w kodzie; zaktualizowane `docs/benchmarks.md`, `docs/writers.md`, `site/docs/limitations.md`, `CLAUDE.md` i `docs/history.md`.

@@ -1,6 +1,6 @@
 # Projekt: kilku piszących naraz
 
-Stan: **A zrobione w 0.11.0** (krok 23i), **B zrobione w 0.13.0** (krok 25d, decyzja właściciela z 25 grudnia 2026) za przełącznikiem `concurrentWrites=true`, domyślnie wyłączonym. C jest poza planem.
+Stan: **A zrobione w 0.11.0** (krok 23i), **B zrobione w 0.13.0** (krok 25d, decyzja właściciela z 25 grudnia 2026) za przełącznikiem `concurrentWrites=true`, domyślnie wyłączonym — **decyzja dla `1.0.0` (krok 29b, 29 grudnia 2026): domyślne zostaje `false`**. C jest poza planem.
 Opis poniżej pokazuje stan sprzed zmian i liczby z prób; wykonanie i końcowe wyniki – na końcu.
 
 ## Dziś
@@ -170,5 +170,5 @@ Wynik (JDBC, 100 tys. wierszy, mediana z 3 rund po 0,7 s, transakcje/s):
 | `UPDATE` 1000 wierszy | 1 | 4 561 | 2 774 | – | – |
 | | 16 | 4 422 | 3 094 | – | – |
 
-**Dlaczego domyślnie wyłączone.** Zysk mają tylko transakcje, które piszą i czekają. Duże `UPDATE`-y są o 30–40% wolniejsze (blokada i wpis na liście dla każdego wiersza), a jeden gorący wiersz w trybie trwałym trzy razy: następny może go zmienić dopiero, gdy commit poprzedniego jest na dysku.
-Wcześniejsze oddanie blokady gubiło zmiany, co wykrył test. Dochodzą też różnice w zachowaniu opisane w wariancie B (40P01, widoczne cudze commity po własnym zapisie).
+**Dlaczego domyślnie wyłączone (potwierdzone dla `1.0.0`, krok 29b, 29 grudnia 2026).** Pełne pomiary na `0.17.0`: [`benchmarks.md`](benchmarks.md), sekcja `29b`. Zysk (2,7–15,5×) mają tylko transakcje, które piszą i czekają; typowy przepływ „czyta → czeka → pisze” (Hibernate) nie zyskuje nic. Duże `UPDATE`-y są o 29–37% wolniejsze (blokada i wpis na liście dla każdego wiersza), jednowątkowy `UPDATE` ze skompresowanym indeksem GIN (`0.16.0`) o ok. 20%, a jeden gorący wiersz w trybie trwałym (`sync=full`) jest **3,4–8,2× wolniejszy** (221 vs 741 tx/s przy 1 ms i 273 vs 2 226 tx/s przy 0 ms): następny pisarz może go zmienić dopiero, gdy commit poprzedniego jest na dysku.
+Wcześniejsze oddanie blokady gubiło zmiany, co wykrył test. Dochodzą też różnice w zachowaniu opisane w wariancie B (`40P01`, widoczne cudze commity po własnym zapisie) oraz większa złożoność ścieżki brudnopisu. Dlatego `concurrentWrites=true` zostaje jako świadomy wybór (opt-in) dla wielowątkowych aplikacji typu „pisze → czeka → pisze”.

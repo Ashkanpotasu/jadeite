@@ -165,8 +165,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 ## Concurrency
 
 - **One writing transaction at a time** by default, with any number of readers. Readers never wait.
-- **`concurrentWrites=true`** (0.13.0) lets several READ COMMITTED transactions write at once. It helps transactions that write, wait for something and write again. What to know first:
-    - Statements still take turns; only the time between them is shared. Changing many rows is 30 to 40% slower, and many threads changing the same row with `sync=full` are about three times slower.
+- **`concurrentWrites=true`** (0.13.0) lets several READ COMMITTED transactions write at once. It stays **off by default** (confirmed for 1.0) and is recommended only as opt-in for transactions that write, wait for something, and write again:
+    - Statements still take turns; only the time between them is shared. Typical read-then-write workloads (such as Hibernate flushing at commit) see no gain, bulk updates are 29–37% slower, single-threaded updates on compressed GIN indexes are ~20% slower, and many threads updating the same hot row with `sync=full` are 3.4–8.2× slower (row locks must stay held until `fsync`).
     - As in PostgreSQL, two transactions that change the same rows in a different order can get `40P01`, and a transaction sees what others committed after its own first change.
     - Schema changes, `TRUNCATE`, `VACUUM`, vector indexes, SERIALIZABLE transactions, `importDump` and very large transactions (more than 10,000 locked rows and values) wait until other transactions with changes finish, and then have the database to themselves.
     - The first connection decides for the whole database.
