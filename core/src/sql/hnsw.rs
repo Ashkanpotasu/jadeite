@@ -48,6 +48,9 @@ use crate::overflow;
 use crate::page::*;
 use crate::pager::{PageRead, PageWrite};
 
+mod build;
+pub use build::Builder;
+
 // ---------------------------------------------------------------- klasy operatorów i parametry
 
 /// Klasa operatorów: typ i odległość (nazwy jak w pgvector).
@@ -453,7 +456,8 @@ fn distance(ops: Ops, a: &Point, b: &[u8]) -> Result<f64> {
         (Family::Sparse, Point::Sparse { dim, idx, val }) => {
             let (bdim, bidx, bval) = sparse_parts(b)?;
             dims(Kind::SparseVec, *dim as usize, bdim as usize)?;
-            let (bi, bv): (Vec<u32>, Vec<f32>) = (u32s(bidx).collect(), f32s(bval).collect());
+            let bidx = bidx.as_chunks::<4>().0;
+            let bval = bval.as_chunks::<4>().0;
             let (mut i, mut j, mut d) = (0, 0, 0.0f32);
             let mut add = |x: f32, y: f32| {
                 d += match metric {
@@ -462,15 +466,15 @@ fn distance(ops: Ops, a: &Point, b: &[u8]) -> Result<f64> {
                     _ => -(x * y),
                 }
             };
-            while i < idx.len() || j < bi.len() {
-                match (idx.get(i), bi.get(j)) {
-                    (Some(x), Some(y)) if x == y => {
-                        add(val[i], bv[j]);
+            while i < idx.len() || j < bidx.len() {
+                match (idx.get(i), bidx.get(j).map(|c| u32::from_le_bytes(*c))) {
+                    (Some(x), Some(y)) if *x == y => {
+                        add(val[i], f32::from_le_bytes(bval[j]));
                         i += 1;
                         j += 1;
                     }
-                    (Some(x), Some(y)) if x > y => {
-                        add(0.0, bv[j]);
+                    (Some(x), Some(y)) if *x > y => {
+                        add(0.0, f32::from_le_bytes(bval[j]));
                         j += 1;
                     }
                     (Some(_), _) => {
@@ -478,7 +482,7 @@ fn distance(ops: Ops, a: &Point, b: &[u8]) -> Result<f64> {
                         i += 1;
                     }
                     (None, _) => {
-                        add(0.0, bv[j]);
+                        add(0.0, f32::from_le_bytes(bval[j]));
                         j += 1;
                     }
                 }
@@ -498,7 +502,17 @@ fn distance(ops: Ops, a: &Point, b: &[u8]) -> Result<f64> {
                 return Err(corrupt("bad bit string length"));
             }
             let (mut ab, mut aa, mut bb, mut x) = (0u64, 0u64, 0u64, 0u64);
-            for (p, q) in bytes.iter().zip(other) {
+            let (ac, ar) = bytes.as_chunks::<8>();
+            let (bc, br) = other.as_chunks::<8>();
+            for (pc, qc) in ac.iter().zip(bc) {
+                let p = u64::from_ne_bytes(*pc);
+                let q = u64::from_ne_bytes(*qc);
+                x += u64::from((p ^ q).count_ones());
+                ab += u64::from((p & q).count_ones());
+                aa += u64::from(p.count_ones());
+                bb += u64::from(q.count_ones());
+            }
+            for (p, q) in ar.iter().zip(br) {
                 x += u64::from((p ^ q).count_ones());
                 ab += u64::from((p & q).count_ones());
                 aa += u64::from(p.count_ones());
@@ -1360,6 +1374,10 @@ impl<P: PageWrite> Graph<P> {
     }
 
     fn insert(&mut self, key: &[u8], stored: &[u8]) -> Result<()> {
+        self.insert_with(key, stored, &mut Visited::default(), true)
+    }
+
+    fn insert_with(&mut self, key: &[u8], stored: &[u8], visited: &mut Visited, save_meta: bool) -> Result<()> {
         let spec = self.spec;
         let q = decode(spec.ops, stored)?;
         if let Point::Sparse { idx, .. } = &q
@@ -1377,15 +1395,19 @@ impl<P: PageWrite> Graph<P> {
         if self.meta.entry == 0 {
             self.meta.entry = r;
             self.meta.entry_level = level;
-            return self.save_meta();
+            return if save_meta { self.save_meta() } else { Ok(()) };
         }
         let top = self.meta.entry_level;
         let mut eps = self.descend(&q, level.min(top))?;
         for layer in (0..=level.min(top)).rev() {
-            let mut visited: Visited = eps.iter().map(|c| c.r).collect();
-            visited.reserve(usize::from(spec.ef_construction) * spec.capacity(layer)); // mniej więcej tyle odwiedzi
+            visited.clear();
+            let want = usize::from(spec.ef_construction) * spec.capacity(layer);
+            if visited.capacity() < want {
+                visited.reserve(want - visited.capacity());
+            }
+            visited.extend(eps.iter().map(|c| c.r));
             visited.insert(r);
-            let w = self.search_layer(&q, &eps, usize::from(spec.ef_construction), layer, &mut visited, None)?;
+            let w = self.search_layer(&q, &eps, usize::from(spec.ef_construction), layer, visited, None)?;
             let chosen = self.select(w.clone(), spec.capacity(layer))?;
             let refs: Vec<Ref> = chosen.iter().map(|c| c.r).collect();
             self.set_neighbors(r, layer, &refs)?;
@@ -1402,7 +1424,7 @@ impl<P: PageWrite> Graph<P> {
             self.meta.entry = r;
             self.meta.entry_level = level;
         }
-        self.save_meta()
+        if save_meta { self.save_meta() } else { Ok(()) }
     }
 
     /// Usuwa węzeł wiersza i od razu naprawia sąsiedztwa (decyzja właściciela: bez VACUUM).
@@ -2059,6 +2081,161 @@ mod tests {
                     assert_eq!(found.iter().filter(|c| c.d < 1.0).count(), size.min(40), "{what}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn parallel_build_distant_groups_stay_reachable() {
+        let sizes: &[usize] = if cfg!(debug_assertions) { &[3, 40] } else { &[1, 3, 10, 40, 120] };
+        let rows = if cfg!(debug_assertions) { 400 } else { 1200 };
+        for (case, &size) in sizes.iter().flat_map(|s| [s; 6]).enumerate() {
+            let (dim, spread) = (if case % 2 == 0 { 2 } else { 8 }, if case % 4 < 2 { 0.0 } else { 0.001 });
+            let mut rng = Rng(0x9E37_79B9 + case as u64);
+            let mut all: Vec<Vec<f32>> = (0..rows).map(|_| (0..dim).map(|_| rng.unit()).collect()).collect();
+            let group: Vec<Vec<f32>> = (0..size).map(|_| (0..dim).map(|_| 20.0 + rng.unit() * spread).collect()).collect();
+            for (i, v) in group.iter().enumerate() {
+                let at = match case % 3 {
+                    0 => i,
+                    1 => all.len(),
+                    _ => rng.next() as usize % all.len(),
+                };
+                all.insert(at, v.clone());
+            }
+            let db = crate::Db::memory().unwrap();
+            let mut p = db.pager.begin().unwrap();
+            let root = create(&mut p).unwrap();
+            let m = [8, 2, 8, 4, 8][case % 5];
+            let spec = Spec { ops: Ops::VectorL2, m, ef_construction: 4 * u16::from(m) };
+            let mut ix = Index::new(format!("h_{case}"), false, false, vec![], None).with_hnsw(spec);
+            ix.root = root;
+            let key = |i: usize| (i as u32).to_be_bytes().to_vec();
+            let mut expected = Vec::with_capacity(all.len());
+            let mut builder = Builder::new(spec, 64 * 1024 * 1024);
+            for (i, v) in all.iter().enumerate() {
+                let k = key(i);
+                let s: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+                builder.push(&mut p, &ix, &k, &s).unwrap();
+                expected.push((k, s));
+            }
+            builder.finish(&mut p, &ix).unwrap();
+            let mut checker = Checker::default();
+            check(&mut p, &ix, &mut checker, expected).unwrap();
+
+            let mut g = Graph::open(&mut p, &ix).unwrap();
+            let plain: usize = (0..all.len()).find(|&i| all[i][0] < 2.0).unwrap();
+            let other = g.map_get(&key(plain)).unwrap().unwrap();
+            let what = format!("parallel case {case}: m {m}, group of {size}");
+            for from in [g.meta.entry, other] {
+                assert_eq!(reachable(&mut g, from).len(), all.len(), "{what}");
+            }
+            if m >= 8 {
+                for q in group.iter().take(5) {
+                    let q = Point::Dense(q.clone());
+                    let eps = g.descend(&q, 0).unwrap();
+                    let mut visited: Visited = eps.iter().map(|c| c.r).collect();
+                    let found = g.search_layer(&q, &eps, 40, 0, &mut visited, None).unwrap();
+                    assert_eq!(found.iter().filter(|c| c.d < 1.0).count(), size.min(40), "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_build_all_families_overflow_and_spill() {
+        let mut rng = Rng(0x28B0_0001);
+        let mut samples = |ops: Ops, n: usize| -> Vec<Vec<u8>> {
+            (0..n)
+                .map(|i| {
+                    let v = match ops.family() {
+                        Family::Vector => Value::Vector(vecs::Vector::new((0..16).map(|_| rng.unit() + 0.01).collect()).unwrap()),
+                        Family::Half => Value::HalfVec(vecs::HalfVec::from_halves((0..16).map(|_| f32_to_half(rng.unit() + 0.01)).collect())),
+                        Family::Sparse => {
+                            let a = (i % 10) as u32;
+                            let b = a + 3;
+                            Value::SparseVec(vecs::SparseVec::from_parts(32, vec![a, b], vec![rng.unit() + 0.1, rng.unit() + 0.1]))
+                        }
+                        Family::Bit => {
+                            let mut bytes = vec![0u8; 4];
+                            let x = rng.next() as u32;
+                            bytes.copy_from_slice(&x.to_le_bytes());
+                            Value::Bit(crate::sql::bits::BitString::from_bytes(32, bytes))
+                        }
+                    };
+                    entry_value(ops, &v).unwrap().unwrap()
+                })
+                .collect()
+        };
+
+        for (ops, budget) in [
+            (Ops::VectorL2, 64 * 1024 * 1024),
+            (Ops::VectorIp, 64 * 1024 * 1024),
+            (Ops::VectorCosine, 64 * 1024 * 1024),
+            (Ops::VectorL1, 64 * 1024 * 1024),
+            (Ops::VectorL2, 8 * 1024), // wymusza przelew RAM -> DiskTail
+            (Ops::HalfL2, 64 * 1024 * 1024),
+            (Ops::HalfCosine, 8 * 1024),
+            (Ops::SparseL2, 64 * 1024 * 1024),
+            (Ops::SparseL1, 64 * 1024 * 1024),
+            (Ops::SparseCosine, 8 * 1024),
+            (Ops::BitHamming, 64 * 1024 * 1024),
+            (Ops::BitJaccard, 8 * 1024),
+        ] {
+            let db = crate::Db::memory().unwrap();
+            let mut p = db.pager.begin().unwrap();
+            let root = create(&mut p).unwrap();
+            let spec = Spec { ops, m: 8, ef_construction: 32 };
+            let mut ix = Index::new(format!("ix_{}", ops.name()), false, false, vec![], None).with_hnsw(spec);
+            ix.root = root;
+            let data = samples(ops, 300);
+            let mut expected = Vec::with_capacity(data.len());
+            let mut builder = Builder::new(spec, budget);
+            for (i, s) in data.iter().enumerate() {
+                let k = (i as u32).to_be_bytes().to_vec();
+                builder.push(&mut p, &ix, &k, s).unwrap();
+                expected.push((k, s.clone()));
+            }
+            builder.finish(&mut p, &ix).unwrap();
+            let mut checker = Checker::default();
+            check(&mut p, &ix, &mut checker, expected).unwrap();
+        }
+
+        // overflow: vector(2000) > MAX_RECORD
+        {
+            let db = crate::Db::memory().unwrap();
+            let mut p = db.pager.begin().unwrap();
+            let root = create(&mut p).unwrap();
+            let spec = Spec { ops: Ops::VectorL2, m: 4, ef_construction: 16 };
+            let mut ix = Index::new("ov".into(), false, false, vec![], None).with_hnsw(spec);
+            ix.root = root;
+            let mut expected = Vec::new();
+            let mut builder = Builder::new(spec, 64 * 1024 * 1024);
+            for i in 0..24u32 {
+                let v = Value::Vector(vecs::Vector::new((0..2000).map(|j| ((i as usize + j) % 17) as f32 * 0.1).collect()).unwrap());
+                let s = entry_value(Ops::VectorL2, &v).unwrap().unwrap();
+                let k = i.to_be_bytes().to_vec();
+                builder.push(&mut p, &ix, &k, &s).unwrap();
+                expected.push((k, s));
+            }
+            builder.finish(&mut p, &ix).unwrap();
+            let mut checker = Checker::default();
+            check(&mut p, &ix, &mut checker, expected).unwrap();
+        }
+
+        // sparsevec > MAX_NNZ musi dać XX000
+        {
+            let db = crate::Db::memory().unwrap();
+            let mut p = db.pager.begin().unwrap();
+            let root = create(&mut p).unwrap();
+            let spec = Spec { ops: Ops::SparseL2, m: 4, ef_construction: 16 };
+            let mut ix = Index::new("sp_big".into(), false, false, vec![], None).with_hnsw(spec);
+            ix.root = root;
+            let idx: Vec<u32> = (0..=MAX_NNZ as u32).collect();
+            let val = vec![1.0f32; idx.len()];
+            let v = Value::SparseVec(vecs::SparseVec::from_parts(2000, idx, val));
+            let s = entry_value(Ops::SparseL2, &v).unwrap().unwrap();
+            let mut builder = Builder::new(spec, 64 * 1024 * 1024);
+            let err = builder.push(&mut p, &ix, &0u32.to_be_bytes(), &s).unwrap_err();
+            assert_eq!(err.sqlstate(), "XX000");
         }
     }
 }

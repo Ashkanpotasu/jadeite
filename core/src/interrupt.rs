@@ -99,6 +99,45 @@ pub(crate) fn check() -> Result<()> {
     }
 }
 
+/// Migawka stanu przerwania do przekazania wątkom roboczym (np. równoległa budowa HNSW).
+#[derive(Clone)]
+pub(crate) struct Token {
+    inner: Option<(Arc<Interrupt>, Option<Instant>)>,
+    /// Testy krokowe (`stop_at`): wymuszają wykonanie jednowątkowe, żeby numeracja sprawdzeń była deterministyczna.
+    stepped: bool,
+}
+
+impl Token {
+    pub(crate) fn current() -> Token {
+        CURRENT.with_borrow(|c| match c {
+            None => Token { inner: None, stepped: false },
+            Some(c) => {
+                #[cfg(test)]
+                let stepped = c.stop_at.is_some();
+                #[cfg(not(test))]
+                let stepped = false;
+                Token { inner: Some((c.interrupt.clone(), c.deadline)), stepped }
+            }
+        })
+    }
+
+    pub(crate) fn is_stepped(&self) -> bool {
+        self.stepped
+    }
+
+    #[inline]
+    pub(crate) fn check(&self) -> Result<()> {
+        let Some((interrupt, deadline)) = &self.inner else { return Ok(()) };
+        if interrupt.0.load(Ordering::Relaxed) {
+            return Err(sql_err("57014", "canceling statement due to user request"));
+        }
+        if deadline.is_some_and(|d| crate::sync::now() >= d) {
+            return Err(sql_err("57014", "canceling statement due to statement timeout"));
+        }
+        Ok(())
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn check_now() -> Result<()> {

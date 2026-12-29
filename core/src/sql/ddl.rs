@@ -2928,9 +2928,16 @@ fn fill_index(w: &mut WriteView, env: Env, t: &Table, ix: &mut Index) -> Result<
     }
     ix.root = catalog::create_index_storage(w, ix)?;
     let ix = &*ix;
-    if ix.hnsw.is_some() {
-        // graf powstaje przez kolejne wstawienia (jak przy INSERT)
-        return scan_rows(w, t, |w, key, row| add_index_entry(w, env, t, ix, key, &row));
+    if let Some(spec) = ix.hnsw {
+        w.note_unlogged(false);
+        let mut builder = hnsw::Builder::new(spec, env.settings.maintenance_work_mem());
+        scan_rows(w, t, |w, key, row| {
+            for (k, v) in exec::entries_of(w, env, t, ix, &row, key)? {
+                builder.push(w, ix, &k, &v)?;
+            }
+            Ok(())
+        })?;
+        return builder.finish(w, ix);
     }
     let mut sorter = super::spill::EntrySorter::new(env.settings.maintenance_work_mem(), w.is_encrypted());
     scan_rows(w, t, |w, key, row| {

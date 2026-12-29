@@ -44,7 +44,7 @@ Tabela przeniesiona z `README.md` 22 grudnia 2026. Liczby pochodzą z różnych 
 | SQL: `v @@ 'słowo'` przez indeks GIN (~100 trafień na zapytanie) | ~12 500 zapytań/s |
 | SQL: INSERT `vector(128)` (1 transakcja) | ~585 000 |
 | SQL: `ORDER BY v <-> $1 LIMIT 10` bez indeksu, 128 wymiarów | ~2 990 000 wierszy/s |
-| SQL: `CREATE INDEX ... USING hnsw` (100 tys. × `vector(128)`, `m = 16`, `ef_construction = 64`) | ~2 000 wierszy/s (~50 s) |
+| SQL: `CREATE INDEX ... USING hnsw` (100 tys. × `vector(128)`, `m = 16`, `ef_construction = 64`) | ~17 700 wierszy/s (~5,6 s; równolegle w pamięci) |
 | SQL: `ORDER BY v <-> $1 LIMIT 10` przez HNSW, `ef_search` 40 / 200 | ~4 000 / ~1 060 zapytań/s |
 | SQL: INSERT / DELETE `vector(128)` z indeksem HNSW | ~1 200 / ~500 |
 | SQL autocommit INSERT: baza w pamięci / plik `Normal` / plik `Full` | ~580 000 / ~139 000 / ~260 |
@@ -1098,3 +1098,17 @@ Milion punktów i milion małych prostokątów w pamięci, losowe miejsca, punkt
 | 10 najbliższych prostokątów | 707 ms | 0,15 ms |
 
 Budowa indeksu na milionie wierszy: 0,39 s (punkty) i 0,52 s (prostokąty). INSERT w jednej transakcji: 3,5 mln/s bez indeksów, 1,4 mln/s z dwoma (drugi z samymi NULL-ami, więc bez wpisów).
+
+## 28b: szybsza budowa indeksów HNSW (29 grudnia 2026, macOS arm64)
+
+Tryb `release`, baza w pamięci, `m = 16`, `ef_construction = 64`, `LIMIT 10`, 100 zapytań; porównanie z wynikiem `20j` oraz ze ścieżką dyskową (`maintenance_work_mem = '1MB'`) w tej samej kompilacji:
+
+| Dane | `maintenance_work_mem` | Czas | Wiersze/s | Względem `20j` | recall@10 | `q/s` |
+|---|---|---|---|---|---|---|
+| skupiska, 20 tys. × 64 | `64MB` | 0,113 s | **177 181** | **13,8×** (vs 12 826) | 0,995 / 0,995 (`ef` 40/100) | 19 391 / 16 286 |
+| losowe, 20 tys. × 64 | `64MB` | 0,328 s | **61 069** | **10,9×** (vs 5 598) | 0,697 / 0,867 (`ef` 40/100) | 9 051 / 5 384 |
+| losowe, 100 tys. × 128 | `64MB` | 5,636 s | **17 742** | **8,8×** (vs 2 016) | 0,268 / 0,632 (`ef` 40/200) | 1 103 / 281 |
+| losowe, 100 tys. × 128 | `128MB` (`dists0`) | 5,194 s | **19 252** | **9,5×** (vs 2 016) | 0,264 / 0,626 (`ef` 40/200) | 1 063 / 290 |
+| losowe, 100 tys. × 128 (dysk) | `1MB` | 98,089 s | 1 019 | — | 0,261 / 0,614 (`ef` 40/200) | 1 141 / 296 |
+
+W porównaniu bezpośrednio na tej samej maszynie i kompilacji równoległa budowa w pamięci (`64MB`) jest **17,4× szybsza** od ścieżki dyskowej (`1MB`), przy niezmienionej wydajności zapytań (`q/s`) i nieznacznie wyższej trafności (recall@10).

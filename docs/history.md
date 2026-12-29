@@ -2157,3 +2157,22 @@ Bez zmiany formatu pliku (31) ani protokołu (27), bez nowych zależności.
   - Testy debug (`spill` 9/9, `cursors` 9/9, `dump_syntax` 10/10, `explain` 7/7, `postgres`) – OK.
   - `cargo test --workspace --release` – OK (wszystkie testy `core`, `ffi` i doc-testy).
   - Java: `jdbc/mvnw -q -f jdbc/driver/pom.xml test -Dtest=JdbcTest,CursorTest` – OK.
+
+## 28b: szybsza budowa indeksów HNSW (29 grudnia 2026)
+
+Bez zmiany formatu pliku (31) ani protokołu (27), bez nowych zależności.
+
+- **Przekazywanie przerwań między wątkami (`core/src/interrupt.rs`):** `interrupt::Token` (`current`, `is_stepped`, `check`) przekazuje stan `Interrupt` i termin do wątków roboczych; w testach krokowych (`stop_at`) budowa działa jednowątkowo, zachowując deterministyczną numerację sprawdzeń.
+- **Szybsze odległości i ponowne użycie bufora (`core/src/sql/hnsw.rs`, `core/src/sql/exec.rs`):** w `distance()` usunięto alokacje `Vec` dla `sparsevec` (`as_chunks::<4>()`) i przyspieszono `bit` (8-bajtowe `u64` POPCNT); `Graph::insert` rozbity na `insert_with(..., visited, save_meta)` dla taniej ścieżki po przelewie; `exec::entries_of` zmienione na `pub(super)`.
+- **Równoległy budowniczy w pamięci (`core/src/sql/hnsw/build.rs`, podpięty w `core/src/sql/ddl.rs`):**
+  - Płaski magazyn `Vectors` (`DenseF32`, `DenseF16`, `Sparse` CSR, `Bits`) bez osobnych alokacji na węzeł, z 8-torowymi pętlami odległości i bezpośrednią serializacją przy zapisie na strony.
+  - Budowa równoległa (`MemGraph`, ściśle na `crate::sync`) dla `n >= 256` z rozgrzaniem 64 pierwszych węzłów, pobieraniem paczek po 64 węzły (`AtomicUsize`), blokadami podzielonymi na 64–2048 wycinków (`Shard`), opcjonalną pamięcią podręczną odległości `dists0` (gdy mieści się w `maintenance_work_mem`) i buforem odwiedzonych `Vec<u16>` z licznikiem epoki.
+  - Zachowana heurystyka `20j` (`select`, `connect`, `link`, `swap_spare`, `hang`, `squeeze_in`); poprawiono nadpisywanie `sc.nbrs` przez `swap_spare` w `hang()`, a po zakończeniu wątków dodano jednoprzebiegowe `repair_layer0()`, które usuwa ewentualne rozspójnienia spowodowane wyścigiem sprawdzenie→zapis w równoległym `leads_in_two`.
+  - Jednoprzebiegowy zapis stron (`flush_to_disk`: najpierw łańcuchy przepełnienia, potem wyznaczenie układu i pojedynczy `overwrite` każdej strony `HnswNodes`, mapa klucz→węzeł i jednokrotny zapis strony głównej); po przekroczeniu `maintenance_work_mem` bieżąca porcja jest budowana równolegle i spłukiwana na dysk, a reszta dopisywana przez `DiskTail`.
+- **Pomiary (macOS arm64, `release`, `m = 16`, `ef_construction = 64`):** `skupiska 20 tys. × 64` → **177 181 wierszy/s** (0,113 s, 13,8× szybciej niż `20j`, recall@10 0,995 / 0,995); `losowe 20 tys. × 64` → **61 069 wierszy/s** (0,328 s, 10,9× szybciej, recall@10 0,697 / 0,867); `losowe 100 tys. × 128` przy `64MB` → **17 742 wierszy/s** (5,64 s, 8,8× szybciej niż `20j` i **17,4×** szybciej niż ścieżka dyskowa `1MB` na tej samej maszynie: 98,09 s / 1 019 wierszy/s; recall@10 0,268 / 0,632 vs 0,261 / 0,614; `q/s` bez regresji: 1 103 / 281 vs 1 141 / 296). Przy `128MB` (włączone `dists0`): **19 252 wierszy/s** (5,19 s). Szczegóły w `docs/benchmarks.md`.
+- **Testy i sprawdzenia:**
+  - Nowe testy jednostkowe w `core/src/sql/hnsw.rs`: `parallel_build_distant_groups_stay_reachable` (30 układów jak `distant_groups_stay_reachable`) i `parallel_build_all_families_overflow_and_spill` (`Vector`, `Half`, `Sparse`, `Bit`, `MAX_NNZ`, `vector(2000)` overflow, przelew `8KB`).
+  - Nowy plik integracyjny `core/tests/hnsw_build.rs` (3 testy: równoległa budowa/`REINDEX`/`VACUUM`/częściowe/na wyrażeniu/przelew `1MB`, overflow + baza szyfrowana, przerywanie `Interrupt` `57014`).
+  - `cargo clippy --workspace --all-targets -- -D warnings` – OK (0 ostrzeżeń).
+  - Testy debug (`sql::hnsw` + `interrupt::tests` 11/11, `concurrent_writes` 13/13, `corruption` 3/3, `hnsw_build` 3/3, `sql` 153/153) – OK.
+  - `cargo test --workspace --release` – OK (153 testy jednostkowe `core`, wszystkie testy integracyjne, 18 testów `ffi`, 12 doc-testów).

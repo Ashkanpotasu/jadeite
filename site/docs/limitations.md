@@ -157,7 +157,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Vectors:** no IVFFlat indexes.
 - **HNSW:**
     - Results are approximate, as in pgvector.
-    - The build is single-threaded.
+    - The build runs in parallel in memory while it fits in `maintenance_work_mem` (0.16.0); beyond that limit, remaining rows are inserted directly into the on-disk graph.
     - The memory limit of `hnsw.iterative_scan` is approximate.
     - Pages of deleted nodes are reused, and return to the file on `VACUUM`, `DROP INDEX`, or `DELETE` without `WHERE`.
     - With a very small `m` (2 to 4), a few rows can become unreachable after many deletes; `REINDEX` restores them.

@@ -1903,7 +1903,7 @@ pub(super) fn checked_key(t: &Table, row: &[Value]) -> Result<Vec<u8>> {
 }
 
 /// [`index_entries`] z dostępem do bazy, gdy indeks woła funkcje użytkownika.
-fn entries_of(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<Entries> {
+pub(super) fn entries_of(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, row: &[Value], key: &[u8]) -> Result<Entries> {
     if !ix.calls {
         return index_entries(t, ix, row, key, None);
     }
