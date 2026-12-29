@@ -1926,8 +1926,10 @@ pub(super) fn checked_entries(w: &mut WriteView, env: Env, t: &Table, ix: &catal
 }
 
 fn check_sizes(ix: &catalog::Index, entries: &Entries) -> Result<()> {
-    if let Some((k, _)) = entries.iter().find(|(k, _)| k.len() > MAX_KEY_SIZE) {
-        let msg = format!("index row size {} exceeds maximum {MAX_KEY_SIZE} for index \"{}\"", k.len(), ix.name);
+    let compact_gin = !ix.gin.is_empty() && ix.compact;
+    if let Some((k, v)) = entries.iter().find(|(k, v)| k.len() + if compact_gin { v.len() } else { 0 } > MAX_KEY_SIZE) {
+        let size = k.len() + if compact_gin { v.len() } else { 0 };
+        let msg = format!("index row size {size} exceeds maximum {MAX_KEY_SIZE} for index \"{}\"", ix.name);
         return Err(sql_err("54000", msg));
     }
     Ok(())
@@ -2045,6 +2047,12 @@ pub(super) fn add_index_entry(w: &mut WriteView, env: Env, t: &Table, ix: &catal
     if !ix.exclude.is_empty() && ix.defer == Deferral::Never {
         check_exclusion(w, env, t, ix, row, Moment::Write)?;
     }
+    if !ix.gin.is_empty() && ix.compact {
+        for (term, rk) in checked_entries(w, env, t, ix, row, key)? {
+            super::gin::insert_posting(&mut *w, ix.root, &term, &rk)?;
+        }
+        return Ok(());
+    }
     for (k, v) in checked_entries(w, env, t, ix, row, key)? {
         // wpis kończy się kluczem wiersza, więc powtórzyć się może tylko klucz indeksu UNIQUE
         if !BTree::new(&mut *w, Root::Fixed(ix.root)).insert_new(&k, &v)? {
@@ -2069,7 +2077,21 @@ fn remove_index_entry(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Inde
         }
         return Ok(());
     }
+    if !ix.gin.is_empty() && ix.compact {
+        return entries_of(w, env, t, ix, row, key)?.iter().try_for_each(|(term, rk)| delete_gin_entry(w, ix, term, rk));
+    }
     entries_of(w, env, t, ix, row, key)?.iter().try_for_each(|(k, _)| delete_entry(w, ix, k))
+}
+
+fn delete_gin_entry(w: &mut WriteView, ix: &catalog::Index, term: &[u8], rk: &[u8]) -> Result<()> {
+    if super::gin::delete_posting(&mut *w, ix.root, term, rk)? {
+        return Ok(());
+    }
+    if ix.calls {
+        return Err(sql_err("55000", format!("index \"{}\" does not match the current results of the functions it uses", ix.name))
+            .with_hint(format!("Run REINDEX INDEX {}; functions used in an index must always return the same result.", ix.name)));
+    }
+    Err(Error::Corruption(format!("index \"{}\" has no entry for an existing row", ix.name)))
 }
 
 fn delete_entry(w: &mut WriteView, ix: &catalog::Index, k: &[u8]) -> Result<()> {
@@ -2095,6 +2117,13 @@ fn same_entries(w: &mut WriteView, env: Env, t: &Table, ix: &catalog::Index, key
     let (mut before, mut after): (Vec<_>, Vec<_>) = (before.into_iter().collect(), after.into_iter().collect());
     before.sort_unstable();
     after.sort_unstable();
+    if ix.compact {
+        before.iter().filter(|e| after.binary_search(e).is_err()).try_for_each(|(term, rk)| delete_gin_entry(w, ix, term, rk))?;
+        for (term, rk) in after.iter().filter(|e| before.binary_search(e).is_err()) {
+            super::gin::insert_posting(&mut *w, ix.root, term, rk)?;
+        }
+        return Ok(true);
+    }
     before.iter().filter(|e| after.binary_search(e).is_err()).try_for_each(|(k, _)| delete_entry(w, ix, k))?;
     for (k, v) in after.iter().filter(|e| before.binary_search(e).is_err()) {
         BTree::new(&mut *w, Root::Fixed(ix.root)).insert(k, v)?;

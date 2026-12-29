@@ -40,8 +40,8 @@ Tabela przeniesiona z `README.md` 22 grudnia 2026. Liczby pochodzą z różnych 
 | SQL: `generate_series` | ~30 100 000 wierszy/s |
 | SQL: LATERAL `jsonb_array_elements_text` | ~14 100 000 elementów/s |
 | SQL: SELECT przez indeks na wyrażeniu `(body->>'email')` | ~605 000 |
-| SQL: `CREATE INDEX ... USING gin` na `tsvector` (100 tys. dokumentów po 10 słów) | ~262 000 dokumentów/s |
-| SQL: `v @@ 'słowo'` przez indeks GIN (~100 trafień na zapytanie) | ~12 500 zapytań/s |
+| SQL: `CREATE INDEX ... USING gin` na `tsvector` (100 tys. dokumentów po 10 słów, format 32) | ~232 000 dokumentów/s (489 stron / 1,91 MiB, ~11,4× mniejszy) |
+| SQL: `v @@ 'słowo'` przez indeks GIN (~209 trafień/zapytanie, format 32) | ~5 160 zapytań/s (~1,08 mln trafień/s) |
 | SQL: INSERT `vector(128)` (1 transakcja) | ~585 000 |
 | SQL: `ORDER BY v <-> $1 LIMIT 10` bez indeksu, 128 wymiarów | ~2 990 000 wierszy/s |
 | SQL: `CREATE INDEX ... USING hnsw` (100 tys. × `vector(128)`, `m = 16`, `ef_construction = 64`) | ~17 700 wierszy/s (~5,6 s; równolegle w pamięci) |
@@ -1112,3 +1112,15 @@ Tryb `release`, baza w pamięci, `m = 16`, `ef_construction = 64`, `LIMIT 10`, 1
 | losowe, 100 tys. × 128 (dysk) | `1MB` | 98,089 s | 1 019 | — | 0,261 / 0,614 (`ef` 40/200) | 1 141 / 296 |
 
 W porównaniu bezpośrednio na tej samej maszynie i kompilacji równoległa budowa w pamięci (`64MB`) jest **17,4× szybsza** od ścieżki dyskowej (`1MB`), przy niezmienionej wydajności zapytań (`q/s`) i nieznacznie wyższej trafności (recall@10).
+
+## 28c: skompresowane listy kluczy w GIN (29 grudnia 2026, macOS arm64)
+
+Tryb `release`, 100 tys. dokumentów × 10 słów `tsvector`, klucz główny `INT` (format 32, `ix.compact == true`):
+
+| Operacja / miara | Wynik | Uwagi |
+|---|---|---|
+| Rozmiar indeksu GIN (`pg_relation_size / 4096`) | **489 stron (1,91 MiB)** | ~5 556 stron (21,70 MiB) bez kompresji (**~11,4× mniejszy**) |
+| `CREATE INDEX ... USING gin` | 0,431 s (**232 105 dokumentów/s**) | budowa strumieniowa `build_compact` |
+| `@@` jedno słowo (~209 trafień/zapytanie, 5000 zapytań) | **5 163 zapytań/s** | ~1,08 mln trafień/s |
+| `@@` dwa słowa `AND` (~241 trafień/zapytanie, 2000 zapytań) | **3 126 zapytań/s** | |
+| `INSERT` 10 tys. dokumentów z GIN (1 transakcja) | **29 648 dokumentów/s** | 0,337 s |

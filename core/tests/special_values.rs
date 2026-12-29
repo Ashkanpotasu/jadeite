@@ -190,7 +190,7 @@ fn older_file_gets_the_new_number_with_the_first_change() {
     let db = Db::open(&path).unwrap();
     db.put(b"k", b"v").unwrap();
     db.close().unwrap();
-    assert_eq!(version(), 31);
+    assert_eq!(version(), 32);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
 }

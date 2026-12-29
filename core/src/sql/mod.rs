@@ -32,7 +32,7 @@ mod regex;
 mod jsonpath;
 mod geo;
 mod geofn;
-mod gin;
+pub(crate) mod gin;
 mod gist;
 mod hnsw;
 mod hstore;

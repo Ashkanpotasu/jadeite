@@ -62,7 +62,8 @@ pub const MAGIC: &[u8; 8] = b"JADEITE\0";
 /// 24 = funkcje użytkownika (katalog `[8]`).
 /// 25 = wiele schematów (katalog `[9]`, schematy w odwołaniach między obiektami).
 /// 31 = typy geometryczne.
-pub const FORMAT_VERSION: u32 = 31;
+/// 32 = skompresowane listy kluczy wierszy (posting lists) w indeksach GIN.
+pub const FORMAT_VERSION: u32 = 32;
 /// Najstarsza wersja, którą umiemy otworzyć. Wersja 3 nie miała katalogu SQL, a jego pola
 /// w nagłówku były zerami (= „brak tabel”), więc plik nie wymaga przebudowy: pierwszy
 /// zapis nagłówka podbija numer wersji. Wersja 4 miała prostsze opisy tabel w katalogu
@@ -334,6 +335,8 @@ pub(crate) trait PageWrite: PageRead {
     }
     /// Zmiana wpisu drzewa (`None` = usunięcie) – do dziennika brudnopisu ([`crate::draft`]).
     fn note_change(&mut self, _root: Root, _key: &[u8], _val: Option<&[u8]>) {}
+    /// Logiczna zmiana wpisu indeksu GIN ze skompresowanymi listami kluczy (`add` = wstawienie/usunięcie).
+    fn note_gin(&mut self, _root: PageId, _term: &[u8], _row_key: &[u8], _add: bool) {}
     /// Zmiana, której dziennik nie opisze. `disruptive` = psuje też dzienniki innych transakcji (czyści albo usuwa całe drzewo).
     fn note_unlogged(&mut self, _disruptive: bool) {}
     /// Ostatnio użyty liść drzewa o korzeniu `root`, jeśli od tego czasu układ stron się nie zmienił. Zmiana wiersza
@@ -377,6 +380,78 @@ impl<T: PageRead + ?Sized> PageRead for &mut T {
     }
 }
 
+/// Przekazuje wszystkie operacje na stronach, ale pomija zapis zmian B+drzewa do dziennika brudnopisu.
+/// Używane przy zmianie skompresowanych list GIN, które zapisują do dziennika logiczne zdarzenie przez `note_gin`.
+pub(crate) struct NoLog<'a, P: ?Sized>(pub(crate) &'a mut P);
+
+impl<P: PageRead + ?Sized> PageRead for NoLog<'_, P> {
+    fn read(&mut self, id: PageId) -> Result<&PageBuf> {
+        self.0.read(id)
+    }
+    #[inline]
+    fn visit_page(&mut self, id: PageId, f: &mut dyn FnMut(&PageBuf)) -> Result<()> {
+        self.0.visit_page(id, f)
+    }
+    fn read_uncached(&mut self, id: PageId, dst: &mut PageBuf) -> Result<()> {
+        self.0.read_uncached(id, dst)
+    }
+    fn header(&self) -> &Header {
+        self.0.header()
+    }
+    fn note_leaf(&mut self, root: PageId, leaf: PageId, pos: u16, rightmost: bool) {
+        self.0.note_leaf(root, leaf, pos, rightmost);
+    }
+    fn is_writable(&self) -> bool {
+        self.0.is_writable()
+    }
+    fn is_encrypted(&self) -> bool {
+        self.0.is_encrypted()
+    }
+    fn write_with(&mut self, f: &mut dyn FnMut(&mut WriteView<'_>) -> Result<()>) -> Result<bool> {
+        self.0.write_with(f)
+    }
+    fn has_private_schema(&self) -> bool {
+        self.0.has_private_schema()
+    }
+    fn transaction_number(&self) -> Option<u64> {
+        self.0.transaction_number()
+    }
+}
+
+impl<P: PageWrite + ?Sized> PageWrite for NoLog<'_, P> {
+    fn compression(&self) -> bool {
+        self.0.compression()
+    }
+    fn note_sequence(&mut self, id: u32, state: SequenceBytes) -> bool {
+        self.0.note_sequence(id, state)
+    }
+    fn note_change(&mut self, _root: Root, _key: &[u8], _val: Option<&[u8]>) {}
+    fn note_gin(&mut self, root: PageId, term: &[u8], row_key: &[u8], add: bool) {
+        self.0.note_gin(root, term, row_key, add);
+    }
+    fn note_unlogged(&mut self, disruptive: bool) {
+        self.0.note_unlogged(disruptive);
+    }
+    fn write(&mut self, id: PageId) -> Result<&mut PageBuf> {
+        self.0.write(id)
+    }
+    fn overwrite(&mut self, id: PageId) -> Result<&mut PageBuf> {
+        self.0.overwrite(id)
+    }
+    fn allocate(&mut self) -> Result<PageId> {
+        self.0.allocate()
+    }
+    fn free(&mut self, id: PageId) -> Result<()> {
+        self.0.free(id)
+    }
+    fn header_mut(&mut self) -> &mut Header {
+        self.0.header_mut()
+    }
+    fn recent_leaf(&self, root: PageId) -> Option<LeafMemo> {
+        self.0.recent_leaf(root)
+    }
+}
+
 impl<T: PageWrite + ?Sized> PageWrite for &mut T {
     fn compression(&self) -> bool {
         (**self).compression()
@@ -386,6 +461,9 @@ impl<T: PageWrite + ?Sized> PageWrite for &mut T {
     }
     fn note_change(&mut self, root: Root, key: &[u8], val: Option<&[u8]>) {
         (**self).note_change(root, key, val);
+    }
+    fn note_gin(&mut self, root: PageId, term: &[u8], row_key: &[u8], add: bool) {
+        (**self).note_gin(root, term, row_key, add);
     }
     fn note_unlogged(&mut self, disruptive: bool) {
         (**self).note_unlogged(disruptive);
@@ -2465,6 +2543,13 @@ impl PageWrite for WriteView<'_> {
     fn note_change(&mut self, root: Root, key: &[u8], val: Option<&[u8]>) {
         if let Some(log) = &mut self.log {
             let fits = matches!(root, Root::Fixed(r) if log.add(r, key, val));
+            self.unlogged |= !fits;
+        }
+    }
+
+    fn note_gin(&mut self, root: PageId, term: &[u8], row_key: &[u8], add: bool) {
+        if let Some(log) = &mut self.log {
+            let fits = log.add_gin(root, term, row_key, add);
             self.unlogged |= !fits;
         }
     }

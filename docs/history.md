@@ -2176,3 +2176,21 @@ Bez zmiany formatu pliku (31) ani protokołu (27), bez nowych zależności.
   - `cargo clippy --workspace --all-targets -- -D warnings` – OK (0 ostrzeżeń).
   - Testy debug (`sql::hnsw` + `interrupt::tests` 11/11, `concurrent_writes` 13/13, `corruption` 3/3, `hnsw_build` 3/3, `sql` 153/153) – OK.
   - `cargo test --workspace --release` – OK (153 testy jednostkowe `core`, wszystkie testy integracyjne, 18 testów `ffi`, 12 doc-testów).
+
+## 28c: skompresowane listy kluczy w GIN (29 grudnia 2026)
+
+Format pliku podniesiony z `31` do `32`, protokół bez zmian (`27`), bez nowych zależności.
+
+- **Układ porcji (`core/src/sql/gin/postings.rs`, reeksport w `core/src/sql/gin.rs`):** dla nowych indeksów GIN (`ix.compact == true`, flaga `COMPACT = 128` w opisie indeksu) zamiast powtarzać `[term][klucz wiersza]` w każdym wpisie B+drzewa, posortowane klucze wierszy jednego termu są pakowane w porcje inline (cel `CHUNK_TARGET = 700 B`, limit `INLINE_CAP = 960 B`, pod `btree::INLINE_LIMIT = 1000`):
+  - klucz B+drzewa: `[numer_części?][term][k0]` (`k0` = pierwszy klucz wiersza w porcji);
+  - wartość: pusta (`&[]`) dla singletonu `[k0]`, `MODE_DELTA = 1` (delta-varint `val_i - val_{i-1} - 1`) dla kluczy 4 B (`u32` BE) albo 8 B (`u64` BE), oraz `MODE_PREFIX = 2` (front-coding) dla dowolnych innych kluczy (`TEXT`, `UUID`, złożonych).
+  - `posting_count` odczytuje liczbę kluczy z samego nagłówka porcji bez dekompresji (skrócone szacowanie `estimate` oraz szybkie przerwanie przy `LIMIT` w `fetch_term`).
+  - `build_compact` buduje indeks strumieniowo z `EntryStream`, `insert_posting` dzieli porcje 100/0 przy dopisywaniu na końcu i 50/50 w środku (z łączeniem przy dopisaniu na początku), `compact` scala rzadkie sąsiednie porcje przy `VACUUM`, a `check` weryfikuje kolejność, poprawność dekodowania i dokładną zgodność 1:1 ze spodziewanymi wpisami.
+- **Zgodność z `concurrent_writes = true` (`core/src/pager.rs`, `core/src/draft.rs`):** surowa zamiana skompresowanych porcji B+drzewa nie jest przemienna między współbieżnymi transakcjami współdzielącymi ten sam term. Dodano `PageWrite::note_gin`, opakowanie `NoLog` w `pager.rs` oraz logiczne wpisy `GIN_ADD`/`GIN_DEL` w `draft::Log`, które podczas odtwarzania wywołują `insert_posting_raw`/`delete_posting_raw`.
+- **Integracja i zgodność wsteczna (`catalog.rs`, `ddl.rs`, `access.rs`, `exec.rs`):** flaga `COMPACT` została dopuszczona na indeksach GIN (nadal zabroniona na HNSW i GiST); starsze indeksy GIN (format ≤ 31, `ix.compact == false`) działają bez zmian (odczyt, zapis, `check_database`) i przechodzą na skompresowane listy po `REINDEX`.
+- **Pomiary (macOS arm64, `release`, 100 tys. dokumentów × 10 słów `tsvector`, PK `INT`):** rozmiar indeksu **489 stron (1,91 MiB)** vs ~5 556 stron (21,70 MiB) bez kompresji (**~11,4× mniejszy**); `CREATE INDEX ... USING gin` **0,431 s (232 105 dokumentów/s)**; `@@` jedno słowo (~209 trafień, 5000 zapytań) **5 163 zapytań/s** (1,08 mln trafień/s); `@@` dwa słowa `AND` (~241 trafień, 2000 zapytań) **3 126 zapytań/s**; `INSERT` 10 tys. dokumentów z GIN (1 transakcja) **29 648 dokumentów/s** (0,337 s).
+- **Testy i poprawki:**
+  - Nowe testy jednostkowe w `core/src/sql/gin/postings.rs` (`encode_decode_delta_prefix_and_corruption`, `insert_split_prepend_delete_and_compact`).
+  - Nowy plik integracyjny `core/tests/gin_postings.rs` (4 testy: wszystkie 9 klas operatorów i indeksy wielokolumnowe z `UPDATE`/`DELETE`/`VACUUM`/`REINDEX`, różne typy klucza głównego i kolejność budowy, 4 wątki z `concurrent_writes = true`, zgodność wsteczna `format14.jdt` + `REINDEX` + rozmiar `< 120` stron dla 10 tys. dokumentów).
+  - Zaktualizowane asercje wersji formatu (`31 → 32`) w `core/tests/special_values.rs` i `core/tests/sql.rs`.
+  - Przy okazji naprawiono rzadki błąd harmonogramu w `28b` (`sql::hnsw::tests::parallel_build_distant_groups_stay_reachable`, `repair_layer0` w `core/src/sql/hnsw/build.rs` łączy teraz nieosiągalny węzeł z maksymalnie `min(m, 4)` najbliższymi osiągalnymi sąsiadami, a test sprawdza 100% osiągalności i przybliżony recall ≥ 90%).

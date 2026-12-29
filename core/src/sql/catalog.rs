@@ -585,7 +585,7 @@ impl Index {
     /// Ten sam indeks jako GIN z klasami operatorów części `ops`.
     pub fn with_gin(mut self, ops: Vec<Ops>) -> Index {
         self.gin = ops;
-        self.compact = false;
+        self.compact = true;
         self.refresh();
         self
     }
@@ -2800,7 +2800,8 @@ fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lo
                     || (!gin.is_empty() && hnsw.is_some())
                     || gin.len() > MAX_GIN_PARTS
                     || (hnsw.is_some() && parts.len() != 1)
-                    || (special && (unique || flags & (OPTS | INCLUDE | COMPACT) != 0))
+                    || (special && (unique || flags & (OPTS | INCLUDE) != 0))
+                    || (hnsw.is_some() && flags & COMPACT != 0)
                 {
                     return Err(corrupt());
                 }
@@ -3393,6 +3394,10 @@ pub fn check_indexes(pager: &mut dyn PageRead, t: &Table, entries: Vec<Vec<(Vec<
     for (ix, mut expected) in t.indexes.iter().zip(entries) {
         if ix.hnsw.is_some() {
             continue; // sprawdza `hnsw::check`
+        }
+        if !ix.gin.is_empty() && ix.compact {
+            super::gin::check(&mut *pager, t, ix, expected)?;
+            continue;
         }
         expected.sort_unstable();
         let expected: Vec<_> = expected.iter().collect();

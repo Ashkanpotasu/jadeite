@@ -1498,7 +1498,7 @@ pub fn estimate(table: &Table, access: &Access, memo: &Estimates, source: &mut i
             memo.get(table.tree(), start, end(to), source)
         }
         Access::Index { ranges, exact: true, .. } => Ok(ranges.len() as f64),
-        Access::Gin { index, plan } => gin::estimate(plan, table.indexes[*index].root, source),
+        Access::Gin { index, plan } => gin::estimate(plan, table.indexes[*index].compact, table.indexes[*index].root, source),
         Access::Hnsw { settings, .. } => Ok(f64::from(settings.ef_search)),
         Access::Nearest { index, target } if target.is_everywhere() && table.indexes[*index].predicate.is_none() => memo.get(table.tree(), &[], None, source),
         Access::Nearest { index, target } => window_query(&table.indexes[*index], target.prefix.clone(), target.window).estimate(table.indexes[*index].root, source),
@@ -1827,7 +1827,8 @@ impl Cursor {
             }
             Cursor::Gin { index, plan, keys, reverse } => {
                 if let Some(p) = plan.take() {
-                    let mut found = gin::fetch(&p, table.indexes[*index].gin.len() > 1, table.indexes[*index].root, source)?;
+                    let ix = &table.indexes[*index];
+                    let mut found = gin::fetch(&p, ix.gin.len() > 1, ix.compact, ix.root, source)?;
                     if *reverse {
                         found.reverse();
                     }

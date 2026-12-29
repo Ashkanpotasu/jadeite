@@ -2374,7 +2374,7 @@ fn rebuild(w: &mut WriteView, env: Env, t: &mut Table, mut new: Table, mut map: 
     new.root = BTree::create(w)?;
     for ix in &mut new.indexes {
         ix.root = catalog::create_index_storage(w, ix)?;
-        ix.compact = ix.is_btree(); // budujemy od nowa, więc od razu w krótkim zapisie
+        ix.compact = ix.is_btree() || !ix.gin.is_empty(); // budujemy od nowa, więc od razu w krótkim zapisie
     }
     let checks = bind_checks(w, &new, env)?;
     let keep_numbers = t.primary_key.is_empty() && new.primary_key.is_empty();
@@ -2914,7 +2914,7 @@ pub(super) fn rebuild_index(w: &mut WriteView, env: Env, t: &mut Table, i: usize
     }
     // najpierw usuwamy stare drzewo: nowe zajmie jego strony
     catalog::destroy_index_storage(&mut *w, &ix)?;
-    ix.compact = ix.is_btree();
+    ix.compact = ix.is_btree() || !ix.gin.is_empty();
     fill_index(w, env, t, &mut ix)?;
     t.indexes[i] = ix;
     Ok(())
@@ -2938,6 +2938,17 @@ fn fill_index(w: &mut WriteView, env: Env, t: &Table, ix: &mut Index) -> Result<
             Ok(())
         })?;
         return builder.finish(w, ix);
+    }
+    if !ix.gin.is_empty() && ix.compact {
+        let mut sorter = super::spill::EntrySorter::new(env.settings.maintenance_work_mem(), w.is_encrypted());
+        scan_rows(w, t, |w, key, row| {
+            for (term, rk) in checked_entries(w, env, t, ix, &row, key)? {
+                sorter.push(term, rk, Vec::new())?;
+            }
+            Ok(())
+        })?;
+        let mut entries = sorter.finish()?;
+        return gin::build_compact(&mut *w, ix.root, &mut entries);
     }
     let mut sorter = super::spill::EntrySorter::new(env.settings.maintenance_work_mem(), w.is_encrypted());
     scan_rows(w, t, |w, key, row| {
@@ -3772,6 +3783,10 @@ pub fn vacuum(w: &mut WriteView, env: Env, what: &Vacuum) -> Result<()> {
                     if BTree::new(&mut *w, Root::Fixed(map)).compact()? {
                         any_changed = true;
                     }
+                }
+            } else if !t.indexes[i].gin.is_empty() && t.indexes[i].compact {
+                if gin::compact(&mut *w, &t.indexes[i])? {
+                    any_changed = true;
                 }
             } else if BTree::new(&mut *w, Root::Fixed(t.indexes[i].root)).compact()? {
                 any_changed = true;

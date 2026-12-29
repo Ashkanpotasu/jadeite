@@ -46,6 +46,9 @@ use crate::btree::{BTree, Root, Scan, prefix_end};
 use crate::error::{Error, Result};
 use crate::pager::PageRead;
 
+mod postings;
+pub(crate) use postings::{build_compact, check, compact, delete_posting, delete_posting_raw, insert_posting, insert_posting_raw};
+
 /// Klasa operatorów indeksu GIN (jak w PostgreSQL).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ops {
@@ -575,6 +578,7 @@ fn path_terms(n: JsonNode, h: u64, out: &mut Vec<Vec<u8>>) {
 }
 
 /// Wpisy indeksu dla wartości jego części w wierszu o kluczu `row_key`.
+/// Dla `ix.compact` (format 32) zwraca pary `(term, row_key)`; dla starszych indeksów `(term || row_key, &[])`.
 pub fn entries(ix: &Index, values: &[Cow<Value>], row_key: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
     for (i, (ops, v)) in ix.gin.iter().zip(values).enumerate() {
@@ -582,8 +586,12 @@ pub fn entries(ix: &Index, values: &[Cow<Value>], row_key: &[u8]) -> Vec<(Vec<u8
             if ix.gin.len() > 1 {
                 t.insert(0, i as u8);
             }
-            t.extend(row_key);
-            out.push((t, Vec::new()));
+            if ix.compact {
+                out.push((t, row_key.to_vec()));
+            } else {
+                t.extend(row_key);
+                out.push((t, Vec::new()));
+            }
         }
     }
     out
@@ -840,30 +848,43 @@ fn term_range(p: &Plan) -> (Vec<u8>, Range<Vec<u8>>) {
 }
 
 /// Plany od tego, który ma najmniej wierszy.
-fn by_size<'a>(list: impl IntoIterator<Item = &'a Plan>, root: u64, source: &mut impl PageRead) -> Result<Vec<(f64, &'a Plan)>> {
-    let mut out = list.into_iter().map(|p| Ok((estimate(p, root, source)?, p))).collect::<Result<Vec<_>>>()?;
+fn by_size<'a>(list: impl IntoIterator<Item = &'a Plan>, compact: bool, root: u64, source: &mut impl PageRead) -> Result<Vec<(f64, &'a Plan)>> {
+    let mut out = list.into_iter().map(|p| Ok((estimate(p, compact, root, source)?, p))).collect::<Result<Vec<_>>>()?;
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
     Ok(out)
 }
 
 /// Szacowana liczba wierszy.
-pub fn estimate(plan: &Plan, root: u64, source: &mut impl PageRead) -> Result<f64> {
+pub fn estimate(plan: &Plan, compact: bool, root: u64, source: &mut impl PageRead) -> Result<f64> {
     Ok(match plan {
         Plan::All => f64::INFINITY,
         Plan::Empty => 0.0,
         Plan::Term(_) | Plan::Prefix(_) | Plan::Between(..) => {
             let (start, end) = term_range(plan);
-            let end = match &end {
+            let end_ref = match &end {
                 Range::Included(k) | Range::Excluded(k) => Some(&k[..]),
                 Range::Unbounded => None,
             };
-            BTree::new(source, Root::Fixed(root)).estimate(&start, end)?
+            let est = BTree::new(&mut *source, Root::Fixed(root)).estimate(&start, end_ref)?;
+            if !compact || est == 0.0 {
+                return Ok(est);
+            }
+            let cap = if est <= 16.0 { usize::MAX } else { 8 };
+            let mut scan = Scan::new(Root::Fixed(root), Range::Included(start), end);
+            let (mut total, mut chunks) = (0f64, 0usize);
+            while chunks < cap
+                && let Some(n) = scan.next_entry(&mut *source, |_, v| Ok(1 + postings::posting_count(v)?))
+            {
+                total += n? as f64;
+                chunks += 1;
+            }
+            if est <= 16.0 { total } else if chunks == 0 { est } else { est * (total / chunks as f64) }
         }
         Plan::Spans(q) => q.estimate(root, source)?,
-        Plan::And(list) => list.iter().map(|p| estimate(p, root, source)).try_fold(f64::INFINITY, |a, b| Ok::<_, Error>(a.min(b?)))?,
-        Plan::Or(list) => list.iter().map(|p| estimate(p, root, source)).sum::<Result<f64>>()?,
+        Plan::And(list) => list.iter().map(|p| estimate(p, compact, root, source)).try_fold(f64::INFINITY, |a, b| Ok::<_, Error>(a.min(b?)))?,
+        Plan::Or(list) => list.iter().map(|p| estimate(p, compact, root, source)).sum::<Result<f64>>()?,
         Plan::AtLeast(n, list) => {
-            let sizes = by_size(list, root, source)?;
+            let sizes = by_size(list, compact, root, source)?;
             // każdy szukany wiersz jest na `n` listach, w tym na którejś z najkrótszych
             let (all, first): (f64, f64) = (sizes.iter().map(|s| s.0).sum(), sizes[..=sizes.len().saturating_sub(*n)].iter().map(|s| s.0).sum());
             first.min(all / *n as f64)
@@ -879,9 +900,27 @@ const ENTRIES_PER_ROW: f64 = 8.0;
 const SHORT_LIST: usize = 256;
 
 /// Klucze wierszy z termem, rosnąco; `None`, gdy jest ich więcej niż `limit`.
-fn fetch_term(t: &[u8], limit: usize, root: u64, source: &mut impl PageRead) -> Result<Option<Vec<Vec<u8>>>> {
+fn fetch_term(t: &[u8], limit: usize, compact: bool, root: u64, source: &mut impl PageRead) -> Result<Option<Vec<Vec<u8>>>> {
     let mut scan = Scan::new(Root::Fixed(root), Range::Included(t.to_vec()), prefix_end(t));
     let mut keys = Vec::new();
+    if compact {
+        let mut over = false;
+        while let Some(res) = scan.next_entry(source, |k, v| {
+            let k0 = k.get(t.len()..).ok_or_else(|| Error::Corruption("malformed GIN index entry".into()))?;
+            let cnt = 1 + postings::posting_count(v)?;
+            if keys.len().saturating_add(cnt) >= limit {
+                over = true;
+                return Ok(());
+            }
+            postings::decode_chunk(k0, v, &mut keys)
+        }) {
+            res?;
+            if over {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(keys));
+    }
     while let Some(e) = scan.next_entry(source, |k, _| {
         Ok(k.get(t.len()..).ok_or_else(|| Error::Corruption("malformed GIN index entry".into()))?.to_vec())
     }) {
@@ -894,22 +933,31 @@ fn fetch_term(t: &[u8], limit: usize, root: u64, source: &mut impl PageRead) -> 
 }
 
 /// Klucze wierszy z planu, rosnąco, bez powtórzeń. `parts` = wpisy zaczynają się numerem części.
-pub fn fetch(plan: &Plan, parts: bool, root: u64, source: &mut impl PageRead) -> Result<Vec<Vec<u8>>> {
+pub fn fetch(plan: &Plan, parts: bool, compact: bool, root: u64, source: &mut impl PageRead) -> Result<Vec<Vec<u8>>> {
     let corrupt = || Error::Corruption("malformed GIN index entry".into());
     Ok(match plan {
         Plan::All => return Err(Error::Corruption("GIN plan without terms".into())),
         Plan::Empty => Vec::new(),
-        Plan::Term(t) => fetch_term(t, usize::MAX, root, source)?.unwrap_or_default(),
+        Plan::Term(t) => fetch_term(t, usize::MAX, compact, root, source)?.unwrap_or_default(),
         Plan::Prefix(_) | Plan::Between(..) => {
             let skip = usize::from(parts);
             let (start, end) = term_range(plan);
             let mut scan = Scan::new(Root::Fixed(root), Range::Included(start), end);
             let mut keys = Vec::new();
-            while let Some(e) = scan.next_entry(source, |k, _| {
-                let n = k.get(skip..).and_then(term_len).ok_or_else(corrupt)?;
-                Ok(k[skip + n..].to_vec())
-            }) {
-                keys.push(e?);
+            if compact {
+                while let Some(res) = scan.next_entry(source, |k, v| {
+                    let n = k.get(skip..).and_then(term_len).ok_or_else(corrupt)?;
+                    postings::decode_chunk(&k[skip + n..], v, &mut keys)
+                }) {
+                    res?;
+                }
+            } else {
+                while let Some(e) = scan.next_entry(source, |k, _| {
+                    let n = k.get(skip..).and_then(term_len).ok_or_else(corrupt)?;
+                    Ok(k[skip + n..].to_vec())
+                }) {
+                    keys.push(e?);
+                }
             }
             keys.sort_unstable();
             keys.dedup();
@@ -926,7 +974,7 @@ pub fn fetch(plan: &Plan, parts: bool, root: u64, source: &mut impl PageRead) ->
                     continue;
                 };
                 let limit = result.as_ref().map_or(SHORT_LIST, |r| r.len() * ENTRIES_PER_ROW as usize);
-                match (fetch_term(t, limit, root, source)?, result.take()) {
+                match (fetch_term(t, limit, compact, root, source)?, result.take()) {
                     (Some(keys), None) => result = Some(keys),
                     (Some(keys), Some(have)) => result = Some(intersect(have, keys)),
                     // za długa, żeby pomogła znalezionym już wierszom
@@ -938,11 +986,11 @@ pub fn fetch(plan: &Plan, parts: bool, root: u64, source: &mut impl PageRead) ->
                 }
             }
             // reszta od najrzadszego
-            for (cost, p) in by_size(rest, root, source)? {
+            for (cost, p) in by_size(rest, compact, root, source)? {
                 if result.as_ref().is_some_and(|r| cost > r.len() as f64 * ENTRIES_PER_ROW) {
                     break;
                 }
-                let keys = fetch(p, parts, root, source)?;
+                let keys = fetch(p, parts, compact, root, source)?;
                 result = Some(match result {
                     None => keys,
                     Some(have) => intersect(have, keys),
@@ -954,12 +1002,12 @@ pub fn fetch(plan: &Plan, parts: bool, root: u64, source: &mut impl PageRead) ->
             result.unwrap_or_default()
         }
         Plan::AtLeast(n, list) => {
-            let sizes = by_size(list, root, source)?;
+            let sizes = by_size(list, compact, root, source)?;
             // wiersz, którego nie ma na żadnej z tych list, jest najwyżej na `n - 1` pozostałych
             let (first, rest) = sizes.split_at(sizes.len() + 1 - *n);
             let mut all = Vec::new();
             for (_, p) in first {
-                all.extend(fetch(p, parts, root, source)?);
+                all.extend(fetch(p, parts, compact, root, source)?);
             }
             // każda lista jest bez powtórzeń, więc wiersz stoi obok siebie tyle razy, na ilu listach jest
             all.sort_unstable();
@@ -971,7 +1019,7 @@ pub fn fetch(plan: &Plan, parts: bool, root: u64, source: &mut impl PageRead) ->
                     needed = needed.saturating_sub(rest.len() - i);
                     break;
                 }
-                let mut keys = fetch(p, parts, root, source)?.into_iter().peekable();
+                let mut keys = fetch(p, parts, compact, root, source)?.into_iter().peekable();
                 for (key, count) in &mut found {
                     while keys.next_if(|k| k < key).is_some() {}
                     *count += usize::from(keys.next_if(|k| k == key).is_some());
@@ -984,7 +1032,7 @@ pub fn fetch(plan: &Plan, parts: bool, root: u64, source: &mut impl PageRead) ->
         Plan::Or(list) => {
             let mut all = Vec::new();
             for p in list {
-                all.extend(fetch(p, parts, root, source)?);
+                all.extend(fetch(p, parts, compact, root, source)?);
             }
             all.sort_unstable();
             all.dedup();

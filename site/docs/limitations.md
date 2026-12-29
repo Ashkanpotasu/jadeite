@@ -152,7 +152,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Foreign keys** can refer only to a unique index on plain columns without `WHERE`.
 - **GIN:**
     - Up to 32 columns or expressions (0.12.0; one before). `IS NULL` does not use the index, and enums in it support only `=` and `IN`.
-    - Indexes are larger than PostgreSQL's, because row lists are not compressed.
+    - Posting lists are compressed since 0.16.0 (format 32); indexes created in earlier versions keep working and switch to compressed posting lists on `REINDEX`.
     - No `fastupdate` and no operator class parameters.
 - **Vectors:** no IVFFlat indexes.
 - **HNSW:**

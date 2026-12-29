@@ -1225,69 +1225,20 @@ impl<'a> MemGraph<'a> {
     fn repair_layer0(&self, sc: &mut Scratch) {
         let n = self.levels.len();
         let (entry, entry_level) = *self.entry.read().unwrap_or_else(|e| e.into_inner());
+        let ef = usize::from(self.spec.ef_construction).max(32);
+        let max_links = usize::from(self.spec.m).clamp(1, 4);
         let mut reached = vec![false; n];
         let mut queue = VecDeque::new();
-        reached[entry as usize] = true;
-        queue.push_back(entry);
-        let mut reached_count = 1usize;
         let mut nbrs = Vec::new();
-        while let Some(u) = queue.pop_front() {
-            self.read_neighbors(u, 0, &mut nbrs);
-            for &v in &nbrs {
-                if !reached[v as usize] {
-                    reached[v as usize] = true;
-                    reached_count += 1;
-                    queue.push_back(v);
-                }
-            }
-        }
-        if reached_count == n {
-            return;
-        }
-        let ef = usize::from(self.spec.ef_construction).max(32);
-        for u in 0..n {
-            if reached[u] {
-                continue;
-            }
-            let uid = u as u32;
-            // Najpierw najbliższy już osiągalny sąsiad samego `u`.
-            self.read_neighbors(uid, 0, &mut nbrs);
-            let mut best: Option<MCand> = None;
-            for &v in &nbrs {
-                if reached[v as usize] {
-                    let d = self.dist(uid, v);
-                    if best.is_none_or(|b| d < b.d) {
-                        best = Some(MCand { d, id: v });
-                    }
-                }
-            }
-            if best.is_none() {
-                self.descend(uid, entry, entry_level, 0, sc);
-                sc.next_gen();
-                for i in 0..sc.eps.len() {
-                    let cid = sc.eps[i].id;
-                    sc.mark(cid);
-                }
-                let eps_copy = std::mem::take(&mut sc.eps);
-                self.search_layer(uid, &eps_copy, ef, 0, sc);
-                for c in &sc.layer_w {
-                    if reached[c.id as usize] && best.is_none_or(|b| c.d < b.d) {
-                        best = Some(*c);
-                    }
-                }
-            }
-            let near = best.unwrap_or(MCand { d: self.dist(uid, entry), id: entry });
-            let linked = self.link(near.id, 0, MCand { d: near.d, id: uid }, true, sc);
-            if !linked && !self.points_to_any(near.id, 0, &[uid]) {
-                self.squeeze_in(uid, near.id, 0);
-            }
-            self.link(uid, 0, MCand { d: near.d, id: near.id }, true, sc);
-            // Oznacz `u` i wszystko, co jest od niego osiągalne.
-            reached[u] = true;
-            reached_count += 1;
-            queue.push_back(uid);
-            while let Some(cur) = queue.pop_front() {
-                self.read_neighbors(cur, 0, &mut nbrs);
+        let mut cands: Vec<MCand> = Vec::new();
+        for _round in 0..8 {
+            reached.fill(false);
+            queue.clear();
+            reached[entry as usize] = true;
+            queue.push_back(entry);
+            let mut reached_count = 1usize;
+            while let Some(u) = queue.pop_front() {
+                self.read_neighbors(u, 0, &mut nbrs);
                 for &v in &nbrs {
                     if !reached[v as usize] {
                         reached[v as usize] = true;
@@ -1297,7 +1248,66 @@ impl<'a> MemGraph<'a> {
                 }
             }
             if reached_count == n {
-                break;
+                return;
+            }
+            for u in 0..n {
+                if reached[u] {
+                    continue;
+                }
+                let uid = u as u32;
+                cands.clear();
+                // Najpierw najbliżsi już osiągalni sąsiedzi samego `u`.
+                self.read_neighbors(uid, 0, &mut nbrs);
+                for &v in &nbrs {
+                    if reached[v as usize] && !cands.iter().any(|c| c.id == v) {
+                        cands.push(MCand { d: self.dist(uid, v), id: v });
+                    }
+                }
+                if cands.is_empty() {
+                    self.descend(uid, entry, entry_level, 0, sc);
+                    sc.next_gen();
+                    for i in 0..sc.eps.len() {
+                        let cid = sc.eps[i].id;
+                        sc.mark(cid);
+                    }
+                    let eps_copy = std::mem::take(&mut sc.eps);
+                    self.search_layer(uid, &eps_copy, ef, 0, sc);
+                    for c in &sc.layer_w {
+                        if reached[c.id as usize] && !cands.iter().any(|x| x.id == c.id) {
+                            cands.push(*c);
+                        }
+                    }
+                }
+                if cands.is_empty() {
+                    cands.push(MCand { d: self.dist(uid, entry), id: entry });
+                }
+                cands.sort_by(|a, b| a.d.total_cmp(&b.d).then_with(|| a.id.cmp(&b.id)));
+                cands.truncate(max_links);
+                for (idx, &near) in cands.iter().enumerate() {
+                    let keep = idx == 0;
+                    let linked = self.link(near.id, 0, MCand { d: near.d, id: uid }, keep, sc);
+                    if keep && !linked && !self.points_to_any(near.id, 0, &[uid]) {
+                        self.squeeze_in(uid, near.id, 0);
+                    }
+                    self.link(uid, 0, MCand { d: near.d, id: near.id }, keep, sc);
+                }
+                // Oznacz `u` i wszystko, co jest od niego osiągalne.
+                reached[u] = true;
+                reached_count += 1;
+                queue.push_back(uid);
+                while let Some(cur) = queue.pop_front() {
+                    self.read_neighbors(cur, 0, &mut nbrs);
+                    for &v in &nbrs {
+                        if !reached[v as usize] {
+                            reached[v as usize] = true;
+                            reached_count += 1;
+                            queue.push_back(v);
+                        }
+                    }
+                }
+                if reached_count == n {
+                    break;
+                }
             }
         }
     }

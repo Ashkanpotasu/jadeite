@@ -18,8 +18,11 @@ use crate::pager::PageWrite;
 const MAX_BYTES: usize = 16 << 20;
 
 const DELETED: u32 = u32::MAX;
+const GIN_ADD: u32 = u32::MAX - 1;
+const GIN_DEL: u32 = u32::MAX - 2;
 
 /// Zmiany jedna za drugą: `[korzeń u64][długość klucza u32][długość wartości u32][klucz][wartość]`.
+/// Dla logicznych operacji GIN (format 32): `[korzeń u64][długość termu u32][GIN_ADD|GIN_DEL u32][długość klucza u32][term][klucz wiersza]`.
 #[derive(Default)]
 pub(crate) struct Log {
     bytes: Vec<u8>,
@@ -49,6 +52,21 @@ impl Log {
         true
     }
 
+    /// Logiczna zmiana skompresowanej listy kluczy GIN; `false` = dziennik jest za duży.
+    pub fn add_gin(&mut self, root: PageId, term: &[u8], row_key: &[u8], add: bool) -> bool {
+        if self.bytes.len() + term.len() + row_key.len() > MAX_BYTES {
+            return false;
+        }
+        self.bytes.extend_from_slice(&root.to_le_bytes());
+        self.bytes.extend_from_slice(&(term.len() as u32).to_le_bytes());
+        self.bytes.extend_from_slice(&(if add { GIN_ADD } else { GIN_DEL }).to_le_bytes());
+        self.bytes.extend_from_slice(&(row_key.len() as u32).to_le_bytes());
+        self.bytes.extend_from_slice(term);
+        self.bytes.extend_from_slice(row_key);
+        self.count += 1;
+        true
+    }
+
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
@@ -71,7 +89,21 @@ impl Log {
             let [r0, r1, r2, r3, r4, r5, r6, r7, k0, k1, k2, k3, v0, v1, v2, v3] = *head;
             let root = PageId::from_le_bytes([r0, r1, r2, r3, r4, r5, r6, r7]);
             let len = u32::from_le_bytes([v0, v1, v2, v3]);
-            let (key, tail) = tail.split_at_checked(u32::from_le_bytes([k0, k1, k2, k3]) as usize).ok_or_else(broken)?;
+            let key_len = u32::from_le_bytes([k0, k1, k2, k3]) as usize;
+            if len == GIN_ADD || len == GIN_DEL {
+                let (rk_head, tail) = tail.split_first_chunk::<4>().ok_or_else(broken)?;
+                let rk_len = u32::from_le_bytes(*rk_head) as usize;
+                let (term, tail) = tail.split_at_checked(key_len).ok_or_else(broken)?;
+                let (row_key, tail) = tail.split_at_checked(rk_len).ok_or_else(broken)?;
+                if len == GIN_ADD {
+                    crate::sql::gin::insert_posting_raw(&mut *pager, root, term, row_key)?;
+                } else if !crate::sql::gin::delete_posting_raw(&mut *pager, root, term, row_key)? {
+                    return Err(broken());
+                }
+                rest = tail;
+                continue;
+            }
+            let (key, tail) = tail.split_at_checked(key_len).ok_or_else(broken)?;
             let mut tree = BTree::new(&mut *pager, Root::Fixed(root));
             if len == DELETED {
                 if !tree.delete(key)? {
