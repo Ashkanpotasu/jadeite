@@ -12,22 +12,26 @@ import org.hibernate.type.descriptor.jdbc.NClobJdbcType;
 import org.hibernate.type.descriptor.jdbc.spi.JdbcTypeRegistry;
 
 /**
- * Dialekt Hibernate (6.6 i 7; dla 5.6: {@code JadeiteHibernate5Dialect}) dla Jadeite. SQL Jadeite to dialekt PostgreSQL, więc to {@link PostgreSQLDialect}
- * z poprawkami tam, gdzie Jadeite czegoś jeszcze nie ma. Hibernate wybiera go sam ({@link JadeiteDialectResolver});
- * ustawiać {@code hibernate.dialect} nie trzeba.
+ * Hibernate ORM 6.6/7 dialect for Jadeite (for Hibernate 5.6 see {@code JadeiteHibernate5Dialect}).
+ * Discovered automatically via {@link JadeiteDialectResolver}.
  *
- * <p>Jedyna różnica wobec PostgreSQL widoczna w schemacie tworzonym przez Hibernate: {@code @Lob} to
- * {@code text}/{@code bytea} (PostgreSQL: {@code oid} i duże obiekty, których Jadeite nie ma).
+ * <p>Extends {@link PostgreSQLDialect} and maps {@code @Lob} columns to {@code text}/{@code bytea}
+ * instead of PostgreSQL {@code oid} large objects.
  */
 public class JadeiteDialect extends PostgreSQLDialect {
-    /** Wersja PostgreSQL, której składnię naśladujemy (od niej zależą funkcje, które Hibernate włącza). */
+    /** Target PostgreSQL compatibility version exposed to Hibernate. */
     static final DatabaseVersion POSTGRES = DatabaseVersion.make(16);
 
+    /** Creates a new {@code JadeiteDialect}. */
     public JadeiteDialect() {
         super(POSTGRES);
     }
 
-    /** Dla Hibernate: wersja Jadeite z połączenia nie jest wersją PostgreSQL, więc jej nie używamy. */
+    /**
+     * Creates a new {@code JadeiteDialect} ignoring the Jadeite version reported in {@code info}.
+     *
+     * @param info resolution metadata supplied by Hibernate
+     */
     public JadeiteDialect(DialectResolutionInfo info) {
         this();
     }
@@ -51,8 +55,7 @@ public class JadeiteDialect extends PostgreSQLDialect {
     }
 
     /**
-     * Duże wartości idą jak zwykłe: {@code setBytes}/{@code getBytes}, {@code setString}/{@code getString}.
-     * {@code Duration} (kolumna {@code interval second(6)}, jak w PostgreSQL) przez {@link DurationJdbcType}.
+     * Registers materialized LOB JDBC types and duration mapping for {@code interval second(6)}.
      */
     @Override
     public void contributeTypes(TypeContributions typeContributions, ServiceRegistry serviceRegistry) {
@@ -65,8 +68,7 @@ public class JadeiteDialect extends PostgreSQLDialect {
     }
 
     /**
-     * PostgreSQL dopisuje tu dwa polecenia {@code CREATE CAST (... ) WITH INOUT AS IMPLICIT}, których Jadeite nie obsługuje;
-     * zostawiamy samo {@code create type ... as enum (...)}.
+     * Emits only {@code create type ... as enum (...)} without unsupported {@code CREATE CAST ... WITH INOUT} statements.
      */
     @Override
     public String[] getCreateEnumTypeCommand(String name, String[] values) {
@@ -74,8 +76,7 @@ public class JadeiteDialect extends PostgreSQLDialect {
     }
 
     /**
-     * PostgreSQL wycisza tu komunikaty „table does not exist, skipping” przed {@code DROP ... IF EXISTS}; Jadeite ich nie
-     * wysyła i nie ma {@code SET}.
+     * Returns {@code null} because Jadeite does not emit redundant notices before {@code DROP ... IF EXISTS}.
      */
     @Override
     public String getBeforeDropStatement() {

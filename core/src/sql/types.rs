@@ -32,7 +32,8 @@ use super::record::Record;
 use crate::error::{Error, Result, sql_err};
 
 /// Typ kolumny.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// SQL column data type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DataType {
     Boolean,
@@ -41,91 +42,88 @@ pub enum DataType {
     BigInt,
     /// `DOUBLE PRECISION`
     Double,
-    /// `REAL` (`float4`): liczba zmiennoprzecinkowa 32-bitowa.
+    /// `REAL` (`float4`): 32-bit IEEE 754 floating-point number.
     Real,
     Text,
-    /// `CHAR(n)` (`bpchar`): tekst dopełniony spacjami do `n` znaków; spacje na końcu nie liczą się
-    /// w porównaniach. `None` = `bpchar` bez długości (bez dopełniania).
+    /// `CHAR(n)` (`bpchar`): space-padded fixed-length text; trailing spaces are ignored in comparisons.
     Char(Option<u32>),
-    /// `VARCHAR` albo `VARCHAR(n)` – najwyżej `n` znaków (nie bajtów).
+    /// `VARCHAR` or `VARCHAR(n)` with maximum length in characters (not bytes).
     Varchar(Option<u32>),
     Bytea,
-    /// `NUMERIC` albo `NUMERIC(precyzja, skala)`.
+    /// `NUMERIC` or `NUMERIC(precision, scale)`.
     Numeric(Option<(u16, u16)>),
     Date,
-    /// Godzina bez strefy; liczba = cyfry ułamka sekundy (0–6).
+    /// Time without time zone; value is fractional second digits (0–6).
     Time(u8),
-    /// `TIMESTAMP` bez strefy; liczba = cyfry ułamka sekundy (0–6).
+    /// `TIMESTAMP` without time zone; value is fractional second digits (0–6).
     Timestamp(u8),
-    /// `TIMESTAMP WITH TIME ZONE`, trzymany w UTC; liczba = cyfry ułamka sekundy (0–6).
+    /// `TIMESTAMP WITH TIME ZONE` stored in UTC; value is fractional second digits (0–6).
     Timestamptz(u8),
     Uuid,
-    /// JSON jako sprawdzony tekst (zachowany co do znaku).
+    /// Validated JSON text preserved verbatim.
     Json,
-    /// JSON w postaci binarnej.
+    /// Binary JSON (`jsonb`).
     Jsonb,
-    /// Ścieżka SQL/JSON (`'$.a ? (@ > 1)'::jsonpath`); wartość to kanoniczny tekst ścieżki.
+    /// SQL/JSON path (`jsonpath`); value is the canonical path text.
     Jsonpath,
-    /// `INTERVAL [pola] [(dokładność)]`: pola obcinają wartość (`INTERVAL HOUR` gubi minuty), dokładność –
-    /// cyfry ułamka sekundy (`None` = 6, ale nazwa typu bez nawiasu).
+    /// `INTERVAL [fields] [(precision)]` with optional fractional second precision (0–6).
     Interval(IntervalFields, Option<u8>),
-    /// Dokument do wyszukiwania pełnotekstowego: posortowane słowa z pozycjami i wagami.
+    /// Full-text search document (`tsvector`).
     TsVector,
-    /// Zapytanie pełnotekstowe (`'fat' & 'rat'`).
+    /// Full-text search query (`tsquery`).
     TsQuery,
-    /// Nazwa kursora (`refcursor`); wartość to `Value::Text`. Tylko w wyrażeniach i funkcjach.
+    /// Cursor name (`refcursor`); value is `Value::Text`.
     RefCursor,
-    /// Wektor pgvector (`f32`); liczba = wymagany wymiar (`vector(3)`), `None` = dowolny.
+    /// `pgvector` single-precision vector (`vector` / `vector(dim)`).
     Vector(Option<u32>),
-    /// Wektor pgvector z liczbami połowicznej precyzji (`f16`).
+    /// `pgvector` half-precision (`f16`) vector.
     HalfVec(Option<u32>),
-    /// Wektor rzadki pgvector (`{1:1.5,3:2}/5`).
+    /// `pgvector` sparse vector.
     SparseVec(Option<u32>),
-    /// `bit(n)`: dokładnie `n` bitów (kolumna `bit` = `bit(1)`); `None` = bez długości (`B'101'`, wynik `&`).
+    /// `bit(n)`: fixed-length bit string (`None` = unspecified length).
     Bit(Option<u32>),
-    /// `bit varying(n)`: najwyżej `n` bitów; `None` = bez limitu.
+    /// `bit varying(n)`: variable-length bit string (`None` = unbounded).
     VarBit(Option<u32>),
-    /// Typ wyliczeniowy użytkownika (`CREATE TYPE ... AS ENUM`), identyfikowany numerem z katalogu.
+    /// User-defined `ENUM` type identified by catalog ID.
     Enum(u32),
-    /// Domena użytkownika (`CREATE DOMAIN`), identyfikowana numerem z katalogu.
+    /// User-defined `DOMAIN` type identified by catalog ID.
     Domain(u32),
-    /// Wiersz (`ROW(1, 'a')`, cały wiersz tabeli). Tylko w wyrażeniach, nie może być typem kolumny.
+    /// Anonymous row type (`ROW(...)`). Expression-only; not valid as a column type.
     Record,
-    /// Typ złożony użytkownika (`CREATE TYPE ... AS (...)`), identyfikowany numerem z katalogu. Wartością jest [`Value::Record`].
+    /// User-defined composite type (`CREATE TYPE ... AS (...)`) identified by catalog ID.
     Composite(u32),
-    /// Zakres (`int4range`, `daterange`...).
+    /// Range type (`int4range`, `daterange`, etc.).
     Range(RangeKind),
-    /// Lista rozłącznych zakresów (`int4multirange`, `datemultirange`...).
+    /// Multirange type (`int4multirange`, `datemultirange`, etc.).
     Multirange(RangeKind),
-    /// Typ z rozszerzenia (`citext`).
+    /// Extension-provided base type (e.g. `citext`, `hstore`, `ltree`).
     Base(BaseKind),
-    /// `time with time zone` z liczbą cyfr po sekundach.
+    /// `time with time zone` with fractional second digits (0–6).
     TimeTz(u8),
-    /// Adres IPv4/IPv6 z maską.
+    /// IPv4/IPv6 host address with optional netmask (`inet`).
     Inet,
-    /// Sieć IPv4/IPv6 (adres bez bitów za maską).
+    /// IPv4/IPv6 network address (`cidr`).
     Cidr,
-    /// Adres karty sieciowej, 6 bajtów.
+    /// 6-byte MAC address (`macaddr`).
     MacAddr,
-    /// Adres karty sieciowej, 8 bajtów.
+    /// 8-byte EUI-64 MAC address (`macaddr8`).
     MacAddr8,
-    /// Kwota z dwoma miejscami po przecinku.
+    /// Fixed-scale currency amount (`money`).
     Money,
-    /// Dokument XML albo jego fragment.
+    /// XML document or fragment (`xml`).
     Xml,
+    /// Geometric type (`point`, `lseg`, `path`, `box`, `polygon`, `line`, `circle`).
     Geo(GeoKind),
-    /// `oid`: numer obiektu w `pg_catalog`.
+    /// Catalog object identifier (`oid`).
     Oid,
-    /// `regclass`, `regtype`...: numer obiektu pokazywany jako jego nazwa. Tylko w wyrażeniach i widokach.
+    /// Object reference type (`regclass`, `regtype`, etc.).
     Reg(RegKind),
-    /// Tablica (`integer[]`, `varchar(10)[]`): typ elementów z parametrami. Liczba wymiarów nie należy do typu
-    /// (jak w PostgreSQL `int[]` = `int[][]`). Tworzy go [`DataType::array_of`].
+    /// Array type (`integer[]`, `varchar(10)[]`); dimensionality is not part of the type. Construct with [`DataType::array_of`].
     Array(ArrayType),
 }
 
-/// Typ elementów tablicy (każdy typ poza samą tablicą, bo w PostgreSQL `int[]` = `int[][]`).
-/// Trzymany wprost w [`DataType::Array`] – bez globalnego mutexu ani wycieków pamięci.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Element type of an array (every type except another array).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ScalarType {
     Boolean,
     SmallInt,
@@ -174,16 +172,16 @@ enum ScalarType {
     Reg(RegKind),
 }
 
-/// Typ tablicy: typ elementów z parametrami (np. `varchar(10)`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Element type of an array including type modifiers (for example `varchar(10)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ArrayType(ScalarType);
 
 impl ArrayType {
-    pub const TEXT: ArrayType = ArrayType(ScalarType::Text);
-    pub const LTREE: ArrayType = ArrayType(ScalarType::Base(BaseKind::Ltree));
-    pub const LQUERY: ArrayType = ArrayType(ScalarType::Base(BaseKind::Lquery));
+    pub(crate) const TEXT: ArrayType = ArrayType(ScalarType::Text);
+    pub(crate) const LTREE: ArrayType = ArrayType(ScalarType::Base(BaseKind::Ltree));
+    pub(crate) const LQUERY: ArrayType = ArrayType(ScalarType::Base(BaseKind::Lquery));
 
-    /// Typ elementów (z parametrami, np. `varchar(10)`).
+    /// Returns the array's element [`DataType`] (with modifiers).
     pub fn element(self) -> DataType {
         match self.0 {
             ScalarType::Boolean => DataType::Boolean,
@@ -372,7 +370,7 @@ impl fmt::Display for DataType {
 }
 
 impl DataType {
-    /// Typ tablicy o elementach tego typu (tablica tablic to ta sama tablica, jak w PostgreSQL).
+    /// Returns the array type for elements of this type (`int[]` = `int[][]` as in PostgreSQL).
     pub const fn array_of(self) -> DataType {
         let s = match self {
             DataType::Array(a) => return DataType::Array(a),
@@ -498,7 +496,7 @@ impl DataType {
         }
     }
 
-    /// Typ elementów tablicy; `None` dla innych typów.
+    /// Returns the element type if this is an array type, or `None` otherwise.
     pub fn element(self) -> Option<DataType> {
         match self {
             DataType::Array(a) => Some(a.element()),
@@ -793,10 +791,10 @@ impl DataType {
     }
 }
 
-/// Wartość SQL: parametr zapytania albo komórka wyniku.
+/// A SQL value used as a query parameter or returned in a result cell.
 ///
-/// Parametr ma typ swojej wartości (`1.into()` to `INTEGER`, `1i64.into()` to `BIGINT`,
-/// `"x".into()` to `TEXT`); `Value::Null` pasuje do każdego typu.
+/// Parameter types follow the variant (`1.into()` is `INTEGER`, `1i64.into()` is `BIGINT`,
+/// `"x".into()` is `TEXT`); `Value::Null` matches any type.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Value {
@@ -806,28 +804,28 @@ pub enum Value {
     Integer(i32),
     BigInt(i64),
     Double(f64),
-    /// `REAL`
+    /// `REAL` (`f32`)
     Real(f32),
-    /// `TEXT` i `VARCHAR`
+    /// `TEXT` or `VARCHAR`
     Text(String),
-    /// `CHAR(n)`: tekst już dopełniony spacjami (tak go widać w wyniku); porównania pomijają spacje na końcu.
+    /// `CHAR(n)` padded with trailing spaces (ignored in comparisons).
     Char(String),
     Bytea(Vec<u8>),
     Numeric(Numeric),
-    /// Dni od 1970-01-01 (jak `LocalDate.toEpochDay()` w Javie).
+    /// Days since `1970-01-01` (matches Java `LocalDate.toEpochDay()`).
     Date(i32),
-    /// Mikrosekundy od północy.
+    /// Microseconds since midnight.
     Time(i64),
-    /// Mikrosekundy od 1970-01-01 00:00, bez strefy czasowej.
+    /// Microseconds since `1970-01-01 00:00`, without time zone.
     Timestamp(i64),
-    /// Mikrosekundy od 1970-01-01 00:00 UTC.
+    /// Microseconds since `1970-01-01 00:00 UTC`.
     Timestamptz(i64),
     Uuid([u8; 16]),
     Json(Json),
     Jsonb(Jsonb),
-    /// `jsonpath`: kanoniczny tekst ścieżki (jak `to_string` z parsera).
+    /// `jsonpath`: canonical path text.
     Jsonpath(String),
-    /// `INTERVAL`: miesiące, dni i mikrosekundy (jak w PostgreSQL).
+    /// `INTERVAL`: months, days, and microseconds (PostgreSQL semantics).
     Interval(Interval),
     TsVector(TsVector),
     TsQuery(TsQuery),
@@ -839,13 +837,13 @@ pub enum Value {
     SparseVec(SparseVec),
     /// `bit(n)` i `bit varying(n)`.
     Bit(BitString),
-    /// Wartość typu wyliczeniowego użytkownika (`ENUM`); etykieta i kolejność są współdzielone z katalogiem.
+    /// User-defined `ENUM` value; label and sort order are shared with the catalog.
     Enum(Arc<EnumLabel>),
-    /// Wiersz (`ROW(1, 'a')`). W `Box` jak tablica.
+    /// Composite row value (`ROW(1, 'a')`), boxed to keep `Value` compact.
     Record(Box<Record>),
     /// Zakres (`int4range`, `daterange`...).
     Range(Arc<Range>),
-    /// Lista rozłącznych zakresów (`int4multirange`...).
+    /// List of disjoint ranges (`int4multirange`, etc.).
     Multirange(Arc<Multirange>),
     /// `TIME WITH TIME ZONE`
     TimeTz(TimeTz),
@@ -853,9 +851,9 @@ pub enum Value {
     Inet(Inet),
     /// `MACADDR` i `MACADDR8`
     Mac(Mac),
-    /// Tablica (`integer[]` itd.). W `Box`, żeby nie powiększać `Value`.
+    /// SQL array (`integer[]`, etc.), boxed to keep `Value` compact.
     Array(Box<Array>),
-    /// `MONEY`: kwota w setnych częściach waluty.
+    /// `MONEY`: amount in hundredths of a currency unit.
     Money(Money),
     Xml(Xml),
     /// Typy geometryczne: `POINT`, `LSEG`, `PATH`, `BOX`, `POLYGON`, `LINE`, `CIRCLE`.
@@ -864,13 +862,13 @@ pub enum Value {
     Oid(u32),
     /// `regclass`, `regtype`...: numer i nazwa obiektu.
     Reg(Box<Reg>),
-    /// `hstore`: mapa par klucz–wartość.
+    /// `hstore`: key-value map.
     Hstore(Box<Hstore>),
-    /// `ltree`: ścieżka etykiet.
+    /// `ltree`: hierarchical label path.
     Ltree(Box<Ltree>),
-    /// `lquery`: wzorzec ścieżki etykiet.
+    /// `lquery`: label path pattern.
     Lquery(Box<Lquery>),
-    /// `ltxtquery`: zapytanie logiczne na etykietach.
+    /// `ltxtquery`: boolean label query.
     Ltxtquery(Box<Ltxtquery>),
 }
 
@@ -886,10 +884,22 @@ macro_rules! value_from {
         }
     )*};
 }
-value_from!(bool => Boolean, i16 => SmallInt, i32 => Integer, i64 => BigInt, f64 => Double,
+value_from!(bool => Boolean, i16 => SmallInt, i32 => Integer, i64 => BigInt, f32 => Real, f64 => Double,
             &str => Text, String => Text, &[u8] => Bytea, Vec<u8> => Bytea, Numeric => Numeric,
             Json => Json, Jsonb => Jsonb, Interval => Interval, TsVector => TsVector, TsQuery => TsQuery,
             Vector => Vector, HalfVec => HalfVec, SparseVec => SparseVec, BitString => Bit, TimeTz => TimeTz, Inet => Inet, Mac => Mac, Money => Money, Xml => Xml);
+
+impl From<Record> for Value {
+    fn from(r: Record) -> Value {
+        Value::Record(Box::new(r))
+    }
+}
+
+impl From<Reg> for Value {
+    fn from(r: Reg) -> Value {
+        Value::Reg(Box::new(r))
+    }
+}
 
 impl From<Geometry> for Value {
     fn from(g: Geometry) -> Value {
@@ -944,7 +954,7 @@ impl<T: Into<Value>> From<Option<T>> for Value {
     }
 }
 
-/// Tekst wartości w formacie PostgreSQL (`NULL` jako `NULL`).
+/// Formats a SQL value using PostgreSQL text output (`NULL` for `Value::Null`).
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1004,7 +1014,7 @@ impl Value {
         matches!(self, Value::Null)
     }
 
-    /// Liczba całkowita dowolnej szerokości.
+    /// Returns the integer value if this is an integer variant (`SmallInt`, `Integer`, or `BigInt`).
     #[inline] // każde działanie i porównanie liczb całkowitych
     pub fn as_i64(&self) -> Option<i64> {
         match *self {
@@ -1017,7 +1027,7 @@ impl Value {
         }
     }
 
-    /// Dowolna liczba jako `f64` (dla `NUMERIC` najbliższa).
+    /// Converts any numeric variant to `f64` (nearest value for `Numeric`).
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::Double(d) => Some(*d),
@@ -1027,7 +1037,7 @@ impl Value {
         }
     }
 
-    /// Tekst; dla `CHAR(n)` bez spacji na końcu – jak po rzutowaniu na `text` w PostgreSQL.
+    /// Returns the string slice, trimming trailing spaces for `CHAR(n)`.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Value::Text(s) => Some(s),
@@ -1051,7 +1061,7 @@ impl Value {
         }
     }
 
-    /// Liczba całkowita lub `NUMERIC` jako dokładna liczba dziesiętna.
+    /// Returns an integer or `NUMERIC` value as an exact decimal number.
     pub fn as_numeric(&self) -> Option<Numeric> {
         match self {
             Value::Numeric(n) => Some(n.clone()),
@@ -1125,8 +1135,8 @@ impl Value {
         }
     }
 
-    /// Typ wartości; `None` dla NULL.
-    pub(crate) fn data_type(&self) -> Option<DataType> {
+    /// Returns the SQL data type of this value, or `None` for `NULL`.
+    pub fn data_type(&self) -> Option<DataType> {
         Some(match self {
             Value::Null => return None,
             Value::Boolean(_) => DataType::Boolean,

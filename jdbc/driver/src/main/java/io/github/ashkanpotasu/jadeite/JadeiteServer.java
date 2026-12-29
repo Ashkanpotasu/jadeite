@@ -61,33 +61,22 @@ import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 
 /**
- * Serwer Jadeite (tryb serwerowy): przyjmuje połączenia TCP od sterownika JDBC
- * ({@code jdbc:jadeite:tcp://host:port/ścieżka}) i wykonuje wywołania {@link Engine} na bibliotece natywnej.
- * Protokół to ramki {@code [długość u32][rodzaj u8][treść]} z odpowiedziami w postaci buforów biblioteki
- * natywnej ({@code [status][treść]}, kodowanie {@link Wire}) – ten sam format co w trybie wbudowanym.
+ * Jadeite TCP server accepting JDBC connections ({@code jdbc:jadeite:tcp://host:port/path})
+ * and forwarding engine calls to the native library using the shared binary wire protocol.
  *
- * <p>Uruchomienie z JAR-a sterownika (Java 17+):
- * <pre>java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteServer --dir ./data --port 9137 --tls-keystore serwer.p12</pre>
- * Hasła serwera i keystore: zmienne {@code JADEITE_SERVER_PASSWORD} i {@code JADEITE_TLS_PASSWORD}.
+ * <p>Command-line usage:
+ * <pre>java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteServer --dir ./data --port 9137 --tls-keystore server.p12</pre>
+ * Prefer passing secrets via {@code JADEITE_SERVER_PASSWORD} and {@code JADEITE_TLS_PASSWORD}.
  *
- * <p>Bezpieczeństwo: serwer domyślnie słucha tylko na pętli zwrotnej (127.0.0.1), gdzie hasło i TLS są opcjonalne
- * (wygoda lokalnych testów). Nasłuch na innym interfejsie ({@code --bind}) wymaga TLS (keystore PKCS12/JKS
- * z certyfikatem serwera) i hasła; klient podaje je w adresie ({@code serverPassword}, {@code tls=true},
- * {@code sslTrustStore}). Hasło porównujemy w czasie stałym ({@link MessageDigest#isEqual}).
- *
- * <p>Hasło serwera daje pełne prawa. Kto go nie poda, może zalogować się rolą bazy ({@code CREATE ROLE ... LOGIN PASSWORD}) i ma wtedy tylko
- * jej uprawnienia; rolę i jej hasło sprawdza rdzeń przy otwieraniu bazy, a klient do tego czasu nie może niczego innego. Na serwerze bez hasła
- * administratorem jest każdy, kto nie poda istniejącej roli.
- *
- * <p>Ścieżki baz są względem katalogu {@code --dir} i nie mogą z niego wychodzić; {@code mem:nazwa} działa jak
- * w trybie wbudowanym, tylko w procesie serwera (połączenia z tą samą nazwą widzą jedną bazę). Jeden socket =
- * jedno połączenie JDBC = jeden uchwyt silnika; po rozłączeniu klienta serwer zamyka jego uchwyty (trwająca
- * transakcja jest wycofywana). Wątki połączeń są wątkami platformy, bo wywołania natywne i tak przypinają wątek nośny.
+ * <p>By default the server binds to {@code 127.0.0.1} where password and TLS are optional.
+ * Binding to a non-loopback address requires both TLS ({@code --tls-keystore}) and a non-empty password.
+ * Database paths are resolved relative to {@code --dir} and cannot escape it; {@code mem:<name>} creates
+ * named in-memory databases inside the server process.
  */
 public final class JadeiteServer implements AutoCloseable {
-    /** Domyślny port (H2 ma 9092, PostgreSQL 5432). */
+    /** Default TCP port ({@value}). */
     public static final int DEFAULT_PORT = 9137;
-    /** Domyślny limit jednoczesnych połączeń. */
+    /** Default maximum number of concurrent client connections ({@value}). */
     public static final int DEFAULT_MAX_CONNECTIONS = 100;
     private static final int MAX_FRAME = Integer.MAX_VALUE - 8;
     private static final int MAX_HANDSHAKE_FRAME = 16 * 1024;
@@ -122,31 +111,152 @@ public final class JadeiteServer implements AutoCloseable {
     private final Set<Handler> handlers = ConcurrentHashMap.newKeySet();
     private final Map<InetAddress, AuthFailures> authFailures = new ConcurrentHashMap<>();
     private ExecutorService rejectPool;
-    private ServerSocket serverSocket;
+    private volatile ServerSocket serverSocket;
     private Thread acceptThread;
     private volatile boolean running;
 
-    /** Serwer na pętli zwrotnej, bez hasła i TLS (lokalny). */
+    /**
+     * Creates a local loopback server without authentication or TLS.
+     *
+     * @param port    TCP port ({@code 0} lets the OS pick an ephemeral port)
+     * @param baseDir root directory for database files (non-null)
+     * @throws IllegalArgumentException if {@code port} is outside {@code 0..65535}
+     */
     public JadeiteServer(int port, Path baseDir) {
-        this(port, baseDir, null, null, null, null);
+        this(port, baseDir, null, null, null, null, DEFAULT_MAX_CONNECTIONS);
     }
 
     /**
-     * @param password hasło serwera ({@code null} = brak); wymagane przy nasłuchu poza pętlą zwrotną
-     * @param bind adres nasłuchu ({@code null} = 127.0.0.1)
-     * @param tlsKeystore keystore PKCS12/JKS z certyfikatem serwera ({@code null} = plaintext); wymagany poza pętlą zwrotną
-     * @param tlsPassword hasło keystore
+     * Creates a fluent builder for configuring and starting a {@link JadeiteServer}.
+     *
+     * @param port    TCP port ({@code 0} lets the OS pick an ephemeral port)
+     * @param baseDir root directory for database files (non-null)
+     * @return a new builder instance
+     * @throws IllegalArgumentException if {@code port} is outside {@code 0..65535}
      */
-    public JadeiteServer(int port, Path baseDir, String password, String bind, Path tlsKeystore, String tlsPassword) {
+    public static Builder builder(int port, Path baseDir) {
+        return new Builder(port, baseDir);
+    }
+
+    private JadeiteServer(int port, Path baseDir, String password, String bind, Path tlsKeystore, String tlsPassword, int maxConnections) {
+        if (port < 0 || port > 65_535) {
+            throw new IllegalArgumentException("port must be between 0 and 65535: " + port);
+        }
+        if (baseDir == null) {
+            throw new IllegalArgumentException("baseDir must not be null");
+        }
+        if (maxConnections < 1) {
+            throw new IllegalArgumentException("maxConnections must be at least 1");
+        }
         this.port = port;
         this.baseDir = baseDir.toAbsolutePath().normalize();
         this.password = password;
         this.bind = bind == null ? "127.0.0.1" : bind;
         this.tlsKeystore = tlsKeystore;
         this.tlsPassword = tlsPassword;
+        this.maxConnections = maxConnections;
     }
 
-    /** Zaczyna nasłuch; {@code port} 0 = port przydzielony przez system (odczytać przez {@link #port()}). */
+    /**
+     * Fluent builder for {@link JadeiteServer}.
+     */
+    public static final class Builder {
+        private final int port;
+        private final Path baseDir;
+        private String password;
+        private String bind;
+        private Path tlsKeystore;
+        private String tlsPassword;
+        private int maxConnections = DEFAULT_MAX_CONNECTIONS;
+
+        private Builder(int port, Path baseDir) {
+            if (port < 0 || port > 65_535) {
+                throw new IllegalArgumentException("port must be between 0 and 65535: " + port);
+            }
+            if (baseDir == null) {
+                throw new IllegalArgumentException("baseDir must not be null");
+            }
+            this.port = port;
+            this.baseDir = baseDir;
+        }
+
+        /**
+         * Sets the bind address (defaults to {@code 127.0.0.1}).
+         *
+         * @param bind hostname or IP address
+         * @return this builder
+         */
+        public Builder bind(String bind) {
+            this.bind = bind;
+            return this;
+        }
+
+        /**
+         * Sets the server administrator password (required when binding to a non-loopback address).
+         *
+         * @param password server password, or {@code null} for no password on loopback
+         * @return this builder
+         */
+        public Builder password(String password) {
+            this.password = password;
+            return this;
+        }
+
+        /**
+         * Configures TLS with a PKCS12 or JKS keystore (required when binding to a non-loopback address).
+         *
+         * @param keystore path to the keystore file
+         * @param password keystore password
+         * @return this builder
+         */
+        public Builder tls(Path keystore, String password) {
+            this.tlsKeystore = keystore;
+            this.tlsPassword = password;
+            return this;
+        }
+
+        /**
+         * Sets the maximum number of concurrent client connections.
+         *
+         * @param maxConnections positive connection limit
+         * @return this builder
+         */
+        public Builder maxConnections(int maxConnections) {
+            if (maxConnections < 1) {
+                throw new IllegalArgumentException("maxConnections must be at least 1");
+            }
+            this.maxConnections = maxConnections;
+            return this;
+        }
+
+        /**
+         * Builds the server without starting it.
+         *
+         * @return a configured {@link JadeiteServer}
+         */
+        public JadeiteServer build() {
+            return new JadeiteServer(port, baseDir, password, bind, tlsKeystore, tlsPassword, maxConnections);
+        }
+
+        /**
+         * Builds and starts the server.
+         *
+         * @return the running {@link JadeiteServer}
+         * @throws SQLException if starting the server fails
+         */
+        public JadeiteServer start() throws SQLException {
+            JadeiteServer server = build();
+            server.start();
+            return server;
+        }
+    }
+
+    /**
+     * Starts listening for incoming TCP connections. When {@code port} is {@code 0},
+     * retrieve the assigned port with {@link #port()}.
+     *
+     * @throws SQLException if the server is already running, security requirements are not met, or binding fails
+     */
     public synchronized void start() throws SQLException {
         if (running) {
             throw new SQLException("the server is already running", "55000");
@@ -162,9 +272,9 @@ public final class JadeiteServer implements AutoCloseable {
                 throw new SQLNonTransientConnectionException(
                         "TLS (--tls-keystore) is required when listening on a non-loopback address", "08001");
             }
-            if (password == null) {
+            if (password == null || password.isEmpty()) {
                 throw new SQLNonTransientConnectionException(
-                        "a password (JADEITE_SERVER_PASSWORD or --password) is required when listening on a non-loopback address", "08001");
+                        "a non-empty password (JADEITE_SERVER_PASSWORD or --password) is required when listening on a non-loopback address", "08001");
             }
         }
         if (tlsKeystore != null && tlsPassword == null) {
@@ -205,7 +315,11 @@ public final class JadeiteServer implements AutoCloseable {
         return ctx.getServerSocketFactory().createServerSocket();
     }
 
-    /** Zatrzymuje serwer: zamyka nasłuch i połączenia klientów, czeka na sprzątanie uchwytów. */
+    /**
+     * Stops the server, closing the listening socket and active client connections.
+     *
+     * @throws SQLException never thrown in current implementation; retained for JDBC/AutoCloseable convenience
+     */
     public synchronized void stop() throws SQLException {
         if (!running) {
             return;
@@ -244,12 +358,39 @@ public final class JadeiteServer implements AutoCloseable {
         }
     }
 
-    /** Port nasłuchu (przy {@code port} 0 – przydzielony przez system). */
+    /**
+     * Returns the listening TCP port (or the OS-assigned port after {@link #start()} when configured as {@code 0}).
+     *
+     * @return listening port number
+     */
     public int port() {
-        return serverSocket == null ? port : serverSocket.getLocalPort();
+        ServerSocket socket = serverSocket;
+        return socket == null ? port : socket.getLocalPort();
     }
 
-    /** Limit jednoczesnych połączeń (domyślnie {@value #DEFAULT_MAX_CONNECTIONS}); nadmiar dostaje 53300. */
+    /**
+     * Returns whether the server is currently accepting connections.
+     *
+     * @return {@code true} while running
+     */
+    public boolean isRunning() {
+        return running;
+    }
+
+    /**
+     * Returns the maximum number of concurrent client connections.
+     *
+     * @return connection limit
+     */
+    public int maxConnections() {
+        return maxConnections;
+    }
+
+    /**
+     * Updates the maximum number of concurrent client connections (excess clients receive SQLSTATE {@code 53300}).
+     *
+     * @param maxConnections positive connection limit
+     */
     public void setMaxConnections(int maxConnections) {
         if (maxConnections < 1) {
             throw new IllegalArgumentException("maxConnections must be at least 1");
@@ -263,10 +404,22 @@ public final class JadeiteServer implements AutoCloseable {
     }
 
     /**
-     * Uruchamia serwer z terminala. Hasła najlepiej podać w zmiennych środowiskowych {@code JADEITE_SERVER_PASSWORD} i
-     * {@code JADEITE_TLS_PASSWORD}: argumenty {@code --password} i {@code --tls-password} widzi na liście procesów każdy użytkownik komputera.
+     * Starts the server from the command line. Prefer {@code JADEITE_SERVER_PASSWORD} and
+     * {@code JADEITE_TLS_PASSWORD} environment variables over command-line password flags.
+     *
+     * @param args command-line arguments
+     * @throws SQLException if starting the server fails
      */
     public static void main(String[] args) throws SQLException {
+        for (String arg : args) {
+            if ("--help".equals(arg) || "-h".equals(arg)) {
+                System.out.println("usage: JadeiteServer [--port <n>] [--dir <directory>] [--password <secret>] [--bind <address>]"
+                        + " [--tls-keystore <file> --tls-password <secret>] [--max-connections <n>]\n"
+                        + "Passwords on the command line are visible to other users of this computer;"
+                        + " the variables JADEITE_SERVER_PASSWORD and JADEITE_TLS_PASSWORD are not.");
+                return;
+            }
+        }
         JadeiteServer server;
         try {
             server = configured(args, System.getenv());
@@ -311,9 +464,12 @@ public final class JadeiteServer implements AutoCloseable {
                 default -> throw new IllegalArgumentException("unknown option " + args[i]);
             }
         }
-        JadeiteServer server = new JadeiteServer(port, dir, password, bind, tlsKeystore, tlsPassword);
-        server.setMaxConnections(maxConnections);
-        return server;
+        return builder(port, dir)
+                .password(password)
+                .bind(bind)
+                .tls(tlsKeystore, tlsPassword)
+                .maxConnections(maxConnections)
+                .build();
     }
 
     /** Pusta zmienna znaczy to samo co jej brak, a nie puste hasło. */

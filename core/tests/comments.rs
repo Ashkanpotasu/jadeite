@@ -4,7 +4,8 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use jadeite::{BackupOptions, Db, Error, catalog_scope};
+use jadeite::__ffi::catalog_scope;
+use jadeite::{BackupOptions, Db, Error};
 
 struct TempFile(PathBuf);
 

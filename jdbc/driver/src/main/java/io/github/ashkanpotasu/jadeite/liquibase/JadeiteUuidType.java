@@ -6,10 +6,10 @@ import liquibase.datatype.DatabaseDataType;
 import liquibase.datatype.LiquibaseDataType;
 import liquibase.datatype.core.UUIDType;
 
-/** {@code UUID} w Jadeite to typ {@code uuid} (Liquibase daje go tylko wybranym bazom, innym {@code char(36)}). */
+/** Maps Liquibase {@code UUID} to the native {@code UUID} column type. */
 @DataTypeInfo(name = "uuid", aliases = {"uniqueidentifier", "java.util.UUID"}, minParameters = 0, maxParameters = 0,
         priority = LiquibaseDataType.PRIORITY_DATABASE)
-public class JadeiteUuidType extends UUIDType {
+public final class JadeiteUuidType extends UUIDType {
     @Override
     public boolean supports(Database database) {
         return Support.isJadeite(database);

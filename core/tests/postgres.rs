@@ -45,7 +45,7 @@ fn statements_result(session: &Session, parts: &str) -> String {
     for stmt in parts.split(";; ") {
         let rows = session.describe(stmt).and_then(|i| {
             // o wyniku `EXECUTE` decyduje przygotowana instrukcja
-            let reads = i.returns_rows || i.executes && tx.describe(stmt, &[])?.columns.is_some_and(|c| !c.is_empty());
+            let reads = i.returns_rows || i.executes() && tx.describe_for_ffi(stmt, &[])?.columns.is_some_and(|c| !c.is_empty());
             match reads {
                 true => tx.query(stmt, &[]).map(|r| format_rows(r.map(|row| row.map(|x| x.values().to_vec())).collect())),
                 false => tx.execute(stmt, &[]).map(|_| String::new()),
@@ -82,7 +82,7 @@ fn statement_result(session: &Session, stmt: &str) -> String {
             return text.strip_suffix('\n').unwrap_or(&text).replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t");
         }
         format_rows(rows)
-    } else if info.call {
+    } else if info.call() {
         match session.call(stmt, &[]) {
             Ok(Some(rows)) => format_rows(rows.map(|row| row.map(|x| x.values().to_vec())).collect()),
             Ok(None) => String::new(),

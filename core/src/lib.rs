@@ -1,24 +1,24 @@
 //! # Jadeite
 //!
-//! Wbudowana, plikowa baza danych: SQL w dialekcie PostgreSQL ([`Db::execute`], [`Db::query`])
-//! i proste API klucz–wartość, na B+drzewach z transakcjami ACID, WAL i MVCC.
+//! Embedded file-based database with PostgreSQL-dialect SQL ([`Db::execute`], [`Db::query`])
+//! and a key-value API backed by B+-trees with ACID transactions, WAL, and MVCC.
 //!
 //! ```no_run
 //! use std::sync::Arc;
 //! use jadeite::Db;
 //!
-//! let db = Arc::new(Db::open("app.jdt")?); // Db można współdzielić między wątkami
+//! let db = Arc::new(Db::open("app.jdt")?); // Db can be shared across threads
 //!
-//! // autocommit: każde wywołanie to osobna, trwała transakcja
-//! db.put(b"user:1", b"Ala")?;
+//! // Autocommit: each call is a separate durable transaction.
+//! db.put(b"user:1", b"Alice")?;
 //!
-//! // transakcja pisząca: wszystko albo nic; naraz jedna (inne czekają do busy_timeout)
+//! // Write transaction: all-or-nothing; one writer at a time (others wait up to busy_timeout).
 //! let mut tx = db.begin()?;
-//! tx.put(b"konto:1", b"90")?;
-//! tx.put(b"konto:2", b"110")?;
-//! tx.commit()?; // bez commit (np. przy błędzie i `?`) transakcja jest wycofywana
+//! tx.put(b"account:1", b"90")?;
+//! tx.put(b"account:2", b"110")?;
+//! tx.commit()?; // Dropping without commit rolls the transaction back.
 //!
-//! // transakcja czytająca: spójny snapshot, dowolnie wiele naraz, nigdy nie czeka
+//! // Read transaction: consistent snapshot, unlimited concurrent readers, never blocks.
 //! let r = db.read();
 //! for item in r.prefix(b"user:") {
 //!     let (k, v) = item?;
@@ -27,9 +27,9 @@
 //! # Ok::<(), jadeite::Error>(())
 //! ```
 //!
-//! Obok pliku bazy powstaje plik `<nazwa>-wal` (np. `app.jdt-wal`) – dziennik zatwierdzonych
-//! transakcji, które nie trafiły jeszcze do pliku bazy. Nie usuwaj go ręcznie, gdy baza jest
-//! zamknięta po awarii: przy otwarciu zostanie z niego odtworzona.
+//! A `<name>-wal` file (e.g. `app.jdt-wal`) sits next to the database file and holds committed
+//! transactions that have not yet been checkpointed. Do not delete it after a crash: reopening
+//! the database replays committed transactions from it.
 
 mod advisory;
 mod notify;
@@ -74,78 +74,134 @@ pub use btree::{Iter, MAX_KEY_SIZE, MAX_VALUE_SIZE, TreeStats};
 pub use crypto::Password;
 pub use restore::{RestoreOptions, Restored, Until, prune_archive, restore};
 pub use error::{Error, Result, SqlError};
+pub use interrupt::Interrupt;
 pub use page::PAGE_SIZE;
 pub use script::{ImportOptions, Imported, Skipped};
-#[doc(hidden)]
-pub use blob::BlobBuffer;
-#[doc(hidden)]
-pub use script::Loader;
 pub use notify::Notification;
 pub use session::Session;
-#[doc(hidden)]
-pub use session::refuse_login;
-#[doc(hidden)]
-pub use interrupt::{Interrupt, check_interrupt};
-#[doc(hidden)]
-pub use sql::{Description, Notice, Mailbox, Open, Prepared, RowsEnums, RowsZone, Settled, SessionHandle, SettingsMark, catalog_scope, collect_notices, parse_jsonpath, value_offset};
 pub use sql::{
-    Array, ArrayType, BitString, Circle, ColumnInfo, DataType, Dimension, GeoKind, Geometry, HalfVec, Inet, IndexInfo, IndexMethod, IndexPart, Interval, IntervalFields, Json, Jsonb, KeyOpt, Line, Mac, Money, Multirange, Numeric, Point, Range, RangeKind, Record, Rect,
-    Reg, RegKind, Row, RowLock, Rows, SavepointCommand, SparseVec, StatementInfo, TimeTz, TsQuery, TsVector, Value, Vector, Xml,
+    Array, ArrayType, BaseKind, BitString, Circle, ColumnInfo, DataType, Dimension, EnumLabel, GeoKind, Geometry, HalfVec, Hstore, Inet, IndexInfo, IndexMethod, IndexPart, Interval,
+    IntervalFields, Json, Jsonb, KeyOpt, Line, Lquery, Ltree, Ltxtquery, Mac, Money, Multirange, Notice, Numeric, Point, Range, RangeKind, Record, Rect, Reg, RegKind, Row, Rows,
+    SparseVec, StatementInfo, TimeTz, TsQuery, TsVector, Value, Vector, Xml, collect_notices,
 };
+
+/// Internal items used by the `jadeite-ffi` crate. Not part of the public API.
+#[doc(hidden)]
+pub mod __ffi {
+    pub use crate::blob::BlobBuffer;
+    pub use crate::interrupt::check_interrupt;
+    pub use crate::script::Loader;
+    pub use crate::session::refuse_login;
+    pub use crate::sql::{
+        Description, Mailbox, Open, Prepared, RowLock, RowsEnums, RowsZone, SavepointCommand, SessionHandle, SettingsMark, Settled, catalog_scope, parse_jsonpath, value_offset,
+    };
+}
 
 use btree::{BTree, Root, Source};
 use pager::{Pager, Snapshot, WriteView};
 use session::{Scope, ScopeMark};
 use rowlock::Keep;
-use sql::{Deferred, Settings};
+use sql::{Deferred, Prepared, SessionHandle, Settings};
 use storage::{FileStorage, MemStorage, Storage};
 
-/// Kiedy commit czeka na fizyczny zapis na nośnik (fsync).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// When a commit waits for a physical flush to storage (`fsync`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SyncMode {
-    /// fsync przy każdym commicie: zatwierdzona transakcja przetrwa nawet utratę zasilania.
-    /// Najbezpieczniejszy i domyślny. Commity wielu wątków naraz dzielą jeden fsync
-    /// (group commit); pojedynczy wątek na macOS to ok. 250 commitów/s.
+    /// Call `fsync` on every commit so committed transactions survive power loss.
+    /// Safest and default. Concurrent commits share a single `fsync` (group commit).
     #[default]
     Full,
-    /// fsync tylko przy checkpoincie: po utracie zasilania mogą zniknąć ostatnie commity,
-    /// ale baza **nigdy nie jest uszkodzona**. Wielokrotnie szybszy przy małych transakcjach.
+    /// Call `fsync` only on checkpoints: recent commits may be lost on power loss,
+    /// but the database file is never corrupted. Much faster for small transactions.
     Normal,
 }
 
-/// Opcje otwarcia bazy.
+/// Options for opening a database with [`Db::open_with`] or [`Db::memory_with`].
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// Rozmiar cache w stronach (po 4 KiB). Domyślnie 4096 stron = 16 MiB.
-    /// Tyle samo stron może zmienić transakcja, zanim nadmiar trafi do WAL.
+    /// Page cache size in 4 KiB pages. Defaults to 4096 pages (16 MiB).
+    /// Also limits how many dirty pages a transaction buffers in memory before spilling to the WAL.
     pub cache_pages: usize,
-    /// Tryb trwałości commitów. Domyślnie [`SyncMode::Full`].
+    /// Durability mode for commits. Defaults to [`SyncMode::Full`].
     pub sync: SyncMode,
-    /// Jak długo [`Db::begin`] czeka, gdy pisze inna transakcja. Domyślnie 10 s.
+    /// How long [`Db::begin`] waits when another transaction is writing. Defaults to 10 seconds.
     pub busy_timeout: Duration,
-    /// Hasło. Nowa baza z hasłem jest szyfrowana (plik i WAL); istniejąca zaszyfrowana bez
-    /// niego się nie otworzy. Zgubionego hasła nie da się odzyskać. Otwarcie trwa wtedy
-    /// dłużej (ok. 0,1 s) i na chwilę zajmuje 64 MiB – to celowa przeszkoda dla zgadujących.
+    /// Encryption password. New databases opened with a password are encrypted (database file and WAL);
+    /// existing encrypted databases require the password to open.
     ///
     /// ```no_run
     /// use jadeite::{Db, Options};
-    /// let db = Db::open_with("app.jdt", Options { password: Some("tajne".into()), ..Options::default() })?;
+    /// let db = Db::open_with("app.jdt", Options::new().password("secret"))?;
     /// # Ok::<(), jadeite::Error>(())
     /// ```
     pub password: Option<Password>,
-    /// Kompresja wartości większych niż ok. 1 KB (LZ4), gdy faktycznie zmniejsza zajęte
-    /// miejsce. Domyślnie włączona; wyłączenie dotyczy tylko nowych zapisów.
+    /// Compress values larger than roughly 1 KiB with LZ4 when doing so saves space.
+    /// Enabled by default; disabling affects only subsequent writes.
     pub compression: bool,
-    /// Katalog archiwum WAL do odtwarzania do chwili (PITR, [`restore`]). Przed każdym czyszczeniem
-    /// WAL-a (checkpoint) jego zatwierdzone transakcje trafiają tam jako plik segmentu `*.jdtwal`.
-    /// Katalog musi już istnieć, inaczej baza się nie otworzy (literówka w ścieżce nie może wyłączyć archiwum po cichu).
-    /// Gdy zapis do archiwum się nie uda, WAL nie jest czyszczony (rośnie do udanej próby), a błąd
-    /// zgłasza [`Db::checkpoint`]. Domyślnie brak archiwum.
+    /// WAL archive directory for point-in-time recovery ([`restore`]).
+    /// Must already exist when opening the database. Defaults to `None`.
     pub wal_archive: Option<PathBuf>,
-    /// Kilku piszących naraz: transakcja z [`Session::begin_concurrent`] trzyma pisarza tylko na czas jednej instrukcji i zatwierdzenia,
-    /// a poza tym blokuje pojedyncze wiersze, jak w PostgreSQL. Przydaje się, gdy transakcje między zapisami liczą albo na coś czekają.
-    /// Domyślnie wyłączone: pisze jedna transakcja naraz.
+    /// Enable concurrent writers: transactions started with [`Session::begin_concurrent`] hold the writer
+    /// only for the duration of each statement and commit, using row locks in between. Defaults to `false`.
     pub concurrent_writes: bool,
+}
+
+impl Options {
+    /// Creates default database options.
+    pub fn new() -> Options {
+        Options::default()
+    }
+
+    /// Sets the page cache size in 4 KiB pages.
+    #[must_use]
+    pub fn cache_pages(mut self, pages: usize) -> Options {
+        self.cache_pages = pages;
+        self
+    }
+
+    /// Sets the commit durability mode.
+    #[must_use]
+    pub fn sync(mut self, mode: SyncMode) -> Options {
+        self.sync = mode;
+        self
+    }
+
+    /// Sets how long write transactions wait for the writer lock.
+    #[must_use]
+    pub fn busy_timeout(mut self, timeout: Duration) -> Options {
+        self.busy_timeout = timeout;
+        self
+    }
+
+    /// Sets the encryption password for the database.
+    #[must_use]
+    pub fn password(mut self, password: impl Into<Password>) -> Options {
+        self.password = Some(password.into());
+        self
+    }
+
+    /// Enables or disables LZ4 compression for large values.
+    #[must_use]
+    pub fn compression(mut self, on: bool) -> Options {
+        self.compression = on;
+        self
+    }
+
+    /// Sets the WAL archive directory for point-in-time recovery.
+    #[must_use]
+    pub fn wal_archive(mut self, dir: impl Into<PathBuf>) -> Options {
+        self.wal_archive = Some(dir.into());
+        self
+    }
+
+    /// Enables or disables concurrent write transactions via [`Session::begin_concurrent`].
+    #[must_use]
+    pub fn concurrent_writes(mut self, on: bool) -> Options {
+        self.concurrent_writes = on;
+        self
+    }
 }
 
 impl Default for Options {
@@ -162,24 +218,39 @@ impl Default for Options {
     }
 }
 
-/// Szyfrowanie kopii zapasowej ([`BackupOptions::encryption`]).
+/// Encryption mode for a backup created with [`Db::backup_with`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub enum Encryption {
-    /// Jak w bazie źródłowej: kopia zaszyfrowanej bazy ma ten sam klucz danych i to samo hasło.
+    /// Keep the source database encryption settings and data key.
     #[default]
     Same,
-    /// Kopia bez szyfrowania (odszyfrowanie bazy).
+    /// Write an unencrypted backup.
     None,
-    /// Kopia zaszyfrowana nowym, losowym kluczem danych chronionym tym hasłem: zaszyfrowanie
-    /// zwykłej bazy albo wymiana klucza (stare kopie i stare hasło nic o nowej nie zdradzą).
+    /// Encrypt the backup with a fresh random data key protected by this password.
     Password(Password),
 }
 
-/// Opcje kopii zapasowej ([`Db::backup_with`]).
+/// Options for creating a backup with [`Db::backup_with`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub struct BackupOptions {
-    /// Domyślnie [`Encryption::Same`].
+    /// Encryption mode for the backup. Defaults to [`Encryption::Same`].
     pub encryption: Encryption,
+}
+
+impl BackupOptions {
+    /// Creates default backup options.
+    pub fn new() -> BackupOptions {
+        BackupOptions::default()
+    }
+
+    /// Sets the backup encryption mode.
+    #[must_use]
+    pub fn encryption(mut self, encryption: Encryption) -> BackupOptions {
+        self.encryption = encryption;
+        self
+    }
 }
 
 /// Ścieżka pliku WAL: `<plik bazy>-wal`.
@@ -202,10 +273,10 @@ fn check_archive_dir(dir: &Path) -> Result<()> {
     }
 }
 
-/// Otwarta baza danych. Plik jest blokowany na wyłączność (dla innych procesów i instancji).
+/// An open Jadeite database. The database file is locked exclusively against other processes and instances.
 ///
-/// `Db` jest `Send + Sync`: jedną instancję współdzielą wątki (np. przez `Arc<Db>`).
-/// Czytelnicy ([`Db::read`]) nigdy nie czekają; pisarz ([`Db::begin`]) jest jeden naraz.
+/// `Db` is `Send + Sync`: a single instance can be shared across threads (e.g. via `Arc<Db>`).
+/// Readers ([`Db::read`]) never wait; by default a single writer ([`Db::begin`]) runs at a time.
 pub struct Db {
     pager: Pager,
     sql: sql::Shared,
@@ -217,13 +288,20 @@ pub struct Db {
     logins: Arc<sql::Logins>,
 }
 
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Db").field("encrypted", &self.is_encrypted()).finish_non_exhaustive()
+    }
+}
+
 impl Db {
-    /// Otwiera bazę, tworząc plik, jeśli nie istnieje. Jeśli po awarii został plik WAL,
-    /// zatwierdzone w nim transakcje są odtwarzane.
+    /// Opens a database file, creating it if it does not exist.
+    /// Any committed transactions left in the WAL file after a crash are replayed.
     pub fn open(path: impl AsRef<Path>) -> Result<Db> {
         Self::open_with(path, Options::default())
     }
 
+    /// Opens a database file with custom [`Options`], creating it if it does not exist.
     pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Db> {
         let path = path.as_ref();
         if let Some(dir) = &options.wal_archive {
@@ -236,9 +314,8 @@ impl Db {
         Ok(db)
     }
 
-    /// Tworzy pustą bazę w pamięci: wszystko (SQL, transakcje, MVCC) działa jak w pliku, ale dane
-    /// znikają razem z `Db`. Do testów i danych tymczasowych; współdzielenie między wątkami przez `Arc<Db>`.
-    /// Zawartość można zapisać do pliku przez [`Db::backup_to`].
+    /// Creates an empty in-memory database. SQL, transactions, and MVCC behave just like a file database,
+    /// but data is discarded when `Db` is dropped. Contents can be written to disk with [`Db::backup_to`].
     ///
     /// ```
     /// let db = jadeite::Db::memory()?;
@@ -249,14 +326,13 @@ impl Db {
         Self::memory_with(Options::default())
     }
 
-    /// Czy baza jest szyfrowana.
-    #[doc(hidden)]
+    /// Returns whether the database file is encrypted.
     pub fn is_encrypted(&self) -> bool {
         self.pager.is_encrypted()
     }
 
-    /// Jak [`Db::memory`], z opcjami. `password` i `wal_archive` nie mają tu sensu (nic nie trafia na dysk)
-    /// i dają błąd `InvalidInput`; `sync` nie ma znaczenia.
+    /// Creates an empty in-memory database with custom [`Options`].
+    /// Setting `password` or `wal_archive` returns `InvalidInput`; `sync` has no effect.
     pub fn memory_with(options: Options) -> Result<Db> {
         let unsupported = |what: &str| {
             Error::Io(std::io::Error::new(
@@ -312,28 +388,28 @@ impl Db {
         }
     }
 
-    /// Numer ostatniej zatwierdzonej transakcji widocznej dla nowych odczytów. Rośnie o 1 z każdą transakcją,
-    /// która coś zmieniła (i z każdym punktem przywracania), także po ponownym otwarciu bazy. To cel
-    /// [`Until::Commit`] przy odtwarzaniu z archiwum WAL ([`restore`]).
+    /// Commit number of the latest committed transaction visible to new readers.
+    /// Increments by 1 on each mutating transaction (and each restore point), persisting across restarts.
+    /// Suitable as a target for [`Until::Commit`] during point-in-time recovery ([`restore`]).
     pub fn last_commit(&self) -> u64 {
         self.pager.last_commit()
     }
 
-    /// Rozpoczyna transakcję czytającą: spójny snapshot stanu z chwili startu.
-    /// Nie blokuje nikogo i na nikogo nie czeka.
+    /// Opens a read transaction at a consistent snapshot of the current state.
+    /// Never blocks and never waits on writers.
+    #[must_use]
     pub fn read(&self) -> ReadTransaction<'_> {
         ReadTransaction { snap: self.pager.snapshot(), db: self, started: sql::now(), session: None }
     }
 
-    /// Rozpoczyna transakcję piszącą. Naraz może być tylko jedna – jeśli inna trwa,
-    /// czeka do `busy_timeout`, potem zwraca [`Error::Busy`].
+    /// Starts a write transaction. Waits up to `busy_timeout` if another writer is active,
+    /// then returns [`Error::Busy`].
     pub fn begin(&self) -> Result<Transaction<'_>> {
         let owner = rowlock::new_owner();
         Ok(Transaction::new(self.writer_alone(owner, None)?, self, owner))
     }
 
-    /// Jak [`begin`](Db::begin), ale bez czekania: gdy pisze ktoś inny, od razu [`Error::Busy`].
-    /// Odpowiada `SELECT ... FOR UPDATE NOWAIT` (sterownik JDBC otwiera tak transakcję dla takiej instrukcji).
+    /// Like [`Db::begin`], but returns [`Error::Busy`] immediately if another writer is active.
     pub fn try_begin(&self) -> Result<Transaction<'_>> {
         let owner = rowlock::new_owner();
         Ok(Transaction::new(self.writer_alone(owner, Some(Duration::ZERO))?, self, owner))
@@ -430,19 +506,19 @@ impl Db {
         }
     }
 
-    /// Wstawia lub nadpisuje wartość (autocommit).
+    /// Inserts or overwrites a key-value pair in an autocommit transaction.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
         let mut tx = self.begin()?;
         tx.put(key, value)?;
         tx.commit()
     }
 
-    /// Odczyt z bieżącego snapshotu.
+    /// Reads the value for `key` from a fresh snapshot.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         BTree::new(self.pager.snapshot().view(), Root::Kv).get(key)
     }
 
-    /// Usuwa klucz (autocommit). Zwraca `true`, jeśli istniał.
+    /// Deletes `key` in an autocommit transaction. Returns `true` if the key existed.
     pub fn delete(&self, key: &[u8]) -> Result<bool> {
         let mut tx = self.begin()?;
         let existed = tx.delete(key)?;
@@ -450,22 +526,21 @@ impl Db {
         Ok(existed)
     }
 
-    /// Wykonuje instrukcję SQL zmieniającą dane lub schemat (autocommit) i zwraca liczbę
-    /// zmienionych wierszy. Parametry `$1`, `$2`... podaje się po kolei:
+    /// Executes a SQL statement that modifies data or schema in an autocommit transaction
+    /// and returns the number of affected rows. Bind positional parameters (`$1`, `$2`, ...) via `params`.
     ///
     /// ```no_run
     /// # let db = jadeite::Db::open("app.jdt")?;
     /// db.execute("CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL)", &[])?;
-    /// db.execute("INSERT INTO users VALUES ($1, $2)", &[1.into(), "Ala".into()])?;
+    /// db.execute("INSERT INTO users VALUES ($1, $2)", &[1.into(), "Alice".into()])?;
     /// for row in db.query("SELECT name FROM users WHERE id = $1", &[1.into()])? {
     ///     println!("{}", row?[0]);
     /// }
     /// # Ok::<(), jadeite::Error>(())
     /// ```
-    /// Tabele SQL i dane z [`Db::put`] są od siebie niezależne.
+    /// SQL tables and key-value entries written via [`Db::put`] are stored independently.
     ///
-    /// `SET` i `RESET` wymagają sesji ([`Db::session`]); tutaj dają błąd. `BACKUP TO 'plik'` robi to samo co
-    /// [`Db::backup_to`].
+    /// `SET` and `RESET` require a [`Session`] ([`Db::session`]). `BACKUP TO 'path'` behaves like [`Db::backup_to`].
     pub fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
         let p = self.sql.prepare(sql, params)?; // błąd składni bez czekania na pisarza
         if p.is_session_command() && !p.is_select() {
@@ -556,11 +631,11 @@ impl Db {
         self.autocommit(owner, None, settings, !tx_control, |view| self.sql.run(view, p, sql, params, None, settings, None, tx_control))
     }
 
-    /// Wykonuje SELECT we własnym snapshocie. Wiersze są czytane w miarę pobierania;
-    /// dopóki wynik żyje, snapshot jest aktywny.
+    /// Executes a `SELECT` query on a fresh snapshot and streams rows as they are iterated.
+    /// The snapshot stays active until the returned [`Rows`] iterator is dropped.
     ///
-    /// Przyjmuje też INSERT/UPDATE/DELETE z `RETURNING` i SELECT z `nextval` – wykonują się
-    /// od razu w całości, jako osobna transakcja pisząca.
+    /// Also accepts DML statements with `RETURNING` and queries calling `nextval`, which run eagerly
+    /// in their own write transaction.
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows<'_>> {
         let p = self.sql.prepare(sql, params)?;
         if p.is_session_command() {
@@ -596,54 +671,55 @@ impl Db {
         })
     }
 
-    /// Indeksy wszystkich tabel (z kluczami głównymi) w bieżącym stanie bazy, bez tabel tymczasowych.
+    /// Lists indexes on all tables (including primary keys) in the current state, excluding other sessions' temporary tables.
     pub fn indexes(&self) -> Result<Vec<IndexInfo>> {
         self.sql.indexes(&mut self.pager.snapshot().view(), false, &Settings::default())
     }
 
-    /// Opisuje instrukcję SQL bez jej wykonania: liczba parametrów, czy zwraca wiersze i czy
-    /// wymaga transakcji piszącej. Błąd składni wychodzi tutaj (z pozycją), jak przy wykonaniu.
+    /// Parses and summarizes a SQL statement without executing it (parameter count, whether it returns rows,
+    /// and whether it requires a write transaction). Syntax errors are reported here with character position.
     pub fn describe(&self, sql: &str) -> Result<StatementInfo> {
         self.sql.describe_with(&mut self.pager.snapshot().view(), sql)
     }
 
-    /// Iteruje po kluczach w zakresie, rosnąco (we własnym snapshocie).
+    /// Iterates over keys in the given range in ascending order using a fresh snapshot.
+    #[must_use]
     pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_> {
         let snap = self.pager.snapshot();
         Iter::new(Source::Snapshot { view: snap.view(), _guard: snap }, Root::Kv, start, end)
     }
 
-    /// Iteruje po wszystkich kluczach, rosnąco.
+    /// Iterates over all keys in ascending order.
+    #[must_use]
     pub fn iter(&self) -> Iter<'_> {
         self.range(Bound::Unbounded, Bound::Unbounded)
     }
 
-    /// Iteruje po kluczach zaczynających się od `prefix`.
+    /// Iterates over keys starting with `prefix`.
+    #[must_use]
     pub fn prefix(&self, prefix: &[u8]) -> Iter<'_> {
         let snap = self.pager.snapshot();
         prefix_iter(Source::Snapshot { view: snap.view(), _guard: snap }, prefix)
     }
 
-    /// Kopiuje zatwierdzone transakcje z WAL do pliku bazy i czyści WAL (gdy żaden
-    /// czytelnik nie trzyma starszego snapshotu). Dzieje się to też samo (gdy WAL urośnie
-    /// do rozmiaru bazy, ale najmniej do 16, a najwyżej do 128 MiB) i przy zamknięciu. W trybie [`SyncMode::Normal`] to także punkt trwałości.
+    /// Flushes committed transactions from the WAL into the main database file and truncates the WAL
+    /// when no reader holds an older snapshot. Also serves as the durability barrier in [`SyncMode::Normal`].
     pub fn checkpoint(&self) -> Result<()> {
         self.pager.checkpoint()
     }
 
-    /// Zmienia hasło zaszyfrowanej bazy. Trwa tyle co otwarcie, niezależnie od rozmiaru bazy:
-    /// dane szyfruje osobny klucz, a hasło chroni tylko jego. Kto ma kopię pliku sprzed
-    /// zmiany i stare hasło, nadal odczyta tę kopię (i zna klucz danych).
+    /// Rotates the password of an encrypted database.
+    /// Runtime is independent of database size because the password wraps only the data key.
+    /// Earlier backups remain decryptable with the old password.
     pub fn change_password(&self, new: impl Into<Password>) -> Result<()> {
         self.pager.change_password(&new.into())
     }
 
-    /// Zapisuje spójną kopię bazy (stan z chwili wywołania) do nowego pliku `path`, który daje
-    /// się otworzyć jak każda baza. W trakcie inni mogą dalej czytać i pisać. Kopia ma to samo
-    /// szyfrowanie i hasło co baza; inne – przez [`Db::backup_with`].
+    /// Writes a consistent online backup snapshot of the database to a new file at `path`.
+    /// Readers and writers may continue running concurrently. Preserves the current encryption settings;
+    /// use [`Db::backup_with`] to change them.
     ///
-    /// Istniejący plik nie jest nadpisywany (błąd `AlreadyExists`). Przerwana kopia nie zostawia
-    /// pliku `path` (najwyżej `<path>-partial`, zastępowany przy następnej próbie).
+    /// Fails with `AlreadyExists` if `path` already exists.
     ///
     /// ```no_run
     /// # let db = jadeite::Db::open("app.jdt")?;
@@ -654,27 +730,25 @@ impl Db {
         self.backup_with(path, BackupOptions::default())
     }
 
-    /// Kopia z opcjami, np. zaszyfrowana kopia zwykłej bazy (po zamknięciu bazy kopia może
-    /// zastąpić oryginał):
+    /// Writes a consistent online backup with custom [`BackupOptions`] (for example, encrypting an unencrypted database):
     ///
     /// ```no_run
     /// use jadeite::{BackupOptions, Db, Encryption};
     /// # let db = Db::open("app.jdt")?;
-    /// db.backup_with("secure.jdt", BackupOptions { encryption: Encryption::Password("tajne".into()) })?;
+    /// db.backup_with("secure.jdt", BackupOptions::new().encryption(Encryption::Password("secret".into())))?;
     /// # Ok::<(), jadeite::Error>(())
     /// ```
     pub fn backup_with(&self, path: impl AsRef<Path>, options: BackupOptions) -> Result<()> {
         backup::backup(self, path.as_ref(), options)
     }
 
-    /// Zamyka bazę (z checkpointem), zwracając ewentualny błąd zapisu
-    /// (zwykłe `drop` robi to samo, ale błąd ignoruje).
+    /// Checkpoints and closes the database, returning any I/O error.
+    /// Dropping `Db` performs the same checkpoint but ignores errors.
     pub fn close(self) -> Result<()> {
         self.checkpoint()
     }
 
-    /// Sprawdza całą strukturę pliku (w bieżącym snapshocie).
-    /// Odpowiednik `PRAGMA integrity_check` z SQLite.
+    /// Verifies the structural integrity of the database file at the current snapshot.
     pub fn check_integrity(&self) -> Result<TreeStats> {
         self.read().check_integrity()
     }
@@ -693,11 +767,8 @@ fn prefix_iter<'a>(source: Source<'a>, prefix: &[u8]) -> Iter<'a> {
     it
 }
 
-/// Transakcja czytająca: widzi stan bazy z chwili rozpoczęcia, niezależnie od późniejszych
-/// commitów. Dowolnie wiele naraz, z wielu wątków; nie blokuje pisarza.
-///
-/// Odpowiednik izolacji SNAPSHOT / REPEATABLE READ: dwa odczyty w tej samej transakcji
-/// zawsze dają ten sam wynik.
+/// A read-only transaction observing a consistent snapshot taken when it started.
+/// Unlimited concurrent readers may run without blocking writers or each other.
 pub struct ReadTransaction<'db> {
     snap: Snapshot<'db>,
     db: &'db Db,
@@ -705,6 +776,12 @@ pub struct ReadTransaction<'db> {
     started: i64,
     /// Sesja, z której pochodzi (ustawienia `SET`); `None` = [`Db::read`].
     session: Option<SessionHandle>,
+}
+
+impl std::fmt::Debug for ReadTransaction<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadTransaction").finish_non_exhaustive()
+    }
 }
 
 impl ReadTransaction<'_> {
@@ -724,12 +801,12 @@ impl ReadTransaction<'_> {
         prefix_iter(Source::View(self.snap.view()), prefix)
     }
 
-    /// Sprawdzenie integralności tego snapshotu.
+    /// Checks structural integrity at this snapshot.
     pub fn check_integrity(&self) -> Result<TreeStats> {
         sql::check_database(self.snap.view(), &self.db.sql)
     }
 
-    /// Indeksy widoczne w tym snapshocie – patrz [`Db::indexes`].
+    /// Lists indexes visible at this snapshot. See [`Db::indexes`].
     pub fn indexes(&self) -> Result<Vec<IndexInfo>> {
         let settings = self.session.as_ref().map(SessionHandle::current).unwrap_or_default();
         self.db.sql.indexes(&mut self.snap.view(), false, &settings)
@@ -738,14 +815,14 @@ impl ReadTransaction<'_> {
     /// Typy parametrów `$n` i kolumny wyniku instrukcji bez jej wykonania (sterownik JDBC). Typ parametru daje wartość z `params`, a dla NULL-a – miejsce
     /// w instrukcji; parametr bez kontekstu to tekst.
     #[doc(hidden)]
-    pub fn describe(&self, sql: &str, params: &[Value]) -> Result<Description> {
+    pub fn describe_for_ffi(&self, sql: &str, params: &[Value]) -> Result<sql::Description> {
         let settings = self.session.as_ref().map(SessionHandle::current).unwrap_or_default();
         self.db.sql.describe_in(&mut self.snap.view(), false, sql, params, &settings)
     }
 
     /// Wartości parametrów zależne od typu oczekiwanego przez instrukcję (sterownik JDBC) – patrz [`Open`].
     #[doc(hidden)]
-    pub fn settle(&self, sql: &str, params: &mut [Value], open: Vec<(usize, Open)>, settled: &mut Settled) -> Result<()> {
+    pub fn settle(&self, sql: &str, params: &mut [Value], open: Vec<(usize, sql::Open)>, settled: &mut sql::Settled) -> Result<()> {
         let settings = self.session.as_ref().map(SessionHandle::current).unwrap_or_default();
         self.db.sql.settle_in(&mut self.snap.view(), false, sql, params, open, &settings, settled)
     }
@@ -758,8 +835,7 @@ impl ReadTransaction<'_> {
         self.db.sql.expand(&mut self.snap.view(), false, &p, sql, params, &settings)
     }
 
-    /// SELECT na tym snapshocie – patrz [`Db::query`]. Także `SHOW`; `SET` wykonuje sesja
-    /// ([`Session::execute`]).
+    /// Executes a `SELECT` or `SHOW` query against this snapshot. See [`Db::query`].
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows<'_>> {
         let p = self.db.sql.prepare(sql, params)?;
         if p.is_session_command() {
@@ -783,16 +859,12 @@ impl ReadTransaction<'_> {
     }
 }
 
-/// Transakcja pisząca: zmiany są widoczne w niej od razu, a dla innych i na dysku dopiero
-/// po [`commit`](Transaction::commit) – wszystkie naraz albo żadna.
+/// A read-write transaction. Changes remain private until [`Transaction::commit`],
+/// and dropping the transaction without committing rolls it back automatically.
 ///
-/// Odpowiednik JDBC z `setAutoCommit(false)`. Porzucenie bez `commit` (koniec zasięgu,
-/// błąd z `?`) wycofuje transakcję – jak try-with-resources, które woła `rollback()`.
-/// Naraz jest tylko jedna transakcja pisząca, więc zapisy są w pełni serializowalne.
-///
-/// Błędy walidacji (`KeyTooLarge`, `ValueTooLarge`) nie przerywają transakcji. Błąd zapisu
-/// lub uszkodzenie danych wycofuje ją od razu; kolejne operacje zwracają
-/// [`Error::TransactionAborted`].
+/// Validation errors (`KeyTooLarge`, `ValueTooLarge`) leave the transaction usable;
+/// I/O errors or corruption abort it immediately, returning [`Error::TransactionAborted`] on subsequent calls.
+#[must_use = "transactions roll back when dropped without calling commit()"]
 pub struct Transaction<'db> {
     /// `None` po przerwaniu przez błąd (bez savepointów – jest tylko rollback).
     view: Option<WriteView<'db>>,
@@ -847,6 +919,12 @@ enum After<T> {
 /// małych instrukcji obok innych piszących spędzałaby coraz więcej czasu na powtarzaniu.
 const MAX_REPLAYED: usize = 100_000;
 
+impl std::fmt::Debug for Transaction<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transaction").field("failed", &self.failed).finish_non_exhaustive()
+    }
+}
+
 impl<'db> Transaction<'db> {
     fn new(view: WriteView<'db>, db: &'db Db, owner: u64) -> Self {
         Transaction {
@@ -890,13 +968,7 @@ impl<'db> Transaction<'db> {
         }
     }
 
-    /// Tworzy savepoint `name` – jak SQL `SAVEPOINT name`. Do niego można później wrócić
-    /// ([`rollback_to`](Transaction::rollback_to)), porzucając późniejsze zmiany (także `SET`), albo go
-    /// zwolnić ([`release`](Transaction::release)). Nazwa może się powtarzać – działa najnowszy savepoint
-    /// o tej nazwie.
-    ///
-    /// Po błędzie SQL transakcja z savepointem nie jest wycofywana od razu: dalsze operacje dają
-    /// [`Error::TransactionAborted`], dopóki `rollback_to` nie przywróci stanu sprzed błędu (jak w PostgreSQL).
+    /// Creates a savepoint named `name` (like SQL `SAVEPOINT name`). Subsequent errors still abort further statements until [`Transaction::rollback_to`] is called.
     ///
     /// ```
     /// let db = jadeite::Db::memory()?;
@@ -904,10 +976,10 @@ impl<'db> Transaction<'db> {
     /// let mut tx = db.begin()?;
     /// tx.execute("INSERT INTO t VALUES (1)", &[])?;
     /// tx.savepoint("a")?;
-    /// assert!(tx.execute("INSERT INTO t VALUES (1)", &[]).is_err()); // duplikat
+    /// assert!(tx.execute("INSERT INTO t VALUES (1)", &[]).is_err()); // duplicate key
     /// tx.rollback_to("a")?;
     /// tx.execute("INSERT INTO t VALUES (2)", &[])?;
-    /// tx.commit()?; // w tabeli 1 i 2
+    /// tx.commit()?; // rows 1 and 2
     /// # Ok::<(), jadeite::Error>(())
     /// ```
     pub fn savepoint(&mut self, name: &str) -> Result<()> {
@@ -927,9 +999,8 @@ impl<'db> Transaction<'db> {
         }
     }
 
-    /// Wraca do savepointu `name` (`ROLLBACK TO SAVEPOINT`): zmiany danych, schematu i ustawień po nim
-    /// znikają, późniejsze savepointy też; sam savepoint zostaje. Działa także po błędzie – transakcja
-    /// znów przyjmuje instrukcje. Nieznana nazwa → błąd `3B001`.
+    /// Rolls back data, schema, and session-setting changes made after `name`, leaving the savepoint itself active.
+    /// Usable after a statement error. Unknown names fail with SQLSTATE `3B001`.
     pub fn rollback_to(&mut self, name: &str) -> Result<()> {
         let Some(view) = self.view.as_mut() else { return Err(Error::TransactionAborted) };
         let Some(i) = self.savepoints.iter().rposition(|s| s.name == name) else {
@@ -958,8 +1029,8 @@ impl<'db> Transaction<'db> {
         kept
     }
 
-    /// Zwalnia savepoint `name` i późniejsze (`RELEASE SAVEPOINT`); ich zmiany zostają w transakcji.
-    /// Nieznana nazwa → błąd `3B001`.
+    /// Releases savepoint `name` and any savepoints created after it while keeping their changes.
+    /// Unknown names fail with SQLSTATE `3B001`.
     pub fn release(&mut self, name: &str) -> Result<()> {
         self.view()?;
         let Some(i) = self.savepoints.iter().rposition(|s| s.name == name) else {
@@ -971,11 +1042,11 @@ impl<'db> Transaction<'db> {
     }
 
     /// Instrukcja savepointu podana jako SQL.
-    fn savepoint_command(&mut self, c: &SavepointCommand) -> Result<()> {
+    fn savepoint_command(&mut self, c: &sql::SavepointCommand) -> Result<()> {
         match c {
-            SavepointCommand::Create(name) => self.savepoint(name),
-            SavepointCommand::RollbackTo(name) => self.rollback_to(name),
-            SavepointCommand::Release(name) => self.release(name),
+            sql::SavepointCommand::Create(name) => self.savepoint(name),
+            sql::SavepointCommand::RollbackTo(name) => self.rollback_to(name),
+            sql::SavepointCommand::Release(name) => self.release(name),
         }
     }
 
@@ -986,7 +1057,7 @@ impl<'db> Transaction<'db> {
             return Err(Error::TransactionAborted);
         }
         match self.db.sql.prepare(sql, params) {
-            Ok(p) if self.failed && !matches!(p.savepoint(), Some(SavepointCommand::RollbackTo(_))) => Err(Error::TransactionAborted),
+            Ok(p) if self.failed && !matches!(p.savepoint(), Some(sql::SavepointCommand::RollbackTo(_))) => Err(Error::TransactionAborted),
             Ok(p) => Ok(p),
             Err(_) if self.failed => Err(Error::TransactionAborted),
             Err(e) => {
@@ -1004,13 +1075,12 @@ impl<'db> Transaction<'db> {
         self.run(|t| t.get(key))
     }
 
-    /// Usuwa klucz. Zwraca `true`, jeśli istniał.
+    /// Deletes a key. Returns `true` if it existed.
     pub fn delete(&mut self, key: &[u8]) -> Result<bool> {
         self.run(|t| t.delete(key))
     }
 
-    /// Iteruje po kluczach w zakresie (widzi zmiany tej transakcji). Iterator przerwanej
-    /// transakcji od razu zwraca [`Error::TransactionAborted`].
+    /// Iterates over keys in the given range, including uncommitted writes from this transaction.
     pub fn range(&mut self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_> {
         match self.solo().and_then(|()| self.view()) {
             Ok(v) => Iter::new(Source::Borrowed(v), Root::Kv, start, end),
@@ -1029,15 +1099,10 @@ impl<'db> Transaction<'db> {
         }
     }
 
-    /// Instrukcja zmieniająca dane lub schemat w tej transakcji. Zwraca liczbę zmienionych wierszy.
+    /// Executes a SQL statement modifying data or schema in this transaction and returns the affected row count.
     ///
-    /// Jak w PostgreSQL: **każdy błąd SQL przerywa całą transakcję** (także błąd składni) –
-    /// dalsze operacje i `commit` zwracają [`Error::TransactionAborted`]. Wyjątek: transakcja
-    /// z savepointem czeka na `ROLLBACK TO SAVEPOINT` ([`savepoint`](Transaction::savepoint)).
-    ///
-    /// `SET` zmienia ustawienia sesji (rollback je przywraca), `SET LOCAL` – tylko do końca transakcji.
-    /// Transakcja z [`Db::begin`] nie ma sesji, więc przyjmuje tylko `SET LOCAL`.
-    /// `SAVEPOINT`, `ROLLBACK TO SAVEPOINT` i `RELEASE SAVEPOINT` działają jak odpowiednie metody.
+    /// As in PostgreSQL, any SQL error aborts the transaction until `rollback` or [`Transaction::rollback_to`].
+    /// `SET` persists on the owning [`Session`] (reverted on rollback); `SET LOCAL` lasts until transaction end.
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64> {
         let (db, started) = (self.db, self.started);
         let p = self.prepare(sql, params)?;
@@ -1098,10 +1163,8 @@ impl<'db> Transaction<'db> {
         }
     }
 
-    /// SELECT widzący zmiany tej transakcji albo zmiana z `RETURNING`. Wynik jest liczony od
-    /// razu w całości, więc ewentualny błąd (przerywający transakcję, jak w
-    /// [`execute`](Transaction::execute)) wychodzi tutaj, a wiersze można czytać, zmieniając
-    /// w pętli dane tą samą transakcją.
+    /// Executes a `SELECT` query (or DML with `RETURNING`) observing uncommitted changes from this transaction.
+    /// Results are materialized eagerly so errors surface immediately and rows can be consumed while issuing further writes.
     pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Rows<'static>> {
         let (db, started) = (self.db, self.started);
         let p = self.prepare(sql, params)?;
@@ -1185,8 +1248,7 @@ impl<'db> Transaction<'db> {
         self.sql(|view, scope, deferred| Ok(db.sql.run(view, &p, sql, params, Some(started), &scope.current(), Some(deferred), false)?.1))
     }
 
-    /// Indeksy z uwzględnieniem zmian schematu tej transakcji – patrz [`Db::indexes`].
-    /// Błąd odczytu przerywa transakcję, jak w [`execute`](Transaction::execute).
+    /// Lists indexes including schema changes made in this transaction. See [`Db::indexes`].
     pub fn indexes(&mut self) -> Result<Vec<IndexInfo>> {
         let db = self.db;
         self.sql(|view, scope, _| {
@@ -1195,9 +1257,9 @@ impl<'db> Transaction<'db> {
         })
     }
 
-    /// Jak [`ReadTransaction::describe`], ze zmianami schematu tej transakcji. Błąd ją przerywa, jak każdy błąd SQL.
+    /// Jak [`ReadTransaction::describe_for_ffi`], ze zmianami schematu tej transakcji. Błąd ją przerywa, jak każdy błąd SQL.
     #[doc(hidden)]
-    pub fn describe(&mut self, sql: &str, params: &[Value]) -> Result<Description> {
+    pub fn describe_for_ffi(&mut self, sql: &str, params: &[Value]) -> Result<sql::Description> {
         let db = self.db;
         self.sql(|view, scope, _| {
             let private = view.schema_changed();
@@ -1207,7 +1269,7 @@ impl<'db> Transaction<'db> {
 
     /// Jak [`ReadTransaction::settle`], ze zmianami schematu tej transakcji. Niczego nie zapisuje i jej nie przerywa.
     #[doc(hidden)]
-    pub fn settle(&mut self, sql: &str, params: &mut [Value], open: Vec<(usize, Open)>, settled: &mut Settled) -> Result<()> {
+    pub fn settle(&mut self, sql: &str, params: &mut [Value], open: Vec<(usize, sql::Open)>, settled: &mut sql::Settled) -> Result<()> {
         let db = self.db;
         let settings = self.scope.current();
         self.resume()?;
@@ -1437,11 +1499,9 @@ impl<'db> Transaction<'db> {
         self.park();
     }
 
-    /// Zatwierdza transakcję. Po powrocie zmiany widzą nowi czytelnicy, a w trybie
-    /// [`SyncMode::Full`] są też trwałe (chyba że sesja ma `synchronous_commit = off`). Przy błędzie transakcja jest wycofana.
-    ///
-    /// Najpierw sprawdza ograniczenia `DEFERRABLE` odłożone do końca transakcji; naruszenie wycofuje ją z tym samym błędem,
-    /// który dałaby instrukcja (`23503` albo `23505`).
+    /// Commits the transaction after verifying any deferred `DEFERRABLE` constraints.
+    /// In [`SyncMode::Full`] mode changes are durable on return unless `synchronous_commit = off`.
+    /// On error the transaction is rolled back.
     pub fn commit(mut self) -> Result<()> {
         let temporary = self.scope.current().temp().is_some_and(|t| t.is_active());
         if (!self.deferred.is_empty() || temporary) && !self.failed && self.view.is_some() {
@@ -1488,7 +1548,7 @@ impl<'db> Transaction<'db> {
         db.sql.flush_sequences(view)
     }
 
-    /// Wycofuje transakcję (to samo robi porzucenie jej bez `commit`).
+    /// Rolls back the transaction (dropping without calling `commit` does the same).
     pub fn rollback(self) {}
 
     fn run<T>(&mut self, op: impl FnOnce(&mut BTree<&mut WriteView<'_>>) -> Result<T>) -> Result<T> {
@@ -1510,9 +1570,16 @@ impl<'db> Transaction<'db> {
 // np. przez pulę połączeń. Gdyby któryś z tych typów przestał być `Send`, kompilacja się zatrzyma.
 const _: fn() = || {
     fn send<T: Send>() {}
+    fn sync<T: Sync>() {}
     send::<Db>();
     send::<Session<'static>>();
     send::<ReadTransaction<'static>>();
     send::<Transaction<'static>>();
     send::<Rows<'static>>();
+    send::<Iter<'static>>();
+    sync::<Db>();
+    sync::<Session<'static>>();
+    sync::<Error>();
+    sync::<Value>();
+    sync::<Row>();
 };

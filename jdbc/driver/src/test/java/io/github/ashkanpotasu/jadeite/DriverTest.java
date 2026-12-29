@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -2938,6 +2939,43 @@ class DriverTest {
             assertEquals(List.of("public|email_d|" + Types.DISTINCT + "|" + Types.VARCHAR,
                             "public|posint|" + Types.DISTINCT + "|" + Types.INTEGER),
                     rows(m.getUDTs(null, "public", null, new int[] {Types.DISTINCT}), "TYPE_SCHEM", "TYPE_NAME", "DATA_TYPE", "BASE_TYPE"));
+        }
+    }
+
+    @Test
+    void api29aRegressions() throws SQLException {
+        // RestoreTarget far future timestamp must not overflow long, and equals/hashCode must work
+        RestoreTarget t1 = RestoreTarget.time(java.time.Instant.parse("3000-01-01T00:00:00Z"));
+        RestoreTarget t2 = RestoreTarget.time(java.time.Instant.parse("3000-01-01T00:00:00Z"));
+        assertTrue(t1.toString().contains("3000-01-01"));
+        assertEquals(t1, t2);
+        assertEquals(t1.hashCode(), t2.hashCode());
+        assertEquals(RestoreTarget.latest(), RestoreTarget.latest());
+        assertEquals(RestoreTarget.commit(7), RestoreTarget.commit(7));
+        assertEquals(RestoreTarget.point("p1"), RestoreTarget.point("p1"));
+        assertNotEquals(RestoreTarget.commit(7), RestoreTarget.commit(8));
+
+        // Flyway handlesJDBCUrl null-safe and case-insensitive
+        var flywayType = new io.github.ashkanpotasu.jadeite.flyway.JadeiteDatabaseType();
+        assertFalse(flywayType.handlesJDBCUrl(null));
+        assertTrue(flywayType.handlesJDBCUrl("JDBC:JADEITE:mem:fw"));
+        assertFalse(flywayType.handlesDatabaseProductNameAndVersion(null, "1", null));
+
+        // Wrapper null-safety, copyOut null check before running SQL, unmodifiable notifications
+        try (Connection c = open();
+                Statement s = c.createStatement();
+                PreparedStatement ps = c.prepareStatement("SELECT 1");
+                ResultSet rs = ps.executeQuery()) {
+            JadeiteConnection jc = c.unwrap(JadeiteConnection.class);
+            java.sql.Wrapper[] wrappers = {c, s, rs, rs.getMetaData(), ps.getParameterMetaData(), c.getMetaData()};
+            for (java.sql.Wrapper w : wrappers) {
+                assertFalse(w.isWrapperFor(null));
+                assertThrows(SQLException.class, () -> w.unwrap(null));
+            }
+            assertThrows(NullPointerException.class, () -> jc.copyOut("NOT VALID SQL", (java.io.OutputStream) null));
+            assertThrows(NullPointerException.class, () -> jc.copyOut("NOT VALID SQL", (java.io.Writer) null));
+            List<JadeiteNotification> notes = jc.getNotifications();
+            assertThrows(UnsupportedOperationException.class, () -> notes.add(new JadeiteNotification("c", "p")));
         }
     }
 }

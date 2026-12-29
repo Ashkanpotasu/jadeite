@@ -9,10 +9,9 @@ import liquibase.sqlgenerator.core.GetViewDefinitionGenerator;
 import liquibase.statement.core.GetViewDefinitionStatement;
 
 /**
- * Tekst widoku z {@code information_schema.views}. Generator Liquibase dla rodziny PostgreSQL czyta go z {@code pg_views}
- * (katalog systemowy PostgreSQL, którego Jadeite nie udaje). Potrzebny przy {@code dropAll} i odczycie schematu.
+ * Reads view definitions from {@code information_schema.views} for Jadeite databases.
  */
-public class JadeiteViewDefinitionGenerator extends GetViewDefinitionGenerator {
+public final class JadeiteViewDefinitionGenerator extends GetViewDefinitionGenerator {
     @Override
     public int getPriority() {
         return PRIORITY_DATABASE + 5; // przed GetViewDefinitionGeneratorPostgres

@@ -10,9 +10,8 @@ import liquibase.precondition.PreconditionFactory;
 import liquibase.snapshot.SnapshotControl;
 
 /**
- * Obsługa Jadeite w Liquibase 4 (Spring Boot 3). Liquibase 4 nie ma wspólnej klasy dla rodziny PostgreSQL: składnię SQL
- * włącza tylko dla {@link PostgresDatabase}, a razem z nią zapytania o wnętrze PostgreSQL. Te zapytania zamienia
- * {@link CatalogQueries} na {@code information_schema}. W Liquibase 5 tej klasy nie używamy, działa {@link JadeiteDatabase}.
+ * Liquibase 4 database implementation for Jadeite (for Liquibase 5 see {@link JadeiteDatabase}).
+ * Rewrites PostgreSQL catalog introspection queries to standard {@code information_schema} metadata.
  */
 public final class JadeiteLiquibase4Database extends PostgresDatabase {
     static {
@@ -45,7 +44,7 @@ public final class JadeiteLiquibase4Database extends PostgresDatabase {
         super.dropDatabaseObjects(schema);
     }
 
-    /** To samo z filtrem obiektów ({@code excludeObjects}). W 4.9 tej metody jeszcze nie ma. */
+    /** Drops filtered table families (not present in Liquibase 4.9). */
     @Override
     public void dropDatabaseObjects(CatalogAndSchema schema, SnapshotControl control) throws LiquibaseException {
         Support.dropFamilies(this, schema, table -> control == null || control.shouldInclude(table));

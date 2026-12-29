@@ -42,7 +42,7 @@ fn remove(p: &Path) {
 }
 
 fn main() -> jadeite::Result<()> {
-    let opts = Options { cache_pages: 32_768, ..Options::default() }; // 128 MiB, SyncMode::Full
+    let opts = Options::new().cache_pages(32_768); // 128 MiB, SyncMode::Full
     let value = [0x5Au8; 100];
 
     // 1. sekwencyjne klucze (np. auto-increment ID), jedna transakcja
@@ -145,7 +145,7 @@ fn main() -> jadeite::Result<()> {
     // 4. małe transakcje (autocommit: każdy put to osobny commit)
     for (sync, n) in [(SyncMode::Full, 2_000u64), (SyncMode::Normal, 200_000)] {
         let p = fresh("jadeite-bench-commit.jdt");
-        let db = Db::open_with(&p, Options { sync, ..opts.clone() })?;
+        let db = Db::open_with(&p, opts.clone().sync(sync))?;
         let t = Instant::now();
         for i in 0..n {
             db.put(&(i * 2_654_435_761 % 1_000_003).to_be_bytes(), &value)?;
@@ -178,7 +178,9 @@ fn main() -> jadeite::Result<()> {
     for (name, password) in [("bez szyfrowania", None), ("z szyfrowaniem", Some("tajne".into()))] {
         let p = fresh("jadeite-bench-enc.jdt");
         let t = Instant::now();
-        let db = Db::open_with(&p, Options { password: password.clone(), ..opts.clone() })?;
+        let mut o = opts.clone();
+        o.password = password.clone();
+        let db = Db::open_with(&p, o)?;
         println!("utworzenie bazy {name}: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
         let t = Instant::now();
         let mut tx = db.begin()?;
@@ -188,7 +190,9 @@ fn main() -> jadeite::Result<()> {
         tx.commit()?;
         db.close()?;
         rate(&format!("insert sekwencyjny {name}"), N, t);
-        let db = Db::open_with(&p, Options { cache_pages: 256, password, ..opts.clone() })?;
+        let mut o = opts.clone().cache_pages(256);
+        o.password = password;
+        let db = Db::open_with(&p, o)?;
         let t = Instant::now();
         for &k in &keys[..200_000] {
             assert!(db.get(&k.to_be_bytes())?.is_some());
@@ -230,7 +234,7 @@ fn main() -> jadeite::Result<()> {
         for compression in [false, true] {
             let docs: Vec<Vec<u8>> = (0..n.min(1000)).map(|i| json(i, size)).collect();
             let p = fresh("jadeite-bench-compress.jdt");
-            let db = Db::open_with(&p, Options { compression, ..opts.clone() })?;
+            let db = Db::open_with(&p, opts.clone().compression(compression))?;
             let label = format!("{} B, kompresja {}", size, if compression { "tak" } else { "nie" });
             let t = Instant::now();
             let mut tx = db.begin()?;
@@ -241,7 +245,7 @@ fn main() -> jadeite::Result<()> {
             db.close()?;
             rate_mb(&format!("insert {label}"), n, size, t);
             let file = std::fs::metadata(&p)?.len();
-            let db = Db::open_with(&p, Options { cache_pages: 256, compression, ..opts.clone() })?;
+            let db = Db::open_with(&p, opts.clone().cache_pages(256).compression(compression))?;
             let t = Instant::now();
             for i in 0..n {
                 let k = (i * 7919) % n;

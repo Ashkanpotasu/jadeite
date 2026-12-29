@@ -21,13 +21,13 @@ const MAX_PAYLOAD: usize = 8000;
 /// Tyle bajtów może czekać na sesję, która słucha, ale nie odbiera. Potem `NOTIFY` do jej kanału jest błędem, jak w PostgreSQL.
 const MAX_WAITING: usize = 64 << 20;
 
-/// Powiadomienie odebrane przez sesję ([`Session::notifications`](crate::Session::notifications)).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A notification received by a session via [`Session::notifications`](crate::Session::notifications).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Notification {
-    /// Nazwa kanału.
+    /// Channel name.
     pub channel: String,
-    /// Treść; pusta, gdy `NOTIFY` jej nie podało.
+    /// Notification payload (empty if omitted in `NOTIFY`).
     pub payload: String,
 }
 

@@ -15,7 +15,7 @@ use super::func::{Call, Scalar};
 use super::types::{DataType, Value};
 use crate::error::{Error, Result, sql_err};
 
-/// Adres IPv4 albo IPv6 z długością maski.
+/// IPv4 or IPv6 address with prefix length (`inet` or `cidr`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Inet {
     /// IPv4 zajmuje pierwsze 4 bajty, reszta to zera.
@@ -29,7 +29,7 @@ pub struct Inet {
 const DIRTY: &str = "Value has bits set to right of mask.";
 
 impl Inet {
-    /// Adres z maską `bits`; `None`, gdy maska jest za długa.
+    /// Creates an address with prefix length `bits`, or `None` if `bits` exceeds the address width.
     pub fn new(ip: IpAddr, bits: u8) -> Option<Inet> {
         let (mut addr, v6) = ([0; 16], ip.is_ipv6());
         match ip {
@@ -40,7 +40,7 @@ impl Inet {
         (bits <= out.max_bits()).then_some(out)
     }
 
-    /// Sam adres, bez maski.
+    /// Returns the IP address without the prefix length.
     pub fn address(&self) -> IpAddr {
         match self.v6 {
             true => IpAddr::V6(Ipv6Addr::from(self.addr)),
@@ -48,12 +48,12 @@ impl Inet {
         }
     }
 
-    /// Długość maski.
+    /// Returns the prefix length in bits.
     pub fn prefix_len(&self) -> u8 {
         self.bits
     }
 
-    /// Czy to wartość typu `cidr`?
+    /// Returns whether this value is a `cidr` network address.
     pub fn is_cidr(&self) -> bool {
         self.cidr
     }

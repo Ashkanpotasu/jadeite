@@ -45,13 +45,20 @@ pub const KEY_PAGE: PageId = u64::MAX;
 /// RFC 9106). Testy awarii otwierają bazę tysiące razy, więc mają koszt minimalny.
 const COST: [u32; 3] = if cfg!(test) { [8, 1, 1] } else { [64 * 1024, 3, 1] };
 
-/// Hasło do bazy. Nie pokazuje się w `Debug`, a po użyciu jest wymazywane z pamięci.
+/// Database password stored in a zeroizing buffer and redacted from `Debug` output.
 #[derive(Clone)]
 pub struct Password(Zeroizing<String>);
 
+impl Password {
+    /// Wraps a password string in a zeroizing buffer.
+    pub fn new(password: impl Into<String>) -> Password {
+        Password(Zeroizing::new(password.into()))
+    }
+}
+
 impl<T: Into<String>> From<T> for Password {
     fn from(s: T) -> Password {
-        Password(Zeroizing::new(s.into()))
+        Password::new(s)
     }
 }
 

@@ -56,7 +56,7 @@ fn is_ws(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
 }
 
-/// Mapa par klucz–wartość z rozszerzenia `hstore`.
+/// Key-value map from the `hstore` extension.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Hstore {
     /// Posortowane rosnąco według `(k.len(), k.as_bytes())`, bez powtórzeń.
@@ -68,7 +68,7 @@ impl Hstore {
         Hstore { pairs: Vec::new() }
     }
 
-    /// Buduje `hstore`; przy powtórzonym kluczu wygrywa pierwsza wartość (jak `hstoreUniquePairs` w PostgreSQL).
+    /// Builds an `hstore` map; on duplicate keys the first value wins (matching PostgreSQL `hstoreUniquePairs`).
     pub fn new(pairs: Vec<(String, Option<String>)>) -> Result<Hstore> {
         let mut map: BTreeMap<Key, Option<String>> = BTreeMap::new();
         for (k, v) in pairs {
@@ -105,7 +105,7 @@ impl Hstore {
         self.pairs.binary_search_by(|(k, _)| key_cmp(k, key))
     }
 
-    /// `None` = brak klucza; `Some(None)` = klucz z wartością `NULL`.
+    /// Returns `None` if absent, or `Some(value)` where `None` represents a SQL `NULL` value for the key.
     pub fn get(&self, key: &str) -> Option<Option<&str>> {
         let i = self.position(key).ok()?;
         Some(self.pairs[i].1.as_deref())
@@ -319,7 +319,7 @@ impl Hstore {
         Tree::object(map)
     }
 
-    pub fn write_json(&self, out: &mut String, loose: bool) {
+    pub(crate) fn write_json(&self, out: &mut String, loose: bool) {
         out.push('{');
         for (i, (k, v)) in self.pairs.iter().enumerate() {
             if i > 0 {
@@ -340,11 +340,11 @@ impl Hstore {
         out.push('}');
     }
 
-    pub fn memory_bytes(&self) -> usize {
+    pub(crate) fn memory_bytes(&self) -> usize {
         self.pairs.iter().map(|(k, v)| 48 + k.len() + v.as_ref().map_or(0, String::len)).sum()
     }
 
-    /// Czyta tekst w formacie `hstore_in` PostgreSQL.
+    /// Parses text in PostgreSQL `hstore_in` format.
     pub fn parse(s: &str) -> Result<Hstore> {
         let bad = |why: &str| sql_err("42601", format!("Syntax error near '{why}'")).with_detail(format!("Invalid input syntax for type hstore: \"{s}\"."));
         let mut chars = s.chars().peekable();
@@ -383,7 +383,7 @@ impl Hstore {
         Hstore::new(pairs)
     }
 
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         put_varint(out, self.pairs.len() as u64);
         for (k, v) in &self.pairs {
             put_varint(out, k.len() as u64);
@@ -399,7 +399,7 @@ impl Hstore {
         }
     }
 
-    pub fn decode(data: &[u8]) -> Option<Hstore> {
+    pub(crate) fn decode(data: &[u8]) -> Option<Hstore> {
         let mut r = Reader(data);
         let n = r.len().ok()?;
         let mut pairs: Vec<(String, Option<String>)> = Vec::with_capacity(n.min(256));
@@ -430,7 +430,7 @@ impl Hstore {
     }
 
     /// Zapis do klucza B+drzewa: zachowuje dokładnie kolejność [`Ord`] i sam wyznacza swój koniec.
-    pub fn push_key(&self, out: &mut Vec<u8>) {
+    pub(crate) fn push_key(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&(self.pairs.len() as u32).to_be_bytes());
         for (k, v) in &self.pairs {
             out.extend_from_slice(k.as_bytes());
@@ -447,7 +447,7 @@ impl Hstore {
     }
 }
 
-pub fn skip_key(r: &mut Reader) -> Option<()> {
+pub(crate) fn skip_key(r: &mut Reader) -> Option<()> {
     let n = u32::from_be_bytes(r.array().ok()?) as usize;
     for _ in 0..n {
         let k_end = r.0.iter().position(|&b| b == 0)?;

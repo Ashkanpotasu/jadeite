@@ -7,18 +7,16 @@ import liquibase.datatype.DatabaseDataType;
 import liquibase.datatype.LiquibaseDataType;
 
 /**
- * {@code INTERVAL [pola] [(p)]}. Liquibase nie zna tego typu i z {@code INTERVAL SECOND(6)} robi
- * {@code INTERVAL SECOND(6)(6) SECOND} (tak samo dla PostgreSQL); tu składamy go z powrotem: pola („SECOND”,
- * „DAY TO SECOND”) Liquibase podaje jako informację dodatkową, cyfry ułamka – jako parametr.
+ * Formats {@code INTERVAL [fields] [(precision)]} without duplicating the precision qualifier.
  */
 @DataTypeInfo(name = "interval", minParameters = 0, maxParameters = 1, priority = LiquibaseDataType.PRIORITY_DATABASE)
-public class JadeiteIntervalType extends LiquibaseDataType {
+public final class JadeiteIntervalType extends LiquibaseDataType {
     @Override
     public boolean supports(Database database) {
         return Support.isJadeite(database);
     }
 
-    /** {@code loadData} jak dla typu nieznanego Liquibase (tak było przed tą klasą). */
+    /** Keeps {@code loadData} handling as {@link LoadDataChange.LOAD_DATA_TYPE#UNKNOWN}. */
     @Override
     public LoadDataChange.LOAD_DATA_TYPE getLoadTypeName() {
         return LoadDataChange.LOAD_DATA_TYPE.UNKNOWN;

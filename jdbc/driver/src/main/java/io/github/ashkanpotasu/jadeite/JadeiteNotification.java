@@ -1,9 +1,9 @@
 package io.github.ashkanpotasu.jadeite;
 
 /**
- * Powiadomienie wysłane przez {@code NOTIFY} albo {@code pg_notify}, odebrane przez {@link JadeiteConnection#getNotifications()}.
+ * Notification emitted by {@code NOTIFY} or {@code pg_notify} and received via {@link JadeiteConnection#getNotifications()}.
  *
- * @param channel nazwa kanału
- * @param payload treść; pusty tekst, gdy {@code NOTIFY} jej nie podało
+ * @param channel channel name
+ * @param payload notification payload (empty string if omitted in {@code NOTIFY})
  */
 public record JadeiteNotification(String channel, String payload) {}

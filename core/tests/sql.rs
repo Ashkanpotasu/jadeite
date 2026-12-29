@@ -32,7 +32,7 @@ impl TempDb {
 
     fn reopen(&mut self) {
         self.db = None;
-        let o = Options { cache_pages: 16, sync: SyncMode::Normal, ..Options::default() };
+        let o = Options::new().cache_pages(16).sync(SyncMode::Normal);
         self.db = Some(Db::open_with(&self.path, o).unwrap());
     }
 }
@@ -1440,9 +1440,9 @@ fn select_for_update_takes_the_writer() {
     }
     assert_eq!(show(&db, "SELECT 1 FOR UPDATE"), "1");
     let info = db.describe("SELECT * FROM acc FOR UPDATE NOWAIT").unwrap();
-    assert!(info.writes && info.lock.is_some_and(|l| l.nowait && l.clause == "FOR UPDATE"));
+    assert!(info.writes && info.lock().is_some_and(|l| l.nowait && l.clause == "FOR UPDATE"));
     let info = db.describe("EXPLAIN SELECT * FROM acc FOR UPDATE").unwrap();
-    assert!(!info.writes && info.lock.is_none());
+    assert!(!info.writes && info.lock().is_none());
 
     // ograniczenia i komunikaty jak w PostgreSQL
     for (sql, want) in [
@@ -2117,7 +2117,7 @@ fn encrypted_format_7_file_still_works() {
     db.db = None;
     remove(&db.path);
     std::fs::write(&db.path, include_bytes!("data/format7-encrypted.jdt")).unwrap();
-    let opened = Db::open_with(&db.path, Options { password: Some("zażółć".into()), ..Options::default() }).unwrap();
+    let opened = Db::open_with(&db.path, Options::new().password("zażółć")).unwrap();
     assert_eq!(show(&opened, "SELECT * FROM t"), "1|a; 2|NULL");
     opened.check_integrity().unwrap();
 }
@@ -3544,39 +3544,51 @@ fn indexes_are_listed_with_parts_and_predicates() {
         "CREATE INDEX g_j ON g USING gin ((j->'o') jsonb_path_ops) WHERE id > 0",
     ]);
     let col = |c: &str| IndexPart::Column(c.into());
-    let info = |name: &str, unique, primary, parts: Vec<IndexPart>, predicate: Option<&str>| IndexInfo {
-        schema: "public".into(),
-        table: "a".into(),
-        name: name.into(),
-        unique,
-        primary,
-        options: vec![KeyOpt::ASC; parts.len()],
-        parts,
-        predicate: predicate.map(Into::into),
-        method: IndexMethod::BTree,
+    let view = |list: Vec<IndexInfo>| {
+        list.into_iter()
+            .map(|i| (i.schema, i.table, i.name, i.unique, i.primary, i.parts, i.options, i.predicate, i.method))
+            .collect::<Vec<_>>()
     };
     let expected = vec![
-        info("a_pkey", true, true, vec![col("id")], None),
-        info("a_e_key", true, false, vec![col("e")], None),
-        info("a_lower", false, false, vec![IndexPart::Expression("lower(e)".into()), col("n")], Some("n > 0")),
+        ("public".into(), "a".into(), "a_pkey".into(), true, true, vec![col("id")], vec![KeyOpt::ASC], None, IndexMethod::BTree),
+        ("public".into(), "a".into(), "a_e_key".into(), true, false, vec![col("e")], vec![KeyOpt::ASC], None, IndexMethod::BTree),
+        (
+            "public".into(),
+            "a".into(),
+            "a_lower".into(),
+            false,
+            false,
+            vec![IndexPart::Expression("lower(e)".into()), col("n")],
+            vec![KeyOpt::ASC; 2],
+            Some("n > 0".into()),
+            IndexMethod::BTree,
+        ),
+        ("public".into(), "g".into(), "g_pkey".into(), true, true, vec![col("id")], vec![KeyOpt::ASC], None, IndexMethod::BTree),
+        (
+            "public".into(),
+            "g".into(),
+            "g_v".into(),
+            false,
+            false,
+            vec![col("v")],
+            vec![KeyOpt::ASC],
+            None,
+            IndexMethod::Gin { opclass: "tsvector_ops".into() },
+        ),
+        (
+            "public".into(),
+            "g".into(),
+            "g_j".into(),
+            false,
+            false,
+            vec![IndexPart::Expression("j->'o'".into())],
+            vec![KeyOpt::ASC],
+            Some("id > 0".into()),
+            IndexMethod::Gin { opclass: "jsonb_path_ops".into() },
+        ),
     ];
-    let gin = |name: &str, part, predicate: Option<&str>, opclass: &str| IndexInfo {
-        schema: "public".into(),
-        table: "g".into(),
-        name: name.into(),
-        unique: false,
-        primary: false,
-        parts: vec![part],
-        options: vec![KeyOpt::ASC],
-        predicate: predicate.map(Into::into),
-        method: IndexMethod::Gin { opclass: opclass.into() },
-    };
-    let mut expected = expected;
-    expected.push(IndexInfo { table: "g".into(), ..info("g_pkey", true, true, vec![col("id")], None) });
-    expected.push(gin("g_v", col("v"), None, "tsvector_ops"));
-    expected.push(gin("g_j", IndexPart::Expression("j->'o'".into()), Some("id > 0"), "jsonb_path_ops"));
-    assert_eq!(db.indexes().unwrap(), expected);
-    assert_eq!(db.read().indexes().unwrap(), expected);
+    assert_eq!(view(db.indexes().unwrap()), expected);
+    assert_eq!(view(db.read().indexes().unwrap()), expected);
 
     // transakcja widzi własne zmiany schematu, inni – dopiero po commit
     let mut tx = db.begin().unwrap();
@@ -3584,7 +3596,7 @@ fn indexes_are_listed_with_parts_and_predicates() {
     assert_eq!(tx.indexes().unwrap().len(), 7);
     assert_eq!(db.indexes().unwrap().len(), 6);
     tx.rollback();
-    assert_eq!(db.indexes().unwrap(), expected);
+    assert_eq!(view(db.indexes().unwrap()), expected);
 }
 
 #[test]
@@ -4227,10 +4239,10 @@ fn session_settings_like_postgres() {
 
     // describe: SET/SHOW nie wymagają pisarza
     let info = db.describe("SET hnsw.ef_search = 5").unwrap();
-    assert!(info.session && !info.writes && !info.returns_rows);
+    assert!(info.session() && !info.writes && !info.returns_rows);
     let info = db.describe("SHOW hnsw.ef_search").unwrap();
-    assert!(info.session && !info.writes && info.returns_rows);
-    assert!(!db.describe("SELECT 1").unwrap().session);
+    assert!(info.session() && !info.writes && info.returns_rows);
+    assert!(!db.describe("SELECT 1").unwrap().session());
 
     // zwykły SQL przez sesję
     s.execute("CREATE TABLE t (id INT PRIMARY KEY)", &[]).unwrap();
@@ -4960,9 +4972,9 @@ fn savepoints() {
     assert_eq!(code(&db, "ROLLBACK TO"), "42601");
     assert_eq!(code(&db, "ROLLBACK"), "0A000");
     let info = db.describe("rollback transaction to savepoint \"X y\"").unwrap();
-    assert_eq!(info.savepoint, Some(jadeite::SavepointCommand::RollbackTo("X y".into())));
+    assert_eq!(info.savepoint(), Some(&jadeite::__ffi::SavepointCommand::RollbackTo("X y".into())));
     assert!(!info.writes && !info.returns_rows);
-    assert_eq!(db.describe("SAVEPOINT Abc").unwrap().savepoint, Some(jadeite::SavepointCommand::Create("abc".into())));
+    assert_eq!(db.describe("SAVEPOINT Abc").unwrap().savepoint(), Some(&jadeite::__ffi::SavepointCommand::Create("abc".into())));
 
     // ustawienia: SET po savepoincie znika po powrocie (także w sesji), zostaje po RELEASE
     let s = db.session();
@@ -5700,9 +5712,9 @@ fn materialized_views_like_postgres() {
     assert_eq!(show(&db, "SELECT table_name FROM information_schema.views ORDER BY 1"), "over_empty; over_m");
     assert_eq!(show(&db, "SELECT count(*) FROM information_schema.view_table_usage"), "0");
     // … poza trybem katalogu sterownika JDBC
-    let catalog = jadeite::catalog_scope(|| show(&db, "SELECT table_name, table_type FROM information_schema.tables WHERE table_name IN ('sums', 't') ORDER BY 1"));
+    let catalog = jadeite::__ffi::catalog_scope(|| show(&db, "SELECT table_name, table_type FROM information_schema.tables WHERE table_name IN ('sums', 't') ORDER BY 1"));
     assert_eq!(catalog, "sums|MATERIALIZED VIEW; t|BASE TABLE");
-    let columns = jadeite::catalog_scope(|| show(&db, "SELECT column_name, data_type, is_updatable FROM information_schema.columns WHERE table_name = 'sums'"));
+    let columns = jadeite::__ffi::catalog_scope(|| show(&db, "SELECT column_name, data_type, is_updatable FROM information_schema.columns WHERE table_name = 'sums'"));
     assert_eq!(columns, "g|text|NO; sum_n|bigint|NO; cnt|bigint|NO");
 
     // trwałość i rollback
@@ -8036,7 +8048,7 @@ fn with_data_modifying() {
     check(&db, &[("SELECT id, v FROM t ORDER BY id", "1|z; 2|y; 4|d; 5|e")]);
 
     // CTE bez RETURNING wykonuje się, ale nie można go referencjonować
-    let e = db.query("WITH d AS (DELETE FROM t WHERE id = 4) SELECT * FROM d", &[]).err().expect("błąd referencji CTE bez RETURNING");
+    let e = db.query("WITH d AS (DELETE FROM t WHERE id = 4) SELECT * FROM d", &[]).expect_err("CTE without RETURNING cannot be referenced");
     assert_eq!(e.sqlstate(), "0A000");
     // główne zapytanie widzi stan sprzed DELETE (izolacja), ale zapis CTE jest zastosowany
     check(&db, &[("WITH d AS (DELETE FROM t WHERE id = 4) SELECT count(*) FROM t", "4")]);
@@ -8984,7 +8996,7 @@ fn synchronous_commit_is_a_session_setting() {
     assert_eq!(show(&db, "SELECT count(*) FROM t"), "1");
 
     // domyślna wartość to tryb, z którym otwarto bazę
-    let relaxed = Db::memory_with(jadeite::Options { sync: jadeite::SyncMode::Normal, ..Default::default() }).unwrap();
+    let relaxed = Db::memory_with(jadeite::Options::new().sync(jadeite::SyncMode::Normal)).unwrap();
     assert_eq!(shown(&relaxed.session()), "off");
     assert_eq!(show(&relaxed, "SHOW synchronous_commit"), "off");
 }
@@ -9395,7 +9407,7 @@ fn vacuum_like_postgres() {
     let enc_path = std::env::temp_dir().join(format!("jadeite-vac-enc-{}.jdt", std::process::id()));
     remove(&enc_path);
     {
-        let enc = Db::open_with(&enc_path, Options { password: Some("sekret".into()), sync: SyncMode::Normal, ..Default::default() }).unwrap();
+        let enc = Db::open_with(&enc_path, Options::new().password("sekret").sync(SyncMode::Normal)).unwrap();
         enc.execute("CREATE TABLE e (id INT PRIMARY KEY, body TEXT)", &[]).unwrap();
         for i in 1..=120i32 {
             enc.execute("INSERT INTO e VALUES ($1, $2)", &[i.into(), format!("e-{i}-{}", "y".repeat(600)).into()]).unwrap();
@@ -9410,7 +9422,7 @@ fn vacuum_like_postgres() {
         assert_eq!(after, 8192 + st.total_pages * 4136);
         assert!(after < before / 2, "encrypted db did not shrink: {before} -> {after}");
         drop(enc);
-        let reopened = Db::open_with(&enc_path, Options { password: Some("sekret".into()), ..Default::default() }).unwrap();
+        let reopened = Db::open_with(&enc_path, Options::new().password("sekret")).unwrap();
         assert_eq!(reopened.check_integrity().unwrap().free_pages, 0);
         assert_eq!(reopened.query("SELECT count(*) FROM e", &[]).unwrap().next().unwrap().unwrap()[0], Value::BigInt(10));
     }
@@ -9437,7 +9449,7 @@ fn vacuum_like_postgres() {
     let want_pitr: String;
     let live_len: u64;
     {
-        let p = Db::open_with(&pitr_db, Options { wal_archive: Some(arch.clone()), sync: SyncMode::Normal, ..Default::default() }).unwrap();
+        let p = Db::open_with(&pitr_db, Options::new().wal_archive(arch.clone()).sync(SyncMode::Normal)).unwrap();
         p.execute("CREATE TABLE p (id INT PRIMARY KEY, s TEXT)", &[]).unwrap();
         p.execute("INSERT INTO p SELECT g, repeat('p', 500) FROM generate_series(1, 100) g", &[]).unwrap();
         p.checkpoint().unwrap();
@@ -9451,7 +9463,7 @@ fn vacuum_like_postgres() {
     }
     jadeite::restore(
         &rest,
-        jadeite::RestoreOptions { backup: bak, archive: arch, until: jadeite::Until::Latest, password: None },
+        jadeite::RestoreOptions::new(bak, arch),
     )
     .unwrap();
     let r = Db::open(&rest).unwrap();

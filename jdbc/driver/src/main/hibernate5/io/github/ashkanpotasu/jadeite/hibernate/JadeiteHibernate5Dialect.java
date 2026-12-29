@@ -10,14 +10,11 @@ import org.hibernate.type.descriptor.sql.LongVarcharTypeDescriptor;
 import org.hibernate.type.descriptor.sql.SqlTypeDescriptor;
 
 /**
- * Dialekt dla Hibernate 5.6 (Spring Boot 2.7), odpowiednik {@link JadeiteDialect} dla nowszych wersji. Osobna klasa, bo Hibernate 6
- * ma inne klasy typów i dialektów. Hibernate wybiera go sam ({@link JadeiteDialectResolver}).
- *
- * <p>Ten katalog ({@code src/main/hibernate5}) kompiluje się osobno z Hibernate 5.6 (wtyczka antrun w {@code pom.xml}); reszta
- * sterownika widzi tylko najnowszy Hibernate, dlatego odwołuje się do tej klasy przez nazwę.
+ * Hibernate 5.6 dialect (Spring Boot 2.7) corresponding to {@link JadeiteDialect} for newer Hibernate versions.
+ * Discovered automatically via {@link JadeiteDialectResolver}.
  */
 public class JadeiteHibernate5Dialect extends PostgreSQL10Dialect {
-    /** {@code @Lob} to {@code bytea}/{@code text}, jak w {@link JadeiteDialect} (PostgreSQL: {@code oid} i duże obiekty). */
+    /** Maps {@code @Lob} columns to {@code bytea}/{@code text}, matching {@link JadeiteDialect}. */
     @SuppressWarnings("this-escape") // typy rejestruje się w Hibernate 5 tylko tak, w konstruktorze
     public JadeiteHibernate5Dialect() {
         registerColumnType(Types.BLOB, "bytea");
@@ -25,7 +22,7 @@ public class JadeiteHibernate5Dialect extends PostgreSQL10Dialect {
         registerColumnType(Types.NCLOB, "text");
     }
 
-    /** Duże wartości idą jak zwykłe: {@code setBytes} i {@code setString}. */
+    /** Binds LOBs as materialized byte arrays and strings. */
     @Override
     public SqlTypeDescriptor getSqlTypeDescriptorOverride(int sqlCode) {
         return switch (sqlCode) {
@@ -36,8 +33,7 @@ public class JadeiteHibernate5Dialect extends PostgreSQL10Dialect {
     }
 
     /**
-     * {@code Instant} i {@code OffsetDateTime} to w Hibernate 5 {@code TIMESTAMP}, a kolumna bywa typu {@code timestamptz}
-     * (osobny kod JDBC). Dla {@code ddl-auto=validate} oba pasują, tak jak w PostgreSQL.
+     * Treats {@code TIMESTAMP} and {@code TIMESTAMP_WITH_TIMEZONE} as equivalent for schema validation.
      */
     @Override
     public boolean equivalentTypes(int typeCode1, int typeCode2) {
@@ -49,8 +45,7 @@ public class JadeiteHibernate5Dialect extends PostgreSQL10Dialect {
     }
 
     /**
-     * Zmiana wielu wierszy encji z dziedziczeniem ({@code JOINED}): lista kluczy w {@code WITH}. PostgreSQL używa tu tabeli
-     * tymczasowej, której Jadeite nie ma.
+     * Uses a CTE values list strategy for multi-table bulk ID updates on {@code JOINED} inheritance entities.
      */
     @Override
     public MultiTableBulkIdStrategy getDefaultMultiTableBulkIdStrategy() {

@@ -209,12 +209,12 @@ fn zone(name: &str, p: &mut Parsed) -> Option<Result<()>> {
     Some(Ok(()))
 }
 
-/// Godzina ze strefą (`time with time zone`): czas na zegarze i przesunięcie strefy.
+/// Time of day with a UTC offset (`time with time zone`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TimeTz {
-    /// Mikrosekundy od północy na zegarze tej strefy.
+    /// Microseconds since midnight in this offset's local clock.
     pub time: i64,
-    /// Sekundy na wschód od UTC.
+    /// Offset in seconds east of UTC.
     pub offset: i32,
 }
 
@@ -222,6 +222,13 @@ pub struct TimeTz {
 const MAX_OFFSET: i32 = 18 * 3600;
 
 impl TimeTz {
+    /// Creates a `TimeTz` value from microseconds since midnight and a UTC offset in seconds.
+    ///
+    /// Returns an error if `time` is outside `0..=86_400_000_000` or `offset` is outside `±64_800` (±18 hours).
+    pub fn new(time: i64, offset: i32) -> Result<TimeTz> {
+        TimeTz { time, offset }.check()
+    }
+
     pub(crate) fn check(self) -> Result<TimeTz> {
         let ok = (0..=DAY).contains(&self.time) && (-MAX_OFFSET..=MAX_OFFSET).contains(&self.offset);
         if ok { Ok(self) } else { Err(sql_err("22008", "time out of range")) }

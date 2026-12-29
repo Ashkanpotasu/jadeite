@@ -63,21 +63,21 @@ fn value_bytes(v: &Value) -> usize {
     std::mem::size_of::<Value>().saturating_add(extra)
 }
 
-/// Wymiar tablicy: liczba elementów i dolny indeks (domyślnie 1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Array dimension: element count and lower index bound (default `1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Dimension {
     pub len: u32,
     pub lower: i32,
 }
 
 impl Dimension {
-    /// Górny indeks (dla pustego wymiaru `lower - 1`).
+    /// Upper index bound (`lower - 1` for an empty dimension).
     pub fn upper(&self) -> i64 {
         i64::from(self.lower) + i64::from(self.len) - 1
     }
 }
 
-/// Tablica SQL (`integer[]`, `text[][]`...): typ elementów, wymiary i elementy (NULL = `Value::Null`).
+/// SQL array (`integer[]`, `text[][]`, etc.) holding element type, dimensions, and elements (`NULL` = `Value::Null`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Array {
     elem: DataType,
@@ -94,8 +94,7 @@ impl Array {
         Array { elem, dims, items, spaced: true }
     }
 
-    /// Tablica jednowymiarowa z dolnym indeksem 1 (pusta lista = pusta tablica). Elementy muszą być typu `elem`
-    /// albo NULL – sprawdza to wykonanie zapytania, które dostaje tablicę jako parametr.
+    /// Creates a 1-D array with lower bound `1`. Element types are checked when the query executes.
     pub fn new(elem: DataType, items: Vec<Value>) -> Array {
         let dims = match items.len() {
             0 => Vec::new(),
@@ -109,14 +108,14 @@ impl Array {
         Array::new(elem, Vec::new())
     }
 
-    /// Tablica o podanych wymiarach; sprawdza ich liczbę, długości i zakres indeksów.
+    /// Creates an array with explicit dimensions after validating dimension count, lengths, and index bounds.
     pub fn with_dims(elem: DataType, dims: Vec<Dimension>, items: Vec<Value>) -> Result<Array> {
         check_dims(&dims, items.len())?;
         let dims = if items.is_empty() { Vec::new() } else { dims };
         Ok(Array { elem: elem.element().unwrap_or(elem).general(), dims, items, spaced: false })
     }
 
-    /// Typ elementów (bez parametrów, jak w PostgreSQL – długość `varchar(n)` należy do kolumny).
+    /// Returns the element type (without column modifiers).
     pub fn element_type(&self) -> DataType {
         self.elem
     }
@@ -125,7 +124,7 @@ impl Array {
         &self.dims
     }
 
-    /// Elementy w kolejności wierszowej.
+    /// Returns elements in row-major order.
     pub fn elements(&self) -> &[Value] {
         &self.items
     }
@@ -144,6 +143,12 @@ impl Array {
         self.items.chunks(size).map(|c| Ok(Array::with_dims(self.elem, dims.to_vec(), c.to_vec())?.into())).collect()
     }
 
+    /// Returns the total number of elements across all dimensions.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Returns whether the array has zero elements.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }

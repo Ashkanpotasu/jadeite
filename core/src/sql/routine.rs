@@ -1048,8 +1048,8 @@ pub fn schema_changed() {
     SCHEMA_EPOCH.set(SCHEMA_EPOCH.get() + 1);
 }
 
-/// Komunikat `RAISE NOTICE` / `INFO` / `WARNING` (w JDBC zwracany jako `SQLWarning`).
-#[doc(hidden)]
+/// A notice emitted by `RAISE NOTICE` / `INFO` / `WARNING`.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
     pub code: &'static str,

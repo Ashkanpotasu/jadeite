@@ -45,15 +45,15 @@ import org.jooq.meta.UDTDefinition;
 import org.jooq.meta.XMLSchemaCollectionDefinition;
 
 /**
- * Baza dla generatora klas jOOQ (3.19 i nowsze). W konfiguracji generatora:
- * {@code <database><name>io.github.ashkanpotasu.jadeite.jooq.JadeiteDatabase</name></database>}, a w aplikacji
- * {@link SQLDialect#POSTGRES}.
+ * jOOQ code generator database definition for Jadeite (3.19 and newer).
+ * Configure {@code <database><name>io.github.ashkanpotasu.jadeite.jooq.JadeiteDatabase</name></database>}
+ * during code generation and {@link SQLDialect#POSTGRES} at runtime.
  *
- * <p>Klasa jOOQ dla PostgreSQL czyta {@code pg_catalog}, którego Jadeite nie ma, więc ta bierze schemat z {@code information_schema}
- * i {@link DatabaseMetaData}. Generuje tabele, widoki (także zmaterializowane), klucze, indeksy, enumy, domeny, sekwencje, funkcje i procedury.
+ * <p>Reads schema metadata from {@code information_schema} and {@link DatabaseMetaData} for tables,
+ * views, materialized views, keys, indexes, enums, domains, sequences, functions, and procedures.
  */
 public final class JadeiteDatabase extends AbstractDatabase {
-    /** Tworzy ją jOOQ na podstawie nazwy z konfiguracji. */
+    /** Instantiated reflectively by jOOQ from configuration. */
     public JadeiteDatabase() {
     }
 

@@ -11,29 +11,36 @@ const MAX_DEPTH: usize = 256;
 
 pub const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
-/// Wartość typu `xml`: poprawny tekst dokumentu albo jego fragmentu.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Validated XML document or content fragment (`xml`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Xml(std::sync::Arc<str>);
 
 impl Xml {
-    /// Sprawdza tekst jako zawartość (`CONTENT`): fragment z dowolną liczbą elementów i tekstem.
+    /// Validates text as XML `CONTENT` (fragment with any number of elements and text nodes).
     pub fn parse(s: &str) -> Result<Xml> {
         Doc::parse(s, Mode::Content)?;
         Ok(Xml(s.into()))
     }
 
     /// Tekst, o którym wiadomo, że jest poprawny.
-    pub fn trusted(s: String) -> Xml {
+    pub(crate) fn trusted(s: String) -> Xml {
         Xml(s.into())
     }
 
-    /// Dokładnie to, co zapisano, razem z deklaracją.
+    /// Returns the original XML text exactly as stored, including any XML declaration.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// Tekst dla klienta: deklaracja zostaje tylko, gdy coś znaczy, i bez kodowania (zawsze jest nim UTF-8), jak `xml_out`.
+impl std::str::FromStr for Xml {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Xml> {
+        Xml::parse(s)
+    }
+}
+
+/// Client display formatting: keeps the declaration only when meaningful and omits the encoding (always UTF-8).
 impl std::fmt::Display for Xml {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Ok((decl, rest)) = Decl::split(&self.0) else { return f.write_str(&self.0) };

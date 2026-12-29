@@ -30,7 +30,7 @@ fn column_follows_the_texts() {
     let wal = path.with_extension("jdt-wal");
     let clean = || [&path, &wal].map(|p| std::fs::remove_file(p).ok());
     clean();
-    let open = || Db::open_with(&path, Options { cache_pages: 64, ..Options::default() }).unwrap();
+    let open = || Db::open_with(&path, Options::new().cache_pages(64)).unwrap();
     let mut db = open();
     for sql in [
         "CREATE TABLE plain (id int PRIMARY KEY, title text, body varchar, n int, words tsvector NOT NULL)",

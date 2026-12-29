@@ -20,13 +20,20 @@ use super::range_type::{self, RangeDef};
 use super::types::{DataType, Value};
 use crate::error::{Result, sql_err};
 
-/// Pojedyncza etykieta typu `ENUM`.
+/// A single label of an `ENUM` type.
 #[derive(Debug, Clone)]
 pub struct EnumLabel {
-    pub type_id: u32,
-    pub label_id: u32,
-    pub sort_order: f32,
-    pub label: String,
+    pub(crate) type_id: u32,
+    pub(crate) label_id: u32,
+    pub(crate) sort_order: f32,
+    pub(crate) label: String,
+}
+
+impl EnumLabel {
+    /// Returns the text of this enum label.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
 }
 
 impl PartialEq for EnumLabel {
@@ -72,6 +79,12 @@ pub type EnumMap = HashMap<u32, Arc<EnumDef>>;
 pub struct RowsEnums {
     pub(crate) enums: Option<Arc<EnumMap>>,
     pub(crate) domains: Option<Arc<DomainMap>>,
+}
+
+impl std::fmt::Debug for RowsEnums {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RowsEnums").finish_non_exhaustive()
+    }
 }
 
 impl RowsEnums {

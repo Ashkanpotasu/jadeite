@@ -4,7 +4,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use jadeite::{Db, Error, SessionHandle, Value};
+use jadeite::__ffi::SessionHandle;
+use jadeite::{Db, Error, Value};
 
 /// Połączenie JDBC w READ COMMITTED: blokady w bloku sesji, zapis w osobnej transakcji rdzenia.
 struct Conn<'a> {

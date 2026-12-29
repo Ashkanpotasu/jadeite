@@ -560,7 +560,7 @@ fn random_changes_match_model() {
 #[test]
 fn concurrent_changes_keep_references() {
     for (round, concurrent) in [(1, true), (2, true), (3, false)] {
-        let db = Db::memory_with(Options { concurrent_writes: concurrent, busy_timeout: Duration::from_secs(20), ..Options::default() }).unwrap();
+        let db = Db::memory_with(Options::new().concurrent_writes(concurrent).busy_timeout(Duration::from_secs(20))).unwrap();
         run(&db, &[
             "CREATE TABLE p (id int, r int4range, PRIMARY KEY (id, r WITHOUT OVERLAPS))",
             "CREATE TABLE c (id int, r int4range, FOREIGN KEY (id, PERIOD r) REFERENCES p)",

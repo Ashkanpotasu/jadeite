@@ -419,7 +419,7 @@ fn every_type_as_an_argument() {
         assert_eq!(one(&db, &format!("SELECT f(NULL::{t})")), "NULL", "{t}");
     }
     db.check_integrity().unwrap();
-    let shown = jadeite::catalog_scope(|| rows(&db, "SELECT specific_name FROM information_schema.routines"));
+    let shown = jadeite::__ffi::catalog_scope(|| rows(&db, "SELECT specific_name FROM information_schema.routines"));
     let sorted = |mut names: Vec<String>| {
         names.sort();
         names

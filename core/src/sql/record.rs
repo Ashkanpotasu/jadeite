@@ -109,7 +109,7 @@ pub fn check_shapes(a: &Derivation, b: &Derivation) -> Result<()> {
     Ok(())
 }
 
-/// Wiersz jako wartość SQL.
+/// Composite row value (`ROW(...)` or table row).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Record {
     shape: Arc<Shape>,
@@ -139,7 +139,7 @@ impl Record {
         &self.values
     }
 
-    /// Nazwy pól i ich wartości, po kolei. Pola `ROW(...)` nazywają się `f1`, `f2`...
+    /// Field names and values in order (`ROW(...)` fields are named `f1`, `f2`, ...).
     pub fn fields(&self) -> impl Iterator<Item = (&str, &Value)> {
         self.shape.fields.iter().map(|f| f.name.as_str()).zip(&self.values)
     }
@@ -178,7 +178,7 @@ impl Record {
     }
 
     /// Sortowanie pola, o ile jest inne niż domyślne.
-    pub fn collation(&self, i: usize) -> Option<Collation> {
+    pub(crate) fn collation(&self, i: usize) -> Option<Collation> {
         self.shape.fields.get(i)?.collation()
     }
 
@@ -197,7 +197,7 @@ impl Record {
     }
 }
 
-/// Tekst jak `record_out`: `(1,"a b",)`; NULL to puste miejsce.
+/// Formatted as `record_out`: `(1,"a b",)`; `NULL` is an empty field.
 impl fmt::Display for Record {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("(")?;

@@ -287,7 +287,7 @@ fn check_error(sql: &str, e: &Error) {
 
 fn execute(session: &Session<'_>, sql: &str) -> Result<(), Error> {
     let info = session.describe(sql)?;
-    if info.call {
+    if info.call() {
         return session.call(sql, &[])?.map_or(Ok(()), |r| collect(r).map(drop));
     }
     if !info.returns_rows {
@@ -295,7 +295,7 @@ fn execute(session: &Session<'_>, sql: &str) -> Result<(), Error> {
     }
     let rows = session.query(sql, &[])?;
     let columns: Vec<_> = rows.columns().iter().map(|c| (c.name.clone(), c.data_type)).collect();
-    if let Ok(d) = session.read().describe(sql, &[]) {
+    if let Ok(d) = session.read().describe_for_ffi(sql, &[]) {
         let described: Vec<_> = d.columns.iter().flatten().map(|c| (c.name.clone(), c.data_type)).collect();
         assert!(described.is_empty() || described == columns, "described {described:?}, got {columns:?}");
     }
@@ -332,7 +332,7 @@ fn caught<R>(f: impl FnOnce() -> R) -> Option<R> {
 /// Jedna seria: instrukcje z jednego ciągu, część popsuta, na wspólnej bazie.
 fn series(corpus: &[Vec<String>], seed: u64, log: Option<&Mutex<std::fs::File>>) -> Result<(usize, usize), String> {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let db = Db::memory_with(Options { busy_timeout: Duration::from_secs(1), ..Options::default() }).unwrap();
+    let db = Db::memory_with(Options::new().busy_timeout(Duration::from_secs(1))).unwrap();
     let session = db.session();
     // Zmutowane `BACKUP TO 'x'` zapisałoby plik gdziekolwiek; katalog, którego nie ma, zamienia każdą kopię w błąd.
     session.handle().confine_to(std::env::temp_dir().join("jadeite-fuzz-no-such-directory"));

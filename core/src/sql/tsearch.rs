@@ -66,13 +66,13 @@ pub(crate) struct Lexeme {
     pub positions: Box<[Position]>,
 }
 
-/// Wartość typu `tsvector`: słowa posortowane po bajtach, bez powtórzeń, każde z rosnącymi pozycjami.
-/// Tekst jak w PostgreSQL: `'cat':3 'fat':2,4A`.
+/// Full-text search document (`tsvector`): deduplicated lexemes sorted by bytes with ascending positions.
+/// Formatted as in PostgreSQL: `'cat':3 'fat':2,4A`.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct TsVector(Arc<[Lexeme]>);
 
 impl TsVector {
-    /// Czyta `tsvector` z tekstu (składnia jak w PostgreSQL; błąd: `42601`).
+    /// Parses a `tsvector` literal (syntax errors use SQLSTATE `42601`).
     pub fn parse(text: &str) -> Result<TsVector> {
         let mut sc = Scanner::new(text, Mode::Vector);
         let mut words = Vec::new();
@@ -506,12 +506,12 @@ impl Node {
     }
 }
 
-/// Wartość typu `tsquery`; pusta (`''::tsquery`) nie ma drzewa. Tekst jak w PostgreSQL: `'fat' & ( 'rat' | 'cat' )`.
+/// Full-text search query (`tsquery`). Empty `tsquery` holds no expression tree.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct TsQuery(Option<Arc<Node>>);
 
 impl TsQuery {
-    /// Czyta `tsquery` z tekstu (składnia jak w PostgreSQL; błąd: `42601`).
+    /// Parses a `tsquery` literal (syntax errors use SQLSTATE `42601`).
     pub fn parse(text: &str) -> Result<TsQuery> {
         parse_query(text, Mode::Query, &mut |o| Ok(Part::node(Node::Word(o))))
     }

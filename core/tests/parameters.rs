@@ -21,7 +21,7 @@ fn names(types: &[jadeite::DataType]) -> String {
 
 fn types(db: &Db, sql: &str) -> String {
     let params = vec![Value::Null; db.describe(sql).unwrap().params];
-    db.read().describe(sql, &params).map_or_else(|e| format!("{} {e}", e.sqlstate()), |d| names(&d.params))
+    db.read().describe_for_ffi(sql, &params).map_or_else(|e| format!("{} {e}", e.sqlstate()), |d| names(&d.params))
 }
 
 #[test]
@@ -100,10 +100,10 @@ fn given_values_decide_and_failed_description_leaves_no_trace() {
     let db = db();
     let r = db.read();
     let sql = "SELECT $1 + $2, $3 + a FROM t";
-    assert!(r.describe(sql, &[Value::Null, Value::Null, Value::Null]).is_err());
-    let t = r.describe(sql, &[Value::Double(1.0), Value::Null, Value::SmallInt(1)]).unwrap().params;
+    assert!(r.describe_for_ffi(sql, &[Value::Null, Value::Null, Value::Null]).is_err());
+    let t = r.describe_for_ffi(sql, &[Value::Double(1.0), Value::Null, Value::SmallInt(1)]).unwrap().params;
     assert_eq!(names(&t), "double precision, double precision, smallint");
-    assert_eq!(r.describe(sql, &[]).unwrap_err().sqlstate(), "08P01");
+    assert_eq!(r.describe_for_ffi(sql, &[]).unwrap_err().sqlstate(), "08P01");
     // zwykłe wykonanie w tym samym wątku nadal traktuje NULL jak NULL
     let row = db.query("SELECT $1::int IS NULL, a + $1 FROM t", &[Value::Null]).unwrap().next().unwrap().unwrap();
     assert_eq!(row.values(), [Value::Boolean(true), Value::Null]);
@@ -116,9 +116,9 @@ fn describing_does_not_need_the_writer() {
     let mut tx = db.begin().unwrap();
     assert_eq!(types(&db, "UPDATE t SET a = $1"), "integer");
     tx.execute("ALTER TABLE t ADD COLUMN u UUID", &[]).unwrap();
-    assert_eq!(names(&tx.describe("UPDATE t SET u = $1", &[Value::Null]).unwrap().params), "uuid");
+    assert_eq!(names(&tx.describe_for_ffi("UPDATE t SET u = $1", &[Value::Null]).unwrap().params), "uuid");
     assert!(types(&db, "UPDATE t SET u = $1").starts_with("42703"));
-    assert!(tx.describe("UPDATE t SET zzz = $1", &[Value::Null]).is_err());
+    assert!(tx.describe_for_ffi("UPDATE t SET zzz = $1", &[Value::Null]).is_err());
     assert_eq!(tx.execute("DELETE FROM t", &[]).unwrap_err().sqlstate(), "25P02");
 }
 
@@ -173,7 +173,7 @@ fn inferred_types_give_the_same_results_as_literals() {
                 continue;
             }
             // `date '...'`, `E'...'` itp. nie mają postaci z parametrem
-            let Ok(described) = db.read().describe(&sql, &nulls) else {
+            let Ok(described) = db.read().describe_for_ffi(&sql, &nulls) else {
                 skipped += 1;
                 continue;
             };
@@ -224,11 +224,11 @@ fn described_columns_match_the_result() {
         "WITH d AS (DELETE FROM t WHERE id = 101 RETURNING id AS gone) SELECT gone, 1 AS n FROM d",
         "DELETE FROM t WHERE id = 100 RETURNING id, n",
     ] {
-        let described = db.read().describe(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}")).columns;
+        let described = db.read().describe_for_ffi(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}")).columns;
         let rows = db.query(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
         assert_eq!(described.as_deref(), Some(rows.columns()), "{sql}");
     }
     for sql in ["INSERT INTO t (id) VALUES (5)", "UPDATE t SET a = 1", "CREATE TABLE z (id INT)", "SET TIME ZONE 'UTC'", "SAVEPOINT s", ""] {
-        assert_eq!(db.read().describe(sql, &[]).unwrap().columns, None, "{sql}");
+        assert_eq!(db.read().describe_for_ffi(sql, &[]).unwrap().columns, None, "{sql}");
     }
 }

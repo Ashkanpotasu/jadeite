@@ -96,7 +96,7 @@ fn build_overflow_and_encrypted_db() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("enc.jdt");
 
-    let opts = Options { password: Some("hnsw-secret".into()), ..Options::default() };
+    let opts = Options::new().password("hnsw-secret");
     let db = Db::open_with(&path, opts).unwrap();
     let mut rng = Rng(0xCAFE_BABE_1122_3344);
     db.execute("CREATE TABLE ov (id integer PRIMARY KEY, v vector(2000))", &[]).unwrap();

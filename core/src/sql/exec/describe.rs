@@ -85,12 +85,6 @@ impl Description {
         enum_type::type_name_in(self.enums.as_deref(), ty)
     }
 
-    /// Nazwa bazowa typu `ENUM` do protokołu JDBC (np. `mood` dla `mood` i `mood[]`).
-    #[doc(hidden)]
-    pub fn wire_type_name(&self, ty: DataType) -> Option<String> {
-        self.enums().wire_type_name(ty)
-    }
-
     /// Mapa typów użytkownika tego opisu (używana przez FFI).
     #[doc(hidden)]
     pub fn enums(&self) -> enum_type::RowsEnums {

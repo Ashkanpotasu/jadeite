@@ -400,5 +400,34 @@
                 </plugins>
             </build>
         </profile>
+        <!-- Dołącz źródła Hibernate 5 i Java 22 (multi-release) do sources.jar przy wydaniu. -->
+        <profile>
+            <id>release</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-antrun-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>sources-extra</id>
+                                <phase>package</phase>
+                                <goals>
+                                    <goal>run</goal>
+                                </goals>
+                                <configuration>
+                                    <target>
+                                        <jar destfile="${project.build.directory}/${project.build.finalName}-sources.jar" update="true">
+                                            <fileset dir="${project.basedir}/src/main/hibernate5"/>
+                                            <zipfileset dir="${project.basedir}/src/main/java22" prefix="META-INF/versions/22"/>
+                                        </jar>
+                                    </target>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
     </profiles>
 </project>

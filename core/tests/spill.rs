@@ -398,7 +398,7 @@ fn encrypted_spill_and_cleanup() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("enc.jdt");
 
-    let opts = Options { password: Some("super-secret-pass".into()), ..Options::default() };
+    let opts = Options::new().password("super-secret-pass");
     let db = Db::open_with(&path, opts).unwrap();
     populate_big(&db);
     let s = db.session();

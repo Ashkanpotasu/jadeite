@@ -5,8 +5,7 @@ i aktualizuj, gdy zapadnie nowa decyzja albo zakończy się faza.
 
 ## Właściciel i sposób współpracy
 
-- Właściciel pisze po polsku – odpowiadaj po polsku. Kod, nazwy i identyfikatory po angielsku,
-  komentarze i dokumentacja w kodzie po polsku (tak jak w istniejących plikach).
+- Właściciel pisze po polsku – odpowiadaj po polsku. Kod, nazwy, identyfikatory oraz **publiczna dokumentacja API (rustdoc i Javadoc)** po angielsku (decyzja właściciela z 29 grudnia 2026, krok `29a`); komentarze wewnętrzne (`//`, `///` na elementach prywatnych/`pub(crate)`), `CLAUDE.md`, `docs/history.md` i `docs/benchmarks.md` po polsku.
 - Właściciel na co dzień programuje w **Javie**, Rusta się uczy. Projekt jest też projektem do nauki.
   Tłumacz decyzje prosto, bez zakładania znajomości wnętrza baz danych; używaj analogii.
 - Przy decyzjach, których trudno się wycofać (format pliku, publiczne API), najpierw zapytaj.
@@ -20,7 +19,12 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (29 grudnia 2026): tag `v0.16.0` wypchnięty na `f1ce91d` i opublikowany w Maven Central.
-Wersje w repozytorium podbite do `0.17.0-SNAPSHOT` (Java) i `0.17.0` (crate-y), format 32 (wydany — pierwsza zmiana formatu w 0.17.0 podbiłaby go do 33), protokół 28 (wydany — następna zmiana to 29). Następny krok: `29a` (przegląd publicznego API Rusta i Javy przed `1.0.0`).
+Wersje w repozytorium podbite do `0.17.0-SNAPSHOT` (Java) i `0.17.0` (crate-y), format 32 (wydany — pierwsza zmiana formatu w 0.17.0 podbiłaby go do 33), protokół 28 (wydany — następna zmiana to 29). Krok `29a` zakończony (przegląd i stabilizacja publicznego API Rusta i Javy); następny krok: `29b` (decyzja o domyślnym `concurrentWrites`).
+**Decyzje z kroku `29a`** (właściciel, 29 grudnia 2026):
+- `A1`: `Options`, `BackupOptions`, `RestoreOptions` (i pozostałe typy wyników/błędów/opcji) mają `#[non_exhaustive]` + płynne metody buildera (`new()` i settery), pola pozostają `pub`.
+- `A2`: dodane `JadeiteDataSource` (`javax.sql.DataSource`), `JadeiteServer.builder(port, dir)` (w miejsce konstruktora 6-argumentowego; `JadeiteServer(int, Path)` zostaje) oraz 1-argumentowe `JadeiteConnection.importDump(InputStream)`.
+- `A3`: publiczny Javadoc i publiczny rustdoc po angielsku; komentarze wewnętrzne, `CLAUDE.md`, `docs/history.md` i `docs/benchmarks.md` po polsku.
+- `A4`: `Interrupt`, `Notice`, `collect_notices` i `Db::is_encrypted` awansowane do publicznego API Rusta; reeksporty tylko dla FFI przeniesione do `#[doc(hidden)] pub mod __ffi`; pola routingowe `StatementInfo` ukryte za `#[doc(hidden)]` getterami; `ReadTransaction::describe`/`Transaction::describe` przemianowane na `describe_for_ffi`.
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
 (domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
@@ -284,7 +288,7 @@ Format pliku rośnie do 31 (zgoda właściciela). Rozszerzenia piszemy sami i wb
 
 ### Plan 0.17.0 (stabilizacja przed 1.0.0)
 
-1. **29a** Przegląd i dopracowanie publicznego API Rusta (`jadeite`) i Javy (sterownik, `JadeiteConnection`, `JadeiteServer`, `JadeiteImport`, opcje/wyjątki/Javadoc/rustdoc) przed zamrożeniem w `1.0.0`.
+1. **29a** ✅ Przegląd i stabilizacja publicznego API Rusta (`jadeite`) i Javy przed `1.0.0`: `#[non_exhaustive]` i buildery, `#[doc(hidden)] pub mod __ffi`, awans `Interrupt`/`Notice`/`collect_notices`/`Db::is_encrypted`, `StatementInfo` i `describe_for_ffi`, cechy i ergonomia (`Debug`, `Hash`, `FromStr`, `SqlError` `Display`/`Error::source`, `Value::data_type`, `Session::indexes`, `Send`/`Sync`), `JadeiteDataSource`, `JadeiteServer.builder`, `importDump(InputStream)`, poprawki błędów w klasach publicznych Javy, `sources.jar` z `hibernate5` i `java22`, pełny angielski rustdoc i Javadoc (0 ostrzeżeń).
 2. **29b** Decyzja o domyślnym `concurrentWrites` (pomiary porównawcze i analiza ryzyka vs domyślne `false`).
 3. **29c** Długi fuzzing i testy odporności: parser SQL, format pliku `32` (w tym skompresowane GIN), pliki spill, protokół FFI/TCP `28`, deterministyczny planista `sched`.
 4. **29d** Naprawianie uszkodzonych plików (tryb/narzędzie odzyskiwania danych z uszkodzonego `.jdt` — odczyt ocalałych tabel i przebudowa do zdrowego pliku).

@@ -125,7 +125,7 @@ fn index_matches_full_scan() {
     let rounds = env("JADEITE_TRIGRAM_ROUNDS").unwrap_or(if cfg!(debug_assertions) { 10 } else { 100 });
     let seed = env("JADEITE_TRIGRAM_SEED").unwrap_or(1);
     let mut r = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let db = Db::memory_with(Options { cache_pages: 64, ..Options::default() }).unwrap();
+    let db = Db::memory_with(Options::new().cache_pages(64)).unwrap();
     let s = &mut db.session();
     all(s, &[
         "CREATE EXTENSION pg_trgm",

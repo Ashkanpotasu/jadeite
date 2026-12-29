@@ -23,51 +23,78 @@ use crate::pager::{Header, point_name};
 use crate::storage::{FileStorage, Storage, sync_parent_dir};
 use crate::wal::{FLAG_COMMIT, FLAG_POINT, POINT_PAGE, SEGMENT_EXT, SEGMENT_HDR, Segment, SegmentFrames};
 
-/// Do którego miejsca odtworzyć bazę.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Target point for point-in-time recovery.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum Until {
-    /// Wszystkie transakcje z archiwum.
+    /// Apply all transactions from the archive.
+    #[default]
     Latest,
-    /// Ostatnia transakcja zatwierdzona nie później niż ta chwila.
+    /// Stop at the last transaction committed at or before this time.
     Time(SystemTime),
-    /// Do transakcji o tym numerze włącznie ([`Db::last_commit`](crate::Db::last_commit)).
+    /// Stop after applying this commit number (inclusive; see [`Db::last_commit`](crate::Db::last_commit)).
     Commit(u64),
-    /// Do punktu przywracania o tej nazwie (`SELECT pg_create_restore_point('nazwa')`), bez transakcji,
-    /// w której go utworzono. Przy kilku punktach o tej nazwie – pierwszy po kopii zapasowej.
+    /// Stop before the transaction that created the named restore point (`SELECT pg_create_restore_point('name')`).
+    /// When multiple restore points share the name, the first one after the backup is used.
     Point(String),
 }
 
-/// Opcje [`restore`].
+/// Options for [`restore`].
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct RestoreOptions {
-    /// Kopia zapasowa (`Db::backup_to`) – punkt startu.
+    /// Starting backup file produced by [`Db::backup_to`](crate::Db::backup_to) or [`Db::backup_with`](crate::Db::backup_with).
     pub backup: PathBuf,
-    /// Katalog archiwum WAL ([`Options::wal_archive`](crate::Options::wal_archive)).
+    /// WAL archive directory configured via [`Options::wal_archive`](crate::Options::wal_archive).
     pub archive: PathBuf,
+    /// Recovery target. Defaults to [`Until::Latest`].
     pub until: Until,
-    /// Hasło zaszyfrowanej kopii (to, które otwierało ją w chwili wykonania). Odtworzona baza ma blok klucza
-    /// z ostatniej zastosowanej zmiany hasła, więc otwiera ją hasło aktualne w chwili celu.
+    /// Password for the backup file when it is encrypted.
     pub password: Option<Password>,
 }
 
-/// Wynik [`restore`]: ostatnia zastosowana transakcja.
+impl RestoreOptions {
+    /// Creates restore options from a backup file and WAL archive directory.
+    pub fn new(backup: impl Into<PathBuf>, archive: impl Into<PathBuf>) -> RestoreOptions {
+        RestoreOptions {
+            backup: backup.into(),
+            archive: archive.into(),
+            until: Until::Latest,
+            password: None,
+        }
+    }
+
+    /// Sets the recovery target.
+    #[must_use]
+    pub fn until(mut self, until: Until) -> RestoreOptions {
+        self.until = until;
+        self
+    }
+
+    /// Sets the password for an encrypted backup file.
+    #[must_use]
+    pub fn password(mut self, password: impl Into<Password>) -> RestoreOptions {
+        self.password = Some(password.into());
+        self
+    }
+}
+
+/// Summary returned by [`restore`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Restored {
-    /// Numer ostatniej transakcji w odtworzonej bazie (jak [`Db::last_commit`](crate::Db::last_commit)).
+    /// Commit number of the last transaction in the restored database (see [`Db::last_commit`](crate::Db::last_commit)).
     pub commit: u64,
-    /// Chwila jej zatwierdzenia (`None`, gdy z archiwum nie zastosowano niczego).
+    /// Commit timestamp of the last applied transaction, or `None` if no archived transactions were applied.
     pub time: Option<SystemTime>,
-    /// Ile transakcji zastosowano z archiwum.
+    /// Number of transactions replayed from the WAL archive.
     pub applied: u64,
 }
 
-/// Odtwarza bazę z kopii zapasowej i archiwum WAL do celu `options.until` w nowym pliku `target`
-/// (istniejący plik albo jego WAL = błąd `AlreadyExists`, jak przy kopii zapasowej).
+/// Restores a database from a backup and WAL archive up to `options.until` into a new file at `target`.
 ///
-/// Błędy: kopia sprzed formatu 17 albo z innym szyfrowaniem niż baza (`Encryption::None`/`Password` dają
-/// kopii nową linię) – brak segmentów do niej; dziura w archiwum (brak transakcji) – błąd `NotFound`
-/// z numerami, bez cichego pominięcia; cel nieosiągnięty (archiwum kończy się wcześniej) – `NotFound`, jak
-/// w PostgreSQL; uszkodzony segment – [`Error::Corruption`].
+/// Fails with `AlreadyExists` if `target` or its WAL file already exists, `NotFound` if the archive
+/// has a gap or ends before the requested target, and [`Error::Corruption`] if a segment is damaged.
 pub fn restore(target: impl AsRef<Path>, options: RestoreOptions) -> Result<Restored> {
     let target = target.as_ref();
     for p in [target.to_path_buf(), crate::wal_path(target)] {
@@ -111,10 +138,10 @@ pub fn restore(target: impl AsRef<Path>, options: RestoreOptions) -> Result<Rest
     result
 }
 
-/// Usuwa z archiwum segmenty niepotrzebne do odtworzenia z kopii `backup` ani z nowszych kopii tej bazy
-/// (cała ich treść jest już w kopii). Segmenty innych linii zostają. Zwraca liczbę usuniętych plików.
-pub fn prune_archive(archive: impl AsRef<Path>, backup: impl AsRef<Path>, password: Option<&Password>) -> Result<u64> {
-    let (_, header) = read_backup(backup.as_ref(), password)?;
+/// Removes archived WAL segments that are no longer needed to restore from `backup` or any newer backup of the same lineage.
+/// Segments belonging to other lineages are preserved. Returns the number of deleted files.
+pub fn prune_archive(archive: impl AsRef<Path>, backup: impl AsRef<Path>, password: Option<Password>) -> Result<u64> {
+    let (_, header) = read_backup(backup.as_ref(), password.as_ref())?;
     let mut removed = 0;
     for (path, s) in list(archive.as_ref())? {
         if s.lineage == header.lineage && s.last <= header.commit {

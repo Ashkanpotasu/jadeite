@@ -65,13 +65,12 @@ pub(crate) fn key_cmp(a: &str, b: &str) -> Ordering {
 
 // ---------------------------------------------------------------- typy publiczne
 
-/// Wartość typu `jsonb`. Tekst ([`Jsonb::parse`], `to_string`) jak w PostgreSQL:
-/// `{"a": 1, "b": [true, null]}` – klucze posortowane, bez powtórzeń.
-#[derive(Clone, PartialEq, Eq)]
+/// Binary JSON (`jsonb`) value formatted with sorted, deduplicated keys like PostgreSQL.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Jsonb(Arc<[u8]>);
 
 impl Jsonb {
-    /// Czyta JSON z tekstu (błąd składni: SQLState `22P02`).
+    /// Parses JSON text into `jsonb` (syntax errors use SQLSTATE `22P02`).
     pub fn parse(text: &str) -> Result<Jsonb> {
         let parsed = parse(text)?;
         Ok(tree(text, parsed)?.encode())
@@ -117,9 +116,8 @@ impl FromStr for Jsonb {
     }
 }
 
-/// Wartość typu `json`: poprawny JSON zachowany dokładnie tak, jak go podano (spacje,
-/// kolejność i powtórzone klucze; przy odczycie pola wygrywa ostatnie).
-#[derive(Clone, PartialEq, Eq)]
+/// Validated `json` value preserved verbatim (whitespace, key order, and duplicate keys retained).
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Json(Arc<str>);
 
 impl Json {

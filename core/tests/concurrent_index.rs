@@ -98,11 +98,7 @@ fn concurrent_writes_btree_unique_gin_gist_hnsw() {
     for concurrent_writes in [false, true] {
         for sync in [SyncMode::Normal, SyncMode::Full] {
             let db = Arc::new(
-                Db::memory_with(Options {
-                    concurrent_writes,
-                    sync,
-                    ..Options::default()
-                })
+                Db::memory_with(Options::new().concurrent_writes(concurrent_writes).sync(sync))
                 .unwrap(),
             );
             db.execute(
@@ -291,7 +287,7 @@ fn concurrent_unique_insert_conflict_and_cancel() {
 #[test]
 fn audit_28f_concurrent_index_regressions() {
     // 1. Zaparkowany brudnopis (`concurrent_writes = true`) sprzed fazy 1 nie może zgubić wierszy.
-    let opts = Options { concurrent_writes: true, ..Options::default() };
+    let opts = Options::new().concurrent_writes(true);
     let db = Arc::new(Db::memory_with(opts).unwrap());
     db.execute("CREATE TABLE pd (id INT PRIMARY KEY, v INT)", &[]).unwrap();
     db.execute("INSERT INTO pd SELECT g, g FROM generate_series(1, 200) g", &[]).unwrap();

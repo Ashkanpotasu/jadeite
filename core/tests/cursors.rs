@@ -1,7 +1,8 @@
 //! Kursory sesji: `DECLARE`, `FETCH`, `MOVE`, `CLOSE`, `WHERE CURRENT OF` i `refcursor` w PL/pgSQL (0.14.0, krok 26d).
 //! Zgodność z PostgreSQL sprawdza `data/postgres/cursors.sql`.
 
-use jadeite::{Db, Error, Rows, Session, SessionHandle, Transaction, Value};
+use jadeite::__ffi::SessionHandle;
+use jadeite::{Db, Error, Rows, Session, Transaction, Value};
 
 fn code(e: &Error) -> String {
     match e {

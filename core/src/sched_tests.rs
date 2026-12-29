@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use crate::storage::sim::SimDisk;
 use crate::sync::sched;
-use crate::{Db, Error, Options, SessionHandle, SyncMode, Value};
+use crate::sql::SessionHandle;
+use crate::{Db, Error, Options, SyncMode, Value};
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 type Task<'a> = Box<dyn FnOnce() + Send + 'a>;

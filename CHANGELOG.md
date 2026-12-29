@@ -8,6 +8,23 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [0.17.0] – unreleased
 
+### Changed
+
+- **Rust public API stabilization (29a, pre-1.0)**:
+  - Marked `Options`, `BackupOptions`, `RestoreOptions`, `ImportOptions`, `Imported`, `Skipped`, `StatementInfo`, `IndexInfo`, `IndexMethod`, `IndexPart`, `ColumnInfo`, `TreeStats`, `Restored`, `Notice`, `Error`, `SyncMode`, `Encryption`, `Until`, `RangeKind`, `RegKind`, and `BaseKind` as `#[non_exhaustive]` and added fluent builder methods (`new()` and setters) on `Options`, `BackupOptions`, and `RestoreOptions`.
+  - Moved internal FFI-only re-exports into `#[doc(hidden)] pub mod __ffi`, moved leaked codec/helper methods to `pub(crate)`, removed three dead `#[doc(hidden)]` helpers, hid `StatementInfo` routing fields behind `#[doc(hidden)]` accessors, and renamed colliding `#[doc(hidden)]` `ReadTransaction::describe`/`Transaction::describe` to `describe_for_ffi`.
+  - Promoted `Interrupt`, `Notice`, `collect_notices`, and `Db::is_encrypted` to the documented public API; re-exported `BaseKind`, `EnumLabel`, `Hstore`, `Ltree`, `Lquery`, and `Ltxtquery` at the crate root; added `EnumLabel::label()`.
+  - Changed `prune_archive` to take `Option<Password>` instead of `Option<&Password>`.
+  - Added ergonomic traits and helpers: `Debug` on `Db`, `Session`, `ReadTransaction`, `Transaction`, `Rows`, `Iter`, and FFI handles; `Display` + `std::error::Error` + `Eq` on `SqlError` (wired into `Error::source()`); `FromStr` on `Xml`, `BitString`, `Money`, `Vector`, `HalfVec`, and `SparseVec`; `Default` on `Until` and `Money`; `PartialEq` (bit-exact) on `Point`/`Rect`/`Line`/`Circle` and `Display` on `Rect`/`Line`/`Circle`; `Hash` across key value/metadata types (manual `Hash` + `Eq` on `Reg`); `From<f32>`/`From<Record>`/`From<Reg>` and `pub fn data_type()` on `Value`; `#[must_use]` on `Transaction`, `Db::{read, session, iter, range, prefix}`, `Session::read`, and `ImportOptions::continue_on_error`; `Session::indexes()`, `Row::{len, is_empty}`, `Array::len`, `TimeTz::new`, and `Password::new`; expanded compile-time `Send`/`Sync` assertions.
+  - Translated all public rustdoc to English (with zero warnings under `RUSTDOCFLAGS="-D warnings"`).
+- **Java public API stabilization (29a, pre-1.0)**:
+  - Added `JadeiteDataSource` (`javax.sql.DataSource`) exposing all 15 `JadeiteDriver` URL/TCP properties, `JadeiteServer.builder(port, dir)` (replacing the 6-argument constructor), `JadeiteServer.{maxConnections(), isRunning()}`, `--help` in `JadeiteServer.main`, and the 1-argument `JadeiteConnection.importDump(InputStream)` overload.
+  - Added `package-info.java` to all 7 public Java packages, translated all public Javadoc to English, fixed broken `{@link}` tags and stale comments, made `liquibase.JadeiteDatabase.PRODUCT_NAME` package-private, marked the 9 leaf Liquibase SPI classes `final`, and included `src/main/hibernate5` and `src/main/java22` sources in the release `sources.jar`.
+
+### Fixed
+
+- **Java API bugs (29a)**: `JadeiteImport.run` now rejects unknown `--flag` arguments with exit code `2` instead of creating a database named after the flag and handles `jdbc:jadeite:` case-insensitively; `RestoreTarget.toString()` no longer overflows `long` for far dates and `RestoreTarget` now implements `equals`/`hashCode`; `JadeiteConnection.copyOut` validates `out != null` before running SQL; `JadeiteServer` marks `serverSocket` `volatile`, validates port `0..65535`, and rejects empty passwords on non-loopback `bind`; `Engine.readNotifications` returns an unmodifiable list; `ImportResult.Skipped.isError()` is null-safe on `sqlState`; all 6 JDBC `Wrapper` implementations handle `null` without `NullPointerException`; `flyway.JadeiteDatabaseType.handlesJDBCUrl` is null-safe and case-insensitive.
+
 ## [0.16.0] – 2026-12-29
 
 **Upgrading from 0.15.0:** open the database with 0.16.0; no conversion is needed. Creating new GIN indexes or running `REINDEX` / `VACUUM` upgrades the file to format 32, which 0.15.0 cannot open, so make a backup first. Older GIN indexes (format ≤ 31) keep working without conversion until `REINDEX` upgrades them to compressed posting lists. Protocol version is bumped to 28 for streaming BLOBs.

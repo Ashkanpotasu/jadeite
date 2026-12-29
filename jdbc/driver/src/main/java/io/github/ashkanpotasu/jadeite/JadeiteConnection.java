@@ -39,13 +39,14 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 
 /**
- * Połączenie z bazą Jadeite. Poza metodami JDBC ma operacje na całej bazie: kopię zapasową online
- * ({@link #backupTo}), zmianę hasła i checkpoint. Dostęp przez {@code connection.unwrap(JadeiteConnection.class)}.
+ * JDBC connection to a Jadeite database, exposing database-level operations such as online backup
+ * ({@link #backupTo}), password rotation, checkpointing, {@code LISTEN}/{@code NOTIFY}, {@code COPY},
+ * and SQL dump import via {@code connection.unwrap(JadeiteConnection.class)}.
  *
- * <p>Transakcje jak w PostgreSQL (READ COMMITTED): po {@code setAutoCommit(false)} odczyty widzą dane
- * zatwierdzone przed każdą instrukcją, a transakcja pisząca zaczyna się przy pierwszej zmianie danych.
- * Pisarz jest jeden na bazę – drugi czeka do {@code busyTimeout}. SERIALIZABLE i REPEATABLE READ dają pełną
- * serializowalność. Po błędzie każda instrukcja daje 25P02 aż do {@code rollback()}.
+ * <p>Transaction semantics match PostgreSQL: under {@code READ COMMITTED} with {@code setAutoCommit(false)},
+ * each statement sees commits published before it started, and a writer is acquired lazily on the first write.
+ * {@code SERIALIZABLE} and {@code REPEATABLE READ} provide full serializability. After any SQL error,
+ * subsequent statements fail with SQLSTATE {@code 25P02} until {@code rollback()} or rollback to a savepoint.
  */
 public final class JadeiteConnection implements Connection {
     private static final Cleaner CLEANER = Cleaner.create();
@@ -127,48 +128,72 @@ public final class JadeiteConnection implements Connection {
     // ---- operacje Jadeite ----
 
     /**
-     * Spójna kopia zapasowa online do nowego pliku (istniejący plik = błąd), z tym samym szyfrowaniem i hasłem.
-     * Nie blokuje innych połączeń.
+     * Writes a consistent online backup to a new file at {@code target}, preserving encryption settings.
+     *
+     * @param target destination file path (must not already exist)
+     * @throws SQLException if the backup fails
      */
     public void backupTo(Path target) throws SQLException {
         engine.backup(handle(), target.toString(), 0, null);
     }
 
-    /** Kopia zapasowa bez szyfrowania (np. odszyfrowanie bazy przez kopię). */
+    /**
+     * Writes an unencrypted online backup to a new file at {@code target}.
+     *
+     * @param target destination file path (must not already exist)
+     * @throws SQLException if the backup fails
+     */
     public void backupUnencrypted(Path target) throws SQLException {
         engine.backup(handle(), target.toString(), 1, null);
     }
 
-    /** Kopia zapasowa zaszyfrowana nowym kluczem chronionym tym hasłem (zaszyfrowanie bazy albo wymiana klucza). */
+    /**
+     * Writes an online backup encrypted with a fresh random data key wrapped by {@code password}.
+     *
+     * @param target   destination file path (must not already exist)
+     * @param password encryption password (non-null)
+     * @throws SQLException if the backup fails
+     */
     public void backupEncrypted(Path target, String password) throws SQLException {
         Objects.requireNonNull(password, "password");
         engine.backup(handle(), target.toString(), 2, password);
     }
 
-    /** Zmienia hasło zaszyfrowanej bazy (kolejne połączenia podają już nowe). */
+    /**
+     * Rotates the encryption password of an encrypted database.
+     *
+     * @param password new non-empty password (non-null)
+     * @throws SQLException if rotation fails
+     */
     public void changePassword(String password) throws SQLException {
         Objects.requireNonNull(password, "password");
         engine.changePassword(handle(), password);
     }
 
-    /** Przepisuje dziennik WAL do pliku bazy. */
+    /**
+     * Flushes committed WAL entries into the main database file.
+     *
+     * @throws SQLException if the checkpoint fails
+     */
     public void checkpoint() throws SQLException {
         engine.checkpoint(handle());
     }
 
     /**
-     * Wyłącza {@code keepAlive} nazwanej bazy w pamięci ({@code jdbc:jadeite:mem:nazwa}): otwarte połączenia działają dalej,
-     * a baza i jej dane znikają po zamknięciu ostatniego. Bez {@code keepAlive} nic nie zmienia. Nowe połączenie z
-     * {@code keepAlive=true} włącza je z powrotem – przy puli z tym kluczem w adresie trzeba ją potem zamknąć.
+     * Disables {@code keepAlive} for a named in-memory database so it is discarded once the last connection closes.
+     *
+     * @throws SQLException if the connection is closed or the operation fails
      */
     public void stopKeepAlive() throws SQLException {
         engine.stopKeepAlive(handle());
     }
 
     /**
-     * Numer ostatniej zatwierdzonej transakcji (rośnie o 1 z każdym commitem, który coś zmienił). Służy jako cel
-     * odtwarzania: {@link RestoreTarget#commit(long)}. Punkt przywracania tworzy SQL
-     * {@code SELECT pg_create_restore_point('nazwa')}.
+     * Returns the commit number of the latest committed transaction, usable as a target for
+     * {@link RestoreTarget#commit(long)}.
+     *
+     * @return latest commit number
+     * @throws SQLException if the connection is closed or the call fails
      */
     public long lastCommit() throws SQLException {
         return engine.lastCommit(handle());
@@ -177,21 +202,23 @@ public final class JadeiteConnection implements Connection {
     // ---- LISTEN / NOTIFY ----
 
     /**
-     * Powiadomienia, które przyszły od ostatniego wywołania na kanały wybrane przez {@code LISTEN kanał}, od najstarszego. Nie czeka:
-     * gdy nic nie przyszło, zwraca pustą listę.
+     * Returns pending notifications for subscribed {@code LISTEN} channels without waiting.
+     *
+     * @return unmodifiable list of notifications, oldest first
+     * @throws SQLException if the connection is closed or the call fails
      */
     public List<JadeiteNotification> getNotifications() throws SQLException {
         return engine.notifications(handle(), 0);
     }
 
     /**
-     * Jak {@link #getNotifications()}, ale gdy nic nie przyszło, czeka na pierwsze powiadomienie najwyżej {@code timeoutMillis}
-     * milisekund; po tym czasie zwraca pustą listę. {@code 0} = bez limitu, wartość ujemna = bez czekania (jak w sterowniku PostgreSQL).
+     * Returns pending notifications for subscribed {@code LISTEN} channels, waiting up to
+     * {@code timeoutMillis} milliseconds ({@code 0} = wait indefinitely, negative = do not wait).
+     * Notifications are delivered only between transactions.
      *
-     * <p>Powiadomienia przychodzą tylko między transakcjami: przy {@code setAutoCommit(false)} samo {@code LISTEN} też wymaga
-     * {@code commit()}. Do słuchania najlepiej mieć osobne połączenie i wątek, który woła tę metodę w pętli; połączenie z puli wróci do niej
-     * nadal słuchając (kończy to {@code UNLISTEN *}). Zamknięcie połączenia z innego wątku przerywa czekanie błędem 08003, a przerwanie
-     * wątku ({@link Thread#interrupt()}) kończy je pustą listą i zostawia znacznik przerwania.
+     * @param timeoutMillis maximum wait time in milliseconds
+     * @return unmodifiable list of notifications, oldest first
+     * @throws SQLException if the connection is closed or the call fails
      */
     public List<JadeiteNotification> getNotifications(int timeoutMillis) throws SQLException {
         if (timeoutMillis < 0) {
@@ -210,16 +237,30 @@ public final class JadeiteConnection implements Connection {
     // ---- COPY ----
 
     /**
-     * Wczytuje dane instrukcją {@code COPY tabela FROM STDIN}, np. {@code COPY osoby FROM STDIN (FORMAT csv, HEADER)}, i zwraca liczbę
-     * wstawionych wierszy. Dane w UTF-8; są czytane do końca strumienia i trzymane w pamięci, a strumienia ta metoda nie zamyka.
-     * Duży plik lepiej wczytać przez {@code COPY tabela FROM 'plik'}, bo wtedy silnik czyta go po kawałku.
+     * Loads UTF-8 data into a table using {@code COPY ... FROM STDIN} and returns the inserted row count.
+     * The caller remains responsible for closing {@code data}.
+     *
+     * @param sql  a {@code COPY ... FROM STDIN} statement
+     * @param data input stream supplying the copy payload
+     * @return number of rows inserted
+     * @throws SQLException if the statement fails
+     * @throws IOException  if reading from {@code data} fails
      */
     public long copyIn(String sql, InputStream data) throws SQLException, IOException {
         checkCopy(sql, "stdin");
         return copyIn(sql, data.readAllBytes());
     }
 
-    /** Jak {@link #copyIn(String, InputStream)}, z danymi jako tekst. */
+    /**
+     * Loads character data into a table using {@code COPY ... FROM STDIN} and returns the inserted row count.
+     * The caller remains responsible for closing {@code data}.
+     *
+     * @param sql  a {@code COPY ... FROM STDIN} statement
+     * @param data reader supplying the copy payload
+     * @return number of rows inserted
+     * @throws SQLException if the statement fails
+     * @throws IOException  if reading from {@code data} fails
+     */
     public long copyIn(String sql, Reader data) throws SQLException, IOException {
         checkCopy(sql, "stdin");
         StringWriter text = new StringWriter();
@@ -236,10 +277,17 @@ public final class JadeiteConnection implements Connection {
     }
 
     /**
-     * Zapisuje wynik {@code COPY ... TO STDOUT} do strumienia (UTF-8) i zwraca liczbę wierszy. Dane idą kawałkami, więc rozmiar wyniku
-     * nie ma znaczenia; strumienia ta metoda nie zamyka.
+     * Streams the UTF-8 output of {@code COPY ... TO STDOUT} to {@code out} and returns the exported row count.
+     * The caller remains responsible for closing {@code out}.
+     *
+     * @param sql a {@code COPY ... TO STDOUT} statement
+     * @param out destination stream (non-null)
+     * @return number of rows exported
+     * @throws SQLException if the statement fails
+     * @throws IOException  if writing to {@code out} fails
      */
     public long copyOut(String sql, OutputStream out) throws SQLException, IOException {
+        Objects.requireNonNull(out, "out");
         checkCopy(sql, "stdout");
         try (JadeiteStatement st = track(new JadeiteStatement(this))) {
             long count = 0;
@@ -255,8 +303,18 @@ public final class JadeiteConnection implements Connection {
         }
     }
 
-    /** Jak {@link #copyOut(String, OutputStream)}, z wynikiem jako tekst. */
+    /**
+     * Streams the output of {@code COPY ... TO STDOUT} as text to {@code out} and returns the exported row count.
+     * The caller remains responsible for closing {@code out}.
+     *
+     * @param sql a {@code COPY ... TO STDOUT} statement
+     * @param out destination writer (non-null)
+     * @return number of rows exported
+     * @throws SQLException if the statement fails
+     * @throws IOException  if writing to {@code out} fails
+     */
     public long copyOut(String sql, Writer out) throws SQLException, IOException {
+        Objects.requireNonNull(out, "out");
         checkCopy(sql, "stdout");
         try (JadeiteStatement st = track(new JadeiteStatement(this))) {
             long count = 0;
@@ -275,17 +333,28 @@ public final class JadeiteConnection implements Connection {
 
     // ---- skrypty i pliki pg_dump ----
 
-    /** Wczytuje plik jak {@link #importDump(Path, boolean)}, przerywając przy pierwszym błędzie. */
+    /**
+     * Imports a SQL script file, aborting on the first error.
+     *
+     * @param file path to the UTF-8 SQL script or plain-text {@code pg_dump} file
+     * @return import summary
+     * @throws SQLException if a SQL error occurs
+     * @throws IOException  if reading {@code file} fails
+     */
     public ImportResult importDump(Path file) throws SQLException, IOException {
         return importDump(file, false);
     }
 
     /**
-     * Wczytuje plik z {@code pg_dump} (zwykły format, czyli tekst SQL w UTF-8) albo inny skrypt SQL. Plik czyta sterownik, więc działa to
-     * także przez serwer. Całość jest jedną transakcją: w autocommit zatwierdzaną na końcu, inaczej częścią bieżącej.
+     * Imports a UTF-8 SQL script or plain-text {@code pg_dump} file in a single transaction
+     * (committed immediately in autocommit mode, or joining the active transaction otherwise).
+     * Unsupported privilege/replication statements are skipped and recorded in {@link ImportResult#skipped()}.
      *
-     * <p>Błąd wycofuje wszystko, a wyjątek podaje linię skryptu. Z {@code continueOnError} instrukcja, która się nie udała, jest
-     * pomijana i trafia do {@link ImportResult#skipped()}. Uprawnienia ({@code GRANT}, polityki) są pomijane zawsze, bo Jadeite nie ma ról.
+     * @param file            path to the SQL script file
+     * @param continueOnError if {@code true}, skip failing statements and report them instead of aborting
+     * @return import summary
+     * @throws SQLException if a SQL error occurs (unless {@code continueOnError} is {@code true})
+     * @throws IOException  if reading {@code file} fails
      */
     public ImportResult importDump(Path file, boolean continueOnError) throws SQLException, IOException {
         try (InputStream in = Files.newInputStream(file)) {
@@ -293,7 +362,29 @@ public final class JadeiteConnection implements Connection {
         }
     }
 
-    /** Jak {@link #importDump(Path, boolean)}, ze strumienia (np. {@code GZIPInputStream}); ta metoda go nie zamyka. */
+    /**
+     * Imports a UTF-8 SQL script from an input stream, aborting on the first error.
+     * The caller remains responsible for closing {@code script}.
+     *
+     * @param script input stream containing the SQL script (non-null)
+     * @return import summary
+     * @throws SQLException if a SQL error occurs
+     * @throws IOException  if reading from {@code script} fails
+     */
+    public ImportResult importDump(InputStream script) throws SQLException, IOException {
+        return importDump(script, false);
+    }
+
+    /**
+     * Imports a UTF-8 SQL script from an input stream (for example a {@code GZIPInputStream}).
+     * The caller remains responsible for closing {@code script}.
+     *
+     * @param script          input stream containing the SQL script (non-null)
+     * @param continueOnError if {@code true}, skip failing statements and report them instead of aborting
+     * @return import summary
+     * @throws SQLException if a SQL error occurs (unless {@code continueOnError} is {@code true})
+     * @throws IOException  if reading from {@code script} fails
+     */
     public ImportResult importDump(InputStream script, boolean continueOnError) throws SQLException, IOException {
         Objects.requireNonNull(script, "script");
         long h = handle();
@@ -423,7 +514,7 @@ public final class JadeiteConnection implements Connection {
         }
     }
 
-    /** Wywołanie procedury lub funkcji ({@code {call ...}}, {@code {? = call ...}}) oraz zwykły SQL (jak w Liquibase). */
+    /** Executes a procedure or function call ({@code {call ...}}, {@code {? = call ...}}) or plain SQL. */
     @Override
     public CallableStatement prepareCall(String sql) throws SQLException {
         checkOpen();
@@ -842,14 +933,14 @@ public final class JadeiteConnection implements Connection {
 
     @Override
     public <T> T unwrap(Class<T> iface) throws SQLException {
-        if (iface.isInstance(this)) {
+        if (iface != null && iface.isInstance(this)) {
             return iface.cast(this);
         }
-        throw new SQLException("not a wrapper for " + iface.getName(), "HY000");
+        throw new SQLException("not a wrapper for " + (iface == null ? "null" : iface.getName()), "HY000");
     }
 
     @Override
     public boolean isWrapperFor(Class<?> iface) {
-        return iface.isInstance(this);
+        return iface != null && iface.isInstance(this);
     }
 }

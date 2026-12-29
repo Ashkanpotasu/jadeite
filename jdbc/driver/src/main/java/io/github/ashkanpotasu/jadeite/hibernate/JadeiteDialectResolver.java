@@ -5,8 +5,7 @@ import org.hibernate.engine.jdbc.dialect.spi.DialectResolutionInfo;
 import org.hibernate.engine.jdbc.dialect.spi.DialectResolver;
 
 /**
- * Wybiera {@link JadeiteDialect} (Hibernate 6 i 7) albo {@code JadeiteHibernate5Dialect} dla połączeń z Jadeite. Hibernate znajduje
- * go przez {@code META-INF/services}.
+ * Selects {@link JadeiteDialect} (Hibernate 6/7) or {@code JadeiteHibernate5Dialect} (Hibernate 5.6) for Jadeite connections.
  */
 public final class JadeiteDialectResolver implements DialectResolver {
     private static final long serialVersionUID = 1L;

@@ -18,11 +18,11 @@ import org.jooq.conf.ParamType;
 import org.jooq.impl.DSL;
 
 /**
- * Wiązania jOOQ dopisujące rzutowanie SQL dla typów, które sterownik dostaje jako tekst
- * ({@code bit}, {@code vector}, {@code tsvector}, geometryczne, sieciowe, {@code money}, {@code jsonpath},
- * zakresy oraz typy rozszerzeń). Generator {@link JadeiteDatabase} wstawia je automatycznie do wygenerowanych klas.
+ * jOOQ bindings that add explicit SQL casts for types transferred as text ({@code bit}, {@code vector},
+ * {@code tsvector}, geometric, network, {@code money}, {@code jsonpath}, ranges, and extension types).
+ * Attached automatically by {@link JadeiteDatabase} during code generation.
  *
- * @param <T> typ kolumny po stronie jOOQ ({@code String} albo {@code Object})
+ * @param <T> jOOQ column type ({@code String} or {@code Object})
  */
 @SuppressWarnings("serial")
 public abstract class CastBinding<T> implements Binding<T, String> {
@@ -32,8 +32,10 @@ public abstract class CastBinding<T> implements Binding<T, String> {
     private final String sqlType;
 
     /**
-     * @param fromType klasa typu jOOQ odpowiadającego kolumnie
-     * @param sqlType  nazwa typu SQL używana w {@code cast(... as <typ>)}
+     * Creates a binding casting values to {@code sqlType}.
+     *
+     * @param fromType jOOQ column Java type
+     * @param sqlType  SQL type name used in {@code cast(... as <type>)}
      */
     protected CastBinding(Class<T> fromType, String sqlType) {
         this.fromType = fromType;
@@ -88,263 +90,263 @@ public abstract class CastBinding<T> implements Binding<T, String> {
         throw new SQLFeatureNotSupportedException();
     }
 
-    /** Wiązanie dla {@code bit} i {@code bit varying}; rzutowanie na {@code varbit} zachowuje wszystkie bity. */
+    /** Binding for {@code bit} and {@code bit varying}; casts to {@code varbit} to preserve all bits. */
     public static final class Bit extends CastBinding<String> {
-        /** Tworzy wiązanie dla typów bitowych. */
+        /** Creates a binding for bit string types. */
         public Bit() {
             super(String.class, "varbit");
         }
     }
 
-    /** Wiązanie dla {@code vector}. */
+    /** Binding for {@code vector}. */
     public static final class Vector extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code vector}. */
+        /** Creates a binding for {@code vector}. */
         public Vector() {
             super(Object.class, "vector");
         }
     }
 
-    /** Wiązanie dla {@code halfvec}. */
+    /** Binding for {@code halfvec}. */
     public static final class HalfVec extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code halfvec}. */
+        /** Creates a binding for {@code halfvec}. */
         public HalfVec() {
             super(Object.class, "halfvec");
         }
     }
 
-    /** Wiązanie dla {@code sparsevec}. */
+    /** Binding for {@code sparsevec}. */
     public static final class SparseVec extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code sparsevec}. */
+        /** Creates a binding for {@code sparsevec}. */
         public SparseVec() {
             super(Object.class, "sparsevec");
         }
     }
 
-    /** Wiązanie dla {@code tsvector}. */
+    /** Binding for {@code tsvector}. */
     public static final class TsVector extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code tsvector}. */
+        /** Creates a binding for {@code tsvector}. */
         public TsVector() {
             super(Object.class, "tsvector");
         }
     }
 
-    /** Wiązanie dla {@code tsquery}. */
+    /** Binding for {@code tsquery}. */
     public static final class TsQuery extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code tsquery}. */
+        /** Creates a binding for {@code tsquery}. */
         public TsQuery() {
             super(Object.class, "tsquery");
         }
     }
 
-    /** Wiązanie dla {@code point}. */
+    /** Binding for {@code point}. */
     public static final class Point extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code point}. */
+        /** Creates a binding for {@code point}. */
         public Point() {
             super(Object.class, "point");
         }
     }
 
-    /** Wiązanie dla {@code line}. */
+    /** Binding for {@code line}. */
     public static final class Line extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code line}. */
+        /** Creates a binding for {@code line}. */
         public Line() {
             super(Object.class, "line");
         }
     }
 
-    /** Wiązanie dla {@code lseg}. */
+    /** Binding for {@code lseg}. */
     public static final class Lseg extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code lseg}. */
+        /** Creates a binding for {@code lseg}. */
         public Lseg() {
             super(Object.class, "lseg");
         }
     }
 
-    /** Wiązanie dla {@code box}. */
+    /** Binding for {@code box}. */
     public static final class Box extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code box}. */
+        /** Creates a binding for {@code box}. */
         public Box() {
             super(Object.class, "box");
         }
     }
 
-    /** Wiązanie dla {@code path}. */
+    /** Binding for {@code path}. */
     public static final class Path extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code path}. */
+        /** Creates a binding for {@code path}. */
         public Path() {
             super(Object.class, "path");
         }
     }
 
-    /** Wiązanie dla {@code polygon}. */
+    /** Binding for {@code polygon}. */
     public static final class Polygon extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code polygon}. */
+        /** Creates a binding for {@code polygon}. */
         public Polygon() {
             super(Object.class, "polygon");
         }
     }
 
-    /** Wiązanie dla {@code circle}. */
+    /** Binding for {@code circle}. */
     public static final class Circle extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code circle}. */
+        /** Creates a binding for {@code circle}. */
         public Circle() {
             super(Object.class, "circle");
         }
     }
 
-    /** Wiązanie dla {@code inet}. */
+    /** Binding for {@code inet}. */
     public static final class Inet extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code inet}. */
+        /** Creates a binding for {@code inet}. */
         public Inet() {
             super(Object.class, "inet");
         }
     }
 
-    /** Wiązanie dla {@code cidr}. */
+    /** Binding for {@code cidr}. */
     public static final class Cidr extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code cidr}. */
+        /** Creates a binding for {@code cidr}. */
         public Cidr() {
             super(Object.class, "cidr");
         }
     }
 
-    /** Wiązanie dla {@code macaddr}. */
+    /** Binding for {@code macaddr}. */
     public static final class MacAddr extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code macaddr}. */
+        /** Creates a binding for {@code macaddr}. */
         public MacAddr() {
             super(Object.class, "macaddr");
         }
     }
 
-    /** Wiązanie dla {@code macaddr8}. */
+    /** Binding for {@code macaddr8}. */
     public static final class MacAddr8 extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code macaddr8}. */
+        /** Creates a binding for {@code macaddr8}. */
         public MacAddr8() {
             super(Object.class, "macaddr8");
         }
     }
 
-    /** Wiązanie dla {@code money}. */
+    /** Binding for {@code money}. */
     public static final class Money extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code money}. */
+        /** Creates a binding for {@code money}. */
         public Money() {
             super(Object.class, "money");
         }
     }
 
-    /** Wiązanie dla {@code jsonpath}. */
+    /** Binding for {@code jsonpath}. */
     public static final class Jsonpath extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code jsonpath}. */
+        /** Creates a binding for {@code jsonpath}. */
         public Jsonpath() {
             super(Object.class, "jsonpath");
         }
     }
 
-    /** Wiązanie dla {@code int4range}. */
+    /** Binding for {@code int4range}. */
     public static final class Int4Range extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code int4range}. */
+        /** Creates a binding for {@code int4range}. */
         public Int4Range() {
             super(Object.class, "int4range");
         }
     }
 
-    /** Wiązanie dla {@code int8range}. */
+    /** Binding for {@code int8range}. */
     public static final class Int8Range extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code int8range}. */
+        /** Creates a binding for {@code int8range}. */
         public Int8Range() {
             super(Object.class, "int8range");
         }
     }
 
-    /** Wiązanie dla {@code numrange}. */
+    /** Binding for {@code numrange}. */
     public static final class NumRange extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code numrange}. */
+        /** Creates a binding for {@code numrange}. */
         public NumRange() {
             super(Object.class, "numrange");
         }
     }
 
-    /** Wiązanie dla {@code daterange}. */
+    /** Binding for {@code daterange}. */
     public static final class DateRange extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code daterange}. */
+        /** Creates a binding for {@code daterange}. */
         public DateRange() {
             super(Object.class, "daterange");
         }
     }
 
-    /** Wiązanie dla {@code tsrange}. */
+    /** Binding for {@code tsrange}. */
     public static final class TsRange extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code tsrange}. */
+        /** Creates a binding for {@code tsrange}. */
         public TsRange() {
             super(Object.class, "tsrange");
         }
     }
 
-    /** Wiązanie dla {@code tstzrange}. */
+    /** Binding for {@code tstzrange}. */
     public static final class TstzRange extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code tstzrange}. */
+        /** Creates a binding for {@code tstzrange}. */
         public TstzRange() {
             super(Object.class, "tstzrange");
         }
     }
 
-    /** Wiązanie dla {@code int4multirange}. */
+    /** Binding for {@code int4multirange}. */
     public static final class Int4Multirange extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code int4multirange}. */
+        /** Creates a binding for {@code int4multirange}. */
         public Int4Multirange() {
             super(Object.class, "int4multirange");
         }
     }
 
-    /** Wiązanie dla {@code int8multirange}. */
+    /** Binding for {@code int8multirange}. */
     public static final class Int8Multirange extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code int8multirange}. */
+        /** Creates a binding for {@code int8multirange}. */
         public Int8Multirange() {
             super(Object.class, "int8multirange");
         }
     }
 
-    /** Wiązanie dla {@code nummultirange}. */
+    /** Binding for {@code nummultirange}. */
     public static final class NumMultirange extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code nummultirange}. */
+        /** Creates a binding for {@code nummultirange}. */
         public NumMultirange() {
             super(Object.class, "nummultirange");
         }
     }
 
-    /** Wiązanie dla {@code datemultirange}. */
+    /** Binding for {@code datemultirange}. */
     public static final class DateMultirange extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code datemultirange}. */
+        /** Creates a binding for {@code datemultirange}. */
         public DateMultirange() {
             super(Object.class, "datemultirange");
         }
     }
 
-    /** Wiązanie dla {@code tsmultirange}. */
+    /** Binding for {@code tsmultirange}. */
     public static final class TsMultirange extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code tsmultirange}. */
+        /** Creates a binding for {@code tsmultirange}. */
         public TsMultirange() {
             super(Object.class, "tsmultirange");
         }
     }
 
-    /** Wiązanie dla {@code tstzmultirange}. */
+    /** Binding for {@code tstzmultirange}. */
     public static final class TstzMultirange extends CastBinding<Object> {
-        /** Tworzy wiązanie dla typu {@code tstzmultirange}. */
+        /** Creates a binding for {@code tstzmultirange}. */
         public TstzMultirange() {
             super(Object.class, "tstzmultirange");
         }
     }
 
     /**
-     * Wiązanie bez jawnej nazwy typu SQL dla typów rozszerzeń ({@code citext}, {@code hstore}, {@code ltree},
-     * {@code lquery}, {@code ltxtquery}) i zakresów użytkownika, które mogą leżeć w dowolnym schemacie.
-     * Wysyła wartość jako {@link Types#OTHER}, żeby baza sama rozpoznała docelowy typ.
+     * Binding without an explicit SQL type cast for extension types ({@code citext}, {@code hstore}, {@code ltree},
+     * {@code lquery}, {@code ltxtquery}) and user-defined ranges in arbitrary schemas.
+     * Sends values as {@link Types#OTHER} so the engine infers the target column type.
      */
     public static final class Untyped implements Binding<Object, String> {
         private static final long serialVersionUID = 1L;
 
-        /** Tworzy wiązanie dla wartości wysyłanych jako {@link Types#OTHER}. */
+        /** Creates a binding sending values as {@link Types#OTHER}. */
         public Untyped() {
         }
 
@@ -397,7 +399,7 @@ public abstract class CastBinding<T> implements Binding<T, String> {
         }
     }
 
-    /** Nazwa klasy wiązania dla wbudowanego typu albo typu pgvector; {@code null} dla pozostałych. */
+    /** Binding class name for a built-in or pgvector type, or {@code null} otherwise. */
     static String forBuiltIn(String schema, String udt) {
         Class<?> binding = null;
         if ("pg_catalog".equals(schema)) {

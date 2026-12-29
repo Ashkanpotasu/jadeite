@@ -19,7 +19,7 @@ const BASE_DIGITS: usize = 9;
 const MAX_INT_DIGITS: i64 = 131_072;
 const MAX_SCALE: usize = 16_383;
 
-/// Dokładna liczba dziesiętna. Porównanie jest liczbowe: `1.0 == 1.00`.
+/// Exact arbitrary-precision decimal number. Equality is numeric (`1.0 == 1.00`).
 #[derive(Debug, Clone, Default)]
 pub struct Numeric {
     neg: bool,
@@ -221,12 +221,12 @@ impl Numeric {
         self.scale == INFINITE
     }
 
-    /// `NaN` albo nieskończoność.
+    /// Returns `true` for `NaN` or infinity.
     pub fn is_special(&self) -> bool {
         self.scale >= INFINITE
     }
 
-    /// -1, 0 albo 1; `NaN` ma 0, więc pytaj o niego osobno.
+    /// Returns `-1`, `0`, or `1`. `NaN` returns `0`.
     fn signum(&self) -> i32 {
         match self {
             n if n.is_nan() || n.is_zero() => 0,
@@ -243,7 +243,7 @@ impl Numeric {
         self.neg
     }
 
-    /// Liczba cyfr po przecinku (0 dla `NaN` i nieskończoności).
+    /// Returns the number of fractional decimal digits (`0` for `NaN` and infinity).
     pub fn scale(&self) -> usize {
         if self.is_special() { 0 } else { self.scale as usize }
     }
@@ -512,7 +512,7 @@ fn div_half_up(a: &[u32], b: &[u32]) -> Vec<u32> {
 }
 
 impl Ord for Numeric {
-    /// `NaN` jest równy sobie i większy od wszystkiego, także od nieskończoności.
+    /// `NaN` compares equal to itself and greater than all other values, including infinity.
     fn cmp(&self, o: &Numeric) -> Ordering {
         if self.is_special() || o.is_special() {
             let rank = |n: &Numeric| if n.is_nan() { 2 } else if n.is_infinite() { n.signum() } else { 0 };

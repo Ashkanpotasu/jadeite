@@ -4,12 +4,12 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Wynik {@link JadeiteConnection#importDump}.
+ * Summary returned by {@link JadeiteConnection#importDump}.
  *
- * @param statements   ile instrukcji wykonano
- * @param rows         ile wierszy wstawiły, zmieniły i usunęły
- * @param skippedCount ile instrukcji pominięto
- * @param skipped      pominięte instrukcje po kolei, najwyżej 1000 pierwszych
+ * @param statements   number of statements executed
+ * @param rows         number of rows inserted, updated, or deleted
+ * @param skippedCount total number of statements skipped
+ * @param skipped      up to the first 1,000 skipped statements in order
  */
 public record ImportResult(long statements, long rows, long skippedCount, List<Skipped> skipped) {
     public ImportResult {
@@ -17,17 +17,21 @@ public record ImportResult(long statements, long rows, long skippedCount, List<S
     }
 
     /**
-     * Instrukcja, której nie wykonano.
+     * A statement skipped during script import.
      *
-     * @param line      linia skryptu (od 1)
-     * @param statement początek instrukcji
-     * @param sqlState  kod błędu albo {@code 00000}, gdy instrukcja nic by w Jadeite nie zmieniła (np. {@code GRANT})
-     * @param reason    powód
+     * @param line      1-based script line number
+     * @param statement leading excerpt of the statement text
+     * @param sqlState  SQLSTATE code, or {@code 00000} if intentionally ignored
+     * @param reason    reason why the statement was skipped
      */
     public record Skipped(long line, String statement, String sqlState, String reason) {
-        /** Czy to błąd, a nie instrukcja pominięta celowo. */
+        /**
+         * Returns whether this entry represents an error rather than an intentionally ignored statement.
+         *
+         * @return {@code true} if {@code sqlState} is non-null and not {@code 00000}
+         */
         public boolean isError() {
-            return !sqlState.equals("00000");
+            return sqlState != null && !sqlState.equals("00000");
         }
     }
 

@@ -10,28 +10,32 @@ use crate::backup;
 use crate::sql::{self, Prepared, RoleSource, SessionHandle, Settings};
 use crate::{Db, Error, Notification, ReadTransaction, Result, Rows, StatementInfo, SyncMode, Transaction, Value};
 
-/// Sesja: wykonuje SQL jak [`Db`], ale pamięta ustawienia zmienione przez `SET`
-/// (np. `SET TIME ZONE 'Europe/Warsaw'`), aż do końca sesji albo `RESET`. Odpowiednik jednego
-/// połączenia z PostgreSQL – sterownik JDBC daje każdemu połączeniu osobną sesję.
+/// A SQL session that executes statements like [`Db`] while retaining `SET` configuration values
+/// (for example `SET TIME ZONE 'Europe/Warsaw'`) until reset or dropped.
 ///
 /// ```no_run
 /// # let db = jadeite::Db::open("app.jdt")?;
 /// let s = db.session();
 /// s.execute("SET hnsw.ef_search = 100", &[])?;
 /// let mut tx = s.begin()?;
-/// tx.execute("SET LOCAL hnsw.ef_search = 200", &[])?; // tylko do końca transakcji
+/// tx.execute("SET LOCAL hnsw.ef_search = 200", &[])?; // scoped to this transaction
 /// tx.commit()?;
 /// assert_eq!(s.query("SHOW hnsw.ef_search", &[])?.next().unwrap()?[0], "100".into());
 /// # Ok::<(), jadeite::Error>(())
 /// ```
 ///
-/// `SET` w transakcji z sesji ([`Session::begin`]) wycofuje rollback, `SET LOCAL` obowiązuje do końca
-/// transakcji, a poza nią nic nie zmienia (jak w PostgreSQL). Klon sesji dzieli z nią ustawienia.
+/// Cloning a `Session` shares its underlying settings state.
 #[derive(Clone)]
 pub struct Session<'db> {
     handle: SessionHandle,
     /// Za uchwytem: pola znikają po kolei, a sprzątać można dopiero, gdy sesji już nie ma.
     db: Tidy<'db>,
+}
+
+impl std::fmt::Debug for Session<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session").finish_non_exhaustive()
+    }
 }
 
 /// Baza sesji; z końcem sesji od razu usuwa jej tabele tymczasowe, o ile nikt inny akurat nie pisze.
@@ -53,18 +57,18 @@ impl Drop for Tidy<'_> {
 }
 
 impl Db {
-    /// Nowa sesja z domyślnymi ustawieniami.
+    /// Opens a new session with default settings.
+    #[must_use]
     pub fn session(&self) -> Session<'_> {
         let handle = SessionHandle::default();
         handle.belongs_to(self.pager.sync_mode(), &self.hub);
         self.attach(&handle)
     }
 
-    /// Sesja roli `role` z `CREATE ROLE ... LOGIN PASSWORD '...'`: ma tylko jej uprawnienia, a jej ustawieniami domyślnymi są te z
-    /// `ALTER ROLE ... SET`. Błędy jak w PostgreSQL: złe hasło, minione `VALID UNTIL` albo nieznana rola → `28P01`, rola bez `LOGIN` → `28000`,
-    /// pełny `CONNECTION LIMIT` → `53300`, brak prawa `CONNECT` do bazy → `42501`. Trwa ok. 0,1 s, bo tyle ma kosztować zgadywanie hasła.
-    ///
-    /// To ochrona przed błędem i przed użytkownikiem aplikacji, nie przed samą aplikacją: kto ma w ręku [`Db`], może wziąć [`Db::session`].
+    /// Opens a session authenticated as `role` (`CREATE ROLE ... LOGIN PASSWORD '...'`).
+    /// Applies the role's privileges and `ALTER ROLE ... SET` defaults. Errors match PostgreSQL
+    /// SQLSTATE codes (`28P01` bad password/expired/unknown, `28000` no LOGIN, `53300` connection limit,
+    /// `42501` no CONNECT privilege). Verification takes ~0.1 s (Argon2id).
     ///
     /// ```
     /// let db = jadeite::Db::memory()?;
@@ -100,7 +104,7 @@ pub fn refuse_login(role: &str, password: &str) -> Error {
 }
 
 impl<'db> Session<'db> {
-    /// Jak [`Db::execute`]; przyjmuje też `SET` i `RESET`.
+    /// Executes a SQL statement in this session (including `SET` and `RESET`). See [`Db::execute`].
     pub fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
         let p = self.db.sql.prepare(sql, params)?;
         if p.is_session_command() && !p.is_select() {
@@ -160,7 +164,7 @@ impl<'db> Session<'db> {
         p.session_command_in(&self.handle, self.db.pager.sync_mode(), self.db.sql.role_source(&mut snap.view()))
     }
 
-    /// Jak [`Db::query`]; przyjmuje też `SHOW`.
+    /// Executes a query in this session (including `SHOW`). See [`Db::query`].
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows<'db>> {
         let p = self.db.sql.prepare(sql, params)?;
         if p.is_session_command() {
@@ -196,29 +200,28 @@ impl<'db> Session<'db> {
         Ok(result?.1)
     }
 
-    /// Transakcja pisząca z ustawieniami tej sesji – patrz [`Db::begin`].
+    /// Starts a write transaction bound to this session's settings. See [`Db::begin`].
     pub fn begin(&self) -> Result<Transaction<'db>> {
         self.begin_within(None)
     }
 
-    /// Jak [`begin`](Session::begin), ale bez czekania – patrz [`Db::try_begin`].
+    /// Like [`Session::begin`], but returns [`Error::Busy`] immediately if another writer is active.
     pub fn try_begin(&self) -> Result<Transaction<'db>> {
         self.begin_within(Some(Duration::ZERO))
     }
 
-    /// Transakcja pisząca, która między instrukcjami oddaje pisarza innym ([`Options::concurrent_writes`](crate::Options::concurrent_writes)).
-    /// Działa jak READ COMMITTED w PostgreSQL: każda instrukcja widzi własne zmiany transakcji i wszystko, co inni zdążyli zatwierdzić,
-    /// a zmieniony wiersz jest zajęty do końca transakcji. Kto chce go zmienić, czeka; dwie transakcje, które czekają na siebie nawzajem,
-    /// dają błąd `40P01`. Bez tej opcji to samo co [`begin`](Session::begin).
+    /// Starts a concurrent write transaction when [`Options::concurrent_writes`](crate::Options::concurrent_writes) is enabled.
+    /// Each statement releases the writer lock between statements while holding row locks until commit or rollback.
+    /// Falls back to [`Session::begin`] when `concurrent_writes` is `false`.
     ///
     /// ```
     /// use jadeite::{Db, Options};
-    /// let db = Db::memory_with(Options { concurrent_writes: true, ..Options::default() })?;
+    /// let db = Db::memory_with(Options::new().concurrent_writes(true))?;
     /// db.execute("CREATE TABLE t (id INT PRIMARY KEY)", &[])?;
     /// let (a, b) = (db.session(), db.session());
     /// let (mut first, mut second) = (a.begin_concurrent()?, b.begin_concurrent()?);
     /// first.execute("INSERT INTO t VALUES (1)", &[])?;
-    /// second.execute("INSERT INTO t VALUES (2)", &[])?; // nie czeka na pierwszą
+    /// second.execute("INSERT INTO t VALUES (2)", &[])?; // does not wait for `first`
     /// first.commit()?;
     /// second.commit()?;
     /// # Ok::<(), jadeite::Error>(())
@@ -233,12 +236,6 @@ impl<'db> Session<'db> {
         let mut tx = Transaction::new(view, self.db.0, owner).concurrent();
         tx.scope = Scope::Session { handle: self.handle.clone(), owns };
         Ok(tx)
-    }
-
-    /// Czy transakcje oddają pisarza między instrukcjami?
-    #[doc(hidden)]
-    pub fn writes_concurrently(&self) -> bool {
-        self.db.locks.concurrent
     }
 
     /// Transakcja należy do bloku sesji: blokady wierszy założone w nim wcześniej są jej własne.
@@ -306,8 +303,9 @@ impl<'db> Session<'db> {
         }
     }
 
-    /// Powiadomienia z kanałów, których sesja słucha (`LISTEN kanał`), od najstarszego. Gdy nic nie przyszło, czeka najwyżej `wait`
-    /// (zero = bez czekania), a potem zwraca pustą listę. W trakcie transakcji tej sesji nic nie przychodzi, jak w PostgreSQL.
+    /// Receives pending notifications for channels subscribed with `LISTEN`, oldest first.
+    /// Waits up to `wait` if none are queued (`Duration::ZERO` returns immediately).
+    /// Notifications are not delivered while this session has an open transaction.
     ///
     /// ```
     /// use std::time::Duration;
@@ -323,14 +321,20 @@ impl<'db> Session<'db> {
         self.handle.mailbox().take(wait)
     }
 
-    /// Transakcja czytająca z ustawieniami tej sesji – patrz [`Db::read`].
+    /// Opens a read transaction bound to this session's settings. See [`Db::read`].
+    #[must_use]
     pub fn read(&self) -> ReadTransaction<'db> {
         let mut r = self.db.read();
         r.session = Some(self.handle.clone());
         r
     }
 
-    /// Jak [`Db::describe`].
+    /// Lists indexes visible in this session (including primary keys).
+    pub fn indexes(&self) -> Result<Vec<crate::IndexInfo>> {
+        self.read().indexes()
+    }
+
+    /// Describes a SQL statement without executing it. See [`Db::describe`].
     pub fn describe(&self, sql: &str) -> Result<StatementInfo> {
         self.db.describe(sql)
     }

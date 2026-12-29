@@ -35,6 +35,12 @@ pub struct BlobBuffer {
     threshold: usize,
 }
 
+impl std::fmt::Debug for BlobBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlobBuffer").field("encrypted", &self.encrypted).finish_non_exhaustive()
+    }
+}
+
 fn create_temp_file() -> Result<(File, PathBuf)> {
     let dir = std::env::temp_dir();
     let pid = std::process::id();

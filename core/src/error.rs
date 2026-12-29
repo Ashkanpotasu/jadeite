@@ -1,54 +1,56 @@
 use std::fmt;
 use std::io;
 
-/// Błędy zwracane przez bazę.
+/// Errors returned by the database.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum Error {
-    /// Błąd systemu plików.
+    /// Filesystem I/O error.
     Io(io::Error),
-    /// Plik jest uszkodzony (zła suma kontrolna, niepoprawna struktura) albo nie jest bazą Jadeite.
+    /// File corruption (bad checksum, invalid structure) or unrecognized file format.
     Corruption(String),
-    /// Klucz przekracza [`crate::MAX_KEY_SIZE`].
+    /// Key exceeds [`crate::MAX_KEY_SIZE`].
     KeyTooLarge { len: usize, max: usize },
-    /// Wartość przekracza [`crate::MAX_VALUE_SIZE`].
+    /// Value exceeds [`crate::MAX_VALUE_SIZE`].
     ValueTooLarge { len: usize, max: usize },
-    /// Plik jest już otwarty przez inny proces lub inną instancję `Db`.
+    /// Database file is already locked by another process or `Db` instance.
     Locked,
-    /// Transakcja została wycofana po błędzie zapisu lub uszkodzeniu danych;
-    /// trzeba rozpocząć nową.
+    /// Transaction was aborted after a write error or corruption; start a new one.
     TransactionAborted,
-    /// Inna transakcja pisze dłużej niż `busy_timeout` – nie udało się rozpocząć zapisu.
+    /// Another transaction held the writer lock longer than `busy_timeout`.
     Busy,
-    /// Baza jest zaszyfrowana, a nie podano hasła (albo nowe hasło jest puste).
+    /// Database is encrypted and no password was provided (or the new password is empty).
     PasswordRequired,
+    /// Provided password is incorrect.
     WrongPassword,
-    /// Podano hasło, ale baza nie jest zaszyfrowana. Szyfrowanie wybiera się przy tworzeniu bazy.
+    /// Password was provided, but the database file is not encrypted.
     NotEncrypted,
-    /// Błąd SQL: składnia, nieznana tabela, naruszone ograniczenie itd.
+    /// SQL error (syntax, missing table, constraint violation, etc.).
     Sql(Box<SqlError>),
 }
 
-/// Szczegóły błędu SQL – kod, treść, opis, podpowiedź i pozycja takie, jakie podałby PostgreSQL.
+/// Details of a SQL error matching PostgreSQL fields (code, message, detail, hint, context, and position).
 ///
-/// `#[non_exhaustive]`: mogą dojść nowe pola (jak `hint` w 0.2.0); poza biblioteką błąd tworzy [`SqlError::new`].
-#[derive(Debug, Clone, PartialEq)]
+/// Marked `#[non_exhaustive]`; construct outside the crate via [`SqlError::new`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SqlError {
-    /// Pięcioznakowy kod SQLState, np. `23505` (naruszenie unikalności).
+    /// Five-character SQLSTATE code (for example `23505` for unique violation).
     pub code: &'static str,
+    /// Primary human-readable error message.
     pub message: String,
-    /// Dodatkowy opis, np. która wartość klucza się powtórzyła.
+    /// Additional context, such as the conflicting key value.
     pub detail: Option<String>,
-    /// Podpowiedź, co z tym zrobić (`HINT` w PostgreSQL), np. `Use DROP ... CASCADE to drop the dependent objects too.`
+    /// Suggested remediation (`HINT` in PostgreSQL).
     pub hint: Option<String>,
-    /// Miejsce błędu w treści funkcji, procedury albo wyzwalacza (`CONTEXT` w PostgreSQL).
+    /// Call stack or location inside a function, procedure, or trigger (`CONTEXT` in PostgreSQL).
     pub context: Option<String>,
-    /// Miejsce błędu w tekście SQL: numer znaku od 1.
+    /// 1-based character position in the SQL text, if available.
     pub position: Option<usize>,
 }
 
 impl SqlError {
-    /// Błąd z kodem i treścią, bez opisu, podpowiedzi, kontekstu i pozycji.
+    /// Creates a new `SqlError` with a SQLSTATE code and message.
     pub fn new(code: &'static str, message: impl Into<String>) -> SqlError {
         SqlError { code, message: message.into(), detail: None, hint: None, context: None, position: None }
     }
@@ -72,8 +74,17 @@ pub(crate) fn no_match(message: impl Into<String>) -> Error {
     sql_err("42883", message).with_hint(hint)
 }
 
+impl fmt::Display for SqlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (SQLSTATE {})", self.message, self.code)?;
+        self.detail.as_ref().map_or(Ok(()), |d| write!(f, ": {d}"))
+    }
+}
+
+impl std::error::Error for SqlError {}
+
 impl Error {
-    /// Kod SQLState (dla JDBC). Każdy błąd ma jakiś kod, nie tylko błędy SQL.
+    /// Returns the five-character SQLSTATE code corresponding to this error.
     pub fn sqlstate(&self) -> &'static str {
         match self {
             Error::Sql(e) => e.code,
@@ -152,10 +163,7 @@ impl fmt::Display for Error {
             Error::PasswordRequired => write!(f, "database encryption requires a non-empty password"),
             Error::WrongPassword => write!(f, "wrong database password"),
             Error::NotEncrypted => write!(f, "a password was given, but the database is not encrypted"),
-            Error::Sql(e) => {
-                write!(f, "{} (SQLSTATE {})", e.message, e.code)?;
-                e.detail.as_ref().map_or(Ok(()), |d| write!(f, ": {d}"))
-            }
+            Error::Sql(e) => write!(f, "{e}"),
         }
     }
 }
@@ -164,6 +172,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Io(e) => Some(e),
+            Error::Sql(e) => Some(e.as_ref()),
             _ => None,
         }
     }

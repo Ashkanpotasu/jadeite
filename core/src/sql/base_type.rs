@@ -9,29 +9,30 @@ use super::domain::{self, DomainMap};
 use super::lexer::{Tok, tokenize};
 use super::types::DataType;
 
-/// Który to typ. Liczba jest zapisem w pliku.
+/// Extension-provided base type. Numeric discriminant is persisted in the database file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum BaseKind {
-    /// Tekst porównywany bez wielkości liter.
+    /// Case-insensitive text (`citext`).
     Citext = 1,
-    /// Mapa par klucz–wartość z rozszerzenia `hstore`.
+    /// Key-value map (`hstore`).
     Hstore = 2,
-    /// Ścieżka etykiet z rozszerzenia `ltree`.
+    /// Hierarchical label path (`ltree`).
     Ltree = 3,
-    /// Wzorzec ścieżki etykiet z rozszerzenia `ltree`.
+    /// Label path pattern (`lquery`).
     Lquery = 4,
-    /// Zapytanie logiczne na etykietach z rozszerzenia `ltree`.
+    /// Boolean label query (`ltxtquery`).
     Ltxtquery = 5,
 }
 
 impl BaseKind {
-    pub const LIST: [BaseKind; 5] = [BaseKind::Citext, BaseKind::Hstore, BaseKind::Ltree, BaseKind::Lquery, BaseKind::Ltxtquery];
+    pub(crate) const LIST: [BaseKind; 5] = [BaseKind::Citext, BaseKind::Hstore, BaseKind::Ltree, BaseKind::Lquery, BaseKind::Ltxtquery];
 
-    pub fn code(self) -> u8 {
+    pub(crate) fn code(self) -> u8 {
         self as u8
     }
 
-    pub fn from_code(code: u32) -> Option<BaseKind> {
+    pub(crate) fn from_code(code: u32) -> Option<BaseKind> {
         BaseKind::LIST.into_iter().find(|k| *k as u32 == code)
     }
 
@@ -46,7 +47,7 @@ impl BaseKind {
     }
 
     /// `typcategory` w `pg_type`.
-    pub fn category(self) -> char {
+    pub(crate) fn category(self) -> char {
         match self {
             BaseKind::Citext => 'S',
             BaseKind::Hstore | BaseKind::Ltree | BaseKind::Lquery | BaseKind::Ltxtquery => 'U',
@@ -54,7 +55,7 @@ impl BaseKind {
     }
 
     /// Funkcja czytająca typ z tekstu, jak ją nazywa PostgreSQL.
-    pub fn input(self) -> &'static str {
+    pub(crate) fn input(self) -> &'static str {
         match self {
             BaseKind::Citext => "citextin",
             BaseKind::Hstore => "hstore_in",
@@ -65,7 +66,7 @@ impl BaseKind {
     }
 
     /// Numer typu tam, gdzie typy użytkownika szukają się po numerach (zależności); prawdziwe numery idą od 1 w górę.
-    pub fn id(self) -> u32 {
+    pub(crate) fn id(self) -> u32 {
         u32::MAX - self as u32
     }
 }

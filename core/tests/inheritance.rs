@@ -445,7 +445,7 @@ fn families_match_separate_tables() {
 #[test]
 fn changes_through_parent_and_child_wait_for_each_other() {
     for concurrent_writes in [false, true] {
-        let db = Db::memory_with(jadeite::Options { concurrent_writes, ..Default::default() }).unwrap();
+        let db = Db::memory_with(jadeite::Options::new().concurrent_writes(concurrent_writes)).unwrap();
         run(&db, &["CREATE TABLE p (id int PRIMARY KEY, n int)", "CREATE TABLE c (z int, PRIMARY KEY (id)) INHERITS (p)", "INSERT INTO p VALUES (1, 0)", "INSERT INTO c VALUES (2, 0, 0), (3, 0, 0)"]);
         std::thread::scope(|s| {
             for table in ["p", "p", "c"] {

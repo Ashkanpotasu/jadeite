@@ -67,12 +67,12 @@ const OVERFLOW_CAP: usize = PAGE_SIZE - 24;
 
 fn small_cache() -> Options {
     // mały cache wymusza ciągłe wyrzucanie stron; Normal = bez fsync przy każdym commicie
-    Options { cache_pages: 16, sync: SyncMode::Normal, ..Options::default() }
+    Options::new().cache_pages(16).sync(SyncMode::Normal)
 }
 
 /// Domyślny cache, ale bez fsync przy każdym commicie (tysiące commitów w teście).
 fn fast() -> Options {
-    Options { sync: SyncMode::Normal, ..Options::default() }
+    Options::new().sync(SyncMode::Normal)
 }
 
 fn collect(it: jadeite::Iter<'_>) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -516,7 +516,7 @@ fn compressed_values_match_reference_model() {
     let t = TempPath::new("compress-model");
     let mut model = BTreeMap::new();
     let mut rng = Rng(0xC0FFEE);
-    let options = |step: u64| Options { compression: (step / 700) % 3 != 2, ..small_cache() };
+    let options = |step: u64| small_cache().compression((step / 700) % 3 != 2);
     let mut db = Db::open_with(&t.0, options(0)).unwrap();
     for step in 0..3_500u64 {
         let key = format!("k{:03}", rng.below(120)).into_bytes();
@@ -560,7 +560,7 @@ fn compression_saves_space_and_can_be_disabled() {
     let mut sizes = Vec::new();
     for compression in [true, false] {
         let t = TempPath::new("compress-size");
-        let db = Db::open_with(&t.0, Options { compression, ..fast() }).unwrap();
+        let db = Db::open_with(&t.0, fast().compression(compression)).unwrap();
         let mut tx = db.begin().unwrap();
         for i in 0u32..2_000 {
             tx.put(&i.to_be_bytes(), &json_like(2_000, u64::from(i))).unwrap();
@@ -791,7 +791,7 @@ fn concurrent_transfers_keep_total_in_every_snapshot() {
     const TOTAL: i64 = ACCOUNTS as i64 * 1_000;
 
     let t = TempPath::new("bank");
-    let db = Arc::new(Db::open_with(&t.0, Options { cache_pages: 64, ..fast() }).unwrap());
+    let db = Arc::new(Db::open_with(&t.0, fast().cache_pages(64)).unwrap());
     let mut tx = db.begin().unwrap();
     for a in 0..ACCOUNTS {
         tx.put(&a.to_be_bytes(), &1_000i64.to_le_bytes()).unwrap();
@@ -889,7 +889,7 @@ fn reader_snapshot_is_stable_and_blocks_wal_reset() {
 fn second_writer_waits_then_gets_busy() {
     use std::time::Duration;
     let t = TempPath::new("busy");
-    let db = Db::open_with(&t.0, Options { busy_timeout: Duration::from_millis(100), ..fast() }).unwrap();
+    let db = Db::open_with(&t.0, fast().busy_timeout(Duration::from_millis(100))).unwrap();
     let mut tx = db.begin().unwrap();
     tx.put(b"a", b"1").unwrap();
     std::thread::scope(|s| {
@@ -928,7 +928,7 @@ fn group_commit_from_many_threads_is_durable() {
 }
 
 fn with_password(p: &str) -> Options {
-    Options { password: Some(p.into()), ..small_cache() }
+    small_cache().password(p)
 }
 
 #[test]
@@ -1054,7 +1054,7 @@ fn plain_database_rejects_password_and_foreign_wal() {
 #[test]
 fn backup_is_a_consistent_snapshot_during_writes() {
     let t = TempPath::new("backup-live");
-    let db = Db::open_with(&t.0, Options { cache_pages: 64, ..fast() }).unwrap();
+    let db = Db::open_with(&t.0, fast().cache_pages(64)).unwrap();
     db.put(b"count", &0u64.to_be_bytes()).unwrap();
     let copies: Vec<TempPath> = (0..6).map(|_| TempPath::new("backup-copy")).collect();
     let stop = std::sync::atomic::AtomicBool::new(false);
@@ -1104,7 +1104,11 @@ fn backup_can_keep_remove_or_change_encryption() {
     let marker = b"MARKER-visible-only-without-encryption";
     for source_password in [None, Some("źródło")] {
         let t = TempPath::new("backup-src");
-        let options = || Options { password: source_password.map(Into::into), ..fast() };
+        let options = || {
+            let mut o = fast();
+            o.password = source_password.map(Into::into);
+            o
+        };
         let db = Db::open_with(&t.0, options()).unwrap();
         db.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT UNIQUE)", &[]).unwrap();
         let mut tx = db.begin().unwrap();
@@ -1119,19 +1123,21 @@ fn backup_can_keep_remove_or_change_encryption() {
             (Encryption::Password("kopia".into()), Some("kopia")),
         ] {
             let c = TempPath::new("backup-dst");
-            db.backup_with(&c.0, BackupOptions { encryption: encryption.clone() }).unwrap();
+            db.backup_with(&c.0, BackupOptions::new().encryption(encryption.clone())).unwrap();
             let bytes = std::fs::read(&c.0).unwrap();
             let visible = bytes.windows(marker.len()).any(|w| w == marker);
             assert_eq!(visible, copy_password.is_none(), "{source_password:?} {encryption:?}");
             if let Some(p) = copy_password {
                 assert!(matches!(Db::open(&c.0), Err(Error::PasswordRequired)));
-                let wrong = Options { password: Some(format!("{p}x").into()), ..fast() };
+                let wrong = fast().password(format!("{p}x"));
                 assert!(matches!(Db::open_with(&c.0, wrong), Err(Error::WrongPassword)));
             } else {
-                let with = Options { password: Some("x".into()), ..fast() };
+                let with = fast().password("x");
                 assert!(matches!(Db::open_with(&c.0, with), Err(Error::NotEncrypted)));
             }
-            let copy = Db::open_with(&c.0, Options { password: copy_password.map(Into::into), ..fast() }).unwrap();
+            let mut co = fast();
+            co.password = copy_password.map(Into::into);
+            let copy = Db::open_with(&c.0, co).unwrap();
             copy.check_integrity().unwrap();
             assert_eq!(copy.get(b"m").unwrap(), Some(marker.to_vec()));
             let row = copy.query("SELECT count(*), max(id) FROM t WHERE v LIKE 'v1%'", &[]).unwrap().next().unwrap().unwrap();
@@ -1201,14 +1207,14 @@ fn backup_refuses_to_copy_corrupted_pages() {
 #[test]
 fn backup_after_password_change_uses_new_password() {
     let t = TempPath::new("backup-repass");
-    let db = Db::open_with(&t.0, Options { password: Some("stare".into()), ..fast() }).unwrap();
+    let db = Db::open_with(&t.0, fast().password("stare")).unwrap();
     db.put(b"k", b"v").unwrap();
     db.change_password("nowe").unwrap();
     let c = TempPath::new("backup-repass-copy");
     db.backup_to(&c.0).unwrap();
-    let old = Options { password: Some("stare".into()), ..fast() };
+    let old = fast().password("stare");
     assert!(matches!(Db::open_with(&c.0, old), Err(Error::WrongPassword)));
-    let copy = Db::open_with(&c.0, Options { password: Some("nowe".into()), ..fast() }).unwrap();
+    let copy = Db::open_with(&c.0, fast().password("nowe")).unwrap();
     assert_eq!(copy.get(b"k").unwrap(), Some(b"v".to_vec()));
 }
 
@@ -1248,12 +1254,10 @@ fn point_in_time_recovery_matches_model() {
     for password in [None, Some("tajne")] {
         let dir = TempDir::new("archive");
         let path = TempPath::new("pitr");
-        let options = || Options {
-            cache_pages: 16,
-            sync: SyncMode::Normal,
-            wal_archive: Some(dir.0.clone()),
-            password: password.map(Into::into),
-            ..Options::default()
+        let options = || {
+            let mut o = Options::new().cache_pages(16).sync(SyncMode::Normal).wal_archive(dir.0.clone());
+            o.password = password.map(Into::into);
+            o
         };
         let mut db = Db::open_with(&path.0, options()).unwrap();
         let mut rng = Rng(0x0008_E000 + u64::from(password.is_some()));
@@ -1316,15 +1320,16 @@ fn point_in_time_recovery_matches_model() {
 
         let restore = |until: jadeite::Until| {
             let target = TempPath::new("pitr-restored");
-            let r = jadeite::restore(&target.0, jadeite::RestoreOptions {
-                backup: backup.0.clone(),
-                archive: dir.0.clone(),
-                until,
-                password: password.map(Into::into),
-            });
+            let mut ro = jadeite::RestoreOptions::new(backup.0.clone(), dir.0.clone()).until(until);
+            ro.password = password.map(Into::into);
+            let r = jadeite::restore(&target.0, ro);
             (target, r)
         };
-        let open = |p: &TempPath| Db::open_with(&p.0, Options { password: password.map(Into::into), ..Options::default() }).unwrap();
+        let open = |p: &TempPath| {
+            let mut o = Options::new();
+            o.password = password.map(Into::into);
+            Db::open_with(&p.0, o).unwrap()
+        };
         for i in [0, 1, 2, states.len() / 2, states.len() - 2, states.len() - 1] {
             let (n, want) = &states[i];
             let (target, r) = restore(jadeite::Until::Commit(*n));
@@ -1355,12 +1360,9 @@ fn point_in_time_recovery_matches_model() {
             assert!(restore(jadeite::Until::Commit(start - 1)).1.is_err());
         }
         // istniejący cel nie jest nadpisywany
-        let r = jadeite::restore(&path.0, jadeite::RestoreOptions {
-            backup: backup.0.clone(),
-            archive: dir.0.clone(),
-            until: jadeite::Until::Latest,
-            password: password.map(Into::into),
-        });
+        let mut ro = jadeite::RestoreOptions::new(backup.0.clone(), dir.0.clone()).until(jadeite::Until::Latest);
+        ro.password = password.map(Into::into);
+        let r = jadeite::restore(&path.0, ro);
         assert!(matches!(r, Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::AlreadyExists), "{r:?}");
         // dziura w archiwum: brak środkowego segmentu
         let segments = dir.segments();
@@ -1381,16 +1383,13 @@ fn point_in_time_recovery_matches_model() {
         let db = open(&path);
         let backup2 = TempPath::new("pitr-backup2");
         db.backup_to(&backup2.0).unwrap();
-        let removed = jadeite::prune_archive(&dir.0, &backup2.0, password.map(Into::into).as_ref()).unwrap();
+        let removed = jadeite::prune_archive(&dir.0, &backup2.0, password.map(Into::into)).unwrap();
         assert!(removed >= 3, "{removed}");
         drop(db);
         let target = TempPath::new("pitr-after-prune");
-        let r = jadeite::restore(&target.0, jadeite::RestoreOptions {
-            backup: backup2.0.clone(),
-            archive: dir.0.clone(),
-            until: jadeite::Until::Latest,
-            password: password.map(Into::into),
-        });
+        let mut ro = jadeite::RestoreOptions::new(backup2.0.clone(), dir.0.clone()).until(jadeite::Until::Latest);
+        ro.password = password.map(Into::into);
+        let r = jadeite::restore(&target.0, ro);
         assert_eq!(r.unwrap().commit, last);
         assert_eq!(kv(&open(&target)), model);
         // stara kopia nie ma już segmentów: „do końca archiwum” = sama kopia, a konkretny cel – błąd
@@ -1406,7 +1405,7 @@ fn missing_wal_archive_directory_is_an_error_at_open() {
     let dir = TempDir::new("archive-check");
     let path = TempPath::new("archive-check");
     let missing = dir.0.join("missing");
-    let open = |archive: &std::path::Path| Db::open_with(&path.0, Options { wal_archive: Some(archive.into()), ..Options::default() });
+    let open = |archive: &std::path::Path| Db::open_with(&path.0, Options::new().wal_archive(archive));
     let error = |archive: &std::path::Path| match open(archive) {
         Err(Error::Io(e)) => (e.kind(), e.to_string()),
         Err(e) => panic!("{e}"),
@@ -1438,7 +1437,7 @@ fn missing_wal_archive_directory_is_an_error_at_open() {
 fn restore_points_from_sql() {
     let dir = TempDir::new("points");
     let path = TempPath::new("points");
-    let options = Options { sync: SyncMode::Normal, wal_archive: Some(dir.0.clone()), ..Options::default() };
+    let options = Options::new().sync(SyncMode::Normal).wal_archive(dir.0.clone());
     let db = Db::open_with(&path.0, options).unwrap();
     let ids = |db: &Db| -> Vec<i64> {
         db.query("SELECT id FROM t ORDER BY id", &[]).unwrap().map(|r| r.unwrap()[0].as_i64().unwrap()).collect()
@@ -1483,12 +1482,7 @@ fn restore_points_from_sql() {
 
     let restore = |name: &str| {
         let target = TempPath::new("points-restored");
-        let r = jadeite::restore(&target.0, jadeite::RestoreOptions {
-            backup: backup.0.clone(),
-            archive: dir.0.clone(),
-            until: jadeite::Until::Point(name.into()),
-            password: None,
-        });
+        let r = jadeite::restore(&target.0, jadeite::RestoreOptions::new(backup.0.clone(), dir.0.clone()).until(jadeite::Until::Point(name.into())));
         (target, r)
     };
     for (name, want) in [("po_dwa", vec![1, 2]), ("w_tx", vec![1, 2, 3]), ("wycofany", vec![1, 2, 3, 4])] {
@@ -1562,8 +1556,8 @@ fn memory_databases_are_separate_and_temporary() {
 #[test]
 fn memory_database_rejects_password_and_wal_archive() {
     for options in [
-        Options { password: Some("x".into()), ..Options::default() },
-        Options { wal_archive: Some(std::env::temp_dir()), ..Options::default() },
+        Options::new().password("x"),
+        Options::new().wal_archive(std::env::temp_dir()),
     ] {
         match Db::memory_with(options) {
             Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput),
@@ -1577,7 +1571,7 @@ fn memory_database_rejects_password_and_wal_archive() {
 fn memory_database_concurrent_transfers() {
     use std::sync::Arc;
     const ACCOUNTS: u64 = 10;
-    let db = Arc::new(Db::memory_with(Options { cache_pages: 32, ..Options::default() }).unwrap());
+    let db = Arc::new(Db::memory_with(Options::new().cache_pages(32)).unwrap());
     for a in 0..ACCOUNTS {
         db.put(&a.to_be_bytes(), &100i64.to_le_bytes()).unwrap();
     }
@@ -1723,7 +1717,7 @@ fn backup_to_works_in_sql() {
         assert_eq!(copy.query("SELECT count(*) FROM t", &[]).unwrap().next().unwrap().unwrap()[0], 1i64.into());
     }
     let info = db.describe("BACKUP TO $1").unwrap();
-    assert!(info.backup && !info.writes && !info.returns_rows && info.params == 1, "{info:?}");
+    assert!(info.backup() && !info.writes && !info.returns_rows && info.params == 1, "{info:?}");
     let existing = db.execute(&quoted, &[]).unwrap_err();
     assert!(matches!(&existing, Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists), "{existing:?}");
     let missing = db.execute("BACKUP TO '/no/such/directory/x.jdt'", &[]).unwrap_err();
@@ -1798,4 +1792,81 @@ fn cancelled_backup_leaves_no_file() {
     interrupt.reset();
     interrupt.run(None, || db.execute(&sql, &[])).unwrap();
     assert!(c.0.exists());
+}
+
+#[test]
+fn api_29a_surface() {
+    use jadeite::{
+        Array, BitString, Circle, DataType, Error, HalfVec, Interrupt, Line, Money, Password, Point, Rect, SparseVec, TimeTz, Value, Vector, Xml,
+        collect_notices,
+    };
+    use std::error::Error as StdError;
+    use std::str::FromStr;
+
+    let db = Db::memory().unwrap();
+    assert!(!db.is_encrypted());
+    assert!(format!("{db:?}").contains("Db"));
+    db.execute("CREATE TABLE items (id INT PRIMARY KEY, name TEXT)", &[]).unwrap();
+    let s = db.session();
+    assert!(format!("{s:?}").contains("Session"));
+    assert_eq!(s.indexes().unwrap().len(), 1);
+    assert!(format!("{:?}", db.read()).contains("ReadTransaction"));
+
+    let row = db.query("SELECT id, name FROM items", &[]).unwrap();
+    assert!(format!("{row:?}").contains("Rows"));
+    db.execute("INSERT INTO items VALUES (1, 'ok')", &[]).unwrap();
+    let r = db.query("SELECT id, name FROM items", &[]).unwrap().next().unwrap().unwrap();
+    assert_eq!(r.len(), 2);
+    assert!(!r.is_empty());
+
+    let arr = Array::new(DataType::Integer, vec![1.into(), 2.into()]);
+    assert_eq!(arr.len(), 2);
+
+    let pw = Password::new("secret");
+    assert_eq!(format!("{pw:?}"), "Password(***)");
+    assert!(TimeTz::new(1_000_000, 3600).is_ok());
+    assert!(TimeTz::new(-1, 0).is_err());
+
+    let err = db.query("SELECT * FROM no_such_table", &[]).unwrap_err();
+    assert!(matches!(err, Error::Sql(_)));
+    assert!(err.source().is_some());
+    assert!(err.source().unwrap().to_string().contains("42P01"));
+
+    let v_f32: Value = 1.5_f32.into();
+    assert_eq!(v_f32.data_type(), Some(DataType::Real));
+    assert_eq!(Value::Null.data_type(), None);
+
+    let _xml = Xml::from_str("<a/>").unwrap();
+    let _bits = BitString::from_str("1010").unwrap();
+    assert_eq!(Money::default().0, 0);
+    let _money = Money::from_str("$12.34").unwrap();
+    let _vec = Vector::from_str("[1,2,3]").unwrap();
+    let _hvec = HalfVec::from_str("[1,2]").unwrap();
+    let _svec = SparseVec::from_str("{1:2.5}/4").unwrap();
+
+    let p = Point { x: 1.0, y: 2.0 };
+    assert_eq!(p, Point { x: 1.0, y: 2.0 });
+    assert_eq!(p.to_string(), "(1,2)");
+    let rect = Rect { high: Point { x: 3.0, y: 4.0 }, low: p };
+    assert_eq!(rect, Rect { high: Point { x: 3.0, y: 4.0 }, low: p });
+    assert_eq!(rect.to_string(), "(3,4),(1,2)");
+    let line = Line { a: 1.0, b: -1.0, c: 0.0 };
+    assert_eq!(line, Line { a: 1.0, b: -1.0, c: 0.0 });
+    assert_eq!(line.to_string(), "{1,-1,0}");
+    let circle = Circle { center: p, radius: 5.0 };
+    assert_eq!(circle, Circle { center: p, radius: 5.0 });
+    assert_eq!(circle.to_string(), "<(1,2),5>");
+
+    let (res, notices) = collect_notices(|| {
+        db.execute("CREATE FUNCTION f_note() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'hi'; RETURN 7; END; $$", &[]).unwrap();
+        db.query("SELECT f_note()", &[]).unwrap().next().unwrap().unwrap()[0].as_i64()
+    });
+    assert_eq!(res, Some(7));
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].message, "hi");
+
+    let cancel = std::sync::Arc::new(Interrupt::default());
+    cancel.reset();
+    let out = cancel.run(None, || db.query("SELECT 42", &[]).unwrap().next().unwrap().unwrap()[0].as_i64());
+    assert_eq!(out, Some(42));
 }

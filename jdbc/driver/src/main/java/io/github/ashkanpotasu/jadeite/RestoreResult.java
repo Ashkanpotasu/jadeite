@@ -3,10 +3,10 @@ package io.github.ashkanpotasu.jadeite;
 import java.time.Instant;
 
 /**
- * Wynik {@link JadeiteDriver#restore}.
+ * Summary returned by {@link JadeiteDriver#restore}.
  *
- * @param commit  numer ostatniej transakcji w odtworzonej bazie
- * @param time    chwila jej zatwierdzenia albo {@code null}, gdy z archiwum nie zastosowano niczego
- * @param applied ile transakcji zastosowano z archiwum
+ * @param commit  commit number of the last transaction in the restored database
+ * @param time    commit timestamp of the last applied transaction, or {@code null} if none were replayed
+ * @param applied number of transactions replayed from the WAL archive
  */
 public record RestoreResult(long commit, Instant time, long applied) {}

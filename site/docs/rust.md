@@ -28,7 +28,7 @@ tx.commit()?;                                // dropping tx without commit rolls
 `db.execute` and `db.query` commit on their own. A second writer waits up to `Options::busy_timeout` (10 seconds by default) and then gets
 `Error::Busy`.
 
-With `Options { concurrent_writes: true, .. }` transactions started by `Session::begin_concurrent()` can write at the same time (0.13.0). They wait for each other only over the same rows and unique values;
+With `Options::new().concurrent_writes(true)` transactions started by `Session::begin_concurrent()` can write at the same time (0.13.0). They wait for each other only over the same rows and unique values;
 `db.begin()` still has the database to itself.
 
 ### Sessions
@@ -94,8 +94,9 @@ Without `continue_on_error` the first error undoes the whole file. `Session` and
 ```rust
 use jadeite::{Db, Options};
 
-let options = Options { password: Some("secret".into()), ..Options::default() };
+let options = Options::new().password("secret");
 let db = Db::open_with("app.jdt", options)?; // a new database with a password is encrypted, with its log
+db.is_encrypted();                           // true
 db.change_password("new secret")?;           // takes a moment, whatever the size of the database
 ```
 
@@ -108,7 +109,7 @@ use jadeite::{BackupOptions, Encryption};
 
 db.backup_to("backup.jdt")?;                 // one consistent moment; others keep reading and writing
 // a copy encrypted with a new key; also the way to encrypt an existing database
-db.backup_with("encrypted.jdt", BackupOptions { encryption: Encryption::Password("secret".into()) })?;
+db.backup_with("encrypted.jdt", BackupOptions::new().encryption(Encryption::Password("secret".into())))?;
 ```
 
 ## Point-in-time recovery
@@ -119,19 +120,18 @@ A backup and an archive of the write-ahead log can restore any moment after the 
 use jadeite::{Db, Options, RestoreOptions, Until};
 
 std::fs::create_dir_all("archive")?;         // the directory must exist
-let db = Db::open_with("app.jdt", Options { wal_archive: Some("archive".into()), ..Options::default() })?;
+let db = Db::open_with("app.jdt", Options::new().wal_archive("archive"))?;
 db.backup_to("start.jdt")?;                  // recovery starts from this backup
 db.query("SELECT pg_create_restore_point('before-migration')", &[])?;
 let number = db.last_commit();               // number of the last transaction
 // ... changes ...
 db.checkpoint()?;                            // writes committed transactions to the archive (also happens automatically)
 
-jadeite::restore("restored.jdt", RestoreOptions {
-    backup: "start.jdt".into(),
-    archive: "archive".into(),
-    until: Until::Point("before-migration".into()), // or Until::Time(t), Until::Commit(number), Until::Latest
-    password: None,
-})?;
+jadeite::restore(
+    "restored.jdt",
+    RestoreOptions::new("start.jdt", "archive")
+        .until(Until::Point("before-migration".into())), // or Until::Time(t), Until::Commit(number), Until::Latest
+)?;
 
 db.backup_to("newer.jdt")?;
 jadeite::prune_archive("archive", "newer.jdt", None)?; // removes segments older than the newer backup

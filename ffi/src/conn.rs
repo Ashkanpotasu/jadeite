@@ -16,8 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use jadeite::__ffi::{Description, Loader, Prepared, RowLock, RowsEnums, RowsZone, SavepointCommand, SessionHandle, Settled, SettingsMark, check_interrupt, refuse_login};
 use jadeite::{
-    ColumnInfo, Db, Description, Error, IndexInfo, Options, ReadTransaction, Row, RowLock, Rows, RowsEnums, RowsZone, SavepointCommand, SessionHandle, Settled, SettingsMark,
+    ColumnInfo, Db, Error, IndexInfo, Options, ReadTransaction, Row, Rows,
     StatementInfo, SyncMode, Transaction, Value,
 };
 use self_cell::self_cell;
@@ -162,9 +163,9 @@ pub struct Conn {
     settled: Settled,
     /// Opis ostatniej instrukcji: pochodzi wyłącznie z drzewa składni, więc ten sam tekst daje ten sam wynik.
     /// Sterownik wykonuje tę samą instrukcję tysiące razy (PreparedStatement) – bez szukania w pamięci instrukcji.
-    described: Option<(Box<str>, StatementInfo, Option<jadeite::Prepared>)>,
+    described: Option<(Box<str>, StatementInfo, Option<Prepared>)>,
     /// Skrypt, którego kawałki właśnie przychodzą ([`Conn::import_start`]).
-    import: Option<Box<jadeite::Loader>>,
+    import: Option<Box<Loader>>,
     /// Trwa wsad ([`Conn::set_batch`]).
     batch: bool,
     /// Ostatnie pole: pola znikają po kolei, a tabele tymczasowe da się usunąć dopiero po sesji ([`Link`]).
@@ -241,7 +242,7 @@ impl Conn {
         if self.writer.is_none() {
             self.begin_alone()?; // skrypt zmienia schemat i dużo danych
         }
-        self.import = Some(Box::new(jadeite::Loader::new(jadeite::ImportOptions::default().continue_on_error(continue_on_error))));
+        self.import = Some(Box::new(Loader::new(jadeite::ImportOptions::default().continue_on_error(continue_on_error))));
         Ok(())
     }
 
@@ -347,7 +348,7 @@ impl Conn {
     }
 
     /// Wykonuje pojedynczy wiersz wsadu JDBC, używając zapamiętanego `Prepared` w ramach jednej transakcji piszącej.
-    pub fn execute_batch_row(&mut self, sql: &str, params: &mut Params, cache: &mut Option<jadeite::Prepared>) -> Result<Outcome, Error> {
+    pub fn execute_batch_row(&mut self, sql: &str, params: &mut Params, cache: &mut Option<Prepared>) -> Result<Outcome, Error> {
         if !params.open.is_empty() || self.failed || self.writer.is_none() || self.import.is_some() {
             *cache = None;
             let owned = Params { values: std::mem::take(&mut params.values), open: std::mem::take(&mut params.open) };
@@ -355,7 +356,7 @@ impl Conn {
         }
         if cache.is_none() {
             let result = (|| -> Result<Option<Outcome>, Error> {
-                jadeite::check_interrupt()?;
+                check_interrupt()?;
                 let Some(w) = &mut self.writer else { return Ok(None) };
                 w.with_dependent_mut(|_, tx| {
                     let tx = tx.as_mut().ok_or(Error::TransactionAborted)?;
@@ -378,7 +379,7 @@ impl Conn {
             }
         }
         let result = (|| -> Result<Outcome, Error> {
-            jadeite::check_interrupt()?;
+            check_interrupt()?;
             let p = cache.as_ref().unwrap();
             let w = self.writer.as_mut().unwrap();
             w.with_dependent_mut(|_, tx| {
@@ -424,10 +425,10 @@ impl Conn {
             Err(_) if self.failed => return Err(aborted()),
             info => info?,
         };
-        if self.failed && !matches!(info.savepoint, Some(SavepointCommand::RollbackTo(_))) {
+        if self.failed && !matches!(info.savepoint(), Some(SavepointCommand::RollbackTo(_))) {
             return Err(aborted());
         }
-        if info.executes {
+        if info.executes() {
             let (text, values) = if let Some(w) = &mut self.writer {
                 w.with_dependent_mut(|_, tx| tx.as_mut().ok_or(Error::TransactionAborted)?.expand(sql, params))?
             } else if let Some(r) = &self.reader {
@@ -437,7 +438,7 @@ impl Conn {
             };
             return self.run(&text, &values);
         }
-        if let Some(command) = &info.savepoint {
+        if let Some(command) = info.savepoint() {
             if self.autocommit {
                 let what = match command {
                     SavepointCommand::Create(_) => "SAVEPOINT",
@@ -460,17 +461,17 @@ impl Conn {
             self.savepoint_command(command)?;
             return Ok(Outcome::Count(0));
         }
-        if info.backup && !self.autocommit {
+        if info.backup() && !self.autocommit {
             return Err(sql_error("25001", "BACKUP cannot run inside a transaction block"));
         }
         self.open_block();
-        jadeite::check_interrupt()?; // anulowana w kolejce do połączenia albo między instrukcjami wsadu
+        check_interrupt()?; // anulowana w kolejce do połączenia albo między instrukcjami wsadu
         // rola mogła powstać w tej transakcji, więc wybiera ją pisarz
-        if info.session && !(info.role && self.writer.is_some()) {
+        if info.session() && !(info.role() && self.writer.is_some()) {
             return self.session_command(sql, params, info);
         }
         if let Some(w) = &mut self.writer {
-            if !info.call && !info.returns_rows {
+            if !info.call() && !info.returns_rows {
                 let cached_p = self.described.as_ref().filter(|(s, _, _)| s.as_ref() == sql).and_then(|(_, _, p)| p.clone());
                 let (count, new_p) = w.with_dependent_mut(|_, tx| {
                     let tx = tx.as_mut().ok_or(Error::TransactionAborted)?;
@@ -492,18 +493,18 @@ impl Conn {
             }
             return w.with_dependent_mut(|_, tx| {
                 let tx = tx.as_mut().ok_or(Error::TransactionAborted)?;
-                if info.call {
+                if info.call() {
                     return Ok(called(tx.call(sql, params)?));
                 }
                 let rows = tx.query(sql, params)?;
                 Ok(Outcome::Rows(Cursor::Ready(rows)))
             });
         }
-        if info.constraints && self.read_only {
+        if info.constraints() && self.read_only {
             return Ok(Outcome::Count(0)); // bez zapisów nie ma czego odkładać
         }
         if info.writes && self.read_only {
-            let verb = match info.lock {
+            let verb = match info.lock() {
                 Some(l) => format!("SELECT {}", l.clause),
                 None => sql.split_whitespace().next().unwrap_or("").to_uppercase(),
             };
@@ -519,10 +520,10 @@ impl Conn {
                 self.reader = Some(reader);
                 return result;
             }
-            self.begin(info.lock)?;
+            self.begin(info.lock())?;
             return self.run(sql, params);
         }
-        if !self.autocommit && info.lock.is_some() {
+        if !self.autocommit && info.lock().is_some() {
             // SELECT ... FOR UPDATE: blokady pojedynczych wierszy, pisarz tylko na czas instrukcji
             if let Some(rows) = self.db.attach(&self.session).lock_rows(sql, params)? {
                 return Ok(if info.returns_rows { Outcome::Rows(Cursor::Ready(rows)) } else { Outcome::Count(0) });
@@ -530,14 +531,14 @@ impl Conn {
             // wierszy nie da się wskazać (np. tabela bez klucza głównego): blokadą jest pisarz do końca transakcji, jak dawniej
         }
         if !self.autocommit && info.writes {
-            self.begin(info.lock)?;
+            self.begin(info.lock())?;
             return self.run(sql, params);
         }
         if info.returns_rows {
             // także zmiana z RETURNING w autocommit: `Db::query` wykonuje ją od razu jako osobną transakcję
             return self.stream(sql, params);
         }
-        if info.call {
+        if info.call() {
             return Ok(called(self.db.attach(&self.session).call(sql, params)?));
         }
         Ok(Outcome::Count(self.db.attach(&self.session).execute(sql, params)?))
@@ -636,11 +637,11 @@ impl Conn {
             return Err(aborted());
         }
         let result = if let Some(w) = &mut self.writer {
-            w.with_dependent_mut(|_, tx| tx.as_mut().ok_or(Error::TransactionAborted)?.describe(sql, params))
+            w.with_dependent_mut(|_, tx| tx.as_mut().ok_or(Error::TransactionAborted)?.describe_for_ffi(sql, params))
         } else if let Some(r) = &self.reader {
-            r.with_dependent(|_, r| r.describe(sql, params))
+            r.with_dependent(|_, r| r.describe_for_ffi(sql, params))
         } else {
-            self.db.attach(&self.session).read().describe(sql, params)
+            self.db.attach(&self.session).read().describe_for_ffi(sql, params)
         };
         if result.is_err() {
             self.on_error();
@@ -694,7 +695,7 @@ impl Conn {
     }
 
     /// Skrzynka na powiadomienia: czeka się na niej już bez połączenia w ręku.
-    pub fn mailbox(&self) -> jadeite::Mailbox {
+    pub fn mailbox(&self) -> jadeite::__ffi::Mailbox {
         self.session.mailbox()
     }
 
@@ -911,7 +912,7 @@ pub fn connect(path: &str, mut settings: Settings) -> Result<Conn, Error> {
     }
     if !exists(path)? {
         // o tym, że bazy nie ma, dowie się tylko ktoś z hasłem serwera
-        return Err(jadeite::refuse_login(&login.role, secret));
+        return Err(refuse_login(&login.role, secret));
     }
     log_in(open(path, settings.encrypted_with(encryption))?, &login.role, secret, dir)
 }

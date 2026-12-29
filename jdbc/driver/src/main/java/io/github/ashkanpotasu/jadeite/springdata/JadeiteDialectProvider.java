@@ -10,8 +10,8 @@ import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcOperations;
 
 /**
- * Dialekt dla Spring Data JDBC (3.5 i nowsze, czyli od Spring Boot 3.5): ten sam co dla PostgreSQL. Bez niego aplikacja nie wstaje
- * („Cannot determine a dialect”). Wpisany w {@code META-INF/spring.factories}.
+ * Spring Data JDBC dialect provider for Jadeite (3.5 and newer, corresponding to Spring Boot 3.5+).
+ * Discovered via {@code META-INF/spring.factories}.
  */
 public final class JadeiteDialectProvider implements DialectResolver.JdbcDialectProvider {
     @Override

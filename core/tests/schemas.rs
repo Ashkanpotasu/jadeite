@@ -401,8 +401,8 @@ fn row_locks_are_isolated_by_schema_table_id() {
     db.execute("INSERT INTO s2.items VALUES (1, 20)", &[]).unwrap();
 
     // Dwa połączenia blokują wiersz o tym samym kluczu `id = 1` w `s1.items` i `s2.items` — nie kolidują.
-    let h1 = jadeite::SessionHandle::default();
-    let h2 = jadeite::SessionHandle::default();
+    let h1 = jadeite::__ffi::SessionHandle::default();
+    let h2 = jadeite::__ffi::SessionHandle::default();
     let s1 = db.attach(&h1);
     let s2 = db.attach(&h2);
     s1.open_block();

@@ -12,18 +12,15 @@ import liquibase.structure.DatabaseObject;
 import liquibase.structure.core.Table;
 
 /**
- * Obsługa Jadeite w Liquibase 5 (w 4: {@link JadeiteLiquibase4Database}), wykrywana sama (ServiceLoader,
- * {@code META-INF/services/liquibase.database.Database}).
+ * Liquibase 5 database implementation for Jadeite (for Liquibase 4 see {@link JadeiteLiquibase4Database}),
+ * discovered automatically via {@link java.util.ServiceLoader}.
  *
- * <p>Podstawą jest {@link AbstractPostgresDatabase} – wspólna część rodziny PostgreSQL w Liquibase: składnia SQL
- * (cytowanie nazw, małe litery, {@code GENERATED ... AS IDENTITY}, typy), bo dialekt Jadeite jest bliski PostgreSQL.
- * Celowo <b>nie</b> {@code PostgresDatabase}: dla niej Liquibase czyta schemat z wnętrza PostgreSQL ({@code pg_class},
- * {@code pg_index}, {@code pg_sequence}), ustawia {@code search_path} i pyta o {@code pg_settings} – Jadeite tego nie ma
- * i nie udaje. Schemat czytamy standardowo: {@code DatabaseMetaData} i {@code information_schema}.
- * W changelogu: {@code dbms: jadeite}.
+ * <p>Extends {@link AbstractPostgresDatabase} to reuse PostgreSQL SQL syntax without relying on
+ * PostgreSQL-specific system catalogs ({@code pg_class}, {@code pg_index}, {@code pg_sequence}).
+ * Changelog {@code dbms} name: {@code jadeite}.
  */
 public final class JadeiteDatabase extends AbstractPostgresDatabase {
-    public static final String PRODUCT_NAME = Support.PRODUCT_NAME;
+    static final String PRODUCT_NAME = Support.PRODUCT_NAME;
 
     static {
         // Zastępuje wbudowany columnExists (pytający o pg_attribute); fabryka bierze ostatnią rejestrację pod nazwą.
@@ -43,21 +40,21 @@ public final class JadeiteDatabase extends AbstractPostgresDatabase {
         return PRODUCT_NAME.equalsIgnoreCase(conn.getDatabaseProductName());
     }
 
-    /** {@link CatalogQueries#withPartitioned} */
+    /** Wraps JDBC connections so partitioned tables are included in catalog metadata. */
     @Override
     public void setConnection(DatabaseConnection conn) {
         boolean jdbc = conn instanceof JdbcConnection;
         super.setConnection(jdbc ? new JdbcConnection(CatalogQueries.withPartitioned(((JdbcConnection) conn).getUnderlyingConnection())) : conn);
     }
 
-    /** {@link Support#dropFamilies} */
+    /** Drops table families before delegating to {@link AbstractPostgresDatabase#dropDatabaseObjects(CatalogAndSchema)}. */
     @Override
     public void dropDatabaseObjects(CatalogAndSchema schema) throws LiquibaseException {
         Support.dropFamilies(this, schema, table -> true);
         super.dropDatabaseObjects(schema);
     }
 
-    /** To samo z filtrem obiektów ({@code excludeObjects}). */
+    /** Drops filtered table families before delegating to {@link AbstractPostgresDatabase#dropDatabaseObjects(CatalogAndSchema, SnapshotControl)}. */
     @Override
     public void dropDatabaseObjects(CatalogAndSchema schema, SnapshotControl control) throws LiquibaseException {
         Support.dropFamilies(this, schema, table -> control == null || control.shouldInclude(table));
@@ -89,13 +86,13 @@ public final class JadeiteDatabase extends AbstractPostgresDatabase {
         return Support.driver(url);
     }
 
-    /** Bieżący schemat z {@code current_schema()} (zwykłym zapytaniem, nie przez {@code CallableStatement}). */
+    /** Reads the current schema via {@code current_schema()}. */
     @Override
     protected String getConnectionSchemaName() {
         return Support.currentSchema(getConnection());
     }
 
-    /** Kolumny automatyczne zawsze jako {@code IDENTITY}, nie {@code serial} (Liquibase wybiera po wersji PostgreSQL). */
+    /** Always emits {@code IDENTITY} columns instead of {@code serial}. */
     @Override
     public boolean useSerialDatatypes() {
         return false;
@@ -106,13 +103,13 @@ public final class JadeiteDatabase extends AbstractPostgresDatabase {
         return Support.autoIncrement(generationType);
     }
 
-    /** Nazwa klucza głównego jak w PostgreSQL: {@code <tabela>_pkey}, najwyżej 63 bajty. */
+    /** Generates PostgreSQL-style primary key names ({@code <table>_pkey}, up to 63 bytes). */
     @Override
     public String generatePrimaryKeyName(String tableName) {
         return Support.primaryKeyName(tableName);
     }
 
-    /** {@link Support#isCommitAfterError} */
+    /** Handles commit errors cleanly after an aborted transaction. */
     @Override
     public void commit() throws DatabaseException {
         try {
@@ -124,7 +121,7 @@ public final class JadeiteDatabase extends AbstractPostgresDatabase {
         }
     }
 
-    /** Ułamki sekund do mikrosekund, jak w PostgreSQL. */
+    /** Supports fractional seconds up to microsecond precision. */
     @Override
     public int getMaxFractionalDigitsForTimestamp() {
         return 6;

@@ -11,7 +11,7 @@ use super::func::{Call, Scalar};
 use super::types::{DataType, Value};
 use crate::error::{Error, Result, sql_err};
 
-/// Adres karty sieciowej: 6 albo 8 bajtów.
+/// MAC address (`macaddr`: 6 bytes, or `macaddr8`: 8 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Mac {
     long: bool,
@@ -31,12 +31,12 @@ impl Mac {
         Mac { long: true, bytes }
     }
 
-    /// Bajty adresu: 6 albo 8.
+    /// Returns the address bytes (6 for `macaddr`, 8 for `macaddr8`).
     pub fn bytes(&self) -> &[u8] {
         &self.bytes[..if self.long { 8 } else { 6 }]
     }
 
-    /// Czy to wartość typu `macaddr8`?
+    /// Returns whether this value is an 8-byte `macaddr8` address.
     pub fn is_long(&self) -> bool {
         self.long
     }

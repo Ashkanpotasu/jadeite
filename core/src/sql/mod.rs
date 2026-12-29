@@ -135,6 +135,10 @@ pub use oid::{Reg, RegKind};
 pub use record::Record;
 pub use bits::BitString;
 pub use range::{Multirange, Range, RangeKind};
+pub use base_type::BaseKind;
+pub use enum_type::EnumLabel;
+pub use hstore::Hstore;
+pub use ltree::{Lquery, Ltree, Ltxtquery};
 pub use settings::{Mailbox, SessionHandle, SettingsMark};
 pub(crate) use settings::Marked;
 pub(crate) use ast::Statement;
@@ -223,68 +227,118 @@ pub enum SavepointCommand {
     Release(String),
 }
 
-/// Opis instrukcji SQL bez jej wykonania ([`Db::describe`](crate::Db::describe)).
+/// Summary of a parsed SQL statement returned by [`Db::describe`](crate::Db::describe).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatementInfo {
-    /// Liczba parametrów `$n`.
+    /// Number of `$n` parameter placeholders.
     pub params: usize,
-    /// Zwraca wiersze: SELECT, EXPLAIN albo zmiana z `RETURNING`.
+    /// Whether the statement returns rows (`SELECT`, `EXPLAIN`, or DML with `RETURNING`).
     pub returns_rows: bool,
-    /// Wymaga transakcji piszącej: zmiana danych lub schematu, także SELECT z `nextval` albo `FOR UPDATE`.
+    /// Whether the statement requires a write transaction (DML/DDL, or `SELECT` with `nextval` or `FOR UPDATE`).
     pub writes: bool,
     /// SELECT z blokadą wierszy (`FOR UPDATE`, `FOR SHARE`...).
-    pub lock: Option<RowLock>,
+    pub(crate) lock: Option<RowLock>,
     /// `SET`, `RESET` albo `SHOW`: ustawienia sesji ([`Db::session`](crate::Db::session)), bez transakcji.
-    pub session: bool,
+    pub(crate) session: bool,
     /// `SET CONSTRAINTS`: działa do końca transakcji piszącej, a bez niej nic nie zmienia.
-    pub constraints: bool,
+    pub(crate) constraints: bool,
     /// `BACKUP TO`: kopia całej bazy ([`Db::backup_to`](crate::Db::backup_to)), tylko poza transakcją; nie potrzebuje pisarza.
-    pub backup: bool,
+    pub(crate) backup: bool,
     /// `CALL`: zwraca jeden wiersz, gdy procedura ma parametry `OUT` (wiadomo to dopiero po wykonaniu).
-    pub call: bool,
+    pub(crate) call: bool,
     /// `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT` – tylko w transakcji ([`Transaction::savepoint`](crate::Transaction::savepoint)).
-    pub savepoint: Option<SavepointCommand>,
+    pub(crate) savepoint: Option<SavepointCommand>,
     /// `SET ROLE` albo `SET SESSION AUTHORIZATION`: w trwającej transakcji piszącej wykonaj je w niej, bo może używać roli, którą utworzyła.
     /// To samo dotyczy `PREPARE`: może czytać tabelę, którą utworzyła ta transakcja.
-    pub role: bool,
+    pub(crate) role: bool,
     /// `EXECUTE` instrukcji z `PREPARE`. Co ona robi, wie dopiero sesja, więc reszta opisu jest wtedy tylko przypuszczeniem.
-    pub executes: bool,
+    pub(crate) executes: bool,
 }
 
-/// Opis indeksu ([`Db::indexes`](crate::Db::indexes)) – dla `DatabaseMetaData.getIndexInfo` w sterowniku JDBC.
-/// `information_schema` (standard SQL i PostgreSQL) nie ma indeksów, a nie chcemy udawać `pg_catalog`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl StatementInfo {
+    #[doc(hidden)]
+    pub fn lock(&self) -> Option<RowLock> {
+        self.lock
+    }
+
+    #[doc(hidden)]
+    pub fn session(&self) -> bool {
+        self.session
+    }
+
+    #[doc(hidden)]
+    pub fn constraints(&self) -> bool {
+        self.constraints
+    }
+
+    #[doc(hidden)]
+    pub fn backup(&self) -> bool {
+        self.backup
+    }
+
+    #[doc(hidden)]
+    pub fn call(&self) -> bool {
+        self.call
+    }
+
+    #[doc(hidden)]
+    pub fn savepoint(&self) -> Option<&SavepointCommand> {
+        self.savepoint.as_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn role(&self) -> bool {
+        self.role
+    }
+
+    #[doc(hidden)]
+    pub fn executes(&self) -> bool {
+        self.executes
+    }
+}
+
+/// Metadata for an index returned by [`Db::indexes`](crate::Db::indexes).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IndexInfo {
+    /// Schema containing the indexed table.
     pub schema: String,
+    /// Table name.
     pub table: String,
+    /// Index name.
     pub name: String,
+    /// Whether the index enforces uniqueness.
     pub unique: bool,
-    /// Klucz główny (wiersze tabeli ułożone są wg niego – osobnego drzewa nie ma).
+    /// Whether the index is the table's primary key (stored inline with the table rows).
     pub primary: bool,
-    /// Części klucza po kolei: nazwa kolumny albo tekst wyrażenia.
+    /// Key columns or expressions in index order.
     pub parts: Vec<IndexPart>,
-    /// Kierunek i NULL-e każdej części (jak w `CREATE INDEX`).
+    /// Sort direction and NULL ordering for each key part.
     pub options: Vec<catalog::KeyOpt>,
-    /// Warunek indeksu częściowego (tekst SQL).
+    /// Partial-index predicate SQL text, if any.
     pub predicate: Option<String>,
-    /// Rodzaj indeksu (`USING ...`).
+    /// Index access method (`USING ...`).
     pub method: IndexMethod,
 }
 
-/// Rodzaj indeksu, jak `USING btree` / `USING gin` w `CREATE INDEX`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Index access method (`USING btree`, `gin`, `hnsw`, or `gist`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum IndexMethod {
-    /// B+drzewo (domyślny; także klucz główny i UNIQUE).
+    /// B+-tree (default; also used for primary keys and `UNIQUE` constraints).
     BTree,
-    /// Indeks odwrócony GIN z klasą operatorów (`tsvector_ops`, `jsonb_ops`, `jsonb_path_ops`...); przy kilku częściach klasy są po przecinku.
+    /// Inverted GIN index with comma-separated operator class names (e.g. `tsvector_ops`, `jsonb_ops`, `jsonb_path_ops`).
     Gin { opclass: String },
-    /// Graf HNSW (wyszukiwanie wektorowe jak w pgvector) z klasą operatorów (`vector_l2_ops`, `vector_cosine_ops`...).
+    /// HNSW vector index with its operator class name (e.g. `vector_l2_ops`, `vector_cosine_ops`).
     Hnsw { opclass: String },
-    /// Indeks zakresów; także ograniczenie `EXCLUDE`.
+    /// GiST index (ranges, geometry, `ltree`, `tsvector`, and `EXCLUDE` constraints).
     Gist,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One key element of an index.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum IndexPart {
     Column(String),
     Expression(String),
@@ -349,6 +403,12 @@ impl RowLock {
 /// Instrukcja gotowa do wykonania (sparsowana, z właściwą liczbą parametrów).
 #[derive(Clone)]
 pub struct Prepared(Arc<parser::Parsed>);
+
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prepared").finish_non_exhaustive()
+    }
+}
 
 impl Prepared {
     /// Sprawdza liczbę i poprawność parametrów (tak samo jak [`Shared::prepare`]).

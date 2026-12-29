@@ -866,6 +866,12 @@ impl SessionHandle {
 #[doc(hidden)]
 pub struct Mailbox(Option<Arc<crate::notify::Inbox>>);
 
+impl std::fmt::Debug for Mailbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mailbox").finish_non_exhaustive()
+    }
+}
+
 impl Mailbox {
     pub fn take(&self, wait: std::time::Duration) -> Vec<crate::Notification> {
         self.0.as_ref().map(|i| i.take(wait)).unwrap_or_default()

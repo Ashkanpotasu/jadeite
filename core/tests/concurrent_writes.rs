@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use jadeite::{Db, Error, Options, Session, Transaction, Value};
 
 fn options(timeout: Duration) -> Options {
-    Options { concurrent_writes: true, busy_timeout: timeout, ..Options::default() }
+    Options::new().concurrent_writes(true).busy_timeout(timeout)
 }
 
 /// Baza, w której zajęty wiersz od razu daje błąd.
@@ -90,7 +90,7 @@ fn both_transactions_write_and_see_commits() {
 
 #[test]
 fn off_by_default() {
-    let db = Db::memory_with(Options { busy_timeout: Duration::ZERO, ..Options::default() }).unwrap();
+    let db = Db::memory_with(Options::new().busy_timeout(Duration::ZERO)).unwrap();
     run(&db, "CREATE TABLE t (id INT PRIMARY KEY)");
     let (sa, sb) = (db.session(), db.session());
     let _a = sa.begin_concurrent().unwrap();
@@ -485,7 +485,7 @@ fn interleaved_transactions_match_model() {
 fn model_round(seed: u64) {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let small = seed % 3 == 0; // strony niezatwierdzonych transakcji nie mieszczą się wtedy w pamięci
-    let db = Db::memory_with(Options { cache_pages: if small { 24 } else { 512 }, ..options(Duration::ZERO) }).unwrap();
+    let db = Db::memory_with(options(Duration::ZERO).cache_pages(if small { 24 } else { 512 })).unwrap();
     let partitioned = seed % 4 == 1;
     if partitioned {
         run(&db, "CREATE TABLE t (id BIGINT PRIMARY KEY, u BIGINT, v TEXT) PARTITION BY RANGE (id);
@@ -599,7 +599,7 @@ fn model_round(seed: u64) {
 #[test]
 fn transfers_from_many_threads() {
     let path = temp("transfers");
-    let db = Db::open_with(&path, Options { sync: jadeite::SyncMode::Normal, ..options(Duration::from_secs(30)) }).unwrap();
+    let db = Db::open_with(&path, options(Duration::from_secs(30)).sync(jadeite::SyncMode::Normal)).unwrap();
     run(&db, "CREATE TABLE account (id INT PRIMARY KEY, n INT NOT NULL CHECK (n >= 0));
         CREATE TABLE entry (id BIGINT GENERATED ALWAYS AS IDENTITY, account INT REFERENCES account, n INT);
         CREATE INDEX ON entry (account);

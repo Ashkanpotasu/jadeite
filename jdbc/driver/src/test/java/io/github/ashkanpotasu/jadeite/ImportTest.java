@@ -231,6 +231,17 @@ class ImportTest {
             assertEquals(2, command(none, bad).code);
         }
         assertFalse(Files.exists(Path.of("a")));
+        assertFalse(Files.exists(Path.of("--other")));
         assertNotNull(o.err);
+
+        // case-insensitive URL prefix + 1-arg importDump(InputStream) + null-safe Skipped.isError()
+        Path ci = dir.resolve("ci.jdt");
+        o = command(none, "JDBC:JADEITE:" + ci, file.toString());
+        assertEquals(0, o.code, o.err);
+        try (JadeiteConnection c = DriverManager.getConnection("jdbc:jadeite:" + ci).unwrap(JadeiteConnection.class)) {
+            ImportResult r = c.importDump(text("INSERT INTO osoba VALUES (99, 'stream');"));
+            assertEquals(1, r.rows());
+        }
+        assertFalse(new ImportResult.Skipped(1, "GRANT", null, "ignored").isError());
     }
 }

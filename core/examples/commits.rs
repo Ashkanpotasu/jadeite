@@ -10,7 +10,7 @@ use jadeite::{Db, Options, SyncMode};
 
 fn run(dir: &std::path::Path, sync: SyncMode, threads: u64, held: bool) -> (f64, f64) {
     let path = dir.join(format!("jadeite-commits-{}.jdt", std::process::id()));
-    let db = Db::open_with(&path, Options { sync, ..Options::default() }).unwrap();
+    let db = Db::open_with(&path, Options::new().sync(sync)).unwrap();
     let mut tx = db.begin().unwrap();
     (0..10_000u64).for_each(|k| tx.put(&k.to_be_bytes(), &[1; 100]).unwrap());
     tx.commit().unwrap();

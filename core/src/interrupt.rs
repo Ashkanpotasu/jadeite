@@ -39,24 +39,22 @@ fn enter(current: Option<Current>) -> Restore {
     Restore(CURRENT.replace(current))
 }
 
-/// Uchwyt do przerwania jednej instrukcji z innego wątku (sterownik JDBC).
-#[doc(hidden)]
+/// Handle for cancelling a single statement from another thread.
 #[derive(Debug, Default)]
 pub struct Interrupt(AtomicBool);
 
 impl Interrupt {
-    /// Przerywa instrukcję przy jej najbliższym sprawdzeniu; nie czeka na nią.
+    /// Requests cancellation at the statement's next interrupt check without blocking.
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
 
-    /// Czyści znacznik – sterownik JDBC używa jednego uchwytu dla kolejnych instrukcji połączenia,
-    /// dopóki nikt inny go nie trzyma (otwarty wynik dostaje własny).
+    /// Clears the cancellation flag so the handle can be reused for another statement.
     pub fn reset(&self) {
         self.0.store(false, Ordering::Relaxed);
     }
 
-    /// Wykonuje `f`, którą można przerwać przez [`cancel`](Self::cancel) albo która sama przerwie się po czasie `limit`.
+    /// Runs `f` with this cancellation handle active and an optional timeout `limit`.
     pub fn run<T>(self: &Arc<Self>, limit: Option<Duration>, f: impl FnOnce() -> T) -> T {
         let deadline = limit.and_then(|l| crate::sync::now().checked_add(l));
         let _restore = enter(Some(Current {
@@ -207,7 +205,7 @@ mod tests {
             let rows = db.query(&format!("SELECT * FROM {table} ORDER BY id"), &[]).unwrap();
             out += &rows.map(|r| format!("{:?}\n", r.unwrap().values())).collect::<String>();
         }
-        let comments = crate::catalog_scope(|| db.query("SELECT * FROM information_schema.comments ORDER BY 1, 2, 3, 4", &[])).unwrap();
+        let comments = crate::sql::catalog_scope(|| db.query("SELECT * FROM information_schema.comments ORDER BY 1, 2, 3, 4", &[])).unwrap();
         out += &comments.map(|r| format!("{:?}\n", r.unwrap().values())).collect::<String>();
         let tables = db.query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 1", &[]).unwrap();
         out += &tables.map(|r| format!("{:?}\n", r.unwrap().values())).collect::<String>();

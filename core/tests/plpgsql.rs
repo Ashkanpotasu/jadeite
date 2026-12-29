@@ -1184,14 +1184,15 @@ fn notices_are_collected() {
     .unwrap();
     let (res, notices) = jadeite::collect_notices(|| one(&db, "SELECT emit_all(42)"));
     assert_eq!(res, "42");
+    let got: Vec<_> = notices.iter().map(|n| (n.code, n.message.as_str(), n.detail.as_deref(), n.hint.as_deref())).collect();
     assert_eq!(
-        notices,
+        got,
         vec![
-            jadeite::Notice { code: "00000", message: "info 42".into(), detail: None, hint: None },
-            jadeite::Notice { code: "00000", message: "notice % 42".into(), detail: Some("d1".into()), hint: Some("h1".into()) },
-            jadeite::Notice { code: "0100C", message: "warn 42".into(), detail: None, hint: None },
-            jadeite::Notice { code: "00000", message: "before err".into(), detail: None, hint: None },
-            jadeite::Notice { code: "00000", message: "caught 22012".into(), detail: None, hint: None },
+            ("00000", "info 42", None, None),
+            ("00000", "notice % 42", Some("d1"), Some("h1")),
+            ("0100C", "warn 42", None, None),
+            ("00000", "before err", None, None),
+            ("00000", "caught 22012", None, None),
         ]
     );
 }

@@ -56,14 +56,17 @@ pub(super) use describe::{describe, describing, expected_type, infer, preferred_
 
 // ---------------------------------------------------------------- wynik zapytania
 
-/// Opis kolumny wyniku.
-#[derive(Debug, Clone, PartialEq)]
+/// Result column metadata.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ColumnInfo {
+    /// Column name.
     pub name: String,
+    /// Column data type.
     pub data_type: DataType,
 }
 
-/// Wiersz wyniku: `row[0]` albo `row.get("nazwa")`.
+/// A single result row accessible by index (`row[0]`) or exact column name (`row.get("name")`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     columns: Arc<[ColumnInfo]>,
@@ -71,11 +74,22 @@ pub struct Row {
 }
 
 impl Row {
-    /// Wartość pierwszej kolumny o tej nazwie (dokładnej – bez zmiany wielkości liter).
+    /// Returns the value of the first column matching `name` (case-sensitive).
     pub fn get(&self, name: &str) -> Option<&Value> {
         self.columns.iter().position(|c| c.name == name).map(|i| &self.values[i])
     }
 
+    /// Returns the number of columns in the row.
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Returns whether the row has zero columns.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Returns the column values as a slice.
     pub fn values(&self) -> &[Value] {
         &self.values
     }
@@ -96,8 +110,7 @@ impl Index<usize> for Row {
     }
 }
 
-/// Wynik SELECT: iterator, który czyta wiersze dopiero w miarę pobierania (`ORDER BY`
-/// po czymś innym niż klucz główny musi najpierw zebrać i posortować wszystkie).
+/// Lazy row iterator returned by `SELECT` queries.
 pub struct Rows<'a> {
     columns: Arc<[ColumnInfo]>,
     state: State<'a>,
@@ -113,6 +126,12 @@ pub struct Rows<'a> {
     path: Option<Arc<[String]>>,
     /// Sesja, której numery z sekwencji widzi `currval` przy leniwym czytaniu.
     seen: seqmem::Reading,
+}
+
+impl std::fmt::Debug for Rows<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rows").field("columns", &self.columns).finish_non_exhaustive()
+    }
 }
 
 enum State<'a> {
@@ -173,16 +192,10 @@ impl<'a> Rows<'a> {
         RowsZone(self.zone.clone())
     }
 
-    /// Nazwa typu kolumny z uwzględnieniem nazw `ENUM` (np. `mood`, `mood[]`).
+    /// Returns the column type name resolved with user-defined `ENUM` names (for example `mood` or `mood[]`).
     pub fn type_name(&self, ty: DataType) -> String {
         let _domains = domain::enter(self.domains.clone());
         enum_type::type_name_in(self.enums.as_deref(), ty)
-    }
-
-    /// Nazwa bazowa typu `ENUM` do protokołu JDBC (np. `mood` dla `mood` i `mood[]`).
-    #[doc(hidden)]
-    pub fn wire_type_name(&self, ty: DataType) -> Option<String> {
-        self.enums().wire_type_name(ty)
     }
 
     /// Mapa typów użytkownika tego wyniku (używana przez FFI dla buforowanych kursorów).

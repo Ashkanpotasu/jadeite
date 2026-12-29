@@ -84,21 +84,27 @@ impl GeoKind {
     }
 }
 
-/// Punkt `(x,y)`.
+/// A 2D point `(x, y)`.
 #[derive(Debug, Clone, Copy)]
 pub struct Point {
     pub x: f64,
     pub y: f64,
 }
 
-/// Prostokąt o bokach równoległych do osi. `high` = prawy górny róg.
-#[derive(Debug, Clone, Copy)]
+impl PartialEq for Point {
+    fn eq(&self, other: &Point) -> bool {
+        self.x.to_bits() == other.x.to_bits() && self.y.to_bits() == other.y.to_bits()
+    }
+}
+
+/// An axis-aligned rectangle (`box`). `high` is the upper-right corner and `low` is the lower-left corner.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
     pub high: Point,
     pub low: Point,
 }
 
-/// Prosta `Ax + By + C = 0`.
+/// An infinite line `Ax + By + C = 0`.
 #[derive(Debug, Clone, Copy)]
 pub struct Line {
     pub a: f64,
@@ -106,16 +112,29 @@ pub struct Line {
     pub c: f64,
 }
 
+impl PartialEq for Line {
+    fn eq(&self, other: &Line) -> bool {
+        self.a.to_bits() == other.a.to_bits() && self.b.to_bits() == other.b.to_bits() && self.c.to_bits() == other.c.to_bits()
+    }
+}
+
+/// A circle defined by its center and radius.
 #[derive(Debug, Clone, Copy)]
 pub struct Circle {
     pub center: Point,
     pub radius: f64,
 }
 
+impl PartialEq for Circle {
+    fn eq(&self, other: &Circle) -> bool {
+        self.center == other.center && self.radius.to_bits() == other.radius.to_bits()
+    }
+}
+
 /// Odcinek.
 pub type Segment = [Point; 2];
 
-/// Wartość jednego z typów geometrycznych.
+/// Value of one of the PostgreSQL geometric types.
 #[derive(Debug, Clone)]
 pub enum Geometry {
     Point(Point),
@@ -127,7 +146,7 @@ pub enum Geometry {
     Circle(Circle),
 }
 
-/// Te same liczby co do bitu (`NaN` jest równe sobie). Równość z SQL to [`Geometry::equal`].
+/// Bit-exact equality (`NaN` equals itself).
 impl PartialEq for Geometry {
     fn eq(&self, other: &Geometry) -> bool {
         let bytes = |g: &Geometry| {
@@ -462,7 +481,7 @@ fn nearest(found: [(f64, Point); 4]) -> (f64, Point) {
 // ---------------------------------------------------------------- prostokąt
 
 impl Rect {
-    /// Prostokąt o dwóch dowolnych przeciwległych rogach.
+    /// Builds a rectangle from any two opposite corners.
     pub fn new(a: Point, b: Point) -> Rect {
         let order = |a: f64, b: f64| if less(b, a) { (a, b) } else { (b, a) };
         let ((right, left), (top, bottom)) = (order(a.x, b.x), order(a.y, b.y));
@@ -826,7 +845,7 @@ impl Circle {
     }
 
     /// Wielokąt foremny o `n` wierzchołkach.
-    pub fn polygon(self, n: i64) -> Result<Geometry> {
+    pub(crate) fn polygon(self, n: i64) -> Result<Geometry> {
         if is_zero(self.radius) {
             return Err(sql_err("0A000", "cannot convert circle with radius zero to polygon"));
         }
@@ -1223,7 +1242,7 @@ impl Geometry {
         }
     }
 
-    /// Punkty łamanej albo wielokąta.
+    /// Returns the vertices of a path or polygon.
     pub fn points(&self) -> &[Point] {
         match self {
             Geometry::Path { points, .. } | Geometry::Polygon(points) => points,
@@ -1379,6 +1398,24 @@ impl fmt::Display for Point {
     }
 }
 
+impl fmt::Display for Rect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{},{}", self.high, self.low)
+    }
+}
+
+impl fmt::Display for Line {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{{{},{},{}}}", double_text(self.a), double_text(self.b), double_text(self.c))
+    }
+}
+
+impl fmt::Display for Circle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{},{}>", self.center, double_text(self.radius))
+    }
+}
+
 impl fmt::Display for Geometry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let list = |f: &mut fmt::Formatter<'_>, points: &[Point], [open, close]: [&str; 2]| {
@@ -1391,11 +1428,11 @@ impl fmt::Display for Geometry {
         match self {
             Geometry::Point(p) => write!(f, "{p}"),
             Geometry::Segment(s) => list(f, s, ["[", "]"]),
-            Geometry::Box(r) => list(f, &[r.high, r.low], ["", ""]),
+            Geometry::Box(r) => write!(f, "{r}"),
             Geometry::Path { closed: false, points } => list(f, points, ["[", "]"]),
             Geometry::Path { points, .. } | Geometry::Polygon(points) => list(f, points, ["(", ")"]),
-            Geometry::Line(l) => write!(f, "{{{},{},{}}}", double_text(l.a), double_text(l.b), double_text(l.c)),
-            Geometry::Circle(c) => write!(f, "<{},{}>", c.center, double_text(c.radius)),
+            Geometry::Line(l) => write!(f, "{l}"),
+            Geometry::Circle(c) => write!(f, "{c}"),
         }
     }
 }

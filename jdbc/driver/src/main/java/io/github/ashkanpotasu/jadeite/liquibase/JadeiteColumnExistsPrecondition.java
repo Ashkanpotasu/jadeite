@@ -15,14 +15,10 @@ import liquibase.exception.PreconditionFailedException;
 import liquibase.precondition.core.ColumnExistsPrecondition;
 
 /**
- * Warunek {@code columnExists} sprawdzany przez {@code information_schema.columns}.
- *
- * <p>Liquibase dla całej rodziny PostgreSQL pyta o kolumnę wprost w {@code pg_attribute} i {@code pg_class} (wnętrze
- * PostgreSQL, którego Jadeite nie ma). Ten warunek zastępuje wbudowany pod tą samą nazwą (rejestruje go
- * {@link JadeiteDatabase}); dla każdej innej bazy działa dokładnie jak oryginał. Zapytanie o nieistniejącą kolumnę
- * („{@code select kolumna from tabela}”, jak dla innych baz) odpada: błąd przerwałby transakcję Liquibase (25P02).
+ * {@code columnExists} precondition backed by {@code information_schema.columns}.
+ * Replaces the built-in PostgreSQL-family precondition (registered by {@link JadeiteDatabase}).
  */
-public class JadeiteColumnExistsPrecondition extends ColumnExistsPrecondition {
+public final class JadeiteColumnExistsPrecondition extends ColumnExistsPrecondition {
     private static final String SQL = "SELECT 1 FROM information_schema.columns WHERE lower(table_schema) = lower(?) "
             + "AND lower(table_name) = lower(?) AND lower(column_name) = lower(?)";
 

@@ -17,43 +17,32 @@ import java.util.Properties;
 import java.util.logging.Logger;
 
 /**
- * Sterownik JDBC wbudowanej bazy Jadeite.
+ * JDBC driver for the Jadeite database engine.
  *
- * <p>Adres: {@code jdbc:jadeite:<ścieżka>[;klucz=wartość]...}, np.
- * {@code jdbc:jadeite:./data/app.jdt;sync=normal;busyTimeout=5000}. Baza w pamięci: {@code jdbc:jadeite:mem:<nazwa>}
- * (połączenia z tą samą nazwą w tym procesie widzą tę samą bazę; znika z ostatnim połączeniem, chyba że
- * {@code keepAlive=true}) albo {@code jdbc:jadeite:mem:} (prywatna baza jednego połączenia).
- * Klucze (wielkość liter bez znaczenia):
+ * <p>Embedded URL format: {@code jdbc:jadeite:<path>[;key=value]...}, for example
+ * {@code jdbc:jadeite:./data/app.jdt;sync=normal;busyTimeout=5000}.
+ * Named in-memory database: {@code jdbc:jadeite:mem:<name>} (shared within the process until the last connection closes,
+ * unless {@code keepAlive=true}). Anonymous in-memory database: {@code jdbc:jadeite:mem:}.
+ *
+ * <p>Supported keys (case-insensitive):
  * <ul>
- *   <li>{@code password} – hasło; nowa baza z hasłem jest szyfrowana,</li>
- *   <li>{@code databasePassword} – to samo; potrzebne tylko, gdy {@code password} jest hasłem roli (niżej),</li>
- *   <li>{@code sync} – {@code full} (domyślnie: fsync przy każdym commicie) albo {@code normal},</li>
- *   <li>{@code busyTimeout} – ile milisekund czekać na zakończenie cudzej transakcji piszącej (domyślnie 10000),</li>
- *   <li>{@code cachePages} – rozmiar cache w stronach po 4 KiB (domyślnie 4096 = 16 MiB),</li>
- *   <li>{@code compression} – kompresja dużych wartości, {@code true} (domyślnie) albo {@code false},</li>
- *   <li>{@code walArchive} – istniejący katalog archiwum WAL do odtwarzania z dokładnością do transakcji ({@link #restore}),</li>
- *   <li>{@code keepAlive} – tylko nazwana baza w pamięci: {@code true} trzyma ją do końca procesu, także bez połączeń
- *       (wcześniej: {@link JadeiteConnection#stopKeepAlive}).</li>
+ *   <li>{@code password} – database encryption password (or role password over TCP when {@code user} is set),</li>
+ *   <li>{@code databasePassword} – database file encryption password when {@code password} is a role password,</li>
+ *   <li>{@code sync} – {@code full} (default: {@code fsync} on every commit) or {@code normal},</li>
+ *   <li>{@code busyTimeout} – writer wait timeout in milliseconds (default {@code 10000}),</li>
+ *   <li>{@code cachePages} – page cache size in 4 KiB pages (default {@code 4096} = 16 MiB),</li>
+ *   <li>{@code compression} – LZ4 compression for large values ({@code true} default, or {@code false}),</li>
+ *   <li>{@code walArchive} – existing directory for archived WAL segments ({@link #restore}),</li>
+ *   <li>{@code concurrentWrites} – enable concurrent writers with row locks ({@code false} default),</li>
+ *   <li>{@code keepAlive} – keep a named in-memory database alive until process exit or {@link JadeiteConnection#stopKeepAlive}.</li>
  * </ul>
- * Te same klucze można podać w {@link Properties} (adres ma pierwszeństwo); nieznane klucze z
- * {@code Properties} są pomijane, a nieznane w adresie dają błąd (literówka). {@code user} bez serwera nic nie znaczy: połączenie należy do
- * administratora, a rolę wybiera {@code SET ROLE}. Baza w pamięci
- * nie przyjmuje {@code password} ani {@code walArchive} (błąd 22023).
+ * Unknown keys in {@link Properties} are ignored; unknown keys in the URL fail with SQLSTATE {@code 08001}.
+ * URL settings take precedence over {@code Properties}.
  *
- * <p>Wszystkie połączenia do jednego pliku w tym procesie dzielą jedną otwartą bazę; ustawienia poza
- * hasłem bierze pierwsze połączenie. Plik zamyka się, gdy zamknie się ostatnie połączenie.
- *
- * <p>Tryb serwerowy: {@code jdbc:jadeite:tcp://host:port/ścieżka} łączy się z {@link JadeiteServer}
- * (domyślny port {@value JadeiteServer#DEFAULT_PORT}); ścieżka jest względem katalogu serwera,
- * {@code mem:} działa jak w trybie wbudowanym, tylko w procesie serwera. Klucze klienta (nie idą do silnika):
- * {@code serverPassword} – hasło serwera, {@code tls} – TLS ({@code true}/{@code false}),
- * {@code sslTrustStore}/{@code sslTrustStorePassword} – magazyn zaufanych certyfikatów (domyślnie: CA Javy);
- * certyfikat musi pasować do adresu (SAN), {@code socketTimeout} – limit odczytu w ms (0 = bez limitu, jak w pgjdbc).
- * W trybie wbudowanym te klucze dają błąd.
- *
- * <p>Kto poda serwerowi {@code user} i {@code password} zamiast {@code serverPassword}, loguje się rolą bazy
- * ({@code CREATE ROLE anna LOGIN PASSWORD '...'}) i ma tylko jej uprawnienia. Nie utworzy bazy ani nie zmieni ustawień wspólnych dla
- * wszystkich połączeń ({@code sync}, {@code cachePages}...).
+ * <p>TCP server URL format: {@code jdbc:jadeite:tcp://host:port/path} (default port {@value JadeiteServer#DEFAULT_PORT}).
+ * Client-only keys: {@code serverPassword}, {@code tls}, {@code sslTrustStore}, {@code sslTrustStorePassword},
+ * {@code socketTimeout}, and {@code user}. Supplying {@code user} and {@code password} without {@code serverPassword}
+ * logs in as a database role.
  */
 public final class JadeiteDriver implements Driver {
     static final String PREFIX = "jdbc:jadeite:";
@@ -239,11 +228,16 @@ public final class JadeiteDriver implements Driver {
     }
 
     /**
-     * Odtwarza bazę z kopii zapasowej ({@link JadeiteConnection#backupTo}) i archiwum WAL (klucz {@code walArchive})
-     * w nowym pliku {@code target} (istniejący plik = błąd). Cel inny niż {@link RestoreTarget#latest()}, którego
-     * archiwum nie obejmuje, i dziura w archiwum to błąd, a nie cichy, niepełny wynik.
+     * Restores a database from a backup ({@link JadeiteConnection#backupTo}) and WAL archive
+     * into a new file at {@code target} (fails if {@code target} already exists).
      *
-     * @param password hasło zaszyfrowanej kopii albo {@code null}; odtworzona baza ma to samo hasło
+     * @param target     destination database file path
+     * @param backup     source backup file path
+     * @param walArchive WAL archive directory path
+     * @param until      recovery target (non-null)
+     * @param password   encryption password for the backup, or {@code null}
+     * @return summary of the last applied transaction
+     * @throws SQLException if the archive has a gap, the target is unreachable, or restoration fails
      */
     public static RestoreResult restore(Path target, Path backup, Path walArchive, RestoreTarget until, String password)
             throws SQLException {
@@ -274,10 +268,13 @@ public final class JadeiteDriver implements Driver {
     }
 
     /**
-     * Usuwa z archiwum WAL segmenty starsze niż kopia zapasowa {@code backup} (niepotrzebne do odtwarzania z niej
-     * ani z nowszych kopii). Zwraca liczbę usuniętych plików.
+     * Deletes archived WAL segments that are no longer needed to restore from {@code backup} or newer backups.
      *
-     * @param password hasło zaszyfrowanej kopii albo {@code null}
+     * @param walArchive WAL archive directory path
+     * @param backup     backup file path
+     * @param password   encryption password for the backup, or {@code null}
+     * @return number of deleted segment files
+     * @throws SQLException if reading the backup or pruning the archive fails
      */
     public static long pruneArchive(Path walArchive, Path backup, String password) throws SQLException {
         byte[] request = new Wire.Writer().str(walArchive.toString()).str(backup.toString()).optStr(password).toArray();

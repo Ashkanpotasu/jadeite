@@ -54,10 +54,9 @@ use crate::overflow;
 use crate::page::*;
 use crate::pager::{Header, POS_UNKNOWN, PageRead, PageWrite, Snapshot, View, freelist_pages};
 
-/// Maksymalny rozmiar klucza w bajtach.
+/// Maximum key length in bytes.
 pub const MAX_KEY_SIZE: usize = 512;
-/// Maksymalny rozmiar wartości w bajtach (1 GiB, jak domyślnie w SQLite).
-/// Wartość jest w całości trzymana w pamięci jako `Vec<u8>`.
+/// Maximum value length in bytes (1 GiB). Values are held in memory as `Vec<u8>`.
 pub const MAX_VALUE_SIZE: usize = 1 << 30;
 /// Wpis (klucz + wartość) do tej wielkości leży w całości w liściu; większy dostaje
 /// strony przepełnienia. Gwarantuje co najmniej 4 wpisy na liść.
@@ -631,20 +630,25 @@ impl DescentPath {
     }
 }
 
-/// Statystyki zwracane przez sprawdzenie integralności.
+/// Statistics returned by an integrity check.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TreeStats {
-    /// Głębokość drzewa (0 = puste, 1 = sam liść).
+    /// Tree depth (`0` = empty, `1` = single leaf).
     pub depth: usize,
+    /// Total number of key-value entries.
     pub entries: u64,
+    /// Number of leaf pages.
     pub leaf_pages: u64,
+    /// Number of internal pages.
     pub internal_pages: u64,
-    /// Strony przepełnienia (łańcuchy dużych wartości).
+    /// Number of overflow pages storing large values.
     pub overflow_pages: u64,
+    /// Number of pages on the freelist.
     pub free_pages: u64,
-    /// Wszystkie strony pliku łącznie z nagłówkiem.
+    /// Total page count in the file, including the header.
     pub total_pages: u64,
-    /// Średnie wypełnienie liści (0.0–1.0).
+    /// Average leaf page fill factor (`0.0`–`1.0`).
     pub leaf_fill: f64,
 }
 
@@ -2026,12 +2030,18 @@ pub(crate) fn remap_pages<P: PageWrite + ?Sized>(
     Ok(())
 }
 
-/// Iterator po zakresie kluczy, w kolejności rosnącej.
+/// Iterator over a key range in ascending order.
 pub struct Iter<'a> {
     source: Source<'a>,
     scan: Scan,
     /// Błąd do zwrócenia przy pierwszym `next`.
     error: Option<Error>,
+}
+
+impl std::fmt::Debug for Iter<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Iter").finish_non_exhaustive()
+    }
 }
 
 /// Pamięć [`BTree::get_near`]: węzeł nad ostatnio czytanym liściem i to, czy warto od niego zaczynać.

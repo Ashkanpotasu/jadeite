@@ -29,7 +29,7 @@ fn bytes_for(len: usize) -> usize {
 
 impl BitString {
     /// Z bajtów: nieużyte bity ostatniego bajtu są zerowane.
-    pub fn from_bytes(len: usize, mut bytes: Vec<u8>) -> BitString {
+    pub(crate) fn from_bytes(len: usize, mut bytes: Vec<u8>) -> BitString {
         bytes.resize(bytes_for(len), 0);
         if !len.is_multiple_of(8)
             && let Some(last) = bytes.last_mut()
@@ -39,11 +39,11 @@ impl BitString {
         BitString(Arc::new(Inner { len: len as u32, bytes }))
     }
 
-    pub fn zeros(len: usize) -> BitString {
+    pub(crate) fn zeros(len: usize) -> BitString {
         BitString::from_bytes(len, Vec::new())
     }
 
-    /// Tekst jak `bit_in`: `101`, `B101`, `X1F` (szesnastkowo: 4 bity na cyfrę).
+    /// Parses a bit string literal (`101`, `B101`, or hex `X1F`).
     pub fn parse(text: &str) -> Result<BitString> {
         let (hex, digits) = match text.as_bytes().first() {
             Some(b'b' | b'B') => (false, &text[1..]),
@@ -90,7 +90,7 @@ impl BitString {
     }
 
     /// Dopasowanie długości: dopełnienie zerami albo obcięcie z prawej (rzutowanie jawne).
-    pub fn resized(&self, len: usize) -> BitString {
+    pub(crate) fn resized(&self, len: usize) -> BitString {
         BitString::from_bytes(len, self.0.bytes.clone())
     }
 
@@ -98,12 +98,12 @@ impl BitString {
         self.0.bytes.iter().map(|b| u64::from(b.count_ones())).sum()
     }
 
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         put_varint(out, u64::from(self.0.len));
         out.extend(&self.0.bytes);
     }
 
-    pub fn decode(r: &mut Reader<'_>) -> Option<BitString> {
+    pub(crate) fn decode(r: &mut Reader<'_>) -> Option<BitString> {
         let len = r.len().ok()?;
         if len > MAX_BITS {
             return None;
@@ -113,7 +113,7 @@ impl BitString {
         (b.0.bytes == bytes).then_some(b)
     }
 
-    pub fn push_key(&self, out: &mut Vec<u8>) {
+    pub(crate) fn push_key(&self, out: &mut Vec<u8>) {
         for &b in &self.0.bytes {
             out.push(b);
             if b == 0 {
@@ -125,7 +125,7 @@ impl BitString {
     }
 
     /// Jak `bitcmp`: bajty na wspólnej długości, potem liczba bitów.
-    pub fn compare(&self, other: &BitString) -> Ordering {
+    pub(crate) fn compare(&self, other: &BitString) -> Ordering {
         let n = self.0.bytes.len().min(other.0.bytes.len());
         self.0.bytes[..n].cmp(&other.0.bytes[..n]).then(self.0.len.cmp(&other.0.len))
     }
@@ -161,7 +161,7 @@ impl BitString {
         BitString::from_bytes(self.len(), self.0.bytes.iter().map(|b| !b).collect())
     }
 
-    /// Przesunięcie w lewo o `n` (ujemne – w prawo); długość bez zmian, z prawej wchodzą zera.
+    /// Shifts left by `n` bits (right if negative), keeping the original length and filling with zeros.
     pub fn shift_left(&self, n: i64) -> BitString {
         let len = self.len() as i64;
         let mut out = BitString::zeros(self.len());
@@ -192,7 +192,7 @@ impl BitString {
     }
 
     /// Wartość z liczby całkowitej: `bits` najmłodszych bitów (jak `int4::bit(n)`).
-    pub fn from_int(v: i64, len: usize) -> BitString {
+    pub(crate) fn from_int(v: i64, len: usize) -> BitString {
         let mut out = BitString::zeros(len);
         let bytes = &mut Arc::make_mut(&mut out.0).bytes;
         for i in 0..len {
@@ -206,7 +206,7 @@ impl BitString {
     }
 
     /// Liczba z ostatnich `max` bitów; dłuższy ciąg z jedynką poza zakresem → `integer out of range`.
-    pub fn to_int(&self, max: usize, name: &str) -> Result<i64> {
+    pub(crate) fn to_int(&self, max: usize, name: &str) -> Result<i64> {
         let len = self.len();
         if len > max && (0..len - max).any(|i| self.get(i)) {
             return Err(sql_err("22003", format!("{name} out of range")));
@@ -232,6 +232,13 @@ impl fmt::Display for BitString {
 impl fmt::Debug for BitString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::str::FromStr for BitString {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<BitString> {
+        BitString::parse(s)
     }
 }
 

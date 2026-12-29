@@ -9,13 +9,11 @@ import liquibase.structure.DatabaseObject;
 import liquibase.structure.core.Schema;
 
 /**
- * Odczyt sekwencji z {@code information_schema.sequences} (Liquibase dla PostgreSQL czyta {@code pg_class}
- * i {@code pg_sequence}, a dla innych baz z rodziny nie umie wcale). Jak w PostgreSQL, sekwencje kolumn
- * {@code IDENTITY} są tam ukryte.
+ * Reads sequences from {@code information_schema.sequences} for Jadeite databases.
  */
 // API generatorów Liquibase używa surowych typów (Class[], snapshot bez parametru), stąd ostrzeżenia bez naszej winy
 @SuppressWarnings({"unchecked", "rawtypes"})
-public class JadeiteSequenceSnapshotGenerator extends SequenceSnapshotGenerator {
+public final class JadeiteSequenceSnapshotGenerator extends SequenceSnapshotGenerator {
     private static final String SQL = "SELECT sequence_name AS \"SEQUENCE_NAME\", start_value AS \"START_VALUE\", "
             + "minimum_value AS \"MIN_VALUE\", maximum_value AS \"MAX_VALUE\", increment AS \"INCREMENT_BY\", "
             + "cycle_option = 'YES' AS \"WILL_CYCLE\", data_type AS \"SEQ_TYPE\" "
@@ -37,7 +35,13 @@ public class JadeiteSequenceSnapshotGenerator extends SequenceSnapshotGenerator 
         return new RawParameterizedSqlStatement(SQL, name(schema, database));
     }
 
-    /** To samo dla starszych Liquibase 4 (np. 4.9 ze Spring Boot 2.7), gdzie zapytanie jest tekstem; w nowych jej nie ma. */
+    /**
+     * Returns the sequence snapshot query for older Liquibase 4 versions (such as 4.9).
+     *
+     * @param schema   target schema
+     * @param database target database
+     * @return SQL query text
+     */
     protected String getSelectSequenceSql(Schema schema, Database database) {
         return SQL.replace("?", "'" + name(schema, database).replace("'", "''") + "'");
     }

@@ -37,7 +37,7 @@ fn validate_label(label: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// Ścieżka etykiet `ltree` (np. `Top.Science.Astronomy`).
+/// Hierarchical label path from the `ltree` extension (for example `Top.Science.Astronomy`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Ltree {
     labels: Vec<String>,
@@ -137,7 +137,7 @@ impl Ltree {
         -1
     }
 
-    /// Najdłuższy wspólny ścisły przodek (krótszy niż każda z podanych ścieżek).
+    /// Returns the longest common strict ancestor shorter than every input path.
     pub fn lca(paths: &[&Ltree]) -> Option<Ltree> {
         if paths.is_empty() {
             return None;
@@ -158,7 +158,7 @@ impl Ltree {
         Some(Ltree { labels: paths[0].labels[..common].to_vec() })
     }
 
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         put_varint(out, self.labels.len() as u64);
         for l in &self.labels {
             put_varint(out, l.len() as u64);
@@ -166,7 +166,7 @@ impl Ltree {
         }
     }
 
-    pub fn decode(data: &[u8]) -> Option<Ltree> {
+    pub(crate) fn decode(data: &[u8]) -> Option<Ltree> {
         let mut r = Reader(data);
         let n = r.len().ok()?;
         if n > MAX_LEVELS {
@@ -185,7 +185,7 @@ impl Ltree {
 
     /// Zapis do klucza B+drzewa: etykiety zakończone bajtem `0` i końcowy `0` (etykiety nie zawierają `\0`).
     /// Zachowuje dokładnie porządek [`Ord`].
-    pub fn push_key(&self, out: &mut Vec<u8>) {
+    pub(crate) fn push_key(&self, out: &mut Vec<u8>) {
         for l in &self.labels {
             out.extend_from_slice(l.as_bytes());
             out.push(0);
@@ -193,12 +193,12 @@ impl Ltree {
         out.push(0);
     }
 
-    pub fn memory_bytes(&self) -> usize {
+    pub(crate) fn memory_bytes(&self) -> usize {
         self.labels.iter().map(|l| 24 + l.len()).sum()
     }
 }
 
-pub fn skip_key(r: &mut Reader) -> Option<()> {
+pub(crate) fn skip_key(r: &mut Reader) -> Option<()> {
     loop {
         let pos = r.0.iter().position(|&b| b == 0)?;
         r.0 = &r.0[pos + 1..];
@@ -374,14 +374,14 @@ impl LqueryItem {
     }
 }
 
-/// Wzorzec ścieżek `lquery` (np. `Top.*{1,2}.sport*@`).
+/// Label path pattern from the `ltree` extension (for example `Top.*{1,2}.sport*@`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Lquery {
     items: Vec<LqueryItem>,
 }
 
 impl Lquery {
-    pub fn items(&self) -> &[LqueryItem] {
+    pub(crate) fn items(&self) -> &[LqueryItem] {
         &self.items
     }
 
@@ -431,7 +431,7 @@ impl Lquery {
         Ok(Lquery { items })
     }
 
-    /// Dopasowuje wzorzec do ścieżki iteracyjnym DP po pozycjach etykiet (bez głębokiej rekurencji).
+    /// Matches this pattern against `path` using iterative dynamic programming.
     pub fn matches(&self, path: &Ltree) -> bool {
         let labels = path.labels();
         let n = labels.len();
@@ -467,13 +467,13 @@ impl Lquery {
         cur[n]
     }
 
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         let s = self.to_string();
         put_varint(out, s.len() as u64);
         out.extend_from_slice(s.as_bytes());
     }
 
-    pub fn decode(data: &[u8]) -> Option<Lquery> {
+    pub(crate) fn decode(data: &[u8]) -> Option<Lquery> {
         let mut r = Reader(data);
         let s = r.string().ok()?;
         if !r.0.is_empty() {
@@ -482,7 +482,7 @@ impl Lquery {
         Lquery::parse(&s).ok()
     }
 
-    pub fn memory_bytes(&self) -> usize {
+    pub(crate) fn memory_bytes(&self) -> usize {
         self.items
             .iter()
             .map(|it| {
@@ -562,7 +562,7 @@ pub struct Ltxtquery {
 }
 
 impl Ltxtquery {
-    pub fn root(&self) -> &LtxtNode {
+    pub(crate) fn root(&self) -> &LtxtNode {
         &self.root
     }
 
@@ -584,13 +584,13 @@ impl Ltxtquery {
         self.root.matches(path)
     }
 
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         let s = self.to_string();
         put_varint(out, s.len() as u64);
         out.extend_from_slice(s.as_bytes());
     }
 
-    pub fn decode(data: &[u8]) -> Option<Ltxtquery> {
+    pub(crate) fn decode(data: &[u8]) -> Option<Ltxtquery> {
         let mut r = Reader(data);
         let s = r.string().ok()?;
         if !r.0.is_empty() {
@@ -599,7 +599,7 @@ impl Ltxtquery {
         Ltxtquery::parse(&s).ok()
     }
 
-    pub fn memory_bytes(&self) -> usize {
+    pub(crate) fn memory_bytes(&self) -> usize {
         16 + self.root.memory_bytes()
     }
 }

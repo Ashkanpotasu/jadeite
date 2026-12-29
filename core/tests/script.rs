@@ -3,7 +3,8 @@
 
 use std::io::{self, Read};
 
-use jadeite::{Db, ImportOptions, Imported, Loader, Result, Session, collect_notices};
+use jadeite::__ffi::Loader;
+use jadeite::{Db, ImportOptions, Imported, Result, Session, collect_notices};
 
 fn skip_errors() -> ImportOptions {
     ImportOptions::default().continue_on_error(true)

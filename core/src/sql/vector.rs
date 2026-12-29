@@ -398,12 +398,12 @@ fn push_float(out: &mut String, x: f32) {
 
 // ---------------------------------------------------------------- vector
 
-/// `vector`: od 1 do 16 000 liczb `f32`, bez NaN i nieskończoności.
+/// `vector`: 1 to 16,000 finite `f32` elements.
 #[derive(Clone, PartialEq)]
 pub struct Vector(Arc<[f32]>);
 
 impl Vector {
-    /// Z liczb już sprawdzonych (wymiar i elementy).
+    /// Constructs a vector from validated dimensions and finite elements.
     pub fn new(values: Vec<f32>) -> Result<Vector> {
         check_dim(Kind::Vector, values.len())?;
         values.iter().try_for_each(|x| check_element(Kind::Vector, *x))?;
@@ -422,12 +422,12 @@ impl Vector {
         self.0.len()
     }
 
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         put_varint(out, self.0.len() as u64);
         self.0.iter().for_each(|x| out.extend(x.to_le_bytes()));
     }
 
-    pub fn decode(r: &mut Reader<'_>) -> Option<Vector> {
+    pub(crate) fn decode(r: &mut Reader<'_>) -> Option<Vector> {
         let dim = r.len().ok()?;
         if !(1..=MAX_DIM).contains(&dim) {
             return None;
@@ -437,7 +437,7 @@ impl Vector {
         v.iter().all(|x| x.is_finite()).then(|| Vector(v.into()))
     }
 
-    pub fn push_key(&self, out: &mut Vec<u8>) {
+    pub(crate) fn push_key(&self, out: &mut Vec<u8>) {
         for x in self.0.iter() {
             out.push(1);
             out.extend(f32_key(*x));
@@ -455,6 +455,13 @@ impl fmt::Display for Vector {
 impl fmt::Debug for Vector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::str::FromStr for Vector {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Vector> {
+        Vector::parse(s, None)
     }
 }
 
@@ -493,7 +500,7 @@ fn compare_dense(a: impl Iterator<Item = f32>, b: impl Iterator<Item = f32>, la:
 }
 
 impl Vector {
-    pub fn compare(&self, other: &Vector) -> Ordering {
+    pub(crate) fn compare(&self, other: &Vector) -> Ordering {
         compare_dense(self.0.iter().copied(), other.0.iter().copied(), self.dim(), other.dim())
     }
 }
@@ -510,7 +517,7 @@ impl HalfVec {
         Ok(HalfVec(v.into_iter().map(f32_to_half).collect()))
     }
 
-    /// Z liczb `f32`: za duże dla `f16` → błąd jak w pgvector (`"…" is out of range for type halfvec`).
+    /// Constructs a half-precision vector from `f32` values, returning an out-of-range error if any overflows `f16`.
     pub fn from_f32(values: &[f32]) -> Result<HalfVec> {
         check_dim(Kind::HalfVec, values.len())?;
         let mut out = Vec::with_capacity(values.len());
@@ -525,7 +532,7 @@ impl HalfVec {
         Ok(HalfVec(out.into()))
     }
 
-    pub fn from_halves(values: Vec<u16>) -> HalfVec {
+    pub(crate) fn from_halves(values: Vec<u16>) -> HalfVec {
         HalfVec(values.into())
     }
 
@@ -541,12 +548,12 @@ impl HalfVec {
         self.0.len()
     }
 
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         put_varint(out, self.0.len() as u64);
         self.0.iter().for_each(|x| out.extend(x.to_le_bytes()));
     }
 
-    pub fn decode(r: &mut Reader<'_>) -> Option<HalfVec> {
+    pub(crate) fn decode(r: &mut Reader<'_>) -> Option<HalfVec> {
         let dim = r.len().ok()?;
         if !(1..=MAX_DIM).contains(&dim) {
             return None;
@@ -556,7 +563,7 @@ impl HalfVec {
         v.iter().all(|h| h & 0x7C00 != 0x7C00).then(|| HalfVec(v.into()))
     }
 
-    pub fn push_key(&self, out: &mut Vec<u8>) {
+    pub(crate) fn push_key(&self, out: &mut Vec<u8>) {
         for h in self.0.iter() {
             out.push(1);
             out.extend(half_key(*h));
@@ -564,7 +571,7 @@ impl HalfVec {
         out.push(0);
     }
 
-    pub fn compare(&self, other: &HalfVec) -> Ordering {
+    pub(crate) fn compare(&self, other: &HalfVec) -> Ordering {
         let f = |h: &u16| half_to_f32(*h);
         compare_dense(self.0.iter().map(f), other.0.iter().map(f), self.dim(), other.dim())
     }
@@ -582,6 +589,13 @@ impl fmt::Debug for HalfVec {
     }
 }
 
+impl std::str::FromStr for HalfVec {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<HalfVec> {
+        HalfVec::parse(s, None)
+    }
+}
+
 // ---------------------------------------------------------------- sparsevec
 
 #[derive(Clone, PartialEq)]
@@ -593,7 +607,7 @@ struct Sparse {
     values: Vec<f32>,
 }
 
-/// `sparsevec`: wymiar do miliarda, najwyżej 16 000 niezerowych elementów. Tekst `{1:1.5,3:2}/5` (numery od 1).
+/// `sparsevec`: dimension up to 1 billion with at most 16,000 non-zero elements. Formatted as `{1:1.5,3:2}/5` (1-based indices).
 #[derive(Clone, PartialEq)]
 pub struct SparseVec(Arc<Sparse>);
 
@@ -690,7 +704,7 @@ impl SparseVec {
         })))
     }
 
-    /// Z gęstych liczb (zera pomijane).
+    /// Constructs a sparse vector from dense `f32` values (omitting zeros).
     pub fn from_dense(values: &[f32]) -> Result<SparseVec> {
         check_dim(Kind::SparseVec, values.len())?;
         let (mut indices, mut out) = (Vec::new(), Vec::new());
@@ -708,7 +722,7 @@ impl SparseVec {
     }
 
     /// Z gotowych części (numery rosnąco, wartości ≠ 0).
-    pub fn from_parts(dim: u32, indices: Vec<u32>, values: Vec<f32>) -> SparseVec {
+    pub(crate) fn from_parts(dim: u32, indices: Vec<u32>, values: Vec<f32>) -> SparseVec {
         SparseVec(Arc::new(Sparse { dim, indices, values }))
     }
 
@@ -732,14 +746,14 @@ impl SparseVec {
         v
     }
 
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         put_varint(out, u64::from(self.0.dim));
         put_varint(out, self.0.indices.len() as u64);
         self.0.indices.iter().for_each(|i| out.extend(i.to_le_bytes()));
         self.0.values.iter().for_each(|x| out.extend(x.to_le_bytes()));
     }
 
-    pub fn decode(r: &mut Reader<'_>) -> Option<SparseVec> {
+    pub(crate) fn decode(r: &mut Reader<'_>) -> Option<SparseVec> {
         let dim = r.len().ok()?;
         let nnz = r.len().ok()?;
         if !(1..=SPARSE_MAX_DIM).contains(&dim) || nnz > SPARSE_MAX_NNZ.min(dim) {
@@ -752,7 +766,7 @@ impl SparseVec {
         (ascending && valid).then(|| SparseVec(Arc::new(Sparse { dim: dim as u32, indices, values })))
     }
 
-    pub fn push_key(&self, out: &mut Vec<u8>) {
+    pub(crate) fn push_key(&self, out: &mut Vec<u8>) {
         for (i, x) in self.0.indices.iter().zip(&self.0.values) {
             if *x < 0.0 {
                 out.push(1);
@@ -769,7 +783,7 @@ impl SparseVec {
     }
 
     /// Kolejność jak gęstych wektorów z zerami, potem wymiar (jak `sparsevec_cmp`).
-    pub fn compare(&self, other: &SparseVec) -> Ordering {
+    pub(crate) fn compare(&self, other: &SparseVec) -> Ordering {
         let (a, b) = (&*self.0, &*other.0);
         let n = a.indices.len().min(b.indices.len());
         for k in 0..n {
@@ -812,6 +826,13 @@ impl fmt::Display for SparseVec {
     }
 }
 
+impl std::str::FromStr for SparseVec {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<SparseVec> {
+        SparseVec::parse(s, None)
+    }
+}
+
 impl fmt::Debug for SparseVec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
@@ -821,7 +842,7 @@ impl fmt::Debug for SparseVec {
 // ---------------------------------------------------------------- odległości
 
 /// Odległości i normy na liczbach `f32` (wymiary już sprawdzone).
-pub mod dense {
+pub(crate) mod dense {
     pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
         let mut d = 0.0f32;
         for (x, y) in a.iter().zip(b) {
@@ -865,12 +886,12 @@ pub mod dense {
 }
 
 /// `1 - podobieństwo` z podobieństwem przyciętym do [-1, 1] (NaN zostaje).
-pub fn cosine_distance(similarity: f64) -> f64 {
+pub(crate) fn cosine_distance(similarity: f64) -> f64 {
     1.0 - similarity.clamp(-1.0, 1.0)
 }
 
 /// Odległości wektorów rzadkich: scalanie po numerach, suma w `f32` w kolejności numerów.
-pub mod sparse {
+pub(crate) mod sparse {
     use super::SparseVec;
 
     /// Woła `pair` dla wspólnych numerów, `only_a`/`only_b` dla pozostałych – w kolejności numerów.

@@ -913,7 +913,7 @@ fn random_changes_match_between_configurations() {
         let mut rng = round_rng(seed, round);
         // w co trzeciej rundzie klucz UNIQUE nie odróżnia wielkości liter, a część instrukcji pisze go wielką literą
         let cased = round % 3 == 1;
-        let small = Db::memory_with(Options { cache_pages: 16, ..Default::default() }).unwrap();
+        let small = Db::memory_with(Options::new().cache_pages(16)).unwrap();
         let plain = Db::memory().unwrap();
         for db in [&small, &plain] {
             db.execute("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)", &[]).unwrap();
@@ -1072,7 +1072,7 @@ fn triggers_match_across_all_write_paths() {
 
     for round in 0..count {
         let mut rng = round_rng(seed, round);
-        let a = Db::memory_with(Options { cache_pages: 16, ..Options::default() }).unwrap();
+        let a = Db::memory_with(Options::new().cache_pages(16)).unwrap();
         let b = Db::memory().unwrap();
         for s in schema {
             a.execute(s, &[]).unwrap();

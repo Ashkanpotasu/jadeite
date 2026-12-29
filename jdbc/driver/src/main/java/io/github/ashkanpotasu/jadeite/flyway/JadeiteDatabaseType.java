@@ -12,8 +12,7 @@ import org.flywaydb.core.internal.parser.Parser;
 import org.flywaydb.core.internal.parser.ParsingContext;
 
 /**
- * Obsługa Jadeite we Flyway. Flyway znajduje ją sam (ServiceLoader, {@code META-INF/services}), gdy sterownik jest
- * na ścieżce klas – nic nie trzeba konfigurować. Klasy Flyway są potrzebne dopiero wtedy, gdy Flyway jest używany.
+ * Flyway database type integration for Jadeite, discovered automatically via {@link java.util.ServiceLoader}.
  */
 public final class JadeiteDatabaseType extends BaseDatabaseType {
     static final String DRIVER = "io.github.ashkanpotasu.jadeite.JadeiteDriver";
@@ -35,7 +34,7 @@ public final class JadeiteDatabaseType extends BaseDatabaseType {
 
     @Override
     public boolean handlesJDBCUrl(String url) {
-        return url.startsWith("jdbc:jadeite:");
+        return url != null && url.regionMatches(true, 0, "jdbc:jadeite:", 0, "jdbc:jadeite:".length());
     }
 
     @Override
@@ -45,7 +44,7 @@ public final class JadeiteDatabaseType extends BaseDatabaseType {
 
     @Override
     public boolean handlesDatabaseProductNameAndVersion(String productName, String productVersion, Connection connection) {
-        return productName.startsWith("Jadeite"); // Flyway dopisuje wersję: „Jadeite 0.1”
+        return productName != null && productName.startsWith("Jadeite"); // Flyway dopisuje wersję: „Jadeite 0.1”
     }
 
     @Override

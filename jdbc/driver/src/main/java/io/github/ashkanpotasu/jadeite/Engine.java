@@ -139,7 +139,7 @@ interface Engine {
         for (int i = 0; i < n; i++) {
             list.add(new JadeiteNotification(r.readString(), r.readString()));
         }
-        return list;
+        return java.util.Collections.unmodifiableList(list);
     }
 
     /** Indeksy wszystkich tabel widziane przez połączenie (z jego niezatwierdzonymi zmianami). */

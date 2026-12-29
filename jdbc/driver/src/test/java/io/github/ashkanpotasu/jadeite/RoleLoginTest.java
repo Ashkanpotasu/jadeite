@@ -29,8 +29,7 @@ class RoleLoginTest {
     private JadeiteServer server;
 
     private String start(String password) throws SQLException {
-        server = new JadeiteServer(0, dir, password, null, null, null);
-        server.start();
+        server = JadeiteServer.builder(0, dir).password(password).start();
         return "jdbc:jadeite:tcp://127.0.0.1:" + server.port() + "/";
     }
 

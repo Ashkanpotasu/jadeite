@@ -146,7 +146,7 @@ fn all_pk_types_and_build_order() {
 
 #[test]
 fn concurrent_writes_preserve_gin_postings() {
-    let db = Arc::new(Db::memory_with(Options { concurrent_writes: true, ..Options::default() }).unwrap());
+    let db = Arc::new(Db::memory_with(Options::new().concurrent_writes(true)).unwrap());
     db.execute("CREATE TABLE cw (id integer PRIMARY KEY, v tsvector)", &[]).unwrap();
     db.execute("CREATE INDEX cw_v ON cw USING gin (v)", &[]).unwrap();
 

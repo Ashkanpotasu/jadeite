@@ -363,9 +363,8 @@ impl Column {
     }
 }
 
-/// Kierunek i kolejność NULL-i części klucza indeksu (jak w PostgreSQL: ASC domyślnie NULLS LAST,
-/// DESC domyślnie NULLS FIRST).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Sort direction and NULL ordering for an index key part (PostgreSQL defaults: `ASC` = `NULLS LAST`, `DESC` = `NULLS FIRST`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct KeyOpt {
     pub desc: bool,
     pub nulls_first: bool,
@@ -374,11 +373,11 @@ pub struct KeyOpt {
 impl KeyOpt {
     pub const ASC: KeyOpt = KeyOpt { desc: false, nulls_first: false };
 
-    pub fn code(self) -> u8 {
+    pub(crate) fn code(self) -> u8 {
         u8::from(self.desc) | u8::from(self.nulls_first) << 1
     }
 
-    pub fn from_code(b: u8) -> Option<KeyOpt> {
+    pub(crate) fn from_code(b: u8) -> Option<KeyOpt> {
         match b & !3 {
             0 => Some(KeyOpt { desc: b & 1 != 0, nulls_first: b & 2 != 0 }),
             _ => None,

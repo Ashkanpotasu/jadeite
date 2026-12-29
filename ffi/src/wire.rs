@@ -32,8 +32,9 @@
 //! 24 bit [długość u32, 0 = bez] | 25 bit varying [u32] | 26 array [typ elementu] | 27 jsonpath | 28 enum [nazwa typu napis]
 //! ```
 
+use jadeite::__ffi::{Open, RowsEnums, parse_jsonpath, value_offset};
 use jadeite::{
-    Array, BitString, ColumnInfo, DataType, Dimension, Error, HalfVec, Interval, IntervalFields, Json, Jsonb, Numeric, Open, RowsEnums, SparseVec,
+    Array, BitString, ColumnInfo, DataType, Dimension, Error, HalfVec, Interval, IntervalFields, Json, Jsonb, Numeric, SparseVec,
     SqlError, TimeTz, TsQuery, TsVector, Value, Vector,
 };
 
@@ -142,7 +143,7 @@ impl Out {
                 // chwila i przesunięcie strefy sesji, w której Java ma ją pokazać (przy parametrach bez znaczenia)
                 self.u8(12);
                 self.i64(*t);
-                self.i32(jadeite::value_offset(*t));
+                self.i32(value_offset(*t));
             }
             // czas na zegarze i przesunięcie w sekundach
             Value::TimeTz(t) => {
@@ -238,7 +239,7 @@ impl Out {
             }
             Value::Enum(e) => {
                 self.u8(27);
-                self.str(&e.label);
+                self.str(e.label());
             }
             // zakresy i adresy: tekst z nazwą typu w opisie kolumny, jak `ENUM`
             Value::Range(_) | Value::Multirange(_) | Value::Inet(_) | Value::Mac(_) | Value::Xml(_) | Value::Geo(_) | Value::Reg(_) | Value::Hstore(_) | Value::Ltree(_) | Value::Lquery(_) | Value::Ltxtquery(_) => {
@@ -484,7 +485,7 @@ impl<'a> In<'a> {
             23 => Value::SparseVec(SparseVec::parse(self.str()?, None)?),
             24 => Value::Bit(BitString::parse(self.str()?)?),
             25 => self.read_array()?,
-            26 => Value::Jsonpath(jadeite::parse_jsonpath(self.str()?)?),
+            26 => Value::Jsonpath(parse_jsonpath(self.str()?)?),
             t => return Err(protocol(&format!("unknown value type {t}"))),
         })
     }

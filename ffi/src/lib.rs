@@ -57,7 +57,7 @@ enum Handle {
 /// Bufor strumieniowego BLOB-a powiązany z połączeniem właściciela.
 struct BlobEntry {
     writable: bool,
-    buf: jadeite::BlobBuffer,
+    buf: jadeite::__ffi::BlobBuffer,
 }
 
 /// Otwarty wynik i to, co może przerwać jego czytanie.
@@ -251,7 +251,7 @@ fn cursor(id: u64) -> Result<Shared<Open>, Error> {
     }
 }
 
-fn register_blob(owner_conn: u64, running: &Running, writable: bool, buf: jadeite::BlobBuffer) -> Result<u64, Error> {
+fn register_blob(owner_conn: u64, running: &Running, writable: bool, buf: jadeite::__ffi::BlobBuffer) -> Result<u64, Error> {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     running.add_blob(id)?;
     let entry = Handle::Blob(owner_conn, Arc::new(Mutex::new(BlobEntry { writable, buf })));
@@ -378,7 +378,7 @@ fn fetch_rows(out: &mut Out, cursor: &mut Cursor, max: u32, owner_conn: u64, run
                         match v {
                             jadeite::Value::Bytea(b) if b.len() >= STREAM_BLOB_MIN => {
                                 let len = b.len() as u64;
-                                let buf = jadeite::BlobBuffer::from_vec(b, encrypted)?;
+                                let buf = jadeite::__ffi::BlobBuffer::from_vec(b, encrypted)?;
                                 let handle = register_blob(owner_conn, running, false, buf)?;
                                 created.push(handle);
                                 out.u8(33);
@@ -503,7 +503,7 @@ pub unsafe extern "C" fn jd_execute(
         let mut active = Active { interrupt, left: (timeout > 0).then(|| Duration::from_millis(timeout)) };
         let (exec_res, notices) = jadeite::collect_notices(|| -> Result<(Option<u64>, bool), Error> {
             let outcome = active.run(|| match flags & CATALOG != 0 {
-                true => jadeite::catalog_scope(|| lock(&c).execute(sql, params)),
+                true => jadeite::__ffi::catalog_scope(|| lock(&c).execute(sql, params)),
                 false => lock(&c).execute(sql, params),
             })?;
             match outcome {
@@ -689,7 +689,7 @@ pub unsafe extern "C" fn jd_fetch(cursor: u64, fetch: u32, out_len: *mut usize) 
             // wynik policzony od razu nie ma już czego sprawdzać, więc anulowanie widać tylko tutaj
             active.run(|| {
                 if !cursor.is_committed() {
-                    jadeite::check_interrupt()?;
+                    jadeite::__ffi::check_interrupt()?;
                 }
                 fetch_rows(out, cursor, fetch, *owner_conn, running, *encrypted)
             })
@@ -819,7 +819,7 @@ pub unsafe extern "C" fn jd_backup(
         };
         let c = self::conn(conn)?;
         let db = lock(&c).administered("back up the database")?;
-        db.backup_with(path, BackupOptions { encryption })
+        db.backup_with(path, BackupOptions::new().encryption(encryption))
     })
 }
 
@@ -911,7 +911,7 @@ pub unsafe extern "C" fn jd_restore(request: *const u8, request_len: usize, out_
         let target = PathBuf::from(r.str()?);
         let backup = PathBuf::from(r.str()?);
         let archive = PathBuf::from(r.str()?);
-        let password = r.opt_str()?.map(Into::into);
+        let password: Option<jadeite::Password> = r.opt_str()?.map(Into::into);
         let until = match r.u8()? {
             0 => Until::Latest,
             1 => Until::Time(micros_time(r.i64()?).ok_or_else(|| sql_error("22008", "restore target time out of range"))?),
@@ -922,7 +922,11 @@ pub unsafe extern "C" fn jd_restore(request: *const u8, request_len: usize, out_
         if !r.is_empty() {
             return Err(sql_error("08P01", "invalid message from the JDBC driver: trailing bytes"));
         }
-        let restored = jadeite::restore(&target, RestoreOptions { backup, archive, until, password })?;
+        let mut opts = RestoreOptions::new(backup, archive).until(until);
+        if let Some(p) = password {
+            opts = opts.password(p);
+        }
+        let restored = jadeite::restore(&target, opts)?;
         out.u64(restored.commit);
         match restored.time.map(time_micros) {
             Some(t) => {
@@ -952,7 +956,7 @@ pub unsafe extern "C" fn jd_prune_archive(request: *const u8, request_len: usize
         if !r.is_empty() {
             return Err(sql_error("08P01", "invalid message from the JDBC driver: trailing bytes"));
         }
-        out.u64(jadeite::prune_archive(&archive, &backup, password.as_ref())?);
+        out.u64(jadeite::prune_archive(&archive, &backup, password)?);
         Ok(())
     })
 }
@@ -994,10 +998,11 @@ pub unsafe extern "C" fn jd_indexes(conn: u64, out_len: *mut usize) -> *mut u8 {
                 let (kind, text) = match part {
                     IndexPart::Column(name) => (0, name),
                     IndexPart::Expression(text) => (1, text),
+                    _ => return Err(sql_error("XX000", "unsupported index part")),
                 };
                 out.u8(kind);
                 out.str(text);
-                out.u8(ix.options.get(i).map_or(0, |o| o.code()));
+                out.u8(ix.options.get(i).map_or(0, |o| u8::from(o.desc) | (u8::from(o.nulls_first) << 1)));
             }
         }
         Ok(())
@@ -1057,7 +1062,7 @@ pub unsafe extern "C" fn jd_blob_create(conn: u64, out_len: *mut usize) -> *mut 
     reply(out_len, |out| {
         let (c, running) = conn_running(conn)?;
         let encrypted = lock(&c).is_encrypted();
-        let id = register_blob(conn, &running, true, jadeite::BlobBuffer::new(encrypted))?;
+        let id = register_blob(conn, &running, true, jadeite::__ffi::BlobBuffer::new(encrypted))?;
         out.u64(id);
         Ok(())
     })

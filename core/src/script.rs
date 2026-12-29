@@ -32,59 +32,68 @@ const WARNINGS: usize = 100;
 const SAVEPOINT: &str = "jadeite script";
 
 /// Opcje wczytywania skryptu ([`Session::import_dump`]).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ImportOptions {
-    /// Pomija instrukcje, które się nie udały, zamiast wycofać całość. Raport mówi, czego brakuje ([`Imported::skipped`]).
+    /// Skips failing statements instead of aborting the import. Ignored/failed statements are reported in [`Imported::skipped`].
     pub continue_on_error: bool,
 }
 
 impl ImportOptions {
+    /// Creates default import options.
+    pub fn new() -> ImportOptions {
+        ImportOptions::default()
+    }
+
+    /// Sets whether failing statements are skipped instead of aborting the transaction.
+    #[must_use]
     pub fn continue_on_error(mut self, on: bool) -> ImportOptions {
         self.continue_on_error = on;
         self
     }
 }
 
-/// Wynik wczytania skryptu.
+/// Summary returned after importing a SQL script.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Imported {
-    /// Ile instrukcji wykonano.
+    /// Number of statements executed.
     pub statements: u64,
-    /// Ile wierszy wstawiły, zmieniły i usunęły.
+    /// Total number of rows inserted, updated, or deleted.
     pub rows: u64,
-    /// Ile instrukcji pominięto: uprawnienia i replikacja zawsze, a błędne tylko z [`ImportOptions::continue_on_error`].
+    /// Total number of statements skipped (always includes privileges/replication; includes errors only when `continue_on_error` is enabled).
     pub skipped_count: u64,
-    /// Pominięte instrukcje, najwyżej 1000 pierwszych.
+    /// Up to the first 1000 skipped statements.
     pub skipped: Vec<Skipped>,
 }
 
-/// Instrukcja pominięta przy wczytywaniu.
+/// A statement skipped while importing a SQL script.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Skipped {
-    /// Linia skryptu (od 1), w której instrukcja się zaczyna, a przy złych danych `COPY` linia z tymi danymi.
+    /// 1-based line number where the statement begins (or the failing `COPY` data line).
     pub line: u64,
-    /// Początek instrukcji.
+    /// Leading excerpt of the statement text.
     pub statement: String,
-    /// Kod błędu; `00000` = pominięta celowo, bo w Jadeite nic by nie znaczyła.
+    /// SQLSTATE error code, or `00000` for intentionally ignored statements.
     pub code: String,
+    /// Explanation of why the statement was skipped.
     pub reason: String,
 }
 
 impl Db {
-    /// Wczytuje skrypt we własnej sesji – patrz [`Session::import_dump`].
+    /// Imports a SQL script in a temporary session. See [`Session::import_dump`].
     pub fn import_dump(&self, script: impl Read, options: ImportOptions) -> Result<Imported> {
         self.session().import_dump(script, options)
     }
 }
 
 impl Session<'_> {
-    /// Wczytuje plik z `pg_dump` (zwykły format, czyli tekst SQL) albo inny skrypt SQL i zatwierdza całość jedną transakcją.
+    /// Imports a plain-text SQL script (such as a `pg_dump` dump) inside a single transaction.
     ///
-    /// Rozumie dane pod `COPY ... FROM stdin;` i linie `\restrict`, które dopisuje `pg_dump`. Uprawnienia (`GRANT`, polityki) i replikację
-    /// pomija i wymienia w raporcie. Ustawienia zmienione przez skrypt (`SET search_path`) wracają na koniec do poprzednich wartości.
+    /// Handles `COPY ... FROM stdin;` blocks and `\restrict` lines emitted by `pg_dump`.
+    /// Unsupported privilege/replication statements are skipped and recorded in the report.
+    /// Session settings changed by the script are restored when the import finishes.
     ///
     /// ```no_run
     /// # let db = jadeite::Db::open("app.jdt")?;
@@ -102,8 +111,9 @@ impl Session<'_> {
 }
 
 impl Transaction<'_> {
-    /// Jak [`Session::import_dump`], w tej transakcji. Plik z `pg_dump` zmienia ustawienia, więc potrzebuje transakcji z sesji ([`Session::begin`]).
-    /// Błąd przerywa transakcję, jak każdy błąd SQL.
+    /// Imports a SQL script inside this transaction. See [`Session::import_dump`].
+    /// Scripts that change session settings require a transaction opened from a [`Session`].
+    /// On error (unless `continue_on_error` is enabled), the transaction is aborted.
     pub fn import_dump(&mut self, script: impl Read, options: ImportOptions) -> Result<Imported> {
         self.load(script, options).inspect_err(|_| self.fail())
     }
@@ -196,7 +206,7 @@ struct CopyIn {
     failed: bool,
 }
 
-/// Wczytywanie skryptu, który przychodzi kawałkami. Po błędzie transakcja jest przerwana, a loader nie nadaje się do niczego.
+/// Incremental SQL script loader feeding chunks via [`Loader::feed`].
 #[doc(hidden)]
 pub struct Loader {
     options: ImportOptions,
@@ -226,6 +236,12 @@ pub struct Loader {
     batch_bytes: usize,
     saved: bool,
     warned: HashSet<String>,
+}
+
+impl std::fmt::Debug for Loader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Loader").field("options", &self.options).finish_non_exhaustive()
+    }
 }
 
 impl Loader {

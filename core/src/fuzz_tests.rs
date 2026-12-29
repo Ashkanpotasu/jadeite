@@ -356,7 +356,7 @@ fn damaged_archive() {
                     small(&target);
                     let db = Db::open_with(&target, Options { password: password.clone(), ..options(None) });
                     match db {
-                        Ok(db) if kind == 0 || kind == 4 => drop(state(&db).unwrap()),
+                        Ok(db) if kind == 0 || kind == 4 => { state(&db).unwrap(); }
                         Ok(db) => exercise(&db),
                         Err(e) => assert!(kind != 0 && kind != 4, "cannot open the restored database: {e}"),
                     }
@@ -367,7 +367,7 @@ fn damaged_archive() {
                 let partial = PathBuf::from(format!("{}-partial", target.display()));
                 small(&partial);
                 let _ = std::fs::remove_file(partial);
-                let _ = prune_archive(&archive, &backup, password.as_ref());
+                let _ = prune_archive(&archive, &backup, password.clone());
             });
         }
         assert!(restored as u64 > rounds().count() as u64 / 10, "only {restored} restores succeeded");

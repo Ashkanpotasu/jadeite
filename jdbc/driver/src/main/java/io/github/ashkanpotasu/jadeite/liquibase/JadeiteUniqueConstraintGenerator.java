@@ -10,10 +10,9 @@ import liquibase.sqlgenerator.core.AddUniqueConstraintGenerator;
 import liquibase.statement.core.AddUniqueConstraintStatement;
 
 /**
- * {@code UNIQUE ... DEFERRABLE}: Liquibase 5 dopisuje te słowa tylko dla klasy {@link PostgresDatabase}, a dla reszty
- * rodziny PostgreSQL pomija je bez ostrzeżenia. W Liquibase 4 nasza baza jest jej podklasą, więc tam wystarcza oryginał.
+ * Emits {@code DEFERRABLE} clauses on unique constraints for Liquibase 5 {@link JadeiteDatabase} instances.
  */
-public class JadeiteUniqueConstraintGenerator extends AddUniqueConstraintGenerator {
+public final class JadeiteUniqueConstraintGenerator extends AddUniqueConstraintGenerator {
     @Override
     public int getPriority() {
         return SqlGenerator.PRIORITY_DATABASE;

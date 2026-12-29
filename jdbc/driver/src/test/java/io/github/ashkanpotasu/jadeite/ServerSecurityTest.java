@@ -1,6 +1,7 @@
 package io.github.ashkanpotasu.jadeite;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -99,8 +100,7 @@ class ServerSecurityTest {
 
     @Test
     void tlsAndPasswordWork() throws SQLException {
-        server = new JadeiteServer(0, dir, "secret", null, keystore, STORE_PASSWORD);
-        server.start();
+        server = JadeiteServer.builder(0, dir).password("secret").tls(keystore, STORE_PASSWORD).start();
         try (Connection c = DriverManager.getConnection(url(tlsSettings("secret")))) {
             smoke(c);
         }
@@ -109,8 +109,7 @@ class ServerSecurityTest {
     /** Anulowanie idzie osobnym połączeniem, więc też musi przejść przez TLS (bez hasła – zastępuje je klucz). */
     @Test
     void cancelWorksOverTls() throws Exception {
-        server = new JadeiteServer(0, dir, "secret", null, keystore, STORE_PASSWORD);
-        server.start();
+        server = JadeiteServer.builder(0, dir).password("secret").tls(keystore, STORE_PASSWORD).start();
         try (Connection c = DriverManager.getConnection(url(tlsSettings("secret"))); Statement s = c.createStatement()) {
             Thread other = new Thread(() -> {
                 try {
@@ -130,8 +129,7 @@ class ServerSecurityTest {
 
     @Test
     void passwordWithoutTlsWorksOnLoopback() throws SQLException {
-        server = new JadeiteServer(0, dir, "secret", null, null, null);
-        server.start();
+        server = JadeiteServer.builder(0, dir).password("secret").start();
         try (Connection c = DriverManager.getConnection(url(";serverPassword=secret"))) {
             smoke(c);
         }
@@ -139,8 +137,7 @@ class ServerSecurityTest {
 
     @Test
     void wrongPasswordRejected() throws SQLException {
-        server = new JadeiteServer(0, dir, "secret", null, keystore, STORE_PASSWORD);
-        server.start();
+        server = JadeiteServer.builder(0, dir).password("secret").tls(keystore, STORE_PASSWORD).start();
         SQLInvalidAuthorizationSpecException e = assertThrows(SQLInvalidAuthorizationSpecException.class,
                 () -> DriverManager.getConnection(url(tlsSettings("wrong"))));
         assertEquals("28000", e.getSQLState());
@@ -148,8 +145,7 @@ class ServerSecurityTest {
 
     @Test
     void missingPasswordRejected() throws SQLException {
-        server = new JadeiteServer(0, dir, "secret", null, null, null);
-        server.start();
+        server = JadeiteServer.builder(0, dir).password("secret").start();
         SQLInvalidAuthorizationSpecException e = assertThrows(SQLInvalidAuthorizationSpecException.class,
                 () -> DriverManager.getConnection(url("")));
         assertEquals("28000", e.getSQLState());
@@ -157,8 +153,7 @@ class ServerSecurityTest {
 
     @Test
     void repeatedAuthFailuresAreDelayed() throws SQLException {
-        server = new JadeiteServer(0, dir, "secret", null, null, null);
-        server.start();
+        server = JadeiteServer.builder(0, dir).password("secret").start();
         assertThrows(SQLInvalidAuthorizationSpecException.class,
                 () -> DriverManager.getConnection(url(";serverPassword=wrong")));
         long start = System.nanoTime();
@@ -182,16 +177,14 @@ class ServerSecurityTest {
 
     @Test
     void plaintextClientAgainstTlsServerFails() throws SQLException {
-        server = new JadeiteServer(0, dir, null, null, keystore, STORE_PASSWORD);
-        server.start();
+        server = JadeiteServer.builder(0, dir).tls(keystore, STORE_PASSWORD).start();
         SQLException e = assertThrows(SQLException.class, () -> DriverManager.getConnection(url("")));
         assertTrue(e.getSQLState().startsWith("08"), "expected a connection error, got " + e.getSQLState());
     }
 
     @Test
     void untrustedCertificateRejected() throws SQLException {
-        server = new JadeiteServer(0, dir, null, null, keystore, STORE_PASSWORD);
-        server.start();
+        server = JadeiteServer.builder(0, dir).tls(keystore, STORE_PASSWORD).start();
         // bez sslTrustStore klient ufa tylko CA Javy – self-signed certyfikat nie przejdzie
         SQLException e = assertThrows(SQLException.class, () -> DriverManager.getConnection(url(";tls=true")));
         assertEquals("08001", e.getSQLState());
@@ -199,8 +192,7 @@ class ServerSecurityTest {
 
     @Test
     void hostnameMismatchRejected() throws SQLException {
-        server = new JadeiteServer(0, dir, null, null, keystoreNoSan, STORE_PASSWORD);
-        server.start();
+        server = JadeiteServer.builder(0, dir).tls(keystoreNoSan, STORE_PASSWORD).start();
         // certyfikat jest w truststore, ale nie ma SAN dla 127.0.0.1 – weryfikacja nazwy hosta odrzuca
         SQLException e = assertThrows(SQLException.class, () -> DriverManager.getConnection(
                 url(";tls=true;sslTrustStore=" + truststoreNoSan + ";sslTrustStorePassword=" + STORE_PASSWORD)));
@@ -209,8 +201,7 @@ class ServerSecurityTest {
 
     @Test
     void wrongTruststorePasswordRejected() throws SQLException {
-        server = new JadeiteServer(0, dir, null, null, keystore, STORE_PASSWORD);
-        server.start();
+        server = JadeiteServer.builder(0, dir).tls(keystore, STORE_PASSWORD).start();
         SQLException e = assertThrows(SQLException.class,
                 () -> DriverManager.getConnection(url(";tls=true;sslTrustStore=" + truststore + ";sslTrustStorePassword=wrong")));
         assertEquals("08001", e.getSQLState());
@@ -218,16 +209,27 @@ class ServerSecurityTest {
 
     @Test
     void nonLoopbackRequiresTls() {
-        server = new JadeiteServer(0, dir, "secret", "0.0.0.0", null, null);
+        server = JadeiteServer.builder(0, dir).password("secret").bind("0.0.0.0").build();
         SQLException e = assertThrows(SQLException.class, server::start);
         assertTrue(e.getMessage().contains("TLS"));
     }
 
     @Test
     void nonLoopbackRequiresPassword() {
-        server = new JadeiteServer(0, dir, null, "0.0.0.0", keystore, STORE_PASSWORD);
+        server = JadeiteServer.builder(0, dir).bind("0.0.0.0").tls(keystore, STORE_PASSWORD).build();
         SQLException e = assertThrows(SQLException.class, server::start);
         assertTrue(e.getMessage().contains("password"));
+    }
+
+    @Test
+    void nonLoopbackRejectsEmptyPasswordAndInvalidPort() {
+        server = JadeiteServer.builder(0, dir).password("").bind("0.0.0.0").tls(keystore, STORE_PASSWORD).build();
+        SQLException e = assertThrows(SQLException.class, server::start);
+        assertTrue(e.getMessage().contains("password"));
+        assertThrows(IllegalArgumentException.class, () -> new JadeiteServer(-1, dir));
+        assertThrows(IllegalArgumentException.class, () -> JadeiteServer.builder(65_536, dir));
+        assertEquals(JadeiteServer.DEFAULT_MAX_CONNECTIONS, server.maxConnections());
+        assertFalse(server.isRunning());
     }
 
     @Test

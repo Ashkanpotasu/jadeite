@@ -887,7 +887,7 @@ fn env(name: &str) -> Option<u64> {
 }
 
 fn options() -> Options {
-    Options { sync: SyncMode::Normal, ..Options::default() }
+    Options::new().sync(SyncMode::Normal)
 }
 
 fn act(s: &Session, owner: bool) {

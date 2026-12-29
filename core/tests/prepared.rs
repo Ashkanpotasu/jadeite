@@ -3,7 +3,8 @@
 
 use std::time::Duration;
 
-use jadeite::{Db, Error, Options, Rows, Session, SessionHandle, Transaction, Value};
+use jadeite::__ffi::SessionHandle;
+use jadeite::{Db, Error, Options, Rows, Session, Transaction, Value};
 
 fn code(e: &Error) -> String {
     match e {
@@ -159,7 +160,7 @@ fn discard_and_show_all() {
 
 #[test]
 fn lock_table() {
-    let db = Db::memory_with(Options { busy_timeout: Duration::ZERO, ..Options::default() }).unwrap();
+    let db = Db::memory_with(Options::new().busy_timeout(Duration::ZERO)).unwrap();
     run(&db, "CREATE TABLE t (id int PRIMARY KEY); CREATE TABLE u (id int); CREATE VIEW v AS SELECT id FROM t; CREATE TABLE p (a int) PARTITION BY LIST (a); \
               CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1); CREATE SEQUENCE q; CREATE MATERIALIZED VIEW m AS SELECT 1 AS a; INSERT INTO t VALUES (1)");
     let s = db.session();
@@ -195,7 +196,7 @@ fn lock_table() {
 
 #[test]
 fn lock_table_with_several_writers() {
-    let db = Db::memory_with(Options { concurrent_writes: true, busy_timeout: Duration::ZERO, ..Options::default() }).unwrap();
+    let db = Db::memory_with(Options::new().concurrent_writes(true).busy_timeout(Duration::ZERO)).unwrap();
     run(&db, "CREATE TABLE t (id int PRIMARY KEY, n int); INSERT INTO t VALUES (1, 0), (2, 0)");
     let (a, b) = (db.session(), db.session());
     // słabe tryby nie przeszkadzają innym piszącym
@@ -332,7 +333,7 @@ fn transaction_numbers() {
     assert_eq!(text(s.query(&format!("SELECT id, tx - {own} FROM t ORDER BY id"), &[])), "1|2;2|0;3|0;4|1");
     assert!(text(s.read().query("SELECT txid_current()", &[])).starts_with("25006"));
 
-    let db = Db::memory_with(Options { concurrent_writes: true, ..Options::default() }).unwrap();
+    let db = Db::memory_with(Options::new().concurrent_writes(true)).unwrap();
     db.execute("CREATE TABLE t (id int PRIMARY KEY, tx bigint DEFAULT txid_current())", &[]).unwrap();
     let (a, b) = (db.session(), db.session());
     let (mut x, mut y) = (a.begin_concurrent().unwrap(), b.begin_concurrent().unwrap());

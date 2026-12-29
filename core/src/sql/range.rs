@@ -20,7 +20,8 @@ use super::range_type;
 use super::types::{DataType, Value, parse_text};
 use crate::error::{Error, Result, sql_err};
 
-/// Rodzaj zakresu: jaki typ mają jego końce.
+/// Kind of range type specifying the bound element type.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RangeKind {
     Integer,
@@ -29,7 +30,7 @@ pub enum RangeKind {
     Timestamp,
     Timestamptz,
     Date,
-    /// Zakres użytkownika (`CREATE TYPE ... AS RANGE`), identyfikowany numerem z katalogu.
+    /// User-defined range type (`CREATE TYPE ... AS RANGE`) identified by catalog ID.
     User(u32),
 }
 
@@ -37,7 +38,7 @@ impl RangeKind {
     pub(crate) const ALL: [RangeKind; 6] =
         [RangeKind::Integer, RangeKind::BigInt, RangeKind::Numeric, RangeKind::Timestamp, RangeKind::Timestamptz, RangeKind::Date];
 
-    /// Typ końców zakresu.
+    /// Returns the element [`DataType`] of this range's bounds.
     pub fn element(self) -> DataType {
         match self {
             RangeKind::Integer => DataType::Integer,
@@ -199,7 +200,7 @@ fn touch(coll: &Collation, a: &Edge, b: &Edge) -> bool {
 pub(crate) type RawEdges<'a> = ((Option<&'a Value>, bool), (Option<&'a Value>, bool));
 pub(crate) type OwnedEdges = ((Option<Value>, bool), (Option<Value>, bool));
 
-/// Wartość zakresu, np. `[2026-12-01,2026-12-24)`.
+/// A range value (for example `[2026-12-01,2026-12-24)`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Range {
     kind: RangeKind,
@@ -248,7 +249,8 @@ impl Range {
         Range { kind, edges: None, coll: Collation::default() }
     }
 
-    /// Zakres z końcami `lower` i `upper` (`None` = bez ograniczenia); `lower_inc`/`upper_inc` = czy koniec należy do zakresu.
+    /// Constructs a range with optional `lower` and `upper` bounds (`None` = unbounded).
+    /// `lower_inc` and `upper_inc` indicate whether each bound is inclusive.
     pub fn new(kind: RangeKind, lower: Option<Value>, upper: Option<Value>, lower_inc: bool, upper_inc: bool) -> Result<Range> {
         let stored = kind.stored_element();
         for v in lower.iter().chain(&upper) {
@@ -342,12 +344,12 @@ impl Range {
         self.edges.is_none()
     }
 
-    /// Dolny koniec; `None`, gdy go nie ma albo zakres jest pusty.
+    /// Returns the lower bound, or `None` if unbounded or empty.
     pub fn lower(&self) -> Option<&Value> {
         self.edges.as_ref()?.0.value.as_ref()
     }
 
-    /// Górny koniec; `None`, gdy go nie ma albo zakres jest pusty.
+    /// Returns the upper bound, or `None` if unbounded or empty.
     pub fn upper(&self) -> Option<&Value> {
         self.edges.as_ref()?.1.value.as_ref()
     }
@@ -608,7 +610,7 @@ pub(crate) fn adjacent(a: &[Range], b: &[Range]) -> bool {
     matches!((span(a), span(b)), (Some((al, au, c)), Some((bl, bu, _))) if touch(c, au, bl) || touch(c, bu, al))
 }
 
-/// Wartość wielozakresu, np. `{[1,3),[5,9)}`.
+/// A multirange value (for example `{[1,3),[5,9)}`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Multirange {
     kind: RangeKind,
@@ -616,7 +618,7 @@ pub struct Multirange {
 }
 
 impl Multirange {
-    /// Porządkuje zakresy: usuwa puste, sortuje, łączy nachodzące i stykające się.
+    /// Normalizes the ranges by removing empty entries, sorting, and merging overlapping or adjacent ranges.
     pub fn new(kind: RangeKind, mut ranges: Vec<Range>) -> Result<Multirange> {
         if let Some(r) = ranges.iter().find(|r| r.kind != kind) {
             return Err(sql_err("22023", format!("range of type {} does not match multirange type {}", r.kind.name(), kind.multi_name())));
@@ -680,7 +682,7 @@ impl Multirange {
         Multirange { kind, ranges }
     }
 
-    /// Zakresy po kolei: niepuste i rozłączne.
+    /// Returns the non-empty, disjoint ranges in ascending order.
     pub fn ranges(&self) -> &[Range] {
         &self.ranges
     }

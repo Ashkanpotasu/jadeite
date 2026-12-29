@@ -4,8 +4,9 @@ import java.time.Instant;
 import java.util.Objects;
 
 /**
- * Do którego miejsca odtworzyć bazę w {@link JadeiteDriver#restore}: do końca archiwum WAL, do chwili, do numeru
- * transakcji ({@link JadeiteConnection#lastCommit()}) albo do nazwanego punktu ({@code pg_create_restore_point}).
+ * Target point for point-in-time recovery in {@link JadeiteDriver#restore}: the end of the WAL archive,
+ * a timestamp, a commit number ({@link JadeiteConnection#lastCommit()}), or a named restore point
+ * created with {@code pg_create_restore_point}.
  */
 public final class RestoreTarget {
     final int kind;
@@ -18,16 +19,21 @@ public final class RestoreTarget {
         this.name = name;
     }
 
-    /** Wszystko, co jest w archiwum. */
+    /**
+     * Recovers all transactions available in the WAL archive.
+     *
+     * @return a target representing the latest archived transaction
+     */
     public static RestoreTarget latest() {
         return new RestoreTarget(0, 0, null);
     }
 
     /**
-     * Stan po ostatniej transakcji zatwierdzonej nie później niż {@code time} (dokładność do mikrosekundy).
+     * Recovers to the last transaction committed at or before {@code time} (microsecond precision).
      *
-     * @throws IllegalArgumentException gdy chwila nie mieści się w mikrosekundach od 1970 w zakresie {@code long}
-     *     (około ±292 tysięcy lat)
+     * @param time target timestamp (non-null)
+     * @return a timestamp-based recovery target
+     * @throws IllegalArgumentException if {@code time} overflows signed 64-bit microseconds from the Unix epoch
      */
     public static RestoreTarget time(Instant time) {
         Objects.requireNonNull(time, "time");
@@ -40,7 +46,13 @@ public final class RestoreTarget {
         return new RestoreTarget(1, micros, null);
     }
 
-    /** Stan po transakcji o tym numerze. */
+    /**
+     * Recovers up to and including the transaction with the given commit number.
+     *
+     * @param number non-negative commit number
+     * @return a commit-based recovery target
+     * @throws IllegalArgumentException if {@code number} is negative
+     */
     public static RestoreTarget commit(long number) {
         if (number < 0) {
             throw new IllegalArgumentException("commit number must not be negative: " + number);
@@ -48,16 +60,38 @@ public final class RestoreTarget {
         return new RestoreTarget(2, number, null);
     }
 
-    /** Stan sprzed transakcji, która utworzyła punkt o tej nazwie (pierwszy taki punkt po kopii zapasowej). */
+    /**
+     * Recovers to just before the transaction that created the named restore point
+     * (the first matching point after the backup).
+     *
+     * @param name restore point name (non-null)
+     * @return a named restore-point recovery target
+     */
     public static RestoreTarget point(String name) {
         return new RestoreTarget(3, 0, Objects.requireNonNull(name, "name"));
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        return o instanceof RestoreTarget other
+                && kind == other.kind
+                && number == other.number
+                && Objects.equals(name, other.name);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(kind, number, name);
     }
 
     @Override
     public String toString() {
         return switch (kind) {
             case 0 -> "latest";
-            case 1 -> "time " + Instant.EPOCH.plusNanos(Math.multiplyExact(number, 1000L));
+            case 1 -> "time " + Instant.ofEpochSecond(Math.floorDiv(number, 1_000_000L), Math.floorMod(number, 1_000_000L) * 1_000L);
             case 2 -> "commit " + number;
             default -> "point " + name;
         };

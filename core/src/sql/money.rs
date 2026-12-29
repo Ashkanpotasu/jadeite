@@ -10,8 +10,8 @@ use super::types::{DataType, Value, cast};
 use super::zone;
 use crate::error::{Error, Result, sql_err};
 
-/// Kwota w setnych częściach waluty.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// A monetary amount stored in hundredths of a currency unit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Money(pub i64);
 
 /// Zapis kwot w jednym kraju (`lc_monetary`). Tylko waluty z dwoma miejscami po przecinku, bo tyle trzyma plik.
@@ -106,13 +106,19 @@ impl std::fmt::Display for Money {
     }
 }
 
+impl std::str::FromStr for Money {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Money> {
+        Money::parse(s)
+    }
+}
+
 fn out_of_range() -> Error {
     sql_err("22003", "money out of range")
 }
 
 impl Money {
-    /// Tekst jak w `cash_in`: znak waluty i grupowanie cyfr są dowolne, minus na początku albo na końcu, nawias też znaczy minus.
-    /// Znaki czyta według waluty sesji: przy `de_DE` kropka rozdziela tysiące, więc `1.50` to 150 euro.
+    /// Parses a currency literal using the session's `lc_monetary` formatting rules.
     pub fn parse(text: &str) -> Result<Money> {
         let currency = Currency::current();
         let space = |c: char| c.is_ascii_whitespace() || matches!(c, '\x0b' | '\u{a0}' | THIN);
@@ -170,12 +176,12 @@ impl Money {
         value.map(Money).ok_or_else(range)
     }
 
-    pub fn from_int(n: i64) -> Result<Money> {
+    pub(crate) fn from_int(n: i64) -> Result<Money> {
         n.checked_mul(100).map(Money).ok_or_else(out_of_range)
     }
 
     /// Dokładna liczba dziesiętna, zaokrąglona do setnych.
-    pub fn from_numeric(v: Value) -> Result<Money> {
+    pub(crate) fn from_numeric(v: Value) -> Result<Money> {
         if let Some(e) = v.as_numeric().and_then(|n| n.not_an_integer("bigint")) {
             return Err(e);
         }
@@ -188,12 +194,12 @@ impl Money {
         Ok(Money(n))
     }
 
-    pub fn to_numeric(self) -> Result<Value> {
+    pub(crate) fn to_numeric(self) -> Result<Value> {
         let n = self.0.unsigned_abs();
         cast(Value::Text(format!("{}{}.{:02}", if self.0 < 0 { "-" } else { "" }, n / 100, n % 100)), DataType::Numeric(None), false)
     }
 
-    pub fn plus(self, other: Money) -> Result<Money> {
+    pub(crate) fn plus(self, other: Money) -> Result<Money> {
         self.0.checked_add(other.0).map(Money).ok_or_else(out_of_range)
     }
 

@@ -66,6 +66,30 @@ try (Connection c = DriverManager.getConnection("jdbc:jadeite:./data/app.jdt")) 
 Connections to the same file in one process share one open database. Transactions behave as in PostgreSQL: READ
 COMMITTED by default, and a transaction that only reads never blocks writers.
 
+For pools or dependency injection, configure a `JadeiteDataSource` (`javax.sql.DataSource`) with either `setUrl(...)` or `setPath(...)` and any of the keys above:
+
+```java
+JadeiteDataSource ds = new JadeiteDataSource();
+ds.setPath("./data/app.jdt");
+ds.setSync("normal");
+try (Connection c = ds.getConnection()) {
+    // ...
+}
+```
+
+When embedding the TCP server in Java, use `JadeiteServer.builder(port, dir)`:
+
+```java
+try (JadeiteServer server = JadeiteServer.builder(0, Path.of("./data"))
+        .password("secret")
+        .maxConnections(50)
+        .start()) {
+    // ...
+}
+```
+
+To import a SQL dump from a stream without closing it, call `connection.unwrap(JadeiteConnection.class).importDump(inputStream)`.
+
 ### In-memory databases <small>0.2.0</small>
 
 | URL | Database |

@@ -12,14 +12,15 @@ import java.util.List;
 import java.util.Properties;
 
 /**
- * Wczytuje plik z {@code pg_dump} albo inny skrypt SQL do bazy, z terminala:
+ * Loads a {@code pg_dump} file or SQL script into a Jadeite database from the command line:
  * <pre>java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteImport [--continue-on-error] app.jdt dump.sql</pre>
  *
- * <p>Baza to ścieżka pliku (powstanie, jeśli jej nie ma) albo adres {@code jdbc:jadeite:...}, także serwera. Plik {@code -} oznacza
- * standardowe wejście, np. {@code pg_dump app | java -cp ... JadeiteImport app.jdt -}. Hasło bazy podaje zmienna środowiskowa
- * {@code JADEITE_PASSWORD} (hasło serwera: {@code JADEITE_SERVER_PASSWORD}) albo pytanie po {@code --password}; w argumencie widziałby je każdy użytkownik komputera.
+ * <p>The target may be a file path (created if missing) or a {@code jdbc:jadeite:...} URL (including server URLs).
+ * Pass {@code -} as the script path to read from standard input.
+ * Database and server passwords are supplied via {@code JADEITE_PASSWORD}, {@code JADEITE_SERVER_PASSWORD}, or {@code --password}.
  *
- * <p>Kod wyjścia: 0 = wczytano, 1 = błąd i nic nie zmieniono, 2 = złe argumenty, 3 = wczytano, ale część instrukcji się nie udała.
+ * <p>Exit codes: {@code 0} = imported, {@code 1} = error (nothing loaded), {@code 2} = invalid arguments,
+ * {@code 3} = imported with statement errors.
  */
 public final class JadeiteImport {
     private static final String URL = "jdbc:jadeite:";
@@ -27,6 +28,11 @@ public final class JadeiteImport {
 
     private JadeiteImport() {}
 
+    /**
+     * CLI entry point.
+     *
+     * @param args command-line arguments
+     */
     public static void main(String[] args) {
         System.exit(run(args, System.in, System.out, System.err));
     }
@@ -42,11 +48,10 @@ public final class JadeiteImport {
                 default -> {
                     if (a.startsWith("--")) {
                         err.println("unknown option " + a);
-                        names.clear();
-                        names.add(a);
-                    } else {
-                        names.add(a);
+                        err.println(USAGE);
+                        return 2;
                     }
+                    names.add(a);
                 }
             }
         }
@@ -54,7 +59,8 @@ public final class JadeiteImport {
             err.println(USAGE);
             return 2;
         }
-        String url = names.get(0).startsWith(URL) ? names.get(0) : URL + names.get(0);
+        String target = names.get(0);
+        String url = target.regionMatches(true, 0, URL, 0, URL.length()) ? target : URL + target;
         boolean standard = names.get(1).equals("-");
         Path file = standard ? null : Path.of(names.get(1));
         if (!standard && !Files.isRegularFile(file)) {

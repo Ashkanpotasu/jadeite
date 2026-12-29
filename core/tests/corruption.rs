@@ -507,7 +507,7 @@ fn seal(bytes: &mut [u8], page: usize) {
 }
 
 fn exercise(path: &std::path::Path, rng: &mut Rng) {
-    let o = Options { cache_pages: 32, sync: SyncMode::Normal, ..Options::default() };
+    let o = Options::new().cache_pages(32).sync(SyncMode::Normal);
     let Ok(db) = Db::open_with(path, o) else { return };
     let _ = db.check_integrity();
     for (k, v) in db.iter().map_while(Result::ok).take(500) {

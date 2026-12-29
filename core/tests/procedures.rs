@@ -189,7 +189,7 @@ fn describe_call_infers_parameter_types() {
         "CREATE PROCEDURE put_item(a INT, b TEXT) LANGUAGE plpgsql AS $$ BEGIN INSERT INTO t VALUES (a, b); END $$",
     ]);
     let tx = db.read();
-    let d = tx.describe("CALL put_item($1, $2)", &[jadeite::Value::Null, jadeite::Value::Null]).unwrap();
+    let d = tx.describe_for_ffi("CALL put_item($1, $2)", &[jadeite::Value::Null, jadeite::Value::Null]).unwrap();
     assert_eq!(d.params, vec![jadeite::DataType::Integer, jadeite::DataType::Text]);
     assert!(d.columns.is_none());
 }

@@ -10,10 +10,8 @@ import liquibase.exception.ServiceNotFoundException;
 import liquibase.servicelocator.StandardServiceLocator;
 
 /**
- * Wyszukiwanie rozszerzeń Liquibase, które pomija klasę niedającą się załadować, zamiast przerwać cały program.
- *
- * <p>W tym JAR-ze jest klasa bazy dla Liquibase 5 i osobna dla Liquibase 4; w Liquibase 4 pierwszej nie da się załadować.
- * Liquibase 5 ma już taką poprawkę u siebie (pętla jak tutaj), więc tam ten lokator się nie włącza.
+ * Liquibase service locator that skips unloadable database classes instead of aborting startup.
+ * Active only on Liquibase 4, which cannot load the Liquibase 5 database class bundled in the same JAR.
  */
 public final class JadeiteServiceLocator extends StandardServiceLocator {
     @Override

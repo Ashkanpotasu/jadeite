@@ -247,7 +247,7 @@ fn ltree_random_model_with_indexes_and_reopen() {
 
     let path = temp("model");
     remove(&path);
-    let mut db = Db::open_with(&path, Options { cache_pages: 16, ..Options::default() }).unwrap();
+    let mut db = Db::open_with(&path, Options::new().cache_pages(16)).unwrap();
     db.execute("CREATE EXTENSION ltree", &[]).unwrap();
     db.execute("CREATE TABLE t (id int PRIMARY KEY, p ltree, arr ltree[])", &[]).unwrap();
     db.execute("CREATE INDEX t_p_bt ON t USING btree (p)", &[]).unwrap();
@@ -304,7 +304,7 @@ fn ltree_random_model_with_indexes_and_reopen() {
         if step % 30 == 29 {
             db.check_integrity().unwrap();
             drop(db);
-            db = Db::open_with(&path, Options { cache_pages: 16, ..Options::default() }).unwrap();
+            db = Db::open_with(&path, Options::new().cache_pages(16)).unwrap();
         }
     }
     db.check_integrity().unwrap();

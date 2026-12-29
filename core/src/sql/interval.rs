@@ -18,7 +18,7 @@ pub const MINUTE: i64 = 60_000_000;
 pub const SECOND: i64 = 1_000_000;
 const DAYS_PER_MONTH: i64 = 30;
 
-/// Wartość `INTERVAL`: miesiące, dni i mikrosekundy (każde pole z własnym znakiem, jak w PostgreSQL).
+/// `INTERVAL` value storing months, days, and microseconds independently (PostgreSQL semantics).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Interval {
     months: i32,
@@ -26,7 +26,7 @@ pub struct Interval {
     micros: i64,
 }
 
-/// Pola typu `INTERVAL` (`INTERVAL DAY TO SECOND` itd.); ograniczają, co zostaje z wartości.
+/// `INTERVAL` field qualifier (e.g. `INTERVAL DAY TO SECOND`) restricting which fields are kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum IntervalFields {
@@ -148,12 +148,12 @@ impl Interval {
         }
     }
 
-    /// Czy to zwykły interwał, a nie `infinity` albo `-infinity`?
+    /// Returns `true` for finite intervals (neither `infinity` nor `-infinity`).
     pub fn is_finite(&self) -> bool {
         *self != Interval::infinite(false) && *self != Interval::infinite(true)
     }
 
-    /// Tekst jak w PostgreSQL (`'1 day 02:00:00'`, `'P1D'`, `'3 hours ago'`).
+    /// Parses PostgreSQL interval syntax (e.g. `'1 day 02:00:00'`, `'P1D'`, `'3 hours ago'`).
     pub fn parse(s: &str) -> Result<Interval> {
         parse(s, IntervalFields::All)
     }
@@ -491,7 +491,7 @@ pub(crate) fn age(a: i64, b: i64, flip: bool) -> Result<Interval> {
 }
 
 impl fmt::Display for Interval {
-    /// Domyślny styl PostgreSQL: `-1 mons +2 days -04:05:06.5`, zero to `00:00:00`.
+    /// Default PostgreSQL style (`-1 mons +2 days -04:05:06.5`, zero is `00:00:00`).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if !self.is_finite() {
             return f.write_str(if self.months < 0 { "-infinity" } else { "infinity" });

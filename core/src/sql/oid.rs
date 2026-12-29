@@ -3,27 +3,28 @@
 
 use std::fmt;
 
-/// Do jakiego katalogu wskazuje numer.
+/// Target catalog kind for an object reference (`reg*`) type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum RegKind {
-    /// `regclass`: tabela, widok, indeks albo sekwencja.
+    /// `regclass`: table, view, index, or sequence.
     Class,
     Type,
-    /// `regproc`: funkcja według samej nazwy.
+    /// `regproc`: function referenced by name only.
     Proc,
-    /// `regprocedure`: funkcja z typami argumentów.
+    /// `regprocedure`: function referenced with argument types.
     Procedure,
     Namespace,
     Role,
     Collation,
-    /// `regconfig`: konfiguracja pełnego tekstu. Numery tych dwóch rodzajów zna [`super::tsobject`], nie spis [`super::pg`], i wolno je trzymać w tabelach.
+    /// `regconfig`: full-text search configuration. Numbers for these two kinds are tracked internally and may be stored in table columns.
     Config,
-    /// `regdictionary`: słownik pełnego tekstu.
+    /// `regdictionary`: full-text search dictionary.
     Dictionary,
 }
 
 impl RegKind {
-    pub const ALL: [RegKind; 9] = [
+    pub(crate) const ALL: [RegKind; 9] = [
         RegKind::Class, RegKind::Type, RegKind::Proc, RegKind::Procedure, RegKind::Namespace, RegKind::Role, RegKind::Collation, RegKind::Config, RegKind::Dictionary,
     ];
 
@@ -50,7 +51,7 @@ impl RegKind {
         self.names()[1]
     }
 
-    pub const fn array_udt(self) -> &'static str {
+    pub(crate) const fn array_udt(self) -> &'static str {
         self.names()[2]
     }
 
@@ -59,32 +60,40 @@ impl RegKind {
     }
 
     /// Czy kolumna tabeli może mieć ten typ? Pozostałe zapisują obiekty, których numer nie przeżywa usunięcia i odtworzenia z zrzutu.
-    pub fn is_storable(self) -> bool {
+    pub(crate) fn is_storable(self) -> bool {
         matches!(self, RegKind::Config | RegKind::Dictionary)
     }
 
     /// Numer w zapisie typu kolumny.
-    pub fn code(self) -> u32 {
+    pub(crate) fn code(self) -> u32 {
         RegKind::ALL.iter().position(|k| *k == self).unwrap_or_default() as u32 + 1
     }
 
-    pub fn from_code(n: u32) -> Option<RegKind> {
+    pub(crate) fn from_code(n: u32) -> Option<RegKind> {
         RegKind::ALL.get((n as usize).checked_sub(1)?).copied()
     }
 }
 
-/// Wartość typu `reg*`. Równość i kolejność zależą tylko od numeru.
+/// Value of a `reg*` object reference type. Equality and hashing depend only on `(kind, oid)`.
 #[derive(Debug, Clone)]
 pub struct Reg {
     pub kind: RegKind,
     pub oid: u32,
-    /// Nazwa jak w PostgreSQL: ze schematem, gdy bez niego ścieżka znalazłaby co innego; sam numer, gdy takiego obiektu nie ma.
+    /// Display name matching PostgreSQL formatting (schema-qualified when needed, or numeric OID if unresolved).
     pub text: Box<str>,
 }
 
 impl PartialEq for Reg {
     fn eq(&self, other: &Reg) -> bool {
         (self.kind, self.oid) == (other.kind, other.oid)
+    }
+}
+
+impl Eq for Reg {}
+
+impl std::hash::Hash for Reg {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.kind, self.oid).hash(state);
     }
 }
 

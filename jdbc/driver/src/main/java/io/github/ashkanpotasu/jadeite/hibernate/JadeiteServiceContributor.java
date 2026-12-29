@@ -4,8 +4,7 @@ import org.hibernate.boot.registry.StandardServiceRegistryBuilder;
 import org.hibernate.service.spi.ServiceContributor;
 
 /**
- * Zgłasza {@link JadeiteDialectResolver} w Hibernate 5, które nie szuka rozpoznawania dialektów przez {@code META-INF/services}
- * (robi to dopiero Hibernate 6). Dzięki temu także tam nie trzeba ustawiać {@code hibernate.dialect}.
+ * Registers {@link JadeiteDialectResolver} automatically under Hibernate 5.6.
  */
 public final class JadeiteServiceContributor implements ServiceContributor {
     private static final String RESOLVERS = "hibernate.dialect_resolvers";
