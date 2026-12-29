@@ -231,7 +231,10 @@ pub(crate) fn finish_create(
         return Ok(());
     }
     env.check_idle(w, &t.schema, &t.name, "CREATE INDEX")?;
-    let (mut checked_ix, labels) = described_index(w, env, &t, def, table.pos())?;
+    let notices_before = super::super::notice_count();
+    let described = described_index(w, env, &t, def, table.pos());
+    super::super::forget_notices(notices_before);
+    let (mut checked_ix, labels) = described?;
     checked_ix.name = match name {
         Some(n) => n.text.clone(),
         None => pick_name(w, &t.schema, &t.name, &format!("{}_{}", t.name, labels.join("_")), "idx")?,
@@ -303,6 +306,7 @@ pub(crate) fn finish_create(
 
 /// Faza 1 `DROP INDEX CONCURRENTLY`: sprawdzenie bez blokady pisarza. Zwraca `Ok(false)`, gdy `IF EXISTS` nie ma czego usuwać.
 pub(crate) fn precheck_drop(p: &mut dyn PageRead, env: Env, name: &ObjectName, if_exists: bool) -> Result<bool> {
+    privileges::ddl::check_drop_index(p, env, name)?;
     let found = match resolve_index_owner_in(p, env, name) {
         Ok(f) => f,
         Err(Error::Sql(e)) if e.code == "3F000" && if_exists => return Ok(false),

@@ -85,6 +85,9 @@ type OpClass = (&'static str, &'static str, &'static str, &'static str, bool);
 /// Klasy operatorów z rozszerzeń `pg_trgm`, `hstore` i `ltree` razem ze schematem rozszerzenia.
 fn extension_classes(d: &Dump) -> Vec<(&str, OpClass)> {
     let mut out = Vec::new();
+    if let Some(s) = d.extensions.iter().find(|e| e.1.name == "citext").map(|e| &*e.1.schema) {
+        out.push((s, ("btree", "citext_ops", "citext_ops", "citext", true)));
+    }
     if let Some(s) = d.extensions.iter().find(|e| e.1.name == "pg_trgm").map(|e| &*e.1.schema) {
         out.push((s, ("gin", TRIGRAM_OPS, TRIGRAM_OPS, "text", false)));
     }
@@ -479,7 +482,8 @@ impl Dump {
             return class_oid("hnsw", h.ops.name());
         }
         if let Some(g) = ix.and_then(|ix| ix.gin.get(i)) {
-            return class_oid("gin", g.name(self.root_type(ty)));
+            let am = if matches!(g, super::super::gin::Ops::Ltree | super::super::gin::Ops::LtreeArray) { "gist" } else { "gin" };
+            return class_oid(am, g.name(self.root_type(ty)));
         }
         self.default_class(ix.map_or("btree", method), ty)
     }
@@ -505,7 +509,11 @@ impl Dump {
             DataType::Reg(_) => "oid",
             _ => ty.udt_name(),
         };
-        classes().find(|c| c.0 == am && c.3 == name && c.4).map_or(0, |c| class_oid(am, c.1))
+        let ext = extension_classes(self);
+        classes()
+            .chain(ext.into_iter().map(|(_, c)| c))
+            .find(|c| c.0 == am && c.3 == name && c.4)
+            .map_or(0, |c| class_oid(am, c.1))
     }
 }
 

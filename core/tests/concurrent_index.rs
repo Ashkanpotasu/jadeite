@@ -287,3 +287,59 @@ fn concurrent_unique_insert_conflict_and_cancel() {
     }
     db.check_integrity().unwrap();
 }
+
+#[test]
+fn audit_28f_concurrent_index_regressions() {
+    // 1. Zaparkowany brudnopis (`concurrent_writes = true`) sprzed fazy 1 nie może zgubić wierszy.
+    let opts = Options { concurrent_writes: true, ..Options::default() };
+    let db = Arc::new(Db::memory_with(opts).unwrap());
+    db.execute("CREATE TABLE pd (id INT PRIMARY KEY, v INT)", &[]).unwrap();
+    db.execute("INSERT INTO pd SELECT g, g FROM generate_series(1, 200) g", &[]).unwrap();
+    let mut tx = db.begin().unwrap();
+    tx.execute("INSERT INTO pd VALUES (500, 999)", &[]).unwrap();
+    // Budowa w osobnym wątku czeka na wyłączną fazę 1, potem brudnopis commituje.
+    let db2 = db.clone();
+    let build = thread::spawn(move || {
+        db2.execute("CREATE INDEX CONCURRENTLY pd_v ON pd (v)", &[]).unwrap();
+    });
+    thread::sleep(Duration::from_millis(10));
+    tx.commit().unwrap();
+    build.join().unwrap();
+    assert_eq!(query_ids(&db, "SELECT id FROM pd WHERE v = 999"), vec![500]);
+    db.check_integrity().unwrap();
+
+    // 2. Kontrola uprawnień w fazie 1 DROP INDEX CONCURRENTLY [IF EXISTS].
+    let db = Db::memory().unwrap();
+    let admin = db.session();
+    admin.execute("CREATE SCHEMA secret", &[]).unwrap();
+    admin.execute("CREATE TABLE secret.t (id INT PRIMARY KEY, v INT)", &[]).unwrap();
+    admin.execute("CREATE INDEX secret_idx ON secret.t (v)", &[]).unwrap();
+    admin.execute("CREATE ROLE reader LOGIN", &[]).unwrap();
+    let user = db.session();
+    user.execute("SET ROLE reader", &[]).unwrap();
+    assert_eq!(err_code(user.execute("DROP INDEX CONCURRENTLY IF EXISTS secret.missing_idx", &[])), "42501");
+    assert_eq!(err_code(user.execute("DROP INDEX CONCURRENTLY secret.missing_idx", &[])), "42501");
+    assert_eq!(err_code(user.execute("DROP INDEX CONCURRENTLY secret.secret_idx", &[])), "42501");
+    assert_eq!(err_code(user.execute("DROP INDEX CONCURRENTLY secret.t_pkey", &[])), "42501");
+
+    // 3. Blokada dostępu do cudzej tabeli tymczasowej (pg_temp_N) w CONCURRENTLY.
+    let s1 = db.session();
+    let s2 = db.session();
+    s1.execute("CREATE TEMP TABLE tmp_t (id INT PRIMARY KEY, v INT)", &[]).unwrap();
+    let tmp_schema = match s1.query("SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema()", &[]).unwrap().next().unwrap().unwrap()[0].clone() {
+        Value::Text(s) => s,
+        other => panic!("expected text schema, got {other:?}"),
+    };
+    s1.execute("CREATE INDEX tmp_idx ON tmp_t (v)", &[]).unwrap();
+    assert_eq!(err_code(s2.execute(&format!("CREATE INDEX CONCURRENTLY bad_ix ON {tmp_schema}.tmp_t (v)"), &[])), "0A000");
+    assert_eq!(err_code(s2.execute(&format!("DROP INDEX CONCURRENTLY {tmp_schema}.tmp_idx"), &[])), "0A000");
+
+    // 4. Ostrzeżenie `USING gist is ignored` emitowane tylko raz (nie w fazie 1 i 3).
+    admin.execute("CREATE TABLE docs (id INT PRIMARY KEY, body tsvector)", &[]).unwrap();
+    admin.execute("INSERT INTO docs VALUES (1, to_tsvector('simple', 'hello world'))", &[]).unwrap();
+    let (res, notices) = jadeite::collect_notices(|| admin.execute("CREATE INDEX CONCURRENTLY docs_g ON docs USING gist (body)", &[]));
+    res.unwrap();
+    let gist_warns = notices.iter().filter(|n| n.message.contains("USING gist")).count();
+    assert_eq!(gist_warns, 1, "expected exactly 1 USING gist warning, got {notices:?}");
+    db.check_integrity().unwrap();
+}

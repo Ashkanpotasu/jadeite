@@ -745,6 +745,13 @@ impl Shared {
         let (enums, domains) = self.objects.type_maps(&mut source, false)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
         let _texts = tsobject::in_path(settings.search_path());
+        struct ForgetPath;
+        impl Drop for ForgetPath {
+            fn drop(&mut self) {
+                operator::forget_path();
+            }
+        }
+        let _forget_path = ForgetPath;
         composite::check_params(params)?;
         let env = exec::Env { shared: self, params, now: &clock, private: false, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
         if let (ast::Statement::Select(_), Some((strength, _))) = (p.executed(), &p.0.lock) {
@@ -805,6 +812,13 @@ impl Shared {
         let (enums, domains) = self.objects.type_maps(p, private)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
         let _texts = tsobject::in_path(settings.search_path());
+        struct ForgetPath;
+        impl Drop for ForgetPath {
+            fn drop(&mut self) {
+                operator::forget_path();
+            }
+        }
+        let _forget_path = ForgetPath;
         composite::check_params(params)?;
         let env = exec::Env { shared: self, params, now: &clock, private, settings, ctes: None, changes: None, deferred: None, vars: None, tx_control: false, read_only_fn: false, in_use: None };
         exec::describe(p, env, &prepared.0.stmt, prepared.returns_rows(), types).map_err(|e| e.with_char_position(sql))
@@ -859,6 +873,13 @@ impl Shared {
         let (enums, domains) = self.objects.type_maps(&mut *w, changed)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
         let _texts = tsobject::in_path(settings.search_path());
+        struct ForgetPath;
+        impl Drop for ForgetPath {
+            fn drop(&mut self) {
+                operator::forget_path();
+            }
+        }
+        let _forget_path = ForgetPath;
         composite::check_params(params)?;
         let in_use = InUse::statement(p.executed(), None);
         // autocommit: instrukcja jest całą transakcją, więc odłożone sprawdzenia i wyzwalacze wykonują się po niej
@@ -923,6 +944,13 @@ impl Shared {
         let (enums, domains) = self.objects.type_maps(&mut *w, changed)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
         let _texts = tsobject::in_path(settings.search_path());
+        struct ForgetPath;
+        impl Drop for ForgetPath {
+            fn drop(&mut self) {
+                operator::forget_path();
+            }
+        }
+        let _forget_path = ForgetPath;
         composite::check_params(params)?;
         let env = exec::Env {
             shared: self,
@@ -957,6 +985,13 @@ impl Shared {
         let (enums, domains) = self.objects.type_maps(&mut *p, false)?;
         let (_enums, _domains) = (enum_type::enter(enums), domain::enter(domains));
         let _texts = tsobject::in_path(settings.search_path());
+        struct ForgetPath;
+        impl Drop for ForgetPath {
+            fn drop(&mut self) {
+                operator::forget_path();
+            }
+        }
+        let _forget_path = ForgetPath;
         composite::check_params(params)?;
         let env = exec::Env {
             shared: self,
@@ -983,6 +1018,7 @@ impl Shared {
         params: &[Value],
         settings: &Settings,
     ) -> Result<ddl::concurrent::PreparedCreate> {
+        temp::check_foreign(&mut *w, &p.0, settings).map_err(|e| e.with_char_position(sql))?;
         self.with_env_write(w, sql, params, settings, |w, env| ddl::concurrent::prepare_create(w, env, p.executed()))
     }
 
@@ -1015,6 +1051,7 @@ impl Shared {
         rescan: bool,
     ) -> Result<()> {
         self.with_env_write(w, sql, params, settings, |w, env| {
+            temp::check_foreign(&mut *w, &p.0, settings)?;
             ddl::concurrent::finish_create(w, env, p.executed(), orig_table, ix, built, dirty_keys, rescan)
         })
     }
@@ -1031,8 +1068,11 @@ impl Shared {
             return Ok(None);
         };
         let Some(name) = names.first() else { return Ok(None) };
-        self.with_env_read(view, sql, params, settings, |view, env| ddl::concurrent::precheck_drop(view, env, name, *if_exists))
-            .map(Some)
+        self.with_env_read(view, sql, params, settings, |view, env| {
+            temp::check_foreign(&mut *view, &p.0, settings)?;
+            ddl::concurrent::precheck_drop(view, env, name, *if_exists)
+        })
+        .map(Some)
     }
 
     pub(crate) fn concurrent_finish_drop(
@@ -1047,7 +1087,10 @@ impl Shared {
             return Ok(());
         };
         let Some(name) = names.first() else { return Ok(()) };
-        self.with_env_write(w, sql, params, settings, |w, env| ddl::concurrent::finish_drop(w, env, p.executed(), name, *if_exists))
+        self.with_env_write(w, sql, params, settings, |w, env| {
+            temp::check_foreign(&mut *w, &p.0, settings)?;
+            ddl::concurrent::finish_drop(w, env, p.executed(), name, *if_exists)
+        })
     }
 
     /// Tuż przed zatwierdzeniem transakcji, która była brudnopisem – patrz [`catalog::flush_sequences`].

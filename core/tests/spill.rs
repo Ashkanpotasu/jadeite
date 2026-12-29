@@ -209,6 +209,12 @@ fn distinct_spills_match_memory() {
     same_ordered(&s, "SELECT DISTINCT payload, id FROM items ORDER BY payload ASC, id ASC LIMIT 30 OFFSET 500");
     same_ordered(&s, "SELECT DISTINCT grp, label FROM items ORDER BY grp ASC NULLS FIRST, label ASC NULLS FIRST LIMIT 40");
     same_ordered(&s, "SELECT DISTINCT grp FROM items ORDER BY grp ASC NULLS LAST FETCH FIRST 10 ROWS WITH TIES");
+
+    // Wymuszenie przejścia przez DistinctState::OrderedSpilled (szerokie wiersze > 64 KiB przed LIMIT/WITH TIES).
+    db.execute("CREATE TABLE wide_dist (id integer, grp integer, p text)", &[]).unwrap();
+    db.execute("INSERT INTO wide_dist SELECT g, g / 3, repeat(md5(g::text), 12) FROM generate_series(1, 600) g", &[]).unwrap();
+    same_ordered(&s, "SELECT DISTINCT p, grp FROM wide_dist ORDER BY grp ASC, p ASC OFFSET 250 LIMIT 30");
+    same_ordered(&s, "SELECT DISTINCT grp, repeat(md5(grp::text), 10) AS big FROM wide_dist ORDER BY grp ASC FETCH FIRST 180 ROWS WITH TIES");
 }
 
 #[test]
@@ -281,6 +287,13 @@ fn joins_spill_match_memory() {
     same_sorted(&s, "SELECT l.id, r.id FROM nl_l l LEFT JOIN nl_r r ON r.v < l.v AND r.id <= 10");
     same_sorted(&s, "SELECT l.id, r.id FROM nl_l l RIGHT JOIN nl_r r ON r.v = l.v + 50 AND l.id <= 10 WHERE r.id <= 60");
     same_sorted(&s, "SELECT l.id, r.id FROM (SELECT * FROM nl_l WHERE id <= 20) l FULL JOIN nl_r r ON r.v < l.v AND r.id <= 5 WHERE coalesce(r.id, 0) <= 50");
+
+    // Pusta lewa strona dla RIGHT i FULL (zarówno Grace Hash Join, jak i przelany Nested Loop).
+    db.execute("CREATE TABLE empty_l (id integer, k integer, p text)", &[]).unwrap();
+    same_sorted(&s, "SELECT l.id, r.id FROM empty_l l RIGHT JOIN jr r ON l.k = r.k WHERE r.id <= 120");
+    same_sorted(&s, "SELECT l.id, r.id FROM empty_l l FULL JOIN jr r ON l.k = r.k WHERE r.id <= 120");
+    same_sorted(&s, "SELECT l.id, r.id FROM empty_l l RIGHT JOIN nl_r r ON r.v > l.k");
+    same_sorted(&s, "SELECT l.id, r.id FROM empty_l l FULL JOIN nl_r r ON r.v > l.k");
 }
 
 #[test]
@@ -399,6 +412,28 @@ fn encrypted_spill_and_cleanup() {
     db.execute("INSERT INTO enc_idx SELECT g, repeat(md5(g::text), 8) FROM generate_series(1, 5000) g", &[]).unwrap();
     s.execute("CREATE INDEX enc_idx_b ON enc_idx (b)", &[]).unwrap();
     assert_eq!(one(&s, "SELECT count(*) FROM enc_idx WHERE b = repeat(md5('123'), 8)"), "1");
+
+    // Regresja 28f: DECLARE CURSOR w transakcji zapisu z wynikiem > 4 MiB na bazie szyfrowanej
+    // nie może ponownie przelewać wyniku bez szyfrowania.
+    db.execute("CREATE TABLE enc_big (id integer, body text)", &[]).unwrap();
+    db.execute("INSERT INTO enc_big SELECT g, repeat(md5(g::text), 40) FROM generate_series(1, 3600) g", &[]).unwrap();
+    s.execute("SET work_mem = '64kB'", &[]).unwrap();
+    {
+        let mut tx = s.begin().unwrap();
+        tx.execute("INSERT INTO enc_big VALUES (99999, repeat('s', 64))", &[]).unwrap();
+        tx.execute("DECLARE ec CURSOR FOR SELECT id, body FROM enc_big ORDER BY id", &[]).unwrap();
+        let mut count = 0usize;
+        loop {
+            let n = tx.query("FETCH 500 FROM ec", &[]).unwrap().count();
+            if n == 0 {
+                break;
+            }
+            count += n;
+        }
+        assert_eq!(count, 3601);
+        tx.execute("CLOSE ec", &[]).unwrap();
+        tx.rollback();
+    }
 
     drop(s);
     drop(db);

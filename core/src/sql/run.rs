@@ -658,7 +658,7 @@ fn next_dedup(
                     continue;
                 }
                 let cost = key.len().saturating_add(64);
-                if cur.sub.is_none() && cur.depth < MAX_SPILL_DEPTH && cur.bytes.saturating_add(cost) > work_mem {
+                if cur.sub.is_none() && cur.depth < MAX_SPILL_DEPTH && !cur.seen.is_empty() && cur.bytes.saturating_add(cost) > work_mem {
                     cur.sub = Some(spill::SpillPartitions::new(work_mem, encrypted, u64::from(cur.depth) + 1)?);
                 }
                 if let Some(sub) = &mut cur.sub {
@@ -852,7 +852,7 @@ impl SetState {
                             continue;
                         }
                         let cost = key.len().saturating_add(80);
-                        if depth < MAX_SPILL_DEPTH && mem_bytes.saturating_add(cost) > *work_mem {
+                        if depth < MAX_SPILL_DEPTH && !counts.is_empty() && mem_bytes.saturating_add(cost) > *work_mem {
                             let mut sub_r = spill::SpillPartitions::new(*work_mem, *encrypted, u64::from(depth) + 1)?;
                             let sub_l = spill::SpillPartitions::new(*work_mem, *encrypted, u64::from(depth) + 1)?;
                             for (k, c) in counts.drain() {
@@ -1151,6 +1151,7 @@ impl GraceJoin {
             if let Some(cur) = &mut self.active {
                 if let Some(i) = &mut cur.tail {
                     while *i < cur.right_rows.len() {
+                        interrupt::check()?;
                         *i += 1;
                         if !cur.matched[*i - 1] {
                             let mut row = vec![Value::Null; j.left.width];
@@ -1163,6 +1164,7 @@ impl GraceJoin {
                 }
                 if let Some(GraceCurrent { row: lrow, hits, at, matched }) = &mut cur.current {
                     while *at < hits.len() {
+                        interrupt::check()?;
                         let idx = hits[*at];
                         *at += 1;
                         let mut row = Vec::with_capacity(j.left.width + j.right.width);
@@ -1218,7 +1220,7 @@ impl GraceJoin {
                             continue;
                         }
                         let cost = spill::row_memory_bytes(&row).saturating_add(key.len() + 48);
-                        if depth < MAX_SPILL_DEPTH && mem_bytes.saturating_add(cost) > self.work_mem {
+                        if depth < MAX_SPILL_DEPTH && !right_rows.is_empty() && mem_bytes.saturating_add(cost) > self.work_mem {
                             let sub_l = spill::SpillPartitions::new(self.work_mem, self.encrypted, u64::from(depth) + 1)?;
                             let mut sub_r = spill::SpillPartitions::new(self.work_mem, self.encrypted, u64::from(depth) + 1)?;
                             for (k, idxs) in index.drain() {
@@ -1789,10 +1791,10 @@ impl JoinState {
                 };
                 if let Some(first) = first_left {
                     push_left(first.to_vec())?;
-                }
-                while let Some(r) = self.left.next(&j.left, cx)? {
-                    interrupt::check()?;
-                    push_left(r)?;
+                    while let Some(r) = self.left.next(&j.left, cx)? {
+                        interrupt::check()?;
+                        push_left(r)?;
+                    }
                 }
                 let mut tasks = VecDeque::new();
                 push_non_empty_pairs(&mut tasks, l_parts, r_parts, 0, keeps_right)?;
@@ -1883,8 +1885,6 @@ enum RowStream {
     Memory(std::vec::IntoIter<Vec<Value>>),
     Merge(Box<spill::MergeStream>),
     Group(Box<GroupStream>),
-    #[allow(dead_code)]
-    Spill(Box<spill::SpillListReader>),
 }
 
 impl RowStream {
@@ -1893,7 +1893,6 @@ impl RowStream {
             RowStream::Memory(it) => Ok(it.next()),
             RowStream::Merge(m) => m.next_row(),
             RowStream::Group(g) => g.next(cx),
-            RowStream::Spill(r) => r.next_row(),
         }
     }
 
@@ -1901,7 +1900,6 @@ impl RowStream {
         match self {
             RowStream::Memory(it) => Some(it.len()),
             RowStream::Merge(m) => Some(m.remaining()),
-            RowStream::Spill(r) => Some(r.len()),
             RowStream::Group(_) => None,
         }
     }
@@ -2484,6 +2482,7 @@ impl Query {
         }
         let mut out = Vec::with_capacity(groups.len());
         for (row, accs) in groups {
+            interrupt::check()?;
             out.extend(finish_row(g, row, accs, &[], cx)?);
         }
         match spilled {

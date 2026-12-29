@@ -483,6 +483,9 @@ class JadeiteStatement implements Statement {
                     }
                     generatedKeys = null; // następna instrukcja zamknęłaby je
                 } catch (SQLException e) {
+                    if (keys != null) {
+                        keys.closeQuietly();
+                    }
                     throw batchFailure(e, Arrays.copyOf(counts, i));
                 }
             }

@@ -209,12 +209,20 @@ impl<'a> Rows<'a> {
 
     /// Liczy wszystkie wiersze od razu i uwalnia źródło danych (po przekroczeniu `work_mem` na dysk).
     pub(crate) fn into_ready<'b>(self) -> Result<Rows<'b>> {
+        let (columns, zone, acting, enums, domains, path) = (self.columns.clone(), self.zone.clone(), self.acting, self.enums.clone(), self.domains.clone(), self.path.clone());
         let (work_mem, encrypted) = match &self.state {
+            State::Done => return Ok(Rows { columns, state: State::Done, zone, acting, enums, domains, path, seen: seqmem::Reading::NONE }),
+            State::Ready(_) | State::Spilled(_) => {
+                let state = match self.state {
+                    State::Ready(it) => State::Ready(it),
+                    State::Spilled(r) => State::Spilled(r),
+                    _ => unreachable!(),
+                };
+                return Ok(Rows { columns, state, zone, acting, enums, domains, path, seen: seqmem::Reading::NONE });
+            }
             State::Running(r) => (r.0.settings.work_mem(), r.0.is_encrypted()),
             State::Copy(r, _) => (r.0.settings.work_mem(), r.0.is_encrypted()),
-            _ => (4 * 1024 * 1024, false),
         };
-        let (columns, zone, acting, enums, domains, path) = (self.columns.clone(), self.zone.clone(), self.acting, self.enums.clone(), self.domains.clone(), self.path.clone());
         let mut list = super::spill::SpillList::new(work_mem, encrypted);
         for r in self {
             list.push(r?.into_values())?;

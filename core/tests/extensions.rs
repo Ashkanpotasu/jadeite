@@ -805,3 +805,25 @@ fn normal_rand_row_limit() {
     run(s, "CREATE EXTENSION tablefunc");
     fails(s, "SELECT count(*) FROM normal_rand(2147483647, 0, 1)", "54000", "normal_rand row count exceeds limit");
 }
+
+#[test]
+fn extension_index_opclasses_exist_in_pg_opclass() {
+    let db = Db::memory().unwrap();
+    let s = &mut db.session();
+    for ext in ["citext", "hstore", "ltree", "pg_trgm"] {
+        run(s, &format!("CREATE EXTENSION {ext}"));
+    }
+    run(s, "CREATE TABLE ext_ix (id int PRIMARY KEY, c citext, h hstore, p ltree, pa ltree[], t text)");
+    run(s, "CREATE INDEX ON ext_ix (c)");
+    run(s, "CREATE INDEX ON ext_ix (h)");
+    run(s, "CREATE INDEX ON ext_ix USING gin (h)");
+    run(s, "CREATE INDEX ON ext_ix (p)");
+    run(s, "CREATE INDEX ON ext_ix USING gist (p)");
+    run(s, "CREATE INDEX ON ext_ix USING gist (pa)");
+    run(s, "CREATE INDEX ON ext_ix USING gin (t gin_trgm_ops)");
+    let bad = rows(
+        s,
+        "SELECT indexrelid FROM pg_index WHERE EXISTS (SELECT 1 FROM unnest(indclass) c WHERE c NOT IN (SELECT oid FROM pg_opclass))",
+    );
+    assert!(bad.is_empty(), "missing pg_opclass entries for extension indexes: {bad:?}");
+}

@@ -106,6 +106,10 @@ final class StreamBlob {
         return writable;
     }
 
+    boolean isShared() {
+        return refs.get() > 1;
+    }
+
     long length() {
         return length;
     }

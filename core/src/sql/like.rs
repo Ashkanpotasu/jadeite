@@ -119,7 +119,7 @@ pub fn copy(w: &mut WriteView, env: Env, like: &Like, schema: &str, table: &str,
                 key = Some(Key { columns: names, period: old.period, defer: old.defer, comments: [keep(&old.comment), keep(&old.constraint_comment)] });
                 continue;
             }
-            let mut ix = Index { root: 0, compact: old.is_btree(), comment: keep(&old.comment), constraint_comment: keep(&old.constraint_comment), oid: 0, constraint_oid: 0, ..old.clone() };
+            let mut ix = Index { root: 0, compact: old.is_btree() || !old.gin.is_empty(), comment: keep(&old.comment), constraint_comment: keep(&old.constraint_comment), oid: 0, constraint_oid: 0, ..old.clone() };
             for p in &mut ix.parts {
                 match p {
                     Part::Column(c) => *c += base,

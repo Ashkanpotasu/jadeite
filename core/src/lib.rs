@@ -521,9 +521,10 @@ impl Db {
                 return Ok(0);
             }
         }
-        // `CREATE INDEX CONCURRENTLY`: faza 1 (krótka walidacja + obserwator).
+        // `CREATE INDEX CONCURRENTLY`: faza 1 (krótka walidacja + obserwator pod wyłącznym pisarzem,
+        // żeby żaden wcześniejszy brudnopis `concurrent_writes` nie miał niezatwierdzonych zmian przed założeniem obserwatora).
         let (table, ix, base_lsn, encrypted, watch) = {
-            let mut w = self.writer(owner, None)?;
+            let mut w = self.writer_alone(owner, None)?;
             match self.sql.concurrent_prepare_create(&mut w, p, sql, params, settings)? {
                 sql::PreparedCreate::AlreadyExists => return Ok(0),
                 sql::PreparedCreate::Ready { table, ix, base_lsn, encrypted } => {
@@ -539,12 +540,13 @@ impl Db {
             let mut view = snap.view();
             self.sql.concurrent_build(&mut view, sql, params, settings, &table, &ix, encrypted)?
         };
-        // Faza 3: krótkie przejęcie pisarza, podpięcie gotowego indeksu i nadrobienie zmian.
+        // Faza 3: krótkie przejęcie pisarza, wyrejestrowanie obserwatora przed wstawieniem stron indeksu,
+        // podpięcie gotowego indeksu i nadrobienie zmian.
         let mut w = self.writer_alone(owner, None)?;
         let (dirty_keys, rescan) = watch.take();
+        drop(watch);
         self.sql.concurrent_finish_create(&mut w, p, sql, params, settings, &table, *ix, built, dirty_keys, rescan)?;
         w.commit_as(settings.waits_for_disk(self.pager.sync_mode()))?;
-        drop(watch);
         Ok(0)
     }
 

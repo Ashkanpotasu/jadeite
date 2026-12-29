@@ -1124,3 +1124,35 @@ Tryb `release`, 100 tys. dokumentów × 10 słów `tsvector`, klucz główny `IN
 | `@@` jedno słowo (~209 trafień/zapytanie, 5000 zapytań) | **5 163 zapytań/s** | ~1,08 mln trafień/s |
 | `@@` dwa słowa `AND` (~241 trafień/zapytanie, 2000 zapytań) | **3 126 zapytań/s** | |
 | `INSERT` 10 tys. dokumentów z GIN (1 transakcja) | **29 648 dokumentów/s** | 0,337 s |
+
+## 0.16.0: duże dane i szybkość (28f, 29 grudnia 2026, macOS arm64)
+
+Tryb `release`, pojedyncza sesja pomiarowa (`bench_016`):
+
+### 28a: Przelewanie na dysk (`work_mem = '64kB'` vs `'64MB'`)
+
+| Zapytanie | `64MB` (pamięć) | `64kB` (dysk, zwykła) | `64kB` (dysk, szyfrowana) |
+|---|---|---|---|
+| `ORDER BY` 500 tys. wierszy | 0,327 s (1 529 tys./s) | 0,446 s (1 121 tys./s) | 0,510 s (981 tys./s) |
+| `GROUP BY` 500 tys. / 100 tys. grup | 0,084 s (5 946 tys./s) | 0,418 s (1 197 tys./s) | 0,464 s (1 077 tys./s) |
+| `JOIN` 200 tys. × 200 tys. (200 tys. trafień) | 0,143 s | 0,291 s | 0,318 s |
+
+### 28d: Strumieniowe BLOB-y (`BlobBuffer`, porcje 256 KiB, próg przelewu 2 MiB)
+
+| Rozmiar / tryb | Zapis | Odczyt |
+|---|---|---|
+| 10 MiB, zwykła | 0,001 s (~8 356 MiB/s) | 0,001 s (~17 477 MiB/s) |
+| 10 MiB, szyfrowana (XAES-256-GCM / blok 64 KiB) | 0,004 s (~2 807 MiB/s) | 0,002 s (~4 114 MiB/s) |
+| 50 MiB, zwykła | 0,005 s (~10 036 MiB/s) | 0,002 s (~21 017 MiB/s) |
+| 50 MiB, szyfrowana (XAES-256-GCM / blok 64 KiB) | 0,017 s (~2 927 MiB/s) | 0,012 s (~4 022 MiB/s) |
+
+### 28e: `CREATE INDEX CONCURRENTLY` (równoległy pisarz podczas budowy)
+
+| Indeks | Blokujący `CREATE INDEX` | `CONCURRENTLY` | Commity pisarza w trakcie budowy |
+|---|---|---|---|
+| B-tree, 200 tys. wierszy | 0,048 s | 0,071 s | **20 160** (~284 420 commitów/s) |
+| HNSW, 20 tys. × `vector(64)` | 0,093 s | 0,399 s | **4 428** (~11 098 commitów/s) |
+
+### Kontrolny przebieg `examples/bench.rs` (pełne LTO, `codegen-units = 1`, macOS arm64)
+
+Brak regresji względem wcześniejszych pomiarów silnika: `insert sekwencyjny` 4,17 mln op/s, `insert losowy` 1,38 mln op/s, `get losowy` 1,47 mln (1 wątek) / 3,72 mln (4 wątki), `pełny skan` 19,1 mln op/s, `autocommit Normal` 127,6 tys./s, `autocommit Full` 251/s (8 wątków: 1 390/s), SQL `INSERT` 3,57 mln/s, `IDENTITY + UNIQUE` 1,66 mln/s, `SELECT` po kluczu 1,16 mln/s, `UPDATE` po kluczu 1,03 mln/s, `GROUP BY` 9,12 mln/s, `JOIN` (hash) 1,93 mln/s, `UNION` 4,94 mln/s, `CREATE INDEX USING gin` 281,9 tys. dok./s (`@@` ~100 trafień: 13 513 op/s, `AND`: 214 tys. op/s, `INSERT` z GIN: 89,1 tys./s), `CREATE INDEX hnsw` 100 tys. × 128 w 5,94 s (16 824 op/s, `ef_search` 40/200: 3 812 / 1 058 op/s).

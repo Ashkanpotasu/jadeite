@@ -101,9 +101,9 @@ The [full list](https://ashkanpotasu.github.io/jadeite/features/) has the detail
 ## Main limitations
 
 - One transaction writes at a time, unless you set `concurrentWrites=true`; any number can read.
-- `pg_catalog` is read-only, and extensions cannot be installed.
+- `pg_catalog` is read-only. Nine built-in extensions work via `CREATE EXTENSION` (`uuid-ossp`, `fuzzystrmatch`, `unaccent`, `tablefunc`, `pgcrypto`, `citext`, `pg_trgm`, `hstore`, `ltree`); external or C extensions cannot be loaded.
 - The server speaks its own protocol, so psql and pgAdmin do not connect. DBeaver and DataGrip work with the driver JAR.
-- A key is at most 512 bytes. A value is at most 1 GiB and is held in memory whole.
+- A key is at most 512 bytes. A value is at most 1 GiB; `BYTEA`/`Blob` values ≥ 256 KiB stream in chunks over FFI/TCP and spill to temporary files above 2 MiB.
 - A database is encrypted when it is created; an existing one can be encrypted only through a backup.
 
 See [all limitations](https://ashkanpotasu.github.io/jadeite/limitations/).

@@ -340,6 +340,8 @@ pub(crate) trait PageWrite: PageRead {
     }
     /// Zmiana wpisu drzewa (`None` = usunięcie) – do dziennika brudnopisu ([`crate::draft`]).
     fn note_change(&mut self, _root: Root, _key: &[u8], _val: Option<&[u8]>) {}
+    /// Powiadamia obserwatora korzenia (`CREATE INDEX CONCURRENTLY`) bez wpisywania do dziennika brudnopisu.
+    fn note_watched(&mut self, _root: Root, _key: &[u8]) {}
     /// Logiczna zmiana wpisu indeksu GIN ze skompresowanymi listami kluczy (`add` = wstawienie/usunięcie).
     fn note_gin(&mut self, _root: PageId, _term: &[u8], _row_key: &[u8], _add: bool) {}
     /// Zmiana, której dziennik nie opisze. `disruptive` = psuje też dzienniki innych transakcji (czyści albo usuwa całe drzewo).
@@ -431,6 +433,9 @@ impl<P: PageWrite + ?Sized> PageWrite for NoLog<'_, P> {
         self.0.note_sequence(id, state)
     }
     fn note_change(&mut self, _root: Root, _key: &[u8], _val: Option<&[u8]>) {}
+    fn note_watched(&mut self, root: Root, key: &[u8]) {
+        self.0.note_watched(root, key);
+    }
     fn note_gin(&mut self, root: PageId, term: &[u8], row_key: &[u8], add: bool) {
         self.0.note_gin(root, term, row_key, add);
     }
@@ -469,6 +474,9 @@ impl<T: PageWrite + ?Sized> PageWrite for &mut T {
     }
     fn note_change(&mut self, root: Root, key: &[u8], val: Option<&[u8]>) {
         (**self).note_change(root, key, val);
+    }
+    fn note_watched(&mut self, root: Root, key: &[u8]) {
+        (**self).note_watched(root, key);
     }
     fn note_gin(&mut self, root: PageId, term: &[u8], row_key: &[u8], add: bool) {
         (**self).note_gin(root, term, row_key, add);
@@ -752,6 +760,8 @@ pub(crate) struct Pager {
     archive: Option<std::path::PathBuf>,
     /// Liczba aktywnych obserwatorów zmian korzeni drzew (`CREATE INDEX CONCURRENTLY`).
     watch_count: AtomicUsize,
+    /// Szybka ścieżka dla dokładnie jednego obserwowanego korzenia (0 = brak lub więcej niż jeden).
+    watch_single_root: AtomicU64,
     watches: Mutex<Vec<Arc<Mutex<WatchInner>>>>,
 }
 
@@ -780,6 +790,8 @@ impl Drop for RootWatch<'_> {
     fn drop(&mut self) {
         let mut list = lock(&self.pager.watches);
         list.retain(|w| !Arc::ptr_eq(w, &self.inner));
+        let single = if list.len() == 1 { lock(&list[0]).root } else { 0 };
+        self.pager.watch_single_root.store(single, Ordering::Release);
         self.pager.watch_count.store(list.len(), Ordering::Release);
     }
 }
@@ -932,6 +944,7 @@ impl Pager {
             poisoned: AtomicBool::new(false),
             archive: options.wal_archive.clone(),
             watch_count: AtomicUsize::new(0),
+            watch_single_root: AtomicU64::new(0),
             watches: Mutex::new(Vec::new()),
         };
         if fresh {
@@ -1186,8 +1199,22 @@ impl Pager {
         let inner = Arc::new(Mutex::new(WatchInner { root, dirty_keys: HashSet::new(), rescan: false }));
         let mut list = lock(&self.watches);
         list.push(inner.clone());
+        let single = if list.len() == 1 { root } else { 0 };
+        self.watch_single_root.store(single, Ordering::Release);
         self.watch_count.store(list.len(), Ordering::Release);
         RootWatch { pager: self, inner }
+    }
+
+    fn is_root_watched(&self, root: PageId) -> bool {
+        if self.watch_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let single = self.watch_single_root.load(Ordering::Acquire);
+        if single != 0 {
+            return single == root;
+        }
+        let list = lock(&self.watches);
+        list.iter().any(|w| lock(w).root == root)
     }
 
     fn notify_watches(&self, keys: &[(PageId, Vec<u8>)], rescan: bool) {
@@ -2205,7 +2232,15 @@ impl WriteView<'_> {
             pager.set_visible(commit_lsn, header);
         }
         if pager.watch_count.load(Ordering::Acquire) > 0 {
-            pager.notify_watches(&std::mem::take(&mut self.watched), self.disruptive || self.schema_changed());
+            let rescan = self.disruptive || self.schema_changed();
+            if !rescan && let Some(log) = &self.log {
+                log.visit_keys(|r, k| {
+                    if pager.is_root_watched(r) {
+                        self.watched.push((r, k.to_vec()));
+                    }
+                });
+            }
+            pager.notify_watches(&std::mem::take(&mut self.watched), rescan);
         } else {
             self.watched.clear();
         }
@@ -2644,8 +2679,12 @@ impl PageWrite for WriteView<'_> {
             let fits = matches!(root, Root::Fixed(r) if log.add(r, key, val));
             self.unlogged |= !fits;
         }
+        self.note_watched(root, key);
+    }
+
+    fn note_watched(&mut self, root: Root, key: &[u8]) {
         if let Root::Fixed(r) = root
-            && self.pager.watch_count.load(Ordering::Acquire) > 0
+            && self.pager.is_root_watched(r)
         {
             self.watched.push((r, key.to_vec()));
         }

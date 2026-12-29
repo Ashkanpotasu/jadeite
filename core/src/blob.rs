@@ -8,7 +8,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicU64, Ordering};
 
 use crate::crypto::Cipher;
 use crate::error::{Error, Result, sql_err};
@@ -119,12 +119,9 @@ impl BlobBuffer {
     }
 
     fn spill(&mut self) -> Result<()> {
-        let data = match std::mem::replace(&mut self.store, Store::Memory(Vec::new())) {
-            Store::Memory(v) => v,
-            other => {
-                self.store = other;
-                return Ok(());
-            }
+        let (len, data_ref) = match &self.store {
+            Store::Memory(v) => (v.len() as u64, v.as_slice()),
+            _ => return Ok(()),
         };
         let (mut file, path) = create_temp_file()?;
         if self.encrypted {
@@ -136,10 +133,9 @@ impl BlobBuffer {
                     return Err(e);
                 }
             };
-            let len = data.len() as u64;
             let mut blocks = 0u64;
             let mut block = vec![0u8; BLOCK_SIZE];
-            for chunk in data.chunks(BLOCK_SIZE) {
+            for chunk in data_ref.chunks(BLOCK_SIZE) {
                 block[..chunk.len()].copy_from_slice(chunk);
                 if chunk.len() < BLOCK_SIZE {
                     block[chunk.len()..].fill(0);
@@ -153,8 +149,7 @@ impl BlobBuffer {
             }
             self.store = Store::Encrypted { file, path, cipher, len, blocks };
         } else {
-            let len = data.len() as u64;
-            if let Err(e) = write_all_at(&mut file, 0, &data) {
+            if let Err(e) = write_all_at(&mut file, 0, data_ref) {
                 drop(file);
                 let _ = std::fs::remove_file(&path);
                 return Err(e);

@@ -58,7 +58,7 @@ impl Vectors {
     fn push(&mut self, ops: Ops, stored: &[u8]) -> Result<()> {
         match ops.family() {
             Family::Vector => {
-                if !stored.len().is_multiple_of(4) {
+                if stored.is_empty() || !stored.len().is_multiple_of(4) {
                     return Err(corrupt("bad vector length"));
                 }
                 let dim = stored.len() / 4;
@@ -70,7 +70,7 @@ impl Vectors {
                 data.extend(f32s(stored));
             }
             Family::Half => {
-                if !stored.len().is_multiple_of(2) {
+                if stored.is_empty() || !stored.len().is_multiple_of(2) {
                     return Err(corrupt("bad halfvec length"));
                 }
                 let dim = stored.len() / 2;

@@ -908,7 +908,7 @@ fn fetch_term(t: &[u8], limit: usize, compact: bool, root: u64, source: &mut imp
         while let Some(res) = scan.next_entry(source, |k, v| {
             let k0 = k.get(t.len()..).ok_or_else(|| Error::Corruption("malformed GIN index entry".into()))?;
             let cnt = 1 + postings::posting_count(v)?;
-            if keys.len().saturating_add(cnt) >= limit {
+            if keys.len().saturating_add(cnt) > limit {
                 over = true;
                 return Ok(());
             }

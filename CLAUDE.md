@@ -20,7 +20,7 @@ ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan tes
 sekcję oraz `git status`/`git log`.
 
 Stan (29 grudnia 2026): tag `v0.15.0` wypchnięty na `0797d78`.
-Wersje w repozytorium podbite do `0.16.0-SNAPSHOT` (Java) i `0.16.0` (crate-y), format 32 (nowy w 0.16.0 — skompresowane listy kluczy GIN), protokół 28 (nowy w 0.16.0 — strumieniowe BLOB-y). Następny krok: `28f` (audyt, benchmarki dużych danych, próba przejścia z `0.15.0`, dokumenty do wydania).
+Wersje w repozytorium podbite do `0.16.0-SNAPSHOT` (Java) i `0.16.0` (crate-y), format 32 (nowy w 0.16.0 — skompresowane listy kluczy GIN), protokół 28 (nowy w 0.16.0 — strumieniowe BLOB-y). Wydanie `0.16.0` gotowe do tagowania (krok `28f` zakończony).
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
 (domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
@@ -279,7 +279,7 @@ Format pliku rośnie do 31 (zgoda właściciela). Rozszerzenia piszemy sami i wb
 3. **28c** ✅ Mniejsze indeksy GIN: skompresowane listy kluczy wierszy (*posting lists*: singleton, delta-varint i front-coding w liściach B+drzewa) w miejsce powtarzania termu dla każdego wiersza; ~11,4× mniejsze indeksy przy 100 tys. dokumentów (489 vs ~5 556 stron), pełna obsługa `concurrent_writes = true` przez logiczne wpisy `GIN_ADD`/`GIN_DEL` w `draft.rs` (format 32; stare indeksy GIN dalej działają, `REINDEX` przenosi na nowy układ).
 4. **28d** ✅ Strumieniowe BLOB-y: prymitywy strumieniowe w rdzeniu (`overflow::{Reader,Writer}`, `compress::{StreamDecoder,pack_chunked}`, `btree::{ValueReader,get_reader,insert_from}`, `blob::BlobBuffer` z przelewem powyżej 2 MiB do pliku tymczasowego szyfrowanego XAES-256-GCM w blokach 64 KiB), uchwyty BLOB-ów po stronie FFI i TCP (protokół 28: tag `33`, `jd_call` 22–26, TCP 20–24, próg `256 KiB`, sprzątanie przy `jd_close`) oraz `StreamBlob` i strumieniowy `JadeiteBlob`/`JadeiteResultSet`/`JadeitePreparedStatement` w JDBC (bez zmiany formatu pliku `32`).
 5. **28e** ✅ `CREATE INDEX CONCURRENTLY` i `DROP INDEX CONCURRENTLY`: trójfazowa budowa bez blokady pisarza (`ddl/concurrent.rs`, `Pager::watch_root`/`ensure_visible`, równoległy `StagedGraph` dla HNSW i `EntrySorter`/`build_compact_filtered` poza pisarzem, nadrobienie `dirty_keys` pod `writer_alone` i bezpieczny fallback przy `TRUNCATE`/DDL); odrzucane w bloku transakcji (`25001`) oraz na tabelach partycjonowanych (`0A000`); bez zmiany formatu (`32`) ani protokołu (`28`).
-6. **28f** Audyt, benchmarki dużych danych, próba przejścia z `0.15.0`, dokumenty do wydania.
+6. **28f** ✅ Audyt wszystkich zmian `0.16.0` (28a–28e), poprawki i testy regresji (m.in. `format32_gin_postings.jdt`, `pg_opclass` dla rozszerzeń oraz `ALTER TABLE ... DROP COLUMN` na zagnieżdżonych tabelach partycjonowanych z widokiem), benchmarki dużych danych i kontrolny LTO `examples/bench.rs`, próba przejścia `0.15.0 → 0.16.0`, `cargo audit` (0 luk), `schema_changes` (200 rund, ziarno `281`), dokumenty do wydania (29 grudnia 2026).
 
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)
 
@@ -310,7 +310,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 - **Testy zgodności:** wyniki `*.expected` liczy zadanie CI `postgres` na PostgreSQL 19 z pgvector; lokalnie nie ma PostgreSQL ani Dockera.
   Nowy plik `.sql` bez `.expected` powoduje czerwone CI: właściciel pobiera wtedy artefakt `postgres-expected` i zatwierdza wynik.
 
-## Stan obecny (fazy 1–9; wydania 0.1.0–0.14.0)
+## Stan obecny (fazy 1–9; wydania 0.1.0–0.15.0)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 
@@ -453,7 +453,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/system.rs` | `information_schema` – tabele wirtualne liczone z katalogu |
 | `src/sql/catalog.rs`, `codec.rs` | Opis tabel, indeksów (`Index`: części `Part` = kolumna albo wyrażenie `IndexExpr`, opcjonalny warunek) i sekwencji w pliku + pamięć schematu (`Objects`); zapis kluczy, wierszy i wpisów indeksów (`index_entry`) |
 | `src/sql/mod.rs` | Pamięć sparsowanych zapytań, `check_database` (integralność całego pliku) |
-| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–31 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS, 21 z typem `jsonpath`, `format21_indexes` i 22 z tymi samymi indeksami w starym i krótkim zapisie, 23 z sortowaniami (`tests/collate.rs`) i ograniczeniami DEFERRABLE (`format23_deferrable`, `tests/deferrable.rs`), 24 z funkcjami (`tests/functions.rs`), 25 z wieloma schematami (`tests/schemas.rs`) – tworzą je testy `write_format16_fixture`/`write_format18_fixture`/`write_format19_fixture`/`write_format20_fixture`/`write_format21_fixture`/`write_format22_fixture`/`write_format23_fixture`/`write_format24_fixture`/`write_format25_fixture` z `#[ignore]`) |
+| `tests/db.rs`, `tests/sql.rs` | Testy integracyjne: klucz–wartość i SQL; `tests/data/` = pliki zapisane przez prawdziwe wersje 4–32 (`wal1.jdt`/`wal2.jdt` z niezcheckpointowanym WAL-em w wersji 1 i 2; 7 zaszyfrowany, 9 z JSON-em, 10 z indeksami na wyrażeniach, 11 z `real` i `char(n)`, 12 z `interval`, 13 z `tsvector`/`tsquery`, 14 z indeksami GIN, 15 z wektorami i bitami, 16 z indeksami HNSW, 18 z widokami, 19 z tablicami i indeksami B-drzewo/GIN na tablicach, 20 z indeksami DESC/NULLS, 21 z typem `jsonpath`, `format21_indexes` i 22 z tymi samymi indeksami w starym i krótkim zapisie, 23 z sortowaniami (`tests/collate.rs`) i ograniczeniami DEFERRABLE (`format23_deferrable`, `tests/deferrable.rs`), 24 z funkcjami (`tests/functions.rs`), 25 z wieloma schematami (`tests/schemas.rs`), 32 ze skompresowanymi listami GIN (`format32_gin_postings.jdt`, `tests/gin_postings.rs`) – tworzą je testy `write_format*_fixture` z `#[ignore]`) |
 | `tests/differential.rs`, `tests/corruption.rs` | Testy losowe bez wzorca z zewnątrz (audyt, grudzień 2026): te same zapytania na tabeli z indeksami i bez nich (każdy sposób dostępu musi dać to co pełny skan; też po zmianach danych i z pamięci planów), zapis przez widoki z `CHECK OPTION` wobec modelu reguł PostgreSQL, wyzwalacze po wszystkich drogach zapisu (`triggers_match_across_all_write_paths`, 21i); strony uszkodzone z poprawną sumą kontrolną – nigdy panika, przepełnienie stosu ani pętla. Rundy i ziarno: `JADEITE_DIFF_ROUNDS`/`JADEITE_DIFF_SEED`, `JADEITE_CORRUPT_ROUNDS`/`JADEITE_CORRUPT_SEED` (dłuższe przebiegi przy zmianach planera lub formatu) |
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami); `-- timezone: ...` ustawia strefę sesji; `-- mode: statements` (21i: `routines.sql`, `triggers.sql`) wykonuje ciąg instrukcji w osobnej bazie |
 | `tests/row_locks.rs` | Blokady wierszy z wielu wątków: osłona, `SKIP LOCKED`/`NOWAIT`, savepointy, 40P01, klucze obce i DDL, „cała baza”, przelewy bez zgubionych zmian |
@@ -1498,12 +1498,12 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   ściśliwość danych (atak typu CRIME, gdy w jednej wartości są sekret i dane atakującego) – udokumentowane na stronie (`limitations.md`).
 
 ### Znane ograniczenia
-- JDBC: brak wyników modyfikowalnych i `TYPE_SCROLL_SENSITIVE` (przewijany wynik trzyma wszystkie wiersze w pamięci), sekwencji `{fn ...}`; `Blob`/`Clob` to kopie całej wartości w pamięci (`bytea`/`text`, bez dużych obiektów `oid`); `busyTimeout`
+- JDBC: brak wyników modyfikowalnych i `TYPE_SCROLL_SENSITIVE` (przewijany wynik trzyma wszystkie wiersze w pamięci), sekwencji `{fn ...}`; `Blob` ≥ 256 KiB strumieniuje porcjami przez FFI/TCP z przelewem > 2 MiB (0.16.0, 28d), `Clob` to nadal kopia całej wartości w pamięci (`text`, bez dużych obiektów `oid`); `busyTimeout`
   i inne ustawienia są wspólne dla bazy (bierze je pierwsze połączenie); `date_trunc(.., ?)` z `java.sql.Timestamp` liczy
   na czasie lokalnym JVM (świadomie: sesja jest w UTC, a pgjdbc ustawia jej strefę JVM); lokalny `./mvnw package` wkłada do JAR-a tylko bibliotekę bieżącego
   systemu (komplet składa CI); `getIndexInfo`: `CARDINALITY`/`PAGES` = 0.
 - Liquibase: `createTrigger` i `createFunction` są tylko w płatnej wersji (wyzwalacze przez `<sql>`); `diff` nietestowane, `generateChangelog` tylko podstawowo.
-- `SET` działa dla `search_path` (22a), `TIME ZONE` (18l), `lc_monetary` (0.13.0), `synchronous_commit` (19g), parametrów `hnsw.*` (8d2a), `check_function_bodies` i własnych (`app.x`, 23g2); inne znane parametry PostgreSQL są przyjmowane bez skutku (`settings::FIXED`), nieznane → `0A000`. `set_config` w funkcji zmienia tylko własne parametry.
+- `SET` działa dla `search_path` (22a), `TIME ZONE` (18l), `lc_monetary` (0.13.0), `synchronous_commit` (19g), `default_text_search_config` (0.14.0), `work_mem` i `maintenance_work_mem` (0.16.0, 28a), parametrów `hnsw.*` (8d2a), `check_function_bodies` i własnych (`app.x`, 23g2); inne znane parametry PostgreSQL są przyjmowane bez skutku (`settings::FIXED`), nieznane → `0A000`. `set_config` w funkcji zmienia tylko własne parametry.
 - `OWNED BY` (23g2): jedna sekwencja na kolumnę, nie na kolumnie generowanej. Treść `BEGIN ATOMIC`/`RETURN` jest tekstem, więc nie tworzy zależności od tabel (w PostgreSQL tak).
 - Daty: lata 1–294246, bez lat przed naszą erą (22008), tylko `DateStyle` ISO, MDY. `INTERVAL`: brak wyjścia w stylu SQL-standard / ISO i `IntervalStyle`, wejścia ISO w postaci
   `P0001-02-03T04:05:06`, zapisu `interval(p) '...'` (precyzja przed literałem).
@@ -1533,7 +1533,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Funkcje w liście SELECT (20e): `INSERT ... VALUES` z taką funkcją i `DEFAULT` w tym samym wierszu → `0A000`.
   `LATERAL (SELECT ...)` nie może czytać zapytania zewnętrznego dalej niż tabele po lewej (`0A000`).
 - GIN: bez `IS NULL`, `fastupdate`, parametrów klas operatorów i `gin_pending_list_limit`; `ENUM` tylko z `=` i `IN`; `j <@ stała` bez indeksu (jak w PostgreSQL);
-  wpis na parę (term, wiersz) – indeks większy niż w PostgreSQL (tam skompresowane listy wierszy); klucze wierszy z indeksu zbierane
+  skompresowane listy kluczy wierszy (*posting lists*, format 32, 0.16.0; starsze indeksy GIN z formatu ≤ 31 działają bez zmian do czasu `REINDEX`); klucze wierszy z indeksu zbierane
   w pamięci przed odczytem pierwszego wiersza (`LIMIT` nie przerywa zbierania). JDBC `getIndexInfo` nie odróżnia GIN (kolumna `TYPE` =
   `tableIndexOther` jak w pgjdbc; protokół bez zmian), API Rusta tak (`IndexInfo::method`).
 - Pełny tekst (8c1, 26g): brak `CREATE TEXT SEARCH PARSER | TEMPLATE`; błędne oznaczenia na liście słów `ispell` są błędem już przy `CREATE` (PostgreSQL czasem dopiero przy szukaniu słowa); wbudowanych konfiguracji i słowników nie da się zmienić ani skomentować (0A000), a nazwa wbudowana bez schematu zawsze wygrywa; `ts_rewrite` zostawia kolejność słów z zapytania (PostgreSQL sortuje je po CRC);
@@ -1546,7 +1546,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - Wektory (8d1): bez IVFFlat; `avg`/`sum` wektorów
   w oknie z ruchomym początkiem liczone od nowa (suma w f32 zależy od kolejności); `halfvec` z tablicy `double precision`
   idzie przez `real` (podwójne zaokrąglenie w skrajnych przypadkach). Ciągi bitów: brak `substring`, `overlay` i `position`.
-- HNSW (8d2b): budowa jednowątkowa, wiersz po wierszu przez pager (pgvector buduje w pamięci i równolegle; 100 tys. × 128 – patrz `docs/benchmarks.md`);
+- HNSW (8d2b, 28b): budowa równoległa w pamięci w limicie `maintenance_work_mem` (0.16.0; powyżej limitu dalsze wiersze trafiają na dysk);
   wolne strony węzłów wracają do pliku przy `VACUUM` (przebudowa grafu), `DROP INDEX`, przepisaniu lub `DELETE` bez `WHERE`; jedna kolumna; koszt w planerze
   nie zależy od `LIMIT` (zawsze `ef_search` odczytów); limit pamięci `iterative_scan` przybliżony; poza testem zgodności (wynik przybliżony).
 - `COLLATE`: bez dostawcy `libc`, własnych reguł ICU (`rules`), `ALTER COLLATION` poza `SET SCHEMA`; `upper`/`lower` nie zależą od sortowania (w PostgreSQL z ICU np. turecki ma własne zasady);
@@ -1556,7 +1556,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - RLS (25a4): `FOR UPDATE` przez widok nie sprawdza polityk `UPDATE`; przy dwóch błędach naraz kod bywa inny niż w PostgreSQL (`COPY` bez prawa odczytu przy `row_security = off`).
 - Role (25a1): `ALTER ROLE ALL` i hasła MD5 z PostgreSQL → `0A000`; brak gotowych ról (`pg_read_all_data`); `NOLOGIN` i `DROP ROLE` nie zamykają otwartych połączeń; `SET ROLE` nie działa w funkcjach.
 - Agregaty: `ORDER BY` wewnątrz agregatu w funkcji okna (`OVER`) daje `0A000`.
-- Indeksy: bez `CONCURRENTLY`; `DESC`/`NULLS`/`INCLUDE` tylko w B+drzewie (nie GIN/HNSW); implikacja dla indeksów częściowych tylko z porównań
+- Indeksy: `CREATE/DROP INDEX CONCURRENTLY` od 0.16.0 (28e; nie działa w bloku transakcji, na tabelach partycjonowanych, a `DROP INDEX CONCURRENTLY` przyjmuje jeden indeks bez `CASCADE`); `DESC`/`NULLS`/`INCLUDE` tylko w B+drzewie (nie GIN/HNSW); implikacja dla indeksów częściowych tylko z porównań
   tego samego wyrażenia ze stałą.
 - Widoki zmaterializowane: brak `ALTER MATERIALIZED VIEW` poza `RENAME`, `SET SCHEMA` i `OWNER TO`; `REFRESH` trzyma nowe wiersze
   w pamięci; `CONCURRENTLY` podmienia wszystkie wiersze (bez różnicowego scalania jak w PostgreSQL). `ALTER TABLE m ADD ...` daje `"m" is not
@@ -1585,14 +1585,14 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - `COPY`: bez `FORMAT binary`, `PROGRAM` i kodowań innych niż UTF-8, nie działa w funkcjach; dane `copyIn` są w całości w pamięci.
 - Skrypty (`RUNSCRIPT`, `importDump`): tylko tekst SQL w UTF-8 i jedna baza; z poleceń psql znane są `\restrict` i `\unrestrict`; `ROLLBACK` i savepointy w skrypcie to błąd. Dane tabeli z wyzwalaczami, z kluczem obcym do samej siebie albo w CSV są w całości w pamięci.
 - `BETWEEN SYMMETRIC` nie używa indeksu.
-- Kursory (26d): cały wynik w pamięci; `BINARY` bez skutku; `WHERE CURRENT OF` tylko z kluczem głównym, nie przez widok ani po `OPEN ... FOR EXECUTE`; `DECLARE` poza transakcją z błędnym zapytaniem daje 25P01, nie błąd zapytania; `DROP TABLE` przy otwartym kursorze i `EXECUTE` po `ADD COLUMN` działają, choć PostgreSQL zgłasza błąd (27f, świadomie zostawione).
+- Kursory (26d): wynik przelewa się na dysk powyżej `work_mem` (0.16.0, 28a); `BINARY` bez skutku; `WHERE CURRENT OF` tylko z kluczem głównym, nie przez widok ani po `OPEN ... FOR EXECUTE`; `DECLARE` poza transakcją z błędnym zapytaniem daje 25P01, nie błąd zapytania; `DROP TABLE` przy otwartym kursorze i `EXECUTE` po `ADD COLUMN` działają, choć PostgreSQL zgłasza błąd (27f, świadomie zostawione).
 - Klucze z okresem (26e): `PERIOD` tylko z `NO ACTION` (jak PostgreSQL); `WITHOUT OVERLAPS` bez `INCLUDE` i `NULLS NOT DISTINCT`; przy partycjach błąd podaje nazwę tabeli głównej, nie partycji.
 - 26b: `TABLESAMPLE SYSTEM` wybiera wiersze, nie strony, i czyta całą tabelę; `txid_current` w transakcji tylko do odczytu → 25006, a numer transakcji wycofanej albo bez zmian może wrócić; `pg_column_size` to nasz rozmiar; `nextval` w argumentach `EXECUTE` → 25006; `LOCK TABLE` nie zatrzymuje czytelników.
 - SQL: brak `ALTER INDEX` poza `RENAME TO`; brak podzapytań w `RETURNING`; agregat w oknie z `EXCLUDE` jest liczony od nowa dla każdego wiersza;
-  w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wczytana strona JOIN-a i wiersze okien są w pamięci;
+  w `WITH RECURSIVE` nie wolno użyć nazwy zdefiniowanej później; warunki nie wchodzą do UNION ani pod grupowanie; wiersze okien są w pamięci (złączenia, sortowanie, grupowanie, `DISTINCT`, `UNION`/`INTERSECT`/`EXCEPT`, `WITH`, kursory, `SELECT` w transakcji zapisu i `RETURNING` przelewają się na dysk powyżej `work_mem` od 0.16.0, 28a);
   UNION dopasowuje literały bez typu do wszystkich części naraz (PostgreSQL parami, więc czasem zgłasza błąd tam, gdzie my nie);
   klucz główny i indeksu
-  ≤ 512 B;  UPDATE, DELETE z WHERE, sortowanie i `tx.query` trzymają pasujące wiersze w pamięci.
+  ≤ 512 B;  UPDATE i DELETE z WHERE trzymają pasujące wiersze w pamięci.
 - PITR: segment powstaje dopiero przy checkpoincie (transakcje po nim są tylko w WAL bazy); `Until::Latest` nie wykryje braku
   ostatnich segmentów (nie wie, ile ich było); kopia z innym szyfrowaniem nie nadaje się do PITR (nowa linia); brak `recovery_target_inclusive`
   (cel numer/czas – włącznie, punkt – wyłącznie, jak domyślnie w PostgreSQL); `prune_archive` tylko po kopii; JDBC: błędy odtwarzania
@@ -1610,7 +1610,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   i trafiły wcześniej do WAL; bez tego nowe strony idą raz, prosto do pliku bazy.
 - Plik `-wal` zostaje po zamknięciu (z samym nagłówkiem, 32 B); SQLite go usuwa.
 - Brak automatycznego scalania niepełnych liści przy zwykłym `DELETE` (robi to `VACUUM`).
-- Duża wartość jest w całości w pamięci (`Vec<u8>`); brak strumieniowego zapisu/odczytu (BLOB-y).
+- Duże wartości `BYTEA`/`Blob` ≥ 256 KiB strumieniują porcjami przez FFI/TCP z przelewem powyżej 2 MiB (0.16.0, 28d; pozostałe typy i `Clob` trzymane w pamięci).
 
 ### Wydajność
 

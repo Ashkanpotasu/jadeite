@@ -2,6 +2,7 @@ package io.github.ashkanpotasu.jadeite;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -14,6 +15,7 @@ import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Blob;
+import java.sql.CallableStatement;
 import java.sql.Clob;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -270,6 +272,64 @@ class LobTest {
         assertNoBlobTempFiles();
     }
 
+    @Test
+    void audit28fStreamingBlobEdgeCases(@TempDir Path dir) throws SQLException, IOException {
+        Path db = dir.resolve("audit.jdt");
+        byte[] big = pattern(300 * 1024, 41);
+        byte[] big2 = pattern(300 * 1024, 77);
+        try (Connection c = DriverManager.getConnection("jdbc:jadeite:" + db)) {
+            try (Statement s = c.createStatement()) {
+                s.execute("CREATE TABLE ab (id INT PRIMARY KEY, data BYTEA)");
+                s.execute("CREATE FUNCTION echo_blob(b BYTEA) RETURNS BYTEA LANGUAGE sql AS 'SELECT b'");
+            }
+            // 1. Copy-on-write na współdzielonym zapisywalnym StreamBlob (ps.setBlob + addBatch + getBinaryStream).
+            Blob b = c.createBlob();
+            b.setBytes(1, big);
+            try (InputStream held = b.getBinaryStream();
+                 PreparedStatement ps = c.prepareStatement("INSERT INTO ab VALUES (?, ?)")) {
+                ps.setInt(1, 1);
+                ps.setBlob(2, b);
+                ps.addBatch();
+                // Modyfikacja po addBatch() i getBinaryStream() nie może zepsuć wcześniejszej kopii.
+                b.setBytes(1, big2);
+                ps.setInt(1, 2);
+                ps.setBlob(2, b);
+                ps.addBatch();
+                ps.executeBatch();
+                assertArrayEquals(big, held.readAllBytes());
+            }
+            try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT id, data FROM ab ORDER BY id")) {
+                assertTrue(rs.next());
+                assertArrayEquals(big, rs.getBytes(2));
+                assertTrue(rs.next());
+                assertArrayEquals(big2, rs.getBytes(2));
+            }
+            // 2. CallableStatement RETURN ze StreamBlob (>= 256 KiB).
+            try (CallableStatement cs = c.prepareCall("{? = call echo_blob(?)}")) {
+                cs.registerOutParameter(1, Types.BLOB);
+                cs.setBytes(2, big);
+                cs.execute();
+                Blob out = cs.getBlob(1);
+                assertArrayEquals(big, out.getBytes(1, (int) out.length()));
+                out.free();
+            }
+            // 3. Przewijany ResultSet z maxRows obcina resztę i zwalnia ich uchwyty.
+            try (Statement s = c.createStatement(ResultSet.TYPE_SCROLL_INSENSITIVE, ResultSet.CONCUR_READ_ONLY)) {
+                s.setMaxRows(1);
+                try (ResultSet rs = s.executeQuery("SELECT id, data FROM ab ORDER BY id")) {
+                    assertTrue(rs.next());
+                    assertArrayEquals(big, rs.getBytes(2));
+                    assertFalse(rs.next());
+                }
+            }
+            // 4. setBlob / setBinaryStream na zamkniętym PreparedStatement rzuca SQLException bez wycieku.
+            PreparedStatement closed = c.prepareStatement("INSERT INTO ab VALUES (?, ?)");
+            closed.close();
+            state("HY010", () -> closed.setBlob(2, new ByteArrayInputStream(big)));
+            b.free();
+        }
+        assertNoBlobTempFiles();
+    }
     @Test
     void blobOperations() throws SQLException, IOException {
         Blob b = new JadeiteBlob(new byte[] {1, 2, 3, 4, 5});

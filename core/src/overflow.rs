@@ -90,11 +90,11 @@ impl<'a, P: PageRead + ?Sized> Reader<'a, P> {
         if used != self.remaining.min(OVERFLOW_CAP) {
             return Err(corrupt("length does not match the value length"));
         }
-        self.remaining -= used;
         let next = get_u64(&self.buf, OFF_NEXT);
-        if self.remaining == 0 && next != 0 {
+        if self.remaining == used && next != 0 {
             return Err(corrupt("chain longer than the value"));
         }
+        self.remaining -= used;
         self.next = next;
         self.pos = OFF_DATA;
         self.end = OFF_DATA + used;

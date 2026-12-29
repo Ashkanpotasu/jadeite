@@ -595,7 +595,7 @@ fn index(w: &mut WriteView, env: Env, p: &Table, ix: &Index, c: &mut Table, how:
             }
         }
     }
-    let mut new = Index { root: 0, compact: ix.is_btree(), comment: None, constraint_comment: None, oid: 0, constraint_oid: 0, parent: Some(ix.name.clone()), ..ix.clone() };
+    let mut new = Index { root: 0, compact: ix.is_btree() || !ix.gin.is_empty(), comment: None, constraint_comment: None, oid: 0, constraint_oid: 0, parent: Some(ix.name.clone()), ..ix.clone() };
     let to = Move { from: p, schema: &c.schema.clone(), table: &c.name.clone() };
     for part in &mut new.parts {
         if let Part::Expr(e) = part {
@@ -685,9 +685,61 @@ pub fn cascade_column(w: &mut WriteView, env: Env, t: &mut Table, name: &str) ->
     step(w, env, t, &Alter::DropColumn { name: at_start(name), if_exists: true, cascade: true }, false)
 }
 
+/// Usuwa kolumnę (i jej zależności widokowe) z całej rodziny partycji: najpierw walidacja i poprawa widoków
+/// przy jeszcze zgodnych kolumnach wszystkich partycji, potem samo usuwanie bez `join_family` w połowie drogi.
+fn before_drop_column_family(w: &mut WriteView, env: Env, t: &Table, col_name: &str, cascade: bool) -> Result<()> {
+    let mut all = vec![t.clone()];
+    all.extend(descendants(w, t)?);
+    for node in &all {
+        let Some(mut c) = node.column(col_name) else { continue };
+        let mut sim = node.clone();
+        for g in sim.generated_from(c).into_iter().rev() {
+            let other = sim.columns[g].name.clone();
+            if !cascade {
+                return Err(sql_err("2BP01", format!("cannot drop column {col_name} of table {} because other objects depend on it", sim.name))
+                    .with_detail(format!("column {other} of table {0} depends on column {col_name} of table {0}", sim.name))
+                    .with_hint(CASCADE_HINT));
+            }
+            view::before_drop(w, env, &sim.schema, &sim.name, Some(&other), true, &[])?;
+            sim.columns.remove(g);
+            c -= usize::from(g < c);
+        }
+        view::before_drop(w, env, &node.schema, &node.name, Some(col_name), cascade, &[])?;
+    }
+    Ok(())
+}
+
+fn drop_column_family(w: &mut WriteView, env: Env, t: &mut Table, col_name: &str, cascade: bool) -> Result<()> {
+    let kids = children(t);
+    if let Some(c) = t.column(col_name) {
+        drop_column_checked(w, env, t, c, cascade, false)?;
+        catalog::save_table(w, t)?;
+    }
+    for kid in kids {
+        let mut c = catalog::load_one(&mut *w, &kid.schema, &kid.name)?
+            .ok_or_else(|| Error::Corruption(format!("table \"{}\" is not a partition of \"{}\"", kid.name, t.name)))?;
+        env.check_unused(w, &c.schema, &c.name, "ALTER TABLE")?;
+        rowlock::table(c.id, &c.name)?;
+        drop_column_family(w, env, &mut c, col_name, cascade)?;
+    }
+    Ok(())
+}
+
 fn step(w: &mut WriteView, env: Env, t: &mut Table, a: &Alter, only: bool) -> Result<()> {
     if !t.is_partitioned() {
         return alter(w, env, t, a);
+    }
+    if !only && let Alter::DropColumn { name, if_exists, cascade } = a {
+        if t.column(&name.text).is_none() && *if_exists {
+            return Ok(());
+        }
+        let _ = column(t, name)?;
+        before_drop_column_family(w, env, t, &name.text, *cascade)?;
+        drop_column_family(w, env, t, &name.text, *cascade)?;
+        if let Some(new) = catalog::load(&mut *w, &t.schema, &t.name)? {
+            *t = new;
+        }
+        return Ok(());
     }
     let old = t.clone();
     alter(w, env, t, a)?;

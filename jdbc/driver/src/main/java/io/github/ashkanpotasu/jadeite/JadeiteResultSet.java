@@ -195,9 +195,16 @@ final class JadeiteResultSet implements ResultSet {
     /** Wczytuje resztę wierszy do pamięci (klucze generowane). */
     void loadAll() throws SQLException {
         List<Object[]> all = new ArrayList<>(rows);
-        while (cursor != 0) {
-            readBatch(engine.fetch(cursor, fetch));
-            all.addAll(rows);
+        try {
+            while (cursor != 0) {
+                readBatch(engine.fetch(cursor, fetch));
+                all.addAll(rows);
+            }
+        } catch (SQLException e) {
+            releaseRows(all);
+            rows.clear();
+            closeQuietly();
+            throw e;
         }
         rows.clear();
         rows.addAll(all);
@@ -215,6 +222,8 @@ final class JadeiteResultSet implements ResultSet {
     /** Dokłada wiersze innego wyniku o tych samych kolumnach (klucze z kolejnych instrukcji wsadu). */
     void append(JadeiteResultSet other) {
         rows.addAll(other.rows);
+        other.rows.clear();
+        other.index = -1;
     }
 
     /** Zamienia świeży wynik w przewijany: wszystkie wiersze (najwyżej {@code maxRows}) trafiają do pamięci, jak w pgjdbc. */
@@ -226,14 +235,31 @@ final class JadeiteResultSet implements ResultSet {
                 all.addAll(rows);
             }
         } catch (SQLException e) {
+            releaseRows(all);
+            rows.clear();
             closeQuietly();
             throw e;
         }
         closeCursor();
         rows.clear();
-        rows.addAll(maxRows > 0 && all.size() > maxRows ? all.subList(0, maxRows) : all);
+        if (maxRows > 0 && all.size() > maxRows) {
+            rows.addAll(all.subList(0, maxRows));
+            releaseRows(all.subList(maxRows, all.size()));
+        } else {
+            rows.addAll(all);
+        }
         index = -1;
         scrollable = true;
+    }
+
+    private static void releaseRows(List<Object[]> list) {
+        for (Object[] r : list) {
+            for (Object v : r) {
+                if (v instanceof StreamBlob sb) {
+                    sb.release();
+                }
+            }
+        }
     }
 
     private void closeCursor() {

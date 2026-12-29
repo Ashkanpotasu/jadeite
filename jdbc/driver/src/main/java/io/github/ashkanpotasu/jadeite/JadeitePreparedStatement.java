@@ -623,16 +623,19 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
 
     @Override
     public void setBinaryStream(int i, InputStream x, int length) throws SQLException {
+        checkOpen();
         set(i, x == null ? null : readOrStream(x, length));
     }
 
     @Override
     public void setBinaryStream(int i, InputStream x, long length) throws SQLException {
+        checkOpen();
         set(i, x == null ? null : readOrStream(x, length));
     }
 
     @Override
     public void setBinaryStream(int i, InputStream x) throws SQLException {
+        checkOpen();
         set(i, x == null ? null : readOrStream(x, -1));
     }
 
@@ -694,6 +697,7 @@ class JadeitePreparedStatement extends JadeiteStatement implements PreparedState
 
     @Override
     public void setBlob(int i, Blob x) throws SQLException {
+        checkOpen();
         if (x == null) {
             set(i, null);
         } else if (x instanceof JadeiteBlob jb) {

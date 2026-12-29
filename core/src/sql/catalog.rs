@@ -5420,7 +5420,7 @@ impl Objects {
 
     /// `private`: transakcja zmieniła schemat, więc nie może używać wspólnej pamięci. Zmiana mogła przyjść już w trakcie instrukcji
     /// (`EXECUTE` w wywołanej funkcji), dlatego pytamy też samo źródło stron.
-    pub fn table_in<P: PageRead>(&self, p: &mut P, private: bool, schema: &str, name: &str) -> Result<Option<Arc<Table>>> {
+    pub fn table_in(&self, p: &mut dyn PageRead, private: bool, schema: &str, name: &str) -> Result<Option<Arc<Table>>> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
         if !private && let Some(t) = self.known(version, |k| k.tables.get(&(schema, name) as &dyn NamePair).cloned()) {
             return Ok(Some(t));
@@ -5433,7 +5433,7 @@ impl Objects {
     }
 
     /// Szuka tabeli według `ObjectName` i `search_path`.
-    pub fn resolve_table<P: PageRead>(&self, p: &mut P, private: bool, search_path: &[String], name: &ObjectName) -> Result<Option<Arc<Table>>> {
+    pub fn resolve_table(&self, p: &mut dyn PageRead, private: bool, search_path: &[String], name: &ObjectName) -> Result<Option<Arc<Table>>> {
         match super::temp::real(name.schema_str(), search_path) {
             Some("information_schema") => Ok(None),
             Some("pg_catalog") => Ok(None),
@@ -5459,7 +5459,7 @@ impl Objects {
     }
 
     /// Widok o tej nazwie w podanym schemacie.
-    pub fn view_in<P: PageRead>(&self, p: &mut P, private: bool, schema: &str, name: &str) -> Result<Option<Arc<View>>> {
+    pub fn view_in(&self, p: &mut dyn PageRead, private: bool, schema: &str, name: &str) -> Result<Option<Arc<View>>> {
         let (version, private) = (p.header().schema_version, private || p.has_private_schema());
         if !private && let Some(v) = self.known(version, |k| k.views.get(&(schema, name) as &dyn NamePair).cloned()) {
             return Ok(v);
@@ -5472,7 +5472,7 @@ impl Objects {
     }
 
     /// Szuka widoku według `ObjectName` i `search_path`.
-    pub fn resolve_view<P: PageRead>(&self, p: &mut P, private: bool, search_path: &[String], name: &ObjectName) -> Result<Option<Arc<View>>> {
+    pub fn resolve_view(&self, p: &mut dyn PageRead, private: bool, search_path: &[String], name: &ObjectName) -> Result<Option<Arc<View>>> {
         match super::temp::real(name.schema_str(), search_path) {
             Some("information_schema") | Some("pg_catalog") => Ok(None),
             Some(s) => {

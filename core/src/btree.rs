@@ -1423,7 +1423,9 @@ impl<P: PageWrite> BTree<P> {
             reader.read_exact(&mut buf).map_err(Error::Io)?;
             return self.insert(key, &buf);
         }
-        let payload = if self.pager.compression() {
+        let can_pack = self.pager.compression()
+            && len.saturating_add(4usize.saturating_mul(len.div_ceil(compress::BLOCK))) <= MAX_VALUE_SIZE;
+        let payload = if can_pack {
             let mut writer = overflow::Writer::new(&mut self.pager);
             let packed_len = compress::pack_chunked(reader, len, |chunk| writer.write_all(chunk))?;
             let (first, stored_len) = writer.finish()?;
@@ -1454,6 +1456,9 @@ impl<P: PageWrite> BTree<P> {
             Payload::Overflow { len: stored_len, first, raw: 0 }
         };
         let res = self.insert_payload(key, payload);
+        if res.is_ok() {
+            self.pager.note_watched(self.root, key);
+        }
         self.pager.note_unlogged(res.is_err());
         res
     }

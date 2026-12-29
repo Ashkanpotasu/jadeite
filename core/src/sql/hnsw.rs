@@ -374,7 +374,7 @@ fn sparse_parts(b: &[u8]) -> Result<(u32, &[u8], &[u8])> {
         return Err(corrupt("short sparse vector"));
     }
     let nnz = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
-    if b.len() != 8 + nnz * 8 {
+    if nnz.checked_mul(8).and_then(|n| n.checked_add(8)) != Some(b.len()) {
         return Err(corrupt("bad sparse vector length"));
     }
     Ok((u32::from_le_bytes([b[0], b[1], b[2], b[3]]), &b[8..8 + nnz * 4], &b[8 + nnz * 4..]))

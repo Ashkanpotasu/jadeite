@@ -145,15 +145,29 @@ final class JadeiteCallableStatement extends JadeitePreparedStatement implements
             detachAndCloseResults();
             throw new SQLException("Registered " + count + " OUT parameter(s), but statement returned " + cols.length + " column(s).", "22023");
         }
-        detachAndCloseResults();
-        if (outResult != null) {
-            outResult.closeQuietly();
-            outResult = null;
+        for (Object v : row) {
+            if (v instanceof StreamBlob sb) {
+                sb.retain();
+            }
         }
-        JadeiteResultSet captured = JadeiteResultSet.inMemory(this, cols, List.<Object[]>of(row));
-        captured.next();
-        outColumnMap = map;
-        outResult = captured;
+        try {
+            detachAndCloseResults();
+            if (outResult != null) {
+                outResult.closeQuietly();
+                outResult = null;
+            }
+            JadeiteResultSet captured = JadeiteResultSet.inMemory(this, cols, List.<Object[]>of(row));
+            captured.next();
+            outColumnMap = map;
+            outResult = captured;
+        } catch (RuntimeException e) {
+            for (Object v : row) {
+                if (v instanceof StreamBlob sb) {
+                    sb.release();
+                }
+            }
+            throw e;
+        }
         updateCount = -1;
         return false;
     }

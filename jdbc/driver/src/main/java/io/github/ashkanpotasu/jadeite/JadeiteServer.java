@@ -759,6 +759,10 @@ public final class JadeiteServer implements AutoCloseable {
                 }
                 case CLOSE -> {
                     long c = requireConn(r.readLong());
+                    for (long cur : cursors) {
+                        Native.closeCursor(cur);
+                    }
+                    cursors.clear();
                     Native.close(c);
                     conn = 0;
                 }
@@ -808,6 +812,9 @@ public final class JadeiteServer implements AutoCloseable {
                     long blob = r.readLong();
                     long offset = r.readLong();
                     int len = r.readInt();
+                    if (len < 0) {
+                        throw new SQLException("Blob read length must not be negative.", "22023");
+                    }
                     w.bytes(Native.blobRead(c, blob, offset, len));
                 }
                 case BLOB_WRITE -> {
@@ -815,6 +822,9 @@ public final class JadeiteServer implements AutoCloseable {
                     long blob = r.readLong();
                     long offset = r.readLong();
                     byte[] data = r.readBytes();
+                    if (data.length > 4 * 1024 * 1024) {
+                        throw new SQLException("Blob write chunk exceeds maximum size.", "22023");
+                    }
                     w.u64(Native.blobWrite(c, blob, offset, data));
                 }
                 case BLOB_TRUNCATE -> {

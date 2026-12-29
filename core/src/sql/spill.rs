@@ -10,8 +10,8 @@ use std::collections::BinaryHeap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrder};
-use std::sync::{Arc, Mutex};
+use crate::sync::atomic::{AtomicU64, Ordering as AtomicOrder};
+use crate::sync::{Arc, Mutex};
 
 use super::array::{Array, Dimension};
 use super::bits::BitString;
@@ -127,7 +127,14 @@ impl TempFile {
         loop {
             let seq = NEXT_FILE_ID.fetch_add(1, AtomicOrder::Relaxed);
             let path = dir.join(format!("jadeite-spill-{pid}-{seq:x}.tmp"));
-            match OpenOptions::new().read(true).write(true).create_new(true).open(&path) {
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
                 Ok(file) => return Ok(TempFile { file: Some(file), path }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(Error::Io(e)),
@@ -166,16 +173,16 @@ impl SpillFile {
     pub(crate) fn append_block(&mut self, plain: &[u8]) -> Result<u64> {
         let id = self.next_block_id;
         self.next_block_id = self.next_block_id.wrapping_add(1);
+        let offset = self.len;
         let owned;
         let payload = match &self.cipher {
             Some(c) => {
-                owned = c.seal_chunk(id, plain)?;
+                owned = c.seal_chunk(offset, plain)?;
                 owned.as_slice()
             }
             None => plain,
         };
         let len = u32::try_from(payload.len()).map_err(|_| Error::Corruption("spill block exceeds 4 GiB".into()))?;
-        let offset = self.len;
         let f = self.temp.file()?;
         f.seek(SeekFrom::Start(offset))?;
         let mut head = [0u8; 12];
@@ -189,16 +196,21 @@ impl SpillFile {
 
     /// Odczytuje i (jeśli szyfrowany) odszyfrowuje blok spod przesunięcia `offset`.
     pub(crate) fn read_block(&mut self, offset: u64) -> Result<Vec<u8>> {
+        if offset.checked_add(12).is_none_or(|n| n > self.len) {
+            return Err(Error::Corruption("spill block offset out of bounds".into()));
+        }
         let f = self.temp.file()?;
         f.seek(SeekFrom::Start(offset))?;
         let mut head = [0u8; 12];
         f.read_exact(&mut head)?;
-        let id = u64::from_le_bytes(head[..8].try_into().expect("8 bytes"));
         let len = u32::from_le_bytes(head[8..12].try_into().expect("4 bytes")) as usize;
+        if offset.checked_add(12).and_then(|n| n.checked_add(len as u64)).is_none_or(|end| end > self.len) {
+            return Err(Error::Corruption("spill block length out of bounds".into()));
+        }
         let mut payload = vec![0u8; len];
         f.read_exact(&mut payload)?;
         match &self.cipher {
-            Some(c) => c.open_chunk(id, &payload),
+            Some(c) => c.open_chunk(offset, &payload),
             None => Ok(payload),
         }
     }
@@ -627,7 +639,7 @@ fn decode_value(r: &mut Reader<'_>, meta: &SpillMeta) -> Result<Value> {
             let sidx = get_u32(r)? as usize;
             let shape = meta.shapes.get(sidx).ok_or_else(corrupt)?.clone();
             let count = get_u32(r)? as usize;
-            let mut values = Vec::with_capacity(count);
+            let mut values = Vec::with_capacity(count.min(r.0.len()));
             for _ in 0..count {
                 values.push(decode_value(r, meta)?);
             }
@@ -638,7 +650,7 @@ fn decode_value(r: &mut Reader<'_>, meta: &SpillMeta) -> Result<Value> {
             let kidx = get_u32(r)? as usize;
             let kind = *meta.range_kinds.get(kidx).ok_or_else(corrupt)?;
             let count = get_u32(r)? as usize;
-            let mut ranges = Vec::with_capacity(count);
+            let mut ranges = Vec::with_capacity(count.min(r.0.len()));
             for _ in 0..count {
                 ranges.push(decode_range(r, meta)?);
             }
@@ -665,14 +677,14 @@ fn decode_value(r: &mut Reader<'_>, meta: &SpillMeta) -> Result<Value> {
             let elem = *meta.types.get(tidx).ok_or_else(corrupt)?;
             let spaced = get_u8(r)? != 0;
             let ndims = get_u32(r)? as usize;
-            let mut dims = Vec::with_capacity(ndims);
+            let mut dims = Vec::with_capacity(ndims.min(r.0.len() / 8));
             for _ in 0..ndims {
                 let len = get_u32(r)?;
                 let lower = i32::from_le_bytes(r.bytes(4).map_err(|_| corrupt())?.try_into().expect("4"));
                 dims.push(Dimension { len, lower });
             }
             let nitems = get_u32(r)? as usize;
-            let mut items = Vec::with_capacity(nitems);
+            let mut items = Vec::with_capacity(nitems.min(r.0.len()));
             for _ in 0..nitems {
                 items.push(decode_value(r, meta)?);
             }
@@ -741,7 +753,7 @@ pub(crate) fn encode_row(out: &mut Vec<u8>, row: &[Value], meta: &mut SpillMeta)
 
 pub(crate) fn decode_row(r: &mut Reader<'_>, meta: &SpillMeta) -> Result<Vec<Value>> {
     let count = get_u32(r)? as usize;
-    let mut row = Vec::with_capacity(count);
+    let mut row = Vec::with_capacity(count.min(r.0.len()));
     for _ in 0..count {
         row.push(decode_value(r, meta)?);
     }
@@ -892,6 +904,7 @@ impl SpillListReader {
     pub(crate) fn next_row(&mut self) -> Result<Option<Vec<Value>>> {
         match self {
             SpillListReader::Memory(it, left) => {
+                interrupt::check()?;
                 let r = it.next();
                 if r.is_some() {
                     *left -= 1;
@@ -902,6 +915,7 @@ impl SpillListReader {
                 if *left == 0 {
                     return Ok(None);
                 }
+                interrupt::check()?;
                 while *pos >= data.len() {
                     if *block_idx >= blocks.len() {
                         return Err(corrupt());
@@ -1352,7 +1366,10 @@ pub(crate) enum EntryStream {
 impl EntryStream {
     pub(crate) fn next_entry(&mut self) -> Result<Option<IndexEntry>> {
         match self {
-            EntryStream::Memory(it) => Ok(it.next()),
+            EntryStream::Memory(it) => {
+                interrupt::check()?;
+                Ok(it.next())
+            }
             EntryStream::Merge { runs, heap } => {
                 let Some(top) = heap.pop() else { return Ok(None) };
                 interrupt::check()?;
@@ -1774,5 +1791,41 @@ mod tests {
             got.push(e);
         }
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn corrupted_spill_blocks_and_counts_return_corruption() {
+        // Błędna długość i przesunięcie oraz zamiana bloków szyfrowanych.
+        let mut f = SpillFile::new(true).unwrap();
+        let off0 = f.append_block(b"block-zero").unwrap();
+        let off1 = f.append_block(b"block-one").unwrap();
+        assert_eq!(f.read_block(off0).unwrap(), b"block-zero");
+        assert_eq!(f.read_block(off1).unwrap(), b"block-one");
+        assert!(matches!(f.read_block(u64::MAX), Err(Error::Corruption(_))));
+        assert!(matches!(f.read_block(f.len + 1), Err(Error::Corruption(_))));
+
+        // Zamiana zawartości bloku 0 i bloku 1 musi nie przejść weryfikacji AAD (offset).
+        let raw = std::fs::read(&f.temp.path).unwrap();
+        let b0_end = off1 as usize;
+        let b1_len = raw.len() - b0_end;
+        let mut swapped = Vec::with_capacity(raw.len());
+        swapped.extend_from_slice(&raw[b0_end..]);
+        swapped.extend_from_slice(&raw[..b0_end]);
+        std::fs::write(&f.temp.path, &swapped).unwrap();
+        assert!(matches!(f.read_block(0), Err(Error::Corruption(_))));
+        assert!(matches!(f.read_block(b1_len as u64), Err(Error::Corruption(_))));
+
+        // Zdegenerowana ogromna długość bloku -> Error::Corruption zamiast OOM.
+        let mut f2 = SpillFile::new(false).unwrap();
+        let off = f2.append_block(b"hi").unwrap();
+        let mut bad = std::fs::read(&f2.temp.path).unwrap();
+        bad[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&f2.temp.path, &bad).unwrap();
+        assert!(matches!(f2.read_block(off), Err(Error::Corruption(_))));
+
+        // Ogromne liczniki w decode_row i decode_value (Record, Multirange, Array) -> Corruption, nie OOM.
+        let meta = SpillMeta::default();
+        let mut r = Reader(&[0xFF, 0xFF, 0xFF, 0x7F]);
+        assert!(matches!(decode_row(&mut r, &meta), Err(Error::Corruption(_))));
     }
 }

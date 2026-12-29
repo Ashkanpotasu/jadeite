@@ -546,3 +546,20 @@ fn referenced_partition_needs_cascade() {
     run(&db, &["ALTER TABLE p3 DROP CONSTRAINT low", "INSERT INTO p VALUES (60)", "ALTER TABLE ONLY p DROP CONSTRAINT p_pkey", "INSERT INTO p VALUES (60)"]);
     db.check_integrity().unwrap();
 }
+
+#[test]
+fn drop_column_on_nested_partitioned_table_with_views() {
+    let db = db(&[
+        "CREATE TABLE m (id int, a int, b text, k int, PRIMARY KEY (id, k)) PARTITION BY RANGE (k)",
+        "CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE m2 PARTITION OF m FOR VALUES FROM (10) TO (20) PARTITION BY LIST (k)",
+        "CREATE TABLE m20 PARTITION OF m2 FOR VALUES IN (12)",
+        "CREATE TABLE m21 PARTITION OF m2 DEFAULT",
+        "INSERT INTO m VALUES (1, 10, 'x', 1), (2, 20, 'y', 12), (3, 30, 'z', 15)",
+        "CREATE VIEW mv AS SELECT x.id, y.k1, z.k AS zk FROM m1 x JOIN m2 AS y(id, k1) USING (id) JOIN m21 z USING (id)",
+    ]);
+    run(&db, &["ALTER TABLE m DROP COLUMN b"]);
+    assert_eq!(rows(&db, "SELECT id, a, k FROM m ORDER BY id"), ["1|10|1", "2|20|12", "3|30|15"]);
+    assert!(rows(&db, "SELECT * FROM mv").is_empty());
+    db.check_integrity().unwrap();
+}

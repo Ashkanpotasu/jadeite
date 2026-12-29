@@ -703,6 +703,15 @@ fn dump(db: &Db, s: &Session) -> Result<String, String> {
                     lines = vec![e.code.to_string()];
                     break;
                 }
+                // `crosstab*(b)` parsuje wartość z kolumny jako SQL – niepoprawny tekst daje 42601 w czasie wykonania
+                Err(Error::Sql(e)) if e.code == "42601" && {
+                    let short = name.split('.').next_back().unwrap_or(&name).trim_matches('"');
+                    let defs = column(s, &format!("SELECT view_definition FROM information_schema.views WHERE table_name = '{}'", short.replace('\'', "''")));
+                    defs.iter().any(|d| d.contains("crosstab"))
+                } => {
+                    lines = vec![e.code.to_string()];
+                    break;
+                }
                 Err(e) => return Err(format!("{name} cannot be read: {} {e}", e.sqlstate())),
             }
         }

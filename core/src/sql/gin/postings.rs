@@ -84,6 +84,10 @@ pub(crate) fn posting_count(val: &[u8]) -> Result<usize> {
     if count == 0 {
         return Err(corrupt("zero posting count"));
     }
+    let min_per_entry = if mode == MODE_PREFIX { 2 } else { 1 };
+    if count > (val.len() - pos) / min_per_entry {
+        return Err(corrupt("posting count exceeds chunk length"));
+    }
     Ok(count)
 }
 
@@ -143,10 +147,17 @@ pub(crate) fn decode_chunk(k0: &[u8], val: &[u8], out: &mut Vec<Vec<u8>>) -> Res
         return Ok(());
     }
     let mode = val[0];
+    if mode != MODE_DELTA && mode != MODE_PREFIX {
+        return Err(corrupt("unknown chunk mode"));
+    }
     let mut pos = 1usize;
     let count = usize::try_from(get_varint(val, &mut pos)?).map_err(|_| corrupt("posting count overflow"))?;
     if count == 0 {
         return Err(corrupt("zero posting count"));
+    }
+    let min_per_entry = if mode == MODE_PREFIX { 2 } else { 1 };
+    if count > (val.len() - pos) / min_per_entry {
+        return Err(corrupt("posting count exceeds chunk length"));
     }
     out.reserve(count);
     match mode {
@@ -222,6 +233,9 @@ pub(crate) fn insert_posting_raw<P: PageWrite>(p: &mut P, root: PageId, term: &[
             return Err(corrupt("chunk key outside term range"));
         }
         let k0 = &chunk_key[term.len()..];
+        if k0 > row_key {
+            return Err(corrupt("chunk key order violation"));
+        }
         let mut keys = Vec::new();
         decode_chunk(k0, &chunk_val, &mut keys)?;
         let pos = match keys.binary_search_by(|k| k.as_slice().cmp(row_key)) {
@@ -262,6 +276,9 @@ pub(crate) fn insert_posting_raw<P: PageWrite>(p: &mut P, root: PageId, term: &[
             return Err(corrupt("chunk key outside term range"));
         }
         let k0 = &first_key[term.len()..];
+        if k0 <= row_key {
+            return Err(corrupt("chunk key order violation"));
+        }
         let mut keys = Vec::with_capacity(1);
         keys.push(row_key.to_vec());
         decode_chunk(k0, &first_val, &mut keys)?;
@@ -390,6 +407,9 @@ pub(crate) fn compact<P: PageWrite>(p: &mut P, ix: &Index) -> Result<bool> {
         cur_keys.clear();
         decode_chunk(k0, &v, &mut cur_keys)?;
         let merged = if prev_term.as_deref() == Some(term) {
+            if prev_keys.last().is_some_and(|last| last.as_slice() >= k0) {
+                return Err(corrupt("overlapping posting chunks"));
+            }
             let limit = max_val(prev_key.len());
             let mut combined = Vec::with_capacity(prev_keys.len() + cur_keys.len());
             combined.extend(prev_keys.iter().cloned());
@@ -520,6 +540,26 @@ mod tests {
         assert!(decode_chunk(&b"abc"[..], &[MODE_PREFIX, 1, 9, 0], &mut Vec::new()).is_err());
         assert!(decode_chunk(&b"abc"[..], &[MODE_PREFIX, 1, 3, 0], &mut Vec::new()).is_err()); // równe, nie rosnące
         assert!(decode_chunk(&u32::MAX.to_be_bytes(), &[MODE_DELTA, 1, 0], &mut Vec::new()).is_err()); // overflow
+        // ogromny licznik (u64::MAX i 1 << 50) nie może wywołać OOM ani przepełnienia
+        let mut huge = vec![MODE_DELTA];
+        put_varint(&mut huge, u64::MAX);
+        assert!(posting_count(&huge).is_err());
+        assert!(decode_chunk(&0u32.to_be_bytes(), &huge, &mut Vec::new()).is_err());
+        let mut huge2 = vec![MODE_PREFIX];
+        put_varint(&mut huge2, 1u64 << 50);
+        assert!(posting_count(&huge2).is_err());
+        assert!(decode_chunk(&b"a"[..], &huge2, &mut Vec::new()).is_err());
+        // nakładające się porcje w compact() -> Error::Corruption zamiast paniki
+        let db = Db::memory().unwrap();
+        let mut w = db.pager.begin().unwrap();
+        let root = BTree::create(&mut w).unwrap();
+        let term = b"\x01t\x00\x00";
+        let mut tree = BTree::new(&mut w, Root::Fixed(root));
+        tree.insert(&make_btree_key(term, &10u32.to_be_bytes()), &encode_chunk(&[10u32.to_be_bytes().to_vec(), 20u32.to_be_bytes().to_vec()])).unwrap();
+        tree.insert(&make_btree_key(term, &15u32.to_be_bytes()), &encode_chunk(&[15u32.to_be_bytes().to_vec(), 25u32.to_be_bytes().to_vec()])).unwrap();
+        let mut ix = Index::plain("ix".into(), false, false, vec![0]).with_gin(vec![Ops::TsVector]);
+        ix.root = root;
+        assert!(matches!(compact(&mut w, &ix), Err(Error::Corruption(_))));
     }
 
     #[test]

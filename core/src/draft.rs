@@ -81,6 +81,33 @@ impl Log {
         self.count = place.count;
     }
 
+    /// Odwiedza wszystkie nie-GIN wpisy `(korzeń, klucz)` zapisane w dzienniku (dla `watch_root`).
+    pub fn visit_keys(&self, mut f: impl FnMut(PageId, &[u8])) {
+        let mut rest = self.bytes.as_slice();
+        while !rest.is_empty() {
+            let Some((head, tail)) = rest.split_first_chunk::<16>() else { return };
+            let [r0, r1, r2, r3, r4, r5, r6, r7, k0, k1, k2, k3, v0, v1, v2, v3] = *head;
+            let root = PageId::from_le_bytes([r0, r1, r2, r3, r4, r5, r6, r7]);
+            let len = u32::from_le_bytes([v0, v1, v2, v3]);
+            let key_len = u32::from_le_bytes([k0, k1, k2, k3]) as usize;
+            if len == GIN_ADD || len == GIN_DEL {
+                let Some((rk_head, tail)) = tail.split_first_chunk::<4>() else { return };
+                let rk_len = u32::from_le_bytes(*rk_head) as usize;
+                let Some(tail) = tail.get(key_len + rk_len..) else { return };
+                rest = tail;
+                continue;
+            }
+            let Some((key, tail)) = tail.split_at_checked(key_len) else { return };
+            f(root, key);
+            if len == DELETED {
+                rest = tail;
+            } else {
+                let Some(tail) = tail.get(len as usize..) else { return };
+                rest = tail;
+            }
+        }
+    }
+
     /// Wykonuje zmiany od `from` do `to`. Zwraca ich liczbę.
     pub fn replay<P: PageWrite>(&self, from: Place, to: Place, pager: &mut P) -> Result<usize> {
         let mut rest = self.bytes.get(from.bytes..to.bytes).ok_or_else(broken)?;

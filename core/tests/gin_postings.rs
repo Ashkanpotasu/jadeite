@@ -221,3 +221,72 @@ fn format14_upgrade_and_size_reduction() {
     assert!(pages > 0 && pages < 120, "expected compressed GIN index 1..119 pages, got {pages}");
     assert_eq!(one(&s, "SELECT count(*) FROM big WHERE v @@ 'w0'"), "200");
 }
+
+fn format32_fixture() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/format32_gin_postings.jdt")
+}
+
+/// Uruchamiane ręcznie przy zmianie formatu: `cargo test -p jadeite --test gin_postings write_format32_gin_postings -- --ignored`.
+#[test]
+#[ignore = "writes tests/data/format32_gin_postings.jdt"]
+fn write_format32_gin_postings() {
+    let path = format32_fixture();
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let db = Db::open(&path).unwrap();
+    let s = db.session();
+    // 4-bajtowy klucz główny (delta-varint), singleton i front-coding (tekstowy klucz główny).
+    s.execute("CREATE TABLE g4 (id integer PRIMARY KEY, v tsvector, tags text[])", &[]).unwrap();
+    s.execute(
+        "INSERT INTO g4 SELECT g, to_tsvector('simple', 'common w' || (g % 10) || CASE WHEN g = 1 THEN ' uniqueone' ELSE '' END),
+         ARRAY['t' || (g % 5), 's' || (g % 3)] FROM generate_series(1, 200) g",
+        &[],
+    )
+    .unwrap();
+    s.execute("CREATE INDEX g4_multi ON g4 USING gin (v, tags)", &[]).unwrap();
+    // 8-bajtowy klucz główny (delta-varint) + LIKE ... INCLUDING INDEXES.
+    s.execute("CREATE TABLE g8 (id bigint PRIMARY KEY, v tsvector)", &[]).unwrap();
+    s.execute("INSERT INTO g8 SELECT g::bigint * 100, to_tsvector('simple', 'alpha b' || (g % 7)) FROM generate_series(1, 150) g", &[]).unwrap();
+    s.execute("CREATE INDEX g8_v ON g8 USING gin (v)", &[]).unwrap();
+    s.execute("CREATE TABLE g8_like (LIKE g8 INCLUDING INDEXES)", &[]).unwrap();
+    s.execute("INSERT INTO g8_like SELECT * FROM g8", &[]).unwrap();
+    // Klucz tekstowy (front-coding).
+    s.execute("CREATE TABLE gt (k text PRIMARY KEY, v tsvector)", &[]).unwrap();
+    s.execute("INSERT INTO gt SELECT 'prefix_' || lpad(g::text, 4, '0'), to_tsvector('simple', 'fc k' || (g % 6)) FROM generate_series(1, 120) g", &[]).unwrap();
+    s.execute("CREATE INDEX gt_v ON gt USING gin (v)", &[]).unwrap();
+    // Tabela partycjonowana z indeksem GIN.
+    s.execute("CREATE TABLE gp (id integer, p integer, v tsvector, PRIMARY KEY (p, id)) PARTITION BY LIST (p)", &[]).unwrap();
+    s.execute("CREATE TABLE gp_0 PARTITION OF gp FOR VALUES IN (0)", &[]).unwrap();
+    s.execute("CREATE TABLE gp_1 PARTITION OF gp FOR VALUES IN (1)", &[]).unwrap();
+    s.execute("CREATE INDEX gp_v ON gp USING gin (v)", &[]).unwrap();
+    s.execute("INSERT INTO gp SELECT g, g % 2, to_tsvector('simple', 'part p' || (g % 4)) FROM generate_series(1, 100) g", &[]).unwrap();
+    drop(s);
+    db.check_integrity().unwrap();
+    drop(db);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+}
+
+#[test]
+fn format32_file_opens() {
+    let path = std::env::temp_dir().join(format!("jadeite-format32-{}.jdt", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    std::fs::copy(format32_fixture(), &path).unwrap();
+    let db = Db::open(&path).unwrap();
+    db.check_integrity().unwrap();
+    let s = db.session();
+    assert_eq!(one(&s, "SELECT count(*) FROM g4 WHERE v @@ 'common'"), "200");
+    assert_eq!(one(&s, "SELECT count(*) FROM g4 WHERE v @@ 'uniqueone'"), "1");
+    assert_eq!(one(&s, "SELECT count(*) FROM g4 WHERE tags @> ARRAY['t0']"), "40");
+    assert_eq!(one(&s, "SELECT count(*) FROM g8 WHERE v @@ 'alpha'"), "150");
+    assert_eq!(one(&s, "SELECT count(*) FROM g8_like WHERE v @@ 'alpha'"), "150");
+    assert_eq!(one(&s, "SELECT count(*) FROM gt WHERE v @@ 'fc'"), "120");
+    assert_eq!(one(&s, "SELECT count(*) FROM gp WHERE v @@ 'part'"), "100");
+    s.execute("INSERT INTO g8_like VALUES (999999, to_tsvector('simple', 'alpha added'))", &[]).unwrap();
+    assert_eq!(one(&s, "SELECT count(*) FROM g8_like WHERE v @@ 'added'"), "1");
+    drop(s);
+    db.check_integrity().unwrap();
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+}

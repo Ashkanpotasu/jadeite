@@ -95,7 +95,7 @@ final class JadeiteBlob implements Blob {
     }
 
     private void ensureWritable() throws SQLException {
-        if (stream != null && !stream.writable()) {
+        if (stream != null && (!stream.writable() || stream.isShared())) {
             StreamBlob copy = stream.copyTo(engine, conn);
             stream.release();
             stream = copy;
@@ -245,6 +245,9 @@ final class JadeiteBlob implements Blob {
         long atLong = indexLong(pos, currentLength());
         long endLong = atLong + len;
         if (stream != null) {
+            if (len == 0) {
+                return 0;
+            }
             ensureWritable();
             return (int) stream.write(atLong, bytes, offset, len);
         }

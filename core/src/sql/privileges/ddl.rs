@@ -43,6 +43,41 @@ pub fn check(w: &mut WriteView, env: Env, stmt: &Statement) -> Result<()> {
     Rules { w, env, roles, access, me }.statement(stmt)
 }
 
+/// Kontrola uprawnień dla fazy 1 `DROP INDEX CONCURRENTLY` na snapshocie (bez pisarza).
+pub fn check_drop_index(p: &mut dyn PageRead, env: Env, name: &ObjectName) -> Result<()> {
+    let me = acting().current;
+    if me == ADMIN {
+        return Ok(());
+    }
+    let objects = &env.shared.objects;
+    let roles = objects.roles(&mut *p, env.private)?;
+    if roles.is_superuser(me) {
+        return Ok(());
+    }
+    let access = objects.access(&mut *p, env.private)?;
+    let path = env.search_path();
+    let found = if let Some(t) = lenient(objects.resolve_table(&mut *p, env.private, path, name))? {
+        Some(Found { object: Object::table(&t), index: None })
+    } else if let Some(v) = lenient(objects.resolve_view(&mut *p, env.private, path, name))? {
+        Some(Found { object: Object::view(&v), index: None })
+    } else if let Some(s) = lenient(objects.resolve_sequence(&mut *p, env.private, path, name.schema_str(), &name.name.text))? {
+        Some(Found { object: Object::sequence(&s.schema, &s.name), index: None })
+    } else {
+        lenient(ddl::resolve_index_owner_in(p, env, name))?.map(|(schema, table)| Found {
+            object: Object { kind: Kind::Table, key: catalog::table_key(&schema, &table), name: table },
+            index: Some(name.name.text.clone()),
+        })
+    };
+    if let Some(f) = found {
+        let owns = access.owns(&roles, me, &f.object)
+            || catalog::schema_of_key(&f.object.key).is_some_and(|s| access.owns(&roles, me, &Object::schema(s)));
+        if !owns {
+            return Err(f.not_owner());
+        }
+    }
+    Ok(())
+}
+
 /// `TRUNCATE ... RESTART IDENTITY`: sekwencje tabeli może zerować tylko ich właściciel.
 pub fn check_restart(w: &mut WriteView, env: Env, t: &Table) -> Result<()> {
     let me = acting().current;

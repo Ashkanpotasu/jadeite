@@ -2508,7 +2508,11 @@ fn computed_defaults(w: &mut WriteView, env: Env, t: &Table, default: &Bound) ->
 
 /// Razem z kolumną znikają jej indeksy, ograniczenia i własna sekwencja (jak w PostgreSQL).
 /// Kolumny generowane, które od niej zależą, wymagają CASCADE i znikają pierwsze.
-pub(super) fn drop_column(w: &mut WriteView, env: Env, t: &mut Table, mut c: usize, cascade: bool) -> Result<()> {
+pub(super) fn drop_column(w: &mut WriteView, env: Env, t: &mut Table, c: usize, cascade: bool) -> Result<()> {
+    drop_column_checked(w, env, t, c, cascade, true)
+}
+
+pub(super) fn drop_column_checked(w: &mut WriteView, env: Env, t: &mut Table, mut c: usize, cascade: bool, check_views: bool) -> Result<()> {
     for g in t.generated_from(c).into_iter().rev() {
         let (name, other) = (&t.columns[c].name, t.columns[g].name.clone());
         if !cascade {
@@ -2516,8 +2520,10 @@ pub(super) fn drop_column(w: &mut WriteView, env: Env, t: &mut Table, mut c: usi
                 .with_detail(format!("column {other} of table {0} depends on column {name} of table {0}", t.name))
                 .with_hint(CASCADE_HINT));
         }
-        view::before_drop(w, env, &t.schema, &t.name, Some(&other), true, &[])?;
-        drop_column(w, env, t, g, true)?;
+        if check_views {
+            view::before_drop(w, env, &t.schema, &t.name, Some(&other), true, &[])?;
+        }
+        drop_column_checked(w, env, t, g, true, check_views)?;
         c -= usize::from(g < c);
     }
     partitions::check_key_column(t, c, "drop")?;
