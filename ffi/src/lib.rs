@@ -962,7 +962,7 @@ pub unsafe extern "C" fn jd_prune_archive(request: *const u8, request_len: usize
 }
 
 /// Odzyskuje ocalałe dane z uszkodzonego pliku bazy do nowego pliku (protokół 29).
-/// Żądanie: `[source str][target str][password opt_str][enc_mode u8][new_password opt_str (jeśli enc_mode == 2)]`.
+/// Żądanie: `[source str][target str][password opt_str][enc_mode u8][new_password str (jeśli enc_mode == 2)]`.
 /// Odpowiedź: `[tables u64][rows u64][rows_skipped u64][kv_entries u64][kv_skipped u64][damaged_pages u64][warnings_len u32][warnings str...]`.
 ///
 /// # Safety

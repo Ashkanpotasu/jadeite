@@ -130,7 +130,7 @@ impl Operator {
     }
 
     /// Czy `other` jest operatorem, na który wskazuje to połączenie?
-    fn points_at(&self, link: Link, other: &Operator) -> bool {
+    pub(super) fn points_at(&self, link: Link, other: &Operator) -> bool {
         self.link(link).as_ref().is_some_and(|n| n.0 == other.schema && n.1 == other.name) && self.other_types(link) == other.types()
     }
 }
@@ -141,7 +141,7 @@ pub enum Link {
     Negator,
 }
 
-const LINKS: [Link; 2] = [Link::Commutator, Link::Negator];
+pub(super) const LINKS: [Link; 2] = [Link::Commutator, Link::Negator];
 
 impl Link {
     fn word(self) -> &'static str {
@@ -675,7 +675,7 @@ enum Place {
 }
 
 /// Typ, którego funkcja może użyć jako operator; `None` = `void` i podobne.
-fn returned(f: &Function) -> Option<DataType> {
+pub(super) fn returned(f: &Function) -> Option<DataType> {
     match f.return_type {
         ReturnType::Value(t) => Some(t),
         ReturnType::Record => Some(f.row_shape().data_type()).filter(|t| matches!(t, DataType::Composite(_))),

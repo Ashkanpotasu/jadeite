@@ -54,7 +54,7 @@ spring.datasource.url=jdbc:jadeite:./data/app.jdt
     ---
 
     Optional per-page encryption (XAES-256-GCM, password via Argon2id), online backups while the application keeps
-    working, and restore to any moment covered by the WAL archive.
+    working, restore to any moment covered by the WAL archive, and offline recovery of damaged `.jdt` files.
 
 -   :material-magnify: **Arrays, JSON, full-text search and vectors**
 
@@ -75,6 +75,6 @@ spring.datasource.url=jdbc:jadeite:./data/app.jdt
 !!! info "Project status"
 
     Version **0.16.0** is the latest in Maven Central. It adds disk spilling controlled by `work_mem` and `maintenance_work_mem`, parallel in-memory HNSW index builds, compressed GIN posting lists (format 32), streaming BLOBs over FFI and TCP (protocol 28), and non-blocking `CREATE INDEX CONCURRENTLY` / `DROP INDEX CONCURRENTLY`.
-    See the [changelog](changelog.md).
+    See the [changelog](changelog.md) and the [1.x compatibility guarantees](comparison.md#compatibility-and-stability).
 
 Jadeite is open source under the [Apache License 2.0](https://github.com/Ashkanpotasu/jadeite/blob/main/LICENSE).

@@ -962,7 +962,7 @@ pub fn check(p: &mut dyn PageRead, tables: &[Table]) -> Result<()> {
     Ok(())
 }
 
-fn check_list(p: &mut dyn PageRead, t: &Table, triggers: &[Trigger], view: bool) -> Result<()> {
+pub(super) fn check_list(p: &mut dyn PageRead, t: &Table, triggers: &[Trigger], view: bool) -> Result<()> {
     let now = OnceCell::new();
     for tr in triggers {
         let bad = |what: String| Error::Corruption(format!("trigger \"{}\" on table \"{}\" {what}", tr.name, t.name));

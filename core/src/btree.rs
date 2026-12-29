@@ -2422,6 +2422,29 @@ pub(crate) struct WalkStats {
     pub skipped_entries: u64,
 }
 
+/// Sprawdza, czy strona jest poprawnym, niepustym liściem i czy **każdy** jej surowy klucz spełnia predykat `pred`
+/// (bez odczytywania łańcuchów overflow ani rozpakowywania wartości — używane przez skan awaryjny `recover`).
+pub(crate) fn leaf_keys_match(buf: &PageBuf, id: PageId, pred: impl Fn(&[u8]) -> bool) -> bool {
+    if buf[OFF_TYPE] != PageType::Leaf as u8 {
+        return false;
+    }
+    let Ok(l) = Layout::read(buf, id, LEAF_HDR) else {
+        return false;
+    };
+    if l.n == 0 {
+        return false;
+    }
+    for i in 0..l.n {
+        let Ok(cell) = leaf_cell_at(buf, id, &l, i) else {
+            return false;
+        };
+        if !pred(cell.key) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Odczytuje wszystkie poprawne wpisy z pojedynczej strony liścia (pomijając uszkodzone komórki i łańcuchy overflow).
 pub(crate) fn extract_leaf_entries(
     buf: &PageBuf,

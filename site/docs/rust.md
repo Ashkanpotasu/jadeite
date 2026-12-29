@@ -91,12 +91,14 @@ Without `continue_on_error` the first error undoes the whole file. `Session` and
 
 ## Encryption
 
+`Options`, `BackupOptions`, `RestoreOptions`, and `RecoverOptions` are `#[non_exhaustive]` with fluent builders (`new()` and chained setters; 0.17.0).
+
 ```rust
 use jadeite::{Db, Options};
 
 let options = Options::new().password("secret");
 let db = Db::open_with("app.jdt", options)?; // a new database with a password is encrypted, with its log
-db.is_encrypted();                           // true
+db.is_encrypted();                           // true (0.17.0)
 db.change_password("new secret")?;           // takes a moment, whatever the size of the database
 ```
 
@@ -139,3 +141,51 @@ jadeite::prune_archive("archive", "newer.jdt", None)?; // removes segments older
 
 A gap in the archive, a damaged segment or a target that was not reached is an error, never a silently incomplete database. See also the
 [limitations](limitations.md#encryption-backup-and-recovery).
+
+## Recovering a damaged database <small>0.17.0</small>
+
+`jadeite::recover` salvages surviving key–value entries, SQL catalog objects, and table rows from a damaged `.jdt` file (plus any intact committed WAL prefix) into a brand-new, integrity-checked database file. Secondary indexes (B-tree, `UNIQUE`, GIN, GiST, HNSW) are rebuilt from scratch, and the source file and its WAL are never modified:
+
+```rust
+use jadeite::{Encryption, RecoverOptions, recover};
+
+let report = recover(
+    "damaged.jdt",
+    "recovered.jdt",
+    RecoverOptions::new()
+        .password("secret")
+        .encryption(Encryption::Same), // or Encryption::None / Encryption::Password(...)
+)?;
+println!("{} tables, {} rows ({} skipped), {} warnings",
+    report.tables, report.rows, report.rows_skipped, report.warnings.len());
+```
+
+## Cancellation and notices <small>0.17.0</small>
+
+Stop a long-running query with a timeout or from another thread using `Interrupt`:
+
+```rust
+use std::sync::Arc;
+use std::time::Duration;
+use jadeite::Interrupt;
+
+let interrupt = Arc::new(Interrupt::default());
+let handle = interrupt.clone();
+// from another thread:
+handle.cancel();
+
+let result = interrupt.run(Some(Duration::from_secs(5)), || {
+    db.query("SELECT count(*) FROM big_table", &[])
+});
+```
+
+Call `interrupt.reset()` before reusing the same handle. Capture `RAISE NOTICE`/`INFO`/`WARNING` messages and engine warnings produced during a call with `collect_notices`:
+
+```rust
+let (result, notices) = jadeite::collect_notices(|| {
+    db.execute("DO $$ BEGIN RAISE NOTICE 'hello'; END $$", &[])
+});
+for n in notices {
+    println!("{}: {}", n.code, n.message);
+}
+```

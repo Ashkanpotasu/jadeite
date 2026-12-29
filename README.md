@@ -19,8 +19,9 @@ handling and error codes. What it does not support gives a clear error.
 [Limitations](https://ashkanpotasu.github.io/jadeite/limitations/) ·
 [Changelog](CHANGELOG.md)
 
-> Jadeite is young (0.x). Files written by older versions open without conversion, but before 1.0 a minor version may
-> change public APIs.
+> Jadeite is young (0.x). Files written by older versions open without conversion, and see
+> [compatibility and stability](https://ashkanpotasu.github.io/jadeite/comparison/#compatibility-and-stability)
+> for what `1.x` guarantees. Before 1.0 a minor version may still change public APIs.
 
 ## Quick start
 
@@ -91,7 +92,7 @@ See the [Rust guide](https://ashkanpotasu.github.io/jadeite/rust/) for transacti
 - **Full-text search** in 31 languages, also with your own dictionaries, and **vector search** compatible with pgvector, including HNSW indexes.
 - **ACID transactions:** write-ahead log, MVCC readers that never wait, savepoints, row locks.
 - **Encryption** of the database and its log (XAES-256-GCM, password through Argon2id).
-- **Online backup** and **point-in-time recovery** from a log archive.
+- **Online backup**, **point-in-time recovery** from a log archive, and **offline recovery** of damaged `.jdt` files (`JadeiteRecover`, `JadeiteDriver.recover`, `jadeite::recover`).
 - **Server mode:** the same JAR can serve databases over TCP, with a password and TLS.
 - **Tested against the real thing:** CI compares SQL results with PostgreSQL 19 and pgvector, and the crash tests stop a simulated disk
   at every write.

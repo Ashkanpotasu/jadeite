@@ -67,7 +67,11 @@ public final class JadeiteRecover {
                 err.println("cannot ask for the password without a terminal; set JADEITE_PASSWORD");
                 return 2;
             }
-            password = new String(typed);
+            try {
+                password = typed.length == 0 ? null : new String(typed);
+            } finally {
+                java.util.Arrays.fill(typed, '\0');
+            }
         }
         Path source = Path.of(names.get(0));
         Path target = Path.of(names.get(1));

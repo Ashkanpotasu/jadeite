@@ -7,7 +7,8 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use crate::sync::atomic::{AtomicU64, Ordering};
 
 use crate::btree;
 use crate::crypto::{self, Cipher, Layout, Password};
@@ -15,12 +16,15 @@ use crate::error::{Error, Result};
 use crate::page::{OFF_TYPE, PAGE_SIZE, PageBuf, PageId, PageMap, PageType, get_u64};
 use crate::pager::{Header, read_key_block};
 use crate::storage::{FileStorage, Storage, sync_parent_dir};
-use crate::{Db, Encryption, Options, SyncMode, backup, wal, wal_path};
+use crate::{Db, Encryption, Options, SyncMode, wal, wal_path};
 
 /// Maximum number of individual warning messages kept in [`Recovered::warnings`].
 const MAX_WARNINGS: usize = 1000;
 /// Number of KV entries committed per batch transaction during recovery.
 const KV_BATCH: usize = 1024;
+/// Byte budget per batch transaction during recovery (avoids OOM on large BLOB values).
+const BATCH_BYTES: usize = 16 * 1024 * 1024;
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Options for [`recover`].
 #[non_exhaustive]
@@ -111,9 +115,42 @@ impl SourceImage {
         }
         let file = FileStorage::open_read(source)?;
         let size = file.size()?;
+        let wal_file_path = wal_path(source);
+        let mut wal_file_opt = None;
+        let mut wal_key_block: Option<PageBuf> = None;
+        let mut wal_page_len: Option<usize> = None;
+        if wal_file_path.exists() {
+            match FileStorage::open_read(&wal_file_path) {
+                Ok(wf) => {
+                    if let Ok((kb, pl)) = wal::scan_key_block(&wf) {
+                        wal_key_block = kb;
+                        wal_page_len = pl;
+                    }
+                    wal_file_opt = Some(wf);
+                }
+                Err(e) => stats.warn(format!("could not open WAL file: {e}")),
+            }
+        }
+
         let mut key_buf = Box::new([0u8; PAGE_SIZE]);
-        let encrypted = read_key_block(&file, &mut key_buf)?;
+        let (encrypted, key_from_wal) = if let Some(kb) = wal_key_block {
+            *key_buf = kb;
+            (true, true)
+        } else {
+            (read_key_block(&file, &mut key_buf)?, false)
+        };
+        if !encrypted {
+            if wal_page_len == Some(crypto::SEALED_PAGE) {
+                return Err(Error::Corruption("encrypted database key block is damaged".into()));
+            }
+            if password.is_some() {
+                return Err(Error::NotEncrypted);
+            }
+        }
         let layout = if encrypted {
+            if key_from_wal {
+                stats.warn("using committed encryption key block from WAL");
+            }
             Layout::Encrypted(Box::new(Cipher::unlock(&key_buf, password)?))
         } else {
             Layout::Plain
@@ -124,20 +161,16 @@ impl SourceImage {
 
         let mut wal = None;
         let mut wal_pages = PageMap::default();
-        let wal_file_path = wal_path(source);
-        if wal_file_path.exists() {
-            match FileStorage::open_read(&wal_file_path) {
-                Ok(wf) => match wal::scan_committed(&wf, page_len) {
-                    Ok((pages, had_damage)) => {
-                        if had_damage {
-                            stats.warn("WAL file was damaged; only the intact committed prefix was applied");
-                        }
-                        wal_pages = pages;
-                        wal = Some(wf);
+        if let Some(wf) = wal_file_opt {
+            match wal::scan_committed(&wf, page_len) {
+                Ok((pages, had_damage)) => {
+                    if had_damage {
+                        stats.warn("WAL file was damaged; only the intact committed prefix was applied");
                     }
-                    Err(e) => stats.warn(format!("could not read WAL file: {e}")),
-                },
-                Err(e) => stats.warn(format!("could not open WAL file: {e}")),
+                    wal_pages = pages;
+                    wal = Some(wf);
+                }
+                Err(e) => stats.warn(format!("could not read WAL file: {e}")),
             }
         }
         let mut img = SourceImage {
@@ -296,10 +329,8 @@ pub fn recover(source: impl AsRef<Path>, target: impl AsRef<Path>, options: Reco
         Encryption::Password(pw) => Options::new().password(pw).sync(SyncMode::Normal),
     };
 
-    let partial = backup::partial_path(target);
+    let partial = unique_temp_path(target, source);
     let partial_wal = wal_path(&partial);
-    let _ = fs::remove_file(&partial);
-    let _ = fs::remove_file(&partial_wal);
 
     let result = (|| {
         let db = Db::open_with(&partial, target_opts)?;
@@ -310,6 +341,7 @@ pub fn recover(source: impl AsRef<Path>, target: impl AsRef<Path>, options: Reco
             Some(kv_root) => {
                 let mut visited = HashSet::new();
                 let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(KV_BATCH);
+                let mut batch_bytes = 0usize;
                 let mut flush_err: Option<Error> = None;
                 let mut kv_entries = 0u64;
                 let walk = btree::walk_tolerant(
@@ -319,8 +351,9 @@ pub fn recover(source: impl AsRef<Path>, target: impl AsRef<Path>, options: Reco
                         if flush_err.is_some() {
                             return;
                         }
+                        batch_bytes = batch_bytes.saturating_add(k.len()).saturating_add(v.len());
                         batch.push((k, v));
-                        if batch.len() >= KV_BATCH {
+                        if batch.len() >= KV_BATCH || batch_bytes >= BATCH_BYTES {
                             let r = (|| {
                                 let mut tx = db.begin()?;
                                 for (bk, bv) in batch.drain(..) {
@@ -329,6 +362,7 @@ pub fn recover(source: impl AsRef<Path>, target: impl AsRef<Path>, options: Reco
                                 }
                                 tx.commit()
                             })();
+                            batch_bytes = 0;
                             if let Err(e) = r {
                                 flush_err = Some(e);
                             }
@@ -382,4 +416,25 @@ pub fn recover(source: impl AsRef<Path>, target: impl AsRef<Path>, options: Reco
         let _ = fs::remove_file(&partial_wal);
     }
     result
+}
+
+/// Zwraca unikalną ścieżkę tymczasową w katalogu `target`, która nigdy nie koliduje z plikiem źródłowym ani jego WAL-em.
+fn unique_temp_path(target: &Path, source: &Path) -> PathBuf {
+    let src_abs = std::path::absolute(source).ok();
+    let src_wal_abs = std::path::absolute(wal_path(source)).ok();
+    let pid = std::process::id();
+    loop {
+        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let mut s = target.as_os_str().to_owned();
+        s.push(format!("-recover-{pid}-{seq:x}.tmp"));
+        let candidate = PathBuf::from(s);
+        let cand_wal = wal_path(&candidate);
+        let cand_abs = std::path::absolute(&candidate).ok();
+        let cand_wal_abs = std::path::absolute(&cand_wal).ok();
+        let collides_src = (cand_abs.is_some() && (cand_abs == src_abs || cand_abs == src_wal_abs))
+            || (cand_wal_abs.is_some() && (cand_wal_abs == src_abs || cand_wal_abs == src_wal_abs));
+        if !collides_src && !candidate.exists() && !cand_wal.exists() {
+            return candidate;
+        }
+    }
 }

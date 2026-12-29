@@ -139,7 +139,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
   nondeterministic (case-insensitive) collation compare piece by piece, so they are slow on long text and do not use an index. Regular
   expressions and `ILIKE` reject such collations, as in PostgreSQL.
 - **SQL/JSON** (0.11.0): `RETURNING` and the columns of `JSON_TABLE` do not accept the row type of a table. A column of a table whose row type a view uses (`jsonb_populate_record(NULL::my_table, ...)`) cannot be renamed while the view exists (`0A000`).
-- **`SET`** supports `search_path` (0.10.0), `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0), `lc_monetary` (0.13.0), `default_text_search_config` (0.14.0), `work_mem` and `maintenance_work_mem` (0.16.0), and the `hnsw.*` parameters.
+- **`SET`** supports `search_path` (0.10.0), `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0), `lc_monetary` (0.13.0), `default_text_search_config` (0.14.0), `check_function_bodies`, `row_security`, `pg_trgm.*`, `work_mem` and `maintenance_work_mem` (0.16.0), and the `hnsw.*` parameters.
 - **Size limits:** a primary key or index key is at most 512 bytes; a value is at most 1 GiB. `BYTEA`/`Blob` values stream in chunks over FFI and TCP (`InputStream`/`OutputStream`, `Blob.getBinaryStream`, `setBinaryStream`, since 0.16.0); staged buffers above 2 MiB spill to temporary files (encrypted when the database is encrypted).
 
 ## Indexes
@@ -203,8 +203,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 
 - **The protocol is Jadeite's own**, not PostgreSQL's: psql and pgAdmin do not connect. JDBC tools (DBeaver,
   DataGrip) work with the driver JAR added manually.
-- **`restore` and `pruneArchive` are local operations** — run them on the server host; over a server connection
-  they give `0A000`.
+- **`restore`, `pruneArchive` and `recover` are local static file operations** — run them on the server host; they do not run over a server connection.
 - **One writer per database** unless `concurrentWrites=true`, as embedded; `busyTimeout` applies on the server.
 - Backup targets and the WAL archive directory are confined to the server directory.
 
@@ -217,7 +216,10 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Compression and encryption together** reveal how well data compresses. If you store secrets in the same value
   as data supplied by an attacker, you can turn compression off.
 - **Backups** are page-for-page copies, the same size as the database.
-- **Point-in-time recovery:**
+- **Offline recovery (`recover`, 0.17.0):**
+    - Writes to a brand-new target file (never modifies the damaged source or overwrites an existing target).
+    - Encrypted files require their password; if both file key blocks and the WAL lack a valid committed key block, recovery fails.
+    - All secondary indexes (B-tree, `UNIQUE`, GIN, GiST, HNSW) are rebuilt from scratch; foreign keys whose referenced parent rows were lost are marked `NOT VALID`; materialized views whose query entry was lost are converted to regular tables to preserve surviving rows; broken views, triggers, policies, or extensions referencing missing dependencies are dropped with warnings.
     - It needs a backup made with the same encryption. A decrypted or re-keyed backup starts a new history that the old archive does not fit.
     - The archive receives transactions at checkpoints, so the newest ones are only in the database's own WAL until
       the next checkpoint. `checkpoint()` archives them at once. A long-running reader can delay this.

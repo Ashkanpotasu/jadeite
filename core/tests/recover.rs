@@ -455,3 +455,218 @@ fn random_corrupted_pages_always_produce_valid_db_or_clean_error() {
         cleanup(&dst);
     }
 }
+
+#[test]
+fn recovers_complex_schema_with_extensions_operators_ranges_partitions_inheritance_rls_and_matviews() {
+    let src = temp("complex-src");
+    let dst = temp("complex-dst");
+    cleanup(&src);
+    cleanup(&dst);
+    {
+        let db = Db::open(&src).unwrap();
+        db.execute("CREATE SCHEMA app", &[]).unwrap();
+        db.execute("CREATE EXTENSION pg_trgm", &[]).unwrap();
+        db.execute("CREATE EXTENSION hstore", &[]).unwrap();
+        db.execute("CREATE EXTENSION ltree", &[]).unwrap();
+        db.execute("CREATE FUNCTION app.eq_int(int, int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT $1 = $2'", &[]).unwrap();
+        db.execute("CREATE OPERATOR app.=== (LEFTARG = int, RIGHTARG = int, FUNCTION = app.eq_int, COMMUTATOR = OPERATOR(app.===))", &[]).unwrap();
+        db.execute("CREATE TYPE app.r1 AS RANGE (subtype = int)", &[]).unwrap();
+        db.execute("CREATE TYPE app.r2 AS RANGE (subtype = bigint)", &[]).unwrap();
+        db.execute("CREATE FUNCTION app.bucket(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT abs(x) % 2'", &[]).unwrap();
+        db.execute("CREATE TABLE app.part (id int, k int, v text) PARTITION BY LIST (app.bucket(k))", &[]).unwrap();
+        db.execute("CREATE TABLE app.part_0 PARTITION OF app.part FOR VALUES IN (0)", &[]).unwrap();
+        db.execute("CREATE TABLE app.part_1 PARTITION OF app.part FOR VALUES IN (1)", &[]).unwrap();
+        db.execute("INSERT INTO app.part VALUES (1, 0, 'a'), (2, 1, 'b'), (3, 2, 'c'), (4, 3, 'd'), (5, 4, 'e'), (6, 5, 'f')", &[]).unwrap();
+        db.execute("CREATE TABLE app.base (id int, note text CHECK (id > 0))", &[]).unwrap();
+        db.execute("CREATE TABLE app.sub (extra int) INHERITS (app.base)", &[]).unwrap();
+        db.execute("INSERT INTO app.base VALUES (1, 'root')", &[]).unwrap();
+        db.execute("INSERT INTO app.sub VALUES (2, 'child', 42)", &[]).unwrap();
+        db.execute("CREATE TABLE app.ext_tbl (id int PRIMARY KEY, body text, kv hstore, path ltree)", &[]).unwrap();
+        db.execute("CREATE INDEX ext_trgm ON app.ext_tbl USING gin (body gin_trgm_ops)", &[]).unwrap();
+        db.execute("CREATE INDEX ext_hs ON app.ext_tbl USING gin (kv gin_hstore_ops)", &[]).unwrap();
+        db.execute("CREATE INDEX ext_lt ON app.ext_tbl USING gist (path)", &[]).unwrap();
+        db.execute("INSERT INTO app.ext_tbl VALUES (1, 'jadeite database', 'a=>1,b=>2'::hstore, 'root.child'::ltree)", &[]).unwrap();
+        db.execute("CREATE TABLE app.secret (id int, owner text)", &[]).unwrap();
+        db.execute("ALTER TABLE app.secret ENABLE ROW LEVEL SECURITY", &[]).unwrap();
+        db.execute("CREATE POLICY p_own ON app.secret USING (owner = 'alice')", &[]).unwrap();
+        db.execute("INSERT INTO app.secret VALUES (1, 'alice'), (2, 'bob')", &[]).unwrap();
+        db.execute("CREATE MATERIALIZED VIEW app.mv AS SELECT id, v FROM app.part", &[]).unwrap();
+        db.close().unwrap();
+    }
+
+    let r = recover(&src, &dst, RecoverOptions::new()).unwrap();
+    assert!(r.warnings.is_empty(), "expected clean recovery without warnings, got: {:?}", r.warnings);
+    assert_eq!(r.rows, 17); // 6 part + 1 base + 1 sub + 1 ext_tbl + 2 secret + 6 mv
+
+    let db = Db::open(&dst).unwrap();
+    db.check_integrity().unwrap();
+    assert_eq!(db.query("SELECT count(*) FROM app.part", &[]).unwrap().next().unwrap().unwrap()[0].as_i64(), Some(6));
+    assert_eq!(db.query("SELECT count(*) FROM app.base", &[]).unwrap().next().unwrap().unwrap()[0].as_i64(), Some(2));
+    assert_eq!(db.query("SELECT count(*) FROM app.mv", &[]).unwrap().next().unwrap().unwrap()[0].as_i64(), Some(6));
+    assert_eq!(db.query("SELECT 5 OPERATOR(app.===) 5", &[]).unwrap().next().unwrap().unwrap()[0].as_bool(), Some(true));
+    assert_eq!(db.query("SELECT count(*) FROM app.ext_tbl WHERE body LIKE '%jade%' AND kv ? 'a' AND path <@ 'root'::ltree", &[]).unwrap().next().unwrap().unwrap()[0].as_i64(), Some(1));
+    assert_eq!(db.query("SELECT count(*) FROM pg_extension WHERE extname IN ('pg_trgm', 'hstore', 'ltree')", &[]).unwrap().next().unwrap().unwrap()[0].as_i64(), Some(3));
+    assert_eq!(db.query("SELECT count(*) FROM pg_type WHERE typname IN ('r1', 'r2')", &[]).unwrap().next().unwrap().unwrap()[0].as_i64(), Some(2));
+    // Nowy schemat i tabela po odzyskaniu nie mogą kolidować z OID-ami (naprawa #4).
+    db.execute("CREATE SCHEMA after_recover", &[]).unwrap();
+    db.execute("CREATE TABLE after_recover.ok (id int PRIMARY KEY)", &[]).unwrap();
+    db.check_integrity().unwrap();
+    db.close().unwrap();
+    cleanup(&src);
+    cleanup(&dst);
+}
+
+#[test]
+fn fallback_scan_rescues_tables_with_enum_and_user_collation() {
+    let src = temp("enum-coll-src");
+    let dst = temp("enum-coll-dst");
+    cleanup(&src);
+    cleanup(&dst);
+    {
+        let db = Db::open(&src).unwrap();
+        db.execute("CREATE SCHEMA app", &[]).unwrap();
+        db.execute("CREATE TYPE app.status AS ENUM ('new', 'done')", &[]).unwrap();
+        db.execute("CREATE COLLATION app.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)", &[]).unwrap();
+        for t in 0..40 {
+            db.execute(
+                &format!("CREATE TABLE app.t_{t} (id int PRIMARY KEY, s app.status DEFAULT 'new', name text COLLATE app.ci)"),
+                &[],
+            )
+            .unwrap();
+            db.execute(&format!("INSERT INTO app.t_{t} VALUES (1, 'done', 'Alice')"), &[]).unwrap();
+        }
+        db.close().unwrap();
+    }
+    let mut bytes = std::fs::read(&src).unwrap();
+    bytes[..4096].fill(0);
+    std::fs::write(&src, &bytes).unwrap();
+
+    let r = recover(&src, &dst, RecoverOptions::new()).unwrap();
+    assert_eq!(r.tables, 40);
+    assert_eq!(r.rows, 40);
+    let db = Db::open(&dst).unwrap();
+    db.check_integrity().unwrap();
+    assert_eq!(db.query("SELECT count(*) FROM app.t_39 WHERE s = 'done' AND name = 'alice'", &[]).unwrap().next().unwrap().unwrap()[0].as_i64(), Some(1));
+    db.close().unwrap();
+    cleanup(&src);
+    cleanup(&dst);
+}
+
+#[test]
+fn recover_from_partial_suffix_preserves_source() {
+    let base = temp("partial-target");
+    let src = PathBuf::from(format!("{}-partial", base.display()));
+    cleanup(&base);
+    cleanup(&src);
+    {
+        let db = Db::open(&src).unwrap();
+        db.execute("CREATE TABLE keep (id int PRIMARY KEY, v text)", &[]).unwrap();
+        db.execute("INSERT INTO keep VALUES (1, 'intact')", &[]).unwrap();
+        db.close().unwrap();
+    }
+    let original = std::fs::read(&src).unwrap();
+
+    let r = recover(&src, &base, RecoverOptions::new()).unwrap();
+    assert_eq!(r.tables, 1);
+    assert_eq!(r.rows, 1);
+    assert!(src.exists(), "source ending with -partial must not be deleted");
+    assert_eq!(std::fs::read(&src).unwrap(), original);
+
+    let db = Db::open(&base).unwrap();
+    db.check_integrity().unwrap();
+    assert_eq!(db.query("SELECT v FROM keep WHERE id = 1", &[]).unwrap().next().unwrap().unwrap()[0].as_str(), Some("intact"));
+    db.close().unwrap();
+    cleanup(&base);
+    cleanup(&src);
+}
+
+#[test]
+fn encrypted_wal_key_block_and_password_on_plain_db() {
+    let plain_src = temp("plain-pw-src");
+    let plain_dst = temp("plain-pw-dst");
+    let enc_src = temp("wal-key-src");
+    let enc_dst = temp("wal-key-dst");
+    for p in [&plain_src, &plain_dst, &enc_src, &enc_dst] {
+        cleanup(p);
+    }
+
+    // Zwykła baza + hasło -> Error::NotEncrypted.
+    {
+        let db = Db::open(&plain_src).unwrap();
+        db.execute("CREATE TABLE t (id int PRIMARY KEY)", &[]).unwrap();
+        db.close().unwrap();
+    }
+    let err = recover(&plain_src, &plain_dst, RecoverOptions::new().password("pw")).unwrap_err();
+    assert!(matches!(err, jadeite::Error::NotEncrypted), "expected NotEncrypted, got {err:?}");
+    assert!(!plain_dst.exists());
+
+    // Zmiana hasła w niecheckpointowanym WAL-u -> `recover` używa KEY_PAGE z WAL-u.
+    // Otwarta transakcja odczytu przypina WAL, więc `change_password` (które woła checkpoint) zostawia w nim ramkę KEY_PAGE.
+    {
+        let db = Db::open_with(&enc_src, Options::new().password("old_pw")).unwrap();
+        db.execute("CREATE TABLE s (id int PRIMARY KEY, v text)", &[]).unwrap();
+        db.execute("INSERT INTO s VALUES (1, 'rekeyed')", &[]).unwrap();
+        let snap = db.read();
+        db.change_password("new_pw").unwrap();
+        std::mem::forget(snap);
+        std::mem::forget(db);
+    }
+    // Uszkodź obie kopie bloku klucza w głównym pliku, żeby wymusić użycie zatwierdzonego KEY_PAGE z WAL-u.
+    let mut enc_bytes = std::fs::read(&enc_src).unwrap();
+    enc_bytes[0..8192].fill(0xAA);
+    std::fs::write(&enc_src, &enc_bytes).unwrap();
+    // Stare hasło musi się nie udać (WAL zawiera zatwierdzony nowy KEY_PAGE).
+    assert!(recover(&enc_src, &enc_dst, RecoverOptions::new().password("old_pw")).is_err());
+    assert!(!enc_dst.exists());
+
+    let r = recover(&enc_src, &enc_dst, RecoverOptions::new().password("new_pw")).unwrap();
+    assert_eq!(r.rows, 1);
+    assert!(r.warnings.iter().any(|w| w.contains("key block from WAL")));
+    let db = Db::open_with(&enc_dst, Options::new().password("new_pw")).unwrap();
+    assert!(db.is_encrypted());
+    db.check_integrity().unwrap();
+    assert_eq!(db.query("SELECT v FROM s WHERE id = 1", &[]).unwrap().next().unwrap().unwrap()[0].as_str(), Some("rekeyed"));
+    db.close().unwrap();
+
+    for p in [&plain_src, &plain_dst, &enc_src, &enc_dst] {
+        cleanup(p);
+    }
+}
+
+#[test]
+fn inheritance_and_view_triggers_survive_recovery() {
+    let src = temp("inh-trg-src");
+    let dst = temp("inh-trg-dst");
+    cleanup(&src);
+    cleanup(&dst);
+    {
+        let db = Db::open(&src).unwrap();
+        db.execute("CREATE TABLE log (msg text)", &[]).unwrap();
+        db.execute("CREATE TABLE parent (id int PRIMARY KEY, note text CHECK (id > 0))", &[]).unwrap();
+        db.execute("CREATE TABLE child (extra int) INHERITS (parent)", &[]).unwrap();
+        db.execute("CREATE VIEW pv AS SELECT id, note FROM parent", &[]).unwrap();
+        db.execute(
+            "CREATE FUNCTION trg_log() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN INSERT INTO log VALUES ('hit'); RETURN NEW; END; $$",
+            &[],
+        )
+        .unwrap();
+        db.execute("CREATE TRIGGER t_ins AFTER INSERT ON parent FOR EACH ROW EXECUTE FUNCTION trg_log()", &[]).unwrap();
+        db.execute("CREATE TRIGGER v_ins INSTEAD OF INSERT ON pv FOR EACH ROW EXECUTE FUNCTION trg_log()", &[]).unwrap();
+        db.execute("INSERT INTO parent VALUES (1, 'p')", &[]).unwrap();
+        db.execute("INSERT INTO child VALUES (2, 'c', 99)", &[]).unwrap();
+        db.close().unwrap();
+    }
+
+    let r = recover(&src, &dst, RecoverOptions::new()).unwrap();
+    assert!(r.warnings.is_empty(), "expected no warnings, got: {:?}", r.warnings);
+    let db = Db::open(&dst).unwrap();
+    db.check_integrity().unwrap();
+    assert_eq!(db.query("SELECT count(*) FROM parent", &[]).unwrap().next().unwrap().unwrap()[0].as_i64(), Some(2));
+    db.execute("INSERT INTO parent VALUES (3, 'p3')", &[]).unwrap();
+    db.execute("INSERT INTO pv VALUES (4, 'v4')", &[]).unwrap();
+    assert_eq!(db.query("SELECT count(*) FROM log", &[]).unwrap().next().unwrap().unwrap()[0].as_i64(), Some(3));
+    db.close().unwrap();
+    cleanup(&src);
+    cleanup(&dst);
+}

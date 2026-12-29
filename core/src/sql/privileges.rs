@@ -465,7 +465,7 @@ fn remove<P: PageWrite>(p: &mut P, key: &[u8]) -> Result<()> {
 // ---------------------------------------------------------------- życie obiektów
 
 /// Kolumny obiektu o tym kluczu (puste, gdy nie jest relacją); `None` = nie ma takiego obiektu.
-fn columns_of(p: &mut dyn PageRead, key: &[u8]) -> Result<Option<Vec<String>>> {
+pub(super) fn columns_of(p: &mut dyn PageRead, key: &[u8]) -> Result<Option<Vec<String>>> {
     match catalog::kind_of_key(key) {
         None => Ok((key == DATABASE_KEY).then(Vec::new)),
         Some(_) => catalog::columns_at(p, key),

@@ -66,7 +66,7 @@ try (Connection c = DriverManager.getConnection("jdbc:jadeite:./data/app.jdt")) 
 Connections to the same file in one process share one open database. Transactions behave as in PostgreSQL: READ
 COMMITTED by default, and a transaction that only reads never blocks writers.
 
-For pools or dependency injection, configure a `JadeiteDataSource` (`javax.sql.DataSource`) with either `setUrl(...)` or `setPath(...)` and any of the keys above:
+For pools or dependency injection, configure a `JadeiteDataSource` (`javax.sql.DataSource`, 0.17.0) with either `setUrl(...)` or `setPath(...)` and any of its 15 JavaBean properties (`user`, `password`, `databasePassword`, `sync`, `busyTimeout`, `cachePages`, `compression`, `walArchive`, `concurrentWrites`, `keepAlive`, `serverPassword`, `tls`, `sslTrustStore`, `sslTrustStorePassword`, `socketTimeout`). Settings encoded directly in `url` take precedence over bean properties:
 
 ```java
 JadeiteDataSource ds = new JadeiteDataSource();
@@ -76,19 +76,6 @@ try (Connection c = ds.getConnection()) {
     // ...
 }
 ```
-
-When embedding the TCP server in Java, use `JadeiteServer.builder(port, dir)`:
-
-```java
-try (JadeiteServer server = JadeiteServer.builder(0, Path.of("./data"))
-        .password("secret")
-        .maxConnections(50)
-        .start()) {
-    // ...
-}
-```
-
-To import a SQL dump from a stream without closing it, call `connection.unwrap(JadeiteConnection.class).importDump(inputStream)`.
 
 ### In-memory databases <small>0.2.0</small>
 
@@ -260,6 +247,25 @@ try (Connection connection = DriverManager.getConnection("jdbc:jadeite:app.jdt")
 - With auto-commit off, `LISTEN` also needs a `commit()`, and nothing arrives while the listening connection is inside a transaction.
 - Embedded, sender and receiver must be in the same process. In server mode they can be on different machines.
 
+### Recovering a damaged database <small>0.17.0</small>
+
+If a `.jdt` file (or its header, WAL tail, or secondary indexes) is damaged, recover surviving key–value entries, SQL schema, and table rows into a brand-new verified file. The source file and its WAL are never modified, and an existing target file is never overwritten:
+
+```bash
+java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteRecover [--password] damaged.jdt recovered.jdt
+```
+
+- Supply the password for an encrypted file with `JADEITE_PASSWORD` or `--password` (interactive prompt). Pass `--help` or `-h` to print usage.
+- Exit codes: `0` = clean recovery, `1` = error (nothing recovered), `2` = invalid arguments, `3` = recovered with data loss or warnings.
+- From Java:
+
+```java
+RecoverResult r = JadeiteDriver.recover(Path.of("damaged.jdt"), Path.of("recovered.jdt"), password);
+System.out.println(r.tables() + " tables, " + r.rows() + " rows, " + r.warnings().size() + " warnings");
+```
+
+`restore`, `pruneArchive`, and `recover` are local static operations on `.jdt` files; they cannot run over TCP.
+
 ### Moving a PostgreSQL database into Jadeite
 
 Create a plain SQL dump and load it (0.11.0). The database file is created if it does not exist:
@@ -284,7 +290,7 @@ System.out.println(result.rows() + " rows, " + result.skippedCount() + " stateme
 - `-` instead of the file name reads standard input: `pg_dump mydb | java -cp jadeite.jar io.github.ashkanpotasu.jadeite.JadeiteImport app.jdt -`.
 - Instead of the database file you can give a full URL (`jdbc:jadeite:tcp://...`). Passwords come from the variables `JADEITE_PASSWORD` (database) and `JADEITE_SERVER_PASSWORD` (server), or `--password` asks for the database password.
 - The command returns 0 when everything was loaded, 1 when nothing was, 2 for wrong arguments, and 3 when some statements failed and were skipped.
-- With auto-commit off, `importDump` belongs to the current transaction. `importDump(InputStream, boolean)` reads any stream, for example a `GZIPInputStream`.
+- With auto-commit off, `importDump` belongs to the current transaction. `importDump(InputStream)` (0.17.0) and `importDump(InputStream, boolean)` read any stream without closing it, for example a `GZIPInputStream`.
 - In SQL: `RUNSCRIPT FROM 'dump.sql'`. In server mode the file must be in the server directory (`42501` otherwise).
 
 ## Server mode <small>0.4.0</small>
@@ -307,7 +313,18 @@ spring.datasource.url=jdbc:jadeite:tcp://localhost:9137/app.jdt
   that use the same name.
 - Transactions, MVCC and streaming work as embedded; when a client disconnects, its open transaction is rolled back.
 - `backupTo` and `BACKUP TO` (the target stays inside the server directory), `checkpoint`, `changePassword` and `lastCommit` work
-  over TCP, and so does `importDump`, which reads the file on the client. `restore` and `pruneArchive` are local file operations — run them on the server host.
+  over TCP, and so does `importDump`, which reads the file on the client. `restore`, `pruneArchive` and `recover` are local file operations — run them on the server host.
+- When embedding the TCP server in Java, use `JadeiteServer.builder(port, dir)` (0.17.0):
+
+    ```java
+    try (JadeiteServer server = JadeiteServer.builder(0, Path.of("./data"))
+            .password("secret")
+            .maxConnections(50)
+            .start()) {
+        // ...
+    }
+    ```
+
 - The protocol is Jadeite's own, not PostgreSQL's: psql and pgAdmin do not connect. JDBC tools such as DBeaver or
   DataGrip work after adding the driver JAR manually.
 

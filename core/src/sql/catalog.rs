@@ -135,7 +135,7 @@ const COMPOSITE_VERSION: u8 = 2;
 /// Zakres użytkownika i jego wielozakres (0.14.0, 26f2, format 30).
 pub(super) const TYPE_KIND_RANGE: u8 = 4;
 pub(super) const TYPE_KIND_MULTIRANGE: u8 = 5;
-const RANGE_VERSION: u8 = 1;
+pub(super) const RANGE_VERSION: u8 = 1;
 /// Typ z rozszerzenia (0.15.0, 27e, format 31).
 pub(super) const TYPE_KIND_BASE: u8 = 6;
 const BASE_VERSION: u8 = 1;
@@ -266,7 +266,7 @@ const SECURITY_INVOKER: u8 = 8;
 /// Wersja 14 (format 29) ma na końcu bajt flag: [`ROW_SECURITY`], [`FORCE_ROW_SECURITY`].
 /// Wersja 15 (też format 29) ma za nim partycje ([`put_partitions`]).
 /// Wersja 17 (format 30) ma za nimi numery kluczy obcych z `PERIOD`.
-const TABLE_VERSION: u8 = 17;
+pub(super) const TABLE_VERSION: u8 = 17;
 const ROW_SECURITY: u8 = 1;
 const FORCE_ROW_SECURITY: u8 = 2;
 /// Flaga indeksu (wersja opisu 4): ma warunek WHERE (indeks częściowy).
@@ -287,11 +287,11 @@ const ACTIONS: [Action; 5] = [Action::Nothing, Action::Restrict, Action::Cascade
 /// Wersja 2 (22e) ma na końcu komentarz.
 const SEQUENCE_VERSION: u8 = 3;
 const NOT_NULL: u8 = 1;
-const HAS_DEFAULT: u8 = 2;
+pub(super) const HAS_DEFAULT: u8 = 2;
 const ALWAYS: u8 = 4;
 const BY_DEFAULT: u8 = 8;
-const HAS_SEQUENCE: u8 = 16;
-const HAS_COLLATION: u8 = 32;
+pub(super) const HAS_SEQUENCE: u8 = 16;
+pub(super) const HAS_COLLATION: u8 = 32;
 /// Format 26: kolumna generowana; jej wyrażenie leży na miejscu DEFAULT.
 const GENERATED: u8 = 64;
 /// Format 28: kolumna generowana `VIRTUAL` (zawsze razem z [`GENERATED`]); w wierszu jest NULL.

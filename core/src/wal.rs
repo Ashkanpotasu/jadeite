@@ -135,6 +135,53 @@ pub(crate) fn parse_header(h: &[u8]) -> Option<(u64, usize, u32)> {
     ok.then(|| (get_u64(h, 16), page_len, version))
 }
 
+/// Tylko do odczytu wyszukuje najnowszą zatwierdzoną ramkę bloku klucza (`KEY_PAGE`) oraz rozmiar strony z nagłówka WAL.
+pub(crate) fn scan_key_block(file: &dyn Storage) -> Result<(Option<PageBuf>, Option<usize>)> {
+    let size = file.size()?;
+    if size < WAL_HDR {
+        return Ok((None, None));
+    }
+    let mut hdr = [0u8; WAL_HDR as usize];
+    file.read_at(&mut hdr, 0)?;
+    let Some((salt, page_len, version)) = parse_header(&hdr) else {
+        return Ok((None, None));
+    };
+    let frame_hdr = if version == 1 { FRAME_HDR_V1 } else { FRAME_HDR };
+    let frame_size = frame_hdr + page_len;
+    let mut crc = seed(salt);
+    let mut off = WAL_HDR;
+    let mut frame = vec![0u8; frame_size];
+    let mut tx_key: Option<PageBuf> = None;
+    let mut committed_key: Option<PageBuf> = None;
+    while off + frame_size as u64 <= size {
+        file.read_at(&mut frame, off)?;
+        if get_u64(&frame, 16) != salt {
+            break;
+        }
+        let c = chain(crc, &frame);
+        if c != get_u32(&frame, 12) {
+            break;
+        }
+        let page = get_u64(&frame, 0);
+        let flags = get_u32(&frame, 8);
+        if page == crate::crypto::KEY_PAGE && page_len >= PAGE_SIZE {
+            let mut key_buf = [0u8; PAGE_SIZE];
+            key_buf.copy_from_slice(&frame[frame_hdr..frame_hdr + PAGE_SIZE]);
+            if crate::crypto::is_key_block(&key_buf) {
+                tx_key = Some(key_buf);
+            }
+        }
+        crc = c;
+        off += frame_size as u64;
+        if flags & FLAG_COMMIT != 0
+            && let Some(k) = tx_key.take()
+        {
+            committed_key = Some(k);
+        }
+    }
+    Ok((committed_key, Some(page_len)))
+}
+
 /// Tylko do odczytu skanuje plik WAL dla narzędzia odzyskiwania (`recover`).
 /// Zwraca mapę `PageId -> offset obrazu strony` dla wszystkich pełnych, zatwierdzonych transakcji
 /// aż do pierwszego błędu oraz flagę `had_damage`, gdy nagłówek lub ramka przed czystym końcem były uszkodzone.

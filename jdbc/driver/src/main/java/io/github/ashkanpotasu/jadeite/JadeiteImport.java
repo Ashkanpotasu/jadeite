@@ -77,7 +77,13 @@ public final class JadeiteImport {
                 err.println("cannot ask for the password without a terminal; set JADEITE_PASSWORD");
                 return 2;
             }
-            properties.setProperty("password", new String(typed));
+            try {
+                if (typed.length > 0) {
+                    properties.setProperty("password", new String(typed));
+                }
+            } finally {
+                java.util.Arrays.fill(typed, '\0');
+            }
         }
         try (JadeiteConnection c = (JadeiteConnection) new JadeiteDriver().connect(url, properties);
                 InputStream in = standard ? null : Files.newInputStream(file)) {

@@ -286,7 +286,7 @@ pub(super) fn decode_config(schema: &str, name: &str, data: &[u8]) -> Result<Tex
     Ok(TextConfig { schema: schema.into(), name: name.into(), map, engines: Vec::new(), comment, oid })
 }
 
-fn content_key(oid: u32) -> Vec<u8> {
+pub(super) fn content_key(oid: u32) -> Vec<u8> {
     [&[CONTENT_TAG], &oid.to_be_bytes()[..]].concat()
 }
 
@@ -347,7 +347,7 @@ pub(super) fn decode_dictionary(schema: &str, name: &str, data: &[u8]) -> Result
     Ok(TextDictionary { schema: schema.into(), name: name.into(), template, options, sub, digest, engine: Err(not_ready()), comment, oid })
 }
 
-fn content(p: &mut dyn PageRead, d: &TextDictionary) -> Result<Vec<(u8, String)>> {
+pub(super) fn content(p: &mut dyn PageRead, d: &TextDictionary) -> Result<Vec<(u8, String)>> {
     let data = BTree::new(p, Root::Catalog).get(&content_key(d.oid))?.unwrap_or_else(|| vec![0]);
     let digest: [u8; 32] = Sha256::digest(&data).into();
     if digest != d.digest {

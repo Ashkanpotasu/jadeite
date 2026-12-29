@@ -220,16 +220,16 @@ impl Default for Options {
     }
 }
 
-/// Encryption mode for a backup created with [`Db::backup_with`].
+/// Encryption mode for a backup created with [`Db::backup_with`] or a recovered file created with [`recover`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub enum Encryption {
-    /// Keep the source database encryption settings and data key.
+    /// Keep the source database encryption settings and password (backups also reuse the data key; recovery creates a fresh data key).
     #[default]
     Same,
-    /// Write an unencrypted backup.
+    /// Write an unencrypted file.
     None,
-    /// Encrypt the backup with a fresh random data key protected by this password.
+    /// Encrypt the output with a fresh random data key protected by this password.
     Password(Password),
 }
 

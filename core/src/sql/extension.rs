@@ -233,8 +233,13 @@ pub fn is_built_in(name: &str) -> bool {
     BUILT_IN.iter().any(|b| b.0 == name)
 }
 
-fn available(name: &str) -> Option<&'static Available> {
+pub(super) fn available(name: &str) -> Option<&'static Available> {
     AVAILABLE.iter().find(|a| a.name == name)
+}
+
+pub(super) fn expected_member_counts(name: &str) -> Option<(usize, usize, usize)> {
+    let a = available(name)?;
+    Some((a.types.len() + a.bases.len(), a.operators.len(), usize::from(name == unaccent::NAME)))
 }
 
 /// Funkcja zapisana w katalogu jako `rozszerzenie/id`.

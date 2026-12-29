@@ -104,6 +104,14 @@ How to read it:
 
 This is one machine and one synthetic workload, written by the author of Jadeite. Measure your own application before you decide.
 
+## Compatibility and stability
+
+Starting with `1.0.0`, Jadeite commits to the following compatibility rules:
+
+- **File format (`.jdt`):** backward compatibility across all `1.x` releases. The current format is `32`; newer releases open files written by older formats (from format `3` onward) without export or re-import, upgrading structures automatically or on `REINDEX` where noted.
+- **Public API (Rust and Java):** semantic versioning (SemVer) across `1.x`. In Rust, option and result structs are `#[non_exhaustive]` and expose fluent builders (`Options::new()`, `BackupOptions::new()`, `RestoreOptions::new()`, `RecoverOptions::new()`) so new settings can be added without breaking callers. In Java, compatibility covers the public JDBC driver (`JadeiteDriver`, `JadeiteDataSource`, `JadeiteConnection`, `JadeiteServer`, `JadeiteImport`, `JadeiteRecover`, and their option/result records).
+- **Not covered by `1.x` stability guarantees:** the `jadeite-ffi` C ABI, the internal wire protocol (currently `29`), `#[doc(hidden)] pub mod __ffi`, package-private Java classes, exact human-readable error message prose (always match on SQLSTATE codes), and `EXPLAIN` text formatting.
+
 ## When to choose something else
 
 - **You need a battle-tested database today.** SQLite and H2 have been used in production for many years. Jadeite is

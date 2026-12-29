@@ -32,7 +32,7 @@ does not support gives an error, usually `0A000` (feature not supported). See th
 | Transactions | `BEGIN` / `COMMIT` / `ROLLBACK`, savepoints (0.2.0; they also undo schema changes and `SET`), `SELECT ... FOR UPDATE` / `FOR SHARE` (`NOWAIT`, `SKIP LOCKED`, `OF`), row-level locks in JDBC transactions (0.7.0), `LOCK TABLE` (0.14.0) |
 | Schemas | Multiple schemas (0.10.0): `CREATE` / `ALTER RENAME` / `DROP SCHEMA [IF EXISTS] [CASCADE \| RESTRICT]` (including `public`), `ALTER ... SET SCHEMA`, `SET [LOCAL] search_path`, `current_schema()`, `current_schemas(bool)`, qualified `schema.object` names everywhere, schema pinning in views, JDBC `Connection.setSchema`/`getSchema`, Flyway and Liquibase multi-schema support |
 | Comments | `COMMENT ON TABLE`, `COLUMN`, `VIEW`, `INDEX`, `FUNCTION`, `SCHEMA`, `TYPE` and more (0.10.0); returned in `REMARKS` by JDBC `DatabaseMetaData`, set by Hibernate `@Comment` and Liquibase `remarks` |
-| Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW`: `search_path` (0.10.0), `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0), `lc_monetary` (0.13.0), `default_text_search_config` (0.14.0), `work_mem` and `maintenance_work_mem` (0.16.0), and the `hnsw.*` parameters; your own parameters (`SET app.user = 'anna'`), `set_config` and `current_setting` (0.11.0); `SHOW ALL` and `DISCARD` (0.14.0) |
+| Sessions | `SET`, `SET LOCAL`, `RESET`, `SHOW`: `search_path` (0.10.0), `TIME ZONE` (0.6.0), `synchronous_commit` (0.7.0), `lc_monetary` (0.13.0), `default_text_search_config` (0.14.0), `check_function_bodies`, `row_security`, `pg_trgm.*`, `work_mem` and `maintenance_work_mem` (0.16.0), and the `hnsw.*` parameters; your own parameters (`SET app.user = 'anna'`), `set_config` and `current_setting` (0.11.0); `SHOW ALL` and `DISCARD` (0.14.0) |
 | Roles (0.13.0) | `CREATE` / `ALTER` / `DROP ROLE`, `GRANT role TO role`, `SET ROLE`, `SET SESSION AUTHORIZATION`, `current_user`, `session_user`, `pg_has_role` |
 | Privileges (0.13.0) | `GRANT` / `REVOKE` on tables, columns, sequences, functions, types, schemas and the database, `WITH GRANT OPTION`, `PUBLIC`, `OWNER TO`, `ALTER DEFAULT PRIVILEGES`, `SECURITY DEFINER`, `security_invoker` views, `REASSIGN OWNED`, `DROP OWNED`, `has_table_privilege(...)` and similar functions, `information_schema.table_privileges`; see [Roles and privileges](#roles-and-privileges) |
 | Partitioned tables (0.13.0) | `PARTITION BY RANGE` / `LIST` / `HASH`, `PARTITION OF`, `DEFAULT` partitions, several levels, `ATTACH` / `DETACH PARTITION`; see [Partitioned tables](#partitioned-tables) |
@@ -628,14 +628,15 @@ search reads the whole table.
 | Encryption | Optional, database and WAL: XAES-256-GCM per page, detects modified and swapped pages; key protected by a password (Argon2id) |
 | Backup | `backupTo`, or `BACKUP TO 'file'` in SQL (0.9.0): online, from a snapshot, atomic (the file appears only when complete), every page verified; can encrypt, decrypt or re-key |
 | Point-in-time recovery | WAL archive; restore to the end of the archive, a moment, a transaction number or a named restore point (`pg_create_restore_point`) |
+| Offline recovery | `jadeite::recover`, `JadeiteDriver.recover`, and `JadeiteRecover` CLI (0.17.0): salvage surviving KV entries, SQL schema, and table rows from damaged `.jdt` files (plus intact WAL prefix) into a new verified file; rebuilds all secondary indexes from scratch |
 | Disk space | Pages freed by deletes are reused; `VACUUM` (0.8.0) also merges half-empty pages and shrinks the file |
 | Corruption | Damaged data gives an error, never a crash; `check_integrity()` verifies the whole file |
 | In-memory | Same engine without a disk (0.2.0) |
 
 ## Server mode <small>0.4.0</small>
 
-Like H2: a server started from the driver JAR (`JadeiteServer` with `main()`; flags `--dir`, `--port`, `--password`,
-`--bind`, `--tls-keystore`, `--tls-password`, `--max-connections`; passwords also from `JADEITE_SERVER_PASSWORD` and `JADEITE_TLS_PASSWORD`, 0.11.0), and the application only changes its URL to
+Like H2: a server started from the driver JAR (`JadeiteServer` with `main()` or `JadeiteServer.builder(port, dir)`, 0.17.0; flags `--dir`, `--port`, `--password`,
+`--bind`, `--tls-keystore`, `--tls-password`, `--max-connections`, `--help`; passwords also from `JADEITE_SERVER_PASSWORD` and `JADEITE_TLS_PASSWORD`, 0.11.0), and the application only changes its URL to
 `jdbc:jadeite:tcp://host:port/path`.
 
 - Jadeite's own protocol over TCP (the embedded FFI format framed), not PostgreSQL's.

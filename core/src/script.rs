@@ -31,7 +31,7 @@ const WARNINGS: usize = 100;
 /// Savepoint wczytywania. Skrypt nie może mieć własnych, więc nazwa nie przeszkadza nikomu.
 const SAVEPOINT: &str = "jadeite script";
 
-/// Opcje wczytywania skryptu ([`Session::import_dump`]).
+/// Options for importing a SQL dump or script ([`Session::import_dump`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ImportOptions {
