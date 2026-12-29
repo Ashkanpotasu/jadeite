@@ -18,8 +18,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (29 grudnia 2026): tag `v0.16.0` wypchnięty na `f1ce91d` i opublikowany w Maven Central.
-Wersje w repozytorium podbite do `0.17.0-SNAPSHOT` (Java) i `0.17.0` (crate-y), format 32 (wydany — pierwsza zmiana formatu w 0.17.0 podbiłaby go do 33), protokół 29 (podbity z 28 w `29d` dla `jd_recover`). Wszystkie kroki planu `0.17.0` (`29a`–`29e`) zakończone i zweryfikowane (`docs/history.md`): stabilizacja publicznego API, `concurrentWrites` domyślnie `false` w `1.0.0`, długi fuzzing (0 błędów silnika), utwardzone odzyskiwanie uszkodzonych plików `.jdt` (17 poprawek z audytu + 5 testów regresji), dokumentacja i gwarancje stabilności `1.x`, udana próba dwukierunkowej zgodności `0.16.0 ↔ 0.17.0`. Gotowe do wydania `0.17.0` i późniejszego przygotowania `1.0.0`.
+Stan (30 grudnia 2026): wszystkie kroki planu `0.17.0` (`29a`–`29e`) zakończone i zweryfikowane (`a91fd68`). Dokumenty wydaniowe `0.17.0` przygotowane — gotowe do commita i tagu `v0.17.0` (format 32, protokół 29). Po publikacji podbić wersje w repozytorium do kolejnej (`1.0.0-SNAPSHOT` / `1.0.0` lub `0.18.0-SNAPSHOT`).
 **Decyzje z kroku `29a`** (właściciel, 29 grudnia 2026):
 - `A1`: `Options`, `BackupOptions`, `RestoreOptions` (i pozostałe typy wyników/błędów/opcji) mają `#[non_exhaustive]` + płynne metody buildera (`new()` i settery), pola pozostają `pub`.
 - `A2`: dodane `JadeiteDataSource` (`javax.sql.DataSource`), `JadeiteServer.builder(port, dir)` (w miejsce konstruktora 6-argumentowego; `JadeiteServer(int, Path)` zostaje) oraz 1-argumentowe `JadeiteConnection.importDump(InputStream)`.
@@ -137,6 +136,7 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 | 0.14.0 (27 grudnia 2026) | kursory, `PREPARE`/`EXECUTE`, `LOCK TABLE`, `infinity` i `NaN`, `WITHOUT OVERLAPS` i `PERIOD`, własne typy zakresów, operatory i pełny tekst (też `ispell`), `macaddr`, `USING INDEX` (format 30, protokół 27) |
 | 0.15.0 (29 grudnia 2026) | geometria i indeksy GiST/KNN/`EXCLUDE`, dziedziczenie tabel (`INHERITS`, `ONLY`), rozszerzenia `uuid-ossp`, `fuzzystrmatch`, `unaccent`, `tablefunc`, `pgcrypto`, `citext`, `pg_trgm`, `hstore`, `ltree`, wyrażenia regularne Unicode, automatyczne `CastBinding` w generatorze jOOQ (format 31, protokół 27) |
 | 0.16.0 (29 grudnia 2026) | przelewanie na dysk (`work_mem`, `maintenance_work_mem`), równoległa budowa HNSW w pamięci, skompresowane listy kluczy GIN, strumieniowe BLOB-y, `CREATE/DROP INDEX CONCURRENTLY` (format 32, protokół 28) |
+| 0.17.0 (30 grudnia 2026) | stabilizacja publicznego API Rusta i Javy przed 1.0 (`#[non_exhaustive]` i buildery, `JadeiteDataSource`, `JadeiteServer.builder`, `importDump(InputStream)`), `concurrentWrites=false` domyślnie w `1.0.0`, długi fuzzing, odzyskiwanie uszkodzonych plików `.jdt` (`recover`, `JadeiteRecover`), gwarancje stabilności `1.x` (format 32, protokół 29) |
 
 ### Kroki wersji 0.6.0 i 0.7.0
 
