@@ -19,8 +19,8 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (29 grudnia 2026): tag `v0.15.0` wypchnięty na `0797d78`.
-Wersje w repozytorium podbite do `0.16.0-SNAPSHOT` (Java) i `0.16.0` (crate-y), format 32 (nowy w 0.16.0 — skompresowane listy kluczy GIN), protokół 28 (nowy w 0.16.0 — strumieniowe BLOB-y). Wydanie `0.16.0` gotowe do tagowania (krok `28f` zakończony).
+Stan (29 grudnia 2026): tag `v0.16.0` wypchnięty na `f1ce91d` i opublikowany w Maven Central.
+Wersje w repozytorium podbite do `0.17.0-SNAPSHOT` (Java) i `0.17.0` (crate-y), format 32 (wydany — pierwsza zmiana formatu w 0.17.0 podbiłaby go do 33), protokół 28 (wydany — następna zmiana to 29). Następny krok: `29a` (przegląd publicznego API Rusta i Javy przed `1.0.0`).
 **Zmiany po przeglądzie kroków 25** (decyzje właściciela, 26 grudnia 2026; commity znowu robi właściciel), wszystkie ✅: numery obiektów (`oid`) w pliku, klucze partycji z własnych typów, sortowań i funkcji, `table_to_xml` i podobne (encje z DTD nadal nie), `lc_monetary` dla `money`
 (domyślnie dolar).
 **Decyzje z kroków 25** (Claude wybrał je sam, właściciel przegląda; punkty zmienione są wyżej):
@@ -132,6 +132,7 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 | 0.13.0 (26 grudnia 2026) | role, uprawnienia i RLS, logowanie rolą, partycje, `pg_catalog`, `oid`/`reg*`, `concurrentWrites=true`, `money` i `xml`, `lz4_flex` 1.0 (format 29, protokół 27) |
 | 0.14.0 (27 grudnia 2026) | kursory, `PREPARE`/`EXECUTE`, `LOCK TABLE`, `infinity` i `NaN`, `WITHOUT OVERLAPS` i `PERIOD`, własne typy zakresów, operatory i pełny tekst (też `ispell`), `macaddr`, `USING INDEX` (format 30, protokół 27) |
 | 0.15.0 (29 grudnia 2026) | geometria i indeksy GiST/KNN/`EXCLUDE`, dziedziczenie tabel (`INHERITS`, `ONLY`), rozszerzenia `uuid-ossp`, `fuzzystrmatch`, `unaccent`, `tablefunc`, `pgcrypto`, `citext`, `pg_trgm`, `hstore`, `ltree`, wyrażenia regularne Unicode, automatyczne `CastBinding` w generatorze jOOQ (format 31, protokół 27) |
+| 0.16.0 (29 grudnia 2026) | przelewanie na dysk (`work_mem`, `maintenance_work_mem`), równoległa budowa HNSW w pamięci, skompresowane listy kluczy GIN, strumieniowe BLOB-y, `CREATE/DROP INDEX CONCURRENTLY` (format 32, protokół 28) |
 
 ### Kroki wersji 0.6.0 i 0.7.0
 
@@ -281,6 +282,14 @@ Format pliku rośnie do 31 (zgoda właściciela). Rozszerzenia piszemy sami i wb
 5. **28e** ✅ `CREATE INDEX CONCURRENTLY` i `DROP INDEX CONCURRENTLY`: trójfazowa budowa bez blokady pisarza (`ddl/concurrent.rs`, `Pager::watch_root`/`ensure_visible`, równoległy `StagedGraph` dla HNSW i `EntrySorter`/`build_compact_filtered` poza pisarzem, nadrobienie `dirty_keys` pod `writer_alone` i bezpieczny fallback przy `TRUNCATE`/DDL); odrzucane w bloku transakcji (`25001`) oraz na tabelach partycjonowanych (`0A000`); bez zmiany formatu (`32`) ani protokołu (`28`).
 6. **28f** ✅ Audyt wszystkich zmian `0.16.0` (28a–28e), poprawki i testy regresji (m.in. `format32_gin_postings.jdt`, `pg_opclass` dla rozszerzeń oraz `ALTER TABLE ... DROP COLUMN` na zagnieżdżonych tabelach partycjonowanych z widokiem), benchmarki dużych danych i kontrolny LTO `examples/bench.rs`, próba przejścia `0.15.0 → 0.16.0`, `cargo audit` (0 luk), `schema_changes` (200 rund, ziarno `281`), dokumenty do wydania (29 grudnia 2026).
 
+### Plan 0.17.0 (stabilizacja przed 1.0.0)
+
+1. **29a** Przegląd i dopracowanie publicznego API Rusta (`jadeite`) i Javy (sterownik, `JadeiteConnection`, `JadeiteServer`, `JadeiteImport`, opcje/wyjątki/Javadoc/rustdoc) przed zamrożeniem w `1.0.0`.
+2. **29b** Decyzja o domyślnym `concurrentWrites` (pomiary porównawcze i analiza ryzyka vs domyślne `false`).
+3. **29c** Długi fuzzing i testy odporności: parser SQL, format pliku `32` (w tym skompresowane GIN), pliki spill, protokół FFI/TCP `28`, deterministyczny planista `sched`.
+4. **29d** Naprawianie uszkodzonych plików (tryb/narzędzie odzyskiwania danych z uszkodzonego `.jdt` — odczyt ocalałych tabel i przebudowa do zdrowego pliku).
+5. **29e** Przegląd i domknięcie dokumentacji (`site/docs/`, gwarancje zgodności formatu i API `1.x`), audyt końcowy, próba przejścia z `0.16.0` i przygotowanie do `1.0.0`.
+
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)
 
 - **0.17.0:** stabilizacja, bez dużych nowości: przegląd publicznego API Javy i Rusta, decyzja o domyślnym `concurrentWrites`, długi fuzzing, naprawianie uszkodzonych plików, dokumentacja.
@@ -310,7 +319,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 - **Testy zgodności:** wyniki `*.expected` liczy zadanie CI `postgres` na PostgreSQL 19 z pgvector; lokalnie nie ma PostgreSQL ani Dockera.
   Nowy plik `.sql` bez `.expected` powoduje czerwone CI: właściciel pobiera wtedy artefakt `postgres-expected` i zatwierdza wynik.
 
-## Stan obecny (fazy 1–9; wydania 0.1.0–0.15.0)
+## Stan obecny (fazy 1–9; wydania 0.1.0–0.16.0)
 
 Ścieżki w tabeli poniżej są względem `core/`.
 

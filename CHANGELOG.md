@@ -6,7 +6,9 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
-## [0.16.0] – unreleased
+## [0.17.0] – unreleased
+
+## [0.16.0] – 2026-12-29
 
 **Upgrading from 0.15.0:** open the database with 0.16.0; no conversion is needed. Creating new GIN indexes or running `REINDEX` / `VACUUM` upgrades the file to format 32, which 0.15.0 cannot open, so make a backup first. Older GIN indexes (format ≤ 31) keep working without conversion until `REINDEX` upgrades them to compressed posting lists. Protocol version is bumped to 28 for streaming BLOBs.
 
@@ -1189,6 +1191,7 @@ First public release.
   Flyway 12+ and Liquibase 5+ plugins, all inside the driver JAR.
 - **Tested** with a Spring Boot application using Hibernate with Flyway, and the same application with Liquibase.
 
+[0.16.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.16.0
 [0.15.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.15.0
 [0.14.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.14.0
 [0.13.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.13.0

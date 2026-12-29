@@ -66,6 +66,7 @@ Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https
 
 | Wersja | Data | Uwagi |
 |---|---|---|
+| 0.16.0 | 29 grudnia 2026 | przelewanie na dysk (`work_mem`, `maintenance_work_mem`), równoległa budowa HNSW w pamięci, skompresowane listy kluczy GIN, strumieniowe BLOB-y, `CREATE/DROP INDEX CONCURRENTLY` (format 32, protokół 28) |
 | 0.15.0 | 29 grudnia 2026 | geometria i indeksy GiST/KNN/`EXCLUDE`, dziedziczenie tabel (`INHERITS`, `ONLY`), rozszerzenia `uuid-ossp`, `fuzzystrmatch`, `unaccent`, `tablefunc`, `pgcrypto`, `citext`, `pg_trgm`, `hstore`, `ltree`, wyrażenia regularne Unicode, automatyczne `CastBinding` w generatorze jOOQ (format 31) |
 | 0.14.0 | 27 grudnia 2026 | kursory (`DECLARE`, `FETCH`, `WHERE CURRENT OF`), `PREPARE`/`EXECUTE`, `ON CONFLICT DO SELECT`, klucze z okresem (`WITHOUT OVERLAPS`, `PERIOD`), własne typy zakresów i operatory, własne konfiguracje i słowniki pełnego tekstu (też `ispell`), `infinity` i `NaN`, `macaddr` (format 30) |
 | 0.13.0 | 26 grudnia 2026 | role, uprawnienia (`GRANT`) i polityki wierszy (RLS), logowanie rolą po TCP, partycje, `pg_catalog`, `oid` i `regclass`, kilku piszących naraz (`concurrentWrites=true`), `money` i `xml` (format 29) |
