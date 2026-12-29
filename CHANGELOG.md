@@ -12,7 +12,7 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 - **Disk spilling (`work_mem`, `maintenance_work_mem`)**: large `ORDER BY`, `GROUP BY` (including `ROLLUP`, `CUBE`, and `GROUPING SETS`), `DISTINCT`, `UNION`, `INTERSECT [ALL]`, `EXCEPT [ALL]`, hash joins (Grace Hash Join with recursive re-partitioning for skewed keys), non-equi nested loops, materialized `WITH` CTEs, cursors, write-transaction `SELECT`s, `RETURNING` results, and index builds (`CREATE INDEX`, `REINDEX`) now spill to temporary files once memory exceeds `work_mem` (default `4MB`, min `64kB`) or `maintenance_work_mem` (default `64MB`, min `1MB`). For encrypted databases, spill blocks are encrypted with an ephemeral per-session XAES-256-GCM key, and temporary files are always deleted on completion, error, or cancellation. No file format or protocol change.
 
-## [0.15.0] – 2026-12-28
+## [0.15.0] – 2026-12-29
 
 **Upgrading from 0.14.0:** open the database with 0.15.0; no conversion is needed. Creating or altering schema objects upgrades the file to format 31, which 0.14.0 cannot open, so make a backup first. If an index, a `CHECK` or a generated column uses a regular expression on text with letters outside ASCII, run `REINDEX` and see the first point under Fixed.
 
