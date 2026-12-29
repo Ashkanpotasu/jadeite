@@ -82,8 +82,8 @@ Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https
 | 0.2.0 | 11 grudnia 2026 | baza w pamięci, savepointy, `TRUNCATE`, widoki (zapis przez widoki, widoki zmaterializowane), podpowiedzi w błędach |
 | 0.1.0 | 11 grudnia 2026 | pierwsze wydanie: fazy 1–8, sterownik JDBC z Hibernate, Flyway i Liquibase |
 
-Limit Maven Central dla `io.github.ashkanpotasu` (od 22 grudnia 2026, wyjątek dla projektów open source): **16 wydań, 300 MB i 1000 plików miesięcznie**; jedno wydanie ma ok. 31 MB (0.9.0; 0.1.0 miało 14 MB), limit liczy się
-od nowa co miesiąc. W grudniu 2026 wydania 0.1.0–0.12.0 zajęły 284,5 MB (zsumowane z `repo1.maven.org`), a 0.13.0 ok. 46 MB, razem ok. 330 MB: portal przyjął je mimo przekroczenia limitu. 0.14.0 będzie trochę większe niż 0.13.0; gdyby portal odmówił, publikacja poczeka do stycznia. Zmiana limitu: `central-support@sonatype.com`. Tag `v0.6.0` leży na osobnej gałęzi, nie na `main`, bo `main` miał już wtedy nowe funkcje.
+Limit Maven Central dla `io.github.ashkanpotasu` (od 29 grudnia 2026, wyjątek dla projektów open source; wcześniej 300 MB): **16 wydań, 700 MB i 1000 plików miesięcznie**; jedno wydanie ma ok. 46 MB (0.13.0; 0.1.0 miało 14 MB, 0.9.0 31 MB), limit liczy się
+od nowa co miesiąc. W grudniu 2026 wydania 0.1.0–0.12.0 zajęły 284,5 MB (zsumowane z `repo1.maven.org`), a 0.13.0 ok. 46 MB, razem ok. 330 MB: portal przyjął je mimo przekroczenia limitu. Do 29 grudnia 2026 wyszło 15 wydań (0.1.0–0.15.0), więc w grudniu zostało jedno. Zmiana limitu: `central-support@sonatype.com`. Tag `v0.6.0` leży na osobnej gałęzi, nie na `main`, bo `main` miał już wtedy nowe funkcje.
 
 ## Platformy
 
