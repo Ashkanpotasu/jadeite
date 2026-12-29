@@ -43,7 +43,7 @@ use crate::sync::{Arc, Mutex, OnceLock, Weak};
 
 pub const CONFIG_TAG: u8 = 19;
 pub const DICTIONARY_TAG: u8 = 20;
-const CONTENT_TAG: u8 = 21;
+pub(super) const CONTENT_TAG: u8 = 21;
 const VERSION: u8 = 1;
 const KINDS: usize = Kind::ALL.len();
 /// Największy plik z listą słów.
@@ -270,7 +270,7 @@ fn save_config<P: PageWrite>(p: &mut P, c: &TextConfig) -> Result<()> {
     Ok(())
 }
 
-fn decode_config(schema: &str, name: &str, data: &[u8]) -> Result<TextConfig> {
+pub(super) fn decode_config(schema: &str, name: &str, data: &[u8]) -> Result<TextConfig> {
     let mut r = Reader(data);
     if r.u8()? != VERSION {
         return Err(corrupt());
@@ -327,7 +327,7 @@ fn not_ready() -> SqlError {
     }
 }
 
-fn decode_dictionary(schema: &str, name: &str, data: &[u8]) -> Result<TextDictionary> {
+pub(super) fn decode_dictionary(schema: &str, name: &str, data: &[u8]) -> Result<TextDictionary> {
     let mut r = Reader(data);
     if r.u8()? != VERSION {
         return Err(corrupt());

@@ -199,7 +199,7 @@ impl Header {
 }
 
 /// Czyta do `buf` blok klucza – pierwszą kopię, a gdy jest uszkodzona, drugą.
-fn read_key_block(db: &dyn Storage, buf: &mut PageBuf) -> Result<bool> {
+pub(crate) fn read_key_block(db: &dyn Storage, buf: &mut PageBuf) -> Result<bool> {
     let copies = (db.size()? / PAGE_SIZE as u64).min(2);
     for i in 0..copies {
         db.read_at(buf, i * PAGE_SIZE as u64)?;

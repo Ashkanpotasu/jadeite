@@ -15,7 +15,7 @@ use super::change::{List, existing_schema, merge, right, right_name};
 use super::*;
 use crate::pager::WriteView;
 
-const DEFAULTS_TAG: u8 = 15;
+pub(in crate::sql) const DEFAULTS_TAG: u8 = 15;
 const DEFAULTS_VERSION: u8 = 1;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -105,7 +105,7 @@ fn same(a: &[Grant], b: &[Grant]) -> bool {
     a.len() == b.len() && a.iter().all(|g| b.contains(g))
 }
 
-fn decode(k: &[u8], v: &[u8]) -> Result<Defaults> {
+pub(in crate::sql) fn decode(k: &[u8], v: &[u8]) -> Result<Defaults> {
     let mut r = Reader(k.strip_prefix(&[DEFAULTS_TAG]).ok_or_else(malformed)?);
     let owner = u32::from_be_bytes(r.array()?);
     let kind = *KINDS.get(usize::from(r.u8()?).wrapping_sub(1)).ok_or_else(malformed)?;

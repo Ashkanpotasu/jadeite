@@ -43,6 +43,7 @@ final class Native {
     private static final int BLOB_WRITE = 24;
     private static final int BLOB_TRUNCATE = 25;
     private static final int BLOB_CLOSE = 26;
+    private static final int RECOVER = 27;
 
     private static final byte[] NONE = {};
 
@@ -225,6 +226,11 @@ final class Native {
     /** Czyszczenie archiwum WAL ({@code jd_prune_archive}); zwraca liczbę usuniętych segmentów. */
     static long pruneArchive(byte[] request) throws SQLException {
         return call(PRUNE_ARCHIVE, 0, request, NONE, 0, 0, 0, 0).readLong();
+    }
+
+    /** Odzyskuje dane z uszkodzonego pliku bazy ({@code jd_recover}); żądanie zakodowane przez wołającego. */
+    static Wire.Reader recover(byte[] request) throws SQLException {
+        return call(RECOVER, 0, request, NONE, 0, 0, 0, 0);
     }
 
     static void changePassword(long conn, String password) throws SQLException {

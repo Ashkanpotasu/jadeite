@@ -161,6 +161,11 @@ final class LocalEngine implements Engine {
     }
 
     @Override
+    public Wire.Reader recover(byte[] request) throws SQLException {
+        return Native.recover(request);
+    }
+
+    @Override
     public boolean ping(long conn, int timeout) {
         return true; // baza wbudowana: otwarte połączenie zawsze działa
     }

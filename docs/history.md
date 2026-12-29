@@ -2326,3 +2326,29 @@ Bez zmian w kodzie produkcyjnym, formacie pliku (`32`), protokole (`28`) ani zal
   - `cargo test --workspace --release` (`165` + wszystkie integracyjne + `21` + `12`) – OK;
   - `jdbc/mvnw -f jdbc/pom.xml test -Djadeite.native.skip=true -Djadeite.tcp.fuzz.rounds=500` (na przebudowanej `libjadeite_native.dylib`, wszystkie 5 modułów Maven) – OK (`1 min 17 s`).
   - Bez zmian w `CHANGELOG.md` (dodano wyłącznie testy, bez poprawek w silniku/sterowniku).
+
+## 29d: Naprawianie uszkodzonych plików (29 grudnia 2026)
+
+Bez zmiany formatu pliku (`32`) ani nowych zależności; wewnętrzny protokół FFI/TCP podbity z `28` do **`29`** (nowa funkcja `jd_recover`, kod operacji `27` w `jd_call`).
+
+- **Decyzje właściciela (`A1`–`A3`):**
+  - `A1`: pełne publiczne API w Rust (`jadeite::recover`, `RecoverOptions`, `Recovered`), Javie (`JadeiteDriver.recover`, `RecoverResult`) i CLI (`JadeiteRecover`), protokół `28 → 29`.
+  - `A2`: dwustopniowe odzyskiwanie katalogu SQL — odporne przejście `catalog_root` ze strony `0` + awaryjny skan wszystkich zdrowych stron liści niebędących na liście wolnych (gdy strona `0` jest zniszczona, `catalog_root == 0` albo etap 1 trafił na uszkodzenie).
+  - `A3`: domyślne szyfrowanie celu to `Encryption::Same` (zachowuje szyfrowanie i hasło źródła), z opcjonalnym nadpisaniem przez `RecoverOptions::encryption(...)` w Rust.
+- **Odporne prymitywy niskiego poziomu (`core/src/`):**
+  - `wal.rs`: `pub(crate) parse_header` i tylko-do-odczytu `scan_committed(file, expected_page_len)` zbierający poprawne zatwierdzone ramki aż do pierwszego błędu (z pominięciem zerowego zapasu `RESERVE_MIN`).
+  - `pager.rs`: `pub(crate) read_key_block` (redundantna kopia 0/1 bloku klucza szyfrowania).
+  - `overflow.rs`: `read_tolerant` z ochroną przed cyklami, ścisłą kontrolą `used`/`next` i przyrostową alokacją (limit początkowy 64 KiB przeciw OOM).
+  - `btree.rs`: `extract_leaf_entries` i `walk_tolerant` (jawny stos z limitem `MAX_DEPTH`, wykrywaniem cykli, pomijaniem uszkodzonych komórek i zerwanych łańcuchów `overflow`).
+- **Silnik odzyskiwania (`core/src/recover.rs`, `core/src/sql/recover.rs`):**
+  - Plik źródłowy i `<source>-wal` otwierane wyłącznie do odczytu; cel powstaje atomowo w `<target>-partial`, przechodzi `Db::check_integrity()`, usuwa pusty `<partial>-wal` i dopiero wtedy jest zmieniany na `target` (istniejący cel → `AlreadyExists`).
+  - `SourceImage` weryfikuje sumę kontrolną `page::verify(dst, id)` zarówno na ścieżce nakładki WAL, jak i odczytu głównego pliku (`Layout::Plain::read` nie sprawdza CRC32C samodzielnie). Skan awaryjny etapu 2 używa `scan_page_ids()` opartego wyłącznie na stronach fizycznych i WAL (nigdy na potencjalnie uszkodzonym `h.page_count`).
+  - Ścisła walidacja każdej komórki liścia kandydującego w etapie 2 (`is_valid_catalog_entry`), czyszczenie niespójnych schematów/ról/typów/funkcji/operatorów/sekwencji/widoków/uprawnień/polityk/wyzwalaczy, odbudowa indeksu odwrotnego typów (`TYPE_ID_TAG`), promocja osieroconych partycji do samodzielnych tabel, bezpieczne ładowanie wierszy z `pending_indexes` (bez zapisywania `ix.root = 0` do katalogu), wiązanie wyrażeń (`bind_indexes`) i odbudowa wszystkich indeksów wtórnych od zera (B-tree, `UNIQUE`, GIN `32`, GiST, HNSW) oraz oznaczanie zerwanych kluczy obcych jako `NOT VALID` z zachowaniem wszystkich wierszy dziecka.
+  - Drobne zmiany widoczności `pub(super)` / `pub(in crate::sql)` w `catalog.rs`, `ddl.rs`, `roles.rs`, `privileges.rs`, `privileges/defaults.rs`, `tsobject.rs`, `operator.rs`, `extension.rs`.
+- **FFI i Java:**
+  - `ffi/src/lib.rs`: `PROTOCOL = 29`, `jd_recover` (kod operacji `27` w `jd_call`), test `recover_over_ffi`, zaktualizowane `one_entry_reaches_every_function` i `fuzz_jd_call_and_wire_protocol`.
+  - `jdbc/driver/`: `Engine.PROTOCOL = 29` (domyślna metoda `recover` rzuca `0A000` po TCP), `Native.recover`, `LocalEngine.recover`, rekord `RecoverResult`, przeciążenia `JadeiteDriver.recover(Path, Path)` i `recover(Path, Path, String)` oraz klasa CLI `JadeiteRecover` (kody wyjścia `0` czysty odzysk, `1` błąd, `2` złe argumenty, `3` odzysk ze stratami/ostrzeżeniami).
+- **Testy i weryfikacja:**
+  - `core/tests/recover.rs` (9 testów: zdrowa pełna baza z `schema`/enum/domain/sequence/GIN/HNSW/view/KV, uszkodzone indeksy wtórne bez utraty wierszy, uszkodzona strona `overflow`, wyzerowana strona `0` i uszkodzony korzeń katalogu z odzyskiem przez etap 2, uszkodzony ogon WAL, szyfrowanie `Same`/`None`/`Password` + zapasowa kopia bloku klucza, zerwany klucz obcy → `NOT VALID`, odmowa nadpisania celu, losowe uszkodzenia także z poprawnym CRC32C — w `release` `JADEITE_RECOVER_ROUNDS=150` przeszło w `8,72 s`).
+  - `jdbc/driver/src/test/java/io/github/ashkanpotasu/jadeite/RecoverTest.java` (3 testy: baza jawna i szyfrowana, wyzerowana strona `0`, kody wyjścia CLI `JadeiteRecover`).
+  - `cargo clippy --workspace --all-targets -- -D warnings` – 0 ostrzeżeń; `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p jadeite` – 0 ostrzeżeń; `cargo test --workspace` (debug: `165` `core` + wszystkie integracyjne + `22` `jadeite-ffi` + `12` doc-testów) – OK; `cargo test --workspace --release` – OK; `jdbc/mvnw -f jdbc/pom.xml test -Djadeite.native.skip=true` (wszystkie 5 modułów, przebudowana `libjadeite_native.dylib`) oraz `javadoc:javadoc` (0 ostrzeżeń na nowym API) – OK.

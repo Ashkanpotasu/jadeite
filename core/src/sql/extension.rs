@@ -315,7 +315,7 @@ impl Extension {
     }
 }
 
-fn decode(k: &[u8], data: &[u8]) -> Result<Extension> {
+pub(super) fn decode(k: &[u8], data: &[u8]) -> Result<Extension> {
     let corrupt = || Error::Corruption("malformed catalog entry of an extension".into());
     let name = k.strip_prefix(&[EXTENSION_TAG]).and_then(|n| std::str::from_utf8(n).ok()).filter(|n| !n.is_empty()).ok_or_else(corrupt)?;
     let mut r = Reader(data);

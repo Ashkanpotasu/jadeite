@@ -201,7 +201,7 @@ fn encode(o: &Operator, oid: u32) -> Vec<u8> {
     out
 }
 
-fn decode(k: &[u8], data: &[u8]) -> Result<Operator> {
+pub(super) fn decode(k: &[u8], data: &[u8]) -> Result<Operator> {
     let corrupt = || Error::Corruption("malformed catalog entry of an operator".into());
     let (schema, rest) = catalog::parts_of_key(k).map_err(|_| corrupt())?;
     let end = rest.iter().position(|b| *b == 0).ok_or_else(corrupt)?;

@@ -285,6 +285,62 @@ public final class JadeiteDriver implements Driver {
         }
     }
 
+    /**
+     * Recovers surviving data from an unencrypted damaged database file into a new verified file at {@code target}.
+     * The source file and its WAL file are never modified. Fails if {@code target} already exists.
+     *
+     * @param source path to the damaged database file
+     * @param target destination path for the recovered database file
+     * @return summary of recovered tables, rows, key-value entries, damaged pages, and warnings
+     * @throws SQLException if recovery fails or the target already exists
+     */
+    public static RecoverResult recover(Path source, Path target) throws SQLException {
+        return recover(source, target, null);
+    }
+
+    /**
+     * Recovers surviving data from a damaged database file into a new verified file at {@code target},
+     * preserving the source encryption setting. The source file and its WAL file are never modified.
+     * Fails if {@code target} already exists.
+     *
+     * @param source   path to the damaged database file
+     * @param target   destination path for the recovered database file
+     * @param password encryption password for the source database, or {@code null} for unencrypted files
+     * @return summary of recovered tables, rows, key-value entries, damaged pages, and warnings
+     * @throws SQLException if recovery fails, the password is wrong, or the target already exists
+     */
+    public static RecoverResult recover(Path source, Path target, String password) throws SQLException {
+        Objects.requireNonNull(source, "source");
+        Objects.requireNonNull(target, "target");
+        byte[] request = new Wire.Writer()
+                .str(source.toString())
+                .str(target.toString())
+                .optStr(password)
+                .u8(0) // Encryption::Same
+                .toArray();
+        Wire.Reader r;
+        try {
+            r = LocalEngine.INSTANCE.recover(request);
+        } catch (ExceptionInInitializerError | NoClassDefFoundError | UnsatisfiedLinkError e) {
+            throw nativeMissing(e);
+        }
+        long tables = r.readLong();
+        long rows = r.readLong();
+        long rowsSkipped = r.readLong();
+        long kvEntries = r.readLong();
+        long kvSkipped = r.readLong();
+        long damagedPages = r.readLong();
+        int warningCount = r.readInt();
+        if (warningCount < 0 || warningCount > r.remaining()) {
+            throw new java.nio.BufferUnderflowException();
+        }
+        java.util.List<String> warnings = new java.util.ArrayList<>(warningCount);
+        for (int i = 0; i < warningCount; i++) {
+            warnings.add(r.readString());
+        }
+        return new RecoverResult(tables, rows, rowsSkipped, kvEntries, kvSkipped, damagedPages, warnings);
+    }
+
     private static SQLException nativeMissing(Throwable e) {
         return new SQLNonTransientConnectionException("cannot load the Jadeite native library: " + e, "08001", e);
     }

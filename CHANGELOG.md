@@ -8,6 +8,12 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [0.17.0] – unreleased
 
+### Added
+
+- **Offline recovery of damaged databases (29d, protocol 29)**:
+  - **Rust API**: added `jadeite::recover(source, target, options)`, `RecoverOptions` (`password`, `encryption`, defaulting to `Encryption::Same`), and `Recovered` (`tables`, `rows`, `rows_skipped`, `kv_entries`, `kv_skipped`, `damaged_pages`, `warnings`). Opens the damaged source file and its WAL read-only, never modifies the source, verifies CRC32C checksums on every read page, performs two-stage catalog salvage (tolerant B+-tree walk plus fallback full-file scan of intact non-freelist catalog leaves when page 0 or the catalog root is damaged), replays any intact committed WAL prefix, salvages surviving key-value entries and SQL rows (skipping damaged cells and broken overflow chains), rebuilds all secondary indexes (`B-tree`, `UNIQUE`, compressed `GIN`, `GiST`, `HNSW`) from scratch, marks broken foreign keys `NOT VALID` while preserving child rows, verifies the new file with `check_integrity()`, and writes it atomically (refusing existing targets with `AlreadyExists`).
+  - **Java API & CLI**: added `JadeiteDriver.recover(Path, Path)` / `recover(Path, Path, String)`, `RecoverResult`, and the `JadeiteRecover` command-line tool (`--help`, `--password`, `JADEITE_PASSWORD`; exit codes `0` clean, `1` error, `2` bad arguments, `3` recovered with data loss or warnings). Internal FFI/TCP protocol version bumped from `28` to `29` (new `jd_recover` / opcode `27`). File format stays `32`.
+
 ### Changed
 
 - **Rust public API stabilization (29a, pre-1.0)**:

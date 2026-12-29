@@ -30,8 +30,8 @@ use crate::error::{Error, Result, sql_err, sql_err_at};
 use crate::pager::{PageRead, PageWrite};
 use crate::sync::{Arc, Mutex};
 
-const ROLE_TAG: u8 = 12;
-const MEMBER_TAG: u8 = 13;
+pub(super) const ROLE_TAG: u8 = 12;
+pub(super) const MEMBER_TAG: u8 = 13;
 const ROLE_VERSION: u8 = 1;
 
 /// Numer administratora; zwykłe role dostają numery od 1, wspólne z numerami sekwencji i typów.
@@ -285,7 +285,7 @@ fn encode(r: &Role) -> Vec<u8> {
     out
 }
 
-fn decode(name: &str, data: &[u8]) -> Result<Role> {
+pub(super) fn decode(name: &str, data: &[u8]) -> Result<Role> {
     let mut r = Reader(data);
     if r.u8()? != ROLE_VERSION {
         return Err(malformed(name));

@@ -2932,7 +2932,7 @@ pub(super) fn rebuild_index(w: &mut WriteView, env: Env, t: &mut Table, i: usize
 }
 
 /// Nowe drzewo indeksu z istniejących wierszy tabeli.
-fn fill_index(w: &mut WriteView, env: Env, t: &Table, ix: &mut Index) -> Result<()> {
+pub(super) fn fill_index(w: &mut WriteView, env: Env, t: &Table, ix: &mut Index) -> Result<()> {
     if t.is_partitioned() {
         ix.root = 0;
         return Ok(());

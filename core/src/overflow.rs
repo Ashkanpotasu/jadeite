@@ -319,6 +319,46 @@ fn walk<P: PageRead + ?Sized>(pager: &mut P, first: PageId, len: u32, mut f: imp
     }
 }
 
+/// Odczytuje łańcuch przepełnienia przez podaną funkcję `read_page` (używane przez `recover`).
+/// Alokuje pamięć przyrostowo i chroni przed cyklami oraz zawyżoną długością.
+pub(crate) fn read_tolerant(
+    first: PageId,
+    len: u32,
+    read_page: &mut impl FnMut(PageId, &mut PageBuf) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let total = len as usize;
+    if total == 0 || total > crate::btree::MAX_VALUE_SIZE || first == 0 {
+        return Err(Error::Corruption("corrupted overflow reference".into()));
+    }
+    let mut out = Vec::with_capacity(total.min(65_536));
+    let mut seen = std::collections::HashSet::new();
+    let mut id = first;
+    let mut remaining = total;
+    let mut buf = [0u8; PAGE_SIZE];
+    while remaining > 0 {
+        if id == 0 || !seen.insert(id) {
+            return Err(Error::Corruption(format!("corrupted overflow chain at page {id}")));
+        }
+        read_page(id, &mut buf)?;
+        if buf[OFF_TYPE] != PageType::Overflow as u8 {
+            return Err(Error::Corruption(format!("page {id} is not an overflow page")));
+        }
+        let used = get_u16(&buf, OFF_USED) as usize;
+        let expected = remaining.min(OVERFLOW_CAP);
+        if used != expected {
+            return Err(Error::Corruption(format!("overflow page {id} length mismatch")));
+        }
+        let next = get_u64(&buf, OFF_NEXT);
+        out.extend_from_slice(&buf[OFF_DATA..OFF_DATA + used]);
+        remaining -= used;
+        if (remaining == 0) != (next == 0) {
+            return Err(Error::Corruption(format!("overflow chain end mismatch at page {id}")));
+        }
+        id = next;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

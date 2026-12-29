@@ -32,7 +32,7 @@ pub mod defaults;
 pub mod lists;
 pub mod owned;
 
-const ACCESS_TAG: u8 = 14;
+pub(super) const ACCESS_TAG: u8 = 14;
 const ACCESS_VERSION: u8 = 1;
 /// Klucz bazy na miejscu klucza obiektu.
 const DATABASE_KEY: &[u8] = &[0];
@@ -404,7 +404,7 @@ fn encode(a: &Access) -> Vec<u8> {
     out
 }
 
-fn decode(key: &[u8], data: &[u8]) -> Result<Access> {
+pub(super) fn decode(key: &[u8], data: &[u8]) -> Result<Access> {
     let kind = catalog::kind_of_key(key).or((key == DATABASE_KEY).then_some(Kind::Database)).ok_or_else(malformed)?;
     let mut r = Reader(data);
     if r.u8()? != ACCESS_VERSION {

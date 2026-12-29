@@ -2415,6 +2415,140 @@ pub(crate) fn prefix_end(prefix: &[u8]) -> Bound<Vec<u8>> {
     Bound::Unbounded
 }
 
+/// Statystyki odpornego przejścia B+drzewa (`recover`).
+#[derive(Debug, Default)]
+pub(crate) struct WalkStats {
+    pub damaged_pages: u64,
+    pub skipped_entries: u64,
+}
+
+/// Odczytuje wszystkie poprawne wpisy z pojedynczej strony liścia (pomijając uszkodzone komórki i łańcuchy overflow).
+pub(crate) fn extract_leaf_entries(
+    buf: &PageBuf,
+    id: PageId,
+    read_page: &mut impl FnMut(PageId, &mut PageBuf) -> Result<()>,
+    out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    skipped: &mut u64,
+) -> Result<()> {
+    if buf[OFF_TYPE] != PageType::Leaf as u8 {
+        return Err(corrupt(id, "not a leaf page"));
+    }
+    let l = Layout::read(buf, id, LEAF_HDR)?;
+    for i in 0..l.n {
+        let cell = match leaf_cell_at(buf, id, &l, i) {
+            Ok(c) => c,
+            Err(_) => {
+                *skipped += 1;
+                continue;
+            }
+        };
+        let value = match cell.payload() {
+            Payload::Inline(v) => v,
+            Payload::Packed(v) => {
+                let raw = get_u32(&v, 0);
+                match compress::unpack(&v[4..], raw) {
+                    Ok(u) => u,
+                    Err(_) => {
+                        *skipped += 1;
+                        continue;
+                    }
+                }
+            }
+            Payload::Overflow { len, first, raw } => {
+                let bytes = match overflow::read_tolerant(first, len, read_page) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        *skipped += 1;
+                        continue;
+                    }
+                };
+                if raw == 0 {
+                    bytes
+                } else {
+                    match compress::unpack(&bytes, raw) {
+                        Ok(u) => u,
+                        Err(_) => {
+                            *skipped += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        };
+        out.push((cell.key.to_vec(), value));
+    }
+    Ok(())
+}
+
+/// Odpornie przechodzi B+drzewo od `root`, omijając uszkodzone strony, cykle i zerwane łańcuchy overflow.
+pub(crate) fn walk_tolerant(
+    root: PageId,
+    read_page: &mut impl FnMut(PageId, &mut PageBuf) -> Result<()>,
+    on_entry: &mut impl FnMut(Vec<u8>, Vec<u8>),
+    visited: &mut HashSet<PageId>,
+) -> WalkStats {
+    let mut stats = WalkStats::default();
+    if root == 0 {
+        return stats;
+    }
+    let mut stack = vec![(root, 0usize)];
+    let mut buf = Box::new([0u8; PAGE_SIZE]);
+    let mut entries = Vec::new();
+    while let Some((id, depth)) = stack.pop() {
+        if id == 0 || depth > MAX_DEPTH || !visited.insert(id) {
+            if id != 0 && depth > MAX_DEPTH {
+                stats.damaged_pages += 1;
+            }
+            continue;
+        }
+        if read_page(id, &mut buf).is_err() {
+            stats.damaged_pages += 1;
+            continue;
+        }
+        match buf[OFF_TYPE] {
+            t if t == PageType::Internal as u8 => {
+                let Ok(l) = Layout::read(&buf, id, INT_HDR) else {
+                    stats.damaged_pages += 1;
+                    continue;
+                };
+                let mut children = Vec::with_capacity(l.n + 1);
+                children.push(get_u64(&*buf, OFF_CHILD0));
+                let mut bad_cells = 0u64;
+                for i in 0..l.n {
+                    match int_cell_at(&buf, id, &l, i) {
+                        Ok((_, _, c)) => children.push(c),
+                        Err(_) => bad_cells += 1,
+                    }
+                }
+                if bad_cells > 0 {
+                    stats.damaged_pages += 1;
+                }
+                for child in children.into_iter().rev() {
+                    if child != 0 {
+                        stack.push((child, depth + 1));
+                    }
+                }
+            }
+            t if t == PageType::Leaf as u8 => {
+                entries.clear();
+                let mut skipped = 0u64;
+                if extract_leaf_entries(&buf, id, read_page, &mut entries, &mut skipped).is_err() {
+                    stats.damaged_pages += 1;
+                    continue;
+                }
+                stats.skipped_entries += skipped;
+                for (k, v) in entries.drain(..) {
+                    on_entry(k, v);
+                }
+            }
+            _ => {
+                stats.damaged_pages += 1;
+            }
+        }
+    }
+    stats
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

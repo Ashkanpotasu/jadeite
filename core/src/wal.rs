@@ -125,7 +125,7 @@ pub(crate) fn chain(prev: u32, frame: &[u8]) -> u32 {
 }
 
 /// Sól, rozmiar strony i wersja z poprawnego nagłówka albo `None`.
-fn parse_header(h: &[u8]) -> Option<(u64, usize, u32)> {
+pub(crate) fn parse_header(h: &[u8]) -> Option<(u64, usize, u32)> {
     let page_len = get_u32(h, 12) as usize;
     let version = get_u32(h, 8);
     let ok = &h[0..8] == MAGIC
@@ -133,6 +133,63 @@ fn parse_header(h: &[u8]) -> Option<(u64, usize, u32)> {
         && [PAGE_SIZE, SEALED_PAGE].contains(&page_len)
         && get_u32(h, 24) == crc32c::crc32c(&h[0..24]);
     ok.then(|| (get_u64(h, 16), page_len, version))
+}
+
+/// Tylko do odczytu skanuje plik WAL dla narzędzia odzyskiwania (`recover`).
+/// Zwraca mapę `PageId -> offset obrazu strony` dla wszystkich pełnych, zatwierdzonych transakcji
+/// aż do pierwszego błędu oraz flagę `had_damage`, gdy nagłówek lub ramka przed czystym końcem były uszkodzone.
+pub(crate) fn scan_committed(file: &dyn Storage, expected_page_len: usize) -> Result<(PageMap<u64>, bool)> {
+    let size = file.size()?;
+    let mut pages = PageMap::default();
+    if size < WAL_HDR {
+        return Ok((pages, size > 0));
+    }
+    let mut hdr = [0u8; WAL_HDR as usize];
+    file.read_at(&mut hdr, 0)?;
+    let Some((salt, page_len, version)) = parse_header(&hdr) else {
+        return Ok((pages, true));
+    };
+    if page_len != expected_page_len {
+        return Ok((pages, true));
+    }
+    let frame_hdr = if version == 1 { FRAME_HDR_V1 } else { FRAME_HDR };
+    let frame_size = frame_hdr + page_len;
+    let mut crc = seed(salt);
+    let mut off = WAL_HDR;
+    let mut frame = vec![0u8; frame_size];
+    let mut tx: Vec<(PageId, u64)> = Vec::new();
+    let mut had_damage = false;
+    while off + frame_size as u64 <= size {
+        file.read_at(&mut frame, off)?;
+        if get_u64(&frame, 16) != salt {
+            // Zarezerwowane miejsce na końcu WAL-a jest wypełnione zerami (sól nigdy nie jest zerem).
+            if frame.iter().any(|&b| b != 0) {
+                had_damage = true;
+            }
+            break;
+        }
+        let c = chain(crc, &frame);
+        if c != get_u32(&frame, 12) {
+            had_damage = true;
+            break;
+        }
+        let page = get_u64(&frame, 0);
+        let flags = get_u32(&frame, 8);
+        if flags & FLAG_POINT == 0 && page != POINT_PAGE && page != crate::crypto::KEY_PAGE {
+            tx.push((page, off + frame_hdr as u64));
+        }
+        crc = c;
+        off += frame_size as u64;
+        if flags & FLAG_COMMIT != 0 {
+            for (p, p_off) in tx.drain(..) {
+                pages.insert(p, p_off);
+            }
+        }
+    }
+    if !tx.is_empty() && off + frame_size as u64 > size && off < size {
+        had_damage = true;
+    }
+    Ok((pages, had_damage))
 }
 
 /// Bieżący czas w µs od 1970 (UTC).

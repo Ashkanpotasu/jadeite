@@ -37,6 +37,7 @@ mod gist;
 mod hnsw;
 mod hstore;
 mod ltree;
+pub(crate) mod recover;
 mod inherit;
 mod bits;
 mod builtin;

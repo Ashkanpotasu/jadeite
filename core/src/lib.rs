@@ -45,6 +45,7 @@ mod interrupt;
 mod overflow;
 mod page;
 mod pager;
+mod recover;
 mod restore;
 mod rowlock;
 mod script;
@@ -72,6 +73,7 @@ use std::time::Duration;
 
 pub use btree::{Iter, MAX_KEY_SIZE, MAX_VALUE_SIZE, TreeStats};
 pub use crypto::Password;
+pub use recover::{RecoverOptions, Recovered, recover};
 pub use restore::{RestoreOptions, Restored, Until, prune_archive, restore};
 pub use error::{Error, Result, SqlError};
 pub use interrupt::Interrupt;

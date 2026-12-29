@@ -30,7 +30,7 @@ use wire::{In, Out, Params, sql_error};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Wersja protokołu między tą biblioteką a `Engine.PROTOCOL`; sterownik odmawia pracy przy niezgodności.
-pub const PROTOCOL: u32 = 28;
+pub const PROTOCOL: u32 = 29;
 
 /// Próg wysyłania `bytea` jako uchwyt strumieniowego BLOB-a (256 KiB).
 const STREAM_BLOB_MIN: usize = 256 * 1024;
@@ -961,6 +961,49 @@ pub unsafe extern "C" fn jd_prune_archive(request: *const u8, request_len: usize
     })
 }
 
+/// Odzyskuje ocalałe dane z uszkodzonego pliku bazy do nowego pliku (protokół 29).
+/// Żądanie: `[source str][target str][password opt_str][enc_mode u8][new_password opt_str (jeśli enc_mode == 2)]`.
+/// Odpowiedź: `[tables u64][rows u64][rows_skipped u64][kv_entries u64][kv_skipped u64][damaged_pages u64][warnings_len u32][warnings str...]`.
+///
+/// # Safety
+/// `request` wskazuje `request_len` bajtów ważnych przez czas wywołania; `out_len` wskazuje `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jd_recover(request: *const u8, request_len: usize, out_len: *mut usize) -> *mut u8 {
+    reply(out_len, |out| {
+        // SAFETY: jak w opisie funkcji
+        let mut r = In::new(unsafe { bytes(request, request_len) });
+        let source = PathBuf::from(r.str()?);
+        let target = PathBuf::from(r.str()?);
+        let password = r.opt_str()?;
+        let enc_mode = r.u8()?;
+        let encryption = match enc_mode {
+            0 => Encryption::Same,
+            1 => Encryption::None,
+            2 => Encryption::Password(r.str()?.into()),
+            _ => return Err(sql_error("08P01", format!("invalid message from the JDBC driver: recovery encryption mode {enc_mode}"))),
+        };
+        if !r.is_empty() {
+            return Err(sql_error("08P01", "invalid message from the JDBC driver: trailing bytes"));
+        }
+        let mut opts = jadeite::RecoverOptions::new().encryption(encryption);
+        if let Some(pw) = password {
+            opts = opts.password(pw);
+        }
+        let res = jadeite::recover(&source, &target, opts)?;
+        out.u64(res.tables);
+        out.u64(res.rows);
+        out.u64(res.rows_skipped);
+        out.u64(res.kv_entries);
+        out.u64(res.kv_skipped);
+        out.u64(res.damaged_pages);
+        out.u32(res.warnings.len() as u32);
+        for w in &res.warnings {
+            out.str(w);
+        }
+        Ok(())
+    })
+}
+
 /// Chwila z mikrosekund od 1970; `None`, gdy `SystemTime` jej nie pomieści (na Windowsie tylko lata 1601–30828).
 fn micros_time(us: i64) -> Option<SystemTime> {
     let d = Duration::from_micros(us.unsigned_abs());
@@ -1203,6 +1246,7 @@ pub unsafe extern "C" fn jd_call(
             24 => jd_blob_write(handle, c, d, first, first_len, out_len),
             25 => jd_blob_truncate(handle, c, d, out_len),
             26 => jd_blob_close(handle, c, out_len),
+            27 => jd_recover(first, first_len, out_len),
             _ => reply(out_len, |_| Err(sql_error("08P01", format!("invalid message from the JDBC driver: function {function}")))),
         }
     }
@@ -1323,13 +1367,47 @@ mod tests {
         assert_eq!(at(14, c, &[], &[], 0, 0), Err("22023".into())); // plik, nie baza w pamięci
         assert_eq!(at(17, 0, &[9], &[], 0, 0), Err("08P01".into()));
         assert_eq!(at(18, 0, &[9], &[], 0, 0), Err("08P01".into()));
+        assert_eq!(at(27, 0, &[9], &[], 0, 0), Err("08P01".into()));
         at(2, c, &[], &[], 0, 0).unwrap();
         assert_eq!(at(8, c, &[], &[], 0, 0), Err("08003".into()));
         assert_eq!(at(21, c, &[], &[], 0, 0), Err("08003".into()));
         assert_eq!(at(22, c, &[], &[], 0, 0), Err("08003".into()));
-        for unknown in [0, 27, u32::MAX] {
+        for unknown in [0, 28, u32::MAX] {
             assert_eq!(at(unknown, 0, &[], &[], 0, 0), Err("08P01".into()));
         }
+    }
+
+    #[test]
+    fn recover_over_ffi() {
+        let src = temp("ffi-recover-src");
+        let dst = temp("ffi-recover-dst");
+        let _ = std::fs::remove_file(&dst);
+        let c = open(&src, &[]).unwrap();
+        execute(c, "CREATE TABLE items (id INT PRIMARY KEY, name TEXT)", NO_PARAMS, 10).unwrap();
+        execute(c, "INSERT INTO items VALUES (1, 'a'), (2, 'b')", NO_PARAMS, 10).unwrap();
+        call(|len| unsafe { jd_close(c, len) }).unwrap();
+
+        let mut req = Out::default();
+        req.str(src.to_str().unwrap());
+        req.str(dst.to_str().unwrap());
+        req.opt_str(None);
+        req.u8(0); // Encryption::Same
+        let reply = call(|len| unsafe { jd_call(27, 0, req.0.as_ptr(), req.0.len(), [].as_ptr(), 0, 0, 0, 0, 0, len) }).unwrap();
+        let mut r = In::new(&reply);
+        assert_eq!(r.i64().unwrap(), 1); // tables
+        assert_eq!(r.i64().unwrap(), 2); // rows
+        assert_eq!(r.i64().unwrap(), 0); // rows_skipped
+        assert_eq!(r.i64().unwrap(), 0); // kv_entries
+        assert_eq!(r.i64().unwrap(), 0); // kv_skipped
+        assert_eq!(r.i64().unwrap(), 0); // damaged_pages
+        assert_eq!(r.u32().unwrap(), 0); // warnings
+
+        let db = jadeite::Db::open(&dst).unwrap();
+        let count = db.query("SELECT count(*) FROM items", &[]).unwrap().next().unwrap().unwrap()[0].as_i64().unwrap();
+        assert_eq!(count, 2);
+        let _ = db.close();
+        let _ = std::fs::remove_file(&dst);
+        let _ = std::fs::remove_file(format!("{}-wal", dst.display()));
     }
 
     #[test]
@@ -2017,9 +2095,9 @@ mod tests {
         ];
 
         for _ in 0..rounds {
-            let func = match rng.below(30) {
-                28 => 27,
-                29 => u32::MAX,
+            let func = match rng.below(31) {
+                29 => 28,
+                30 => u32::MAX,
                 x => x as u32,
             };
             let random_bytes = |rng: &mut FuzzRng| -> Vec<u8> {
@@ -2062,7 +2140,7 @@ mod tests {
                     // Zapis tylko do kontrolowanego pliku w temp_dir.
                     (backup_bytes.clone(), random_bytes(&mut rng), rng.below(3) as u32, 0, 0, 0)
                 }
-                17 | 18 => {
+                17 | 18 | 27 => {
                     // Niepoprawne bufory opcji: failują na dekodowaniu zanim dotkną obcych ścieżek.
                     let mut bad = random_bytes(&mut rng);
                     if !bad.is_empty() && bad[0] == 0 {

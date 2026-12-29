@@ -101,43 +101,43 @@ const ON_TRIGGER: u8 = 6;
 const ON_PK_INDEX: u8 = 7;
 const ON_PK: u8 = 8;
 
-const NEXT_ID: &[u8] = &[1];
+pub(super) const NEXT_ID: &[u8] = &[1];
 /// Następny wolny numer `oid` ([`assign_oids`], format 29).
-const NEXT_OID: &[u8] = &[17];
+pub(super) const NEXT_OID: &[u8] = &[17];
 /// Pierwszy numer obiektu użytkownika, jak w PostgreSQL.
 pub const FIRST_OID: u32 = 16_384;
 pub const PUBLIC_OID: u32 = 2200;
 /// Od tego numeru zaczynają się numery wyliczone z nazwy ([`oid_of_name`]); licznik nigdy tu nie dochodzi.
 const NAMED_OIDS: u32 = 1 << 30;
-const TABLE_TAG: u8 = 2;
-const SEQUENCE_TAG: u8 = 3;
-const INDEX_TAG: u8 = 4;
-const VIEW_TAG: u8 = 6;
-const COLLATION_TAG: u8 = 7;
+pub(super) const TABLE_TAG: u8 = 2;
+pub(super) const SEQUENCE_TAG: u8 = 3;
+pub(super) const INDEX_TAG: u8 = 4;
+pub(super) const VIEW_TAG: u8 = 6;
+pub(super) const COLLATION_TAG: u8 = 7;
 /// Polityki dostępu do wierszy (format 29): `[16]<schemat>\0<tabela>\0<polityka>`.
-const POLICY_TAG: u8 = 16;
+pub(super) const POLICY_TAG: u8 = 16;
 /// Funkcje: za nazwą i zerem stoją jeszcze typy argumentów, bo warianty jednej funkcji różnią się tylko nimi.
-const FUNCTION_TAG: u8 = 8;
+pub(super) const FUNCTION_TAG: u8 = 8;
 /// Schematy (format 25): pusty klucz `[9]` = jawna lista schematów istnieje; `[9]<schemat>` = schemat istnieje.
-const SCHEMA_MARKER: &[u8] = &[9];
+pub(super) const SCHEMA_MARKER: &[u8] = &[9];
 /// Typy użytkownika (format 26): `[10]<schemat>\0<nazwa>` → definicja; `[11][id u32 BE]` → `<schemat>\0<nazwa>`.
-const TYPE_TAG: u8 = 10;
-const TYPE_ID_TAG: u8 = 11;
+pub(super) const TYPE_TAG: u8 = 10;
+pub(super) const TYPE_ID_TAG: u8 = 11;
 /// Wersja 2 (22e) ma na końcu komentarz.
 const ENUM_VERSION: u8 = 3;
 /// Wersja 2 (22e) ma na końcu komentarze domeny i jej warunków.
 const DOMAIN_VERSION: u8 = 3;
-const TYPE_KIND_ENUM: u8 = 1;
-const TYPE_KIND_DOMAIN: u8 = 2;
+pub(super) const TYPE_KIND_ENUM: u8 = 1;
+pub(super) const TYPE_KIND_DOMAIN: u8 = 2;
 /// Typ złożony (0.12.0, 24b, format 28).
-const TYPE_KIND_COMPOSITE: u8 = 3;
+pub(super) const TYPE_KIND_COMPOSITE: u8 = 3;
 const COMPOSITE_VERSION: u8 = 2;
 /// Zakres użytkownika i jego wielozakres (0.14.0, 26f2, format 30).
-const TYPE_KIND_RANGE: u8 = 4;
-const TYPE_KIND_MULTIRANGE: u8 = 5;
+pub(super) const TYPE_KIND_RANGE: u8 = 4;
+pub(super) const TYPE_KIND_MULTIRANGE: u8 = 5;
 const RANGE_VERSION: u8 = 1;
 /// Typ z rozszerzenia (0.15.0, 27e, format 31).
-const TYPE_KIND_BASE: u8 = 6;
+pub(super) const TYPE_KIND_BASE: u8 = 6;
 const BASE_VERSION: u8 = 1;
 /// Flagi domeny w katalogu (`TYPE_TAG`).
 const DOMAIN_NOT_NULL: u8 = 1;
@@ -1254,7 +1254,7 @@ impl Table {
     }
 
     /// Miejsca na numery, zawsze w tej samej kolejności: tak leżą w pliku.
-    fn oids(&mut self) -> Vec<&mut u32> {
+    pub(super) fn oids(&mut self) -> Vec<&mut u32> {
         let mut out = vec![&mut self.oid];
         if !self.primary_key.is_empty() {
             out.extend(&mut self.pk_oids);
@@ -1657,7 +1657,7 @@ fn split_key(key: &[u8], tag: u8) -> Result<(&str, &[u8])> {
 }
 
 /// Rozdziela klucz `[tag] <schemat> \0 <nazwa>` na `(schemat, nazwa)`.
-fn entry_pair(key: &[u8], tag: u8) -> Result<(&str, &str)> {
+pub(super) fn entry_pair(key: &[u8], tag: u8) -> Result<(&str, &str)> {
     let (schema, rest) = split_key(key, tag)?;
     let name = std::str::from_utf8(rest).map_err(|_| Error::Corruption("invalid name in the catalog".into()))?;
     Ok((schema, name))
@@ -1698,7 +1698,7 @@ pub fn load_schemas(pager: &mut dyn PageRead) -> Result<Vec<String>> {
 }
 
 /// Upewnia się, że jawna lista schematów (`[9]`) istnieje w katalogu; dla plików sprzed formatu 25 dopisuje `public`.
-fn ensure_schema_list<P: PageWrite>(pager: &mut P) -> Result<()> {
+pub(super) fn ensure_schema_list<P: PageWrite>(pager: &mut P) -> Result<()> {
     let mut cat = BTree::new(&mut *pager, Root::Catalog);
     if cat.get(SCHEMA_MARKER)?.is_none() {
         cat.insert(SCHEMA_MARKER, &[1])?;
@@ -1710,7 +1710,7 @@ fn ensure_schema_list<P: PageWrite>(pager: &mut P) -> Result<()> {
 }
 
 /// `[1][komentarz]` w starszych plikach i przy pierwszym `public` (ma stały numer), `[2][numer u32][komentarz]` przy pozostałych.
-fn schema_entry(name: &str, data: &[u8]) -> Result<(u32, Comment)> {
+pub(super) fn schema_entry(name: &str, data: &[u8]) -> Result<(u32, Comment)> {
     let corrupt = || Error::Corruption(format!("malformed catalog entry of schema \"{name}\""));
     let mut r = Reader(data);
     let oid = match r.u8()? {
@@ -1730,7 +1730,7 @@ pub fn schema_info<P: PageRead>(pager: P, name: &str) -> Result<(u32, Comment)> 
     schema_entry(name, data.as_deref().unwrap_or(&[1]))
 }
 
-fn save_schema<P: PageWrite>(pager: &mut P, name: &str, oid: u32, comment: &Comment) -> Result<()> {
+pub(super) fn save_schema<P: PageWrite>(pager: &mut P, name: &str, oid: u32, comment: &Comment) -> Result<()> {
     let text = comment.as_deref().unwrap_or_default().as_bytes();
     let value = if oid == PUBLIC_OID && name == DEFAULT_SCHEMA { [&[1], text].concat() } else { [&[2], &oid.to_le_bytes()[..], text].concat() };
     BTree::new(&mut *pager, Root::Catalog).insert(&[SCHEMA_MARKER, name.as_bytes()].concat(), &value)?;
@@ -2667,7 +2667,18 @@ pub fn decode_table(name: &str, data: &[u8]) -> Result<Table> {
     Ok(t)
 }
 
-fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Result<Table> {
+pub(super) fn decode_table_with_collations(schema: &str, name: &str, data: &[u8], pager: &mut dyn PageRead) -> Result<Table> {
+    let lookup = CatalogCollations::with_schema(pager, schema);
+    decode_table_in(schema, name, data, Some(&lookup))
+}
+
+pub(super) fn save_table_raw<P: PageWrite>(pager: &mut P, t: &mut Table) -> Result<()> {
+    BTree::new(&mut *pager, Root::Catalog).insert(&obj_key(TABLE_TAG, &t.schema, &t.name), &encode_table(t))?;
+    pager.header_mut().schema_version += 1;
+    Ok(())
+}
+
+pub(super) fn decode_table_in(schema: &str, name: &str, data: &[u8], lookup: Option<&dyn Lookup>) -> Result<Table> {
     let corrupt = || Error::Corruption(format!("malformed catalog entry of table \"{name}\""));
     let mut r = Reader(data);
     let version = r.u8()?;
@@ -3489,7 +3500,7 @@ impl Sequence {
     }
 }
 
-fn state_key(id: u32) -> Vec<u8> {
+pub(super) fn state_key(id: u32) -> Vec<u8> {
     [&[5], &id.to_be_bytes()[..]].concat()
 }
 
@@ -3787,7 +3798,7 @@ impl View {
     }
 
     /// Jak [`Table::oids`].
-    fn oids(&mut self) -> Vec<&mut u32> {
+    pub(super) fn oids(&mut self) -> Vec<&mut u32> {
         std::iter::once(&mut self.oid).chain(trigger_oids(&mut self.triggers)).collect()
     }
 
@@ -3962,7 +3973,7 @@ fn encode_policy(v: &View, p: &Policy) -> Vec<u8> {
     out
 }
 
-fn decode_policy(name: &str, data: &[u8]) -> Result<View> {
+pub(super) fn decode_policy(name: &str, data: &[u8]) -> Result<View> {
     let corrupt = || Error::Corruption("malformed catalog entry of a row security policy".into());
     if PolicyName::of("", name).is_none_or(|p| p.schema.is_empty() || p.table.is_empty() || p.policy.is_empty() || p.policy.contains('\0')) {
         return Err(corrupt());
@@ -4252,7 +4263,7 @@ fn read_aggregate(r: &mut Reader) -> Result<Definition> {
     Ok(Definition { state, transition, strict: flags & 1 != 0, finish, init })
 }
 
-fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
+pub(super) fn decode_function(key: &[u8], data: &[u8]) -> Result<Function> {
     let corrupt = || Error::Corruption("malformed catalog entry of a function".into());
     let (schema, rest) = split_key(key, FUNCTION_TAG).map_err(|_| corrupt())?;
     let end = rest.iter().position(|b| *b == 0).ok_or_else(corrupt)?;
@@ -4412,7 +4423,7 @@ pub fn drop_function<P: PageWrite>(pager: &mut P, f: &Function) -> Result<()> {
 
 // ---------------------------------------------------------------- typy użytkownika (ENUM)
 
-fn type_id_key(id: u32) -> [u8; 5] {
+pub(super) fn type_id_key(id: u32) -> [u8; 5] {
     let mut k = [0u8; 5];
     k[0] = TYPE_ID_TAG;
     k[1..].copy_from_slice(&id.to_be_bytes());
@@ -4434,7 +4445,7 @@ fn encode_enum(def: &EnumDef, oid: u32) -> Vec<u8> {
     out
 }
 
-fn decode_enum(schema: &str, name: &str, data: &[u8]) -> Result<EnumDef> {
+pub(super) fn decode_enum(schema: &str, name: &str, data: &[u8]) -> Result<EnumDef> {
     let corrupt = || Error::Corruption(format!("malformed catalog entry of type \"{name}\""));
     let mut r = Reader(data);
     let version = r.u8()?;
@@ -4524,7 +4535,7 @@ fn encode_domain(def: &mut DomainDef) -> Vec<u8> {
     out
 }
 
-fn decode_domain_raw(schema: &str, name: &str, data: &[u8]) -> Result<DomainDef> {
+pub(super) fn decode_domain_raw(schema: &str, name: &str, data: &[u8]) -> Result<DomainDef> {
     let corrupt = || Error::Corruption(format!("malformed catalog entry of domain \"{name}\""));
     let mut r = Reader(data);
     let version = r.u8()?;
@@ -4724,7 +4735,7 @@ fn encode_composite(def: &CompositeDef, oid: u32) -> Vec<u8> {
     out
 }
 
-fn decode_composite(schema: &str, name: &str, data: &[u8]) -> Result<CompositeDef> {
+pub(super) fn decode_composite(schema: &str, name: &str, data: &[u8]) -> Result<CompositeDef> {
     let corrupt = || Error::Corruption(format!("malformed catalog entry of type \"{name}\""));
     let mut r = Reader(data);
     let version = r.u8()?;
@@ -4816,7 +4827,7 @@ fn encode_range(def: &mut RangeDef) -> Vec<u8> {
     out
 }
 
-fn decode_range<P: PageRead + ?Sized>(pager: &mut P, schema: &str, name: &str, data: &[u8]) -> Result<RangeDef> {
+pub(super) fn decode_range<P: PageRead + ?Sized>(pager: &mut P, schema: &str, name: &str, data: &[u8]) -> Result<RangeDef> {
     let corrupt = || Error::Corruption(format!("malformed catalog entry of type \"{name}\""));
     let mut r = Reader(data);
     if r.u8()? != RANGE_VERSION || r.u8()? != TYPE_KIND_RANGE {
@@ -4902,7 +4913,7 @@ pub fn move_range<P: PageWrite>(pager: &mut P, old: &RangeDef, multi: bool, sche
 }
 
 /// `[wersja][rodzaj 6][który typ u8][komentarz][oid u32]`.
-fn decode_base(schema: &str, name: &str, data: &[u8]) -> Result<BaseDef> {
+pub(super) fn decode_base(schema: &str, name: &str, data: &[u8]) -> Result<BaseDef> {
     let corrupt = || Error::Corruption(format!("malformed catalog entry of type \"{name}\""));
     let mut r = Reader(data);
     if r.u8()? != BASE_VERSION || r.u8()? != TYPE_KIND_BASE {

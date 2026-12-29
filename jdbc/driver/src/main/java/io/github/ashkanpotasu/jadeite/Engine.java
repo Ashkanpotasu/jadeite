@@ -12,7 +12,7 @@ import java.util.function.Consumer;
  */
 interface Engine {
     /** Wersja protokołu – musi być równa {@code PROTOCOL} w {@code ffi/src/lib.rs} (biblioteka natywna i TCP). */
-    int PROTOCOL = 28;
+    int PROTOCOL = 29;
 
     /** Flaga {@link #execute}: zapytanie {@code DatabaseMetaData} (widoki zmaterializowane w {@code information_schema}). */
     int CATALOG = 1;
@@ -150,6 +150,11 @@ interface Engine {
 
     /** Czyszczenie archiwum WAL; zwraca liczbę usuniętych segmentów. */
     long pruneArchive(byte[] request) throws SQLException;
+
+    /** Odzyskuje dane z uszkodzonego pliku bazy do nowego pliku; domyślnie niedostępne po TCP. */
+    default Wire.Reader recover(byte[] request) throws SQLException {
+        throw new java.sql.SQLFeatureNotSupportedException("recover is not supported over TCP", "0A000");
+    }
 
     /**
      * Sprawdzenie, że połączenie żyje ({@code Connection.isValid}); silnik lokalny zawsze odpowiada {@code true}. {@code timeout} w
