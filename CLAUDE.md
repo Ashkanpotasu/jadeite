@@ -18,7 +18,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (30 grudnia 2026): 0.17.1 zatwierdzone przez właściciela do publikacji w Maven Central (tag `v0.17.1` na `178dade`; poprawka `ORDER BY` przy JOIN-ie przelanym na dysk, krok 30a). Wersje w repozytorium: `1.0.0-SNAPSHOT` (Java) i `1.0.0` (crate-y), format `32`, protokół `29`. Następny etap: sprawdzenie `0.17.1` w prawdziwych aplikacjach i zbieranie poprawek do wydania `1.0.0`.
+Stan (31 grudnia 2026): 0.17.2 przygotowane do wydania (właściciel zlecił je 31 grudnia 2026): crate-y mają na czas wydania wersję `0.17.2`, pom-y `1.0.0-SNAPSHOT`, format `32`, protokół `29`. **Po publikacji:** crate-y z powrotem na `1.0.0`, sekcja `## [1.0.0] – unreleased` w `CHANGELOG.md`, potem krótsza powtórka prób 30d–30h i `1.0.0`.
 **Decyzje z kroku `29a`** (właściciel, 29 grudnia 2026):
 - `A1`: `Options`, `BackupOptions`, `RestoreOptions` (i pozostałe typy wyników/błędów/opcji) mają `#[non_exhaustive]` + płynne metody buildera (`new()` i settery), pola pozostają `pub`.
 - `A2`: dodane `JadeiteDataSource` (`javax.sql.DataSource`), `JadeiteServer.builder(port, dir)` (w miejsce konstruktora 6-argumentowego; `JadeiteServer(int, Path)` zostaje) oraz 1-argumentowe `JadeiteConnection.importDump(InputStream)`.
@@ -138,6 +138,7 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 | 0.16.0 (29 grudnia 2026) | przelewanie na dysk (`work_mem`, `maintenance_work_mem`), równoległa budowa HNSW w pamięci, skompresowane listy kluczy GIN, strumieniowe BLOB-y, `CREATE/DROP INDEX CONCURRENTLY` (format 32, protokół 28) |
 | 0.17.0 (30 grudnia 2026) | stabilizacja publicznego API Rusta i Javy przed 1.0 (`#[non_exhaustive]` i buildery, `JadeiteDataSource`, `JadeiteServer.builder`, `importDump(InputStream)`), `concurrentWrites=false` domyślnie w `1.0.0`, długi fuzzing, odzyskiwanie uszkodzonych plików `.jdt` (`recover`, `JadeiteRecover`), gwarancje stabilności `1.x` (format 32, protokół 29) |
 | 0.17.1 (30 grudnia 2026) | poprawka kolejności `ORDER BY` przy JOIN-ie przelanym na dysk, `recover` ratuje strony pod uszkodzonym węzłem, pliki tymczasowe znikają po zabiciu procesu (format 32, protokół 29) |
+| 0.17.2 (31 grudnia 2026) | `recover` zachowuje właścicieli i uprawnienia, szybsze czytanie wyników przez JDBC (format 32, protokół 29) |
 
 ### Kroki wersji 0.6.0 i 0.7.0
 

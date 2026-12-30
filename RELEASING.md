@@ -67,6 +67,7 @@ Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https
 
 | Wersja | Data | Uwagi |
 |---|---|---|
+| 0.17.2 | 31 grudnia 2026 | `recover` zachowuje właścicieli i uprawnienia (gubiły je 0.17.0 i 0.17.1), szybsze czytanie wyników przez JDBC (wolniejsze od 0.16.0) (format 32, protokół 29) |
 | 0.17.1 | 30 grudnia 2026 | poprawka kolejności `ORDER BY` przy JOIN-ie przelanym na dysk (błąd w 0.16.0 i 0.17.0), `recover` ratuje strony pod uszkodzonym węzłem, pliki tymczasowe znikają po zabiciu procesu (format 32, protokół 29) |
 | 0.17.0 | 30 grudnia 2026 | stabilizacja publicznego API Rusta i Javy przed 1.0 (`#[non_exhaustive]` i buildery, `JadeiteDataSource`, `JadeiteServer.builder`, `importDump(InputStream)`), `concurrentWrites=false` domyślnie w `1.0.0`, długi fuzzing, odzyskiwanie uszkodzonych plików `.jdt` (`jadeite::recover`, `JadeiteDriver.recover`, `JadeiteRecover`), gwarancje stabilności `1.x` (format 32, protokół 29) |
 | 0.16.0 | 29 grudnia 2026 | przelewanie na dysk (`work_mem`, `maintenance_work_mem`), równoległa budowa HNSW w pamięci, skompresowane listy kluczy GIN, strumieniowe BLOB-y, `CREATE/DROP INDEX CONCURRENTLY` (format 32, protokół 28) |
@@ -86,8 +87,8 @@ Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https
 | 0.2.0 | 11 grudnia 2026 | baza w pamięci, savepointy, `TRUNCATE`, widoki (zapis przez widoki, widoki zmaterializowane), podpowiedzi w błędach |
 | 0.1.0 | 11 grudnia 2026 | pierwsze wydanie: fazy 1–8, sterownik JDBC z Hibernate, Flyway i Liquibase |
 
-Limit Maven Central dla `io.github.ashkanpotasu` (od 29 grudnia 2026, wyjątek dla projektów open source; wcześniej 300 MB): **16 wydań, 700 MB i 1000 plików miesięcznie**; jedno wydanie ma ok. 60 MB (0.17.0; 0.1.0 miało 14 MB, 0.9.0 31 MB, 0.13.0 46 MB), limit liczy się
-od nowa co miesiąc. W grudniu 2026 wydania 0.1.0–0.12.0 zajęły 284,5 MB (zsumowane z `repo1.maven.org`), a 0.13.0 ok. 46 MB, razem ok. 330 MB: portal przyjął je mimo przekroczenia limitu. Do 30 grudnia 2026 wyszło 17 wydań (0.1.0–0.17.0), czyli o jedno więcej niż limit, a 0.17.1 było osiemnaste: portal przyjął je mimo limitu. Zmiana limitu: `central-support@sonatype.com`. Tag `v0.6.0` leży na osobnej gałęzi, nie na `main`, bo `main` miał już wtedy nowe funkcje.
+Limit Maven Central dla `io.github.ashkanpotasu` (od 31 grudnia 2026, wyjątek dla projektów open source; wcześniej 16 wydań): **22 wydania, 700 MB i 1000 plików miesięcznie**; jedno wydanie ma ok. 60 MB (0.17.0; 0.1.0 miało 14 MB, 0.9.0 31 MB, 0.13.0 46 MB), limit liczy się
+od nowa co miesiąc. W grudniu 2026 osiemnaście wydań (0.1.0–0.17.1) zajęło 617 MB (zsumowane z `repo1.maven.org`), więc 0.17.2 (ok. 60 MB) jest ostatnim, które mieści się w tym miesiącu. Zmiana limitu: `central-support@sonatype.com`. Tag `v0.6.0` leży na osobnej gałęzi, nie na `main`, bo `main` miał już wtedy nowe funkcje.
 
 ## Platformy
 

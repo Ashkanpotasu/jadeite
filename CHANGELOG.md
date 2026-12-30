@@ -6,7 +6,14 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
-## [1.0.0] – unreleased
+## [0.17.2] – 2026-12-31
+
+**Upgrading from 0.17.1:** replace the JAR; the file format (32), the internal protocol (29) and the public API are unchanged. Recommended for everyone who recovers damaged
+databases with roles, and for faster reads through JDBC.
+
+### Changed
+
+- **`SELECT DISTINCT`** is about 7% faster when the result fits into `work_mem`.
 
 ### Fixed
 
@@ -1254,6 +1261,7 @@ First public release.
   Flyway 12+ and Liquibase 5+ plugins, all inside the driver JAR.
 - **Tested** with a Spring Boot application using Hibernate with Flyway, and the same application with Liquibase.
 
+[0.17.2]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.17.2
 [0.17.1]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.17.1
 [0.17.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.17.0
 [0.16.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.16.0

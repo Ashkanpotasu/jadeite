@@ -2475,3 +2475,9 @@ Cały zestaw testów na kopiach repozytorium ze zmienioną jedną wartością do
 - **Test** `handlesOfALongResultAreReleased` (`LobTest`): 4400 dużych wartości w jednym wyniku, więcej niż limit otwartych uchwytów (4096); bez zwalniania porcji pada (sprawdzone).
 - **Dlaczego nikt tego nie zauważył**: przy 0.16.0 i 0.17.x mierzony był tylko silnik w Ruście (`bench.rs`), a nie droga przez JDBC. Zasada dopisana w `CLAUDE.md`.
 - Wobec 0.14.0 pełny odczyt jest nadal o 7% wolniejszy (ok. 3–4% przyszło z 0.15.0). Nieszukane dalej.
+
+## 30i: Wydanie 0.17.2 (31 grudnia 2026, Claude)
+
+- **0.17.2** = 0.17.1 z poprawkami z 30c (`DISTINCT`), 30f (`recover` gubiło właścicieli i uprawnienia) i 30g (wolniejsze czytanie przez JDBC). Zgodnie z planem do 1.0.0: poważny błąd idzie najpierw do 0.17.x.
+- **Sprawdzone**: Rust 1145 testów w release i w debug, clippy na trzech systemach bez ostrzeżeń, Java 275 + 54 + 22 (Spring Boot 4), to samo z `-Dboot3`, 275 z `-Dboot2`, Flyway 8.0; `schema_changes` 200 rund (ziarna 302100, 302200, 302300, 302400); `scripts/compat/run.sh` dla 18 wersji bez różnic.
+- **Zależności**: tylko `proc-macro2` i `syn` (używane przy kompilacji), `cargo audit` bez uwag, dane stref bez zmian.

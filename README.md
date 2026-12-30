@@ -33,7 +33,7 @@ Java 17 or newer, on Linux, macOS or Windows (x64 and arm64):
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.17.1</version>
+    <version>0.17.2</version>
 </dependency>
 ```
 
@@ -68,7 +68,7 @@ The crate is not on crates.io yet:
 
 ```toml
 [dependencies]
-jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.17.1" }
+jadeite = { git = "https://github.com/Ashkanpotasu/jadeite", tag = "v0.17.2" }
 ```
 
 ```rust
@@ -111,7 +111,7 @@ See [all limitations](https://ashkanpotasu.github.io/jadeite/limitations/).
 
 ## Performance
 
-The same JDBC code on 1 million rows, development version of Jadeite 1.0.0 on a MacBook Air (Apple M5), operations per second:
+The same JDBC code on 1 million rows, Jadeite 0.17.2 on a MacBook Air (Apple M5), operations per second:
 
 | Operation | Jadeite | H2 | SQLite |
 |---|---|---|---|
