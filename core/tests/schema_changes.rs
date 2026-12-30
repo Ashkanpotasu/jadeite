@@ -556,7 +556,8 @@ fn names(s: &Session) -> Names {
         dictionaries: list("SELECT nspname || '.' || quote_ident(dictname) FROM pg_ts_dict JOIN pg_namespace n ON n.oid = dictnamespace WHERE nspname <> 'pg_catalog' ORDER BY 1"),
         operators: list("SELECT nspname || '.' || oprname || ' (' || CASE oprleft WHEN 0 THEN 'NONE' ELSE format_type(oprleft, NULL) END || ', ' || format_type(oprright, NULL) || ')' \
             FROM pg_operator JOIN pg_namespace n ON n.oid = oprnamespace WHERE nspname <> 'pg_catalog' ORDER BY 1"),
-        natives: list("SELECT nspname || '.' || quote_ident(proname) FROM pg_proc JOIN pg_namespace n ON n.oid = pronamespace WHERE prolang = 13 AND nspname <> 'pg_catalog' \
+        // bez zmiennych: widok z `pgp_sym_encrypt` (losowa sól) przy każdym odczycie wygląda inaczej
+        natives: list("SELECT nspname || '.' || quote_ident(proname) FROM pg_proc JOIN pg_namespace n ON n.oid = pronamespace WHERE prolang = 13 AND provolatile <> 'v' AND nspname <> 'pg_catalog' \
             AND (pronargs = 0 OR proargtypes[0] = 25 AND pronargs < 3 AND proargtypes[pronargs - 1] = 25) ORDER BY 1"),
         sequences: list(&format!("SELECT sequence_schema || '.' || sequence_name FROM information_schema.sequences WHERE sequence_schema {user} ORDER BY 1")),
     }

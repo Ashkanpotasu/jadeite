@@ -2383,3 +2383,24 @@ Bez zmiany formatu pliku (`32`), protokołu (`29`) ani nowych zależności.
   - `jdbc/mvnw -f jdbc/pom.xml test -Djadeite.native.skip=true` – `BUILD SUCCESS` (wszystkie 5 modułów);
   - `jdbc/mvnw -f jdbc/driver/pom.xml test -Pboot3 -Dtest=JooqGeneratorTest -Djadeite.native.skip=true` – `3/3`, `BUILD SUCCESS`;
   - `jdbc/mvnw -f jdbc/driver/pom.xml javadoc:javadoc -Djadeite.native.skip=true` – `BUILD SUCCESS`.
+
+## 30a: Niezależny audyt 0.16.0 i 0.17.0 (30 grudnia 2026, Claude)
+
+Bez zmiany formatu pliku (`32`) i protokołu (`29`). Przegląd kodu z kroków 28a–29e i próby na żywym silniku.
+
+- **Błąd w wydanych 0.16.0 i 0.17.0: zła kolejność `ORDER BY` przy JOIN-ie.** Planer pomija sortowanie, gdy kolejność daje pierwsza tabela (18s), a złączenie przelane na dysk
+  (Grace Hash Join, 28a) miesza wiersze między partycjami. Bez `LIMIT` wiersze były pomieszane, z `LIMIT` wracały nie te. Teraz `Query::start` woła `State::keep_order`, a takie
+  złączenie numeruje lewe wiersze i na końcu układa wynik według numerów (`GraceJoin::sorted`, `Right::Sorted`). Testy 28a porównywały wyniki JOIN-ów po posortowaniu, więc tego nie widziały.
+  Test: `joins_keep_the_order_of_the_first_table` (na starym kodzie pada od razu).
+- **`recover` gubił zdrowe strony pod uszkodzonym węzłem.** Próba: uszkodzona po kolei każda strona pliku z dwiema tabelami po 20 000 wierszy; utrata korzenia tabeli kosztowała 20 000 wierszy, strony 0 –
+  wszystkie wpisy klucz–wartość. Nowy moduł `sql/recover/orphans.rs`: po przejściu drzew przegląda cały plik, a zdrowy liść bez drogi oddaje tabeli, do której pasuje jako jedynej (każdy wpis jest jej
+  poprawnym wierszem, a klucze trafiają w przerwę między już odzyskanymi). Wpisy klucz–wartość tylko, gdy nic innego nie może być ich właścicielem. Po zmianie jedna strona kosztuje najwyżej to, co na niej leżało.
+  Skan nie wychodzi już za `page_count` z nagłówka, gdzie mogą leżeć strony niezatwierdzonej transakcji (17c). Testy: `damaged_tree_nodes_lose_no_rows`, `rows_of_look_alike_tables_are_never_mixed`.
+- **Pliki tymczasowe** (`scratch.rs`, wspólne dla `spill.rs` i `blob.rs`) kasuje system, także po zabiciu procesu (Unix: plik od razu traci nazwę; Windows: `FILE_FLAG_DELETE_ON_CLOSE`).
+- **Bez uwag:** listy GIN, `CREATE INDEX CONCURRENTLY` (ok. 2000 budów przy 2 mln transakcji z 4 wątków, z `concurrentWrites` i bez), HNSW (trafność 0,976 w pamięci i z przelewem), strumieniowe BLOB-y, API Rusta i Javy.
+- **Nowy rodzaj próby:** cały zestaw testów na kopii repozytorium z `work_mem = 64kB` i `maintenance_work_mem = 1MB` jako wartościami domyślnymi (poza testem samych wartości domyślnych padły tylko dwa, oba przez błąd z kolejnością),
+  i drugi z `concurrent_writes` włączonym domyślnie (padły tylko dwa testy, które sprawdzają zachowanie bez tej opcji).
+- **Aplikacje** (pierwsza taka próba od 0.14.0; 0.15.0–0.17.0 jej nie miały): KZ-Stargard 392/392, JPetStore 98/98 (z wyłączonym strażnikiem Javy 8), RealWorld 68/68, Quarkus 3 i 4, Micronaut, Spring Data JDBC, Jdbi i jOOQ (znany wyjątek po stronie jOOQ: `Duration`). Pagila: 482 instrukcje
+  i 122 209 wierszy, nic nie pominięte. JAR 0.17.0 z Maven Central pokazał na niej błąd z kolejnością (przy `work_mem = 64kB` lista płatności nieposortowana, a z `LIMIT 200` inne wiersze), nowa wersja nie. Pliki 0.17.0 i nowej wersji otwierają się w obie strony.
+- **Ziarna**: `schema_changes` 301100, 301200, 301300, 301400 (po 50 rund), `differential` 301500 (400 rund), `corruption` 301600, `recover` 1500 rund.
+- **Poprawiony test `schema_changes.rs`**: ziarna 301103 i 301242 wstawiły do widoku `pgp_sym_encrypt`, która szyfruje za każdym razem inaczej (losowa sól), a test porównuje dwa odczyty widoku. Losowane są teraz tylko funkcje rozszerzeń, które nie są `VOLATILE`; wszystkie cztery ziarna przechodzą.

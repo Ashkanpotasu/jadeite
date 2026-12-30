@@ -538,6 +538,11 @@ const OFF_EMPTY: usize = 56;
 const OFF_COUNT: usize = 64;
 const OFF_MAP: usize = 72;
 
+/// Korzeń drzewa „klucz wiersza → węzeł” ze strony głównej; `None`, gdy to nie jest strona główna indeksu.
+pub(crate) fn map_in_meta(page: &PageBuf) -> Option<PageId> {
+    (page[OFF_TYPE] == PageType::HnswMeta as u8).then(|| get_u64(&page[..], OFF_MAP))
+}
+
 const OFF_SLOT_COUNT: usize = 6;
 const OFF_START: usize = 16;
 const OFF_DEAD: usize = 18;

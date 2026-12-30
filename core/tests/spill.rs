@@ -471,3 +471,52 @@ fn interrupt_during_spilled_sort_and_join() {
     let leftovers = own_spill_files();
     assert!(leftovers.is_empty(), "leftover spill files after interrupt: {leftovers:?}");
 }
+
+/// ORDER BY z indeksu pierwszej tabeli JOIN-a: gdy złączenie przelewa się na dysk, nie może zgubić tej kolejności (0.16.0 i 0.17.0
+/// zwracały wtedy pomieszane wiersze, a z LIMIT nie te, co trzeba). Zapytania są losowe, a kolumny z ORDER BY porównywane po kolei.
+#[test]
+fn joins_keep_the_order_of_the_first_table() {
+    let _guard = TEMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let db = Db::memory().unwrap();
+    let s = db.session();
+    for sql in [
+        "CREATE TABLE a (id int PRIMARY KEY, k int, m int, t text)",
+        "CREATE TABLE b (x int, y text)",
+        "CREATE TABLE c (x int, z text)",
+        "INSERT INTO a SELECT g, CASE WHEN g % 11 <> 0 THEN (g * 7919) % 2503 END, g % 40, 'a' || g FROM generate_series(1, 2500) g",
+        "INSERT INTO b SELECT (g * 31) % 2503, repeat('y', 40) || g FROM generate_series(1, 2600) g",
+        "INSERT INTO c SELECT CASE WHEN g % 9 <> 0 THEN g % 1200 END, repeat('z', 50) || g FROM generate_series(1, 2000) g",
+        "CREATE INDEX a_m ON a (m, id)",
+        "CREATE INDEX a_k ON a (k)",
+    ] {
+        s.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let mut state = 0x1616_2026_1230_0001u64;
+    let mut pick = |n: u64| {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D) % n
+    };
+    let mut complete = 0;
+    for _ in 0..if cfg!(debug_assertions) { 25 } else { 80 } {
+        let (keys, order) = [
+            ("a.id", "a.id"), ("a.id", "a.id DESC"), ("a.m, a.id", "a.m, a.id"), ("a.m, a.id", "a.m DESC, a.id DESC"), ("a.k", "a.k"),
+        ][pick(5) as usize];
+        let left = |n| if n == 0 { "LEFT " } else { "" };
+        let mut from = format!("a {}JOIN b ON b.x = a.k", left(pick(2)));
+        if pick(2) == 0 {
+            from += &format!(" {}JOIN c ON c.x = a.id", left(pick(2)));
+        }
+        let filter = ["", " WHERE a.id > 300", " WHERE a.m < 30", " WHERE length(b.y) > 41"][pick(4) as usize];
+        let limit = ["", "", " LIMIT 40", " LIMIT 700 OFFSET 150", " FETCH FIRST 9 ROWS WITH TIES"][pick(5) as usize];
+        // tylko klucze sortowania: wiersze o równych kluczach mogą stać w dowolnej kolejności
+        same_ordered(&s, &format!("SELECT {keys} FROM {from}{filter} ORDER BY {order}{limit}"));
+        if limit.is_empty() {
+            let wide = format!("SELECT {keys}, a.t, b.y FROM {from}{filter} ORDER BY {order}");
+            same_sorted(&s, &wide);
+            complete += 1;
+        }
+    }
+    assert!(complete > 5);
+}

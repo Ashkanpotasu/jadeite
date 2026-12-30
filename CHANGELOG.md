@@ -8,6 +8,20 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [1.0.0] – unreleased
 
+### Changed
+
+- **Offline recovery finds rows below a damaged tree node.** A single damaged page near the root of a table used to cost every row below it,
+  up to the whole table. `recover` now scans the file for intact pages that no longer have a path leading to them and returns their rows to the
+  right table, so one damaged page costs only what was stored on it. When page 0 is damaged, key-value entries are found the same way. A page that
+  could belong to more than one table is never guessed at; the report says how many such pages were left out.
+- **Temporary files** (`work_mem`, index builds, large BLOBs) no longer stay on disk when the process is killed.
+
+### Fixed
+
+- **`ORDER BY` with a join could return rows in the wrong order, and with `LIMIT` the wrong rows** (0.16.0 and 0.17.0). It happened when the right side
+  of an `INNER` or `LEFT JOIN` had no usable index and was larger than `work_mem` (4 MB by default), and the sort order came from the primary key or an
+  index of the first table. On 0.16.0 and 0.17.0, `SET work_mem = '1GB'` avoids it.
+
 ## [0.17.0] – 2026-12-30
 
 **Upgrading from 0.16.0:** open the database with 0.17.0; no conversion is needed (file format remains 32, bidirectionally compatible with 0.16.0). Internal FFI/TCP protocol version is bumped to 29 for offline recovery. Review the pre-1.0 Rust and Java API stabilization notes below if you construct options structs directly or use the removed 6-argument `JadeiteServer` constructor.

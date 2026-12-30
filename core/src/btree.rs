@@ -2420,6 +2420,8 @@ pub(crate) fn prefix_end(prefix: &[u8]) -> Bound<Vec<u8>> {
 pub(crate) struct WalkStats {
     pub damaged_pages: u64,
     pub skipped_entries: u64,
+    /// Uszkodzony był węzeł (albo coś, co mogło nim być), więc strony pod nim zostały bez drogi.
+    pub lost_subtree: bool,
 }
 
 /// Sprawdza, czy strona jest poprawnym, niepustym liściem i czy **każdy** jej surowy klucz spełnia predykat `pred`
@@ -2517,21 +2519,27 @@ pub(crate) fn walk_tolerant(
     let mut stack = vec![(root, 0usize)];
     let mut buf = Box::new([0u8; PAGE_SIZE]);
     let mut entries = Vec::new();
+    // wszystkie liście leżą na jednym poziomie, więc zepsuta strona z tego poziomu nie miała nic pod sobą
+    let (mut leaves_at, mut broken_at) = (None, None::<usize>);
+    let mut broken = |depth: usize| broken_at = Some(broken_at.map_or(depth, |d| d.min(depth)));
     while let Some((id, depth)) = stack.pop() {
         if id == 0 || depth > MAX_DEPTH || !visited.insert(id) {
             if id != 0 && depth > MAX_DEPTH {
                 stats.damaged_pages += 1;
+                broken(0);
             }
             continue;
         }
         if read_page(id, &mut buf).is_err() {
             stats.damaged_pages += 1;
+            broken(depth);
             continue;
         }
         match buf[OFF_TYPE] {
             t if t == PageType::Internal as u8 => {
                 let Ok(l) = Layout::read(&buf, id, INT_HDR) else {
                     stats.damaged_pages += 1;
+                    broken(depth);
                     continue;
                 };
                 let mut children = Vec::with_capacity(l.n + 1);
@@ -2545,6 +2553,7 @@ pub(crate) fn walk_tolerant(
                 }
                 if bad_cells > 0 {
                     stats.damaged_pages += 1;
+                    broken(depth);
                 }
                 for child in children.into_iter().rev() {
                     if child != 0 {
@@ -2553,6 +2562,7 @@ pub(crate) fn walk_tolerant(
                 }
             }
             t if t == PageType::Leaf as u8 => {
+                leaves_at = Some(depth);
                 entries.clear();
                 let mut skipped = 0u64;
                 if extract_leaf_entries(&buf, id, read_page, &mut entries, &mut skipped).is_err() {
@@ -2566,9 +2576,11 @@ pub(crate) fn walk_tolerant(
             }
             _ => {
                 stats.damaged_pages += 1;
+                broken(depth);
             }
         }
     }
+    stats.lost_subtree = broken_at.is_some_and(|d| leaves_at.is_none_or(|l| d < l));
     stats
 }
 

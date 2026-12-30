@@ -7,10 +7,9 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use crate::sync::atomic::{AtomicU64, Ordering as AtomicOrder};
 use crate::sync::{Arc, Mutex};
 
 use super::array::{Array, Dimension};
@@ -40,6 +39,7 @@ use super::xml::Xml;
 use crate::crypto::Cipher;
 use crate::error::{Error, Result};
 use crate::interrupt;
+use crate::scratch;
 
 /// Docelowy rozmiar jednego bloku w pliku tymczasowym.
 const BLOCK_BYTES: usize = 64 * 1024;
@@ -47,8 +47,6 @@ const BLOCK_BYTES: usize = 64 * 1024;
 fn max_fanin(work_mem: usize) -> usize {
     (work_mem / 32_768).clamp(8, 64)
 }
-
-static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(1);
 
 // ---------------------------------------------------------------- szacowanie pamięci
 
@@ -122,24 +120,8 @@ struct TempFile {
 
 impl TempFile {
     fn create() -> Result<TempFile> {
-        let dir = std::env::temp_dir();
-        let pid = std::process::id();
-        loop {
-            let seq = NEXT_FILE_ID.fetch_add(1, AtomicOrder::Relaxed);
-            let path = dir.join(format!("jadeite-spill-{pid}-{seq:x}.tmp"));
-            let mut opts = OpenOptions::new();
-            opts.read(true).write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            match opts.open(&path) {
-                Ok(file) => return Ok(TempFile { file: Some(file), path }),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(Error::Io(e)),
-            }
-        }
+        let (file, path) = scratch::create("spill")?;
+        Ok(TempFile { file: Some(file), path })
     }
 
     fn file(&mut self) -> Result<&mut File> {

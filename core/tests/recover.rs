@@ -670,3 +670,106 @@ fn inheritance_and_view_triggers_survive_recovery() {
     cleanup(&src);
     cleanup(&dst);
 }
+
+/// Uszkadza stronę (`page`), odzyskuje bazę i oddaje wynik razem z otwartą nową bazą.
+fn recovered(original: &[u8], pages: &[usize]) -> (jadeite::Recovered, Db, PathBuf) {
+    let (src, dst) = (temp("lost-src"), temp("lost-dst"));
+    let mut bytes = original.to_vec();
+    pages.iter().for_each(|&p| corrupt_page(&mut bytes, p));
+    std::fs::write(&src, &bytes).unwrap();
+    let stats = recover(&src, &dst, RecoverOptions::new()).unwrap();
+    cleanup(&src);
+    let db = Db::open(&dst).unwrap();
+    db.check_integrity().unwrap();
+    (stats, db, dst)
+}
+
+fn text(db: &Db, sql: &str) -> String {
+    db.query(sql, &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect::<Vec<_>>().join(",")
+}
+
+/// Zepsuty węzeł drzewa nie może zabrać ze sobą zdrowych stron, które leżą pod nim (0.17.0 gubiła wtedy nawet całą tabelę).
+#[test]
+fn damaged_tree_nodes_lose_no_rows() {
+    let base = temp("nodes");
+    cleanup(&base);
+    {
+        let db = Db::open(&base).unwrap();
+        for sql in [
+            "CREATE TABLE a (id int PRIMARY KEY, t text, n int)",
+            "CREATE TABLE b (id bigint PRIMARY KEY, d double precision, s varchar(50) NOT NULL)",
+            "CREATE TABLE p (id int PRIMARY KEY, x text) PARTITION BY RANGE (id)",
+            "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (3001)",
+            "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (3001) TO (9000)",
+            "CREATE TABLE h (v vector(3), note text)",
+            "INSERT INTO a SELECT g, repeat('x', 40) || g, g % 7 FROM generate_series(1, 6000) g",
+            "INSERT INTO b SELECT g, g / 3.0, 'row ' || g FROM generate_series(1, 6000) g",
+            "INSERT INTO p SELECT g, repeat('p', 30) || g FROM generate_series(1, 6000) g",
+            "INSERT INTO h SELECT ARRAY[g, g % 5, 1]::vector, 'note ' || g FROM generate_series(1, 700) g",
+            "CREATE INDEX a_n ON a (n)",
+            "CREATE UNIQUE INDEX b_s ON b (s) INCLUDE (d)",
+            "CREATE INDEX a_words ON a USING gin (to_tsvector('simple', t))",
+            "CREATE INDEX h_v ON h USING hnsw (v vector_l2_ops)",
+        ] {
+            db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        for i in 0..1500u32 {
+            db.put(&i.to_be_bytes(), &[7; 60]).unwrap();
+        }
+        db.close().unwrap();
+    }
+    let original = std::fs::read(&base).unwrap();
+    cleanup(&base);
+
+    let nodes = find_pages(&original, 3); // Internal
+    assert!(nodes.len() >= 9, "za mało węzłów: {nodes:?}");
+    let sums = "SELECT (SELECT count(*) || '/' || sum(id) || '/' || sum(n) FROM a) || ' ' || (SELECT count(*) || '/' || sum(id) FROM b)
+                || ' ' || (SELECT count(*) || '/' || sum(id) FROM p) || ' ' || (SELECT count(*) || '/' || count(DISTINCT note) FROM h)";
+    for page in nodes.iter().copied().chain([0]) {
+        let (stats, db, path) = recovered(&original, &[page]);
+        assert_eq!((stats.rows, stats.rows_skipped, stats.kv_entries, stats.kv_skipped), (18_700, 0, 1500, 0), "strona {page}: {:?}", stats.warnings);
+        assert_eq!(text(&db, sums), "6000/18003000/17998 6000/18003000 6000/18003000 700/700", "strona {page}");
+        assert_eq!(db.iter().count(), 1500);
+        assert_eq!(db.get(&77u32.to_be_bytes()).unwrap(), Some(vec![7; 60]));
+        db.close().unwrap();
+        cleanup(&path);
+    }
+    // wszystkie węzły naraz: tabele nadal da się rozpoznać, a wpisy klucz–wartość już nie, bo mogłyby być z indeksu
+    let (stats, db, path) = recovered(&original, &nodes);
+    assert_eq!((stats.rows, stats.rows_skipped), (18_700, 0), "{:?}", stats.warnings);
+    assert_eq!(text(&db, sums), "6000/18003000/17998 6000/18003000 6000/18003000 700/700");
+    assert_eq!(db.iter().count(), 0);
+    assert!(stats.warnings.iter().any(|w| w.contains("could not be assigned")), "{:?}", stats.warnings);
+    db.close().unwrap();
+    cleanup(&path);
+}
+
+/// Dwie takie same tabele bez węzłów: program nie zgaduje, której są wiersze, tylko o tym mówi.
+#[test]
+fn rows_of_look_alike_tables_are_never_mixed() {
+    let base = temp("twins");
+    cleanup(&base);
+    {
+        let db = Db::open(&base).unwrap();
+        for t in ["one", "two"] {
+            db.execute(&format!("CREATE TABLE {t} (id int PRIMARY KEY, who text)"), &[]).unwrap();
+            db.execute(&format!("INSERT INTO {t} SELECT g, '{t}' || repeat('.', 50) FROM generate_series(1, 3000) g"), &[]).unwrap();
+        }
+        db.close().unwrap();
+    }
+    let original = std::fs::read(&base).unwrap();
+    cleanup(&base);
+    let nodes = find_pages(&original, 3);
+    let wrong = "SELECT (SELECT count(*) FROM one WHERE who NOT LIKE 'one%') + (SELECT count(*) FROM two WHERE who NOT LIKE 'two%')";
+    for lost in nodes.iter().map(|&n| vec![n]).chain([nodes.clone()]) {
+        let (stats, db, path) = recovered(&original, &lost);
+        assert_eq!(text(&db, wrong), "0", "{lost:?}");
+        if lost.len() == 1 {
+            assert_eq!(stats.rows, 6000, "{lost:?}: {:?}", stats.warnings);
+        } else {
+            assert!(stats.warnings.iter().any(|w| w.contains("could not be assigned")), "{:?}", stats.warnings);
+        }
+        db.close().unwrap();
+        cleanup(&path);
+    }
+}

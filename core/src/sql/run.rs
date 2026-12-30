@@ -1067,6 +1067,8 @@ struct JoinState {
     matched: Vec<bool>,
     /// Pozycja w niedopasowanych prawych wierszach, gdy lewa strona się skończyła.
     tail: Option<Tail>,
+    /// Ktoś wyżej liczy na to, że wynik ma kolejność lewych wierszy ([`State::keep_order`]).
+    in_order: bool,
 }
 
 enum Tail {
@@ -1108,10 +1110,14 @@ enum Right {
     Spilled(Box<spill::SpillList>),
     /// Grace Hash Join na dysku (dla złączeń z równością).
     Grace(Box<GraceJoin>),
+    /// Gotowy wynik takiego złączenia, ułożony z powrotem w kolejności lewych wierszy ([`JoinState::in_order`]).
+    Sorted(spill::SortStream),
 }
 
 struct GraceCurrent {
     row: Vec<Value>,
+    /// Numer lewego wiersza ([`GraceJoin::numbered`]).
+    seq: i64,
     hits: Arc<[usize]>,
     at: usize,
     matched: bool,
@@ -1141,9 +1147,27 @@ struct GraceJoin {
     right_nulls: Option<spill::SpillListReader>,
     active: Option<GraceActive>,
     phase: GracePhase,
+    /// Każdy lewy wiersz ma na końcu dopisany swój numer (tylko INNER i LEFT).
+    numbered: bool,
+    /// Numer lewego wiersza, z którego powstał ostatnio zwrócony.
+    seq: i64,
 }
 
 impl GraceJoin {
+    /// Zdejmuje numer z lewego wiersza czytanego z dysku.
+    fn number(numbered: bool, row: &mut Vec<Value>) -> i64 {
+        if numbered { row.pop().and_then(|v| v.as_i64()).unwrap_or_default() } else { 0 }
+    }
+
+    /// Podział na partycje miesza wiersze, więc układa cały wynik według numerów lewych wierszy.
+    fn sorted(mut self, j: &Join, cx: &Cx) -> Result<spill::SortStream> {
+        let mut sorter = spill::ExternalSorter::new(vec![by_number()], self.work_mem, self.encrypted, None);
+        while let Some(row) = self.next(j, cx)? {
+            sorter.push(vec![Value::BigInt(self.seq)], row)?;
+        }
+        sorter.finish()
+    }
+
     fn next(&mut self, j: &Join, cx: &Cx) -> Result<Option<Vec<Value>>> {
         let keeps_left = matches!(j.kind, JoinKind::Left | JoinKind::Full);
         let keeps_right = matches!(j.kind, JoinKind::Right | JoinKind::Full);
@@ -1162,7 +1186,8 @@ impl GraceJoin {
                     self.active = None;
                     continue;
                 }
-                if let Some(GraceCurrent { row: lrow, hits, at, matched }) = &mut cur.current {
+                if let Some(GraceCurrent { row: lrow, seq, hits, at, matched }) = &mut cur.current {
+                    self.seq = *seq;
                     while *at < hits.len() {
                         interrupt::check()?;
                         let idx = hits[*at];
@@ -1188,9 +1213,11 @@ impl GraceJoin {
                 match cur.left.next_key_row()? {
                     Some((key, mut lrow)) => {
                         interrupt::check()?;
+                        let seq = GraceJoin::number(self.numbered, &mut lrow);
                         if let Some(hits) = cur.hash.get(&key) {
-                            cur.current = Some(GraceCurrent { row: lrow, hits: hits.clone(), at: 0, matched: false });
+                            cur.current = Some(GraceCurrent { row: lrow, seq, hits: hits.clone(), at: 0, matched: false });
                         } else if keeps_left {
+                            self.seq = seq;
                             lrow.resize(j.left.width + j.right.width, Value::Null);
                             return Ok(Some(lrow));
                         }
@@ -1254,6 +1281,7 @@ impl GraceJoin {
                     if let Some(lr) = &mut self.left_nulls
                         && let Some(mut lrow) = lr.next_row()?
                     {
+                        self.seq = GraceJoin::number(self.numbered, &mut lrow);
                         lrow.resize(j.left.width + j.right.width, Value::Null);
                         return Ok(Some(lrow));
                     }
@@ -1391,7 +1419,16 @@ impl State {
                 collations: Vec::new(),
                 matched: Vec::new(),
                 tail: None,
+                in_order: false,
             })),
+        }
+    }
+
+    /// Zapytanie pominęło sortowanie, bo pierwsza tabela daje kolejność ORDER BY: żadne złączenie po drodze nie może jej zgubić.
+    fn keep_order(&mut self) {
+        if let State::Join(j) = self {
+            j.in_order = true;
+            j.left.keep_order();
         }
     }
 
@@ -1509,6 +1546,12 @@ impl JoinState {
         loop {
             if let Right::Grace(g) = &mut self.right {
                 return g.next(j, cx);
+            }
+            if let Right::Sorted(stream) = &mut self.right {
+                return match stream {
+                    spill::SortStream::Memory(rows) => Ok(rows.next()),
+                    spill::SortStream::Merge(m) => m.next_row(),
+                };
             }
             if let Some(tail) = &mut self.tail {
                 // prawe wiersze bez pary, z NULL-ami po lewej
@@ -1629,7 +1672,7 @@ impl JoinState {
             match self.left.next(&j.left, cx)? {
                 Some(row) => {
                     let candidates = self.candidates(j, &row, cx)?;
-                    if matches!(self.right, Right::Grace(_)) {
+                    if matches!(self.right, Right::Grace(_) | Right::Sorted(_)) {
                         continue; // `row` został już przekazany do GraceJoin
                     }
                     self.current = Some(Current { row, candidates, matched: false });
@@ -1706,7 +1749,7 @@ impl JoinState {
 
     /// Wczytuje prawą stronę do pamięci; po przekroczeniu `work_mem` przechodzi na Grace Hash Join lub przelany Nested Loop.
     fn load(&mut self, j: &Join, cx: &Cx, first_left: Option<&[Value]>) -> Result<()> {
-        if matches!(self.right, Right::Loaded { .. } | Right::Spilled(_) | Right::Grace(_)) {
+        if matches!(self.right, Right::Loaded { .. } | Right::Spilled(_) | Right::Grace(_) | Right::Sorted(_)) {
             return Ok(());
         }
         let work_mem = cx.settings.work_mem();
@@ -1778,8 +1821,13 @@ impl JoinState {
                     push_right(r)?;
                 }
                 // pierwszy już pobrany lewy wiersz i reszta lewej strony
-                let mut push_left = |r: Vec<Value>| -> Result<()> {
+                let (numbered, mut seq) = (self.in_order, 0);
+                let mut push_left = |mut r: Vec<Value>| -> Result<()> {
                     let key = project(j.keys.iter().map(|k| &k.0), &r, Some(cx))?;
+                    if numbered {
+                        seq += 1;
+                        r.push(Value::BigInt(seq));
+                    }
                     if key.iter().any(Value::is_null) {
                         if let Some(ln) = &mut left_nulls {
                             ln.push(r)?;
@@ -1800,7 +1848,7 @@ impl JoinState {
                 push_non_empty_pairs(&mut tasks, l_parts, r_parts, 0, keeps_right)?;
                 let left_nulls = left_nulls.map(spill::SpillList::into_reader).transpose()?;
                 let right_nulls = right_nulls.map(spill::SpillList::into_reader).transpose()?;
-                self.right = Right::Grace(Box::new(GraceJoin {
+                let grace = GraceJoin {
                     work_mem,
                     encrypted,
                     tasks,
@@ -1808,7 +1856,10 @@ impl JoinState {
                     right_nulls,
                     active: None,
                     phase: GracePhase::Partitions,
-                }));
+                    numbered,
+                    seq: 0,
+                };
+                self.right = if numbered { Right::Sorted(grace.sorted(j, cx)?) } else { Right::Grace(Box::new(grace)) };
                 return Ok(());
             }
             if !j.keys.is_empty() {
@@ -2156,6 +2207,9 @@ impl Query {
                 *first = State::Table(Some(Cursor::new(d.table, access, reverse)), ALL_COLUMNS);
                 in_order = sorted;
             }
+            if in_order && let Some(from) = &mut self.from {
+                from.keep_order();
+            }
         }
         self.prune();
         if in_order {
@@ -2396,8 +2450,7 @@ impl Query {
             self.seen = Some(DistinctState::UnorderedSpilled(Box::new(UnorderedDistinct { tasks, active: None, work_mem, encrypted })));
             return Ok(());
         }
-        let seq_order = vec![SortKey { expr: Bound::Column(0), desc: false, nulls_first: false, collation: Collation::default() }];
-        let mut sorter = spill::ExternalSorter::new(seq_order, work_mem, encrypted, None);
+        let mut sorter = spill::ExternalSorter::new(vec![by_number()], work_mem, encrypted, None);
         let mut active = None;
         while let Some(row) = next_dedup(&mut tasks, &mut active, work_mem, encrypted)? {
             let key = row[0].clone();
@@ -2616,6 +2669,11 @@ fn lock_rows(l: &LockPlan, row: &[Value]) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Rosnąco według numeru, który jest jedynym kluczem sortowania.
+fn by_number() -> SortKey {
+    SortKey { expr: Bound::Column(0), desc: false, nulls_first: false, collation: Collation::default() }
 }
 
 /// Porównuje wartości wyrażeń z ORDER BY.

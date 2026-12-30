@@ -94,6 +94,14 @@ impl Recovered {
     }
 }
 
+/// Co wiadomo o drzewie klucz–wartość źródła po jego przejściu.
+#[derive(Default)]
+pub(crate) struct KvTree {
+    pub visited: HashSet<PageId>,
+    /// Drzewo straciło węzeł albo nie wiadomo, gdzie się zaczyna.
+    pub open: bool,
+}
+
 /// Obraz uszkodzonego pliku źródłowego (tylko do odczytu) z opcjonalną nakładką poprawnych ramek WAL.
 pub(crate) struct SourceImage {
     file: FileStorage,
@@ -212,9 +220,11 @@ impl SourceImage {
     }
 
     pub(crate) fn scan_page_ids(&self) -> Vec<PageId> {
-        let mut ids: Vec<PageId> = (1..self.physical_pages).collect();
+        // za końcem według nagłówka leżą tylko strony transakcji, której nikt nie zatwierdził
+        let end = self.header.map_or(u64::MAX, |h| h.page_count);
+        let mut ids: Vec<PageId> = (1..self.physical_pages.min(end)).collect();
         for &id in self.wal_pages.keys() {
-            if id >= self.physical_pages && id != 0 {
+            if id >= self.physical_pages && id != 0 && id < end {
                 ids.push(id);
             }
         }
@@ -336,10 +346,10 @@ pub fn recover(source: impl AsRef<Path>, target: impl AsRef<Path>, options: Reco
         let db = Db::open_with(&partial, target_opts)?;
 
         // 1. Odzyskaj drzewo klucz-wartość (gdy nagłówek podaje korzeń).
+        let mut kv = KvTree::default();
         match img.header.map(|h| h.root) {
             Some(0) => {}
             Some(kv_root) => {
-                let mut visited = HashSet::new();
                 let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(KV_BATCH);
                 let mut batch_bytes = 0usize;
                 let mut flush_err: Option<Error> = None;
@@ -368,8 +378,9 @@ pub fn recover(source: impl AsRef<Path>, target: impl AsRef<Path>, options: Reco
                             }
                         }
                     },
-                    &mut visited,
+                    &mut kv.visited,
                 );
+                kv.open = walk.lost_subtree;
                 if let Some(e) = flush_err {
                     return Err(e);
                 }
@@ -393,12 +404,13 @@ pub fn recover(source: impl AsRef<Path>, target: impl AsRef<Path>, options: Reco
                 }
             }
             None => {
-                stats.warn("key-value root is unknown because header page 0 is damaged; KV entries could not be recovered");
+                kv.open = true;
+                stats.warn("key-value root is unknown because header page 0 is damaged; its entries are searched for in the whole file");
             }
         }
 
         // 2. Odzyskaj katalog SQL, tabele, wiersze oraz przebuduj wszystkie indeksy.
-        crate::sql::recover::recover_sql(&mut img, &db, &mut stats)?;
+        crate::sql::recover::recover_sql(&mut img, &db, &kv, &mut stats)?;
 
         stats.damaged_pages = img.damaged_count() as u64;
 

@@ -7,6 +7,8 @@
 //!   surowe klucze (`btree::leaf_keys_match`), a dopiero potem przyjmuje te liście, których **każda** komórka
 //!   przechodzi ścisłą walidację wpisu katalogu.
 
+mod orphans;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::catalog::{
@@ -35,12 +37,13 @@ use super::settings::Settings;
 use super::trigger;
 use super::tsobject::{self, CONFIG_TAG, CONTENT_TAG, DICTIONARY_TAG};
 use super::exec::ColumnInfo;
+use super::types::Value;
 use super::zone;
 use crate::Db;
 use crate::btree::{self, BTree, Root, Source};
 use crate::error::Result;
 use crate::page::{OFF_TYPE, PAGE_SIZE, PageId, PageType};
-use crate::recover::{Recovered, SourceImage};
+use crate::recover::{KvTree, Recovered, SourceImage};
 use crate::sync::Arc;
 
 const ROW_BATCH: usize = 2000;
@@ -673,10 +676,12 @@ fn sanitize_domains(
     Ok(())
 }
 
-pub(crate) fn recover_sql(source: &mut SourceImage, target: &Db, stats: &mut Recovered) -> Result<()> {
+pub(crate) fn recover_sql(source: &mut SourceImage, target: &Db, kv: &KvTree, stats: &mut Recovered) -> Result<()> {
     let mut raw_catalog: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     let mut visited = HashSet::new();
     let mut need_fallback = source.header.is_none();
+    // katalog mógł stracić liść, a z nim opis jakiejś tabeli
+    let mut lost_leaves = false;
 
     // Etap 1: odporne przejście drzewa `catalog_root` ze strony 0.
     if let Some(cat_root) = source.header.map(|h| h.catalog_root) {
@@ -695,6 +700,7 @@ pub(crate) fn recover_sql(source: &mut SourceImage, target: &Db, stats: &mut Rec
             );
             if walk.damaged_pages > 0 || walk.skipped_entries > 0 {
                 need_fallback = true;
+                lost_leaves = !walk.lost_subtree || walk.skipped_entries > 0;
                 stats.warn(format!(
                     "catalog tree had {} damaged page(s) and {} skipped entr{}",
                     walk.damaged_pages,
@@ -742,6 +748,7 @@ pub(crate) fn recover_sql(source: &mut SourceImage, target: &Db, stats: &mut Rec
                 continue;
             }
             if entries.iter().all(|(k, v)| is_valid_catalog_entry(k, v)) {
+                visited.insert(id);
                 for (k, v) in entries.drain(..) {
                     if let std::collections::btree_map::Entry::Vacant(slot) = raw_catalog.entry(k) {
                         slot.insert(v);
@@ -750,6 +757,8 @@ pub(crate) fn recover_sql(source: &mut SourceImage, target: &Db, stats: &mut Rec
                 }
             }
         }
+        // jedna zepsuta strona, a katalog nadal ma liście: był to węzeł, więc niczego z niego nie brakuje
+        lost_leaves |= source.damaged_count() > 1 || (salvaged == 0 && source.header.is_some());
         if salvaged > 0 || source.header.is_none() {
             stats.warn(format!(
                 "fallback catalog scan salvaged {salvaged} catalog entr{}",
@@ -758,8 +767,9 @@ pub(crate) fn recover_sql(source: &mut SourceImage, target: &Db, stats: &mut Rec
         }
     }
 
+    let mut trees = orphans::Trees { owned: visited, unknown_tables: lost_leaves, ..Default::default() };
     if raw_catalog.is_empty() {
-        return Ok(());
+        return orphans::salvage(source, target, &[], &trees, kv, &|_, _| false, stats);
     }
 
     let mut source_roots: HashMap<(String, String), PageId> = HashMap::new();
@@ -1417,6 +1427,8 @@ pub(crate) fn recover_sql(source: &mut SourceImage, target: &Db, stats: &mut Rec
             }
         }
 
+        trees.unknown_tables |= tables.len() < raw_catalog.keys().filter(|k| k.first() == Some(&TABLE_TAG)).count();
+
         // Napraw relacje partycji, dziedziczenia i kluczy obcych.
         let live_tables: HashSet<(String, String)> =
             tables.iter().map(|t| (t.schema.clone(), t.name.clone())).collect();
@@ -1488,6 +1500,7 @@ pub(crate) fn recover_sql(source: &mut SourceImage, target: &Db, stats: &mut Rec
                 catalog::register_index(&mut w, &t.schema, &t.pk_name, &t.name)?;
             }
             let mut kept_indexes = Vec::with_capacity(t.indexes.len());
+            let described = t.indexes.len();
             for mut ix in std::mem::take(&mut t.indexes) {
                 if !index_extension_present(&ix, &surviving_extensions) {
                     stats.warn(format!(
@@ -1514,6 +1527,7 @@ pub(crate) fn recover_sql(source: &mut SourceImage, target: &Db, stats: &mut Rec
                     stats.warn(format!("dropped duplicate index name \"{}.{}\"", t.schema, ix.name));
                 }
             }
+            trees.open_index |= kept_indexes.len() < described; // stron porzuconego indeksu nikt już nie rozpozna
             if t.is_partitioned() {
                 t.indexes = kept_indexes;
             } else if !kept_indexes.is_empty() {
@@ -1753,6 +1767,22 @@ pub(crate) fn recover_sql(source: &mut SourceImage, target: &Db, stats: &mut Rec
         list
     };
 
+    // Gdy klucz podziału wywołuje funkcję użytkownika, budujemy read-only `run::Cx` (naprawa #6).
+    let fits = |t: &catalog::Table, row: &[Value]| {
+        if !partition::calls(t) {
+            return partition::fits(t, row, None).unwrap_or(false);
+        }
+        let snap = target.pager.snapshot();
+        let mut view = snap.view();
+        let res = target.sql.with_env_read(&mut view, "", &[], &settings, |p, env| {
+            let host = Host::new(env.shared, env.private, env.now.get().copied(), None);
+            let cx = run::Cx::new(Source::Borrowed(p)).with_host(host);
+            let _utc = zone::enter(&None);
+            partition::fits(t, row, Some(&cx))
+        });
+        res.unwrap_or(false)
+    };
+
     for t in &all_tables {
         if t.is_partitioned() {
             stats.tables += 1;
@@ -1763,7 +1793,6 @@ pub(crate) fn recover_sql(source: &mut SourceImage, target: &Db, stats: &mut Rec
         if old_root == 0 {
             continue;
         }
-        let needs_cx = !t.above.is_empty() && partition::calls(t);
         let mut visited_tbl = HashSet::new();
         let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(ROW_BATCH);
         let mut batch_bytes = 0usize;
@@ -1771,8 +1800,6 @@ pub(crate) fn recover_sql(source: &mut SourceImage, target: &Db, stats: &mut Rec
         let mut inserted_here = 0u64;
         let mut flush_err: Option<crate::Error> = None;
 
-        // Gdy funkcja partycjonująca wywołuje funkcję użytkownika, budujemy read-only `run::Cx` (naprawa #6).
-        let snap_for_part = needs_cx.then(|| target.pager.snapshot());
         let walk = btree::walk_tolerant(
             old_root,
             &mut |id, dst| source.read_page(id, dst),
@@ -1788,23 +1815,9 @@ pub(crate) fn recover_sql(source: &mut SourceImage, target: &Db, stats: &mut Rec
                     skipped_here += 1;
                     return;
                 }
-                if !t.above.is_empty() {
-                    let fits = if let Some(ref snap) = snap_for_part {
-                        let mut view = snap.view();
-                        let res = target.sql.with_env_read(&mut view, "", &[], &settings, |p, env| {
-                            let host = Host::new(env.shared, env.private, env.now.get().copied(), None);
-                            let cx = run::Cx::new(Source::Borrowed(p)).with_host(host);
-                            let _utc = zone::enter(&None);
-                            partition::fits(t, &row, Some(&cx))
-                        });
-                        res.unwrap_or(false)
-                    } else {
-                        partition::fits(t, &row, None).unwrap_or(false)
-                    };
-                    if !fits {
-                        skipped_here += 1;
-                        return;
-                    }
+                if !t.above.is_empty() && !fits(t, &row) {
+                    skipped_here += 1;
+                    return;
                 }
                 batch_bytes = batch_bytes.saturating_add(k.len()).saturating_add(v.len());
                 batch.push((k, v));
@@ -1844,6 +1857,10 @@ pub(crate) fn recover_sql(source: &mut SourceImage, target: &Db, stats: &mut Rec
             }
             w.commit()?;
         }
+        trees.owned.extend(visited_tbl);
+        if walk.lost_subtree {
+            trees.open.insert((t.schema.clone(), t.name.clone()));
+        }
         skipped_here += walk.skipped_entries;
         stats.rows += inserted_here;
         stats.rows_skipped += skipped_here;
@@ -1853,6 +1870,14 @@ pub(crate) fn recover_sql(source: &mut SourceImage, target: &Db, stats: &mut Rec
                 t.schema, t.name, inserted_here, skipped_here, walk.damaged_pages
             ));
         }
+    }
+
+    // Zdrowe strony pod uszkodzonymi węzłami; strony indeksów trzeba najpierw rozpoznać, żeby nie wziąć ich za wiersze.
+    if kv.open || !trees.open.is_empty() {
+        for ix in pending_indexes.values().flatten() {
+            trees.index(source, ix);
+        }
+        orphans::salvage(source, target, &all_tables, &trees, kv, &fits, stats)?;
     }
 
     // Odbuduj wszystkie indeksy wtórne od zera — osobna transakcja na każdy indeks, żeby błąd nie zostawiał sierocych stron (naprawa #12).

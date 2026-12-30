@@ -5,13 +5,13 @@
 //! losowym nonce (XAES-256-GCM z kluczem sesyjnym), więc nadpisanie części bloku nigdy nie
 //! powtarza nonce. Plik tymczasowy jest zawsze usuwany przy [`Drop`].
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use crate::sync::atomic::{AtomicU64, Ordering};
 
 use crate::crypto::Cipher;
 use crate::error::{Error, Result, sql_err};
+use crate::scratch;
 
 /// Próg przejścia z pamięci do pliku tymczasowego (2 MiB).
 pub const SPILL_THRESHOLD: usize = 2 * 1024 * 1024;
@@ -19,8 +19,6 @@ pub const SPILL_THRESHOLD: usize = 2 * 1024 * 1024;
 const BLOCK_SIZE: usize = 64 * 1024;
 /// Rozmiar bloku po zaszyfrowaniu: nonce (24 B) + dane (64 KiB) + tag GCM (16 B).
 const SEALED_BLOCK: usize = BLOCK_SIZE + 40;
-
-static NEXT_BLOB_FILE: AtomicU64 = AtomicU64::new(1);
 
 enum Store {
     Memory(Vec<u8>),
@@ -38,27 +36,6 @@ pub struct BlobBuffer {
 impl std::fmt::Debug for BlobBuffer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BlobBuffer").field("encrypted", &self.encrypted).finish_non_exhaustive()
-    }
-}
-
-fn create_temp_file() -> Result<(File, PathBuf)> {
-    let dir = std::env::temp_dir();
-    let pid = std::process::id();
-    loop {
-        let seq = NEXT_BLOB_FILE.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("jadeite-blob-{pid}-{seq:x}.tmp"));
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&path) {
-            Ok(file) => return Ok((file, path)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(Error::Io(e)),
-        }
     }
 }
 
@@ -129,7 +106,7 @@ impl BlobBuffer {
             Store::Memory(v) => (v.len() as u64, v.as_slice()),
             _ => return Ok(()),
         };
-        let (mut file, path) = create_temp_file()?;
+        let (mut file, path) = scratch::create("blob")?;
         if self.encrypted {
             let cipher = match Cipher::generate() {
                 Ok(c) => Box::new(c),

@@ -48,6 +48,7 @@ mod pager;
 mod recover;
 mod restore;
 mod rowlock;
+mod scratch;
 mod script;
 mod session;
 mod sql;
