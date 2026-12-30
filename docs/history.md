@@ -2437,3 +2437,14 @@ Cały zestaw testów na kopiach repozytorium ze zmienioną jedną wartością do
 - Wersje do 0.15.0 odmawiają otwarcia pliku zmienionego przez nową czytelnym błędem (`unsupported format version 32`), a 0.16.0–0.17.1 go otwierają.
 - **Znaleziony błąd w `recover`** (0.17.0 i 0.17.1): wpisy właścicieli i uprawnień były czytane z kluczem o jeden bajt za długim, więc każdy wyglądał na uszkodzony i znikał bez ostrzeżenia. Obiekty przechodziły na administratora, a cofnięte prawa wracały. Test `owners_and_privileges_survive_recovery` porównuje wszystkie tabele `pg_catalog` i `information_schema` przed i po.
 - **Narzędzie zostaje** w `scripts/compat/` i zastępuje pisaną za każdym razem od nowa próbę przejścia przed wydaniem.
+
+## 30h: Ta sama aplikacja na H2 i na Jadeite (30 grudnia 2026, Claude)
+
+- **Próba**: dwie kopie KZ-Stargard (Spring Boot, Hibernate, Flyway) z wymyślonymi danymi, jedna na H2, druga na Jadeite, ze wspólnym zegarem i powtarzalnymi tokenami. Automat klika w obu to samo (siedem osób o różnych uprawnieniach, trudne teksty, stare formularze, pliki, trzy języki; ogłoszenia
+  z zatwierdzaniem, zapisy z listą rezerwową, reset hasła, logowanie dwuetapowe, kazania z RSS, nocne zadania) i porównuje kod, przekierowanie, treść strony, maile i zrzut wszystkich tabel.
+- **Wynik**: w ośmiu przebiegach ok. 37 700 żądań, 1590 maili i 272 porównania całej bazy, ze zwykłym restartem i zabijaniem procesów między przebiegami. **Żadnej różnicy w danych.** Kolejność różni się tylko tam, gdzie zapytanie jej nie ustala (remisy w `ORDER BY`, kolekcje Hibernate, `HashSet` w Javie).
+- **Po `kill -9`** obie bazy mają te same dane, ale H2 przeskakuje numery IDENTITY (z 17 na 42, bo gubi zapas z pamięci), a Jadeite nie. W próbie trzeba było wyrównać liczniki.
+- **16 osób naraz**: żaden potwierdzony zapis nie zginął. Osiem równoczesnych logowań na jedno konto daje w aplikacji błąd `@Version` na obu bazach, na Jadeite częściej (28 i 34 na 96, H2 5–18), bo domyślne `sync=full` czeka na dysk; przy `sync=normal` 22 i 8, czyli podobnie do H2.
+- **Testy samej aplikacji** na Jadeite: 392, padły 4 i żaden przez bazę (strażnik niezmienianych migracji, dwa testy kopii pliku H2, licznik administratorów przy wspólnej bazie; osobno przechodzi). `@DataJpaTest` sam podmienia bazę na H2, więc potrzebuje `spring.test.database.replace: none`.
+- **Zmiany w aplikacji**: 5 migracji (`CLOB` → `TEXT`, `BLOB` → `BYTEA`, `CHAR(10)` → `chr(10)`, `'$1'` → `'\1'` i flaga `'g'` w `REGEXP_REPLACE`), `locate(a, b)` → `position(a in b)`, nazwa bazy przy kopii zapasowej. To samo byłoby potrzebne przy PostgreSQL.
+- Narzędzia próby leżą poza repozytorium (`~/jadeite-trials/kz-tools`, kopie `kz-h2` i `kz-jdt`), bo aplikacja jest prywatna.

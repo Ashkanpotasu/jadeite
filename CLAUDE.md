@@ -306,7 +306,7 @@ Plan do 1.0.0 (decyzja właściciela, 30 grudnia 2026): bez nowych funkcji, tylk
 - **30e** (w toku: program `core/examples/soak.rs` gotowy, 6 godzin od 17:31 30 grudnia, ziarna 41–45) długa próba pod obciążeniem (zapisy, odczyty, kopie, `VACUUM` z wielu wątków) z zabijaniem procesu w losowych chwilach; pamięć i plik nie mogą rosnąć.
 - **30f** ✅ pliki utworzone każdym JAR-em z Maven Central (0.1.0–0.17.1) otwarte i zmienione w nowej wersji (`scripts/compat/run.sh`): bez różnic; znaleziony i poprawiony błąd `recover`, które gubiło właścicieli i uprawnienia (30 grudnia 2026).
 - **30g** nowe porównanie z H2 i SQLite (`jdbc/benchmark`) i liczby na stronie.
-- **30h** porównanie aplikacji KZ-Stargard na H2 i na Jadeite: kopia aplikacji, wymyślone dane (nigdy katalog `data/` właściciela), te same żądania do obu i porównanie odpowiedzi.
+- **30h** ✅ ta sama aplikacja (KZ-Stargard, wymyślone dane) na H2 i na Jadeite, te same żądania do obu: ok. 37 700 żądań i 272 porównania całej bazy bez różnic w danych, także po zabiciu procesów (30 grudnia 2026).
 - **Kiedy 1.0.0:** gdy 30d–30h przejdą bez poważnego błędu; jeśli coś wyjdzie, najpierw poprawka w 0.17.2 i powtórka.
 
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)
