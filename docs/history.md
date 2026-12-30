@@ -2466,3 +2466,12 @@ Cały zestaw testów na kopiach repozytorium ze zmienioną jedną wartością do
 - **Testy samej aplikacji** na Jadeite: 392, padły 4 i żaden przez bazę (strażnik niezmienianych migracji, dwa testy kopii pliku H2, licznik administratorów przy wspólnej bazie; osobno przechodzi). `@DataJpaTest` sam podmienia bazę na H2, więc potrzebuje `spring.test.database.replace: none`.
 - **Zmiany w aplikacji**: 5 migracji (`CLOB` → `TEXT`, `BLOB` → `BYTEA`, `CHAR(10)` → `chr(10)`, `'$1'` → `'\1'` i flaga `'g'` w `REGEXP_REPLACE`), `locate(a, b)` → `position(a in b)`, nazwa bazy przy kopii zapasowej. To samo byłoby potrzebne przy PostgreSQL.
 - Narzędzia próby leżą poza repozytorium (`~/jadeite-trials/kz-tools`, kopie `kz-h2` i `kz-jdt`), bo aplikacja jest prywatna.
+
+## 30g: Porównanie z H2 i SQLite (31 grudnia 2026, Claude)
+
+- **Nowe liczby** na stronie i w README, z obecnego kodu; pełna tabela w `docs/benchmarks.md`. Obraz jest ten sam: Jadeite wygrywa wszędzie poza pojedynczymi commitami bez czekania na dysk (H2) i rozmiarem pliku (SQLite).
+- **Znalezione spowolnienie z 0.16.0** (28d): czytanie całej tabeli przez JDBC było o 13% wolniejsze niż w 0.15.0, krótkie zapytania o 4–5%. `fetch_rows` ustawiało strefę sesji przy każdej wartości, a sterownik sprawdzał każdą wartość dwa razy, czy nie jest uchwytem BLOB-a.
+  Teraz strefa jest ustawiana raz na wiersz, a o uchwytach mówi `Reader.sawBlob` i `JadeiteResultSet.hasBlobs`. `jd_execute` bierze też blokadę połączenia raz, nie dwa razy.
+- **Test** `handlesOfALongResultAreReleased` (`LobTest`): 4400 dużych wartości w jednym wyniku, więcej niż limit otwartych uchwytów (4096); bez zwalniania porcji pada (sprawdzone).
+- **Dlaczego nikt tego nie zauważył**: przy 0.16.0 i 0.17.x mierzony był tylko silnik w Ruście (`bench.rs`), a nie droga przez JDBC. Zasada dopisana w `CLAUDE.md`.
+- Wobec 0.14.0 pełny odczyt jest nadal o 7% wolniejszy (ok. 3–4% przyszło z 0.15.0). Nieszukane dalej.

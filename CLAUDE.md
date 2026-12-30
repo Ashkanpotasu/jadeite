@@ -305,7 +305,7 @@ Plan do 1.0.0 (decyzja właściciela, 30 grudnia 2026): bez nowych funkcji, tylk
 - **30d** ✅ testy przy innych ustawieniach domyślnych: szyfrowanie wszędzie, bardzo mały cache, testy Javy z małą pamięcią, kilka naraz; bez błędów, nowy test odzyskiwania plików zaszyfrowanych (30 grudnia 2026).
 - **30e** ✅ sześć godzin pod obciążeniem (zapisy, odczyty, kopie, `VACUUM` z wielu wątków; `core/examples/soak.rs`) z zabijaniem procesu: 35 789 zabić, 171 mln przelewów, bez błędów, pamięć i plik nie rosną (30 grudnia 2026).
 - **30f** ✅ pliki utworzone każdym JAR-em z Maven Central (0.1.0–0.17.1) otwarte i zmienione w nowej wersji (`scripts/compat/run.sh`): bez różnic; znaleziony i poprawiony błąd `recover`, które gubiło właścicieli i uprawnienia (30 grudnia 2026).
-- **30g** nowe porównanie z H2 i SQLite (`jdbc/benchmark`) i liczby na stronie.
+- **30g** ✅ nowe porównanie z H2 i SQLite na stronie i w README; poprawione wolniejsze czytanie przez JDBC (od 0.16.0, do 16%; 31 grudnia 2026).
 - **30h** ✅ ta sama aplikacja (KZ-Stargard, wymyślone dane) na H2 i na Jadeite, te same żądania do obu: ok. 37 700 żądań i 272 porównania całej bazy bez różnic w danych, także po zabiciu procesów (30 grudnia 2026).
 - **Kiedy 1.0.0:** gdy 30d–30h przejdą bez poważnego błędu; jeśli coś wyjdzie, najpierw poprawka w 0.17.2 i powtórka.
 
@@ -929,6 +929,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Najczęstsza droga zapisu przed resztą (25f)**: `exec::execute_stmt` najpierw próbuje planu z pamięci (`shared_change`), a dopiero potem sprawdza DDL i woła `perform`, który ma ogromną ramkę stosu. Zmienne wątku czytane przy każdej instrukcji trzymaj razem w jednej (`rowlock::FLAGS`), bo każda osobna to ok. 1 ns.
 - **Rzadkie instrukcje w `Transaction::execute` (23g3)**: nową instrukcję, którą wykonuje sama transakcja, dopisz do `Prepared::drives_transaction` i `Transaction::drive`, nie jako kolejny warunek w `execute` (drugi warunek zwolnił `UPDATE` po kluczu o 9%).
 - **Przenoszenie kolumn (18v, `run::take`)**: gdy lista SELECT to same kolumny w rosnącej kolejności, wartości są przenoszone z wiersza, nie kopiowane.
+- **Droga wartości do Javy (30g)**: `fetch_rows`, `JadeiteResultSet.readBatch` i gettery działają dla każdej wartości każdego wyniku. Rzadki przypadek zgłaszaj znacznikiem (`Reader.sawBlob`, `hasBlobs`), nie sprawdzaj go przy każdej wartości.
 - **Bufor odpowiedzi `ffi` (18v)** ma zawsze co najmniej `REPLY` (512) bajtów; `jd_free` liczy na to przy krótszych odpowiedziach. Od 20h bufory do 64 KiB
   wracają do puli wątku (`REPLIES`) i kolejne `reply` bierze je z powrotem – `jd_free` musi więc odtworzyć `Vec` o pojemności równej `len.max(REPLY)`.
 - **Ostatni liść (18u, 20h)**: pisarz pamięta do 4 liści (`LeafMemos`: korzeń drzewa → liść, pozycja komórki, czy skrajnie prawy). `get_with` pamięta pozycję
@@ -1662,7 +1663,7 @@ Pełna historia pomiarów: [`docs/benchmarks.md`](docs/benchmarks.md), aktualne 
 - `Value` ma mieć 32 B, `Bound` 40 B; nie powiększaj `State`, `Query` ani `Accumulator` – rzadkie warianty w `Box`.
 - Program w Ruście na macOS używa systemowego alokatora, który co jakiś czas czyta zegar: krótka pętla po wierszach bywa przez to o 8% wolniejsza bez żadnej zmiany w kodzie. Zanim uznasz to za regresję, powtórz pomiar z `mimalloc` (taki ma biblioteka dla Javy).
 - Sterownik mierz z JAR-a, nie z `target/classes`: z katalogu Java nie widzi `META-INF/versions/22` i idzie przez JNI, co udaje zwolnienie o 5–10%.
-- `jdbc/benchmark` nie obejmuje wszystkiego: przed wydaniem porównaj też `core/examples/bench.rs` z poprzednią wersją (w 20l wykrył, że `ORDER BY ... DESC LIMIT` zwolniło o 18% po 20i). Obie wersje buduj tak samo: z LTO jak w CI (`CARGO_PROFILE_RELEASE_LTO=fat`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`); bez niego nowa wygląda na wolniejszą o 5–12% (25a2).
+- `jdbc/benchmark` nie obejmuje wszystkiego: przed wydaniem porównaj też `core/examples/bench.rs` z poprzednią wersją (w 20l wykrył, że `ORDER BY ... DESC LIMIT` zwolniło o 18% po 20i). Obie wersje buduj tak samo: z LTO jak w CI (`CARGO_PROFILE_RELEASE_LTO=fat`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`); bez niego nowa wygląda na wolniejszą o 5–12% (25a2). Sam `bench.rs` też nie wystarcza: nie widzi drogi przez JDBC, więc spowolnienie z 0.16.0 wyszło dopiero w 30g. Przed wydaniem uruchom oba, na zmianę z poprzednim JAR-em.
 - Optymalizacje zawsze mierz i zapisuj nowe wyniki w `docs/benchmarks.md`, a gdy zmieniają podawane liczby, także na stronie; w README tylko, gdy zmienia się wiersz jego krótkiej tabeli.
 
 ## Zasady pracy

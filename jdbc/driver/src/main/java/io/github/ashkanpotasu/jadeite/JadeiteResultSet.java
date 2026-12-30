@@ -61,6 +61,7 @@ final class JadeiteResultSet implements ResultSet {
     private long cursor;
     private Cleaner.Cleanable cleanable;
     private final List<Object[]> rows = new ArrayList<>();
+    private boolean hasBlobs; // w którymś wierszu był uchwyt BLOB-a; bez nich nie ma czego przeglądać przy zwalnianiu porcji
     private int index = -1; // w bieżącej porcji
     private Object[] row;
     private long rowNumber; // numer bieżącego wiersza od 1; 0 przed pierwszym
@@ -125,6 +126,7 @@ final class JadeiteResultSet implements ResultSet {
     static JadeiteResultSet inMemory(JadeiteStatement stmt, Wire.Column[] columns, List<Object[]> data) {
         JadeiteResultSet rs = new JadeiteResultSet(stmt, columns);
         rs.rows.addAll(data);
+        rs.hasBlobs = true; // nie wiadomo, skąd są te wiersze
         return rs;
     }
 
@@ -145,12 +147,8 @@ final class JadeiteResultSet implements ResultSet {
     }
 
     private void releaseBatch() {
-        for (Object[] r : rows) {
-            for (Object v : r) {
-                if (v instanceof StreamBlob sb) {
-                    sb.release();
-                }
-            }
+        if (hasBlobs) {
+            releaseRows(rows);
         }
         rows.clear();
         index = -1;
@@ -163,11 +161,11 @@ final class JadeiteResultSet implements ResultSet {
         for (int i = 0; i < n; i++) {
             Object[] values = new Object[columns.length];
             for (int c = 0; c < values.length; c++) {
-                Object v = r.readValue();
-                if (v instanceof Wire.BlobRef ref) {
-                    v = new StreamBlob(engine, stmt.conn.handle(), ref.handle(), false, ref.length());
-                }
-                values[c] = v;
+                values[c] = r.readValue();
+            }
+            if (r.sawBlob) {
+                r.sawBlob = false;
+                openBlobs(values);
             }
             rows.add(values);
         }
@@ -180,6 +178,16 @@ final class JadeiteResultSet implements ResultSet {
         }
         if (r.readByte() == 0) {
             cursorDone(); // biblioteka natywna sama zamknęła skończony wynik
+        }
+    }
+
+    /** Zamienia uchwyty BLOB-ów z odpowiedzi na obiekty, które potrafią je czytać i zwolnić. */
+    private void openBlobs(Object[] values) throws SQLException {
+        hasBlobs = true;
+        for (int c = 0; c < values.length; c++) {
+            if (values[c] instanceof Wire.BlobRef ref) {
+                values[c] = new StreamBlob(engine, stmt.conn.handle(), ref.handle(), false, ref.length());
+            }
         }
     }
 
@@ -222,6 +230,7 @@ final class JadeiteResultSet implements ResultSet {
     /** Dokłada wiersze innego wyniku o tych samych kolumnach (klucze z kolejnych instrukcji wsadu). */
     void append(JadeiteResultSet other) {
         rows.addAll(other.rows);
+        hasBlobs |= other.hasBlobs;
         other.rows.clear();
         other.index = -1;
     }
@@ -510,6 +519,9 @@ final class JadeiteResultSet implements ResultSet {
     @Override
     public String getString(int i) throws SQLException {
         Object v = value(i);
+        if (v instanceof String s) { // najczęstszy przypadek przed rzadkimi
+            return s;
+        }
         return v instanceof StreamBlob sb ? Wire.text(sb.readAll()) : Wire.text(v);
     }
 

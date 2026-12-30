@@ -383,4 +383,24 @@ class LobTest {
         t.free();
         state("55000", t::length);
     }
+
+    /** Uchwyty dużych wartości są zwalniane po każdej porcji: wynik ma ich więcej, niż wolno trzymać naraz (4096). */
+    @Test
+    void handlesOfALongResultAreReleased() throws SQLException {
+        try (Connection c = DriverManager.getConnection("jdbc:jadeite:mem:"); Statement s = c.createStatement()) {
+            s.setFetchSize(100);
+            // pierwsza porcja bez dużych wartości, żeby uchwyty pojawiły się dopiero później
+            String sql = "SELECT CASE WHEN i > 100 THEN b END, i FROM generate_series(1, 4400) AS g(i), "
+                    + "(SELECT convert_to(repeat('x', 262144), 'UTF8') AS b) AS v";
+            int n = 0;
+            try (ResultSet rs = s.executeQuery(sql)) {
+                while (rs.next()) {
+                    if (++n % 1000 == 0) {
+                        assertEquals(262144, rs.getBytes(1).length);
+                    }
+                }
+            }
+            assertEquals(4400, n);
+        }
+    }
 }

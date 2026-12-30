@@ -374,21 +374,25 @@ fn fetch_rows(out: &mut Out, cursor: &mut Cursor, max: u32, owner_conn: u64, run
             match cursor.next_row() {
                 Some(row) => {
                     let row = row?;
-                    for v in row.into_values() {
-                        match v {
-                            jadeite::Value::Bytea(b) if b.len() >= STREAM_BLOB_MIN => {
-                                let len = b.len() as u64;
-                                let buf = jadeite::__ffi::BlobBuffer::from_vec(b, encrypted)?;
-                                let handle = register_blob(owner_conn, running, false, buf)?;
-                                created.push(handle);
-                                out.u8(33);
-                                out.u64(handle);
-                                out.u64(len);
-                                streamed_bytes = streamed_bytes.saturating_add(len as usize);
+                    // strefa raz na wiersz, nie na wartość: przy dużym wyniku to kilkanaście procent czasu
+                    zone.scope(|| -> Result<(), Error> {
+                        for v in &mut row.into_values() {
+                            match v {
+                                jadeite::Value::Bytea(b) if b.len() >= STREAM_BLOB_MIN => {
+                                    let len = b.len() as u64;
+                                    let buf = jadeite::__ffi::BlobBuffer::from_vec(std::mem::take(b), encrypted)?;
+                                    let handle = register_blob(owner_conn, running, false, buf)?;
+                                    created.push(handle);
+                                    out.u8(33);
+                                    out.u64(handle);
+                                    out.u64(len);
+                                    streamed_bytes = streamed_bytes.saturating_add(len as usize);
+                                }
+                                other => out.value_with(other, &enums),
                             }
-                            other => zone.scope(|| out.value_with(&other, &enums)),
                         }
-                    }
+                        Ok(())
+                    })?;
                     n += 1;
                 }
                 None => {
@@ -495,16 +499,21 @@ pub unsafe extern "C" fn jd_execute(
         let sql = unsafe { text(sql, sql_len)? };
         let (c, running) = conn_running(conn)?;
         let params = In::new(unsafe { bytes(params, params_len) }).params_with(|id| read_blob_param(conn, id))?;
-        let encrypted = lock(&c).is_encrypted();
+        let mut encrypted = false;
         let interrupt = running.start(statement);
         if flags & CANCELLED != 0 {
             interrupt.cancel();
         }
         let mut active = Active { interrupt, left: (timeout > 0).then(|| Duration::from_millis(timeout)) };
         let (exec_res, notices) = jadeite::collect_notices(|| -> Result<(Option<u64>, bool), Error> {
+            let run = || {
+                let mut c = lock(&c);
+                encrypted = c.is_encrypted();
+                c.execute(sql, params)
+            };
             let outcome = active.run(|| match flags & CATALOG != 0 {
-                true => jadeite::__ffi::catalog_scope(|| lock(&c).execute(sql, params)),
-                false => lock(&c).execute(sql, params),
+                true => jadeite::__ffi::catalog_scope(run),
+                false => run(),
             })?;
             match outcome {
                 Outcome::Count(n) => {

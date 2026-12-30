@@ -15,6 +15,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
   administrator's rights and could be called by everyone. Owners and `GRANT`s are now kept. If the owner itself is lost, the object goes to the
   administrator and nobody gains rights to it; the report has a warning. Databases without roles are not affected. If you recovered a database with
   roles using 0.17.0 or 0.17.1, recover it again from the damaged file or restore its owners and `GRANT`s by hand.
+- **Reading results through JDBC was slower since 0.16.0.** Reading a whole table took about 13% longer than in 0.15.0 and short queries 4 to 5% longer,
+  because every value was checked for being a large BLOB. Short queries are as fast as in 0.15.0 again, and a full read is within about 2% of it.
 
 ## [0.17.1] – 2026-12-30
 

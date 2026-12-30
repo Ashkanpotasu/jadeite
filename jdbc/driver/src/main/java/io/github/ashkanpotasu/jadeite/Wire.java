@@ -395,6 +395,8 @@ final class Wire {
 
     static final class Reader {
         private final ByteBuffer b;
+        /** Czy ostatnio czytane wartości zawierały {@link BlobRef}; dzięki temu zwykły wynik nie sprawdza każdej wartości. */
+        boolean sawBlob;
 
         Reader(byte[] bytes) {
             b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
@@ -520,7 +522,10 @@ final class Wire {
                 case 25 -> readArray();
                 case 28 -> readStruct();
                 case 32 -> new Money(BigDecimal.valueOf(b.getLong(), 2), readString());
-                case 33 -> new BlobRef(b.getLong(), b.getLong());
+                case 33 -> {
+                    sawBlob = true;
+                    yield new BlobRef(b.getLong(), b.getLong());
+                }
                 case 31 -> {
                     long us = b.getLong();
                     LocalTime t = us >= MICROS_PER_DAY ? LocalTime.MAX : LocalTime.ofNanoOfDay(us * 1000);

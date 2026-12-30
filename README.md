@@ -111,15 +111,15 @@ See [all limitations](https://ashkanpotasu.github.io/jadeite/limitations/).
 
 ## Performance
 
-The same JDBC code on 1 million rows, Jadeite 0.14.0 on a MacBook Air (Apple M5), operations per second:
+The same JDBC code on 1 million rows, development version of Jadeite 1.0.0 on a MacBook Air (Apple M5), operations per second:
 
 | Operation | Jadeite | H2 | SQLite |
 |---|---|---|---|
-| Bulk insert, 2 indexes | **806,000** | 134,000 | 596,000 |
-| Select by primary key | **760,000** | 444,000 | 509,000 |
-| Update by primary key | **1,040,000** | 160,000 | 954,000 |
-| Join and group by, rows | **5,360,000** | 4,940,000 | 2,730,000 |
-| Insert, commit per row, not waiting for the disk | 94,700 | **116,000** | 23,800 |
+| Bulk insert, 2 indexes | **806,000** | 135,000 | 596,000 |
+| Select by primary key | **757,000** | 432,000 | 508,000 |
+| Update by primary key | **995,000** | 161,000 | 937,000 |
+| Join and group by, rows | **6,070,000** | 4,850,000 | 2,710,000 |
+| Insert, commit per row, not waiting for the disk | 93,100 | **111,000** | 22,700 |
 
 This is one machine and a synthetic workload written by the author of Jadeite. The
 [full comparison](https://ashkanpotasu.github.io/jadeite/comparison/#benchmark) has all results, the settings and how to run it.

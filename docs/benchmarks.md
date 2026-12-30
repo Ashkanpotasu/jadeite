@@ -1208,3 +1208,36 @@ Przy przelaniu `LIMIT` nie przerywa złączenia wcześniej, bo kolejność jest 
 
 **`DISTINCT` (30c)**, 30 tys. różnych wartości w pamięci, mediana z 5 przebiegów: 0.15.0 4,25 ms, przed zmianą 4,45 ms, po zmianie 4,13 ms (jedno szukanie w zbiorze na wiersz zamiast dwóch).
 Powyżej `work_mem` (100 tys. wartości) 11,1 ms w 0.15.0 i 16,0 ms teraz: to cena przelania na dysk.
+
+## 30g: porównanie z H2 i SQLite, wolniejsze czytanie przez JDBC od 0.16.0 (30/31 grudnia 2026, macOS arm64)
+
+Program z `jdbc/benchmark` (1 mln wierszy, Java 25.0.5.1), cztery warianty na zmianę, 5 rund, mediany, w nawiasie rozrzut, biblioteka z LTO, sumy kontrolne równe. 0.14.0 to JAR z Maven Central:
+
+| operacja | po poprawce | 0.14.0 | H2 | SQLite |
+|---|---:|---:|---:|---:|
+| bulk insert, 2 indexes | 805,858/s (4%) | 812,051/s (2%) | 134,903/s (5%) | 595,872/s (2%) |
+| size after load | 151 MiB | 151 MiB | 1868 MiB | 136 MiB |
+| select by primary key | 757,357/s (8%) | 760,424/s (5%) | 432,040/s (50%) | 508,188/s (3%) |
+| select by unique text index | 498,808/s (7%) | 494,049/s (14%) | 267,366/s (31%) | 370,557/s (2%) |
+| index range, 20 rows + join | 82,096/s (1%) | 82,930/s (1%) | 1,305/s (9%) | 77,832/s (0%) |
+| read all rows | 4,838,319/s (1%) | 5,181,134/s (2%) | 2,321,535/s (31%) | 2,426,005/s (9%) |
+| group by, 1000 groups | 8,091,605/s (3%) | 8,296,870/s (1%) | 4,723,246/s (26%) | 2,761,482/s (10%) |
+| join + group by | 6,074,818/s (1%) | 6,027,850/s (14%) | 4,853,685/s (4%) | 2,706,756/s (30%) |
+| select by primary key, 8 threads | 3,070,523/s (3%) | 3,161,136/s (3%) | 1,549,119/s (6%) | 885,527/s (3%) |
+| update by primary key, 1 transaction | 995,396/s (3%) | 1,016,319/s (2%) | 160,588/s (24%) | 937,232/s (3%) |
+| delete by primary key, 1 transaction | 273,177/s (1%) | 277,901/s (3%) | 57,016/s (10%) | 227,059/s (3%) |
+| insert, commit per row | 93,149/s (4%) | 93,779/s (2%) | 111,473/s (18%) | 22,705/s (3%) |
+| insert, durable commit per row | 250/s (1%) | 250/s (1%) | – | 254/s (1%) |
+
+Pierwszy przebieg, jeszcze przed poprawką, dał `read all rows` 4 359 618/s wobec 5 192 869/s w 0.14.0 (−16%), krótki zakres −5% i odczyty z 8 wątków −5%.
+
+Osobna próba (te same dane, 15 powtórzeń w procesie, po 3–5 procesów na wersję, środkowe wyniki):
+
+| Wersja | 1 mln wierszy | 20 wierszy z indeksu + JOIN | po kluczu |
+|---|---:|---:|---:|
+| 0.14.0 | 183 ms | 12,1 µs | 1,37 µs |
+| 0.15.0 | 190 ms | 12,4 µs | 1,38 µs |
+| 0.16.0 i 0.17.1 | 214 ms | 12,9 µs | 1,43 µs |
+| po poprawce | 195 ms | 12,4 µs | 1,39 µs |
+
+Przyczyna: strumieniowe BLOB-y (28d) sprawdzały i obsługiwały każdą wartość osobno (`docs/history.md`, 30g).
