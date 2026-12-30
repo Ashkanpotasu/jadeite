@@ -18,7 +18,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (30 grudnia 2026): tag `v0.17.0` wypchnięty na `5ac9ce8` (gotowy do publikacji w Maven Central). Wersje w repozytorium podbite do `1.0.0-SNAPSHOT` (Java) i `1.0.0` (crate-y), format `32`, protokół `29`. Następny etap: sprawdzenie `0.17.0` w prawdziwych aplikacjach i zbieranie poprawek do wydania `1.0.0`. Po audycie 30a na wydanie czeka poprawka błędu z 0.16.0 i 0.17.0 (`ORDER BY` przy JOIN-ie przelanym na dysk); czy wydać ją wcześniej jako `0.17.1`, decyduje właściciel.
+Stan (30 grudnia 2026): 0.17.0 jest w Maven Central, tag `v0.17.1` (poprawka `ORDER BY` przy JOIN-ie przelanym na dysk, krok 30a; właściciel publikuje go 30 grudnia). Wersje w repozytorium: `1.0.0-SNAPSHOT` (Java) i `0.17.1` (crate-y; po otagowaniu podbić z powrotem do `1.0.0`), format `32`, protokół `29`. Następny etap: sprawdzenie `0.17.1` w prawdziwych aplikacjach i zbieranie poprawek do wydania `1.0.0`.
 **Decyzje z kroku `29a`** (właściciel, 29 grudnia 2026):
 - `A1`: `Options`, `BackupOptions`, `RestoreOptions` (i pozostałe typy wyników/błędów/opcji) mają `#[non_exhaustive]` + płynne metody buildera (`new()` i settery), pola pozostają `pub`.
 - `A2`: dodane `JadeiteDataSource` (`javax.sql.DataSource`), `JadeiteServer.builder(port, dir)` (w miejsce konstruktora 6-argumentowego; `JadeiteServer(int, Path)` zostaje) oraz 1-argumentowe `JadeiteConnection.importDump(InputStream)`.
@@ -137,6 +137,7 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 | 0.15.0 (29 grudnia 2026) | geometria i indeksy GiST/KNN/`EXCLUDE`, dziedziczenie tabel (`INHERITS`, `ONLY`), rozszerzenia `uuid-ossp`, `fuzzystrmatch`, `unaccent`, `tablefunc`, `pgcrypto`, `citext`, `pg_trgm`, `hstore`, `ltree`, wyrażenia regularne Unicode, automatyczne `CastBinding` w generatorze jOOQ (format 31, protokół 27) |
 | 0.16.0 (29 grudnia 2026) | przelewanie na dysk (`work_mem`, `maintenance_work_mem`), równoległa budowa HNSW w pamięci, skompresowane listy kluczy GIN, strumieniowe BLOB-y, `CREATE/DROP INDEX CONCURRENTLY` (format 32, protokół 28) |
 | 0.17.0 (30 grudnia 2026) | stabilizacja publicznego API Rusta i Javy przed 1.0 (`#[non_exhaustive]` i buildery, `JadeiteDataSource`, `JadeiteServer.builder`, `importDump(InputStream)`), `concurrentWrites=false` domyślnie w `1.0.0`, długi fuzzing, odzyskiwanie uszkodzonych plików `.jdt` (`recover`, `JadeiteRecover`), gwarancje stabilności `1.x` (format 32, protokół 29) |
+| 0.17.1 (30 grudnia 2026) | poprawka kolejności `ORDER BY` przy JOIN-ie przelanym na dysk, `recover` ratuje strony pod uszkodzonym węzłem, pliki tymczasowe znikają po zabiciu procesu (format 32, protokół 29) |
 
 ### Kroki wersji 0.6.0 i 0.7.0
 
@@ -146,7 +147,7 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 
 Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`), ✅ 19g `SET synchronous_commit`, krotka równa podzapytaniu, `prepareCall` dla zwykłego SQL, ✅ 19h Java 17 i 21 (JNI), ✅ 19i Spring Boot 2.7 (Hibernate 5.6, Flyway 8.5 i 9, Liquibase 4.9), ✅ 19j szybsze commity, wyszukiwanie klucza i planowanie JOIN-ów, ✅ 19k krótkie klucze w nowych indeksach (format 22), ✅ 19l `REINDEX` i `ALTER COLUMN ... RESTART` (z próby aplikacji właściciela), ✅ 19m próba przejścia z 0.6.0 i dokumenty do wydania.
 
-Przed każdym wydaniem: cały zestaw testów na kopii repozytorium (`git archive`) z `MemoryLimits::default` zmienionym na `work_kb: 64, maintenance_kb: 1024` (pada tylko `settings_work_mem_and_maintenance_work_mem`; 30a), próba przejścia z poprzedniej wersji (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w nowej; przebieg w `docs/history.md`, 19m, 20l, 21k, 22j, 23j, 24h, 25f i 26h), `cargo update`,
+Przed każdym wydaniem: wersja w `core/Cargo.toml` i `ffi/Cargo.toml` równa tagowi (pokazuje ją `SELECT version()`; CI ustawia z tagu tylko wersję Javy), cały zestaw testów na kopii repozytorium (`git archive`) z `MemoryLimits::default` zmienionym na `work_kb: 64, maintenance_kb: 1024` (pada tylko `settings_work_mem_and_maintenance_work_mem`; 30a), próba przejścia z poprzedniej wersji (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w nowej; przebieg w `docs/history.md`, 19m, 20l, 21k, 22j, 23j, 24h, 25f i 26h), `cargo update`,
 nowe dane stref (`jiff-tzdb`), `cargo audit`.
 
 ### Plan 0.8.0 (decyzja właściciela, 18 grudnia 2026): codzienny SQL i porządek w pliku

@@ -8,6 +8,10 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [1.0.0] – unreleased
 
+## [0.17.1] – 2026-12-30
+
+**Upgrading from 0.16.0 or 0.17.0:** recommended for everyone, because of the wrong `ORDER BY` results described below. Replace the JAR; the file format (32), the internal protocol (29) and the public API are unchanged.
+
 ### Changed
 
 - **Offline recovery finds rows below a damaged tree node.** A single damaged page near the root of a table used to cost every row below it,
@@ -1240,6 +1244,7 @@ First public release.
   Flyway 12+ and Liquibase 5+ plugins, all inside the driver JAR.
 - **Tested** with a Spring Boot application using Hibernate with Flyway, and the same application with Liquibase.
 
+[0.17.1]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.17.1
 [0.17.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.17.0
 [0.16.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.16.0
 [0.15.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.15.0

@@ -218,7 +218,7 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
 - **Backups** are page-for-page copies, the same size as the database.
 - **Offline recovery (`recover`, 0.17.0):**
     - Writes to a brand-new target file (never modifies the damaged source or overwrites an existing target).
-    - Rows stored on a damaged page are lost. Intact pages below a damaged tree node are found by scanning the file (1.0.0), but a page that fits
+    - Rows stored on a damaged page are lost. Intact pages below a damaged tree node are found by scanning the file (0.17.1), but a page that fits
       more than one damaged table is left out and reported in the warnings, not guessed at.
     - Encrypted files require their password; if both file key blocks and the WAL lack a valid committed key block, recovery fails.
     - All secondary indexes (B-tree, `UNIQUE`, GIN, GiST, HNSW) are rebuilt from scratch; foreign keys whose referenced parent rows were lost are marked `NOT VALID`; materialized views whose query entry was lost are converted to regular tables to preserve surviving rows; broken views, triggers, policies, or extensions referencing missing dependencies are dropped with warnings.

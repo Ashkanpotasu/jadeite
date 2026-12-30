@@ -39,6 +39,7 @@ i zatwierdzić wynik; CI (`rust`, Linux x64) sprawdza, że plik jest aktualny.
    na dole (`compare/vA...vB`, nowa wersja → `releases/tag/vX.Y.Z`); na stronie (`site/docs/index.md`, `getting-started.md`, `rust.md`) i w `README.md`
    wpisz nową wersję w przykładach zależności. Po pushu na `main` workflow `site` sam publikuje stronę.
 1. Wersja w tagu, bez `-SNAPSHOT` (CI ustawia ją w pom-ach na czas budowania; w repozytorium zostaje `-SNAPSHOT`).
+   Przed tagiem ustaw tę samą wersję w `core/Cargo.toml` i `ffi/Cargo.toml` (CI jej nie zmienia, a pokazuje ją `SELECT version()`).
    Sterownik czyta wersję z pom-a (`version.properties` filtrowany przez Mavena), więc `DatabaseMetaData` sam pokaże wersję z taga.
    Po wydaniu podbij w repozytorium następną wersję: pięć pom-ów w `jdbc/` (`X.Y.0-SNAPSHOT`) i `core/Cargo.toml`, `ffi/Cargo.toml`. Tag:
    ```sh
@@ -66,6 +67,7 @@ Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https
 
 | Wersja | Data | Uwagi |
 |---|---|---|
+| 0.17.1 | 30 grudnia 2026 | poprawka kolejności `ORDER BY` przy JOIN-ie przelanym na dysk (błąd w 0.16.0 i 0.17.0), `recover` ratuje strony pod uszkodzonym węzłem, pliki tymczasowe znikają po zabiciu procesu (format 32, protokół 29) |
 | 0.17.0 | 30 grudnia 2026 | stabilizacja publicznego API Rusta i Javy przed 1.0 (`#[non_exhaustive]` i buildery, `JadeiteDataSource`, `JadeiteServer.builder`, `importDump(InputStream)`), `concurrentWrites=false` domyślnie w `1.0.0`, długi fuzzing, odzyskiwanie uszkodzonych plików `.jdt` (`jadeite::recover`, `JadeiteDriver.recover`, `JadeiteRecover`), gwarancje stabilności `1.x` (format 32, protokół 29) |
 | 0.16.0 | 29 grudnia 2026 | przelewanie na dysk (`work_mem`, `maintenance_work_mem`), równoległa budowa HNSW w pamięci, skompresowane listy kluczy GIN, strumieniowe BLOB-y, `CREATE/DROP INDEX CONCURRENTLY` (format 32, protokół 28) |
 | 0.15.0 | 29 grudnia 2026 | geometria i indeksy GiST/KNN/`EXCLUDE`, dziedziczenie tabel (`INHERITS`, `ONLY`), rozszerzenia `uuid-ossp`, `fuzzystrmatch`, `unaccent`, `tablefunc`, `pgcrypto`, `citext`, `pg_trgm`, `hstore`, `ltree`, wyrażenia regularne Unicode, automatyczne `CastBinding` w generatorze jOOQ (format 31) |
@@ -85,7 +87,7 @@ Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https
 | 0.1.0 | 11 grudnia 2026 | pierwsze wydanie: fazy 1–8, sterownik JDBC z Hibernate, Flyway i Liquibase |
 
 Limit Maven Central dla `io.github.ashkanpotasu` (od 29 grudnia 2026, wyjątek dla projektów open source; wcześniej 300 MB): **16 wydań, 700 MB i 1000 plików miesięcznie**; jedno wydanie ma ok. 60 MB (0.17.0; 0.1.0 miało 14 MB, 0.9.0 31 MB, 0.13.0 46 MB), limit liczy się
-od nowa co miesiąc. W grudniu 2026 wydania 0.1.0–0.12.0 zajęły 284,5 MB (zsumowane z `repo1.maven.org`), a 0.13.0 ok. 46 MB, razem ok. 330 MB: portal przyjął je mimo przekroczenia limitu. Do 30 grudnia 2026 wyszło 17 wydań (0.1.0–0.17.0), czyli o jedno więcej niż limit; następne najwcześniej w styczniu. Zmiana limitu: `central-support@sonatype.com`. Tag `v0.6.0` leży na osobnej gałęzi, nie na `main`, bo `main` miał już wtedy nowe funkcje.
+od nowa co miesiąc. W grudniu 2026 wydania 0.1.0–0.12.0 zajęły 284,5 MB (zsumowane z `repo1.maven.org`), a 0.13.0 ok. 46 MB, razem ok. 330 MB: portal przyjął je mimo przekroczenia limitu. Do 30 grudnia 2026 wyszło 17 wydań (0.1.0–0.17.0), czyli o jedno więcej niż limit, a 0.17.1 jest osiemnaste. Zmiana limitu: `central-support@sonatype.com`. Tag `v0.6.0` leży na osobnej gałęzi, nie na `main`, bo `main` miał już wtedy nowe funkcje.
 
 ## Platformy
 
