@@ -303,7 +303,7 @@ Format pliku rośnie do 31 (zgoda właściciela). Rozszerzenia piszemy sami i wb
 
 Plan do 1.0.0 (decyzja właściciela, 30 grudnia 2026): bez nowych funkcji, tylko sprawdzanie i poprawki.
 - **30d** ✅ testy przy innych ustawieniach domyślnych: szyfrowanie wszędzie, bardzo mały cache, testy Javy z małą pamięcią, kilka naraz; bez błędów, nowy test odzyskiwania plików zaszyfrowanych (30 grudnia 2026).
-- **30e** (w toku: program `core/examples/soak.rs` gotowy, 6 godzin od 17:31 30 grudnia, ziarna 41–45) długa próba pod obciążeniem (zapisy, odczyty, kopie, `VACUUM` z wielu wątków) z zabijaniem procesu w losowych chwilach; pamięć i plik nie mogą rosnąć.
+- **30e** ✅ sześć godzin pod obciążeniem (zapisy, odczyty, kopie, `VACUUM` z wielu wątków; `core/examples/soak.rs`) z zabijaniem procesu: 35 789 zabić, 171 mln przelewów, bez błędów, pamięć i plik nie rosną (30 grudnia 2026).
 - **30f** ✅ pliki utworzone każdym JAR-em z Maven Central (0.1.0–0.17.1) otwarte i zmienione w nowej wersji (`scripts/compat/run.sh`): bez różnic; znaleziony i poprawiony błąd `recover`, które gubiło właścicieli i uprawnienia (30 grudnia 2026).
 - **30g** nowe porównanie z H2 i SQLite (`jdbc/benchmark`) i liczby na stronie.
 - **30h** ✅ ta sama aplikacja (KZ-Stargard, wymyślone dane) na H2 i na Jadeite, te same żądania do obu: ok. 37 700 żądań i 272 porównania całej bazy bez różnic w danych, także po zabiciu procesów (30 grudnia 2026).

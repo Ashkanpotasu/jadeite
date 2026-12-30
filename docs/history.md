@@ -2429,6 +2429,24 @@ Cały zestaw testów na kopiach repozytorium ze zmienioną jedną wartością do
 - **Luka w testach**: odzyskiwanie uszkodzonych plików zaszyfrowanych prawie nie było sprawdzane. Nowy test `encrypted_files_lose_no_more_than_plain_ones` psuje tę samą stronę w zwykłym i zaszyfrowanym pliku i wymaga tego samego wyniku; błędów nie znalazł.
 - **Java** (sterownik, Spring Boot 4 i 2.7) z cache 8 stron i małą pamięcią: 274 + 54 + 22 testy, wszystkie przeszły.
 
+## 30e: Sześć godzin pod obciążeniem z zabijaniem procesu (30 grudnia 2026, Claude)
+
+- **Próba** (`core/examples/soak.rs`): pięć baz naraz przez 6 godzin, ziarna 41–45. W każdej kilka wątków robi przelewy między kontami, czyta, robi kopie i `VACUUM`, a proces jest zabijany w losowej chwili. Po każdym zabiciu: spójność pliku i indeksów, każda potwierdzona transakcja musi być w bazie i żadna w połowie,
+  a przy archiwum WAL odtworzenie z kopii musi dać ten sam stan.
+- **Wynik: bez jednego błędu.** Bazy leżały na dysku w RAM, żeby nie zużywać SSD.
+
+| Przebieg | Zabicia | Przelewy |
+|---|---:|---:|
+| zwykły | 6 887 | 36,6 mln |
+| szyfrowany, `concurrentWrites`, cache 1 MiB | 6 598 | 34,7 mln |
+| archiwum WAL, cache 1 MiB | 12 303 | 32,3 mln |
+| szyfrowany, archiwum WAL, `concurrentWrites` | 9 929 | 25,0 mln |
+| `concurrentWrites`, robotnik żyje po kilka minut | 72 | 42,3 mln |
+
+- **Pamięć i plik nie rosną**: robotnik najwyżej 72 MiB (pierwsza godzina taka sama jak ostatnia), plik 1–4 MiB.
+- **Czego to nie sprawdza**: utraty zasilania, bo zabity proces nie gubi tego, co system ma w buforze. To robią testy na symulowanym dysku (`crash_tests.rs`).
+- **Drobiazg**: zostało 866 plików `jadeite-*.tmp`, wszystkie puste (0 B). Powstają, gdy zabicie trafi między utworzenie pliku a skasowanie jego nazwy (`scratch.rs`); danych w nich nie ma.
+
 ## 30f: Pliki wszystkich wydanych wersji (30 grudnia 2026, Claude)
 
 - **Próba**: każdy z 18 JAR-ów z Maven Central (0.1.0–0.17.1) tworzy bazę zwykłą, zaszyfrowaną i „po awarii” (z WAL-em bez checkpointu) oraz kopię z archiwum WAL, ze wszystkim, co już umiał (28 grup: typy, klucze, wszystkie rodzaje indeksów, widoki, funkcje, wyzwalacze, partycje, role, rozszerzenia...).
