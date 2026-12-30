@@ -301,6 +301,12 @@ Format pliku rośnie do 31 (zgoda właściciela). Rozszerzenia piszemy sami i wb
 2. **30b** ✅ Wydanie 0.17.1, pomiary wobec 0.15.0 i 0.17.0, przegląd kluczy JDBC, wartości domyślnych i publicznych klas, braki w dokumentacji (30 grudnia 2026).
 3. **30c** ✅ CI: zadanie `low-memory` i sprawdzenie, czy tag zgadza się z wersją crate-ów; wolniejsze `WITH RECURSIVE` wyjaśnione (przelewanie na dysk), szybsze `DISTINCT` (30 grudnia 2026).
 
+Plan do 1.0.0 (decyzja właściciela, 30 grudnia 2026): bez nowych funkcji, tylko sprawdzanie i poprawki.
+- **30d** ✅ testy przy innych ustawieniach domyślnych: szyfrowanie wszędzie, bardzo mały cache, testy Javy z małą pamięcią, kilka naraz; bez błędów, nowy test odzyskiwania plików zaszyfrowanych (30 grudnia 2026).
+- **30e** długa próba pod obciążeniem (zapisy, odczyty, kopie, `VACUUM` z wielu wątków) z zabijaniem procesu w losowych chwilach; pamięć i plik nie mogą rosnąć.
+- **30f** pliki utworzone każdym JAR-em z Maven Central (0.1.0–0.17.1) otwarte i zmienione w nowej wersji.
+- **30g** nowe porównanie z H2 i SQLite (`jdbc/benchmark`) i liczby na stronie.
+
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)
 
 - **0.17.0:** stabilizacja, bez dużych nowości: przegląd publicznego API Javy i Rusta, decyzja o domyślnym `concurrentWrites`, długi fuzzing, naprawianie uszkodzonych plików, dokumentacja.

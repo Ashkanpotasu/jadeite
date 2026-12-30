@@ -2418,3 +2418,13 @@ Bez zmiany formatu pliku (`32`) i protokołu (`29`). Przegląd kodu z kroków 28
 - **CI, wersja a tag**: przy tagu zadanie `rust` na Linuksie x64 zaczyna od porównania wersji w `core/Cargo.toml` i `ffi/Cargo.toml` z tagiem (pomyłka z pierwszego tagu 0.17.1).
 - **`WITH RECURSIVE` wolniejsze o 10% od 0.15.0** to nie błąd: wynik (300 tys. wierszy) przekracza 4 MB i od 0.16.0 jest przelewany na dysk; przy `work_mem = 1GB` różnica spada do ok. 4%. Wyniesienie rzadkich gałęzi `DISTINCT` z `Query::advance` nic nie dało, więc zostało cofnięte.
 - **`DISTINCT` w pamięci** szuka klucza raz, nie dwa razy (ok. 7% szybciej). Pomiary: `docs/benchmarks.md`, 30b.
+
+## 30d: Testy przy innych ustawieniach domyślnych (30 grudnia 2026, Claude)
+
+Cały zestaw testów na kopiach repozytorium ze zmienioną jedną wartością domyślną. Sposób: brak hasła = hasło domyślne (`Pager::open`, `Cipher::unlock`), `cache_pages` zawsze 8, `MemoryLimits` 64 kB i 1 MB, `concurrent_writes` włączone.
+
+- **Szyfrowanie wszędzie**: padło 27 testów i wszystkie z powodu samej próby: psują albo czytają surowe bajty stron (`corruption`, `recover`, `db`, `format_3`), sprawdzają bazę bez hasła albo rozmiar pliku w stronach po 4096 B.
+- **Cache 8 stron**: padł tylko `interleaved_transactions_match_model`. To zasada z 25d: transakcja, która zmieniła więcej stron, niż mieści cache, trzyma bazę do końca, więc inna dostaje `Busy`. Dopisane do ograniczeń na stronie.
+- **Wszystko naraz** (z `concurrent_writes` i małą pamięcią): poza powyższymi tylko dwa znane testy zachowania bez tej opcji, test samych wartości domyślnych i `keys_going_backwards_end_a_table_scan` (szuka strony w surowych bajtach).
+- **Luka w testach**: odzyskiwanie uszkodzonych plików zaszyfrowanych prawie nie było sprawdzane. Nowy test `encrypted_files_lose_no_more_than_plain_ones` psuje tę samą stronę w zwykłym i zaszyfrowanym pliku i wymaga tego samego wyniku; błędów nie znalazł.
+- **Java** (sterownik, Spring Boot 4 i 2.7) z cache 8 stron i małą pamięcią: 274 + 54 + 22 testy, wszystkie przeszły.

@@ -773,3 +773,66 @@ fn rows_of_look_alike_tables_are_never_mixed() {
         cleanup(&path);
     }
 }
+
+/// Ta sama strona zepsuta w zwykłym i w zaszyfrowanym pliku kosztuje tyle samo (kopia ma te same strony, inna jest tylko ich postać na dysku).
+#[test]
+fn encrypted_files_lose_no_more_than_plain_ones() {
+    let (base, copy) = (temp("same-plain"), temp("same-encrypted"));
+    cleanup(&base);
+    cleanup(&copy);
+    {
+        let db = Db::open(&base).unwrap();
+        for sql in [
+            "CREATE TABLE a (id int PRIMARY KEY, t text, b bytea)",
+            "INSERT INTO a SELECT g, repeat('x', 40) || g FROM generate_series(1, 4000) g",
+            "UPDATE a SET b = decode(repeat(md5(id::text), 400), 'hex') || sha256(id::text::bytea) WHERE id % 1000 = 0",
+            "CREATE TABLE h (v vector(3), note text)",
+            "INSERT INTO h SELECT ARRAY[g, g % 5, 1]::vector, 'note ' || g FROM generate_series(1, 300) g",
+            "CREATE INDEX a_words ON a USING gin (to_tsvector('simple', t))",
+            "CREATE INDEX h_v ON h USING hnsw (v vector_l2_ops)",
+        ] {
+            db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        for i in 0..300u32 {
+            db.put(&i.to_be_bytes(), &[7; 60]).unwrap();
+        }
+        db.backup_with(&copy, jadeite::BackupOptions::new().encryption(Encryption::Password("x".into()))).unwrap();
+        db.close().unwrap();
+    }
+    let (plain, encrypted) = (std::fs::read(&base).unwrap(), std::fs::read(&copy).unwrap());
+    cleanup(&base);
+    cleanup(&copy);
+    let count = plain.len() / 4096;
+    assert_eq!(encrypted.len(), 8192 + count * 4136);
+
+    // po dwie strony każdego rodzaju (nagłówek, liście, węzły, przepełnienia, HNSW), a do tego co trzydziesta
+    let mut pages: Vec<usize> = (1..=8).flat_map(|kind| find_pages(&plain, kind).into_iter().rev().take(2)).chain((0..count).step_by(30)).collect();
+    pages.sort_unstable();
+    pages.dedup();
+    let result = |bytes: &[u8], options: RecoverOptions, password: Option<&str>| {
+        let (src, dst) = (temp("same-src"), temp("same-dst"));
+        std::fs::write(&src, bytes).unwrap();
+        let s = recover(&src, &dst, options).unwrap();
+        cleanup(&src);
+        let mut open = Options::new();
+        if let Some(p) = password {
+            open = open.password(p);
+        }
+        let db = Db::open_with(&dst, open).unwrap();
+        assert_eq!(db.is_encrypted(), password.is_some());
+        db.check_integrity().unwrap();
+        let sums = text(&db, "SELECT (SELECT count(*) || '/' || sum(id) || '/' || coalesce(sum(length(b)), 0) FROM a) || ' ' || (SELECT count(*) FROM h)");
+        let keys = db.iter().count();
+        db.close().unwrap();
+        cleanup(&dst);
+        ((s.tables, s.rows, s.rows_skipped, s.kv_entries, s.kv_skipped, s.damaged_pages), sums, keys, s.warnings)
+    };
+    for page in pages {
+        let (mut p, mut e) = (plain.clone(), encrypted.clone());
+        corrupt_page(&mut p, page);
+        e[8192 + page * 4136 + 100] ^= 0xFF;
+        let expected = result(&p, RecoverOptions::new(), None);
+        let got = result(&e, RecoverOptions::new().password("x"), Some("x"));
+        assert_eq!((&got.0, &got.1, got.2), (&expected.0, &expected.1, expected.2), "strona {page} (rodzaj {}): {:?}\n{:?}", page_type(&plain, page), got.3, expected.3);
+    }
+}
