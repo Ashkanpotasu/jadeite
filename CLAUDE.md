@@ -18,7 +18,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (30 grudnia 2026): 0.17.0 jest w Maven Central, tag `v0.17.1` wypchnięty na `178dade` (poprawka `ORDER BY` przy JOIN-ie przelanym na dysk, krok 30a; właściciel publikuje go 30 grudnia). Wersje w repozytorium: `1.0.0-SNAPSHOT` (Java) i `1.0.0` (crate-y), format `32`, protokół `29`. Następny etap: sprawdzenie `0.17.1` w prawdziwych aplikacjach i zbieranie poprawek do wydania `1.0.0`.
+Stan (30 grudnia 2026): 0.17.1 zatwierdzone przez właściciela do publikacji w Maven Central (tag `v0.17.1` na `178dade`; poprawka `ORDER BY` przy JOIN-ie przelanym na dysk, krok 30a). Wersje w repozytorium: `1.0.0-SNAPSHOT` (Java) i `1.0.0` (crate-y), format `32`, protokół `29`. Następny etap: sprawdzenie `0.17.1` w prawdziwych aplikacjach i zbieranie poprawek do wydania `1.0.0`.
 **Decyzje z kroku `29a`** (właściciel, 29 grudnia 2026):
 - `A1`: `Options`, `BackupOptions`, `RestoreOptions` (i pozostałe typy wyników/błędów/opcji) mają `#[non_exhaustive]` + płynne metody buildera (`new()` i settery), pola pozostają `pub`.
 - `A2`: dodane `JadeiteDataSource` (`javax.sql.DataSource`), `JadeiteServer.builder(port, dir)` (w miejsce konstruktora 6-argumentowego; `JadeiteServer(int, Path)` zostaje) oraz 1-argumentowe `JadeiteConnection.importDump(InputStream)`.
@@ -303,9 +303,11 @@ Format pliku rośnie do 31 (zgoda właściciela). Rozszerzenia piszemy sami i wb
 
 Plan do 1.0.0 (decyzja właściciela, 30 grudnia 2026): bez nowych funkcji, tylko sprawdzanie i poprawki.
 - **30d** ✅ testy przy innych ustawieniach domyślnych: szyfrowanie wszędzie, bardzo mały cache, testy Javy z małą pamięcią, kilka naraz; bez błędów, nowy test odzyskiwania plików zaszyfrowanych (30 grudnia 2026).
-- **30e** długa próba pod obciążeniem (zapisy, odczyty, kopie, `VACUUM` z wielu wątków) z zabijaniem procesu w losowych chwilach; pamięć i plik nie mogą rosnąć.
+- **30e** (w toku: program `core/examples/soak.rs` gotowy, 6 godzin od 17:25 30 grudnia, ziarna 31–35) długa próba pod obciążeniem (zapisy, odczyty, kopie, `VACUUM` z wielu wątków) z zabijaniem procesu w losowych chwilach; pamięć i plik nie mogą rosnąć.
 - **30f** pliki utworzone każdym JAR-em z Maven Central (0.1.0–0.17.1) otwarte i zmienione w nowej wersji.
 - **30g** nowe porównanie z H2 i SQLite (`jdbc/benchmark`) i liczby na stronie.
+- **30h** porównanie aplikacji KZ-Stargard na H2 i na Jadeite: kopia aplikacji, wymyślone dane (nigdy katalog `data/` właściciela), te same żądania do obu i porównanie odpowiedzi.
+- **Kiedy 1.0.0:** gdy 30d–30h przejdą bez poważnego błędu; jeśli coś wyjdzie, najpierw poprawka w 0.17.2 i powtórka.
 
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)
 
@@ -485,6 +487,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `tests/postgres.rs` | Test zgodności: wyrażenia z `tests/data/postgres/*.sql` porównane z wynikami prawdziwego PostgreSQL (`*.expected`, liczy zadanie CI `postgres` skryptem `scripts/pg-expected.py`; opis w `tests/data/postgres/README.md`); świadome różnice w `*.differences` (test pilnuje, że nadal są różnicami); `-- timezone: ...` ustawia strefę sesji; `-- mode: statements` (21i: `routines.sql`, `triggers.sql`) wykonuje ciąg instrukcji w osobnej bazie |
 | `tests/row_locks.rs` | Blokady wierszy z wielu wątków: osłona, `SKIP LOCKED`/`NOWAIT`, savepointy, 40P01, klucze obce i DDL, „cała baza”, przelewy bez zgubionych zmian |
 | `tests/session_zone.rs` | Strefa sesji: zasięg ustawienia, zapisane wyrażenia, indeksy przy różnych strefach; `tests/data/zoned_index.jdt` = plik sprzed 18l z indeksami zależnymi od strefy |
+| `examples/soak.rs` | Długa próba pod obciążeniem z zabijaniem procesu (30e): każda potwierdzona transakcja musi być w bazie po zabiciu; opcje w komentarzu na początku pliku, przy długich przebiegach katalog na dysku w RAM |
 | `examples/bench.rs`, `examples/commits.rs` | Benchmark na 1 mln kluczy; trwałe commity z wielu wątków (także ręczny workflow `commits.yml`: porównanie z poprzednią wersją na Linuksie, Windowsie i macOS) |
 | `src/scratch.rs` | Tworzenie plików tymczasowych dla `spill.rs` i `blob.rs` (30a): system kasuje je sam, także po zabiciu procesu |
 | `src/blob.rs` | Bufor strumieniowych BLOB-ów (0.16.0, 28d): `BlobBuffer` (w pamięci do 2 MiB, powyżej plik tymczasowy w blokach 64 KiB, dla bazy szyfrowanej XAES-256-GCM ze świeżym nonce przy każdym zapisie bloku; usuwany przy `Drop`), prymitywy strumieniowe w `overflow.rs`, `compress.rs` i `btree.rs` |
