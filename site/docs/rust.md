@@ -89,6 +89,22 @@ for s in &report.skipped {
 
 Without `continue_on_error` the first error undoes the whole file. `Session` and `Transaction` have the same method; a `pg_dump` file contains `SET`, so the transaction must come from `Session::begin`, not `Db::begin`.
 
+## Logging in as a role <small>0.13.0</small>
+
+`db.session()` works as the administrator. `db.login` checks a password and returns a session that has only the privileges of that role:
+
+```rust
+db.execute("CREATE ROLE anna LOGIN PASSWORD 'secret'", &[])?;
+db.execute("GRANT SELECT ON users TO anna", &[])?;
+
+let s = db.login("anna", "secret")?;         // takes about 0.1 s (Argon2id); keep the session
+s.query("SELECT * FROM users", &[])?;
+s.execute("DELETE FROM users", &[]);        // error 42501
+```
+
+A wrong password or an unknown role is error `28P01`. This guards against mistakes in your own program, not against its user: whoever can open the file
+can open it as the administrator. To protect the file, use encryption.
+
 ## Encryption
 
 `Options`, `BackupOptions`, `RestoreOptions`, and `RecoverOptions` are `#[non_exhaustive]` with fluent builders (`new()` and chained setters; 0.17.0).

@@ -2404,3 +2404,10 @@ Bez zmiany formatu pliku (`32`) i protokołu (`29`). Przegląd kodu z kroków 28
   i 122 209 wierszy, nic nie pominięte. JAR 0.17.0 z Maven Central pokazał na niej błąd z kolejnością (przy `work_mem = 64kB` lista płatności nieposortowana, a z `LIMIT 200` inne wiersze), nowa wersja nie. Pliki 0.17.0 i nowej wersji otwierają się w obie strony.
 - **Ziarna**: `schema_changes` 301100, 301200, 301300, 301400 (po 50 rund), `differential` 301500 (400 rund), `corruption` 301600, `recover` 1500 rund.
 - **Poprawiony test `schema_changes.rs`**: ziarna 301103 i 301242 wstawiły do widoku `pgp_sym_encrypt`, która szyfruje za każdym razem inaczej (losowa sól), a test porównuje dwa odczyty widoku. Losowane są teraz tylko funkcje rozszerzeń, które nie są `VOLATILE`; wszystkie cztery ziarna przechodzą.
+
+## 30b: Wydanie 0.17.1, pomiary i przegląd przed 1.0.0 (30 grudnia 2026, Claude)
+
+- **0.17.1** = 0.17.0 z poprawkami z 30a. Pierwszy tag powstał po podbiciu crate-ów do `1.0.0`, więc `SELECT version()` w JAR-ze dałoby „Jadeite 1.0.0”; tag przesunięty przed publikacją, zasada w `RELEASING.md`.
+- **Pomiary** wobec 0.15.0 i 0.17.0: `docs/benchmarks.md`, 30b. Poprawka `ORDER BY` kosztuje tylko złączenia przelane na dysk.
+- **Przegląd tego, czego po 1.0 nie zmienimy** (klucze adresu JDBC, wartości domyślne, publiczne klasy Javy): bez zmian w kodzie. Rekordy wyników w Javie mogą w 1.x dostać nowe pola, co zapisane jest w gwarancjach (`site/docs/comparison.md`).
+- **Dokumentacja:** `Db::login` w `rust.md`, czas życia i limit dużych `Blob`-ów w `limitations.md` (sprawdzone próbą na 4200 wartościach: `53200` także dla przewijanego wyniku, `55000` po zamknięciu połączenia).

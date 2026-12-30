@@ -1179,3 +1179,29 @@ Pomiary porównawcze na `0.17.0` (JDBC, 50 tys. wierszy, macOS arm64 M5, mediana
 Uwaga: próba trybu TCP nie uruchomiła się w sandboxie (`SocketException: Operation not permitted`).
 
 **Decyzja właściciela (29 grudnia 2026):** `concurrentWrites` zostaje domyślnie **`false`** w `0.17.0` i `1.0.0`. Zysk (2,7–15,5×) występuje wyłącznie przy transakcjach „pisze → czeka → pisze”, natomiast gorący wiersz w domyślnym `sync=full` zwalnia 3,4–8,2× (blokada wiersza musi trzymać się do `fsync`), duże `UPDATE`-y 29–37%, a jednowątkowy `UPDATE` skompresowanego GIN ok. 20%; typowy schemat „czyta → czeka → pisze” (Hibernate) nie zyskuje nic. Do tego dochodzą zakleszczenia `40P01` i widoczność cudzych commitów po pierwszym zapisie w transakcji.
+
+## 30b: 0.17.1 wobec 0.15.0 i 0.17.0 (30 grudnia 2026, macOS arm64)
+
+`core/examples/bench.rs`, pełne LTO, trzy wersje na zmianę, po 5 przebiegów, mediany. 0.17.1 wobec 0.17.0: wszystko w granicach szumu. Wobec 0.15.0 (przed przelewaniem na dysk) różnią się tylko:
+
+| Operacja | 0.15.0 | 0.17.1 | Zmiana |
+|---|---:|---:|---:|
+| budowa HNSW, 100 tys. × 128 (wiersze/s) | 2 284 | 17 665 | **+673%** |
+| JOIN przez tablicę skrótów (wiersze/s) | 1 164 563 | 1 862 094 | **+60%** |
+| `@@` przez GIN, dwa słowa | 127 916 | 169 124 | **+32%** |
+| budowa indeksu GIN (dokumenty/s) | 395 253 | 286 383 | −28% (cena za ~11× mniejszy indeks, 28c) |
+| `INSERT` z indeksem GIN | 76 619 | 65 377 | −15% (to samo) |
+| `WITH RECURSIVE`, 300 tys. kroków, osobna pętla | 66,4 ms | 73,3 ms | −10% (ok. 23 ns na krok; przyczyny nie szukano) |
+
+Skan z filtrem wyszedł w benchmarku o 15% wolniejszy, ale w osobnej pętli (12 powtórzeń × 5) jest taki sam: 103,7 i 105,6 ms.
+
+**Cena poprawki `ORDER BY` (30a)**, JOIN 200 tys. × 200 tys. wierszy bez indeksu, najlepszy z 15 wyników, ms:
+
+| `work_mem` | Zapytanie | 0.15.0 | 0.17.0 | 0.17.1 |
+|---|---|---:|---:|---:|
+| 4 MB (przelane) | `ORDER BY a.id` | 166 | 130 (zła kolejność) | 181 |
+| 4 MB (przelane) | `ORDER BY a.id LIMIT 200` | 59 | 63 (złe wiersze) | 142 |
+| 4 MB (przelane) | bez `ORDER BY` | 166 | 129 | 130 |
+| 1 GB (w pamięci) | `ORDER BY a.id LIMIT 200` | 56 | 58 | 58 |
+
+Przy przelaniu `LIMIT` nie przerywa złączenia wcześniej, bo kolejność jest znana dopiero po wszystkich partycjach. Pomaga indeks na kolumnie złączenia albo większe `work_mem`.

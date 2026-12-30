@@ -18,7 +18,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (30 grudnia 2026): 0.17.0 jest w Maven Central, tag `v0.17.1` (poprawka `ORDER BY` przy JOIN-ie przelanym na dysk, krok 30a; właściciel publikuje go 30 grudnia). Wersje w repozytorium: `1.0.0-SNAPSHOT` (Java) i `0.17.1` (crate-y; po otagowaniu podbić z powrotem do `1.0.0`), format `32`, protokół `29`. Następny etap: sprawdzenie `0.17.1` w prawdziwych aplikacjach i zbieranie poprawek do wydania `1.0.0`.
+Stan (30 grudnia 2026): 0.17.0 jest w Maven Central, tag `v0.17.1` wypchnięty na `178dade` (poprawka `ORDER BY` przy JOIN-ie przelanym na dysk, krok 30a; właściciel publikuje go 30 grudnia). Wersje w repozytorium: `1.0.0-SNAPSHOT` (Java) i `1.0.0` (crate-y), format `32`, protokół `29`. Następny etap: sprawdzenie `0.17.1` w prawdziwych aplikacjach i zbieranie poprawek do wydania `1.0.0`.
 **Decyzje z kroku `29a`** (właściciel, 29 grudnia 2026):
 - `A1`: `Options`, `BackupOptions`, `RestoreOptions` (i pozostałe typy wyników/błędów/opcji) mają `#[non_exhaustive]` + płynne metody buildera (`new()` i settery), pola pozostają `pub`.
 - `A2`: dodane `JadeiteDataSource` (`javax.sql.DataSource`), `JadeiteServer.builder(port, dir)` (w miejsce konstruktora 6-argumentowego; `JadeiteServer(int, Path)` zostaje) oraz 1-argumentowe `JadeiteConnection.importDump(InputStream)`.
@@ -298,6 +298,7 @@ Format pliku rośnie do 31 (zgoda właściciela). Rozszerzenia piszemy sami i wb
 ### Kroki po 0.17.0 (do 1.0.0)
 
 1. **30a** ✅ Niezależny audyt 0.16.0 i 0.17.0: poprawiona kolejność `ORDER BY` przy JOIN-ie przelanym na dysk (błąd w obu wydaniach), `recover` ratuje strony pod uszkodzonym węzłem, pliki tymczasowe znikają po zabiciu procesu (30 grudnia 2026).
+2. **30b** ✅ Wydanie 0.17.1, pomiary wobec 0.15.0 i 0.17.0, przegląd kluczy JDBC, wartości domyślnych i publicznych klas, braki w dokumentacji (30 grudnia 2026).
 
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)
 
