@@ -6,6 +6,8 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
+## [1.0.0] – unreleased
+
 ## [0.17.0] – 2026-12-30
 
 **Upgrading from 0.16.0:** open the database with 0.17.0; no conversion is needed (file format remains 32, bidirectionally compatible with 0.16.0). Internal FFI/TCP protocol version is bumped to 29 for offline recovery. Review the pre-1.0 Rust and Java API stabilization notes below if you construct options structs directly or use the removed 6-argument `JadeiteServer` constructor.

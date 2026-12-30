@@ -18,7 +18,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (30 grudnia 2026): wszystkie kroki planu `0.17.0` (`29a`–`29e`) zakończone i zweryfikowane (`a91fd68`). Dokumenty wydaniowe `0.17.0` przygotowane — gotowe do commita i tagu `v0.17.0` (format 32, protokół 29). Po publikacji podbić wersje w repozytorium do kolejnej (`1.0.0-SNAPSHOT` / `1.0.0` lub `0.18.0-SNAPSHOT`).
+Stan (30 grudnia 2026): tag `v0.17.0` wypchnięty na `5ac9ce8` (gotowy do publikacji w Maven Central). Wersje w repozytorium podbite do `1.0.0-SNAPSHOT` (Java) i `1.0.0` (crate-y), format `32`, protokół `29`. Następny etap: sprawdzenie `0.17.0` w prawdziwych aplikacjach i zbieranie poprawek do wydania `1.0.0`.
 **Decyzje z kroku `29a`** (właściciel, 29 grudnia 2026):
 - `A1`: `Options`, `BackupOptions`, `RestoreOptions` (i pozostałe typy wyników/błędów/opcji) mają `#[non_exhaustive]` + płynne metody buildera (`new()` i settery), pola pozostają `pub`.
 - `A2`: dodane `JadeiteDataSource` (`javax.sql.DataSource`), `JadeiteServer.builder(port, dir)` (w miejsce konstruktora 6-argumentowego; `JadeiteServer(int, Path)` zostaje) oraz 1-argumentowe `JadeiteConnection.importDump(InputStream)`.
