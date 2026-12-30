@@ -836,3 +836,94 @@ fn encrypted_files_lose_no_more_than_plain_ones() {
         assert_eq!((&got.0, &got.1, got.2), (&expected.0, &expected.1, expected.2), "strona {page} (rodzaj {}): {:?}\n{:?}", page_type(&plain, page), got.3, expected.3);
     }
 }
+
+const OWNERS: &[&str] = &[
+    "CREATE ROLE keeper",
+    "CREATE ROLE gone_role",
+    "GRANT keeper TO gone_role WITH ADMIN OPTION",
+    "ALTER ROLE keeper SET work_mem = '8MB'",
+    "CREATE SCHEMA own AUTHORIZATION keeper",
+    "CREATE TABLE own.t (id int PRIMARY KEY, a text, b text)",
+    "INSERT INTO own.t VALUES (1, 'a', 'b')",
+    "ALTER TABLE own.t OWNER TO keeper",
+    "GRANT SELECT (a) ON own.t TO gone_role",
+    "CREATE VIEW own.v AS SELECT a FROM own.t",
+    "ALTER VIEW own.v OWNER TO keeper",
+    "CREATE MATERIALIZED VIEW own.m AS SELECT a FROM own.t",
+    "GRANT SELECT ON own.m TO keeper",
+    "CREATE FUNCTION own.f() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT count(*) FROM own.t'",
+    "ALTER FUNCTION own.f() OWNER TO keeper",
+    "REVOKE EXECUTE ON FUNCTION own.f() FROM PUBLIC",
+    "CREATE FUNCTION own.g() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'",
+    "ALTER FUNCTION own.g() OWNER TO gone_role",
+    "CREATE SEQUENCE own.s",
+    "GRANT USAGE ON SEQUENCE own.s TO keeper, gone_role",
+    "CREATE TYPE own.e AS ENUM ('x')",
+    "ALTER TYPE own.e OWNER TO keeper",
+    "CREATE POLICY p ON own.t TO keeper USING (id > 0)",
+    "ALTER DEFAULT PRIVILEGES IN SCHEMA own GRANT SELECT ON TABLES TO keeper",
+    "ALTER DEFAULT PRIVILEGES FOR ROLE keeper REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC",
+    "REVOKE CONNECT ON DATABASE jadeite FROM PUBLIC",
+    "COMMENT ON ROLE keeper IS 'note'",
+    "COMMENT ON COLUMN own.t.a IS 'note'",
+];
+
+/// Wszystkie wiersze wszystkich tabel systemowych.
+fn whole_catalog(db: &Db) -> Vec<(String, String)> {
+    let names = "SELECT table_schema || '.' || table_name FROM information_schema.tables
+        WHERE table_schema IN ('pg_catalog', 'information_schema') AND table_name <> 'pg_stat_activity' ORDER BY 1";
+    let names: Vec<String> = db.query(names, &[]).unwrap().map(|r| r.unwrap()[0].to_string()).collect();
+    assert!(names.len() > 100);
+    names.into_iter().map(|n| (n.clone(), text(db, &format!("SELECT coalesce(string_agg(x::text, chr(10) ORDER BY x::text), '') FROM {n} x")))).collect()
+}
+
+/// Dawniej ginęli właściciele i `GRANT`-y, a funkcja `SECURITY DEFINER` zostawała z prawami administratora.
+#[test]
+fn owners_and_privileges_survive_recovery() {
+    let (src, dst) = (temp("owners-src"), temp("owners-dst"));
+    let db = Db::open(&src).unwrap();
+    for sql in OWNERS {
+        db.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let before = whole_catalog(&db);
+    db.close().unwrap();
+    let r = recover(&src, &dst, RecoverOptions::new()).unwrap();
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let db = Db::open(&dst).unwrap();
+    for (old, new) in before.iter().zip(whole_catalog(&db)) {
+        assert_eq!(*old, new);
+    }
+    db.close().unwrap();
+    cleanup(&dst);
+
+    // opis jednej roli jest zepsuty: znika tylko to, co jej dotyczyło, a jej funkcja nie staje się dostępna dla wszystkich
+    let mut bytes = std::fs::read(&src).unwrap();
+    let mut hits = 0;
+    for page in find_pages(&bytes, 2) {
+        let (from, to) = (page * 4096, (page + 1) * 4096);
+        let key = b"\x0cgone_role\x01";
+        while let Some(at) = bytes[from..to].windows(key.len()).position(|w| w == key) {
+            bytes[from + at + key.len() - 1] = 99;
+            hits += 1;
+        }
+        seal(&mut bytes, page);
+    }
+    assert!(hits > 0);
+    std::fs::write(&src, &bytes).unwrap();
+    let r = recover(&src, &dst, RecoverOptions::new()).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("privileges referencing a missing role")), "{:?}", r.warnings);
+    let db = Db::open(&dst).unwrap();
+    db.check_integrity().unwrap();
+    let role = |sql: &str| {
+        let s = db.session();
+        s.execute("SET ROLE keeper", &[]).unwrap();
+        s.query(sql, &[]).and_then(|mut rows| rows.next().unwrap()).map(|row| row[0].to_string()).map_err(|e| e.sqlstate().to_string())
+    };
+    assert_eq!(role("SELECT own.f()"), Ok("1".into()));
+    assert_eq!(role("SELECT own.g()"), Err("42501".into()));
+    assert_eq!(role("SELECT nextval('own.s')"), Ok("1".into()));
+    assert_eq!(text(&db, "SELECT pg_get_userbyid(proowner) FROM pg_proc WHERE proname = 'g'"), "jadeite");
+    db.close().unwrap();
+    cleanup(&src);
+    cleanup(&dst);
+}

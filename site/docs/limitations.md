@@ -222,6 +222,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
       more than one damaged table is left out and reported in the warnings, not guessed at.
     - Encrypted files require their password; if both file key blocks and the WAL lack a valid committed key block, recovery fails.
     - All secondary indexes (B-tree, `UNIQUE`, GIN, GiST, HNSW) are rebuilt from scratch; foreign keys whose referenced parent rows were lost are marked `NOT VALID`; materialized views whose query entry was lost are converted to regular tables to preserve surviving rows; broken views, triggers, policies, or extensions referencing missing dependencies are dropped with warnings.
+    - Owners and privileges are kept (0.17.0 and 0.17.1 lost them). When a role is lost, its objects go to the administrator. Privileges stored on the damaged page itself are gone, so review them after recovering a database with roles.
+- **Point-in-time recovery:**
     - It needs a backup made with the same encryption. A decrypted or re-keyed backup starts a new history that the old archive does not fit.
     - The archive receives transactions at checkpoints, so the newest ones are only in the database's own WAL until
       the next checkpoint. `checkpoint()` archives them at once. A long-running reader can delay this.

@@ -147,7 +147,7 @@ Zrobione w 0.6.0: ✅ 18a `INSERT ... ON CONFLICT`, ✅ 18b `MERGE`, ✅ 18c `WI
 
 Zrobione w 0.7.0: ✅ 19a `WITH` przed `INSERT`/`UPDATE`/`DELETE`/`MERGE` i `MERGE` w `WITH`, ✅ 19b `mimalloc` na macOS i Alpine, ✅ 19c pełny `jsonpath` z PostgreSQL 19, ✅ 19d próba z PetClinic i Keycloakiem: porównania krotek, Spring Boot 3 (Hibernate 6.6), ✅ 19e Liquibase 4, ✅ 19f blokady wierszy (`FOR UPDATE` w JDBC, wariant B z `docs/row-locks.md`), ✅ 19g `SET synchronous_commit`, krotka równa podzapytaniu, `prepareCall` dla zwykłego SQL, ✅ 19h Java 17 i 21 (JNI), ✅ 19i Spring Boot 2.7 (Hibernate 5.6, Flyway 8.5 i 9, Liquibase 4.9), ✅ 19j szybsze commity, wyszukiwanie klucza i planowanie JOIN-ów, ✅ 19k krótkie klucze w nowych indeksach (format 22), ✅ 19l `REINDEX` i `ALTER COLUMN ... RESTART` (z próby aplikacji właściciela), ✅ 19m próba przejścia z 0.6.0 i dokumenty do wydania.
 
-Przed każdym wydaniem: wersja w `core/Cargo.toml` i `ffi/Cargo.toml` równa tagowi (pokazuje ją `SELECT version()`; CI ustawia z tagu tylko wersję Javy), zielone zadanie CI `low-memory` (wszystkie testy z `work_mem` = 64 kB; 30c), próba przejścia z poprzedniej wersji (baza utworzona JAR-em z Maven Central, otwarta i zmieniona w nowej; przebieg w `docs/history.md`, 19m, 20l, 21k, 22j, 23j, 24h, 25f i 26h), `cargo update`,
+Przed każdym wydaniem: wersja w `core/Cargo.toml` i `ffi/Cargo.toml` równa tagowi (pokazuje ją `SELECT version()`; CI ustawia z tagu tylko wersję Javy), zielone zadanie CI `low-memory` (wszystkie testy z `work_mem` = 64 kB; 30c), próba przejścia ze wszystkich wydanych wersji (`scripts/compat/run.sh`, od 30f; wcześniejsze przebiegi w `docs/history.md`, 19m, 20l, 21k, 22j, 23j, 24h, 25f i 26h), `cargo update`,
 nowe dane stref (`jiff-tzdb`), `cargo audit`.
 
 ### Plan 0.8.0 (decyzja właściciela, 18 grudnia 2026): codzienny SQL i porządek w pliku
@@ -303,8 +303,8 @@ Format pliku rośnie do 31 (zgoda właściciela). Rozszerzenia piszemy sami i wb
 
 Plan do 1.0.0 (decyzja właściciela, 30 grudnia 2026): bez nowych funkcji, tylko sprawdzanie i poprawki.
 - **30d** ✅ testy przy innych ustawieniach domyślnych: szyfrowanie wszędzie, bardzo mały cache, testy Javy z małą pamięcią, kilka naraz; bez błędów, nowy test odzyskiwania plików zaszyfrowanych (30 grudnia 2026).
-- **30e** (w toku: program `core/examples/soak.rs` gotowy, 6 godzin od 17:25 30 grudnia, ziarna 31–35) długa próba pod obciążeniem (zapisy, odczyty, kopie, `VACUUM` z wielu wątków) z zabijaniem procesu w losowych chwilach; pamięć i plik nie mogą rosnąć.
-- **30f** pliki utworzone każdym JAR-em z Maven Central (0.1.0–0.17.1) otwarte i zmienione w nowej wersji.
+- **30e** (w toku: program `core/examples/soak.rs` gotowy, 6 godzin od 17:31 30 grudnia, ziarna 41–45) długa próba pod obciążeniem (zapisy, odczyty, kopie, `VACUUM` z wielu wątków) z zabijaniem procesu w losowych chwilach; pamięć i plik nie mogą rosnąć.
+- **30f** ✅ pliki utworzone każdym JAR-em z Maven Central (0.1.0–0.17.1) otwarte i zmienione w nowej wersji (`scripts/compat/run.sh`): bez różnic; znaleziony i poprawiony błąd `recover`, które gubiło właścicieli i uprawnienia (30 grudnia 2026).
 - **30g** nowe porównanie z H2 i SQLite (`jdbc/benchmark`) i liczby na stronie.
 - **30h** porównanie aplikacji KZ-Stargard na H2 i na Jadeite: kopia aplikacji, wymyślone dane (nigdy katalog `data/` właściciela), te same żądania do obu i porównanie odpowiedzi.
 - **Kiedy 1.0.0:** gdy 30d–30h przejdą bez poważnego błędu; jeśli coś wyjdzie, najpierw poprawka w 0.17.2 i powtórka.
@@ -355,7 +355,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/crypto.rs` | Szyfrowanie: XAES-256-GCM, hasło (Argon2id), blok klucza, `Layout` = postać strony na dysku |
 | `src/wal.rs` | Plik WAL: ramki z sumą łańcuchową, numerem i czasem commitu (wersja 2; wersję 1 odtwarza), commit, rollback, odtwarzanie, reset po checkpoincie; segmenty archiwum (`archive`, `Segment`, `SegmentFrames`) |
 | `src/restore.rs` | PITR (8e): `restore` (kopia → `<cel>-partial`, segmenty archiwum po kolei do celu `Until`, nagłówek z numerem i nową linią, zmiana nazwy), `prune_archive` |
-| `src/recover.rs`, `src/sql/recover.rs`, `src/sql/recover/orphans.rs` | Odzyskiwanie uszkodzonego pliku (0.17.0, 29d): obraz źródła z nakładką WAL, katalog i wiersze (**nowy rodzaj obiektu w katalogu dopisz też tutaj**), a w `orphans` zdrowe strony pod uszkodzonym węzłem (30a); testy `tests/recover.rs` (`JADEITE_RECOVER_ROUNDS`) |
+| `src/recover.rs`, `src/sql/recover.rs`, `src/sql/recover/orphans.rs` | Odzyskiwanie uszkodzonego pliku (0.17.0, 29d): obraz źródła z nakładką WAL, katalog i wiersze (**nowy rodzaj obiektu w katalogu dopisz też tutaj** i do `OWNERS` w teście, który porównuje cały katalog systemowy przed i po), a w `orphans` zdrowe strony pod uszkodzonym węzłem (30a); testy `tests/recover.rs` (`JADEITE_RECOVER_ROUNDS`) |
 | `src/crash_tests.rs` | Testy awarii przy każdej operacji zapisu (oba tryby `SyncMode`) + awaria w trakcie odtwarzania |
 | `src/sync.rs`, `src/sched_tests.rs` | Blokady, liczniki i zegar silnika (0.10.0, 22i): w zwykłej kompilacji to `std`, w testach mogą iść przez planistę, który wybiera kolejność wątków z ziarna i ma własny zegar (to samo ziarno = ten sam przebieg). `JADEITE_SCHED_ROUNDS`/`SEED`/`TRACE` |
 | `src/fuzz_tests.rs` | Psucie plików (22i): WAL, nagłówek, blok klucza, segmenty archiwum, także z poprawną sumą kontrolną. `JADEITE_FILE_ROUNDS`/`SEED` |
@@ -488,6 +488,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `tests/row_locks.rs` | Blokady wierszy z wielu wątków: osłona, `SKIP LOCKED`/`NOWAIT`, savepointy, 40P01, klucze obce i DDL, „cała baza”, przelewy bez zgubionych zmian |
 | `tests/session_zone.rs` | Strefa sesji: zasięg ustawienia, zapisane wyrażenia, indeksy przy różnych strefach; `tests/data/zoned_index.jdt` = plik sprzed 18l z indeksami zależnymi od strefy |
 | `examples/soak.rs` | Długa próba pod obciążeniem z zabijaniem procesu (30e): każda potwierdzona transakcja musi być w bazie po zabiciu; opcje w komentarzu na początku pliku, przy długich przebiegach katalog na dysku w RAM |
+| `scripts/compat/` (w katalogu głównym) | Zgodność plików ze wszystkimi wydaniami (30f): stara wersja tworzy bazy, nowa czyta, zmienia i odzyskuje, a jeden plik przechodzi przez wszystkie wersje. **Nowy rodzaj obiektu albo typ dopisz do `groups.sql`**; uruchamiaj przed każdym wydaniem |
 | `examples/bench.rs`, `examples/commits.rs` | Benchmark na 1 mln kluczy; trwałe commity z wielu wątków (także ręczny workflow `commits.yml`: porównanie z poprzednią wersją na Linuksie, Windowsie i macOS) |
 | `src/scratch.rs` | Tworzenie plików tymczasowych dla `spill.rs` i `blob.rs` (30a): system kasuje je sam, także po zabiciu procesu |
 | `src/blob.rs` | Bufor strumieniowych BLOB-ów (0.16.0, 28d): `BlobBuffer` (w pamięci do 2 MiB, powyżej plik tymczasowy w blokach 64 KiB, dla bazy szyfrowanej XAES-256-GCM ze świeżym nonce przy każdym zapisie bloku; usuwany przy `Drop`), prymitywy strumieniowe w `overflow.rs`, `compress.rs` i `btree.rs` |

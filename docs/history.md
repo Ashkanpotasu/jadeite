@@ -2428,3 +2428,12 @@ Cały zestaw testów na kopiach repozytorium ze zmienioną jedną wartością do
 - **Wszystko naraz** (z `concurrent_writes` i małą pamięcią): poza powyższymi tylko dwa znane testy zachowania bez tej opcji, test samych wartości domyślnych i `keys_going_backwards_end_a_table_scan` (szuka strony w surowych bajtach).
 - **Luka w testach**: odzyskiwanie uszkodzonych plików zaszyfrowanych prawie nie było sprawdzane. Nowy test `encrypted_files_lose_no_more_than_plain_ones` psuje tę samą stronę w zwykłym i zaszyfrowanym pliku i wymaga tego samego wyniku; błędów nie znalazł.
 - **Java** (sterownik, Spring Boot 4 i 2.7) z cache 8 stron i małą pamięcią: 274 + 54 + 22 testy, wszystkie przeszły.
+
+## 30f: Pliki wszystkich wydanych wersji (30 grudnia 2026, Claude)
+
+- **Próba**: każdy z 18 JAR-ów z Maven Central (0.1.0–0.17.1) tworzy bazę zwykłą, zaszyfrowaną i „po awarii” (z WAL-em bez checkpointu) oraz kopię z archiwum WAL, ze wszystkim, co już umiał (28 grup: typy, klucze, wszystkie rodzaje indeksów, widoki, funkcje, wyzwalacze, partycje, role, rozszerzenia...).
+  Nowa wersja musi: odczytać to samo, odtworzyć to samo z kopii i archiwum, dać to samo z `recover`, `REINDEX` i `VACUUM`, a po tych samych zmianach mieć ten sam stan co baza zrobiona nową wersją od zera. Potem dostaje na starym pliku wszystkie nowsze funkcje. **Bez jednej różnicy**; 200 plików przeszło też `check_integrity`.
+- **Łańcuch**: jeden plik otwarty i zmieniony po kolei przez wszystkie 18 wersji i nową, co drugi raz jako kopia „po awarii”; za każdym razem te same dane.
+- Wersje do 0.15.0 odmawiają otwarcia pliku zmienionego przez nową czytelnym błędem (`unsupported format version 32`), a 0.16.0–0.17.1 go otwierają.
+- **Znaleziony błąd w `recover`** (0.17.0 i 0.17.1): wpisy właścicieli i uprawnień były czytane z kluczem o jeden bajt za długim, więc każdy wyglądał na uszkodzony i znikał bez ostrzeżenia. Obiekty przechodziły na administratora, a cofnięte prawa wracały. Test `owners_and_privileges_survive_recovery` porównuje wszystkie tabele `pg_catalog` i `information_schema` przed i po.
+- **Narzędzie zostaje** w `scripts/compat/` i zastępuje pisaną za każdym razem od nowa próbę przejścia przed wydaniem.

@@ -8,6 +8,14 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [1.0.0] – unreleased
 
+### Fixed
+
+- **`recover` lost object owners and privileges** (0.17.0 and 0.17.1). Tables, views, functions and other objects of a recovered database belonged to
+  the administrator and had default privileges, and the report did not say so. A `SECURITY DEFINER` function of an ordinary role then ran with the
+  administrator's rights and could be called by everyone. Owners and `GRANT`s are now kept. If the owner itself is lost, the object goes to the
+  administrator and nobody gains rights to it; the report has a warning. Databases without roles are not affected. If you recovered a database with
+  roles using 0.17.0 or 0.17.1, recover it again from the damaged file or restore its owners and `GRANT`s by hand.
+
 ## [0.17.1] – 2026-12-30
 
 **Upgrading from 0.16.0 or 0.17.0:** recommended for everyone, because of the wrong `ORDER BY` results described below. Replace the JAR; the file format (32), the internal protocol (29) and the public API are unchanged.

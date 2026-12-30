@@ -426,6 +426,23 @@ pub(super) fn decode(key: &[u8], data: &[u8]) -> Result<Access> {
     Ok(Access { owner, acl, columns })
 }
 
+/// Wpis z uszkodzonego pliku (`key` z rodzajem na początku) bez odwołań do ról, których już nie ma, i czy został cały. Obiekt po
+/// zaginionym właścicielu przejmuje administrator, ale nikt nie zyskuje przez to praw, które wcześniej wynikały tylko z domyślnych.
+pub(super) fn rescue(key: &[u8], data: &[u8], roles: &Roles) -> Option<(Vec<u8>, bool)> {
+    let old = decode(key.strip_prefix(&[ACCESS_TAG])?, data).ok()?;
+    let known = |id: u32| roles.by_id(id).is_some();
+    let mut a = old.clone();
+    if !known(a.owner) {
+        a.owner = super::roles::ADMIN;
+        a.acl.get_or_insert_default();
+    }
+    for list in a.acl.iter_mut().chain(a.columns.values_mut()) {
+        list.retain(|g| (g.grantee == PUBLIC || known(g.grantee)) && known(g.grantor));
+    }
+    a.columns.retain(|_, list| !list.is_empty());
+    Some((encode(&a), a == old))
+}
+
 pub fn load(p: &mut dyn PageRead) -> Result<AccessMap> {
     let prefix = &[ACCESS_TAG];
     let mut it = Iter::new(Source::Borrowed(p), Root::Catalog, Bound::Included(prefix), Bound::Unbounded);

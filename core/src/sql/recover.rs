@@ -207,7 +207,7 @@ fn is_valid_catalog_entry(k: &[u8], v: &[u8]) -> bool {
             !name.is_empty() && roles::decode(name, v).is_ok()
         }
         MEMBER_TAG => k.len() == 13 && v.len() == 1 && v[0] <= 7,
-        ACCESS_TAG => privileges::decode(k, v).is_ok(),
+        ACCESS_TAG => privileges::decode(&k[1..], v).is_ok(),
         DEFAULTS_TAG => defaults::decode(k, v).is_ok(),
         POLICY_TAG => {
             let Ok(name) = std::str::from_utf8(&k[1..]) else { return false };
@@ -1631,15 +1631,15 @@ pub(crate) fn recover_sql(source: &mut SourceImage, target: &Db, kv: &KvTree, st
         {
             let mut cat = BTree::new(&mut w, Root::Catalog);
             for (k, v) in &raw_catalog {
-                if k.first() == Some(&ACCESS_TAG)
-                    && let Ok(a) = privileges::decode(k, v)
-                {
-                    let known = |id: u32| id == privileges::PUBLIC || all_roles.by_id(id).is_some();
-                    let lists = a.acl.iter().chain(a.columns.values());
-                    let roles_ok = all_roles.by_id(a.owner).is_some()
-                        && lists.flatten().all(|g| known(g.grantee) && g.grantor != privileges::PUBLIC && known(g.grantor));
-                    if roles_ok {
-                        cat.insert(k, v)?;
+                if k.first() == Some(&ACCESS_TAG) {
+                    match privileges::rescue(k, v, &all_roles) {
+                        Some((data, whole)) => {
+                            cat.insert(k, &data)?;
+                            if !whole {
+                                stats.warn("dropped privileges referencing a missing role");
+                            }
+                        }
+                        None => stats.warn("dropped corrupted privilege entry"),
                     }
                 }
                 if k.first() == Some(&DEFAULTS_TAG)
@@ -1650,29 +1650,18 @@ pub(crate) fn recover_sql(source: &mut SourceImage, target: &Db, kv: &KvTree, st
                     let schema_ok = d.schema.as_deref().is_none_or(|s| schema_set.contains(s));
                     if roles_ok && schema_ok {
                         cat.insert(k, v)?;
+                    } else {
+                        stats.warn("dropped default privileges referencing a missing role or schema");
                     }
                 }
             }
         }
-        // Usuń uprawnienia odnoszące się do nieistniejących obiektów albo kolumn (pojedynczo).
-        if let Ok(acc) = privileges::load(&mut w) {
-            let mut bad_keys = Vec::new();
-            for (k, a) in &acc.0 {
-                let ok = match privileges::columns_of(&mut w, k) {
-                    Ok(Some(cols)) => a.columns.keys().all(|c| cols.contains(c)),
-                    _ => false,
-                };
-                if !ok {
-                    bad_keys.push(k.clone());
-                }
-            }
-            if !bad_keys.is_empty() {
-                let mut cat = BTree::new(&mut w, Root::Catalog);
-                for k in &bad_keys {
-                    cat.delete(k)?;
-                }
-                stats.warn(format!("dropped {} privilege entr{} referencing missing objects or columns", bad_keys.len(), if bad_keys.len() == 1 { "y" } else { "ies" }));
-            }
+        // Uprawnienia do obiektów i kolumn, których nie udało się odzyskać.
+        let left = privileges::load(&mut w)?.0.len();
+        privileges::tidy(&mut w)?;
+        let gone = left - privileges::load(&mut w)?.0.len();
+        if gone > 0 {
+            stats.warn(format!("dropped privileges on {gone} missing object(s)"));
         }
 
         // Walidacja wyzwalaczy osobno dla tabel i osobno dla widoków (naprawa #10).

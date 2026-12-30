@@ -162,7 +162,8 @@ fn upkeep(db: &Db, s: &Session<'_>, setup: &Setup, rng: &mut Rng) -> Result<(), 
         3 => run("DROP INDEX IF EXISTS docs_size").and_then(|()| run("CREATE INDEX CONCURRENTLY docs_size ON docs (size, id DESC)")),
         4 => run("DROP INDEX CONCURRENTLY IF EXISTS docs_size"),
         5 => run("TRUNCATE scratch").and_then(|()| run("INSERT INTO scratch SELECT g, repeat('x', 100) FROM generate_series(1, 5000) g")),
-        6 => run("ALTER TABLE scratch ADD COLUMN extra int DEFAULT 7").and_then(|()| run("ALTER TABLE scratch DROP COLUMN extra")),
+        // dwie osobne transakcje: zabity między nimi zostawia kolumnę
+        6 => run("ALTER TABLE scratch ADD COLUMN IF NOT EXISTS extra int DEFAULT 7").and_then(|()| run("ALTER TABLE scratch DROP COLUMN extra")),
         7 if !setup.has("archive") => {
             let path = setup.file("copy.jdt");
             let _ = std::fs::remove_file(&path);
