@@ -1191,7 +1191,7 @@ Uwaga: próba trybu TCP nie uruchomiła się w sandboxie (`SocketException: Oper
 | `@@` przez GIN, dwa słowa | 127 916 | 169 124 | **+32%** |
 | budowa indeksu GIN (dokumenty/s) | 395 253 | 286 383 | −28% (cena za ~11× mniejszy indeks, 28c) |
 | `INSERT` z indeksem GIN | 76 619 | 65 377 | −15% (to samo) |
-| `WITH RECURSIVE`, 300 tys. kroków, osobna pętla | 66,4 ms | 73,3 ms | −10% (ok. 23 ns na krok; przyczyny nie szukano) |
+| `WITH RECURSIVE`, 300 tys. kroków, osobna pętla | 66,4 ms | 73,3 ms | −10% (30c: wynik nie mieści się w 4 MB `work_mem` i idzie do pliku tymczasowego; przy 1 GB zostaje ok. 4%) |
 
 Skan z filtrem wyszedł w benchmarku o 15% wolniejszy, ale w osobnej pętli (12 powtórzeń × 5) jest taki sam: 103,7 i 105,6 ms.
 
@@ -1205,3 +1205,6 @@ Skan z filtrem wyszedł w benchmarku o 15% wolniejszy, ale w osobnej pętli (12 
 | 1 GB (w pamięci) | `ORDER BY a.id LIMIT 200` | 56 | 58 | 58 |
 
 Przy przelaniu `LIMIT` nie przerywa złączenia wcześniej, bo kolejność jest znana dopiero po wszystkich partycjach. Pomaga indeks na kolumnie złączenia albo większe `work_mem`.
+
+**`DISTINCT` (30c)**, 30 tys. różnych wartości w pamięci, mediana z 5 przebiegów: 0.15.0 4,25 ms, przed zmianą 4,45 ms, po zmianie 4,13 ms (jedno szukanie w zbiorze na wiersz zamiast dwóch).
+Powyżej `work_mem` (100 tys. wartości) 11,1 ms w 0.15.0 i 16,0 ms teraz: to cena przelania na dysk.

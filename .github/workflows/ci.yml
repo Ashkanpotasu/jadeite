@@ -1,6 +1,7 @@
 # CI Jadeite (faza 9c).
 #
 #  rust        – testy rdzenia i biblioteki natywnej na każdym systemie (Linux, macOS, Windows; x64 i arm64)
+#  low-memory  – te same testy z `work_mem` = 64 kB: sortowania i złączenia idą przez pliki tymczasowe
 #  native      – biblioteka natywna dla 8 platform (7 zadań: obie macOS z jednej maszyny) (glibc i musl/Alpine, macOS, Windows × x64/arm64)
 #  java        – testy sterownika i Spring Boot z JAR-em zawierającym komplet bibliotek, na każdym systemie;
 #                buduje zawsze JDK 25, a testy działają na Javie z macierzy (17 i 21 = JNI, 22+ = FFM)
@@ -43,6 +44,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - name: wersja crate-ów zgodna z tagiem
+        # CI ustawia z tagu tylko wersję Javy, a wersję z Cargo.toml pokazuje `SELECT version()` (RELEASING.md)
+        if: matrix.os == 'ubuntu-latest' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          for f in core/Cargo.toml ffi/Cargo.toml; do
+            grep -qxF "version = \"${GITHUB_REF_NAME#v}\"" "$f" || { echo "::error file=$f::wersja inna niż w tagu $GITHUB_REF_NAME"; exit 1; }
+          done
       - name: Rust (stable)
         uses: ./.github/actions/rust
       - name: clippy
@@ -56,6 +64,22 @@ jobs:
       - name: testy (debug, z debug_assert!)
         if: matrix.os == 'ubuntu-latest'
         run: cargo test --locked --workspace
+
+  low-memory:
+    # Przy domyślnych 4 MB prawie żaden test nie przelewa danych na dysk, więc błąd z 0.16.0 (zła kolejność ORDER BY przy JOIN-ie) przeszedł niezauważony
+    name: rust (mało pamięci)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust (stable)
+        uses: ./.github/actions/rust
+      - name: domyślne limity zmniejszone do minimum
+        run: |
+          sed -i 's/work_kb: 4096, maintenance_kb: 65_536/work_kb: 64, maintenance_kb: 1024/' core/src/sql/settings.rs
+          grep -q 'work_kb: 64, maintenance_kb: 1024' core/src/sql/settings.rs
+      - name: testy (release)
+        # pominięty test sprawdza same wartości domyślne
+        run: cargo test --locked --workspace --release -- --skip settings_work_mem_and_maintenance_work_mem
 
   postgres:
     # PostgreSQL 19 z repozytorium PGDG (obraz ma 16, usuwany, żeby 19 dostał port 5432); wersja główna przypięta,
@@ -263,7 +287,7 @@ jobs:
   release:
     name: wydanie do Maven Central
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [rust, java, java-alpine]
+    needs: [rust, low-memory, java, java-alpine]
     runs-on: ubuntu-latest
     # środowisko z sekretami; w ustawieniach repozytorium można dodać wymóg ręcznej zgody
     environment: maven-central

@@ -2411,3 +2411,10 @@ Bez zmiany formatu pliku (`32`) i protokołu (`29`). Przegląd kodu z kroków 28
 - **Pomiary** wobec 0.15.0 i 0.17.0: `docs/benchmarks.md`, 30b. Poprawka `ORDER BY` kosztuje tylko złączenia przelane na dysk.
 - **Przegląd tego, czego po 1.0 nie zmienimy** (klucze adresu JDBC, wartości domyślne, publiczne klasy Javy): bez zmian w kodzie. Rekordy wyników w Javie mogą w 1.x dostać nowe pola, co zapisane jest w gwarancjach (`site/docs/comparison.md`).
 - **Dokumentacja:** `Db::login` w `rust.md`, czas życia i limit dużych `Blob`-ów w `limitations.md` (sprawdzone próbą na 4200 wartościach: `53200` także dla przewijanego wyniku, `55000` po zamknięciu połączenia).
+
+## 30c: Dwa sprawdzenia w CI i wolniejsze `WITH RECURSIVE` (30 grudnia 2026, Claude)
+
+- **CI, zadanie `low-memory`**: cały zestaw testów Rusta z domyślnym `work_mem` = 64 kB i `maintenance_work_mem` = 1 MB (`sed` na `MemoryLimits::default`, bez testu samych wartości domyślnych). Wydanie na nie czeka. Wcześniej był to ręczny krok przed wydaniem.
+- **CI, wersja a tag**: przy tagu zadanie `rust` na Linuksie x64 zaczyna od porównania wersji w `core/Cargo.toml` i `ffi/Cargo.toml` z tagiem (pomyłka z pierwszego tagu 0.17.1).
+- **`WITH RECURSIVE` wolniejsze o 10% od 0.15.0** to nie błąd: wynik (300 tys. wierszy) przekracza 4 MB i od 0.16.0 jest przelewany na dysk; przy `work_mem = 1GB` różnica spada do ok. 4%. Wyniesienie rzadkich gałęzi `DISTINCT` z `Query::advance` nic nie dało, więc zostało cofnięte.
+- **`DISTINCT` w pamięci** szuka klucza raz, nie dwa razy (ok. 7% szybciej). Pomiary: `docs/benchmarks.md`, 30b.

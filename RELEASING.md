@@ -39,14 +39,14 @@ i zatwierdzić wynik; CI (`rust`, Linux x64) sprawdza, że plik jest aktualny.
    na dole (`compare/vA...vB`, nowa wersja → `releases/tag/vX.Y.Z`); na stronie (`site/docs/index.md`, `getting-started.md`, `rust.md`) i w `README.md`
    wpisz nową wersję w przykładach zależności. Po pushu na `main` workflow `site` sam publikuje stronę.
 1. Wersja w tagu, bez `-SNAPSHOT` (CI ustawia ją w pom-ach na czas budowania; w repozytorium zostaje `-SNAPSHOT`).
-   Przed tagiem ustaw tę samą wersję w `core/Cargo.toml` i `ffi/Cargo.toml` (CI jej nie zmienia, a pokazuje ją `SELECT version()`).
+   Przed tagiem ustaw tę samą wersję w `core/Cargo.toml` i `ffi/Cargo.toml` (CI jej nie zmienia, a pokazuje ją `SELECT version()`; przy niezgodnej wersji zadanie `rust` od razu pada).
    Sterownik czyta wersję z pom-a (`version.properties` filtrowany przez Mavena), więc `DatabaseMetaData` sam pokaże wersję z taga.
    Po wydaniu podbij w repozytorium następną wersję: pięć pom-ów w `jdbc/` (`X.Y.0-SNAPSHOT`) i `core/Cargo.toml`, `ffi/Cargo.toml`. Tag:
    ```sh
    git tag -a v0.1.0 -m "Jadeite 0.1.0"
    git push origin v0.1.0
    ```
-2. Poczekaj na zielone CI (zadania `rust`, `java`, `java-alpine`, potem `release`). Zadanie anulowane z braku maszyny
+2. Poczekaj na zielone CI (zadania `rust`, `low-memory`, `java`, `java-alpine`, potem `release`). Zadanie anulowane z braku maszyny
    (macOS arm64, „not acquired by Runner”) albo inny chwilowy błąd GitHuba: **Re-run failed jobs** w tym samym przebiegu –
    bez nowego taga. Zmiana w kodzie lub workflow wymaga przesunięcia taga (przebieg buduje commit, na który tag wskazuje):
    ```sh

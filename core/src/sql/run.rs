@@ -2348,16 +2348,18 @@ impl Query {
                         && self.plan.distinct_on == 0
                     {
                         let key = group_key_with(&out, &self.plan.distinct_collations);
-                        if set.contains(&key) {
+                        // jedno szukanie w zbiorze na wiersz; osobne `contains` dopiero przy braku miejsca
+                        let total = bytes.saturating_add(key.len().saturating_add(64));
+                        if total > cx.settings.work_mem() {
+                            if !set.contains(&key) {
+                                self.spill_distinct(key, out, place, cx)?;
+                            }
                             continue;
                         }
-                        let cost = key.len().saturating_add(64);
-                        if bytes.saturating_add(cost) > cx.settings.work_mem() {
-                            self.spill_distinct(key, out, place, cx)?;
+                        if !set.insert(key) {
                             continue;
                         }
-                        *bytes = bytes.saturating_add(cost);
-                        set.insert(key);
+                        *bytes = total;
                     }
                     (out, place)
                 }
