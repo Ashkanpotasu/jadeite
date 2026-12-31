@@ -2481,3 +2481,15 @@ Cały zestaw testów na kopiach repozytorium ze zmienioną jedną wartością do
 - **0.17.2** = 0.17.1 z poprawkami z 30c (`DISTINCT`), 30f (`recover` gubiło właścicieli i uprawnienia) i 30g (wolniejsze czytanie przez JDBC). Zgodnie z planem do 1.0.0: poważny błąd idzie najpierw do 0.17.x.
 - **Sprawdzone**: Rust 1145 testów w release i w debug, clippy na trzech systemach bez ostrzeżeń, Java 275 + 54 + 22 (Spring Boot 4), to samo z `-Dboot3`, 275 z `-Dboot2`, Flyway 8.0; `schema_changes` 200 rund (ziarna 302100, 302200, 302300, 302400); `scripts/compat/run.sh` dla 18 wersji bez różnic.
 - **Zależności**: tylko `proc-macro2` i `syn` (używane przy kompilacji), `cargo audit` bez uwag, dane stref bez zmian.
+
+## 30j: Krótsza powtórka prób przed 1.0.0 (31 grudnia 2026, Claude)
+
+Na kodzie wydanym jako 0.17.2 (różni się tylko numer wersji), bo `recover` (30f) i droga wyników do Javy (30g) zmieniły się już po próbach 30d i 30e. **Bez błędów bazy.**
+
+- **30d, szyfrowanie wszędzie**: padły tylko testy, które psują albo czytają surowe bajty stron lub wymagają bazy bez hasła. Domyślne hasło wolno w tej próbie dać tylko nowym bazom (`fresh` w `Pager::open`), `Cipher::unlock` i `recover`; inaczej stare pliki testowe dają `NotEncrypted`, a `recover` w ogóle nie jest sprawdzane.
+- **30d, cache 8 stron, mała pamięć i `concurrent_writes`**: 4 testy: trzy sprawdzają same wartości domyślne albo zachowanie bez tej opcji, a `interleaved_transactions_match_model` trafia na zasadę z 25d (transakcja większa niż cache trzyma bazę).
+- **30d, Java** z cache 8 stron i małą pamięcią: 275 + 54 + 22 testy, wszystkie przeszły.
+- **30e**: pięć baz przez godzinę (ziarna 51–55): 5 854 rundy, prawie każda z zabiciem procesu, 22,3 mln przelewów, robotnik najwyżej 69 MiB, plik 1–3 MiB. Zostało 158 pustych plików `jadeite-*.tmp`, jak w 30e.
+- **30f**: 19 wydań (już z 0.17.2) i łańcuch: 0 różnic.
+- **30h**: trzy przebiegi KZ-Stargard (ziarna 121–123, dwa zabicia procesów między nimi): 14 188 żądań, 89 porównań całej bazy, 0 różnic. 16 osób naraz: 504 zapisy na Jadeite, żaden nie zginął.
+- **30g** niepowtarzane: od pomiaru kod się nie zmienił.

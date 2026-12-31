@@ -18,7 +18,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (31 grudnia 2026): 0.17.2 przygotowane do wydania (właściciel zlecił je 31 grudnia 2026): crate-y mają na czas wydania wersję `0.17.2`, pom-y `1.0.0-SNAPSHOT`, format `32`, protokół `29`. **Po publikacji:** crate-y z powrotem na `1.0.0`, sekcja `## [1.0.0] – unreleased` w `CHANGELOG.md`, potem krótsza powtórka prób 30d–30h i `1.0.0`.
+Stan (31 grudnia 2026): 0.17.2 opublikowane w Maven Central. Wersje w repozytorium: `1.0.0-SNAPSHOT` (Java) i `1.0.0` (crate-y), format `32`, protokół `29`. Powtórka prób 30d–30h (krok 30j) przeszła bez błędów. Następny etap: wydanie `1.0.0`, gdy zleci je właściciel (nowy limit Maven Central od stycznia).
 **Decyzje z kroku `29a`** (właściciel, 29 grudnia 2026):
 - `A1`: `Options`, `BackupOptions`, `RestoreOptions` (i pozostałe typy wyników/błędów/opcji) mają `#[non_exhaustive]` + płynne metody buildera (`new()` i settery), pola pozostają `pub`.
 - `A2`: dodane `JadeiteDataSource` (`javax.sql.DataSource`), `JadeiteServer.builder(port, dir)` (w miejsce konstruktora 6-argumentowego; `JadeiteServer(int, Path)` zostaje) oraz 1-argumentowe `JadeiteConnection.importDump(InputStream)`.
@@ -308,6 +308,7 @@ Plan do 1.0.0 (decyzja właściciela, 30 grudnia 2026): bez nowych funkcji, tylk
 - **30f** ✅ pliki utworzone każdym JAR-em z Maven Central (0.1.0–0.17.1) otwarte i zmienione w nowej wersji (`scripts/compat/run.sh`): bez różnic; znaleziony i poprawiony błąd `recover`, które gubiło właścicieli i uprawnienia (30 grudnia 2026).
 - **30g** ✅ nowe porównanie z H2 i SQLite na stronie i w README; poprawione wolniejsze czytanie przez JDBC (od 0.16.0, do 16%; 31 grudnia 2026).
 - **30h** ✅ ta sama aplikacja (KZ-Stargard, wymyślone dane) na H2 i na Jadeite, te same żądania do obu: ok. 37 700 żądań i 272 porównania całej bazy bez różnic w danych, także po zabiciu procesów (30 grudnia 2026).
+- **30j** ✅ krótsza powtórka 30d–30h na kodzie wydanym jako 0.17.2: bez błędów bazy (31 grudnia 2026).
 - **Kiedy 1.0.0:** gdy 30d–30h przejdą bez poważnego błędu; jeśli coś wyjdzie, najpierw poprawka w 0.17.2 i powtórka.
 
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)

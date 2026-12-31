@@ -6,6 +6,8 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
+## [1.0.0] – unreleased
+
 ## [0.17.2] – 2026-12-31
 
 **Upgrading from 0.17.1:** replace the JAR; the file format (32), the internal protocol (29) and the public API are unchanged. Recommended for everyone who recovers damaged
