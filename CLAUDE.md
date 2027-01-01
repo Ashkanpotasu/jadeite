@@ -18,7 +18,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (31 grudnia 2026): 0.17.2 opublikowane w Maven Central. Wersje w repozytorium: `1.0.0-SNAPSHOT` (Java) i `1.0.0` (crate-y), format `32`, protokół `29`. Powtórka prób 30d–30h (krok 30j) przeszła bez błędów. Następny etap: wydanie `1.0.0`, gdy zleci je właściciel (nowy limit Maven Central od stycznia).
+Stan (31 grudnia 2026): 0.17.2 opublikowane w Maven Central. Wersje w repozytorium: `1.0.0-SNAPSHOT` (Java) i `1.0.0` (crate-y), format `32`, protokół `29`. Powtórka prób 30d–30h (krok 30j) przeszła bez błędów. Następny etap: kroki 31a–31c (0.17.3), potem wydanie `1.0.0`, gdy zleci je właściciel (nowy limit Maven Central od stycznia).
 **Decyzje z kroku `29a`** (właściciel, 29 grudnia 2026):
 - `A1`: `Options`, `BackupOptions`, `RestoreOptions` (i pozostałe typy wyników/błędów/opcji) mają `#[non_exhaustive]` + płynne metody buildera (`new()` i settery), pola pozostają `pub`.
 - `A2`: dodane `JadeiteDataSource` (`javax.sql.DataSource`), `JadeiteServer.builder(port, dir)` (w miejsce konstruktora 6-argumentowego; `JadeiteServer(int, Path)` zostaje) oraz 1-argumentowe `JadeiteConnection.importDump(InputStream)`.
@@ -311,6 +311,11 @@ Plan do 1.0.0 (decyzja właściciela, 30 grudnia 2026): bez nowych funkcji, tylk
 - **30j** ✅ krótsza powtórka 30d–30h na kodzie wydanym jako 0.17.2: bez błędów bazy (31 grudnia 2026).
 - **Kiedy 1.0.0:** gdy 30d–30h przejdą bez poważnego błędu; jeśli coś wyjdzie, najpierw poprawka w 0.17.2 i powtórka.
 
+Przed 1.0.0 jeszcze dwie poprawki, bez nowych funkcji (decyzja właściciela, 1 stycznia 2027), wydane jako 0.17.3:
+- **31a** szybszy odczyt całej tabeli przez JDBC: ok. 7% wolniejszy niż w 0.14.0, z czego 3–4% przyszło z 0.15.0 (pomiary w `docs/benchmarks.md`, 30g); najpierw znaleźć przyczynę.
+- **31b** puste pliki `jadeite-*.tmp`, które zostają po zabiciu procesu (30a, 30e): nie zostawiać ich albo sprzątać. Nie wolno usunąć pliku, którego używa inny działający proces.
+- **31c** krótka powtórka prób 30d–30h na tym kodzie i wydanie 0.17.3; potem 1.0.0.
+
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)
 
 - **0.17.0:** stabilizacja, bez dużych nowości: przegląd publicznego API Javy i Rusta, decyzja o domyślnym `concurrentWrites`, długi fuzzing, naprawianie uszkodzonych plików, dokumentacja.
@@ -320,6 +325,7 @@ Plan do 1.0.0 (decyzja właściciela, 30 grudnia 2026): bez nowych funkcji, tylk
 
 - **Osobne artefakty na systemy** (decyzja właściciela, 1 stycznia 2027): JAR 0.17.2 ma 59,5 MB, prawie w całości to osiem bibliotek natywnych po ok. 7 MB, a aplikacja używa jednej. Zależność `jadeite` ma dalej domyślnie pobierać wszystkie systemy, a kto chce, wybiera tylko swój (ok. 7–8 MB).
   Zostaje też jeden pełny JAR do ręcznego pobrania (np. DBeaver). Limitu Maven Central to nie zmniejszy. Odrzucone: xz (ok. 40 MB, ale Java go nie ma) i kompilacja pod rozmiar (ok. 50 MB, prawdopodobnie wolniej).
+- **Kontrola rozmiaru w CI** (decyzja właściciela, 1 stycznia 2027): ostrzeżenie, gdy biblioteka natywna nagle urośnie (JAR: 13,6 MB w 0.1.0, 59,5 MB w 0.17.2).
 
 Poza planem: dialekt MariaDB/MySQL, Java 8/11.
 
