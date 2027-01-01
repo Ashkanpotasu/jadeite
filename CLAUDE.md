@@ -316,11 +316,16 @@ Plan do 1.0.0 (decyzja właściciela, 30 grudnia 2026): bez nowych funkcji, tylk
 - **0.17.0:** stabilizacja, bez dużych nowości: przegląd publicznego API Javy i Rusta, decyzja o domyślnym `concurrentWrites`, długi fuzzing, naprawianie uszkodzonych plików, dokumentacja.
 - **1.0.0:** 0.17 z poprawkami, po sprawdzeniu w prawdziwych aplikacjach. Znaczy: API się nie psuje, a plik z 1.0 otworzy każda wersja 1.x. Nie znaczy „wszystko, co ma PostgreSQL”.
 
-Poza planem: dialekt MariaDB, Java 8/11.
+### Po 1.0.0
+
+- **Osobne artefakty na systemy** (decyzja właściciela, 1 stycznia 2027): JAR 0.17.2 ma 59,5 MB, prawie w całości to osiem bibliotek natywnych po ok. 7 MB, a aplikacja używa jednej. Zależność `jadeite` ma dalej domyślnie pobierać wszystkie systemy, a kto chce, wybiera tylko swój (ok. 7–8 MB).
+  Zostaje też jeden pełny JAR do ręcznego pobrania (np. DBeaver). Limitu Maven Central to nie zmniejszy. Odrzucone: xz (ok. 40 MB, ale Java go nie ma) i kompilacja pod rozmiar (ok. 50 MB, prawdopodobnie wolniej).
+
+Poza planem: dialekt MariaDB/MySQL, Java 8/11.
 
 Java 8 i 11 bez decyzji: odłożone, aż ktoś o nie poprosi (koszty w [`docs/older-java.md`](docs/older-java.md)).
 
-Na później, bez decyzji: dialekt MariaDB. Dialekt dopiero, gdy ten z PostgreSQL będzie dojrzały, format
+Na później, bez decyzji: dialekt MariaDB albo MySQL (to dwa różne cele, wybrać według aplikacji). Dialekt dopiero, gdy ten z PostgreSQL będzie dojrzały, format
 stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sprawdzany na prawdziwym MariaDB, nie jak tryby H2. Warstwy „na dialekty” na zapas nie budujemy.
 
 ### Obowiązujące decyzje właściciela
