@@ -809,7 +809,19 @@ impl<'a> Reader<'a> {
         Ok(self.bytes(1)?[0])
     }
 
+    #[inline]
     pub fn varint(&mut self) -> Result<u64> {
+        // liczby do 127 i długości krótkich tekstów
+        if let Some((&b, rest)) = self.0.split_first()
+            && b < 0x80
+        {
+            self.0 = rest;
+            return Ok(u64::from(b));
+        }
+        self.long_varint()
+    }
+
+    fn long_varint(&mut self) -> Result<u64> {
         let mut n = 0u64;
         for shift in (0..64).step_by(7) {
             let b = self.u8()?;
@@ -1083,7 +1095,19 @@ impl<'a> Reader<'a> {
     }
 
     /// Jak [`Reader::value`], ale z podaną definicją enuma dla kolumny (unika szukania w TLS na każdym wierszu).
+    /// Najczęstsze typy idą od razu, lista pozostałych jest długa i osobno (31a).
+    #[inline]
     pub(crate) fn value_with(&mut self, t: DataType, enum_def: Option<&std::sync::Arc<super::enum_type::EnumDef>>) -> Result<Value> {
+        match t {
+            DataType::BigInt => self.zigzag().map(Value::BigInt),
+            DataType::Integer => i32::try_from(self.zigzag()?).map(Value::Integer).map_err(|_| corrupt()),
+            DataType::Text | DataType::Varchar(_) => self.string().map(Value::Text),
+            _ => self.other_value(t, enum_def),
+        }
+    }
+
+    #[inline(never)]
+    fn other_value(&mut self, t: DataType, enum_def: Option<&std::sync::Arc<super::enum_type::EnumDef>>) -> Result<Value> {
         let t = t.storage_type();
         match t {
             DataType::Json => self.string().map(|s| Value::Json(Json::from_stored(s))),

@@ -1264,3 +1264,25 @@ Po 5 rund na zmianę, mediany, w nawiasie rozrzut, sumy kontrolne równe:
 | insert, durable commit per row | 250/s (10%) | 250/s (1%) | – | 254/s (1%) |
 
 Temperatura zmienia wynik Jadeite najwyżej o 2%, czyli mniej niż zwykły rozrzut. Stała pętla obliczeniowa przed każdym procesem: 61,4 ms na zimno, 62,6 ms po rozgrzaniu. Wobec 30g (po wielu godzinach pracy) wyniki na zimno są wyższe o 0–4%, więc liczby na stronie zostają.
+
+## 31a: szybszy odczyt dużych wyników (1 stycznia 2027, macOS arm64)
+
+`jdbc/benchmark` (1 mln wierszy, Java 25.0.5.1, LTO), trzy wersje na zmianę, 5 rund, mediany, w nawiasie rozrzut, sumy kontrolne równe; 0.17.2 i 0.14.0 to JAR-y z Maven Central:
+
+| operacja | po zmianie | 0.17.2 | 0.14.0 |
+|---|---:|---:|---:|
+| bulk insert, 2 indexes | 811,012/s (2%) | 812,661/s (2%) | 813,681/s (2%) |
+| select by primary key | 760,891/s (0%) | 753,032/s (2%) | 761,165/s (1%) |
+| select by unique text index | 501,962/s (1%) | 505,705/s (2%) | 500,404/s (2%) |
+| index range, 20 rows + join | 84,119/s (1%) | 82,281/s (1%) | 83,523/s (1%) |
+| read all rows | 5,274,245/s (2%) | 4,921,499/s (2%) | 5,180,688/s (1%) |
+| group by, 1000 groups | 8,511,771/s (3%) | 8,121,721/s (2%) | 8,375,199/s (1%) |
+| join + group by | 6,294,692/s (3%) | 6,093,449/s (1%) | 5,390,945/s (13%) |
+| select by primary key, 8 threads | 3,195,517/s (2%) | 3,162,594/s (2%) | 3,182,575/s (1%) |
+| update by primary key, 1 transaction | 1,024,057/s (3%) | 1,016,960/s (2%) | 1,020,916/s (4%) |
+| delete by primary key, 1 transaction | 261,625/s (1%) | 261,619/s (8%) | 263,344/s (9%) |
+| insert, commit per row | 87,946/s (3%) | 89,051/s (6%) | 89,247/s (2%) |
+| insert, durable commit per row | 249/s (1%) | 249/s (0%) | 249/s (1%) |
+
+`core/examples/bench.rs` wobec 0.17.2 (5 przebiegów na zmianę): pełny skan z filtrem +14,7%, `UNION` +6,4%, `LATERAL` +5,9%, sortowanie bez indeksu +3,2%, `WITH RECURSIVE` +3,1%; na minusie `SELECT` przez indeks −2,6%, INSERT z GIN −2,3% i `EXISTS` −1,9%
+(w osobnej próbie odczyt jednego wiersza przez indeks: 1321 ns wobec 1323 ns, bez różnicy); reszta w granicach ±2% albo pomiarów rozproszonych.

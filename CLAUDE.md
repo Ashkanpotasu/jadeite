@@ -312,7 +312,7 @@ Plan do 1.0.0 (decyzja właściciela, 30 grudnia 2026): bez nowych funkcji, tylk
 - **Kiedy 1.0.0:** gdy 30d–30h przejdą bez poważnego błędu; jeśli coś wyjdzie, najpierw poprawka w 0.17.2 i powtórka.
 
 Przed 1.0.0 jeszcze dwie poprawki, bez nowych funkcji (decyzja właściciela, 1 stycznia 2027), wydane jako 0.17.3:
-- **31a** szybszy odczyt całej tabeli przez JDBC: ok. 7% wolniejszy niż w 0.14.0, z czego 3–4% przyszło z 0.15.0 (pomiary w `docs/benchmarks.md`, 30g); najpierw znaleźć przyczynę.
+- **31a** ✅ szybszy odczyt całej tabeli: 7% szybciej niż w 0.17.2, na równi z 0.14.0; filtrowanie w silniku o 15% szybsze (1 stycznia 2027).
 - **31b** puste pliki `jadeite-*.tmp`, które zostają po zabiciu procesu (30a, 30e): nie zostawiać ich albo sprzątać. Nie wolno usunąć pliku, którego używa inny działający proces.
 - **31c** krótka powtórka prób 30d–30h na tym kodzie i wydanie 0.17.3; potem 1.0.0.
 
@@ -943,6 +943,8 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Rzadkie instrukcje w `Transaction::execute` (23g3)**: nową instrukcję, którą wykonuje sama transakcja, dopisz do `Prepared::drives_transaction` i `Transaction::drive`, nie jako kolejny warunek w `execute` (drugi warunek zwolnił `UPDATE` po kluczu o 9%).
 - **Przenoszenie kolumn (18v, `run::take`)**: gdy lista SELECT to same kolumny w rosnącej kolejności, wartości są przenoszone z wiersza, nie kopiowane.
 - **Droga wartości do Javy (30g)**: `fetch_rows`, `JadeiteResultSet.readBatch` i gettery działają dla każdej wartości każdego wyniku. Rzadki przypadek zgłaszaj znacznikiem (`Reader.sawBlob`, `hasBlobs`), nie sprawdzaj go przy każdej wartości.
+- **Krótka droga zwykłego zapytania (31a, `Query::is_plain`)**: rzadkie przypadki (`DISTINCT`, `WITH TIES`, blokady, funkcje zwracające wiersze, `EXPLAIN ANALYZE`) są rozstrzygane raz, na starcie. **Nowy krok w `Query::advance` musi trafić też do `is_plain`**, inaczej zwykłe zapytanie go pominie.
+  Tak samo nowy typ dopisuj w `codec::Reader::other_value`, a nie w krótkim `value_with`. Pilnuje tego `plain_queries_match_the_general_path`.
 - **Bufor odpowiedzi `ffi` (18v)** ma zawsze co najmniej `REPLY` (512) bajtów; `jd_free` liczy na to przy krótszych odpowiedziach. Od 20h bufory do 64 KiB
   wracają do puli wątku (`REPLIES`) i kolejne `reply` bierze je z powrotem – `jd_free` musi więc odtworzyć `Vec` o pojemności równej `len.max(REPLY)`.
 - **Ostatni liść (18u, 20h)**: pisarz pamięta do 4 liści (`LeafMemos`: korzeń drzewa → liść, pozycja komórki, czy skrajnie prawy). `get_with` pamięta pozycję

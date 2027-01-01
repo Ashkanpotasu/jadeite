@@ -379,14 +379,8 @@ fn fetch_rows(out: &mut Out, cursor: &mut Cursor, max: u32, owner_conn: u64, run
                         for v in &mut row.into_values() {
                             match v {
                                 jadeite::Value::Bytea(b) if b.len() >= STREAM_BLOB_MIN => {
-                                    let len = b.len() as u64;
-                                    let buf = jadeite::__ffi::BlobBuffer::from_vec(std::mem::take(b), encrypted)?;
-                                    let handle = register_blob(owner_conn, running, false, buf)?;
-                                    created.push(handle);
-                                    out.u8(33);
-                                    out.u64(handle);
-                                    out.u64(len);
-                                    streamed_bytes = streamed_bytes.saturating_add(len as usize);
+                                    streamed_bytes = streamed_bytes.saturating_add(b.len());
+                                    created.push(put_blob(out, std::mem::take(b), owner_conn, running, encrypted)?);
                                 }
                                 other => out.value_with(other, &enums),
                             }
@@ -412,6 +406,18 @@ fn fetch_rows(out: &mut Out, cursor: &mut Cursor, max: u32, owner_conn: u64, run
     }
     out.0[count_at..count_at + 4].copy_from_slice(&n.to_le_bytes());
     Ok(done)
+}
+
+/// Duża wartość `bytea` idzie jako uchwyt. Osobno, bo zdarza się rzadko, a pętla wyżej obsługuje każdą wartość każdego wyniku.
+#[cold]
+#[inline(never)]
+fn put_blob(out: &mut Out, bytes: Vec<u8>, owner_conn: u64, running: &Running, encrypted: bool) -> Result<u64, Error> {
+    let len = bytes.len() as u64;
+    let handle = register_blob(owner_conn, running, false, jadeite::__ffi::BlobBuffer::from_vec(bytes, encrypted)?)?;
+    out.u8(33);
+    out.u64(handle);
+    out.u64(len);
+    Ok(handle)
 }
 
 /// Wersja protokołu ([`PROTOCOL`]).

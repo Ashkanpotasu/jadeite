@@ -2087,6 +2087,8 @@ pub struct Query {
     started: bool,
     /// Lista SELECT to same różne kolumny w rosnącej kolejności, więc wartości można przenieść z wiersza bez kopiowania ([`take`]).
     takes: bool,
+    /// Zwykłe zapytanie: każdy wiersz z [`Query::input`] to jeden wiersz wyniku, chyba że odrzuci go `LIMIT` albo `OFFSET` ([`Query::is_plain`]).
+    plain: bool,
     /// Wiersze po grupowaniu i/lub sortowaniu.
     collected: Option<RowStream>,
     /// Numer kroku `EXPLAIN ANALYZE`, który mierzy strumieniowe `GROUP BY` po przelaniu na dysk.
@@ -2122,6 +2124,7 @@ impl Query {
             plan,
             started: false,
             takes,
+            plain: false,
             collected: None,
             collected_traced: None,
             seen,
@@ -2276,7 +2279,39 @@ impl Query {
     }
 
     pub fn next(&mut self, cx: &Cx) -> Result<Option<Vec<Value>>> {
+        if self.plain {
+            while self.limit != Some(0) {
+                let Some(row) = self.input(cx)? else { return Ok(None) };
+                let out = match self.takes {
+                    true => take(&self.plan.items, row),
+                    false => project(&self.plan.items, &row, Some(cx))?,
+                };
+                if self.offset > 0 {
+                    self.offset -= 1;
+                    continue;
+                }
+                if let Some(n) = &mut self.limit {
+                    *n -= 1;
+                }
+                return Ok(Some(out));
+            }
+            return Ok(None);
+        }
         if cx.traced { self.measured(cx) } else { self.advance(cx) }
+    }
+
+    /// Czy w [`Query::advance`] nie ma dla żadnego wiersza nic do zrobienia poza listą SELECT, `LIMIT` i `OFFSET`. Rozstrzygane raz,
+    /// na starcie: sprawdzanie tych rzadkich przypadków przy każdym wierszu kosztowało kilka procent dużego odczytu (31a).
+    /// Nowy krok w `advance` musi trafić też tutaj.
+    fn is_plain(&self, cx: &Cx) -> bool {
+        let p = &self.plan;
+        !cx.traced
+            && !p.distinct
+            && self.seen.is_none()
+            && p.expand.is_none()
+            && p.locking.is_none()
+            && p.distinct_on == 0
+            && !p.ties
     }
 
     #[cold]
@@ -2286,7 +2321,7 @@ impl Query {
         explain::output(&plan, first, || self.advance(cx))
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn advance(&mut self, cx: &Cx) -> Result<Option<Vec<Value>>> {
         if !self.started {
             // „cała baza” zapada od razu, także gdy zapytanie nie znajdzie żadnego wiersza
@@ -2294,6 +2329,7 @@ impl Query {
                 rowlock::whole()?;
             }
             self.start(cx)?;
+            self.plain = self.is_plain(cx);
         }
         if self.limit == Some(0) && self.ties.is_none() {
             return Ok(None);

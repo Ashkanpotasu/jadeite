@@ -9800,3 +9800,61 @@ fn audit_090_exec_and_regex_fixes() {
     check(&db, &[("SELECT 'abc' ~ 'a(?#unclosed'", "true")]);
     db.check_integrity().unwrap();
 }
+
+/// Zwykłe zapytanie ma krótszą drogę niż to samo pod `EXPLAIN ANALYZE` (`Query::is_plain`): liczba wierszy i błędy muszą być te same,
+/// a `LIMIT` i `OFFSET` mają wybrać dokładnie wycinek pełnego wyniku.
+#[test]
+fn plain_queries_match_the_general_path() {
+    let db = Db::memory().unwrap();
+    for sql in [
+        "CREATE DOMAIN small AS integer CHECK (VALUE < 1000)",
+        "CREATE TABLE t (id bigint PRIMARY KEY, a integer, b text, c small, d varchar(20), e bigint, f numeric)",
+        "INSERT INTO t SELECT i, i % 7, CASE WHEN i % 5 = 0 THEN NULL ELSE repeat('ż', i % 90) END, i % 300, 'x' || i, i * 9007199254740993 - 4611686018427387904, i / 3.0 FROM generate_series(1, 900) i",
+        "INSERT INTO t VALUES (-9223372036854775808, -2147483648, '', -1, '', 9223372036854775807, NULL), (9223372036854775807, 2147483647, 'z', NULL, NULL, -9223372036854775808, 0)",
+        "CREATE TABLE empty (x integer)",
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+    let run = |sql: &str| -> Result<Vec<String>, String> {
+        let rows = db.query(sql, &[]).map_err(|e| e.to_string())?;
+        rows.map(|r| r.map(|r| format!("{:?}", r.values())).map_err(|e| e.to_string())).collect()
+    };
+    for sql in [
+        "SELECT * FROM t",
+        "SELECT a, d FROM t",
+        "SELECT d, a, a + 1, upper(b) FROM t WHERE c > 20",
+        "SELECT * FROM t ORDER BY b NULLS FIRST, id",
+        "SELECT id FROM t ORDER BY id DESC",
+        "SELECT a, count(*), sum(e::numeric) FROM t GROUP BY a ORDER BY a",
+        "SELECT id, row_number() OVER (PARTITION BY a ORDER BY id) FROM t",
+        "SELECT t.id, u.d FROM t JOIN t u ON u.id = t.a ORDER BY 1",
+        "SELECT t.id, u.d FROM t LEFT JOIN t u ON u.id = t.c WHERE t.a = 3 ORDER BY 1",
+        "SELECT DISTINCT a FROM t ORDER BY a",
+        "SELECT DISTINCT ON (a) a, id FROM t ORDER BY a, id DESC",
+        "SELECT id, generate_series(1, a) FROM t WHERE a BETWEEN 0 AND 3 ORDER BY id",
+        "SELECT a FROM t UNION SELECT c FROM t ORDER BY 1",
+        "SELECT * FROM (SELECT id, a FROM t) q WHERE a = 2",
+        "WITH w AS (SELECT id FROM t WHERE a = 1) SELECT * FROM w, (VALUES (1), (2)) v (n)",
+        "SELECT x FROM empty",
+        "SELECT count(*) FROM empty",
+        "SELECT 1, 'a'",
+        "SELECT 1 WHERE false",
+        "SELECT 10 / (a - 3) FROM t WHERE id > 0", // błąd dopiero po kilku wierszach
+    ] {
+        let plain = run(sql);
+        assert_eq!(plain, run(&format!("{sql} LIMIT 1000000 OFFSET 0")), "{sql}");
+        for (limit, offset) in [(0, 0), (1, 0), (3, 2), (5, 1000), (1000, 7)] {
+            let part = run(&format!("{sql} LIMIT {limit} OFFSET {offset}"));
+            match &plain {
+                Ok(rows) => assert_eq!(part.unwrap(), rows.iter().skip(offset).take(limit).cloned().collect::<Vec<_>>(), "{sql} LIMIT {limit} OFFSET {offset}"),
+                // błąd z dalszego wiersza nie dotyczy tego, kto skończył czytać wcześniej
+                Err(e) => assert!(part.as_ref().map_or_else(|p| p == e, |p| p.len() == limit), "{sql} LIMIT {limit} OFFSET {offset}: {part:?}"),
+            }
+        }
+        let analyzed = run(&format!("EXPLAIN (ANALYZE, TIMING FALSE, SUMMARY FALSE, COSTS FALSE) {sql}"));
+        match (&plain, &analyzed) {
+            (Ok(rows), Ok(lines)) => assert!(lines[0].contains(&format!("rows={} ", rows.len())) || lines[0].contains(&format!("rows={}.00 ", rows.len())), "{sql}: {} for {} rows", lines[0], rows.len()),
+            (a, b) => assert_eq!(a.as_ref().err(), b.as_ref().err(), "{sql}"),
+        }
+    }
+}

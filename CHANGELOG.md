@@ -8,6 +8,13 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [1.0.0] – unreleased
 
+## [0.17.3] – unreleased
+
+### Changed
+
+- **Reading many rows is faster.** Reading a whole table through JDBC is about 7% faster than in 0.17.2 and as fast as in 0.14.0. Filtering a table in the engine is about 15% faster,
+  `UNION` 6% and `GROUP BY` 5%.
+
 ## [0.17.2] – 2026-12-31
 
 **Upgrading from 0.17.1:** replace the JAR; the file format (32), the internal protocol (29) and the public API are unchanged. Recommended for everyone who recovers damaged

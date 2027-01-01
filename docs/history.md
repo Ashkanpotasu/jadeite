@@ -2493,3 +2493,12 @@ Na kodzie wydanym jako 0.17.2 (różni się tylko numer wersji), bo `recover` (3
 - **30f**: 19 wydań (już z 0.17.2) i łańcuch: 0 różnic.
 - **30h**: trzy przebiegi KZ-Stargard (ziarna 121–123, dwa zabicia procesów między nimi): 14 188 żądań, 89 porównań całej bazy, 0 różnic. 16 osób naraz: 504 zapisy na Jadeite, żaden nie zginął.
 - **30g** niepowtarzane: od pomiaru kod się nie zmienił.
+
+## 31a: Szybszy odczyt dużych wyników (1 stycznia 2027, Claude)
+
+- **Przyczyna spowolnienia od 0.14.0**: nie jedna zmiana, tylko kilka miejsc na drodze każdego wiersza, które urosły po 1–3 ns przy nowych funkcjach (rozszerzenia w 0.15.0, przelewanie na dysk i BLOB-y w 0.16.0), razem ok. 12 ns na wiersz. Java nie miała w tym udziału.
+  Fałszywy trop z profilu: `gettimeofday` (18% próbek) to uśpiony wątek samej JVM, nie nasz kod.
+- **Poprawka**: `Query::is_plain` rozstrzyga raz na zapytanie, czy wiersz wymaga czegoś poza listą SELECT, `LIMIT` i `OFFSET`; `Reader::value_with` i `varint` obsługują najczęstsze typy i krótkie liczby od razu, a resztę osobno; w `fetch_rows` duże BLOB-y mają własną funkcję (`put_blob`).
+- **Pierwszy wariant** nie obejmował `LIMIT` i `bench.rs` pokazał, że `ORDER BY ... DESC LIMIT 20` zwolniło o 8%. Dlatego krótka droga obsługuje też `LIMIT` i `OFFSET`.
+- **Nieruszane**: ustawianie strefy, roli i pamięci sesji przy każdym wierszu (`Rows::next`), jeszcze ok. 2–3%; zbyt ryzykowne przed 1.0.0.
+- **Test**: `plain_queries_match_the_general_path` (`tests/sql.rs`). Dłuższe przebiegi losowe: `differential` (ziarno 3101) i `logic` (3102) po 400 rund, `corruption` (3103) 300 rund. Pomiary w `docs/benchmarks.md`.
