@@ -1241,3 +1241,26 @@ Osobna próba (te same dane, 15 powtórzeń w procesie, po 3–5 procesów na we
 | po poprawce | 195 ms | 12,4 µs | 1,39 µs |
 
 Przyczyna: strumieniowe BLOB-y (28d) sprawdzały i obsługiwały każdą wartość osobno (`docs/history.md`, 30g).
+
+## Zimny i rozgrzany procesor (1 stycznia 2027, macOS arm64, kod 0.17.2 pod numerem 1.0.0)
+
+Ten sam `Workload` co w 30g (1 mln wierszy, Java 25.0.5.1, biblioteka z LTO), krótko po restarcie MacBooka Air (bez wentylatora). „Zimny”: minuta przerwy przed każdym procesem; „rozgrzany”: zaraz potem to samo bez przerw (ok. 8 minut).
+Po 5 rund na zmianę, mediany, w nawiasie rozrzut, sumy kontrolne równe:
+
+| operacja | Jadeite zimny | Jadeite rozgrzany | H2 zimny | SQLite zimny |
+|---|---:|---:|---:|---:|
+| bulk insert, 2 indexes | 817,809/s (5%) | 804,547/s (6%) | 132,564/s (19%) | 608,933/s (1%) |
+| size after load | 151 MiB | 151 MiB | 1874 MiB | 136 MiB |
+| select by primary key | 763,460/s (2%) | 754,986/s (6%) | 503,946/s (47%) | 517,325/s (3%) |
+| select by unique text index | 501,935/s (2%) | 503,339/s (4%) | 294,875/s (40%) | 377,400/s (4%) |
+| index range, 20 rows + join | 83,053/s (1%) | 82,619/s (1%) | 1,326/s (8%) | 77,601/s (3%) |
+| read all rows | 4,866,264/s (1%) | 4,869,247/s (2%) | 2,287,035/s (11%) | 2,472,945/s (3%) |
+| group by, 1000 groups | 8,191,586/s (0%) | 8,158,155/s (2%) | 4,798,100/s (20%) | 2,797,519/s (1%) |
+| join + group by | 6,159,086/s (1%) | 6,137,652/s (0%) | 5,006,446/s (4%) | 2,750,767/s (1%) |
+| select by primary key, 8 threads | 3,172,218/s (4%) | 3,179,000/s (2%) | 1,561,065/s (6%) | 898,295/s (4%) |
+| update by primary key, 1 transaction | 1,036,824/s (5%) | 1,031,857/s (3%) | 162,041/s (19%) | 965,559/s (1%) |
+| delete by primary key, 1 transaction | 271,804/s (13%) | 274,551/s (2%) | 56,798/s (14%) | 226,662/s (2%) |
+| insert, commit per row | 93,178/s (5%) | 93,260/s (2%) | 113,622/s (9%) | 23,353/s (2%) |
+| insert, durable commit per row | 250/s (10%) | 250/s (1%) | – | 254/s (1%) |
+
+Temperatura zmienia wynik Jadeite najwyżej o 2%, czyli mniej niż zwykły rozrzut. Stała pętla obliczeniowa przed każdym procesem: 61,4 ms na zimno, 62,6 ms po rozgrzaniu. Wobec 30g (po wielu godzinach pracy) wyniki na zimno są wyższe o 0–4%, więc liczby na stronie zostają.
