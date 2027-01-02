@@ -586,7 +586,8 @@ impl<'a> Run<'a> {
         // puste powtórzenia liczą się tylko wtedy, gdy bez nich byłoby ich za mało
         let least = min.max(1);
         let most = max.unwrap_or(usize::MAX).min(b - a).max(least);
-        let short = is_short(whole);
+        // o długości pojedynczego powtórzenia decyduje to, co jest powtarzane, nie kwantyfikator na zewnątrz
+        let short = is_short(n);
         let good = {
             let set = self.mirrored(vec![b]);
             let out = self.repeat(n, 0, None, set, self.s.len() - a, true)?;

@@ -90,3 +90,84 @@ regexp_replace('a1b2', '(\w)(\d)', '\1-\2', 'g')	a-1b-2
 regexp_replace('abc', 'b', '\0')	a\\0c
 regexp_replace('abc', '(b)', '\1\2')	abc
 regexp_replace('a1b2', '(\w)(\d)', '\2:\1|\&', 'g')	1:a|a12:b|b2
+regexp_replace('<b>x</b> <i>y</i>', '<.*?>', '', 'g')	x y
+regexp_replace('<b>x</b> <i>y</i>', '<.+>', '', 'g')	
+substring('XY1234Z', 'Y*([0-9]{1,3})')	123
+substring('XY1234Z', 'Y*?([0-9]{1,3})')	1
+regexp_match('abc01234xyz', '(.*)(\d+)(.*)')	{abc0123,4,xyz}
+regexp_match('abc01234xyz', '(.*?)(\d+)(.*)')	{abc,0,""}
+regexp_match('abc01234xyz', '(?:(.*?)(\d+)(.*)){1,1}')	{abc,01234,xyz}
+regexp_match('abc01234xyz', '(?:(.*?)(\d+)(.*)){1,1}?')	{abc,0,""}
+regexp_match('abcd', '(a|ab)(c|bcd)(d*)')	{ab,c,d}
+regexp_match('abcd', '(a|ab)(c|bcd)(d*)??')	{ab,c,d}
+regexp_match('foo', '(a|o|fo)+')	{o}
+regexp_match('foo', '(a|o|fo)+?')	{fo}
+regexp_match('foo', '(\w+)*')	{foo}
+regexp_match('foo', '(\w+?)*')	{o}
+regexp_match('foofoo', '(fo*)*')	{foo}
+regexp_match('b', '(a*)*')	{""}
+regexp_match('b', '(a*)+')	{""}
+regexp_match('b', '(a)*')	{NULL}
+regexp_match('aaaa', '(a*){2}')	{""}
+regexp_match('aaaa', '(a+?)(a*)(a+)')	{a,"",a}
+regexp_match('aaaa', 'a{2}?(a*)')	{aa}
+regexp_match('aaaa', '(a{1,2}?)(a{1,2})(a*)')	{a,a,""}
+regexp_match('aabb', '(?:a*?|b)(b*)')	{bb}
+regexp_match('abab', '((a)|(b))*')	{b,NULL,b}
+regexp_match('abab', '(?:(a)|(b)){4}')	{NULL,b}
+regexp_match('xaby', '(?:a|ab)(?:c|by)?(.*)')	{""}
+regexp_match('key = value ', '^\s*(\w+)\s*=\s*(.*?)\s*$')	{key,value}
+regexp_match('abc abcd abd', '(^\w+\M).*\1')	{abc}
+regexp_match('abcabc', '(.+?)\1')	{abc}
+regexp_match('aabaab', '(a*)(b)\1\2')	{aa,b}
+regexp_match('abab', '(a|(b))*\2')	<NULL>
+regexp_match('ab', '(?=(a))ab')	{ab}
+'a' ~ '(a*)*b'	f
+'a' ~ '^*'	ERROR 2201B
+'a' ~ 'a\y*'	ERROR 2201B
+'a' ~ 'a$+'	ERROR 2201B
+'ab' ~ 'a(?=b)*'	ERROR 2201B
+'a' ~ 'a[a-b-c]'	ERROR 2201B
+'a' ~ 'a[0-[:digit:]]'	ERROR 2201B
+'a-' ~ '[[:alpha:]-]-'	t
+'a' ~ '[[:alpha:]-z]'	ERROR 2201B
+'a5' ~ 'a[0-[.9.]]'	t
+'a' ~ 'x(\w)(?=\1)'	ERROR 2201B
+'a' ~ '(a\1)'	ERROR 2201B
+'a' ~ '\1(a)'	ERROR 2201B
+'aAb' ~ 'a\101b'	t
+'a81b' ~ 'a\701b'	t
+'aAb' ~ 'a\x41b'	f
+'aAb' ~ 'a\x0041'	t
+'a\b' ~ 'a\Bb'	t
+'x a b' ~ '[[:<:]]a[[:>:]] b'	t
+'abc' ~ '(?x)ab{ 1 , 2 }c'	t
+regexp_match('a', 'a', 'qx')	ERROR 2201B
+regexp_match('a', 'a', 'qi')	{a}
+regexp_split_to_array('abc', '')	{a,b,c}
+regexp_split_to_array('', '')	{""}
+regexp_split_to_array('', '\s*')	{""}
+regexp_split_to_array('ab ', '\s*')	{a,b,""}
+regexp_split_to_array(' ab', '\s*')	{"",a,b}
+regexp_split_to_array('a  b c', '\s*')	{a,b,c}
+regexp_split_to_array('abc', '(?=b)')	{a,bc}
+regexp_split_to_array('abc', '$')	{abc}
+regexp_split_to_array('abc', '^')	{abc}
+regexp_split_to_array('123456', '(?:)')	{1,2,3,4,5,6}
+regexp_split_to_array('a,b,', ',')	{a,b,""}
+regexp_replace('abcabcabc', 'b', 'X', 3)	abcaXcabc
+regexp_replace('abcabcabc', 'b', 'X', 1, 2)	abcaXcabc
+regexp_replace('abcabcabc', 'b', 'X', 1, 9)	abcabcabc
+regexp_replace('abcabcabc', 'B', 'X', 3, 0, 'i')	abcaXcaXc
+regexp_replace('abcabcabc', 'b', 'X', 3, 1, 'g')	abcaXcabc
+regexp_replace('abc', '', '-', 2, 0)	a-b-c-
+regexp_replace('abc', '', '-', 2, 2)	ab-c
+regexp_replace('abc', 'b', 'X', 99)	abc
+regexp_replace('abc', 'b', 'X', 0)	ERROR 22023
+regexp_replace('abc', 'b', 'X', 1, -1)	ERROR 22023
+regexp_replace('abc', 'b', 'X', '1')	ERROR 22023
+regexp_replace('abcabcabc', 'b', 'X', start => 2, "N" => 0)	aXcaXcaXc
+regexp_substr('1234567890', '(123)(4(56)(78))', 1, 1, 'i', 0)	12345678
+regexp_substr('1234567890', '(123)(4(56)(78))', 1, 1, 'i', 4)	78
+regexp_substr('1234567890', '(123)(4(56)(78))', 1, 1, 'i', 5)	<NULL>
+regexp_substr('1234567890', '(123)(4(56)(78))', 1, 1, 'i', -1)	ERROR 22023

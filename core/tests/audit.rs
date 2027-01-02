@@ -806,6 +806,8 @@ fn regular_expression_preferences() {
         (r"SELECT regexp_match('abc01234xyz', '(.*)(\d+)(.*)'), regexp_match('abc01234xyz', '(.*?)(\d+)(.*)'), regexp_match('abc01234xyz', '(?:(.*?)(\d+)(.*)){1,1}')", "{abc0123,4,xyz}|{abc,0,\"\"}|{abc,01234,xyz}"),
         (r"SELECT regexp_matches('Programmer', '(\w)(.*?\1)', 'g')", "{r,ogr};{m,m}"),
         ("SELECT regexp_match('abcd', '(a|ab)(c|bcd)(d*)'), regexp_match('foo', '(a|o|fo)+'), regexp_match('b', '(a*)*')", "{ab,c,d}|{o}|{\"\"}"),
+        // o długości jednego powtórzenia decyduje to, co jest w nawiasie, nie kwantyfikator za nim
+        (r"SELECT regexp_match('foo', '(\w+?)*'), regexp_match('foo', '(\w+)*')", "{o}|{foo}"),
         // granica w grupie dotyczy jej miejsca, nie miejsca powtórzenia
         (r"SELECT regexp_match('abc abcd abd', '(^\w+\M).*\1'), 'a' ~ '(a*)*b'", "{abc}|false"),
         (r"SELECT 'aAb' ~ 'a\101b', E'a\033' ~ 'a\e', 'a' ~ '[[:<:]]a[[:>:]]', 'a5' ~ 'a[0-[.9.]]', 'abc' ~ '(?x)ab{ 1 , 2 }c'", "true|true|true|true|true"),
