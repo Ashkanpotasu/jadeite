@@ -15,7 +15,7 @@ same way in tests and in embedded deployments.
 <dependency>
     <groupId>io.github.ashkanpotasu</groupId>
     <artifactId>jadeite</artifactId>
-    <version>0.17.2</version>
+    <version>0.17.3</version>
 </dependency>
 ```
 
@@ -74,7 +74,7 @@ spring.datasource.url=jdbc:jadeite:./data/app.jdt
 
 !!! info "Project status"
 
-    Version **0.17.2** is the latest in Maven Central. It keeps owners and privileges when a damaged database is recovered (0.17.0 and 0.17.1 lost them) and makes reads through JDBC faster. Version 0.17.1 fixed wrong `ORDER BY` results for joins larger than `work_mem` (0.16.0 and 0.17.0), so upgrading is recommended. Version 0.17.0 stabilized the Rust and Java public APIs before 1.0 (`#[non_exhaustive]` builders, `JadeiteDataSource`, `JadeiteServer.builder`, `importDump(InputStream)`), added offline recovery of damaged `.jdt` files (`jadeite::recover`, `JadeiteDriver.recover`, `JadeiteRecover`; protocol 29), expanded fuzzing and resilience tests, and documented `1.x` compatibility guarantees.
+    Version **0.17.3** is the latest in Maven Central. It reads large results faster, fixes `ADD COLUMN` on a partitioned table that a view reads together with its partition, and cleans up empty temporary files left by killed processes. Version 0.17.2 keeps owners and privileges when a damaged database is recovered (0.17.0 and 0.17.1 lost them) and makes reads through JDBC faster. Version 0.17.1 fixed wrong `ORDER BY` results for joins larger than `work_mem` (0.16.0 and 0.17.0), so upgrading is recommended. Version 0.17.0 stabilized the Rust and Java public APIs before 1.0 (`#[non_exhaustive]` builders, `JadeiteDataSource`, `JadeiteServer.builder`, `importDump(InputStream)`), added offline recovery of damaged `.jdt` files (`jadeite::recover`, `JadeiteDriver.recover`, `JadeiteRecover`; protocol 29), expanded fuzzing and resilience tests, and documented `1.x` compatibility guarantees.
     See the [changelog](changelog.md) and the [1.x compatibility guarantees](comparison.md#compatibility-and-stability).
 
 Jadeite is open source under the [Apache License 2.0](https://github.com/Ashkanpotasu/jadeite/blob/main/LICENSE).

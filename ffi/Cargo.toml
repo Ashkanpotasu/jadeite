@@ -1,6 +1,6 @@
 [package]
 name = "jadeite-ffi"
-version = "1.0.0"
+version = "0.17.3"
 edition = "2024"
 license = "Apache-2.0"
 description = "Biblioteka natywna Jadeite z API w C dla sterownika JDBC (Java: FFM i JNI)"

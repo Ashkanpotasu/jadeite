@@ -67,6 +67,7 @@ Co zawiera każda wersja: [CHANGELOG.md](CHANGELOG.md) (także na stronie <https
 
 | Wersja | Data | Uwagi |
 |---|---|---|
+| 0.17.3 | 2 stycznia 2027 | szybszy odczyt dużych wyników (o 7% wobec 0.17.2, jak w 0.14.0), poprawka `ADD COLUMN` na tabeli partycjonowanej, którą widok czyta razem z jej partycją (błąd od 0.14.0), sprzątanie pustych plików tymczasowych po zabitych procesach (format 32, protokół 29) |
 | 0.17.2 | 31 grudnia 2026 | `recover` zachowuje właścicieli i uprawnienia (gubiły je 0.17.0 i 0.17.1), szybsze czytanie wyników przez JDBC (wolniejsze od 0.16.0) (format 32, protokół 29) |
 | 0.17.1 | 30 grudnia 2026 | poprawka kolejności `ORDER BY` przy JOIN-ie przelanym na dysk (błąd w 0.16.0 i 0.17.0), `recover` ratuje strony pod uszkodzonym węzłem, pliki tymczasowe znikają po zabiciu procesu (format 32, protokół 29) |
 | 0.17.0 | 30 grudnia 2026 | stabilizacja publicznego API Rusta i Javy przed 1.0 (`#[non_exhaustive]` i buildery, `JadeiteDataSource`, `JadeiteServer.builder`, `importDump(InputStream)`), `concurrentWrites=false` domyślnie w `1.0.0`, długi fuzzing, odzyskiwanie uszkodzonych plików `.jdt` (`jadeite::recover`, `JadeiteDriver.recover`, `JadeiteRecover`), gwarancje stabilności `1.x` (format 32, protokół 29) |

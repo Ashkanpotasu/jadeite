@@ -6,9 +6,10 @@ All notable changes to Jadeite are listed here, newest first. The format follows
 
 Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`.
 
-## [1.0.0] – unreleased
+## [0.17.3] – 2027-01-02
 
-## [0.17.3] – unreleased
+**Upgrading from 0.17.2:** replace the JAR; the file format (32), the internal protocol (29) and the public API are unchanged. Recommended for faster reads of large
+results, and if you use partitioned tables with views.
 
 ### Changed
 
@@ -17,6 +18,8 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ### Fixed
 
+- **`ALTER TABLE ... ADD COLUMN` on a partitioned table could fail with "database corruption"** (0.14.0 to 0.17.2). It happened when a view or a row security policy read the
+  partitioned table together with one of its own partitions. Nothing was damaged: the statement was rolled back, but the column could not be added.
 - **Empty temporary files are cleaned up.** On Linux and macOS, killing the process at the exact moment it created a temporary file could leave an empty `jadeite-*.tmp` file
   in the temporary directory. The first process that later needs a temporary file removes the empty ones older than an hour. They never contained data.
 
@@ -1275,6 +1278,7 @@ First public release.
   Flyway 12+ and Liquibase 5+ plugins, all inside the driver JAR.
 - **Tested** with a Spring Boot application using Hibernate with Flyway, and the same application with Liquibase.
 
+[0.17.3]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.17.3
 [0.17.2]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.17.2
 [0.17.1]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.17.1
 [0.17.0]: https://github.com/Ashkanpotasu/jadeite/releases/tag/v0.17.0

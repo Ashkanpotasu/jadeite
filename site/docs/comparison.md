@@ -74,7 +74,7 @@ How to read it:
 - **Jadeite is not the fastest at everything.** H2 leads non-durable single-row commits, and SQLite produces a slightly smaller file. The short index range is about 5% faster than in SQLite, updates 6%,
   and durable single-row commits are tied within 2% (fsync limit of the disk). Jadeite leads bulk inserts, key lookups, full reads, grouping, updates and deletes.
 - **The weakest results** are one non-durable commit per row (1.2 times slower than H2, see the next point) and file size (15 MiB larger than SQLite).
-- **Compared with 0.14.0**, measured side by side, reading all rows is 7% slower and all other rows are within 3%. Versions 0.16.0 to 0.17.1 read all rows about 16% slower than 0.14.0; most of that is fixed. Results change from day to day, so do not compare this table with the ones published for older versions.
+- **Version 0.17.3 reads all rows about 7% faster** than 0.17.2 in the table, and groups rows 3 to 5% faster, measured side by side with the same benchmark. That makes full reads as fast as in 0.14.0; versions 0.16.0 to 0.17.1 were about 16% slower. The other rows did not change. Results change from day to day, so do not compare this table with the ones published for older versions.
 - **H2's results depend on the run.** Its key lookups varied by 50% across rounds in this run, apparently depending on how Java compiled the code.
 - **"Commit per row" includes few checkpoints.** Jadeite moves the log into the database file when the log has grown to the size of the database
   (16 to 128 MiB). A separate test with three times as many commits measured 68,000/s.

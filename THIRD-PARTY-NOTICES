@@ -338,7 +338,7 @@ DEALINGS IN THE SOFTWARE.
 ==============================================================================
 
 byteorder 1.5.1 (MIT) – https://github.com/BurntSushi/byteorder
-jiff-tzdb 1.0.0 (MIT) – https://github.com/BurntSushi/jiff
+jiff-tzdb 1.0.1 (MIT) – https://github.com/BurntSushi/jiff
 
 ------------------------------------------------------------------------------
 
@@ -1710,7 +1710,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
-smallvec 1.16.7 (MIT) – https://github.com/smallvec/smallvec
+smallvec 1.16.8 (MIT) – https://github.com/smallvec/smallvec
 
 ------------------------------------------------------------------------------
 

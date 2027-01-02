@@ -18,7 +18,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (31 grudnia 2026): 0.17.2 opublikowane w Maven Central. Wersje w repozytorium: `1.0.0-SNAPSHOT` (Java) i `1.0.0` (crate-y), format `32`, protokół `29`. Powtórka prób 30d–30h (krok 30j) przeszła bez błędów. Następny etap: kroki 31a–31c (0.17.3), potem wydanie `1.0.0`, gdy zleci je właściciel (nowy limit Maven Central od stycznia).
+Stan (2 stycznia 2027): kod 0.17.3 gotowy do tagu (crate-y `0.17.3`, pom-y `1.0.0-SNAPSHOT`), format `32`, protokół `29`. Po publikacji: crate-y z powrotem na `1.0.0` i sekcja `## [1.0.0] – unreleased` w changelogu. Powtórka prób 30d–30h (krok 31c) przeszła bez błędów bazy. Następny etap: wydanie `1.0.0`, gdy zleci je właściciel.
 **Decyzje z kroku `29a`** (właściciel, 29 grudnia 2026):
 - `A1`: `Options`, `BackupOptions`, `RestoreOptions` (i pozostałe typy wyników/błędów/opcji) mają `#[non_exhaustive]` + płynne metody buildera (`new()` i settery), pola pozostają `pub`.
 - `A2`: dodane `JadeiteDataSource` (`javax.sql.DataSource`), `JadeiteServer.builder(port, dir)` (w miejsce konstruktora 6-argumentowego; `JadeiteServer(int, Path)` zostaje) oraz 1-argumentowe `JadeiteConnection.importDump(InputStream)`.
@@ -139,6 +139,7 @@ Szczegółowe opisy zakończonych kroków: [`docs/history.md`](docs/history.md) 
 | 0.17.0 (30 grudnia 2026) | stabilizacja publicznego API Rusta i Javy przed 1.0 (`#[non_exhaustive]` i buildery, `JadeiteDataSource`, `JadeiteServer.builder`, `importDump(InputStream)`), `concurrentWrites=false` domyślnie w `1.0.0`, długi fuzzing, odzyskiwanie uszkodzonych plików `.jdt` (`recover`, `JadeiteRecover`), gwarancje stabilności `1.x` (format 32, protokół 29) |
 | 0.17.1 (30 grudnia 2026) | poprawka kolejności `ORDER BY` przy JOIN-ie przelanym na dysk, `recover` ratuje strony pod uszkodzonym węzłem, pliki tymczasowe znikają po zabiciu procesu (format 32, protokół 29) |
 | 0.17.2 (31 grudnia 2026) | `recover` zachowuje właścicieli i uprawnienia, szybsze czytanie wyników przez JDBC (format 32, protokół 29) |
+| 0.17.3 (2 stycznia 2027) | szybszy odczyt dużych wyników, poprawka `ADD COLUMN` na tabeli partycjonowanej z widokiem, sprzątanie pustych plików tymczasowych (format 32, protokół 29) |
 
 ### Kroki wersji 0.6.0 i 0.7.0
 
@@ -314,7 +315,7 @@ Plan do 1.0.0 (decyzja właściciela, 30 grudnia 2026): bez nowych funkcji, tylk
 Przed 1.0.0 jeszcze dwie poprawki, bez nowych funkcji (decyzja właściciela, 1 stycznia 2027), wydane jako 0.17.3:
 - **31a** ✅ szybszy odczyt całej tabeli: 7% szybciej niż w 0.17.2, na równi z 0.14.0; filtrowanie w silniku o 15% szybsze (1 stycznia 2027).
 - **31b** ✅ puste pliki `jadeite-*.tmp` po zabitych procesach usuwa następny proces, gdy pierwszy raz potrzebuje pliku tymczasowego (`scratch::sweep`: tylko puste i starsze niż godzina; 2 stycznia 2027).
-- **31c** krótka powtórka prób 30d–30h na tym kodzie i wydanie 0.17.3; potem 1.0.0.
+- **31c** ✅ krótka powtórka prób 30d–30h na kodzie 0.17.3: bez błędów bazy (2 stycznia 2027); potem 1.0.0.
 
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)
 
@@ -1266,7 +1267,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   liczone w parserze), działa po niej, jak w PostgreSQL: inaczej `WITH d AS (DELETE ...) INSERT` tego samego klucza udałoby się u nas, a na PostgreSQL dało 23505. Snapshot
   powstaje tylko, gdy na liście jest zmiana danych albo instrukcja liczy podzapytania już w trakcie zapisów (`exec::late_snapshot`: `DO UPDATE`, MERGE, warunek widoku).
   **Wyrażenie liczone po pierwszym zapisie musi czytać przez `read_src`**, nie wprost z pisarza. Ten sam wiersz w MERGE i innej części → 21000.
-- **Nazwy kolumn w widokach (0.14.0, 26f1)**: zapisany tekst musi być jednoznaczny także po dodaniu kolumny, dlatego `NATURAL` jest zapisywane jako `USING`, a tabela dostaje w razie potrzeby listę aliasów (`t AS k(a, b)`); widoki ze starszych wersji poprawia `view::settled` przy pierwszej takiej zmianie. **Nowe miejsce, które dodaje kolumnę do tabeli albo widoku, musi wołać `view::before_add_column`** (przed zmianą).
+- **Nazwy kolumn w widokach (0.14.0, 26f1)**: zapisany tekst musi być jednoznaczny także po dodaniu kolumny, dlatego `NATURAL` jest zapisywane jako `USING`, a tabela dostaje w razie potrzeby listę aliasów (`t AS k(a, b)`); widoki ze starszych wersji poprawia `view::settled` przy pierwszej takiej zmianie. **Nowe miejsce, które dodaje kolumnę do tabeli albo widoku, musi wołać `view::before_add_column`** (przed zmianą; przy partycjach dla całej rodziny, zanim zmieni się pierwsza tabela, bo rodziny zmienionej do połowy nie da się wczytać).
   `Table` z listą aliasów ma zmienione nazwy kolumn; prawdziwe daje `Table::real()`. Wartości domyślne kolumn widoku (`View::defaults`) są zapisanymi wyrażeniami, więc podlegają tym samym zasadom co `DEFAULT` tabeli.
 - **`USING INDEX` (0.14.0, 26f1, `ddl::constraint_from_index`)**: UNIQUE zmienia tylko znacznik indeksu, a PRIMARY KEY usuwa indeks i przepisuje tabelę.
 - **`NATURAL JOIN` i ramki okien (0.6.0)**: `NATURAL` to `USING` z nazwami wyznaczonymi w planerze (`plan::natural_columns`, w kolejności `plan::star`).

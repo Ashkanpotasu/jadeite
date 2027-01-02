@@ -2460,7 +2460,13 @@ fn add_column(w: &mut WriteView, env: Env, t: &mut Table, col: &ColumnSpec, prim
     let table = t.name.clone();
     let mut new = t.clone();
     new.columns.push(new_column(w, env, &t.schema, &t.name, col)?);
-    view::before_add_column(w, env, &t.schema, &t.name, &col.name.text)?;
+    // Widoki całej rodziny partycji, zanim zmieni się pierwsza tabela: widok może czytać tabelę główną razem z jej partycją.
+    if t.parent.is_none() {
+        for part in partitions::descendants(w, t)? {
+            view::before_add_column(w, env, &part.schema, &part.name, &col.name.text)?;
+        }
+        view::before_add_column(w, env, &t.schema, &t.name, &col.name.text)?;
+    }
     let c = t.columns.len();
     if col.generated {
         check_generated(w, &new, c)?;

@@ -717,3 +717,37 @@ fn views_grouped_by_a_key_depend_on_it() {
     run("ALTER TABLE w DROP CONSTRAINT w_pkey CASCADE");
     db.check_integrity().unwrap();
 }
+
+/// Krok 31c: `ADD COLUMN` na tabeli partycjonowanej, gdy widok albo polityka czyta ją razem z jej własną partycją.
+#[test]
+fn add_column_with_a_view_over_table_and_its_partition() {
+    for body in [
+        "SELECT x.id, y.m FROM p2 x JOIN p20 y USING (id)",
+        "SELECT x.id, y.m FROM p x JOIN p20 y USING (id)",
+        "SELECT x.id, y.m FROM p3 x, p y",
+        "SELECT p2.id, p3.m, p.n FROM p2, p3, p",
+        "SELECT * FROM p2 NATURAL JOIN p20",
+        "SELECT x.id, y.m FROM p20 x JOIN p3 y ON x.id < y.id",
+    ] {
+        for column in ["z int", "z int DEFAULT 5", "z int GENERATED ALWAYS AS (n + 1) STORED"] {
+            let db = Db::memory().unwrap();
+            let s = db.session();
+            let run = |sql: &str| s.execute(sql, &[]).unwrap_or_else(|e| panic!("{body} | {column} | {sql}: {e}"));
+            let rows = || s.query("SELECT * FROM v ORDER BY 1, 2", &[]).unwrap().map(|r| format!("{:?}", r.unwrap())).collect::<Vec<_>>();
+            run("CREATE TABLE p (id int, m text, n int) PARTITION BY RANGE (id)");
+            run("CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id)");
+            run("CREATE TABLE p20 PARTITION OF p2 FOR VALUES FROM (0) TO (50)");
+            run("CREATE TABLE p3 PARTITION OF p FOR VALUES FROM (100) TO (200)");
+            run("INSERT INTO p VALUES (1, 'a', 2), (2, 'b', 3), (150, 'c', 4)");
+            run(&format!("CREATE VIEW v AS {body}"));
+            run("CREATE TABLE q (id int)");
+            run("CREATE POLICY po ON q USING (id IN (SELECT p.id FROM p JOIN p20 USING (id)))");
+            let before = rows();
+            run(&format!("ALTER TABLE p ADD COLUMN {column}, ADD COLUMN zz text"));
+            assert_eq!(rows(), before, "{body} | {column}");
+            run("ALTER TABLE p DROP COLUMN zz");
+            assert_eq!(rows(), before, "{body} | {column}");
+            db.check_integrity().unwrap();
+        }
+    }
+}

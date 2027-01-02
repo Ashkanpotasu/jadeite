@@ -2510,3 +2510,14 @@ Na kodzie wydanym jako 0.17.2 (różni się tylko numer wersji), bo `recover` (3
 - **Sprzątanie** (`scratch::sweep`): raz na proces, przed pierwszym plikiem tymczasowym, więc baza, która niczego nie przelewa na dysk, nic nie płaci. Usuwa tylko zwykłe, puste pliki o nazwie `jadeite-<spill|blob>-<pid>-<numer>.tmp` starsze niż godzina; błędy pomija.
   Inny działający proces jest bezpieczny: jego pliki nie mają już nazwy, a nawet skasowanie nazwy otwartego pliku na Uniksie mu nie przeszkadza. Na Windowsie plik kasuje system, więc sprzątania nie ma.
 - Pliki **z danymi** zostawione przez zabite procesy w wersjach 0.16.0 i 0.17.0 nie są ruszane, bo mógłby ich używać działający proces tamtej wersji.
+
+## 31c: Powtórka prób i wydanie 0.17.3 (2 stycznia 2027, Claude)
+
+- **Znaleziony błąd (od 0.14.0)**: `ADD COLUMN` na tabeli partycjonowanej zgłaszało „database corruption”, gdy widok albo polityka czytały ją razem z jej własną partycją. `view::before_add_column` było wołane dla każdej tabeli tuż przed jej zmianą, więc przy partycji czytało widok z rodziną zmienioną do połowy.
+  Instrukcja się wycofywała, dane były całe. Poprawka w `ddl::add_column`: widoki całej rodziny najpierw, a partycja (kolumny dostaje tylko od tabeli głównej) już nie pyta. Pozostałe odmiany `ALTER TABLE` i dziedziczenie sprawdzone tymi samymi widokami: bez błędu. Test `add_column_with_a_view_over_table_and_its_partition` (`tests/audit.rs`).
+  Znalazło go `schema_changes`, ziarno 313401.
+- **Próby na kodzie sprzed tej poprawki** (poza nią ten sam kod): 30d szyfrowanie wszędzie: 23 spodziewane błędy testów, te same co w 30j; 30d cache 8 stron, mała pamięć i `concurrent_writes`: 4 te same; Java z małą pamięcią 275 + 54 + 22; 30e pięć baz po 40 minut (ziarna 61–65): 3783 rundy, 12,8 mln przelewów, bez błędów, 90 pustych plików tymczasowych młodszych niż godzina;
+  30h trzy przebiegi KZ-Stargard (ziarna 131–133, dwa zabicia procesów): 89 porównań całej bazy, 0 różnic, a przy 16 osobach naraz żaden zapis nie zginął.
+- **Narzędzie `bot.py`** miało wpisaną na sztywno datę migracji (30–31 grudnia) i najpierw pokazało fałszywą różnicę w każdym porównaniu; teraz bierze bieżącą datę.
+- **Po poprawce**: Rust 1149 testów w release i w debug, clippy na trzech systemach bez ostrzeżeń, `schema_changes` 8 × 50 rund (ziarna 313100, 313200, 313300, 313400, 314100, 314200, 314300, 314400), Java 275 + 54 + 22 na Spring Boot 4 i 3, 275 na 2.7, Flyway 8.0, 30f zgodność plików ze wszystkimi wydaniami i łańcuch: 0 różnic.
+- **Zależności**: `jiff-tzdb` 1.0.1 (dane stref bez zmian, 2026f), `smallvec` i narzędzia kompilacji; `cargo audit` bez uwag.
