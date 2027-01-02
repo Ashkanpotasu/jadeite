@@ -15,6 +15,11 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 - **Reading many rows is faster.** Reading a whole table through JDBC is about 7% faster than in 0.17.2 and as fast as in 0.14.0. Filtering a table in the engine is about 15% faster,
   `UNION` 6% and `GROUP BY` 5%.
 
+### Fixed
+
+- **Empty temporary files are cleaned up.** On Linux and macOS, killing the process at the exact moment it created a temporary file could leave an empty `jadeite-*.tmp` file
+  in the temporary directory. The first process that later needs a temporary file removes the empty ones older than an hour. They never contained data.
+
 ## [0.17.2] – 2026-12-31
 
 **Upgrading from 0.17.1:** replace the JAR; the file format (32), the internal protocol (29) and the public API are unchanged. Recommended for everyone who recovers damaged

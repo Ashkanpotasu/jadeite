@@ -313,7 +313,7 @@ Plan do 1.0.0 (decyzja właściciela, 30 grudnia 2026): bez nowych funkcji, tylk
 
 Przed 1.0.0 jeszcze dwie poprawki, bez nowych funkcji (decyzja właściciela, 1 stycznia 2027), wydane jako 0.17.3:
 - **31a** ✅ szybszy odczyt całej tabeli: 7% szybciej niż w 0.17.2, na równi z 0.14.0; filtrowanie w silniku o 15% szybsze (1 stycznia 2027).
-- **31b** puste pliki `jadeite-*.tmp`, które zostają po zabiciu procesu (30a, 30e): nie zostawiać ich albo sprzątać. Nie wolno usunąć pliku, którego używa inny działający proces.
+- **31b** ✅ puste pliki `jadeite-*.tmp` po zabitych procesach usuwa następny proces, gdy pierwszy raz potrzebuje pliku tymczasowego (`scratch::sweep`: tylko puste i starsze niż godzina; 2 stycznia 2027).
 - **31c** krótka powtórka prób 30d–30h na tym kodzie i wydanie 0.17.3; potem 1.0.0.
 
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)

@@ -2502,3 +2502,11 @@ Na kodzie wydanym jako 0.17.2 (różni się tylko numer wersji), bo `recover` (3
 - **Pierwszy wariant** nie obejmował `LIMIT` i `bench.rs` pokazał, że `ORDER BY ... DESC LIMIT 20` zwolniło o 8%. Dlatego krótka droga obsługuje też `LIMIT` i `OFFSET`.
 - **Nieruszane**: ustawianie strefy, roli i pamięci sesji przy każdym wierszu (`Rows::next`), jeszcze ok. 2–3%; zbyt ryzykowne przed 1.0.0.
 - **Test**: `plain_queries_match_the_general_path` (`tests/sql.rs`). Dłuższe przebiegi losowe: `differential` (ziarno 3101) i `logic` (3102) po 400 rund, `corruption` (3103) 300 rund. Pomiary w `docs/benchmarks.md`.
+
+## 31b: puste pliki tymczasowe po zabitych procesach (2 stycznia 2027, Claude)
+
+- **Skąd się brały**: na Uniksie `scratch::create` tworzy plik i zaraz kasuje jego nazwę. Zabicie dokładnie pomiędzy tymi krokami zostawiało pusty plik (866 w 30e, 158 w 30j). Danych w nich nie ma.
+- **Dlaczego sprzątanie, a nie plik bez nazwy**: `O_TMPFILE` jest tylko na Linuksie i nie na każdym systemie plików, więc i tak trzeba by zachować dawną drogę.
+- **Sprzątanie** (`scratch::sweep`): raz na proces, przed pierwszym plikiem tymczasowym, więc baza, która niczego nie przelewa na dysk, nic nie płaci. Usuwa tylko zwykłe, puste pliki o nazwie `jadeite-<spill|blob>-<pid>-<numer>.tmp` starsze niż godzina; błędy pomija.
+  Inny działający proces jest bezpieczny: jego pliki nie mają już nazwy, a nawet skasowanie nazwy otwartego pliku na Uniksie mu nie przeszkadza. Na Windowsie plik kasuje system, więc sprzątania nie ma.
+- Pliki **z danymi** zostawione przez zabite procesy w wersjach 0.16.0 i 0.17.0 nie są ruszane, bo mógłby ich używać działający proces tamtej wersji.
