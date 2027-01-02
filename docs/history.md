@@ -2521,3 +2521,13 @@ Na kodzie wydanym jako 0.17.2 (różni się tylko numer wersji), bo `recover` (3
 - **Narzędzie `bot.py`** miało wpisaną na sztywno datę migracji (30–31 grudnia) i najpierw pokazało fałszywą różnicę w każdym porównaniu; teraz bierze bieżącą datę.
 - **Po poprawce**: Rust 1149 testów w release i w debug, clippy na trzech systemach bez ostrzeżeń, `schema_changes` 8 × 50 rund (ziarna 313100, 313200, 313300, 313400, 314100, 314200, 314300, 314400), Java 275 + 54 + 22 na Spring Boot 4 i 3, 275 na 2.7, Flyway 8.0, 30f zgodność plików ze wszystkimi wydaniami i łańcuch: 0 różnic.
 - **Zależności**: `jiff-tzdb` 1.0.1 (dane stref bez zmian, 2026f), `smallvec` i narzędzia kompilacji; `cargo audit` bez uwag.
+
+## 31d: testy regresji PostgreSQL uruchomione na Jadeite (2 stycznia 2027, Claude)
+
+- **Pomysł**: dotychczasowe testy sprawdzały to, o czym sami pomyśleliśmy. Tym razem źródłem były testy regresji PostgreSQL 19 (`src/test/regress` i `test_regex`), uruchamiane instrukcja po instrukcji i porównywane z ich wynikami. Tylko lokalnie; w repozytorium są własne, małe testy, nie pliki PostgreSQL.
+- **Najpoważniejsze błędy** (ciche, bez komunikatu): pominięty `CHECK` domeny przy jawnym rzutowaniu w przypisaniu i w `jsonb_populate_record`; `WITH` z kolumną zewnętrzną czytane z głębszego podzapytania brało zły wiersz; `RETURNING INTO` z kilkoma wierszami; `WITH RECURSIVE ... FOR UPDATE` bez końca.
+- **Wyrażenia regularne**: dawny silnik wybierał najdłuższe dopasowanie także przy leniwych kwantyfikatorach i dzielił je inaczej niż PostgreSQL. Nowy (`regex/matcher.rs`) najpierw ustala zbiór możliwych końców, a potem dzieli tekst na części. 433 przypadki `test_regex`: zostały tylko znane braki (`(?b)`, `(?e)`, nazwane elementy) i różnice w wypisywaniu znaków sterujących.
+- **Reszta**: `regexp_split`, nowe warianty `regexp_replace` i `regexp_substr`, wagi w `tsquery`, `covar`, `log`, `decode`, `array_sample`, `array_agg`, `#-`, zaokrąglanie nanosekund w JDBC.
+- **Zmienione własne testy**: `audit_050_fixes` miał w kilku miejscach zapisane błędne oczekiwania (grupy w podglądach, `(a\1)`), a `(a+)+b` daje teraz wynik zamiast 54000.
+- **Testy**: `tests/audit.rs` (4 nowe), `random_patterns_match_the_definition` i `hard_patterns_are_quick` w `matcher.rs`, `nanosecondsAreRounded` w Javie, ok. 75 linii w `regexp.sql`. Dłuższe przebiegi: wyrażenia regularne 3 mln rund (ziarno 3209), `trigrams` 400 (3209), `schema_changes` 4 × 50 (ziarna 320100, 320200, 320300, 320400).
+- **Nienaprawione, opisane na stronie** (`limitations.md`): m.in. `MATCH FULL`, nazwane `NOT NULL`, agregat z kolumn zewnętrznego zapytania, `SELECT FROM t`, `j['a']`, część opcji `ALTER SEQUENCE`. Wszystkie dają błąd, nie zły wynik.

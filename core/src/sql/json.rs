@@ -1255,6 +1255,9 @@ pub(crate) fn delete_path(a: Node, path: &[Option<String>]) -> Result<Jsonb> {
     if a.is_scalar() {
         return Err(scalar_err("delete path in"));
     }
+    if matches!(a.kind(), Kind::Array(l) if l.iter().next().is_none()) || matches!(a.kind(), Kind::Object(o) if o.n == 0) {
+        return Ok(a.to_tree().encode()); // nie ma czego usuwać, więc ścieżki nikt nie sprawdza
+    }
     for i in 0..path.len() {
         path_step(path, i)?;
     }

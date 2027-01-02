@@ -806,14 +806,14 @@ impl Array {
 
     /// `array_sample(a, n)`: losuje `n` plastrów bez powtórzeń wzdłuż pierwszego wymiaru.
     pub(crate) fn sample(&self, n: i32) -> Result<Array> {
-        if n < 0 {
-            return Err(sql_err("22023", "sample size must not be negative"));
+        let count = self.dims.first().map_or(0, |d| d.len as usize);
+        if usize::try_from(n).map_or(true, |n| n > count) {
+            return Err(sql_err("22023", format!("sample size must be between 0 and {count}")));
         }
         if n == 0 || self.dims.is_empty() {
             return Ok(Array::empty(self.elem));
         }
-        let count = self.dims[0].len as usize;
-        let take = (n as usize).min(count);
+        let take = n as usize;
         let stride = self.items.len() / count;
         let mut order: Vec<usize> = (0..count).collect();
         for i in 0..take {
@@ -846,11 +846,7 @@ impl Array {
     /// Dokłada tablicę o wymiar mniejszą (używane przez `array_agg(tablica)`).
     pub(crate) fn push_array(&mut self, other: &Array, first: bool) -> Result<()> {
         if other.dims.is_empty() {
-            return if self.dims.is_empty() {
-                Ok(())
-            } else {
-                Err(sql_err("2202E", "cannot accumulate arrays of different dimensionality"))
-            };
+            return Err(sql_err("2202E", "cannot accumulate empty arrays"));
         }
         if self.dims.is_empty() {
             if !first {

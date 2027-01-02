@@ -179,6 +179,9 @@ impl Pairs {
                 *v = f64::NAN;
             }
         }
+        if !x.is_finite() || !y.is_finite() {
+            self.sxy = f64::NAN; // także przy stałej drugiej wartości
+        }
         Ok(())
     }
 

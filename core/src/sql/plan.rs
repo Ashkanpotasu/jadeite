@@ -18,7 +18,7 @@ use super::explain;
 use super::operator::{self, Plain};
 use super::expr::{self, AggKind, Aggregate, Binder, Bound, Lookup, Merged, ScopeTable, TableRow, Typed, coerce, common_type};
 use super::sample::Sample;
-use super::sets::{Cte, Ctes, Recursive, SetPlan, derived_with, set_query, with_query};
+use super::sets::{Cte, Ctes, Recursive, SetPlan, SharedRows, derived_with, set_query, with_query};
 use super::srf::{self, FuncScan};
 use super::types::{DataType, Value, parse_text};
 use super::window::Window;
@@ -419,7 +419,7 @@ impl Node {
                     None => {
                         let mut plan = c.plan.clone();
                         Arc::make_mut(&mut plan).each_in(f, copies);
-                        let copy = Arc::new(Cte::new(c.name.clone(), plan));
+                        let copy = Arc::new(Cte::with_rows(c.name.clone(), plan, mapped_rows(&c.rows)));
                         copies.push((key, c.clone(), copy.clone()));
                         copy
                     }
@@ -463,6 +463,71 @@ impl Node {
 /// Wszystkie odwołania mają nadal wspólną kopię, czyli i wspólny wynik.
 type Copies = Vec<(usize, Arc<Cte>, Arc<Cte>)>;
 
+thread_local! {
+    /// Wyniki zapytań z WITH w trakcie przerabiania planu: (stary, nowy). Zapytanie użyte na kilku poziomach podzapytań ma
+    /// kilka kopii planu, ale jeden wynik, więc np. `random()` daje wszędzie to samo. Pierwsze pole = zagnieżdżenie [`Mapping`].
+    static MAPPED_ROWS: RefCell<(usize, Vec<(SharedRows, SharedRows)>)> = const { RefCell::new((0, Vec::new())) };
+    /// Plan zmienia tylko numery poziomów, więc wyniki zostają wspólne.
+    static SHIFTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Czas przerabiania jednego planu razem z podzapytaniami w wyrażeniach.
+struct Mapping;
+
+impl Mapping {
+    fn start() -> Mapping {
+        MAPPED_ROWS.with_borrow_mut(|m| m.0 += 1);
+        Mapping
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        let done = MAPPED_ROWS.with_borrow_mut(|m| {
+            m.0 -= 1;
+            if m.0 == 0 { std::mem::take(&mut m.1) } else { Vec::new() }
+        });
+        drop(done); // poza pożyczeniem: wynik może trzymać plan z następnymi zapytaniami
+    }
+}
+
+/// Miejsce na wynik kopii zapytania z WITH.
+fn mapped_rows(old: &SharedRows) -> SharedRows {
+    if SHIFTING.get() {
+        return old.clone();
+    }
+    MAPPED_ROWS.with_borrow_mut(|(_, list)| match list.iter().find(|r| Arc::ptr_eq(&r.0, old)) {
+        Some((_, new)) => new.clone(),
+        None => {
+            let new = SharedRows::default();
+            list.push((old.clone(), new.clone()));
+            new
+        }
+    })
+}
+
+impl NodeKind {
+    /// Przenosi zapytanie z WITH do podzapytania leżącego `by` poziomów głębiej: jego kolumny zewnętrzne są stamtąd o tyle dalej.
+    pub(super) fn shift_outer(&mut self, by: usize) {
+        let dependent = match self {
+            NodeKind::Select(p) => !p.outer_columns().is_empty(),
+            NodeKind::Cte(c) => !c.outer.is_empty(),
+            _ => false,
+        };
+        if !dependent {
+            return;
+        }
+        let mut node = Node { id: 0, width: 0, filter: None, kind: std::mem::replace(self, NodeKind::Working(0)) };
+        let before = SHIFTING.replace(true);
+        {
+            let _mapping = Mapping::start();
+            node.each_expr(&mut |e| e.shift_outer(1, by), &mut Vec::new());
+        }
+        SHIFTING.set(before);
+        *self = node.kind;
+    }
+}
+
 fn each_dependent(p: &mut Arc<SelectPlan>, f: &mut dyn FnMut(&mut Bound), copies: &mut Copies) {
     if !p.outer_columns().is_empty() {
         Arc::make_mut(p).each_in(f, copies);
@@ -497,6 +562,7 @@ impl SelectPlan {
 
     /// Odwiedza wyrażenia planu (wnętrza FROM-podzapytań tylko, gdy zależą od zewnętrznych).
     pub fn each_expr(&mut self, f: &mut dyn FnMut(&mut Bound)) {
+        let _mapping = Mapping::start();
         self.each_in(f, &mut Vec::new());
     }
 
@@ -596,6 +662,11 @@ pub struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
+    /// Ile zapytań zewnętrznych widać z tego miejsca.
+    pub(super) fn depth(&self) -> usize {
+        std::iter::successors(self.outer, |b| b.outer).count()
+    }
+
     fn plain(&self) -> Binder<'a> {
         let (ctes, level, deepest) = (self.ctes, self.level, self.deepest);
         Binder { reusable: self.reusable, ctes, level, deepest, vars: self.vars, ..Binder::plain(self.params, self.now, Some(self.session)) }

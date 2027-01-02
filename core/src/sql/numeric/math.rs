@@ -300,7 +300,11 @@ impl Numeric {
             return Ok(match (base.is_infinite(), self.is_infinite()) {
                 (true, true) => Numeric::nan(),
                 (true, false) => Numeric::default(),
-                _ => Numeric::infinity(false),
+                _ => match base.cmp(&Numeric::from(1i64)) {
+                    Ordering::Less => Numeric::infinity(true),
+                    Ordering::Equal => return Err(sql_err("22012", "division by zero")),
+                    Ordering::Greater => Numeric::infinity(false),
+                },
             });
         }
         let (wb, wx) = (base.ln_exponent(), self.ln_exponent());

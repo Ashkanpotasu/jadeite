@@ -7376,19 +7376,18 @@ fn audit_050_fixes() {
         ("SELECT 'a.b' ~ '***=a.b'", "true"),
         ("SELECT 'axb' ~ '***=a.b'", "false"),
         ("SELECT substring('abcdef', NULL::int, 2)", "NULL"),
-        ("SELECT regexp_match('ab', '(?=(a))ab')", "{a}"),
-        ("SELECT regexp_match('xb', '(?:(?<=(a))|(?<=(x)))b')", "{NULL,x}"),
+        ("SELECT regexp_match('ab', '(?=(a))ab')", "{ab}"),
+        ("SELECT regexp_match('xb', '(?:(?<=(a))|(?<=(x)))b')", "{b}"),
         ("SELECT '5' SIMILAR TO '[[:digit:]%]'", "true"),
         ("SELECT '%' SIMILAR TO '[[:digit:]%]'", "true"),
         ("SELECT 'a' SIMILAR TO '[[:digit:]%]'", "false"),
         ("SELECT substring(E'\\\\' FROM E'[\\\\]' FOR '#')", "\\"),
         ("SELECT '_' ~* '[A-z]'", "true"),
         ("SELECT regexp_count('abc', '$', 100)", "0"),
-        ("SELECT 'a' ~ '(a\\1)'", "false"),
+        ("SELECT repeat('a', 30) ~ '(a+)+b'", "false"), // do 0.17.2 „too complex”
     ]);
     for (sql, want) in [
         (deep_parens.as_str(), "2201B"),
-        ("SELECT repeat('a', 30) ~ '(a+)+b'", "54000"),
         ("SELECT 'a' ~ 'a{1,99999999999}'", "2201B"),
         ("SELECT regexp_match('a', 'a', 'g')", "22023"),
     ] {

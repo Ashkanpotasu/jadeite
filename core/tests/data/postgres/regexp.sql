@@ -92,3 +92,87 @@ regexp_replace('a1b2', '(\w)(\d)', '\1-\2', 'g')
 regexp_replace('abc', 'b', '\0')
 regexp_replace('abc', '(b)', '\1\2')
 regexp_replace('a1b2', '(\w)(\d)', '\2:\1|\&', 'g')
+-- krok 31d: długość dopasowania według pierwszego kwantyfikatora i podział między grupy
+regexp_replace('<b>x</b> <i>y</i>', '<.*?>', '', 'g')
+regexp_replace('<b>x</b> <i>y</i>', '<.+>', '', 'g')
+substring('XY1234Z', 'Y*([0-9]{1,3})')
+substring('XY1234Z', 'Y*?([0-9]{1,3})')
+regexp_match('abc01234xyz', '(.*)(\d+)(.*)')
+regexp_match('abc01234xyz', '(.*?)(\d+)(.*)')
+regexp_match('abc01234xyz', '(?:(.*?)(\d+)(.*)){1,1}')
+regexp_match('abc01234xyz', '(?:(.*?)(\d+)(.*)){1,1}?')
+regexp_match('abcd', '(a|ab)(c|bcd)(d*)')
+regexp_match('abcd', '(a|ab)(c|bcd)(d*)??')
+regexp_match('foo', '(a|o|fo)+')
+regexp_match('foo', '(a|o|fo)+?')
+regexp_match('foo', '(\w+)*')
+regexp_match('foo', '(\w+?)*')
+regexp_match('foofoo', '(fo*)*')
+regexp_match('b', '(a*)*')
+regexp_match('b', '(a*)+')
+regexp_match('b', '(a)*')
+regexp_match('aaaa', '(a*){2}')
+regexp_match('aaaa', '(a+?)(a*)(a+)')
+regexp_match('aaaa', 'a{2}?(a*)')
+regexp_match('aaaa', '(a{1,2}?)(a{1,2})(a*)')
+regexp_match('aabb', '(?:a*?|b)(b*)')
+regexp_match('abab', '((a)|(b))*')
+regexp_match('abab', '(?:(a)|(b)){4}')
+regexp_match('xaby', '(?:a|ab)(?:c|by)?(.*)')
+regexp_match('key = value ', '^\s*(\w+)\s*=\s*(.*?)\s*$')
+regexp_match('abc abcd abd', '(^\w+\M).*\1')
+regexp_match('abcabc', '(.+?)\1')
+regexp_match('aabaab', '(a*)(b)\1\2')
+regexp_match('abab', '(a|(b))*\2')
+regexp_match('ab', '(?=(a))ab')
+'a' ~ '(a*)*b'
+'a' ~ '^*'
+'a' ~ 'a\y*'
+'a' ~ 'a$+'
+'ab' ~ 'a(?=b)*'
+'a' ~ 'a[a-b-c]'
+'a' ~ 'a[0-[:digit:]]'
+'a-' ~ '[[:alpha:]-]-'
+'a' ~ '[[:alpha:]-z]'
+'a5' ~ 'a[0-[.9.]]'
+'a' ~ 'x(\w)(?=\1)'
+'a' ~ '(a\1)'
+'a' ~ '\1(a)'
+'aAb' ~ 'a\101b'
+'a81b' ~ 'a\701b'
+'aAb' ~ 'a\x41b'
+'aAb' ~ 'a\x0041'
+'a\b' ~ 'a\Bb'
+'x a b' ~ '[[:<:]]a[[:>:]] b'
+'abc' ~ '(?x)ab{ 1 , 2 }c'
+regexp_match('a', 'a', 'qx')
+regexp_match('a', 'a', 'qi')
+-- podział według wzorca, który może być pusty
+regexp_split_to_array('abc', '')
+regexp_split_to_array('', '')
+regexp_split_to_array('', '\s*')
+regexp_split_to_array('ab ', '\s*')
+regexp_split_to_array(' ab', '\s*')
+regexp_split_to_array('a  b c', '\s*')
+regexp_split_to_array('abc', '(?=b)')
+regexp_split_to_array('abc', '$')
+regexp_split_to_array('abc', '^')
+regexp_split_to_array('123456', '(?:)')
+regexp_split_to_array('a,b,', ',')
+-- początek i numer dopasowania
+regexp_replace('abcabcabc', 'b', 'X', 3)
+regexp_replace('abcabcabc', 'b', 'X', 1, 2)
+regexp_replace('abcabcabc', 'b', 'X', 1, 9)
+regexp_replace('abcabcabc', 'B', 'X', 3, 0, 'i')
+regexp_replace('abcabcabc', 'b', 'X', 3, 1, 'g')
+regexp_replace('abc', '', '-', 2, 0)
+regexp_replace('abc', '', '-', 2, 2)
+regexp_replace('abc', 'b', 'X', 99)
+regexp_replace('abc', 'b', 'X', 0)
+regexp_replace('abc', 'b', 'X', 1, -1)
+regexp_replace('abc', 'b', 'X', '1')
+regexp_replace('abcabcabc', 'b', 'X', start => 2, "N" => 0)
+regexp_substr('1234567890', '(123)(4(56)(78))', 1, 1, 'i', 0)
+regexp_substr('1234567890', '(123)(4(56)(78))', 1, 1, 'i', 4)
+regexp_substr('1234567890', '(123)(4(56)(78))', 1, 1, 'i', 5)
+regexp_substr('1234567890', '(123)(4(56)(78))', 1, 1, 'i', -1)

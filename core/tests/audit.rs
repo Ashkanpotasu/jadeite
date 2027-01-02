@@ -751,3 +751,106 @@ fn add_column_with_a_view_over_table_and_its_partition() {
         }
     }
 }
+
+/// Krok 31d: jawne rzutowanie na domenę bez warunków nie ginie przy zapisie do kolumny tej domeny.
+#[test]
+fn cast_to_a_domain_survives_assignment() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE TYPE pair AS (x int, y int)", "ok"),
+        ("CREATE DOMAIN pairs AS pair[]", "ok"),
+        ("CREATE DOMAIN short AS varchar(4)", "ok"),
+        ("CREATE TABLE q (id int PRIMARY KEY, d pairs DEFAULT array[row(0,0)]::pairs, s short, l short[], UNIQUE (d))", "ok"),
+        ("INSERT INTO q VALUES (1, array[row(1,2)]::pairs, 'abcdef'::short, array['abcdef']::short[])", "ok"),
+        ("INSERT INTO q VALUES (2, array[row(3,4)]::pairs, 'abcdef'::short), (3, array[row(5,6)]::pairs, 'x')", "ok"),
+        ("INSERT INTO q (id) VALUES (4)", "ok"),
+        ("SELECT * FROM q ORDER BY id", "1|{\"(1,2)\"}|abcd|{abcd};2|{\"(3,4)\"}|abcd|NULL;3|{\"(5,6)\"}|x|NULL;4|{\"(0,0)\"}|NULL|NULL"),
+        ("UPDATE q SET d = array[row(7,8)]::pairs, s = 'zyxwvu'::short WHERE id = 3", "ok"),
+        ("UPDATE q SET d[2] = row(d[1].y, d[1].x)", "ok"),
+        ("SELECT d, s FROM q WHERE id = 3", "{\"(7,8)\",\"(8,7)\"}|zyxw"),
+        ("INSERT INTO q (id, s) VALUES (5, 'abcdef')", "22001"),
+    ]);
+}
+
+/// Krok 31d: zapytanie z `WITH`, które czyta wiersz z zewnątrz, użyte w głębszym podzapytaniu.
+#[test]
+fn outer_row_in_a_with_query_read_from_a_deeper_subquery() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("CREATE TABLE t (a int, b int)", "ok"),
+        ("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)", "ok"),
+        ("SELECT a, (WITH c AS (SELECT b AS foo) SELECT (SELECT foo FROM c)) FROM t", "1|10;2|20;3|30"),
+        ("SELECT a, (WITH c AS (SELECT b AS foo) SELECT foo + (SELECT foo FROM c) FROM c) FROM t", "1|20;2|40;3|60"),
+        ("SELECT a, (WITH c AS (SELECT b AS foo) SELECT sum(x.b) FROM t x WHERE x.b IN (SELECT foo FROM c)) FROM t", "1|10;2|20;3|30"),
+        ("SELECT a FROM t WHERE EXISTS (WITH c AS (SELECT b AS foo) SELECT 1 FROM t x WHERE x.b > (SELECT foo FROM c))", "1;2"),
+        ("SELECT a, (WITH c AS (SELECT b AS foo), d AS (SELECT (SELECT foo FROM c) + 1 AS z) SELECT (SELECT z FROM d)) FROM t", "1|11;2|21;3|31"),
+        ("SELECT a, z FROM t, LATERAL (WITH c AS (SELECT t.b AS foo) SELECT (SELECT foo FROM c) AS z) s", "1|10;2|20;3|30"),
+        ("SELECT (VALUES ((WITH c(foo) AS (VALUES (t.a)) VALUES ((SELECT foo FROM c))))) FROM t", "1;2;3"),
+        ("SELECT (SELECT (WITH c AS (SELECT t.b + s.z AS foo) SELECT (SELECT (SELECT foo + s.z + t.a FROM c))) FROM (SELECT 5 AS z) s) FROM t", "21;32;43"),
+        ("SELECT a, (WITH RECURSIVE c(n) AS (SELECT b UNION ALL SELECT n - 1 FROM c WHERE n > t.b - 3) SELECT sum(x.a) FROM t x WHERE x.b IN (SELECT n FROM c)) FROM t", "1|1;2|2;3|3"),
+        // losowa wartość jest jedna dla wiersza, bez względu na poziom, z którego jest czytana
+        ("SELECT (WITH c AS (SELECT random() AS r, b) SELECT r = (SELECT r FROM c) AND r = (SELECT (SELECT r FROM c)) FROM c) FROM t", "true;true;true"),
+        ("SELECT count(DISTINCT x) FROM (SELECT (WITH c AS (SELECT random() AS r, b) SELECT r + (SELECT 0 * r FROM c) FROM c) AS x FROM t) s", "3"),
+        ("WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x FOR UPDATE) SELECT * FROM x", "0A000"),
+        ("UPDATE t SET b = (WITH c AS (SELECT t.b AS foo) SELECT (SELECT foo + 1 FROM c)) RETURNING *", "1|11;2|21;3|31"),
+    ]);
+}
+
+/// Krok 31d: długość dopasowania według pierwszego kwantyfikatora, a podział między grupy jak w PostgreSQL.
+#[test]
+fn regular_expression_preferences() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("SELECT regexp_replace('<b>x</b> <i>y</i>', '<.*?>', '', 'g')", "x y"),
+        ("SELECT substring('XY1234Z', 'Y*([0-9]{1,3})'), substring('XY1234Z', 'Y*?([0-9]{1,3})')", "123|1"),
+        (r"SELECT regexp_match('abc01234xyz', '(.*)(\d+)(.*)'), regexp_match('abc01234xyz', '(.*?)(\d+)(.*)'), regexp_match('abc01234xyz', '(?:(.*?)(\d+)(.*)){1,1}')", "{abc0123,4,xyz}|{abc,0,\"\"}|{abc,01234,xyz}"),
+        (r"SELECT regexp_matches('Programmer', '(\w)(.*?\1)', 'g')", "{r,ogr};{m,m}"),
+        ("SELECT regexp_match('abcd', '(a|ab)(c|bcd)(d*)'), regexp_match('foo', '(a|o|fo)+'), regexp_match('b', '(a*)*')", "{ab,c,d}|{o}|{\"\"}"),
+        // granica w grupie dotyczy jej miejsca, nie miejsca powtórzenia
+        (r"SELECT regexp_match('abc abcd abd', '(^\w+\M).*\1'), 'a' ~ '(a*)*b'", "{abc}|false"),
+        (r"SELECT 'aAb' ~ 'a\101b', E'a\033' ~ 'a\e', 'a' ~ '[[:<:]]a[[:>:]]', 'a5' ~ 'a[0-[.9.]]', 'abc' ~ '(?x)ab{ 1 , 2 }c'", "true|true|true|true|true"),
+        ("SELECT 'a' ~ '^*'", "2201B"),
+        ("SELECT 'a' ~ 'a[a-b-c]'", "2201B"),
+        ("SELECT 'a' ~ 'a[0-[:digit:]]'", "2201B"),
+        (r"SELECT 'a' ~ 'x(\w)(?=\1)'", "2201B"),
+        (r"SELECT regexp_split_to_array('abc', ''), regexp_split_to_array('', ''), regexp_split_to_array('ab ', '\s*'), regexp_split_to_array(' ab', '\s*'), regexp_split_to_array('abc', '(?=b)')", "{a,b,c}|{\"\"}|{a,b,\"\"}|{\"\",a,b}|{a,bc}"),
+        ("SELECT regexp_replace('abcabcabc', 'b', 'X', 3), regexp_replace('abcabcabc', 'b', 'X', 1, 2), regexp_replace('abcabcabc', 'B', 'X', 3, 0, 'i')", "abcaXcabc|abcaXcabc|abcaXcaXc"),
+        ("SELECT regexp_replace('a', 'b', 'X', 1, -1)", "22023"),
+        ("SELECT regexp_replace('a', 'b', 'X', '1')", "22023"),
+        ("SELECT regexp_substr('1234567890', '(123)(4(56)(78))', 1, 1, 'i', 4), regexp_substr('1234567890', '(123)', 1, 1, '', 2)", "78|NULL"),
+    ]);
+}
+
+/// Krok 31d: drobne różnice znalezione testami regresji PostgreSQL.
+#[test]
+fn small_differences_found_by_postgres_tests() {
+    let db = Db::memory().unwrap();
+    check(&db, &[
+        ("SELECT strip('wa:1A'::tsvector) @@ '!w:*A', strip('wa:1A'::tsvector) @@ 'w:*A', strip('wa:1 wb:2'::tsvector) @@ 'wa <-> wb'", "false|true|false"),
+        ("CREATE TYPE pair AS (x int, y int)", "ok"),
+        ("CREATE DOMAIN ordered AS pair CHECK ((VALUE).x <= (VALUE).y)", "ok"),
+        ("SELECT jsonb_populate_record(NULL::ordered, '{\"x\": 0, \"y\": 1}')", "(0,1)"),
+        ("SELECT jsonb_populate_record(ROW(1, 2)::ordered, '{\"y\": 0}')", "23514"),
+        ("SELECT * FROM json_populate_recordset(NULL::ordered, '[{\"x\": 0, \"y\": 1}, {\"x\": 1, \"y\": 0}]')", "23514"),
+        ("SELECT covar_pop(x, 5), covar_samp(5, x) FROM (VALUES (1::float8), ('inf')) t(x)", "NaN|NaN"),
+        ("SELECT log(0.5, 'inf'::numeric), log(2, 'inf'::numeric)", "-Infinity|Infinity"),
+        ("SELECT log(1, 'inf'::numeric)", "22012"),
+        ("SELECT decode('YQ==', 'base64url'), decode('YQ', 'base64url'), decode('11=', 'base32hex')", r"\x61|\x61|\x08"),
+        ("SELECT decode('YQ=', 'base64url')", "22023"),
+        ("SELECT decode('YQ==YQ==', 'base64url')", "22023"),
+        ("SELECT decode('2=', 'base32hex')", "22023"),
+        ("SELECT array_length(array_sample(ARRAY[1, 2, 3], 3), 1)", "3"),
+        ("SELECT array_sample(ARRAY[1, 2, 3], 4)", "22023"),
+        ("SELECT array_agg(a) FROM (VALUES ('{}'::int[])) t(a)", "2202E"),
+        ("SELECT '[]'::jsonb #- '{a}', '{}'::jsonb #- '{a}'", "[]|{}"),
+        ("CREATE TABLE foo (a int)", "ok"),
+    ]);
+    for change in ["INSERT INTO foo VALUES (1), (2) RETURNING a INTO x", "UPDATE foo SET a = a RETURNING a INTO x", "DELETE FROM foo RETURNING a INTO x"] {
+        let db = Db::memory().unwrap();
+        db.execute("CREATE TABLE foo (a int)", &[]).unwrap();
+        db.execute("INSERT INTO foo VALUES (7), (8)", &[]).unwrap();
+        let error = db.execute(&format!("DO $$ DECLARE x int; BEGIN {change}; END $$"), &[]).unwrap_err();
+        assert_eq!(error.sqlstate(), "P0003", "{change}: {error}");
+        assert_eq!(run(&db, "SELECT * FROM foo"), "7;8");
+    }
+}

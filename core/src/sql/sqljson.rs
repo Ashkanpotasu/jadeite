@@ -67,16 +67,39 @@ impl Target {
 pub struct RowType {
     pub shape: Arc<Shape>,
     targets: Vec<Target>,
+    /// Cały wiersz, gdy jego typ to domena z warunkiem; sprawdzany jak w [`Target`].
+    whole: Option<Bound>,
 }
 
 impl RowType {
     fn new(b: &Binder, shape: Arc<Shape>) -> Result<Arc<RowType>> {
         let targets = shape.fields.iter().map(|f| Target::new(b, f.ty)).collect::<Result<_>>()?;
-        Ok(Arc::new(RowType { shape, targets }))
+        Ok(Arc::new(RowType { shape, targets, whole: None }))
     }
 
     pub fn checks(&self) -> impl Iterator<Item = &Bound> {
-        self.targets.iter().filter_map(|t| t.check.as_ref())
+        self.targets.iter().filter_map(|t| t.check.as_ref()).chain(&self.whole)
+    }
+
+    /// Wiersz typu `ty`, który może być domeną nad typem złożonym.
+    fn of_domain(b: &Binder, shape: Arc<Shape>, ty: Option<DataType>) -> Result<Arc<RowType>> {
+        let row = RowType::new(b, shape)?;
+        match ty {
+            Some(t @ DataType::Domain(_)) => {
+                let whole = Some(b.wrap_domain(Bound::Column(0), t, false)?);
+                Ok(Arc::new(RowType { whole, ..Arc::unwrap_or_clone(row) }))
+            }
+            _ => Ok(row),
+        }
+    }
+
+    /// Gotowy wiersz po sprawdzeniu domeny.
+    fn finish(&self, values: Vec<Value>, cx: Subqueries) -> Result<Value> {
+        let v = Value::Record(Box::new(Record::new(self.shape.clone(), values)?));
+        match &self.whole {
+            None => Ok(v),
+            Some(c) => Ok(eval(c, std::slice::from_ref(&v), cx)?.into_owned()),
+        }
     }
 
     /// Wiersz rzutowany pole po polu (`ROW(1, 'a')::t`); tekst ma postać `(1,a)`.
@@ -703,7 +726,7 @@ fn populate_record(row: &RowType, args: Vec<Value>, cx: Subqueries) -> Result<Va
     }
     let base = if let Value::Record(r) = &args[0] { Some(r.values()) } else { None };
     let values = with_document(&args[1], |v| if v.is_object() { row.fill(base, v, cx) } else { Err(not_object(v)) })?;
-    Ok(Value::Record(Box::new(Record::new(row.shape.clone(), values)?)))
+    row.finish(values, cx)
 }
 
 /// `args` = [wiersz bazowy, hstore].
@@ -713,8 +736,11 @@ fn populate_hstore(row: &RowType, args: Vec<Value>, cx: Subqueries) -> Result<Va
     };
     let base = if let Value::Record(r) = &args[0] { Some(r.values()) } else { None };
     let values = row.fill_hstore(base, h, cx)?;
-    Ok(Value::Record(Box::new(Record::new(row.shape.clone(), values)?)))
+    row.finish(values, cx)
 }
+
+/// Wiersz bazowy i dokument, pola wyniku, o ile są znane, i typ wiersza bazowego.
+type RecordArgs = ([Bound; 2], Option<Arc<Shape>>, Option<DataType>);
 
 /// Funkcje poza FROM, które dają jeden wiersz.
 pub fn is_function(name: &str) -> bool {
@@ -778,7 +804,11 @@ impl Source {
                         if !i.is_object() {
                             return Err(sql_err("22023", format!("argument of {name} must be an array of objects")));
                         }
-                        out.push(row.fill(base, i, cx)?);
+                        let values = row.fill(base, i, cx)?;
+                        if row.whole.is_some() {
+                            row.finish(values.clone(), cx)?;
+                        }
+                        out.push(values);
                     }
                     Ok(out)
                 })
@@ -1197,8 +1227,8 @@ impl Binder<'_> {
         Ok((Bound::Record(Box::new(super::record::RecordOp::Cast { expr: e, row })), Ty::Is(DataType::Record), fields))
     }
 
-    /// Argumenty funkcji `json(b)_populate_*` i `json(b)_to_*`: [wiersz bazowy, dokument] i pola wyniku, o ile je zna.
-    fn record_args(&self, name: &str, mut args: Vec<Typed>) -> Result<([Bound; 2], Option<Arc<Shape>>)> {
+    /// Argumenty funkcji `json(b)_populate_*` i `json(b)_to_*`: [wiersz bazowy, dokument], pola wyniku, o ile je zna, i typ wiersza.
+    fn record_args(&self, name: &str, mut args: Vec<Typed>) -> Result<RecordArgs> {
         let types: Vec<_> = args.iter().map(|a| a.1.name()).collect();
         let missing = || no_match(format!("function {name}({}) does not exist", types.join(", ")));
         let doc_type = if name.starts_with("jsonb") { DataType::Jsonb } else { DataType::Json };
@@ -1214,9 +1244,9 @@ impl Binder<'_> {
             (e, Ty::Is(t), _) if t == doc_type => e,
             _ => return Err(missing()),
         };
-        let Some((base, ty, d)) = args.pop() else { return Ok(([Bound::Const(Value::Null), doc], None)) };
+        let Some((base, ty, d)) = args.pop() else { return Ok(([Bound::Const(Value::Null), doc], None, None)) };
         match (ty, d) {
-            (Ty::Is(t), Derivation::Fields(s)) if t.is_row() => Ok(([base, doc], s.known.then_some(s))),
+            (Ty::Is(t), Derivation::Fields(s)) if t.is_row() => Ok(([base, doc], s.known.then_some(s), Some(t))),
             (Ty::Unknown, _) => Err(sql_err("42804", "could not determine polymorphic type because input has type unknown")),
             _ => Err(sql_err("42804", format!("first argument of {name} must be a row type"))),
         }
@@ -1226,9 +1256,9 @@ impl Binder<'_> {
     #[inline(never)]
     pub fn record_call(&self, name: &str, args: Vec<Typed>) -> Result<Typed> {
         let valid = name.ends_with("_valid");
-        let (args, shape) = self.record_args(name, args)?;
+        let (args, shape, ty) = self.record_args(name, args)?;
         let shape = shape.ok_or_else(|| self.no_shape(name))?;
-        let op = Op::Record { row: RowType::new(self, shape.clone())?, valid };
+        let op = Op::Record { row: RowType::of_domain(self, shape.clone(), ty)?, valid };
         let ty = shape.data_type();
         let e = Bound::SqlJson(Box::new(SqlJson::new(op, args.into(), Target::plain(ty))));
         Ok(if valid { (e, Ty::Is(DataType::Boolean), Derivation::None) } else { (e, Ty::Is(ty), Derivation::Fields(shape)) })
@@ -1246,16 +1276,16 @@ impl Binder<'_> {
 
     /// Zbiór wierszy w liście SELECT (`SELECT jsonb_populate_recordset(NULL::t, j)`).
     pub fn record_set(&self, name: &str, args: Vec<Typed>) -> Result<(Vec<Bound>, Source, Arc<Shape>)> {
-        let (args, shape) = self.record_args(name, args)?;
+        let (args, shape, ty) = self.record_args(name, args)?;
         let shape = shape.ok_or_else(|| self.no_shape(name))?;
-        Ok((args.into(), Source::Records { row: RowType::new(self, shape.clone())?, set: true, name: name.into() }, shape))
+        Ok((args.into(), Source::Records { row: RowType::of_domain(self, shape.clone(), ty)?, set: true, name: name.into() }, shape))
     }
 
     /// Te same funkcje w FROM.
     #[inline(never)]
     pub fn record_source(&self, f: &FuncRef) -> Result<Rows> {
         let name = f.name.name.text.as_str();
-        let (args, shape) = self.record_args(name, self.bind_all(&f.args)?)?;
+        let (args, shape, ty) = self.record_args(name, self.bind_all(&f.args)?)?;
         let shape = match (f.fields.is_empty(), shape) {
             (true, Some(s)) => s,
             (true, None) => {
@@ -1269,7 +1299,7 @@ impl Binder<'_> {
         };
         let columns = shape.fields.iter().map(|x| ColumnInfo { name: x.name.clone(), data_type: x.ty }).collect();
         let derivs = shape.fields.iter().map(|x| x.deriv.clone()).collect();
-        let source = Source::Records { row: RowType::new(self, shape)?, set: is_set(name), name: name.into() };
+        let source = Source::Records { row: RowType::of_domain(self, shape, ty)?, set: is_set(name), name: name.into() };
         Ok((args.into(), source, columns, derivs))
     }
 

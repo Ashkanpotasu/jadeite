@@ -125,9 +125,12 @@ fn base64(text: &str, url: bool) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3 + 3);
     let (mut buf, mut pos, mut end) = (0u32, 0, 0);
     for c in text.chars().filter(|c| !is_space(*c)) {
+        if url && end != 0 && c != '=' {
+            return Err(invalid(c, name)); // `base64url` kończy się na dopełnieniu
+        }
         let digit = match c {
             '=' => {
-                if end == 0 {
+                if end == 0 || url && pos == 0 {
                     end = match pos {
                         2 => 1,
                         3 => 2,
@@ -156,8 +159,8 @@ fn base64(text: &str, url: bool) -> Result<Vec<u8>> {
     match pos {
         0 => {}
         // base64url zwykle nie ma dopełnienia
-        2 if url => out.push((buf >> 4) as u8),
-        3 if url => out.extend([(buf >> 10) as u8, (buf >> 2) as u8]),
+        2 if url && end == 0 => out.push((buf >> 4) as u8),
+        3 if url && end == 0 => out.extend([(buf >> 10) as u8, (buf >> 2) as u8]),
         _ => {
             let hint = "Input data is missing padding, is truncated, or is otherwise corrupted.";
             return Err(sql_err("22023", format!("invalid {name} end sequence")).with_hint(hint));
@@ -168,11 +171,15 @@ fn base64(text: &str, url: bool) -> Result<Vec<u8>> {
 
 fn base32(text: &str) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() / 8 * 5 + 5);
-    let (mut buf, mut have, mut padded) = (0u32, 0u32, false);
-    let end = || sql_err("22023", "invalid base32hex end sequence").with_hint("Input data is missing padding, is truncated, or is otherwise corrupted.");
+    let (mut buf, mut have, mut padded, mut pos) = (0u32, 0u32, false, 0);
     for c in text.chars().filter(|c| !is_space(*c)) {
         if c == '=' {
+            // dopełnienie tylko tam, gdzie kończy się cały bajt
+            if if padded { pos == 0 } else { !matches!(pos, 2 | 4 | 5 | 7) } {
+                return Err(sql_err("22023", "unexpected \"=\" while decoding base32hex sequence"));
+            }
             padded = true;
+            pos = (pos + 1) % 8;
             continue;
         }
         let digit = match c {
@@ -182,8 +189,9 @@ fn base32(text: &str) -> Result<Vec<u8>> {
             _ => return Err(invalid(c, "base32hex")),
         };
         if padded {
-            return Err(end());
+            return Err(invalid(c, "base32hex"));
         }
+        pos = (pos + 1) % 8;
         buf = buf << 5 | digit;
         have += 5;
         if have >= 8 {

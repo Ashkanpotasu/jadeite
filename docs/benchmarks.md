@@ -1286,3 +1286,17 @@ Temperatura zmienia wynik Jadeite najwyżej o 2%, czyli mniej niż zwykły rozrz
 
 `core/examples/bench.rs` wobec 0.17.2 (5 przebiegów na zmianę): pełny skan z filtrem +14,7%, `UNION` +6,4%, `LATERAL` +5,9%, sortowanie bez indeksu +3,2%, `WITH RECURSIVE` +3,1%; na minusie `SELECT` przez indeks −2,6%, INSERT z GIN −2,3% i `EXISTS` −1,9%
 (w osobnej próbie odczyt jednego wiersza przez indeks: 1321 ns wobec 1323 ns, bez różnicy); reszta w granicach ±2% albo pomiarów rozproszonych.
+
+## 31d: nowy silnik wyrażeń regularnych (2 stycznia 2027, macOS arm64)
+
+200 tys. wierszy, czas całego zapytania, przed → po:
+
+| Zapytanie | przed | po |
+|---|---|---|
+| `~ 'mail3'` | 296 ms | 110 ms |
+| `~ '^user1'` | 199 ms | 98 ms |
+| `~ '(foo\|bar\|number) 3'` | 602 ms | 247 ms |
+| `regexp_replace(..., 'g')` | 357 ms | 300 ms |
+| `regexp_match` z dwiema grupami | 214 ms | 411 ms |
+
+`SIMILAR TO` bez zmian. Wolniejsze `regexp_match` to cena za podział na grupy jak w PostgreSQL. `(a+)+b` na 30 literach: dawniej 54000, teraz od razu wynik.

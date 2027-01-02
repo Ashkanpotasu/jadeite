@@ -21,6 +21,13 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
         - `txid_current` and `pg_current_xact_id` (0.14.0) return the number of the commit the transaction will become, so they take the write slot and fail in a read-only transaction (`25006`). The number of a transaction that was rolled back or changed nothing can be used again.
         - `pg_column_size` (0.14.0) returns the size in Jadeite's own format, which is usually smaller than in PostgreSQL. `pg_input_is_valid` and `pg_input_error_info` do not work in `DEFAULT`, `CHECK` and indexes.
         - `convert_to` and `convert_from` know only `UTF8`.
+        - Not available: `convert`, `to_ascii`, `getdatabaseencoding`, `length(bytea, encoding)`, `error_on_null`, `range_minus_multi`, `uuidv7(interval)`, `pg_timezone_names()` and `pg_available_extensions()` as functions (the views work), the operators `@>` and `<@` for `tsquery`, and `substring`, `overlay` and `position` for bit strings.
+        - `nextval` and `setval` take only a constant sequence name (`0A000`).
+    - Queries (an error, never a different result): a subquery cannot compute an aggregate over columns of the outer query (`0A000`), or repeat an expression from its `GROUP BY` or `GROUPING(...)` (`42803`); group by the column itself, or compute the value in a subquery in `FROM`.
+      A recursive reference inside a nested `WITH` gives `42P19`, and `SELECT FROM t` without any column `42601` (write `SELECT 1 FROM t`).
+    - Tables: foreign keys with `MATCH FULL` (`0A000`), named `NOT NULL` constraints (`CONSTRAINT x NOT NULL a`, `ADD CONSTRAINT x NOT NULL a`; use `SET NOT NULL`), `CREATE RULE` (use triggers), and in `ALTER SEQUENCE` the options `START`, `MINVALUE`, `MAXVALUE`, `CACHE` and `CYCLE`.
+    - Types and casts: `tid`, `aclitem`, functions with `anyelement`, casts between `bytea` and integers or `uuid`, `jsonb` subscripts (`j['a']`; use `j -> 'a'` and `jsonb_set`), `COLLATION FOR`, and `substring(x SIMILAR p ESCAPE e)` (use `substring(x FROM p FOR e)`).
+      `ROW('abcdef')::t`, where the attribute is `varchar(3)`, gives `22001`; PostgreSQL cuts the text.
     - Smaller syntax: strings such as `U&'\0041'` (use `E'\u0041'`), and a negative scale in `numeric(p, s)`.
     - `currval` and `lastval` (0.10.0) need a session (a JDBC connection, or `Db::session()` in Rust), and
       `currval` a constant name; after `ALTER SEQUENCE` or `TRUNCATE ... RESTART IDENTITY` they are undefined (`55000`) until the next `nextval`.
@@ -70,8 +77,8 @@ supported); an unknown function or operator gives `42883`. Jadeite never silentl
     - Forms of `ALTER INDEX` other than `RENAME TO` (and `SET (fillfactor = ...)`, which does nothing).
     - A `LATERAL` subquery referring to an outer query beyond the tables to its left (clear `0A000`).
 - **Functions:** the regex operators `~`, `~*`, `!~`, `!~*`, the `regexp_*` functions, `substring(x FROM pattern)`,
-  `substring(... FOR escape)` and `SIMILAR TO` work (0.5.0). The regex matcher is backtracking, so pathological
-  patterns like `(a*)*b` can be slow (results still match PostgreSQL).
+  `substring(... FOR escape)` and `SIMILAR TO` work (0.5.0). A pattern with a back reference
+  (`\1`) that needs too many attempts gives `54000`. The embedded options `(?b)` and `(?e)` and collating elements with names (`[[.zero.]]`) are not supported (`2201B`).
   Without a year in a `to_date`/`to_timestamp`
   pattern PostgreSQL yields a BC date; Jadeite has no BC years and gives `22008`. In SQL/JSON path, the `id` values from `.keyvalue()` number
   the objects from 0, while PostgreSQL derives them from its internal storage layout. Aggregate `ORDER BY` is not implemented for window functions (`0A000`).

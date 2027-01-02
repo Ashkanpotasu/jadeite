@@ -1812,7 +1812,8 @@ impl Run<'_> {
                 if *strict && list.is_empty() {
                     return Err(sql_err("P0002", "query returned no rows"));
                 }
-                if *strict && list.len() > 1 {
+                // przy zmianie danych bez względu na STRICT, jak w PostgreSQL
+                if list.len() > 1 {
                     return Err(sql_err("P0003", "query returned more than one row").with_hint("Make sure the query returns a single row, or use LIMIT 1."));
                 }
                 self.row_count = count;

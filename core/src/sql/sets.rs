@@ -54,13 +54,19 @@ pub struct Cte {
     /// łańcuchu WITH używających się po kilka razy liczenie od nowa rosłoby wykładniczo.
     pub outer: Vec<(usize, usize)>,
     pub volatile: bool,
-    /// Wiersze policzone do tej pory – tylko tyle, ile ktoś już przeczytał.
-    pub rows: Mutex<CteRows>,
+    /// Wiersze policzone do tej pory – tylko tyle, ile ktoś już przeczytał. Wspólne dla odwołań z różnych poziomów podzapytań.
+    pub rows: SharedRows,
 }
+
+pub type SharedRows = Arc<Mutex<CteRows>>;
 
 impl Cte {
     pub fn new(name: String, plan: Arc<SelectPlan>) -> Cte {
-        Cte { name, outer: plan.outer_columns(), volatile: plan.is_volatile(), plan, rows: Mutex::default() }
+        Cte::with_rows(name, plan, SharedRows::default())
+    }
+
+    pub fn with_rows(name: String, plan: Arc<SelectPlan>, rows: SharedRows) -> Cte {
+        Cte { name, outer: plan.outer_columns(), volatile: plan.is_volatile(), plan, rows }
     }
 }
 
@@ -81,7 +87,8 @@ pub struct Ctes<'a> {
 
 #[derive(Clone)]
 enum Def {
-    Ready { table: Arc<Table>, kind: NodeKind, height: usize },
+    /// `depth` = ile zapytań zewnętrznych widać z miejsca, w którym stoi ta lista WITH.
+    Ready { table: Arc<Table>, kind: NodeKind, height: usize, depth: usize },
     /// Odwołanie zapytania rekurencyjnego do samego siebie.
     Working { id: usize, table: Arc<Table>, level: usize, used: usize },
     /// Nazwa jest zajęta, ale w tym miejscu nie wolno jej użyć.
@@ -95,7 +102,7 @@ impl Ctes<'_> {
         for (name, rows) in list {
             let columns = t.columns.iter().map(|c| Column { not_null: false, default: None, generated: false, is_virtual: false, identity: None, sequence: None, ..c.clone() }).collect();
             let table = Arc::new(Table::new(0, 0, name.into(), columns, vec![], String::new(), vec![], vec![]));
-            scope.set(name, Def::Ready { table, kind: NodeKind::Rows(rows), height: 0 });
+            scope.set(name, Def::Ready { table, kind: NodeKind::Rows(rows), height: 0, depth: 0 });
         }
         scope
     }
@@ -351,7 +358,7 @@ impl<'a> Ctes<'a> {
             true => NodeKind::Select(plan),
             false => NodeKind::Cte(Arc::new(Cte::new(c.name.text.clone(), plan))),
         };
-        self.set(&c.name.text, Def::Ready { table, kind, height });
+        self.set(&c.name.text, Def::Ready { table, kind, height, depth: cx.depth() });
         Ok(())
     }
 
@@ -363,7 +370,7 @@ impl<'a> Ctes<'a> {
                 let table = derived(&c.name.text, &c.columns, columns, &derivs, c.name.pos, true)?;
                 let rows = Arc::new(rows);
                 explain::name_rows(&rows, &c.name.text);
-                Def::Ready { table, kind: NodeKind::Rows(rows), height: c.height }
+                Def::Ready { table, kind: NodeKind::Rows(rows), height: c.height, depth: 0 }
             }
             None => Def::Forbidden("0A000", "does not have a RETURNING clause"),
         };
@@ -395,6 +402,12 @@ fn recursive(cx: Context, scope: &Ctes, c: &With) -> Result<(SelectPlan, Vec<Col
         _ => 0,
     };
     let wrong = |msg: &str| Err(sql_err_at("42P19", format!("recursive query \"{name}\": {msg}"), c.name.pos));
+    if let Some(l) = c.select.locks.first() {
+        return Err(sql_err("0A000", match used {
+            0 => format!("{} is not allowed with UNION/INTERSECT/EXCEPT", l.strength.clause()),
+            _ => "FOR UPDATE/SHARE in a recursive query is not implemented".into(),
+        }));
+    }
     if used > 1 {
         return wrong("the recursive reference must not appear more than once");
     }
@@ -438,11 +451,17 @@ impl Context<'_> {
         while let Some(s) = scope {
             if let Some((_, def)) = s.defs.borrow_mut().iter_mut().find(|d| d.0 == name.text) {
                 return match def {
-                    Def::Ready { table, kind, height } => {
+                    Def::Ready { table, kind, height, depth } => {
                         if let Some(d) = self.deepest {
                             d.set(d.get().max(*height));
                         }
-                        Ok(Some((table.clone(), kind.clone())))
+                        let mut kind = kind.clone();
+                        // odwołanie z głębszego podzapytania: zapytania zewnętrzne są stąd o tyle dalej
+                        let deeper = self.depth().saturating_sub(*depth);
+                        if deeper > 0 {
+                            kind.shift_outer(deeper);
+                        }
+                        Ok(Some((table.clone(), kind)))
                     }
                     Def::Working { level, .. } if *level != self.level => {
                         let msg = format!("recursive reference to query \"{}\" must not appear within a subquery", name.text);

@@ -18,7 +18,7 @@ bo jeden limit tygodniowy nie wystarcza. Ten plik jest wspólną pamięcią wszy
 ucięty czat), zapisz tu: co zrobione, co zostało, co niezatwierdzone, stan testów. Po zakończeniu kroku – wyczyść (opis kroku do `docs/history.md`). Na starcie sprawdź tę
 sekcję oraz `git status`/`git log`.
 
-Stan (2 stycznia 2027): kod 0.17.3 gotowy do tagu (crate-y `0.17.3`, pom-y `1.0.0-SNAPSHOT`), format `32`, protokół `29`. Po publikacji: crate-y z powrotem na `1.0.0` i sekcja `## [1.0.0] – unreleased` w changelogu. Powtórka prób 30d–30h (krok 31c) przeszła bez błędów bazy. Następny etap: wydanie `1.0.0`, gdy zleci je właściciel.
+Stan (2 stycznia 2027): kod 0.17.3 gotowy do tagu (crate-y `0.17.3`, pom-y `1.0.0-SNAPSHOT`), format `32`, protokół `29`. Po publikacji: crate-y z powrotem na `1.0.0` i sekcja `## [1.0.0] – unreleased` w changelogu. Powtórka prób 30d–30h (krok 31c) przeszła bez błędów bazy. Krok 31d powstał po pierwszym wypchnięciu tagu `v0.17.3`, przed publikacją: tag trzeba przesunąć (najpierw nowe `regexp.expected` z CI). Następny etap: wydanie `1.0.0`, gdy zleci je właściciel.
 **Decyzje z kroku `29a`** (właściciel, 29 grudnia 2026):
 - `A1`: `Options`, `BackupOptions`, `RestoreOptions` (i pozostałe typy wyników/błędów/opcji) mają `#[non_exhaustive]` + płynne metody buildera (`new()` i settery), pola pozostają `pub`.
 - `A2`: dodane `JadeiteDataSource` (`javax.sql.DataSource`), `JadeiteServer.builder(port, dir)` (w miejsce konstruktora 6-argumentowego; `JadeiteServer(int, Path)` zostaje) oraz 1-argumentowe `JadeiteConnection.importDump(InputStream)`.
@@ -315,7 +315,8 @@ Plan do 1.0.0 (decyzja właściciela, 30 grudnia 2026): bez nowych funkcji, tylk
 Przed 1.0.0 jeszcze dwie poprawki, bez nowych funkcji (decyzja właściciela, 1 stycznia 2027), wydane jako 0.17.3:
 - **31a** ✅ szybszy odczyt całej tabeli: 7% szybciej niż w 0.17.2, na równi z 0.14.0; filtrowanie w silniku o 15% szybsze (1 stycznia 2027).
 - **31b** ✅ puste pliki `jadeite-*.tmp` po zabitych procesach usuwa następny proces, gdy pierwszy raz potrzebuje pliku tymczasowego (`scratch::sweep`: tylko puste i starsze niż godzina; 2 stycznia 2027).
-- **31c** ✅ krótka powtórka prób 30d–30h na kodzie 0.17.3: bez błędów bazy (2 stycznia 2027); potem 1.0.0.
+- **31c** ✅ krótka powtórka prób 30d–30h na kodzie 0.17.3: bez błędów bazy (2 stycznia 2027).
+- **31d** ✅ testy regresji PostgreSQL 19 uruchomione na Jadeite: 15 poprawionych błędów (domeny, `WITH`, wyrażenia regularne i inne), nowy silnik dopasowania wyrażeń regularnych, braki opisane na stronie (2 stycznia 2027); potem 1.0.0.
 
 ### Droga do 1.0.0 (decyzja właściciela, 26 grudnia 2026)
 
@@ -404,7 +405,7 @@ stabilny i znajdzie się konkretna aplikacja; wybierany przy tworzeniu bazy i sp
 | `src/sql/format/number.rs` | `to_char` liczb według wzorca (audyt 0.10.0); zgodność CI w `data/postgres/format_numbers.sql` |
 | `src/sql/format.rs` | `to_timestamp(epoka)` i `format` (0.5.0, 16b); `format` nieścisły wobec argumentów; zgodność CI w `data/postgres/format.sql` |
 | `src/sql/format/{pattern,moment,input}.rs` | Daty i czas według wzorca (0.6.0, 18h–18i): wspólny podział wzorca (`FM` tylko na następne pole), zapis (`to_char` chwil, `time` i interwałów), czytanie (`to_date`, `to_timestamp`); zgodność CI w `data/postgres/{to_char,to_timestamp}.sql` |
-| `src/sql/regex.rs` | Własny silnik ARE (0.5.0, 16e1): parser wzorców + matcher CPS (najdłuższe na najwcześniejszej pozycji, backtracking); operatory `~`/`~*`/`!~`/`!~*` przez `Scalar::Regex`; litery całego Unicode jak `C.UTF-8` z glibc (0.15.0); zgodność CI w `data/postgres/{regex,regex_unicode}.sql` |
+| `src/sql/regex.rs` | Własny silnik ARE (0.5.0, 16e1): parser wzorców i funkcje `regexp_*`; dopasowanie jest od 31d w `regex/matcher.rs` (zbiory pozycji, czas wielomianowy, nawroty tylko przy `\1`; testy losowe `JADEITE_REGEX_ROUNDS`/`SEED`); operatory `~`/`~*`/`!~`/`!~*` przez `Scalar::Regex`; litery całego Unicode jak `C.UTF-8` z glibc (0.15.0); zgodność CI w `data/postgres/{regex,regex_unicode}.sql` |
 | `src/sql/jsonpath.rs` | Ścieżki SQL/JSON (0.5.0, 16f; przebudowane w 0.7.0, 19c): budowa ścieżki (`Expr`, `Step`, `Method`), druk kanoniczny (`to_string` jak `jsonpath_out`), `path_match`/`path_first`/`path_array`; typ `jsonpath` (kod katalogu 28), operatory `@?`/`@@` i `jsonb_path_*`; zgodność CI w `data/postgres/{jsonpath,jsonpath_methods}.sql` |
 | `src/sql/jsonpath/parser.rs` | Tekst → tokeny → `Path`, składnia jak w PostgreSQL 19 (warunek i wartość to osobne rzeczy: `need`). Nową metodę dopisz do `methods!` i `arguments`, a liczenie do `run::method` |
 | `src/sql/jsonpath/run.rs` | Wykonanie: `walk` prowadzi element przez wszystkie kroki, zanim ruszy następny (od tego zależy wynik przy `silent` i `exists` – nie zmieniać na liczenie krok po kroku), `test` = warunki z logiką trójwartościową, `method`; błędy twarde w `Ctx::is_hard` |
@@ -1356,6 +1357,10 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
 - **Krotki (0.7.0, 19d)**: same krotki zapisane wprost po obu stronach porównania (`rowcmp::involved`) są zamieniane na porównania kolumn; inaczej porównuje się wartości `record`. `<` ma postać `a <= x AND (a < x OR reszta)`, żeby pierwszy człon dał zakres
   na kluczu. `IN` z kilkoma krotkami to OR z AND-ów: `access::keys_of_any` robi z niego punkty klucza głównego (także `id = 1 OR id = 2`), a dołożone `a IN (...)`
   pozwala użyć indeksu. `(a, b) = (SELECT ...)` to `CompareRow` z `single` (19g): najwyżej jeden wiersz, brak wiersza = NULL.
+- **Wyrażenia regularne (31d, `regex/matcher.rs`)**: najpierw najwcześniejsza pozycja, potem długość całości (najkrótsza, gdy pierwszy kwantyfikator z preferencją jest leniwy; alternatywa jest zawsze zachłanna), dopiero potem podział na części od lewej. Nie upraszczaj do „każda część bierze, ile chce”: to był błąd sprzed 31d.
+  Wzorzec podglądu (`(?=...)`) nie tworzy grup. Funkcje są `IMMUTABLE`, więc każda zmiana wyniku wymaga informacji o `REINDEX` w changelogu.
+- **`WITH` czytane z głębszego podzapytania (31d, `Bound::shift_outer`)**: plan CTE liczy poziomy `Bound::Outer` od miejsca, gdzie stoi `WITH`, więc `sets::Context::cte` przesuwa je w kopii planu; kopie dzielą wiersze (`SharedRows`). **Nowy węzeł planu z wyrażeniami musi trafić do `NodeKind::shift_outer`** (idzie przez `each_expr`).
+- **Jawne rzutowanie na domenę (31d, `assign_bound`)** zostaje w planie także przy przypisaniu do kolumny typu bazowego, bo niesie `CHECK`.
 - **`COLLATE` (0.8.0, 20c)**: wynik wiązania to `Typed = (Bound, Ty, Derivation)`. **Nowe miejsce porównujące, sortujące, grupujące albo haszujące teksty musi wziąć `Collation` z `Derivation::resolve`**, a nie wołać samo
   `compare`; wspólny skrót równych tekstów daje `push_equal`. Indeks pasuje tylko przez `access::fits` (to samo sortowanie albo równość przy dwóch deterministycznych), a kolejność z drzewa – tylko przy tym samym.
   Pilnuje tego `differential.rs` (kolumny `sc`, `sp`, `ac`). Sprzeczne sortowania dwóch kolumn → 42P22 (u nas już przy wiązaniu), w UNION 42P21. Klucz obcy z sortowaniem niedeterministycznym wymaga tego samego po obu
@@ -1572,8 +1577,7 @@ przez WAL. Reset po checkpoincie: nowa sól (stara + 1), zapis nagłówka, obci�
   Typ złożony i indeks albo tabela i `ENUM` mogą mieć u nas tę samą nazwę; `'x'::regclass` znajduje wtedy to, co nie jest typem złożonym, a `'x'::regtype` to, co nie jest tabelą.
 - Strefy czasowe: przesunięcie najwyżej ±18 h (granica `ZoneOffset` w Javie; PostgreSQL do 167 h); nowa wersja danych IANA może
   zmienić wynik `AT TIME ZONE`, więc indeks na takim wyrażeniu trzeba wtedy utworzyć od nowa (tak samo w PostgreSQL).
-- Funkcje skalarne: `to_date` bez roku → 22008 (PostgreSQL daje datę BC); regex backtrackuje, więc
-  patologiczne wzorce (`(a*)*b`) są wolne;
+- Funkcje skalarne: `to_date` bez roku → 22008 (PostgreSQL daje datę BC); regex: bez `(?b)`, `(?e)` i nazwanych elementów (`[.zero.]`), a wzorzec z `\1` wymagający ponad 2 mln prób → 54000;
   `CREATE INDEX t ((localtime))` wymaga podwójnych nawiasów (PostgreSQL przyjmuje też pojedyncze).
 - Funkcje użytkownika (21c–21i): w `CHECK`, indeksie, `USING` i `WHEN` tylko czytają (zapis → `0A000`); `LANGUAGE sql` (jedna lub więcej instrukcji, w tym DML i sekwencje w `VOLATILE`) albo PL/pgSQL; `SELECT` wywołujący funkcję piszącą dostaje pisarza (`Shared::calls_writer` z bezblokadowym `Objects::no_writing_version`, `Db::describe().writes`, `ReadTransaction` → `25006`); głębokość rekurencji zależy od rozmiaru stosu wątku (`core/src/stack.rs`, w Javie `-Xss`; stały limit zapasowy, gdy system nie podaje granic) → `54001`; w `RETURNING` tylko `IMMUTABLE`; funkcji wbudowanej nie można przeciążyć. Parametr ani wynik typu `record` nie działa (`0A000`), `RETURNS record` wymaga parametrów `OUT`, wiersze są zbierane w pamięci, a funkcja `SETOF` w `INSERT ... VALUES` → `0A000`.
 - Wyzwalacze: limit głębokości `MAX_TRIGGER_DEPTH = 32` (`54001`); `ENABLE`/`DISABLE TRIGGER { name | ALL | USER }` działa (21j, bit 64 w flagach formatu 24); brak `ENABLE REPLICA`/`ALWAYS TRIGGER` i `CREATE CONSTRAINT TRIGGER ... FROM tabela` (`0A000`); wiersze tabel przejściowych i odłożonych wywołań są w pamięci; kaskady działają przed wyzwalaczami `AFTER`, a nie na zmianę z nimi według nazw jak w PostgreSQL.

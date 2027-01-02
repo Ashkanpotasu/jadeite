@@ -314,14 +314,14 @@ final class Wire {
             } else if (o instanceof java.sql.Date d) {
                 u8(9).u32(epochDay(d.toLocalDate()));
             } else if (o instanceof LocalTime t) {
-                u8(10).u64(t.toNanoOfDay() / 1000);
+                u8(10).u64(roundedMicros(t.toNanoOfDay()));
             } else if (o instanceof OffsetTime t) {
-                u8(31).u64(t.toLocalTime().toNanoOfDay() / 1000).u32(t.getOffset().getTotalSeconds());
+                u8(31).u64(roundedMicros(t.toLocalTime().toNanoOfDay())).u32(t.getOffset().getTotalSeconds());
             } else if (o instanceof java.net.InetAddress a) {
                 String s = a.getHostAddress(); // adres IPv6 bywa z nazwą karty sieciowej po `%`
                 u8(28).str(s.contains("%") ? s.substring(0, s.indexOf('%')) : s);
             } else if (o instanceof java.sql.Time t) {
-                u8(10).u64(t.toLocalTime().toNanoOfDay() / 1000);
+                u8(10).u64(roundedMicros(t.toLocalTime().toNanoOfDay()));
             } else if (o instanceof LocalDateTime t) {
                 u8(11).u64(micros(t.toInstant(ZoneOffset.UTC)));
             } else if (o instanceof java.sql.Timestamp t) {
@@ -351,10 +351,14 @@ final class Wire {
             return this;
         }
 
-        /** Mikrosekundy, ułamek zaokrąglony połówkami w górę (PostgreSQL ma tylko mikrosekundy). */
+        /** PostgreSQL ma tylko mikrosekundy; reszta jest zaokrąglana połówkami w górę, jak w pgjdbc ({@code LocalTime.MAX} to 24:00:00). */
+        private static long roundedMicros(long nanos) {
+            return (nanos + 500) / 1000;
+        }
+
         private static long durationMicros(Duration d) throws SQLException {
             try {
-                return Math.addExact(Math.multiplyExact(d.getSeconds(), 1_000_000L), (d.getNano() + 500) / 1000);
+                return Math.addExact(Math.multiplyExact(d.getSeconds(), 1_000_000L), roundedMicros(d.getNano()));
             } catch (ArithmeticException e) {
                 throw new SQLDataException("interval out of range: " + d, "22008");
             }
@@ -384,7 +388,7 @@ final class Wire {
                 return x.micros();
             }
             try {
-                return Math.addExact(Math.multiplyExact(t.getEpochSecond(), 1_000_000L), t.getNano() / 1000);
+                return Math.addExact(Math.multiplyExact(t.getEpochSecond(), 1_000_000L), roundedMicros(t.getNano()));
             } catch (ArithmeticException e) {
                 throw new SQLDataException("timestamp out of range: " + t, "22008");
             }

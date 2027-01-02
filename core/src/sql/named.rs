@@ -27,6 +27,9 @@ fn variants(function: &str) -> &'static [(&'static [&'static str], &'static [Omi
         "regexp_replace" => &[
             (&["string", "pattern", "replacement"], &[]),
             (&["string", "pattern", "replacement", "flags"], &[]),
+            (&["string", "pattern", "replacement", "start"], &[]),
+            (&["string", "pattern", "replacement", "start", "N"], &[]),
+            (&["string", "pattern", "replacement", "start", "N", "flags"], &[]),
         ],
         "regexp_count" => &[
             (&["string", "pattern"], &[]),
@@ -46,6 +49,7 @@ fn variants(function: &str) -> &'static [(&'static [&'static str], &'static [Omi
             (&["string", "pattern", "start"], &[]),
             (&["string", "pattern", "start", "N"], &[]),
             (&["string", "pattern", "start", "N", "flags"], &[]),
+            (&["string", "pattern", "start", "N", "flags", "subexpr"], &[]),
         ],
         "table_to_xml" | "table_to_xmlschema" | "table_to_xml_and_xmlschema" => &[(&["tbl", "nulls", "tableforest", "targetns"], &[])],
         "query_to_xml" | "query_to_xmlschema" | "query_to_xml_and_xmlschema" => &[(&["query", "nulls", "tableforest", "targetns"], &[])],

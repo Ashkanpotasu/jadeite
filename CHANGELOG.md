@@ -8,16 +8,37 @@ Maven coordinates: `io.github.ashkanpotasu:jadeite`. The Rust crate is `jadeite`
 
 ## [0.17.3] – 2027-01-02
 
-**Upgrading from 0.17.2:** replace the JAR; the file format (32), the internal protocol (29) and the public API are unchanged. Recommended for faster reads of large
-results, and if you use partitioned tables with views.
+**Upgrading from 0.17.2:** replace the JAR; the file format (32), the internal protocol (29) and the public API are unchanged. Recommended for everyone: it fixes cases
+where a statement gave a wrong result. If you have an **index on an expression** or a stored generated column with a regular expression function (`regexp_replace`, `substring(x FROM ...)`...) and a pattern
+that mixes greedy and lazy quantifiers (`.*?` next to `.*`) or repeats a group in parentheses, run `REINDEX TABLE` after upgrading, and update the rows of such a generated column: the function may now return a different value.
+
+### Added
+
+- `regexp_replace` with a start position and the number of the match to replace (`regexp_replace(text, pattern, replacement, start, n, flags)`), and `regexp_substr` with the number of a group as the sixth argument.
 
 ### Changed
+
+- **Regular expressions no longer become slow or fail with "too complex".** The matching engine is new: patterns such as `(a+)+b` take time proportional to the text instead of growing exponentially.
+  Common searches with `~` are about two to three times faster; `regexp_match` with several groups is up to twice slower. Only patterns with back references (`\1`) can still be rejected as too complex (`54000`).
 
 - **Reading many rows is faster.** Reading a whole table through JDBC is about 7% faster than in 0.17.2 and as fast as in 0.14.0. Filtering a table in the engine is about 15% faster,
   `UNION` 6% and `GROUP BY` 5%.
 
 ### Fixed
 
+The first group was found by running the regression tests of PostgreSQL against Jadeite.
+
+- **A `CHECK` of a domain could be skipped.** An explicit cast to a domain in an assignment (`INSERT INTO t VALUES (x::positive)`) to a column of the base type did not check the domain, and neither did
+  `jsonb_populate_record` and `jsonb_populate_recordset` with a domain over a composite type.
+- **`WITH` inside a correlated subquery could read the wrong row** or fail, when the query in `WITH` used a column of the outer query and was itself read from a deeper subquery.
+- **Regular expressions chose a different match than PostgreSQL** when a pattern mixed greedy and lazy quantifiers, or repeated a group: `substring('XY1234Z', 'Y*?([0-9]{1,3})')` is `1`, not `123`. Also fixed: what a repeated group returns, parentheses in lookahead and
+  lookbehind (they do not capture), octal and hexadecimal escapes, `\B`, `[[:<:]]` and `[[:>:]]`, and errors for invalid patterns that were accepted.
+- `regexp_split_to_array` and `regexp_split_to_table` with a pattern that can match nothing returned extra or missing parts.
+- `WITH RECURSIVE` with `FOR UPDATE` in the recursive part never ended; it is now an error (`0A000`), as in PostgreSQL.
+- PL/pgSQL: `INSERT`, `UPDATE` and `DELETE ... RETURNING ... INTO` with more than one row silently took the first one. It is now an error (`P0003`), as in PostgreSQL.
+- Full text search: a query with a weight (`'cat:A'`) did not match a `tsvector` without positions (after `strip`).
+- JDBC: fractions of a microsecond in `LocalDateTime`, `Timestamp`, `LocalTime`, `OffsetDateTime`, `Instant` and `Duration` parameters are rounded, as in the PostgreSQL driver. They were cut off.
+- Smaller differences: `covar_*`, `corr` and `regr_*` with infinite values, `log(b, x)` with an infinite number or base 1, `decode` of wrongly padded `base64url` and `base32hex`, `array_sample` with a wrong size, `array_agg` of empty arrays, and `#-` on an empty `jsonb` array or object.
 - **`ALTER TABLE ... ADD COLUMN` on a partitioned table could fail with "database corruption"** (0.14.0 to 0.17.2). It happened when a view or a row security policy read the
   partitioned table together with one of its own partitions. Nothing was damaged: the statement was rolled back, but the column could not be added.
 - **Empty temporary files are cleaned up.** On Linux and macOS, killing the process at the exact moment it created a temporary file could leave an empty `jadeite-*.tmp` file

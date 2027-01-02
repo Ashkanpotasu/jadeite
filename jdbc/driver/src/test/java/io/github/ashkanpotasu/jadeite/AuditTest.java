@@ -18,9 +18,12 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -394,5 +397,38 @@ class AuditTest {
             DriverManager.getConnection("jdbc:jadeite:tcp://127.0.0.1:" + server.port() + "/p.jdt").close();
         }
         assertThrows(RuntimeException.class, () -> JadeiteServer.configured(new String[] {"--password"}, Map.of()));
+    }
+
+    /** Nanosekundy są zaokrąglane do mikrosekund połówkami w górę, jak w pgjdbc (do 0.17.2 były obcinane). */
+    @Test
+    void nanosecondsAreRounded() throws SQLException {
+        try (Connection c = memory(); Statement s = c.createStatement()) {
+            s.execute("CREATE TABLE t (a timestamp, b timestamptz, c time, d timetz, e interval)");
+            try (PreparedStatement p = c.prepareStatement("INSERT INTO t VALUES (?, ?, ?, ?, ?)")) {
+                for (int nano : new int[] {999_999_499, 999_999_500}) {
+                    LocalDateTime at = LocalDateTime.of(2026, 12, 31, 23, 59, 59, nano);
+                    p.setObject(1, at);
+                    p.setObject(2, at.atOffset(ZoneOffset.UTC));
+                    p.setObject(3, at.toLocalTime());
+                    p.setObject(4, at.toLocalTime().atOffset(ZoneOffset.UTC));
+                    p.setObject(5, Duration.ofSeconds(1, nano));
+                    p.addBatch();
+                    Timestamp old = Timestamp.valueOf(at);
+                    p.setTimestamp(1, old);
+                    p.setObject(2, at.toInstant(ZoneOffset.UTC).atZone(ZoneOffset.UTC));
+                    p.addBatch();
+                }
+                p.executeBatch();
+            }
+            String down = "2026-12-31 23:59:59.999999|2026-12-31 23:59:59.999999+00|23:59:59.999999|23:59:59.999999+00|00:00:01.999999";
+            String up = "2027-01-01 00:00:00|2027-01-01 00:00:00+00|24:00:00|24:00:00+00|00:00:02";
+            List<String> rows = new ArrayList<>();
+            try (ResultSet rs = s.executeQuery("SELECT concat_ws('|', a, b, c, d, e) FROM t")) {
+                while (rs.next()) {
+                    rows.add(rs.getString(1));
+                }
+            }
+            assertEquals(List.of(down, down, up, up), rows);
+        }
     }
 }

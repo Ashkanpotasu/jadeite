@@ -13,13 +13,6 @@ use super::tsearch::{Lexeme, MAX_POS, Node, Operand, Position, TsQuery, TsVector
 /// Domyślne wagi D, C, B, A.
 pub(crate) const WEIGHTS: [f32; 4] = [0.1, 0.2, 0.4, 1.0];
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Ans {
-    No,
-    Yes,
-    Maybe,
-}
-
 /// Pozycje, na których kończy się dopasowanie części frazy; `negate` = wszystkie pozycje poza tymi.
 #[derive(Debug)]
 struct Hits {
@@ -36,7 +29,7 @@ enum Phr {
 
 /// Słowo zapytania w źródle: czy jest (z wagami) i na jakich pozycjach (`None` = bez informacji o pozycjach).
 struct Hit {
-    exists: Ans,
+    exists: bool,
     positions: Option<Vec<u32>>,
 }
 
@@ -65,7 +58,7 @@ fn weight_ok(o: &Operand, p: Position) -> bool {
 fn vector_hit(v: &TsVector, o: &Operand) -> Hit {
     let found = entries(v, o);
     if found.is_empty() {
-        return Hit { exists: Ans::No, positions: Some(Vec::new()) };
+        return Hit { exists: false, positions: Some(Vec::new()) };
     }
     let mut pos = Vec::new();
     let mut unknown = false;
@@ -76,20 +69,19 @@ fn vector_hit(v: &TsVector, o: &Operand) -> Hit {
         pos.extend(l.positions.iter().filter(|p| weight_ok(o, **p)).map(|p| u32::from(p.pos())));
     }
     if unknown {
-        // bez pozycji nie wiadomo, jaką wagę ma słowo
-        let exists = if o.weights == 0 || !pos.is_empty() { Ans::Yes } else { Ans::Maybe };
-        return Hit { exists, positions: None };
+        // jak w PostgreSQL: słowo bez pozycji pasuje do każdej wagi, „może” jest tylko we frazach
+        return Hit { exists: true, positions: None };
     }
     pos.sort_unstable();
     pos.dedup();
-    Hit { exists: if pos.is_empty() { Ans::No } else { Ans::Yes }, positions: Some(pos) }
+    Hit { exists: !pos.is_empty(), positions: Some(pos) }
 }
 
 /// `tsvector @@ tsquery`; puste zapytanie nie pasuje do niczego.
 pub(crate) fn matches(v: &TsVector, q: &TsQuery) -> bool {
     match q.root() {
         None => false,
-        Some(n) => exec(n, &|o| vector_hit(v, o)) != Ans::No,
+        Some(n) => exec(n, &|o| vector_hit(v, o)),
     }
 }
 
@@ -97,45 +89,18 @@ pub(crate) fn matches(v: &TsVector, q: &TsQuery) -> bool {
 pub(crate) fn matches_with(root: &Node, src: &dyn Fn(&Operand) -> Vec<u32>) -> bool {
     exec(root, &|o| {
         let pos = src(o);
-        Hit { exists: if pos.is_empty() { Ans::No } else { Ans::Yes }, positions: Some(pos) }
-    }) != Ans::No
+        Hit { exists: !pos.is_empty(), positions: Some(pos) }
+    })
 }
 
-fn exec(n: &Node, src: &dyn Fn(&Operand) -> Hit) -> Ans {
+fn exec(n: &Node, src: &dyn Fn(&Operand) -> Hit) -> bool {
     match n {
         Node::Word(o) => src(o).exists,
-        Node::Not(c) => match exec(c, src) {
-            Ans::Yes => Ans::No,
-            Ans::No => Ans::Yes,
-            Ans::Maybe => Ans::Maybe,
-        },
-        Node::And(cs) => {
-            let mut out = Ans::Yes;
-            for c in cs {
-                match exec(c, src) {
-                    Ans::No => return Ans::No,
-                    Ans::Maybe => out = Ans::Maybe,
-                    Ans::Yes => {}
-                }
-            }
-            out
-        }
-        Node::Or(cs) => {
-            let mut out = Ans::No;
-            for c in cs {
-                match exec(c, src) {
-                    Ans::Yes => return Ans::Yes,
-                    Ans::Maybe => out = Ans::Maybe,
-                    Ans::No => {}
-                }
-            }
-            out
-        }
+        Node::Not(c) => !exec(c, src),
+        Node::And(cs) => cs.iter().all(|c| exec(c, src)),
+        Node::Or(cs) => cs.iter().any(|c| exec(c, src)),
         // fraza bez pozycji („może”) nie pasuje
-        Node::Phrase(..) => match phrase(n, src) {
-            Phr::Yes(_) => Ans::Yes,
-            Phr::No | Phr::Maybe => Ans::No,
-        },
+        Node::Phrase(..) => matches!(phrase(n, src), Phr::Yes(_)),
     }
 }
 
@@ -151,7 +116,7 @@ fn phrase(n: &Node, src: &dyn Fn(&Operand) -> Hit) -> Phr {
         Node::Word(o) => {
             let hit = src(o);
             match (hit.exists, hit.positions) {
-                (Ans::No, _) => Phr::No,
+                (false, _) => Phr::No,
                 (_, None) => Phr::Maybe,
                 (_, Some(pos)) if pos.is_empty() => Phr::No,
                 (_, Some(pos)) => Phr::Yes(Hits { pos, negate: false, width: 0 }),
@@ -426,10 +391,10 @@ impl<'q> Seen<'q> {
             Some(e) => {
                 let mut pos = e.1.clone();
                 pos.sort_unstable();
-                Hit { exists: Ans::Yes, positions: Some(pos) }
+                Hit { exists: true, positions: Some(pos) }
             }
-            None => Hit { exists: Ans::No, positions: Some(Vec::new()) },
-        }) != Ans::No
+            None => Hit { exists: false, positions: Some(Vec::new()) },
+        })
     }
 }
 

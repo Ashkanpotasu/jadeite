@@ -111,6 +111,8 @@ pub enum Scalar {
     Regex { ic: bool, neg: bool },
     /// Funkcje `regexp_*` i `substring(x FROM wzorzec)` (0.5.0, 16e2).
     RegexpReplace,
+    /// `regexp_replace` z początkiem i numerem dopasowania.
+    RegexpReplaceNth,
     RegexpMatch,
     RegexpSplitArray,
     RegexpCount,
@@ -833,6 +835,21 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             }
             call(S::Format, out, TEXT)
         }
+        // czwarty argument liczbowy to początek, każdy inny to opcje
+        ("regexp_replace", _) if n > 4 && n < 7 || n == 4 && matches!(args[3].1, Ty::Is(t) if matches!(t.storage_type(), DataType::SmallInt | INT)) => {
+            let mut rest = args.split_off(3).into_iter();
+            let (mut out, mut d) = fail.keep(combine_texts(args))??;
+            for a in rest.by_ref().take(2) {
+                out.push(of(fail, a, INT)?);
+            }
+            if let Some(a) = rest.next() {
+                let (fb, fd) = text_with(a)?;
+                d = fail.keep(d.combine(&fd))?;
+                out.push(fb);
+            }
+            fail.keep(reject_nondet_regex(&d))?;
+            call_with(S::RegexpReplaceNth, out, TEXT, Collation::default(), d)
+        }
         ("regexp_replace", 3 | 4) => {
             let (out, d) = fail.keep(combine_texts(args))??;
             fail.keep(reject_nondet_regex(&d))?;
@@ -896,7 +913,7 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
             fail.keep(reject_nondet_regex(&d))?;
             call(S::RegexpInstr, out, INT)
         }
-        ("regexp_substr", 2..=5) => {
+        ("regexp_substr", 2..=6) => {
             let mut it = args.into_iter();
             let (s, sd) = text_with(it.next().unwrap())?;
             let (p, pd) = text_with(it.next().unwrap())?;
@@ -912,6 +929,9 @@ fn bind_with(fail: &Fail, name: &str, mut args: Vec<Typed>) -> Option<Result<Typ
                 let (fb, fd) = text_with(a)?;
                 d = fail.keep(d.combine(&fd))?;
                 out.push(fb);
+            }
+            if let Some(a) = it.next() {
+                out.push(of(fail, a, INT)?);
             }
             fail.keep(reject_nondet_regex(&d))?;
             call_with(S::RegexpSubstr, out, TEXT, Collation::default(), d)
@@ -1193,6 +1213,9 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
         Scalar::RegexpReplace => {
             Value::Text(super::regex::replace(s(0), s(1), s(2), v.get(3).map(|_| s(3)).unwrap_or(""))?)
         }
+        Scalar::RegexpReplaceNth => {
+            Value::Text(super::regex::replace_nth(s(0), s(1), s(2), int(3), v.get(4).map(|_| int(4)), v.get(5).map(|_| s(5)).unwrap_or(""))?)
+        }
         Scalar::RegexpMatch => {
             let f = super::regex::parse_flags_no_g(v.get(2).map(|_| s(2)).unwrap_or(""))?;
             let re = super::regex::compile_with(s(1), f)?;
@@ -1227,6 +1250,7 @@ pub fn eval_call(c: &Call, row: &[Value], cx: Subqueries) -> Result<Value> {
             v.get(2).map(|_| int(2)).unwrap_or(1),
             v.get(3).map(|_| int(3)).unwrap_or(1),
             v.get(4).map(|_| s(4)).unwrap_or(""),
+            v.get(5).map(|_| int(5)).unwrap_or(0),
         )?
         .map(Value::Text)
         .unwrap_or(Value::Null),

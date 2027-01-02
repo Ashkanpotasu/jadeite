@@ -670,6 +670,23 @@ impl Bound {
         }
     }
 
+    /// Dodaje `by` do poziomu kolumn zewnętrznych od poziomu `from` (wyrażenie trafia do podzapytania leżącego głębiej).
+    pub fn shift_outer(&mut self, from: usize, by: usize) {
+        match self {
+            Bound::Outer(l, _) if *l >= from => *l += by,
+            _ => self.children_mut().into_iter().for_each(|c| c.shift_outer(from, by)),
+        }
+        if let Bound::Subquery(q) = self
+            && q.outer.iter().any(|o| o.0 > from)
+        {
+            let mut plan = (*q.plan).clone();
+            plan.each_expr(&mut |e| e.shift_outer(from + 1, by));
+            q.outer = plan.outer_columns();
+            q.plan = Arc::new(plan);
+            q.cache = Arc::default();
+        }
+    }
+
     /// Zamienia wyrażenie nad wierszami tabeli na wyrażenie nad wynikiem grupowania:
     /// `keys` to kolumny 0.., agregaty są zaraz za nimi. `Err(c)` = kolumna `c` spoza GROUP BY.
     pub fn over_groups(&mut self, keys: &[Bound]) -> std::result::Result<(), usize> {
@@ -3182,7 +3199,8 @@ impl<'a> Binder<'a> {
         if ty.has_domain() {
             let b = assign(bound, column, ty)?;
             return match b {
-                Bound::Cast { expr, to, explicit } => self.wrap_domain(*expr, to, explicit),
+                // tylko rzutowanie dodane przez `assign`; zapisane przez użytkownika (`x::domena` bez warunków) ma typ bazowy i zostaje
+                Bound::Cast { expr, to, explicit } if to == ty => self.wrap_domain(*expr, to, explicit),
                 other => self.wrap_domain(other, ty, false),
             };
         }
